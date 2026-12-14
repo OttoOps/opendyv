@@ -21,7 +21,7 @@ use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParam
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
-use mydive_protocol::{ClientEvent, DATACHANNEL_ID, DATACHANNEL_LABEL, ServerEvent, VIDEO_TRACK_ID};
+use opendyv_protocol::{ClientEvent, DATACHANNEL_ID, DATACHANNEL_LABEL, ServerEvent, VIDEO_TRACK_ID};
 
 use crate::TransceiverError;
 

@@ -6,12 +6,12 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
-use mydive_auth::resolve_credentials;
-use mydive_platform::{
+use opendyv_auth::resolve_credentials;
+use opendyv_platform::{
     DesktopCommandExecutor, DisplayInfo, ExecutorConfig, H264ScreenCapturer, OverlayState, primary_display,
 };
-use mydive_protocol::{CommandUpdateOp, ReasoningEffort, ServerEvent};
-use mydive_transceiver::{SessionConfig, SkydiveSession};
+use opendyv_protocol::{CommandUpdateOp, ReasoningEffort, ServerEvent};
+use opendyv_transceiver::{SessionConfig, SkydiveSession};
 
 pub struct RunOptions {
     pub initial_prompt: Option<String>,
@@ -134,7 +134,7 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
                 }
                 if line == "/clear" {
                     overlay.clear();
-                    let _ = session.send_event(&mydive_protocol::ClientEvent::AnnotationsClear {}).await;
+                    let _ = session.send_event(&opendyv_protocol::ClientEvent::AnnotationsClear {}).await;
                     continue;
                 }
                 if let Err(err) = session.send_text(line).await {

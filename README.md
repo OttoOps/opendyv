@@ -1,8 +1,8 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# mydive
+# opendyv
 
-[![CI](https://github.com/OttoOps/mydive/actions/workflows/ci.yml/badge.svg)](https://github.com/OttoOps/mydive/actions/workflows/ci.yml)
+[![CI](https://github.com/OttoOps/opendyv/actions/workflows/ci.yml/badge.svg)](https://github.com/OttoOps/opendyv/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 Cross-platform native **Rust** client for **OpenAI Skydive** targeting **Linux (Wayland + X11)**, **Windows**, and **macOS**.
@@ -13,11 +13,11 @@ Built by reverse-engineering the macOS-exclusive `Skydive.app` (`com.openai.sky.
 
 | Crate | Purpose |
 | --- | --- |
-| `mydive-protocol` | Strongly-typed Skydive v1 wire protocol: `SkydiveAppBootstrap`, SDP offer/answer, all DataChannel `ServerEvent` / `ClientEvent` JSON schemas, desktop & ink command AST + DSL parser, memory & telemetry types |
-| `mydive-auth` | ChatGPT/Codex OAuth resolver (`$MYDIVE_ACCESS_TOKEN`, `~/.codex/auth.json`, and `codex app-server` JSON-RPC) + `/backend-api/tbo/primary` & `/backend-api/wham/usage` client |
-| `mydive-transceiver` | Pure-Rust `webrtc-rs` peer connection (`video/H264` track `"screen"`, `audio/opus` 48 kHz stereo, pre-negotiated DataChannel `id=0` `label=""`) + HTTP SDP signaling client (`https://chatgpt.com/realtime/sd`) |
-| `mydive-platform` | Cross-platform screen capture (`xcap`: PipeWire/XDG Portal & X11 on Linux, DXGI on Windows, CoreGraphics on macOS), OpenH264 Annex-B encoder, input injection (`enigo` + Linux Wayland `ydotool` auto-detection), audio device probe (`cpal`), and overlay state machine |
-| `mydive-app` | `mydive` CLI, interactive live session runner, diagnostics (`doctor`, `probe`, `auth`, `exec`), and cross-platform floating `egui` launcher (`gui`) |
+| `opendyv-protocol` | Strongly-typed Skydive v1 wire protocol: `SkydiveAppBootstrap`, SDP offer/answer, all DataChannel `ServerEvent` / `ClientEvent` JSON schemas, desktop & ink command AST + DSL parser, memory & telemetry types |
+| `opendyv-auth` | ChatGPT/Codex OAuth resolver (`$OPENDYV_ACCESS_TOKEN`, `~/.codex/auth.json`, and `codex app-server` JSON-RPC) + `/backend-api/tbo/primary` & `/backend-api/wham/usage` client |
+| `opendyv-transceiver` | Pure-Rust `webrtc-rs` peer connection (`video/H264` track `"screen"`, `audio/opus` 48 kHz stereo, pre-negotiated DataChannel `id=0` `label=""`) + HTTP SDP signaling client (`https://chatgpt.com/realtime/sd`) |
+| `opendyv-platform` | Cross-platform screen capture (`xcap`: PipeWire/XDG Portal & X11 on Linux, DXGI on Windows, CoreGraphics on macOS), OpenH264 Annex-B encoder, input injection (`enigo` + Linux Wayland `ydotool` auto-detection), audio device probe (`cpal`), and overlay state machine |
+| `opendyv-app` | `opendyv` CLI, interactive live session runner, diagnostics (`doctor`, `probe`, `auth`, `exec`), and cross-platform floating `egui` launcher (`gui`) |
 
 ## Quick Start
 
@@ -60,7 +60,7 @@ cargo run -- gui
 - Build directly with MSVC Rust toolchain: `cargo build --release`.
 
 ### macOS
-- Grant **Screen Recording** and **Accessibility** permissions to your terminal or `mydive` binary in **System Settings → Privacy & Security**.
+- Grant **Screen Recording** and **Accessibility** permissions to your terminal or `opendyv` binary in **System Settings → Privacy & Security**.
 
 ## Contributing
 

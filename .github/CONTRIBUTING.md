@@ -1,7 +1,7 @@
-# Contributing to mydive
+# Contributing to opendyv
 
 Bug reports, fixes, tests, documentation, and platform improvements for Linux
-(Wayland and X11), Windows, and macOS are welcome. mydive is an early-stage
+(Wayland and X11), Windows, and macOS are welcome. opendyv is an early-stage
 prototype, so the CLI flags, crate APIs, and internal wire adapters can still
 change.
 
@@ -84,14 +84,14 @@ workflow, which builds and publishes it.
 
 ## What this project will and will not take
 
-mydive is a local, user-controlled cross-platform Rust client for OpenAI
+opendyv is a local, user-controlled cross-platform Rust client for OpenAI
 Skydive. Changes that weaken `--dry-run` safety guarantees, inject desktop
 input outside an active user-initiated session, exfiltrate credentials or
 screen frames to unintended endpoints, or require non-open proprietary binaries
 in the repository will be closed.
 
 Keep these out of code, fixtures, docs and issue text:
-- OAuth tokens, JWTs, `~/.codex/auth.json` contents, and `$MYDIVE_ACCESS_TOKEN`,
+- OAuth tokens, JWTs, `~/.codex/auth.json` contents, and `$OPENDYV_ACCESS_TOKEN`,
 - machine-specific absolute paths,
 - email addresses and account identifiers,
 - personal data or real desktop screenshots containing private information,
@@ -101,21 +101,21 @@ Test fixtures use made-up values and synthetic payloads.
 
 ## Find or propose work
 
-Search [existing issues](https://github.com/OttoOps/mydive/issues)
+Search [existing issues](https://github.com/OttoOps/opendyv/issues)
 before opening one. Describe the problem you want to solve and how someone can
 reproduce it. Discuss the approach in an issue before implementing a
 substantial feature or a change to:
-- the Skydive wire protocol types or command DSL (`mydive-protocol`),
-- OAuth credential discovery and backend clients (`mydive-auth`),
-- WebRTC signaling or peer connection behavior (`mydive-transceiver`),
-- platform screen capture or input injection (`mydive-platform`),
-- CLI subcommands or GUI architecture (`mydive-app`).
+- the Skydive wire protocol types or command DSL (`opendyv-protocol`),
+- OAuth credential discovery and backend clients (`opendyv-auth`),
+- WebRTC signaling or peer connection behavior (`opendyv-transceiver`),
+- platform screen capture or input injection (`opendyv-platform`),
+- CLI subcommands or GUI architecture (`opendyv-app`).
 
 Small fixes and documentation changes can go straight to a pull request.
 
 Look for work in issues labeled
-[good first issue](https://github.com/OttoOps/mydive/labels/good%20first%20issue)
-or [help wanted](https://github.com/OttoOps/mydive/labels/help%20wanted).
+[good first issue](https://github.com/OttoOps/opendyv/labels/good%20first%20issue)
+or [help wanted](https://github.com/OttoOps/opendyv/labels/help%20wanted).
 Comment on an issue you plan to take so others can coordinate with you. New bug
 reports and feature requests start with `needs-triage`, and maintainers handle
 the triage labels.
@@ -141,14 +141,14 @@ sudo apt-get install -y \
 **Get the code.** Fork the repository, clone your fork, and create a branch:
 
 ```sh
-git clone https://github.com/YOUR_USERNAME/mydive.git
-cd mydive
-git remote add upstream https://github.com/OttoOps/mydive.git
+git clone https://github.com/YOUR_USERNAME/opendyv.git
+cd opendyv
+git remote add upstream https://github.com/OttoOps/opendyv.git
 git switch -c fix/describe-the-change
 ```
 
-**Offline development.** Unit tests in `mydive-protocol`, `mydive-auth`,
-`mydive-transceiver`, and `mydive-platform` run offline without live Skydive
+**Offline development.** Unit tests in `opendyv-protocol`, `opendyv-auth`,
+`opendyv-transceiver`, and `opendyv-platform` run offline without live Skydive
 credentials or a display server. Use `cargo run -- exec ... --dry-run` or
 `cargo run -- run ... --dry-run` to test command handling safely without
 injecting pointer or keyboard events.
@@ -181,7 +181,7 @@ code tests were needed.
    commit addresses an issue, add its trailer with
    `git commit -s --trailer "Github-Issue:#123"`.
 2. Push your branch to your fork and open a PR against
-   `OttoOps/mydive`'s `main` branch. Draft PRs are useful for work that
+   `OttoOps/opendyv`'s `main` branch. Draft PRs are useful for work that
    needs early feedback.
 3. Explain the change, link the issue, and list the checks you ran. Use
    `Closes #123` only when the PR fully addresses that issue.

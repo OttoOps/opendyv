@@ -6,7 +6,7 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Se
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use mydive_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandTiming};
+use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandTiming};
 
 use crate::display::DisplayInfo;
 use crate::overlay::OverlayState;

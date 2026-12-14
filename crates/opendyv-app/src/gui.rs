@@ -3,9 +3,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use eframe::egui;
 
-use mydive_platform::{OverlayDrawable, OverlayState, collect_diagnostics};
+use opendyv_platform::{OverlayDrawable, OverlayState, collect_diagnostics};
 
-struct MyDiveGui {
+struct OpenDyvGui {
     prompt: String,
     status: String,
     signaling_url: Option<String>,
@@ -14,7 +14,7 @@ struct MyDiveGui {
     log: Vec<String>,
 }
 
-impl MyDiveGui {
+impl OpenDyvGui {
     fn new(signaling_url: Option<String>, dry_run: bool) -> Self {
         let diag = collect_diagnostics();
         let status =
@@ -26,14 +26,14 @@ impl MyDiveGui {
             dry_run,
             overlay: Arc::new(OverlayState::new()),
             log: vec![
-                "mydive floating launcher initialized.".into(),
-                "Use `mydive run \"<prompt>\"` for full live WebRTC streaming or submit a prompt below.".into(),
+                "opendyv floating launcher initialized.".into(),
+                "Use `opendyv run \"<prompt>\"` for full live WebRTC streaming or submit a prompt below.".into(),
             ],
         }
     }
 }
 
-impl eframe::App for MyDiveGui {
+impl eframe::App for OpenDyvGui {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
     }
@@ -49,7 +49,7 @@ impl eframe::App for MyDiveGui {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading(egui::RichText::new("mydive").color(egui::Color32::from_rgb(125, 211, 252)).strong());
+                    ui.heading(egui::RichText::new("opendyv").color(egui::Color32::from_rgb(125, 211, 252)).strong());
                     ui.label(egui::RichText::new(&self.status).small().color(egui::Color32::LIGHT_GRAY));
                 });
 
@@ -104,9 +104,9 @@ pub fn launch_gui(signaling_url: Option<String>, dry_run: bool) -> Result<()> {
             .with_inner_size([560.0, 260.0])
             .with_transparent(true)
             .with_always_on_top()
-            .with_title("mydive — Skydive Launcher"),
+            .with_title("opendyv — Skydive Launcher"),
         ..Default::default()
     };
-    eframe::run_native("mydive", options, Box::new(move |_cc| Ok(Box::new(MyDiveGui::new(signaling_url, dry_run)))))
+    eframe::run_native("opendyv", options, Box::new(move |_cc| Ok(Box::new(OpenDyvGui::new(signaling_url, dry_run)))))
         .map_err(|e| anyhow::anyhow!("failed to start GUI: {e}"))
 }

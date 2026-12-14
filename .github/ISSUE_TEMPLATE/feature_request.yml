@@ -8,11 +8,11 @@ body:
         Search existing issues before opening a request, and link related work
         below.
 
-        mydive stays a local, user-controlled cross-platform Rust client for
+        opendyv stays a local, user-controlled cross-platform Rust client for
         OpenAI Skydive. Proposals that weaken `--dry-run` safety, inject input
         without user consent, or exfiltrate credentials are out of scope. See
-        the [contribution guide](https://github.com/OttoOps/mydive/blob/main/.github/CONTRIBUTING.md).
-        Participation follows the [Code of Conduct](https://github.com/OttoOps/mydive/blob/main/.github/CODE_OF_CONDUCT.md).
+        the [contribution guide](https://github.com/OttoOps/opendyv/blob/main/.github/CONTRIBUTING.md).
+        Participation follows the [Code of Conduct](https://github.com/OttoOps/opendyv/blob/main/.github/CODE_OF_CONDUCT.md).
   - type: textarea
     id: problem
     attributes:
@@ -65,4 +65,4 @@ body:
     attributes:
       label: Affected files
       description: Repo-relative paths this work touches for `## Flow` (`Touches:`), comma-separated.
-      placeholder: "crates/mydive-protocol/src/events.rs, crates/mydive-app/src/main.rs"
+      placeholder: "crates/opendyv-protocol/src/events.rs, crates/opendyv-app/src/main.rs"

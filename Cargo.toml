@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/mydive-protocol",
-    "crates/mydive-auth",
-    "crates/mydive-transceiver",
-    "crates/mydive-platform",
-    "crates/mydive-app",
+    "crates/opendyv-protocol",
+    "crates/opendyv-auth",
+    "crates/opendyv-transceiver",
+    "crates/opendyv-platform",
+    "crates/opendyv-app",
 ]
 
 [workspace.package]
@@ -13,7 +13,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Cross-platform Rust client for OpenAI Skydive (Linux Wayland/X11, Windows, macOS)"
-repository = "https://github.com/OttoOps/mydive"
+repository = "https://github.com/OttoOps/opendyv"
 
 [workspace.dependencies]
 anyhow = "1.0"

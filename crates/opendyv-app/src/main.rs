@@ -7,15 +7,15 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
-use mydive_auth::{BackendClient, resolve_credentials, start_codex_login};
-use mydive_platform::{DesktopCommandExecutor, ExecutorConfig, OverlayState, collect_diagnostics, primary_display};
-use mydive_protocol::{ReasoningEffort, parse_dsl_line};
+use opendyv_auth::{BackendClient, resolve_credentials, start_codex_login};
+use opendyv_platform::{DesktopCommandExecutor, ExecutorConfig, OverlayState, collect_diagnostics, primary_display};
+use opendyv_protocol::{ReasoningEffort, parse_dsl_line};
 
 use crate::runner::{RunOptions, run_session};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "mydive",
+    name = "opendyv",
     version,
     about = "Cross-platform native Rust client for OpenAI Skydive (Linux Wayland/X11, Windows, macOS)"
 )]
@@ -43,7 +43,7 @@ enum Commands {
         /// Optional initial prompt to send as soon as `session.created` arrives
         prompt: Option<String>,
         /// Override Skydive signaling URL (defaults to https://chatgpt.com/realtime/sd)
-        #[arg(long, env = "MYDIVE_SIGNALING_URL")]
+        #[arg(long, env = "OPENDYV_SIGNALING_URL")]
         signaling_url: Option<String>,
         /// Optional model override
         #[arg(long)]
@@ -66,7 +66,7 @@ enum Commands {
     },
     /// Launch the cross-platform floating Skydive launcher & overlay UI
     Gui {
-        #[arg(long, env = "MYDIVE_SIGNALING_URL")]
+        #[arg(long, env = "OPENDYV_SIGNALING_URL")]
         signaling_url: Option<String>,
         #[arg(long)]
         dry_run: bool,
@@ -120,7 +120,7 @@ async fn main() -> Result<()> {
         }
         Commands::Exec { command, dry_run } => {
             let parsed = parse_dsl_line(&command)?;
-            let display = primary_display().unwrap_or(mydive_platform::DisplayInfo {
+            let display = primary_display().unwrap_or(opendyv_platform::DisplayInfo {
                 id: 0,
                 name: "Fallback".into(),
                 x: 0,
@@ -163,7 +163,7 @@ async fn cmd_doctor(as_json: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!("mydive doctor ({}/{})", diag.os, diag.arch);
+    println!("opendyv doctor ({}/{})", diag.os, diag.arch);
     println!("  Display server : {:?}", diag.display_server);
     println!("  Input backend  : {:?}", diag.input_backend);
     println!("  Displays       : {}", diag.displays.len());
@@ -190,7 +190,7 @@ async fn cmd_auth_status() -> Result<()> {
         }
         Err(err) => {
             println!("Not signed in: {err}");
-            println!("Run `mydive auth login` or `codex login` to authenticate.");
+            println!("Run `opendyv auth login` or `codex login` to authenticate.");
         }
     }
     Ok(())

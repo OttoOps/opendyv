@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use mydive_protocol::{CommandBody, CommandKind, CommandPoint};
+use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
 
 #[derive(Debug, Clone)]
 pub enum OverlayDrawable {

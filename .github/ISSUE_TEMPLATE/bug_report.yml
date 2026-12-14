@@ -6,25 +6,25 @@ body:
     attributes:
       value: |
         Report suspected vulnerabilities through
-        [private vulnerability reporting](https://github.com/OttoOps/mydive/security/advisories/new),
-        not this public form. See the [security policy](https://github.com/OttoOps/mydive/security/policy).
+        [private vulnerability reporting](https://github.com/OttoOps/opendyv/security/advisories/new),
+        not this public form. See the [security policy](https://github.com/OttoOps/opendyv/security/policy).
 
         Search existing issues first. Remove OAuth tokens, JWTs,
         machine-specific absolute paths, and personal data from logs and
         screenshots before posting them.
-        Participation follows the [Code of Conduct](https://github.com/OttoOps/mydive/blob/main/.github/CODE_OF_CONDUCT.md).
+        Participation follows the [Code of Conduct](https://github.com/OttoOps/opendyv/blob/main/.github/CODE_OF_CONDUCT.md).
   - type: input
     id: version
     attributes:
       label: Version or commit
-      description: Which release tag or commit are you running? `mydive --version` prints the version.
+      description: Which release tag or commit are you running? `opendyv --version` prints the version.
     validations:
       required: true
   - type: textarea
     id: environment
     attributes:
       label: Environment
-      description: Include your OS, display server (Linux Wayland/X11, Windows, macOS), monitor setup, and the output of `mydive doctor` (with any personal or machine paths redacted).
+      description: Include your OS, display server (Linux Wayland/X11, Windows, macOS), monitor setup, and the output of `opendyv doctor` (with any personal or machine paths redacted).
     validations:
       required: true
   - type: textarea
@@ -81,4 +81,4 @@ body:
     attributes:
       label: Affected files
       description: Repo-relative paths this fix is likely to touch for `## Flow` (`Touches:`), comma-separated.
-      placeholder: "crates/mydive-platform/src/input.rs, crates/mydive-app/src/runner.rs"
+      placeholder: "crates/opendyv-platform/src/input.rs, crates/opendyv-app/src/runner.rs"

@@ -2,8 +2,8 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, Header
 use tracing::debug;
 use url::Url;
 
-use mydive_auth::{Credentials, backend::skydive_user_agent};
-use mydive_protocol::{
+use opendyv_auth::{Credentials, backend::skydive_user_agent};
+use opendyv_protocol::{
     AnswerResponse, DEFAULT_SIGNALING_URL, MAX_BOOTSTRAP_BYTES, MAX_OFFER_BYTES, OfferRequest, OfferTransport,
     ProtocolError, SkydiveAppBootstrap,
 };

@@ -90,7 +90,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.version.outputs.version }}
-      ARCHIVE: mydive-${{ needs.version.outputs.version }}-${{ matrix.target }}
+      ARCHIVE: opendyv-${{ needs.version.outputs.version }}-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -121,18 +121,18 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - run: cargo build --profile dist --locked --target "$TARGET" --bin mydive
+      - run: cargo build --profile dist --locked --target "$TARGET" --bin opendyv
 
       - name: Locate the binary
         run: |
           case "$TARGET" in
-            *-windows-*) echo "BIN=target/$TARGET/dist/mydive.exe" >> "$GITHUB_ENV" ;;
-            *) echo "BIN=target/$TARGET/dist/mydive" >> "$GITHUB_ENV" ;;
+            *-windows-*) echo "BIN=target/$TARGET/dist/opendyv.exe" >> "$GITHUB_ENV" ;;
+            *) echo "BIN=target/$TARGET/dist/opendyv" >> "$GITHUB_ENV" ;;
           esac
 
       - name: The binary runs and reports the version
         if: matrix.target != 'x86_64-apple-darwin'
-        run: test "$("$BIN" --version)" = "mydive $VERSION"
+        run: test "$("$BIN" --version)" = "opendyv $VERSION"
 
       - name: The cross-built binary is x86_64
         if: matrix.target == 'x86_64-apple-darwin'
@@ -165,14 +165,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: mydive-*
+          pattern: opendyv-*
           path: dist
           merge-multiple: true
       - name: Write SHA256SUMS
         working-directory: dist
         run: |
           shopt -s nullglob
-          archives=(mydive-*.tar.gz mydive-*.zip)
+          archives=(opendyv-*.tar.gz opendyv-*.zip)
           sha256sum "${archives[@]}" > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@v7
@@ -211,7 +211,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          pattern: mydive-*
+          pattern: opendyv-*
           path: dist
           merge-multiple: true
       - uses: actions/download-artifact@v8

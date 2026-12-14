@@ -2445,82 +2445,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mydive-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "eframe",
- "egui",
- "mydive-auth",
- "mydive-platform",
- "mydive-protocol",
- "mydive-transceiver",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "mydive-auth"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "directories",
- "mydive-protocol",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "mydive-platform"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "cpal",
- "enigo",
- "mydive-protocol",
- "openh264",
- "serde",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "xcap",
-]
-
-[[package]]
-name = "mydive-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
-name = "mydive-transceiver"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "mydive-auth",
- "mydive-protocol",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "url",
- "webrtc",
-]
-
-[[package]]
 name = "nasm-rs"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3207,6 +3131,82 @@ name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+
+[[package]]
+name = "opendyv-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "eframe",
+ "egui",
+ "opendyv-auth",
+ "opendyv-platform",
+ "opendyv-protocol",
+ "opendyv-transceiver",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "opendyv-auth"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "directories",
+ "opendyv-protocol",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "opendyv-platform"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "cpal",
+ "enigo",
+ "opendyv-protocol",
+ "openh264",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "xcap",
+]
+
+[[package]]
+name = "opendyv-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "opendyv-transceiver"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "opendyv-auth",
+ "opendyv-protocol",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "webrtc",
+]
 
 [[package]]
 name = "openh264"

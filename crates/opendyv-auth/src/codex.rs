@@ -37,15 +37,15 @@ struct CodexTokensJson {
 }
 
 /// Resolves Skydive/ChatGPT credentials in the same priority order as `Skydive.app`:
-/// 1. `MYDIVE_ACCESS_TOKEN` (+ optional `MYDIVE_ACCOUNT_ID`)
+/// 1. `OPENDYV_ACCESS_TOKEN` (+ optional `OPENDYV_ACCOUNT_ID`)
 /// 2. `$CODEX_HOME/auth.json` or `~/.codex/auth.json`
 /// 3. `codex app-server` JSON-RPC (`account/read`)
 pub async fn resolve_credentials() -> Result<Credentials, AuthError> {
-    if let Ok(token) = std::env::var("MYDIVE_ACCESS_TOKEN") {
+    if let Ok(token) = std::env::var("OPENDYV_ACCESS_TOKEN") {
         let token = token.trim().to_string();
         if !token.is_empty() {
             let account_id =
-                std::env::var("MYDIVE_ACCOUNT_ID").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+                std::env::var("OPENDYV_ACCOUNT_ID").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
             return Ok(Credentials { access_token: token, account_id, source: AuthSource::EnvVar });
         }
     }
@@ -175,7 +175,7 @@ async fn resolve_via_codex_app_server() -> Result<Credentials, AuthError> {
         "method": "initialize",
         "params": {
             "clientInfo": {
-                "name": "mydive",
+                "name": "opendyv",
                 "version": env!("CARGO_PKG_VERSION")
             },
             "capabilities": {}
@@ -213,7 +213,7 @@ async fn resolve_via_codex_app_server() -> Result<Credentials, AuthError> {
         .map(|s| s.to_string())
         .ok_or_else(|| {
             AuthError::NotSignedIn(
-                "Sign in with `codex login` or `mydive auth login` to authenticate with ChatGPT.".into(),
+                "Sign in with `codex login` or `opendyv auth login` to authenticate with ChatGPT.".into(),
             )
         })?;
     let account_id = result

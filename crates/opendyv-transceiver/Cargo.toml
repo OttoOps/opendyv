@@ -1,13 +1,13 @@
 [package]
-name = "mydive-transceiver"
+name = "opendyv-transceiver"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 bytes.workspace = true
-mydive-auth = { path = "../mydive-auth" }
-mydive-protocol = { path = "../mydive-protocol" }
+opendyv-auth = { path = "../opendyv-auth" }
+opendyv-protocol = { path = "../opendyv-protocol" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

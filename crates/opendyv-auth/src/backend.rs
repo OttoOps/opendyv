@@ -2,7 +2,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue,
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use mydive_protocol::{DEFAULT_TBO_PRIMARY_URL, DEFAULT_USAGE_URL};
+use opendyv_protocol::{DEFAULT_TBO_PRIMARY_URL, DEFAULT_USAGE_URL};
 
 use crate::{AuthError, Credentials};
 

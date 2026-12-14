@@ -1,5 +1,5 @@
 [package]
-name = "mydive-auth"
+name = "opendyv-auth"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 directories.workspace = true
-mydive-protocol = { path = "../mydive-protocol" }
+opendyv-protocol = { path = "../opendyv-protocol" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

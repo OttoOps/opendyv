@@ -1,5 +1,5 @@
 [package]
-name = "mydive-platform"
+name = "opendyv-platform"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 bytes.workspace = true
 cpal.workspace = true
 enigo.workspace = true
-mydive-protocol = { path = "../mydive-protocol" }
+opendyv-protocol = { path = "../opendyv-protocol" }
 openh264.workspace = true
 serde.workspace = true
 thiserror.workspace = true

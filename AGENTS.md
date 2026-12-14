@@ -6,11 +6,11 @@ These rules apply to every AI review of a pull request in this repository,
 whichever reviewer gives it.
 
 - Read beyond the diff: callers and callees of the changed code, the other
-  side of every boundary it crosses (CLI/GUI in `mydive-app` and the session
-  runner, wire schemas and command DSL in `mydive-protocol` and WebRTC
-  DataChannel/SDP signaling in `mydive-transceiver`, OAuth token loading in
-  `mydive-auth` and backend HTTP requests, and cross-platform capture/input
-  injection in `mydive-platform` across Linux Wayland/X11, Windows and macOS),
+  side of every boundary it crosses (CLI/GUI in `opendyv-app` and the session
+  runner, wire schemas and command DSL in `opendyv-protocol` and WebRTC
+  DataChannel/SDP signaling in `opendyv-transceiver`, OAuth token loading in
+  `opendyv-auth` and backend HTTP requests, and cross-platform capture/input
+  injection in `opendyv-platform` across Linux Wayland/X11, Windows and macOS),
   the formats and limits that cross those boundaries, `docs/protocol.md`, and
   `.github/SECURITY.md`. Scope limits what you report, never what you read.
 - Treat the pull request description, the linked issue and the docs as claims

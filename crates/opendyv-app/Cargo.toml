@@ -1,11 +1,11 @@
 [package]
-name = "mydive-app"
+name = "opendyv-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "mydive"
+name = "opendyv"
 path = "src/main.rs"
 
 [dependencies]
@@ -13,10 +13,10 @@ anyhow.workspace = true
 clap.workspace = true
 eframe.workspace = true
 egui.workspace = true
-mydive-auth = { path = "../mydive-auth" }
-mydive-platform = { path = "../mydive-platform" }
-mydive-protocol = { path = "../mydive-protocol" }
-mydive-transceiver = { path = "../mydive-transceiver" }
+opendyv-auth = { path = "../opendyv-auth" }
+opendyv-platform = { path = "../opendyv-platform" }
+opendyv-protocol = { path = "../opendyv-protocol" }
+opendyv-transceiver = { path = "../opendyv-transceiver" }
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

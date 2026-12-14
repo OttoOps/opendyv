@@ -17,7 +17,7 @@ pub enum TransceiverError {
     #[error("WebRTC error: {0}")]
     WebRtc(#[from] webrtc::Error),
     #[error("protocol error: {0}")]
-    Protocol(#[from] mydive_protocol::ProtocolError),
+    Protocol(#[from] opendyv_protocol::ProtocolError),
     #[error("network error: {0}")]
     Network(#[from] reqwest::Error),
     #[error("timed out waiting for {0}")]

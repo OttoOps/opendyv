@@ -4,8 +4,8 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 use tracing::info;
 
-use mydive_auth::Credentials;
-use mydive_protocol::{
+use opendyv_auth::Credentials;
+use opendyv_protocol::{
     ClientEvent, CommandExecutionResult, ReasoningEffort, ServerEvent, SkydiveAppBootstrap, StartupTiming,
 };
 
