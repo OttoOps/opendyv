@@ -128,13 +128,13 @@ release builds on Linux, Windows, and macOS. To change workflows, also install
 [actionlint](https://github.com/rhysd/actionlint).
 
 On Debian/Ubuntu Linux, install the native libraries required for Wayland, X11,
-PipeWire, ALSA, OpenH264/bindgen, and EGL:
+PipeWire, D-Bus, ALSA, OpenH264/bindgen, and EGL:
 
 ```sh
 sudo apt-get update
 sudo apt-get install -y \
-  pkg-config libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev \
-  libpipewire-0.3-dev libclang-dev libasound2-dev libxdo-dev \
+  pkg-config libdbus-1-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev \
+  libxrandr-dev libpipewire-0.3-dev libclang-dev libasound2-dev libxdo-dev \
   libegl1-mesa-dev libxkbcommon-dev libwayland-dev
 ```
 

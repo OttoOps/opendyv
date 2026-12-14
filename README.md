@@ -50,7 +50,7 @@ cargo run -- gui
 ### Linux (Wayland & X11)
 - **Display server auto-detection**: Detects `$XDG_SESSION_TYPE` / `$WAYLAND_DISPLAY` / `$DISPLAY`.
 - **Screen capture**: Uses `xcap` (XDG Desktop Portal + PipeWire on Wayland; XCB/XShm on X11).
-  - Build deps on Debian/Ubuntu: `sudo apt install pkg-config libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libpipewire-0.3-dev libclang-dev libasound2-dev libxdo-dev libegl1-mesa-dev`
+  - Build deps on Debian/Ubuntu: `sudo apt install pkg-config libdbus-1-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libxrandr-dev libpipewire-0.3-dev libclang-dev libasound2-dev libxdo-dev libegl1-mesa-dev libxkbcommon-dev libwayland-dev`
 - **Input injection**:
   - **X11**: Uses XTest directly via `enigo`.
   - **Wayland**: Auto-detects `ydotool` (backed by `/dev/uinput`). Start `ydotoold` with access to `/dev/uinput` for synthetic pointer/keyboard events on compositors that restrict Wayland input protocols.
