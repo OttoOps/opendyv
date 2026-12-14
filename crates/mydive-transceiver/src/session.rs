@@ -6,13 +6,12 @@ use tracing::info;
 
 use mydive_auth::Credentials;
 use mydive_protocol::{
-    ClientEvent, CommandExecutionResult, ReasoningEffort, ServerEvent, SkydiveAppBootstrap,
-    StartupTiming,
+    ClientEvent, CommandExecutionResult, ReasoningEffort, ServerEvent, SkydiveAppBootstrap, StartupTiming,
 };
 
+use crate::TransceiverError;
 use crate::peer::{PeerConfig, TransceiverPeer};
 use crate::signaling::SignalingClient;
-use crate::TransceiverError;
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -60,17 +59,12 @@ pub struct SkydiveSession {
 impl SkydiveSession {
     /// Connects to Skydive's WebRTC transceiver, exchanges SDP offer/answer, waits for the
     /// pre-negotiated DataChannel (id=0), and confirms `session.created`.
-    pub async fn connect(
-        creds: &Credentials,
-        config: SessionConfig,
-    ) -> Result<Self, TransceiverError> {
+    pub async fn connect(creds: &Credentials, config: SessionConfig) -> Result<Self, TransceiverError> {
         let mut peer_cfg = config.peer.clone();
         peer_cfg.enable_audio = config.enable_audio;
 
         let mut peer = TransceiverPeer::create(peer_cfg.clone()).await?;
-        let mut events = peer
-            .take_event_receiver()
-            .ok_or(TransceiverError::DataChannelClosed)?;
+        let mut events = peer.take_event_receiver().ok_or(TransceiverError::DataChannelClosed)?;
 
         let offer_sdp = peer.create_offer_sdp(peer_cfg.ice_gather_timeout).await?;
 
@@ -87,17 +81,13 @@ impl SkydiveSession {
             ..Default::default()
         };
 
-        let signaling = SignalingClient::new(
-            config.signaling_url.as_deref(),
-            config.preview_header,
-        )?;
+        let signaling = SignalingClient::new(config.signaling_url.as_deref(), config.preview_header)?;
         let offer_sent = Instant::now();
         let resp = signaling.exchange_offer(creds, bootstrap, offer_sdp).await?;
         let expected_id = resp.answer.session.id.clone();
 
         peer.apply_answer_sdp(resp.answer.transport.sdp).await?;
-        peer.wait_for_data_channel_open(peer_cfg.channel_open_timeout)
-            .await?;
+        peer.wait_for_data_channel_open(peer_cfg.channel_open_timeout).await?;
         let channel_opened = Instant::now();
         let offer_to_dc_ms = channel_opened.duration_since(offer_sent).as_millis() as u64;
 
@@ -157,22 +147,11 @@ impl SkydiveSession {
         batch_seq: Option<u64>,
         results: Vec<CommandExecutionResult>,
     ) -> Result<(), TransceiverError> {
-        self.peer
-            .send_event(&ClientEvent::ComputerCommandResults { batch_seq, results })
-            .await
+        self.peer.send_event(&ClientEvent::ComputerCommandResults { batch_seq, results }).await
     }
 
-    pub async fn send_nack(
-        &self,
-        batch_seq: Option<u64>,
-        reason: impl Into<String>,
-    ) -> Result<(), TransceiverError> {
-        self.peer
-            .send_event(&ClientEvent::ComputerInputNack {
-                batch_seq,
-                reason: reason.into(),
-            })
-            .await
+    pub async fn send_nack(&self, batch_seq: Option<u64>, reason: impl Into<String>) -> Result<(), TransceiverError> {
+        self.peer.send_event(&ClientEvent::ComputerInputNack { batch_seq, reason: reason.into() }).await
     }
 
     pub async fn clear_audio(&self) -> Result<(), TransceiverError> {
@@ -183,19 +162,11 @@ impl SkydiveSession {
         self.peer.send_event(event).await
     }
 
-    pub async fn push_video_frame(
-        &self,
-        annex_b: Bytes,
-        duration: Duration,
-    ) -> Result<(), TransceiverError> {
+    pub async fn push_video_frame(&self, annex_b: Bytes, duration: Duration) -> Result<(), TransceiverError> {
         self.peer.write_h264_frame(annex_b, duration).await
     }
 
-    pub async fn push_audio_frame(
-        &self,
-        opus_packet: Bytes,
-        duration: Duration,
-    ) -> Result<(), TransceiverError> {
+    pub async fn push_audio_frame(&self, opus_packet: Bytes, duration: Duration) -> Result<(), TransceiverError> {
         self.peer.write_opus_frame(opus_packet, duration).await
     }
 

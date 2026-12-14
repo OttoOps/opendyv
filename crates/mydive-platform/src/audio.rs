@@ -21,11 +21,7 @@ pub fn probe_audio_devices() -> Vec<AudioDeviceSummary> {
         for d in devs {
             if let Ok(name) = d.name() {
                 let is_default = default_in.as_deref() == Some(name.as_str());
-                out.push(AudioDeviceSummary {
-                    name,
-                    is_input: true,
-                    is_default,
-                });
+                out.push(AudioDeviceSummary { name, is_input: true, is_default });
             }
         }
     }
@@ -33,11 +29,7 @@ pub fn probe_audio_devices() -> Vec<AudioDeviceSummary> {
         for d in devs {
             if let Ok(name) = d.name() {
                 let is_default = default_out.as_deref() == Some(name.as_str());
-                out.push(AudioDeviceSummary {
-                    name,
-                    is_input: false,
-                    is_default,
-                });
+                out.push(AudioDeviceSummary { name, is_input: false, is_default });
             }
         }
     }

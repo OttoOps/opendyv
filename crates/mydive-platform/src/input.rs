@@ -6,9 +6,7 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Se
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use mydive_protocol::{
-    CommandBody, CommandExecutionResult, CommandKind, CommandTiming,
-};
+use mydive_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandTiming};
 
 use crate::display::DisplayInfo;
 use crate::overlay::OverlayState;
@@ -70,9 +68,7 @@ impl DesktopCommandExecutor {
         let backend = if config.dry_run {
             InputBackendKind::DryRun
         } else {
-            config
-                .force_backend
-                .unwrap_or_else(|| detect_input_backend(server))
+            config.force_backend.unwrap_or_else(|| detect_input_backend(server))
         };
 
         let enigo = if backend == InputBackendKind::Enigo {
@@ -87,12 +83,7 @@ impl DesktopCommandExecutor {
             None
         };
 
-        Ok(Self {
-            config,
-            backend,
-            enigo,
-            overlay,
-        })
+        Ok(Self { config, backend, enigo, overlay })
     }
 
     pub fn backend(&self) -> InputBackendKind {
@@ -192,32 +183,20 @@ impl DesktopCommandExecutor {
             return self.execute_ydotool(cmd);
         }
 
-        let enigo_mutex = self
-            .enigo
-            .as_ref()
-            .ok_or_else(|| PlatformError::Input("input backend unavailable".into()))?;
-        let mut enigo = enigo_mutex
-            .lock()
-            .map_err(|_| PlatformError::Input("input lock poisoned".into()))?;
+        let enigo_mutex =
+            self.enigo.as_ref().ok_or_else(|| PlatformError::Input("input backend unavailable".into()))?;
+        let mut enigo = enigo_mutex.lock().map_err(|_| PlatformError::Input("input lock poisoned".into()))?;
 
         match &cmd.kind {
             CommandKind::Move => {
                 let (x, y) = self.resolve_xy(cmd)?;
-                let coord = if cmd.relative == Some(true) {
-                    Coordinate::Rel
-                } else {
-                    Coordinate::Abs
-                };
-                enigo
-                    .move_mouse(x, y, coord)
-                    .map_err(|e| PlatformError::Input(e.to_string()))?;
+                let coord = if cmd.relative == Some(true) { Coordinate::Rel } else { Coordinate::Abs };
+                enigo.move_mouse(x, y, coord).map_err(|e| PlatformError::Input(e.to_string()))?;
             }
             CommandKind::Click => {
                 if cmd.x.is_some() && cmd.y.is_some() {
                     let (x, y) = self.resolve_xy(cmd)?;
-                    enigo
-                        .move_mouse(x, y, Coordinate::Abs)
-                        .map_err(|e| PlatformError::Input(e.to_string()))?;
+                    enigo.move_mouse(x, y, Coordinate::Abs).map_err(|e| PlatformError::Input(e.to_string()))?;
                 }
                 let btn = parse_mouse_button(cmd.button.as_deref());
                 let count = match cmd.action.as_deref() {
@@ -226,56 +205,38 @@ impl DesktopCommandExecutor {
                     _ => 1,
                 };
                 for _ in 0..count {
-                    enigo
-                        .button(btn, Direction::Click)
-                        .map_err(|e| PlatformError::Input(e.to_string()))?;
+                    enigo.button(btn, Direction::Click).map_err(|e| PlatformError::Input(e.to_string()))?;
                 }
             }
             CommandKind::Drag => {
                 let btn = parse_mouse_button(cmd.button.as_deref());
                 if let Some(from) = cmd.from {
                     let (fx, fy) = self.config.display.resolve_point(from.x, from.y, None);
-                    enigo
-                        .move_mouse(fx, fy, Coordinate::Abs)
-                        .map_err(|e| PlatformError::Input(e.to_string()))?;
+                    enigo.move_mouse(fx, fy, Coordinate::Abs).map_err(|e| PlatformError::Input(e.to_string()))?;
                 }
-                enigo
-                    .button(btn, Direction::Press)
-                    .map_err(|e| PlatformError::Input(e.to_string()))?;
+                enigo.button(btn, Direction::Press).map_err(|e| PlatformError::Input(e.to_string()))?;
                 if let Some(to) = cmd.to {
                     let (tx, ty) = self.config.display.resolve_point(to.x, to.y, None);
-                    enigo
-                        .move_mouse(tx, ty, Coordinate::Abs)
-                        .map_err(|e| PlatformError::Input(e.to_string()))?;
+                    enigo.move_mouse(tx, ty, Coordinate::Abs).map_err(|e| PlatformError::Input(e.to_string()))?;
                 } else if cmd.x.is_some() && cmd.y.is_some() {
                     let (tx, ty) = self.resolve_xy(cmd)?;
-                    enigo
-                        .move_mouse(tx, ty, Coordinate::Abs)
-                        .map_err(|e| PlatformError::Input(e.to_string()))?;
+                    enigo.move_mouse(tx, ty, Coordinate::Abs).map_err(|e| PlatformError::Input(e.to_string()))?;
                 }
-                enigo
-                    .button(btn, Direction::Release)
-                    .map_err(|e| PlatformError::Input(e.to_string()))?;
+                enigo.button(btn, Direction::Release).map_err(|e| PlatformError::Input(e.to_string()))?;
             }
             CommandKind::Scroll => {
                 let dy = cmd.dy.unwrap_or(0.0).round() as i32;
                 let dx = cmd.dx.unwrap_or(0.0).round() as i32;
                 if dy != 0 {
-                    enigo
-                        .scroll(dy, Axis::Vertical)
-                        .map_err(|e| PlatformError::Input(e.to_string()))?;
+                    enigo.scroll(dy, Axis::Vertical).map_err(|e| PlatformError::Input(e.to_string()))?;
                 }
                 if dx != 0 {
-                    enigo
-                        .scroll(dx, Axis::Horizontal)
-                        .map_err(|e| PlatformError::Input(e.to_string()))?;
+                    enigo.scroll(dx, Axis::Horizontal).map_err(|e| PlatformError::Input(e.to_string()))?;
                 }
             }
             CommandKind::Text => {
                 let text = cmd.text.as_deref().unwrap_or("");
-                enigo
-                    .text(text)
-                    .map_err(|e| PlatformError::Input(e.to_string()))?;
+                enigo.text(text).map_err(|e| PlatformError::Input(e.to_string()))?;
             }
             CommandKind::Press => {
                 let key_name = cmd
@@ -284,9 +245,7 @@ impl DesktopCommandExecutor {
                     .or(cmd.character.as_deref())
                     .ok_or_else(|| PlatformError::Input("missing key in press command".into()))?;
                 let key = parse_key(key_name)?;
-                enigo
-                    .key(key, Direction::Click)
-                    .map_err(|e| PlatformError::Input(e.to_string()))?;
+                enigo.key(key, Direction::Click).map_err(|e| PlatformError::Input(e.to_string()))?;
             }
             CommandKind::Hold => {
                 if let Some(btn_name) = cmd.button.as_deref() {
@@ -295,9 +254,7 @@ impl DesktopCommandExecutor {
                         .map_err(|e| PlatformError::Input(e.to_string()))?;
                 } else if let Some(key_name) = cmd.key.as_deref() {
                     let key = parse_key(key_name)?;
-                    enigo
-                        .key(key, Direction::Press)
-                        .map_err(|e| PlatformError::Input(e.to_string()))?;
+                    enigo.key(key, Direction::Press).map_err(|e| PlatformError::Input(e.to_string()))?;
                 }
             }
             CommandKind::Release => {
@@ -315,21 +272,14 @@ impl DesktopCommandExecutor {
                     .as_deref()
                     .or(cmd.key.as_deref())
                     .ok_or_else(|| PlatformError::Input("missing hotkey sequence".into()))?;
-                let parts: Vec<Key> = seq
-                    .split('+')
-                    .map(|p| parse_key(p.trim()))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let parts: Vec<Key> = seq.split('+').map(|p| parse_key(p.trim())).collect::<Result<Vec<_>, _>>()?;
                 if parts.is_empty() {
                     return Err(PlatformError::Input("empty hotkey".into()));
                 }
                 for k in &parts[..parts.len() - 1] {
-                    enigo
-                        .key(*k, Direction::Press)
-                        .map_err(|e| PlatformError::Input(e.to_string()))?;
+                    enigo.key(*k, Direction::Press).map_err(|e| PlatformError::Input(e.to_string()))?;
                 }
-                enigo
-                    .key(*parts.last().unwrap(), Direction::Click)
-                    .map_err(|e| PlatformError::Input(e.to_string()))?;
+                enigo.key(*parts.last().unwrap(), Direction::Click).map_err(|e| PlatformError::Input(e.to_string()))?;
                 for k in parts[..parts.len() - 1].iter().rev() {
                     let _ = enigo.key(*k, Direction::Release);
                 }
@@ -368,12 +318,7 @@ impl DesktopCommandExecutor {
             CommandKind::Scroll => {
                 let dy = cmd.dy.unwrap_or(0.0).round() as i32;
                 let dx = cmd.dx.unwrap_or(0.0).round() as i32;
-                args.extend([
-                    "mousemove".into(),
-                    "--wheel".into(),
-                    dx.to_string(),
-                    dy.to_string(),
-                ]);
+                args.extend(["mousemove".into(), "--wheel".into(), dx.to_string(), dy.to_string()]);
             }
             _ => {
                 warn!("ydotool fallback does not yet map {:?}", cmd.kind);
@@ -386,12 +331,8 @@ impl DesktopCommandExecutor {
     }
 
     fn resolve_xy(&self, cmd: &CommandBody) -> Result<(i32, i32), PlatformError> {
-        let x = cmd
-            .x
-            .ok_or_else(|| PlatformError::Input("missing x coordinate".into()))?;
-        let y = cmd
-            .y
-            .ok_or_else(|| PlatformError::Input("missing y coordinate".into()))?;
+        let x = cmd.x.ok_or_else(|| PlatformError::Input("missing x coordinate".into()))?;
+        let y = cmd.y.ok_or_else(|| PlatformError::Input("missing y coordinate".into()))?;
         if cmd.relative == Some(true) {
             return Ok((x.round() as i32, y.round() as i32));
         }
@@ -405,9 +346,7 @@ fn run_ydotool(args: &[&str]) -> Result<(), PlatformError> {
         .status()
         .map_err(|e| PlatformError::Input(format!("failed to invoke ydotool: {e}")))?;
     if !status.success() {
-        return Err(PlatformError::Input(format!(
-            "ydotool exited with status {status}"
-        )));
+        return Err(PlatformError::Input(format!("ydotool exited with status {status}")));
     }
     Ok(())
 }
@@ -464,9 +403,7 @@ fn parse_key(name: &str) -> Result<Key, PlatformError> {
         "f12" => Key::F12,
         s if s.chars().count() == 1 => Key::Unicode(s.chars().next().unwrap()),
         other => {
-            return Err(PlatformError::Input(format!(
-                "Unsupported Skydive key: {other}"
-            )));
+            return Err(PlatformError::Input(format!("Unsupported Skydive key: {other}")));
         }
     };
     Ok(key)

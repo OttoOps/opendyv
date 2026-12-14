@@ -63,10 +63,7 @@ pub struct OfferTransport {
 
 impl OfferTransport {
     pub fn offer(sdp: impl Into<String>) -> Self {
-        Self {
-            kind: "webrtc".to_string(),
-            sdp: sdp.into(),
-        }
+        Self { kind: "webrtc".to_string(), sdp: sdp.into() }
     }
 }
 

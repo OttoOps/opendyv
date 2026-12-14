@@ -17,10 +17,8 @@ struct MyDiveGui {
 impl MyDiveGui {
     fn new(signaling_url: Option<String>, dry_run: bool) -> Self {
         let diag = collect_diagnostics();
-        let status = format!(
-            "Ready • {}/{} • {:?} • {:?}",
-            diag.os, diag.arch, diag.display_server, diag.input_backend
-        );
+        let status =
+            format!("Ready • {}/{} • {:?} • {:?}", diag.os, diag.arch, diag.display_server, diag.input_backend);
         Self {
             prompt: String::new(),
             status,
@@ -29,8 +27,7 @@ impl MyDiveGui {
             overlay: Arc::new(OverlayState::new()),
             log: vec![
                 "mydive floating launcher initialized.".into(),
-                "Use `mydive run \"<prompt>\"` for full live WebRTC streaming or submit a prompt below."
-                    .into(),
+                "Use `mydive run \"<prompt>\"` for full live WebRTC streaming or submit a prompt below.".into(),
             ],
         }
     }
@@ -47,24 +44,13 @@ impl eframe::App for MyDiveGui {
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 30, 235))
                     .corner_radius(egui::CornerRadius::same(16))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgba_unmultiplied(120, 180, 255, 90),
-                    ))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(120, 180, 255, 90)))
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading(
-                        egui::RichText::new("mydive")
-                            .color(egui::Color32::from_rgb(125, 211, 252))
-                            .strong(),
-                    );
-                    ui.label(
-                        egui::RichText::new(&self.status)
-                            .small()
-                            .color(egui::Color32::LIGHT_GRAY),
-                    );
+                    ui.heading(egui::RichText::new("mydive").color(egui::Color32::from_rgb(125, 211, 252)).strong());
+                    ui.label(egui::RichText::new(&self.status).small().color(egui::Color32::LIGHT_GRAY));
                 });
 
                 ui.add_space(8.0);
@@ -121,10 +107,6 @@ pub fn launch_gui(signaling_url: Option<String>, dry_run: bool) -> Result<()> {
             .with_title("mydive — Skydive Launcher"),
         ..Default::default()
     };
-    eframe::run_native(
-        "mydive",
-        options,
-        Box::new(move |_cc| Ok(Box::new(MyDiveGui::new(signaling_url, dry_run)))),
-    )
-    .map_err(|e| anyhow::anyhow!("failed to start GUI: {e}"))
+    eframe::run_native("mydive", options, Box::new(move |_cc| Ok(Box::new(MyDiveGui::new(signaling_url, dry_run)))))
+        .map_err(|e| anyhow::anyhow!("failed to start GUI: {e}"))
 }

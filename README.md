@@ -2,6 +2,9 @@
 
 # mydive
 
+[![CI](https://github.com/OttoOps/mydive/actions/workflows/ci.yml/badge.svg)](https://github.com/OttoOps/mydive/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 Cross-platform native **Rust** client for **OpenAI Skydive** targeting **Linux (Wayland + X11)**, **Windows**, and **macOS**.
 
 Built by reverse-engineering the macOS-exclusive `Skydive.app` (`com.openai.sky.dive`) wire protocol with [REA](https://github.com/morluto/rea). See [docs/protocol.md](docs/protocol.md) for the complete extracted protocol specification.
@@ -58,3 +61,14 @@ cargo run -- gui
 
 ### macOS
 - Grant **Screen Recording** and **Accessibility** permissions to your terminal or `mydive` binary in **System Settings → Privacy & Security**.
+
+## Contributing
+
+Every commit carries a DCO signoff (`git commit -s`), and pull requests merge
+with rebase. The [contribution guide](.github/CONTRIBUTING.md) has the rest.
+Report vulnerabilities privately through the [security policy](.github/SECURITY.md).
+Participation follows the [Code of Conduct](.github/CODE_OF_CONDUCT.md).
+
+## License
+
+Apache License 2.0, see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).

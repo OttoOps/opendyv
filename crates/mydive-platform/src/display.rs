@@ -19,7 +19,7 @@ impl DisplayInfo {
     /// Maps a Skydive coordinate into absolute desktop pixel coordinates.
     /// Supports both normalized `[0.0, 1.0]` coordinates and logical pixel coordinates.
     pub fn resolve_point(&self, raw_x: f64, raw_y: f64, normalized_hint: Option<bool>) -> (i32, i32) {
-        let is_norm = normalized_hint.unwrap_or(raw_x >= 0.0 && raw_x <= 1.0 && raw_y >= 0.0 && raw_y <= 1.0);
+        let is_norm = normalized_hint.unwrap_or((0.0..=1.0).contains(&raw_x) && (0.0..=1.0).contains(&raw_y));
         let (dx, dy) = if is_norm {
             (
                 (raw_x.clamp(0.0, 1.0) * self.width as f64).round() as i32,
@@ -47,16 +47,7 @@ pub fn list_displays() -> Result<Vec<DisplayInfo>, PlatformError> {
         let height = m.height().unwrap_or(0);
         let scale_factor = m.scale_factor().unwrap_or(1.0);
         let is_primary = m.is_primary().unwrap_or(idx == 0);
-        out.push(DisplayInfo {
-            id,
-            name,
-            x,
-            y,
-            width,
-            height,
-            scale_factor,
-            is_primary,
-        });
+        out.push(DisplayInfo { id, name, x, y, width, height, scale_factor, is_primary });
     }
     Ok(out)
 }

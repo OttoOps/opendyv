@@ -11,7 +11,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "Apache-2.0"
 description = "Cross-platform Rust client for OpenAI Skydive (Linux Wayland/X11, Windows, macOS)"
 repository = "https://github.com/OttoOps/mydive"
 
@@ -37,3 +37,15 @@ enigo = "0.3"
 cpal = "0.15"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 egui = "0.31"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = false
+
+[profile.dist]
+inherits = "release"
+strip = true
+lto = "thin"
+codegen-units = 4

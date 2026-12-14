@@ -1,0 +1,23 @@
+[workspace]
+git_only = true
+git_tag_enable = false
+git_release_enable = false
+release_always = false
+semver_check = false
+features_always_increment_minor = true
+pr_labels = ["release"]
+version_group = "mydive"
+changelog_update = false
+
+[[package]]
+name = "mydive-app"
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+changelog_include = [
+  "mydive-protocol",
+  "mydive-auth",
+  "mydive-transceiver",
+  "mydive-platform",
+]

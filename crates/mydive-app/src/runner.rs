@@ -8,8 +8,7 @@ use tracing::{error, info, warn};
 
 use mydive_auth::resolve_credentials;
 use mydive_platform::{
-    DesktopCommandExecutor, DisplayInfo, ExecutorConfig, H264ScreenCapturer, OverlayState,
-    primary_display,
+    DesktopCommandExecutor, DisplayInfo, ExecutorConfig, H264ScreenCapturer, OverlayState, primary_display,
 };
 use mydive_protocol::{CommandUpdateOp, ReasoningEffort, ServerEvent};
 use mydive_transceiver::{SessionConfig, SkydiveSession};
@@ -27,10 +26,7 @@ pub struct RunOptions {
 
 pub async fn run_session(opts: RunOptions) -> Result<()> {
     let creds = resolve_credentials().await?;
-    info!(
-        "Authenticated via {:?} (account_id={:?})",
-        creds.source, creds.account_id
-    );
+    info!("Authenticated via {:?} (account_id={:?})", creds.source, creds.account_id);
 
     let primary = primary_display().unwrap_or(DisplayInfo {
         id: 0,
@@ -43,14 +39,10 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
         is_primary: true,
     });
     let overlay = Arc::new(OverlayState::new());
-    let executor = Arc::new(DesktopCommandExecutor::new(
-        ExecutorConfig {
-            dry_run: opts.dry_run,
-            display: primary.clone(),
-            force_backend: None,
-        },
+    let executor = DesktopCommandExecutor::new(
+        ExecutorConfig { dry_run: opts.dry_run, display: primary.clone(), force_backend: None },
         Arc::clone(&overlay),
-    )?);
+    )?;
 
     info!(
         "Platform monitor={} ({}x{}), input backend={:?}",

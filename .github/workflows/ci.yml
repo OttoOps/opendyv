@@ -1,0 +1,145 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Does the change touch the build or the tests
+        id: diff
+        env:
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+        run: |
+          if [ -z "$BASE" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          if python3 .github/scripts/is_release_bump.py "$BASE"; then
+            echo "code=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(git diff --name-only --no-renames "$BASE" HEAD)
+          code=false
+          while IFS= read -r path; do
+            case "$path" in
+              .github/workflows/ci.yml|.github/scripts/*.py) code=true ;;
+              docs/*|assets/*|.github/*|LICENSE|NOTICE|.coderabbit.yaml|.gitignore|.gitattributes|release-plz.toml) ;;
+              */*) code=true ;;
+              *.md) ;;
+              *) code=true ;;
+            esac
+          done <<< "$files"
+          printf '%s\n' "$files"
+          echo "code=$code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+  platform:
+    name: check (${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: mydive-linux-x86_64
+            bin: target/release/mydive
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: mydive-windows-x86_64.exe
+            bin: target/release/mydive.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: mydive-macos-arm64
+            bin: target/release/mydive
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux system libraries (Wayland, X11, PipeWire, ALSA, EGL)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxcb1-dev \
+            libxcb-shm0-dev \
+            libxcb-randr0-dev \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            libasound2-dev \
+            libxdo-dev \
+            libegl1-mesa-dev \
+            libxkbcommon-dev \
+            libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin mydive
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.bin }}
+          if-no-files-found: error
+          retention-days: 7
+
+  check:
+    name: check
+    needs: [changes, platform]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every platform passed, or the change needs none
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          PLATFORM: ${{ needs.platform.result }}
+        run: |
+          test "$CHANGES" = success
+          case "$CODE/$PLATFORM" in
+            true/success|false/skipped) ;;
+            *) exit 1 ;;
+          esac

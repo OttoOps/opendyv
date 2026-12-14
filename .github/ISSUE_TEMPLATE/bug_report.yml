@@ -1,0 +1,84 @@
+name: Bug report
+description: Report unexpected behavior with a reproducible example.
+labels: [bug, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report suspected vulnerabilities through
+        [private vulnerability reporting](https://github.com/OttoOps/mydive/security/advisories/new),
+        not this public form. See the [security policy](https://github.com/OttoOps/mydive/security/policy).
+
+        Search existing issues first. Remove OAuth tokens, JWTs,
+        machine-specific absolute paths, and personal data from logs and
+        screenshots before posting them.
+        Participation follows the [Code of Conduct](https://github.com/OttoOps/mydive/blob/main/.github/CODE_OF_CONDUCT.md).
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Which release tag or commit are you running? `mydive --version` prints the version.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include your OS, display server (Linux Wayland/X11, Windows, macOS), monitor setup, and the output of `mydive doctor` (with any personal or machine paths redacted).
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest CLI command, DSL snippet, or protocol payload that reproduces the problem. Use made-up tokens and content.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead? Include the error text, HTTP status, or exit code.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Run with `RUST_LOG=debug` if helpful. Remove OAuth tokens, account IDs, absolute paths that identify your machine, and any private content.
+      render: text
+  - type: markdown
+    attributes:
+      value: |
+        ### Flow metadata (optional)
+        These optional fields match the canonical `## Flow` block (`Parent`, `Blocked by`, `Track`, `Priority`, `Touches`) parsed into the dependency graph. Leave any field blank if it does not apply.
+  - type: input
+    id: flow_parent
+    attributes:
+      label: Parent / Epic
+      description: Parent epic issue for `## Flow` (`Parent:`), such as `#10` or `owner/repo#10`.
+      placeholder: "#10"
+  - type: input
+    id: flow_blocked_by
+    attributes:
+      label: Blocked by
+      description: Issues that must land first for `## Flow` (`Blocked by:`), comma-separated.
+      placeholder: "#11, owner/repo#12"
+  - type: input
+    id: flow_track
+    attributes:
+      label: Track
+      description: Flow swimlane slug for `## Flow` (`Track:`).
+      placeholder: "platform-wayland"
+  - type: input
+    id: flow_touches
+    attributes:
+      label: Affected files
+      description: Repo-relative paths this fix is likely to touch for `## Flow` (`Touches:`), comma-separated.
+      placeholder: "crates/mydive-platform/src/input.rs, crates/mydive-app/src/runner.rs"

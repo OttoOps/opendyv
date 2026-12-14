@@ -8,9 +8,7 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 use mydive_auth::{BackendClient, resolve_credentials, start_codex_login};
-use mydive_platform::{
-    DesktopCommandExecutor, ExecutorConfig, OverlayState, collect_diagnostics, primary_display,
-};
+use mydive_platform::{DesktopCommandExecutor, ExecutorConfig, OverlayState, collect_diagnostics, primary_display};
 use mydive_protocol::{ReasoningEffort, parse_dsl_line};
 
 use crate::runner::{RunOptions, run_session};
@@ -103,16 +101,7 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Probe => cmd_probe().await?,
-        Commands::Run {
-            prompt,
-            signaling_url,
-            model,
-            reasoning,
-            fps,
-            max_width,
-            dry_run,
-            no_video,
-        } => {
+        Commands::Run { prompt, signaling_url, model, reasoning, fps, max_width, dry_run, no_video } => {
             let effort = parse_reasoning(&reasoning);
             run_session(RunOptions {
                 initial_prompt: prompt,
@@ -126,10 +115,7 @@ async fn main() -> Result<()> {
             })
             .await?;
         }
-        Commands::Gui {
-            signaling_url,
-            dry_run,
-        } => {
+        Commands::Gui { signaling_url, dry_run } => {
             gui::launch_gui(signaling_url, dry_run)?;
         }
         Commands::Exec { command, dry_run } => {
@@ -145,14 +131,7 @@ async fn main() -> Result<()> {
                 is_primary: true,
             });
             let overlay = Arc::new(OverlayState::new());
-            let exec = DesktopCommandExecutor::new(
-                ExecutorConfig {
-                    dry_run,
-                    display,
-                    force_backend: None,
-                },
-                overlay,
-            )?;
+            let exec = DesktopCommandExecutor::new(ExecutorConfig { dry_run, display, force_backend: None }, overlay)?;
             let result = exec.execute("local-exec", &parsed).await;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
@@ -207,10 +186,7 @@ async fn cmd_auth_status() -> Result<()> {
         Ok(creds) => {
             println!("Signed in to ChatGPT/Codex");
             println!("  Source     : {:?}", creds.source);
-            println!(
-                "  Account ID : {}",
-                creds.account_id.as_deref().unwrap_or("(none)")
-            );
+            println!("  Account ID : {}", creds.account_id.as_deref().unwrap_or("(none)"));
         }
         Err(err) => {
             println!("Not signed in: {err}");
@@ -235,10 +211,7 @@ async fn cmd_probe() -> Result<()> {
     }
     match client.fetch_usage(&creds).await {
         Ok(usage) => {
-            println!(
-                "wham/usage OK (plan={:?}, rate_limit_reached={:?})",
-                usage.plan_type, usage.rate_limit_reached
-            );
+            println!("wham/usage OK (plan={:?}, rate_limit_reached={:?})", usage.plan_type, usage.rate_limit_reached);
         }
         Err(err) => {
             println!("wham/usage error: {err}");

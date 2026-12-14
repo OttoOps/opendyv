@@ -42,18 +42,12 @@ impl H264ScreenCapturer {
         let src_w = monitor.width().unwrap_or(1280).max(16);
         let src_h = monitor.height().unwrap_or(720).max(16);
 
-        let scale = if src_w > max_width && max_width >= 64 {
-            max_width as f64 / src_w as f64
-        } else {
-            1.0
-        };
+        let scale = if src_w > max_width && max_width >= 64 { max_width as f64 / src_w as f64 } else { 1.0 };
         // H.264 YUV420 requires even dimensions.
         let target_width = (((src_w as f64 * scale).round() as usize) & !1).max(16);
         let target_height = (((src_h as f64 * scale).round() as usize) & !1).max(16);
 
-        let cfg = EncoderConfig::new()
-            .max_frame_rate(fps.max(1) as f32)
-            .enable_skip_frame(false);
+        let cfg = EncoderConfig::new().max_frame_rate(fps.max(1) as f32).enable_skip_frame(false);
         let encoder = Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg)
             .map_err(|e| PlatformError::Encode(e.to_string()))?;
 
@@ -74,10 +68,7 @@ impl H264ScreenCapturer {
 
     pub fn capture_and_encode(&mut self) -> Result<EncodedVideoFrame, PlatformError> {
         let captured_at = Instant::now();
-        let img = self
-            .monitor
-            .capture_image()
-            .map_err(|e| PlatformError::Capture(e.to_string()))?;
+        let img = self.monitor.capture_image().map_err(|e| PlatformError::Capture(e.to_string()))?;
         let src_w = img.width() as usize;
         let src_h = img.height() as usize;
         let raw = img.into_raw();
@@ -88,25 +79,17 @@ impl H264ScreenCapturer {
             downscale_rgba_nearest(&raw, src_w, src_h, self.target_width, self.target_height)
         };
 
-        let yuv = YUVBuffer::from_rgb_source(RgbaSliceU8::new(
-            &rgba,
-            (self.target_width, self.target_height),
-        ));
+        let yuv = YUVBuffer::from_rgb_source(RgbaSliceU8::new(&rgba, (self.target_width, self.target_height)));
 
-        let force_keyframe = self.frame_index % self.keyframe_interval == 0;
+        let force_keyframe = self.frame_index.is_multiple_of(self.keyframe_interval);
         if force_keyframe {
             self.encoder.force_intra_frame();
         }
-        let bitstream = self
-            .encoder
-            .encode(&yuv)
-            .map_err(|e| PlatformError::Encode(e.to_string()))?;
+        let bitstream = self.encoder.encode(&yuv).map_err(|e| PlatformError::Encode(e.to_string()))?;
 
         let bytes = bitstream.to_vec();
-        let is_keyframe = matches!(
-            bitstream.frame_type(),
-            openh264::encoder::FrameType::IDR | openh264::encoder::FrameType::I
-        );
+        let is_keyframe =
+            matches!(bitstream.frame_type(), openh264::encoder::FrameType::IDR | openh264::encoder::FrameType::I);
         self.frame_index += 1;
 
         Ok(EncodedVideoFrame {
@@ -120,13 +103,7 @@ impl H264ScreenCapturer {
     }
 }
 
-fn downscale_rgba_nearest(
-    src: &[u8],
-    src_w: usize,
-    src_h: usize,
-    dst_w: usize,
-    dst_h: usize,
-) -> Vec<u8> {
+fn downscale_rgba_nearest(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
     let mut dst = vec![0u8; dst_w * dst_h * 4];
     for y in 0..dst_h {
         let sy = (y * src_h) / dst_h;

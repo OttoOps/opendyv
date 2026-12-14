@@ -1,0 +1,236 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**
+      - .github/scripts/is_release_bump.py
+      - .github/scripts/changelog_notes.py
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  version:
+    name: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.scope.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Read the Cargo.toml workspace version
+        id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: The tag matches the Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::tag $TAG does not match the Cargo.toml version $VERSION (expected v$VERSION)"
+            exit 1
+          fi
+      - name: Skip the build matrix on pure release version bumps
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          build=true
+          if [ "$EVENT" = "pull_request" ] && [ -n "$BASE" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+            if python3 .github/scripts/is_release_bump.py "$BASE"; then
+              build=false
+            fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: [version]
+    if: needs.version.outputs.build == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+      ARCHIVE: mydive-${{ needs.version.outputs.version }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux system libraries (Wayland, X11, PipeWire, ALSA, EGL)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxcb1-dev \
+            libxcb-shm0-dev \
+            libxcb-randr0-dev \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            libasound2-dev \
+            libxdo-dev \
+            libegl1-mesa-dev \
+            libxkbcommon-dev \
+            libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - run: cargo build --profile dist --locked --target "$TARGET" --bin mydive
+
+      - name: Locate the binary
+        run: |
+          case "$TARGET" in
+            *-windows-*) echo "BIN=target/$TARGET/dist/mydive.exe" >> "$GITHUB_ENV" ;;
+            *) echo "BIN=target/$TARGET/dist/mydive" >> "$GITHUB_ENV" ;;
+          esac
+
+      - name: The binary runs and reports the version
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: test "$("$BIN" --version)" = "mydive $VERSION"
+
+      - name: The cross-built binary is x86_64
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: test "$(lipo -archs "$BIN")" = x86_64
+
+      - name: Package
+        env:
+          COPYFILE_DISABLE: "1"
+        run: |
+          mkdir -p "dist/$ARCHIVE"
+          cp "$BIN" README.md LICENSE NOTICE "dist/$ARCHIVE/"
+          cd dist
+          case "$TARGET" in
+            *-windows-*) 7z a -tzip "$ARCHIVE.zip" "$ARCHIVE" ;;
+            *) tar -czf "$ARCHIVE.tar.gz" "$ARCHIVE" ;;
+          esac
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: dist/${{ env.ARCHIVE }}.*
+          if-no-files-found: error
+
+  checksums:
+    name: checksums
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mydive-*
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          archives=(mydive-*.tar.gz mydive-*.zip)
+          sha256sum "${archives[@]}" > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
+  attest:
+    name: attest
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [checksums]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: SHA256SUMS
+          path: dist
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+  publish:
+    name: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, attest]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mydive-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: SHA256SUMS
+          path: dist
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          notes="$RUNNER_TEMP/release-notes.md"
+          if python3 .github/scripts/changelog_notes.py CHANGELOG.md "$VERSION" > "$notes"; then
+            gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" \
+              --notes-file "$notes" dist/*
+          else
+            echo "::warning::no CHANGELOG.md entry for $VERSION; falling back to GitHub generated notes"
+            gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" \
+              --generate-notes dist/*
+          fi

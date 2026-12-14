@@ -4,8 +4,8 @@ use url::Url;
 
 use mydive_auth::{Credentials, backend::skydive_user_agent};
 use mydive_protocol::{
-    AnswerResponse, DEFAULT_SIGNALING_URL, MAX_BOOTSTRAP_BYTES, MAX_OFFER_BYTES, OfferRequest,
-    OfferTransport, ProtocolError, SkydiveAppBootstrap,
+    AnswerResponse, DEFAULT_SIGNALING_URL, MAX_BOOTSTRAP_BYTES, MAX_OFFER_BYTES, OfferRequest, OfferTransport,
+    ProtocolError, SkydiveAppBootstrap,
 };
 
 use crate::TransceiverError;
@@ -29,9 +29,7 @@ pub fn normalize_signaling_url(raw: &str) -> Result<Url, TransceiverError> {
     let parsed = Url::parse(&rewritten).map_err(|e| TransceiverError::InvalidUrl(e.to_string()))?;
     match parsed.scheme() {
         "https" | "http" => Ok(parsed),
-        other => Err(TransceiverError::InvalidUrl(format!(
-            "unsupported scheme: {other}"
-        ))),
+        other => Err(TransceiverError::InvalidUrl(format!("unsupported scheme: {other}"))),
     }
 }
 
@@ -46,15 +44,8 @@ impl SignalingClient {
     pub fn new(endpoint: Option<&str>, preview_header: Option<String>) -> Result<Self, TransceiverError> {
         let endpoint = normalize_signaling_url(endpoint.unwrap_or(DEFAULT_SIGNALING_URL))?;
         // Mirror `SignalingRedirectRejector` in SkydiveTransceiver: never follow redirects with auth headers.
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        Ok(Self {
-            http,
-            endpoint,
-            preview_header,
-            user_agent: skydive_user_agent(),
-        })
+        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+        Ok(Self { http, endpoint, preview_header, user_agent: skydive_user_agent() })
     }
 
     pub fn endpoint(&self) -> &Url {
@@ -70,22 +61,13 @@ impl SignalingClient {
     ) -> Result<SignalingResponse, TransceiverError> {
         let session_bytes = serde_json::to_vec(&bootstrap).map_err(ProtocolError::from)?;
         if session_bytes.len() > MAX_BOOTSTRAP_BYTES {
-            return Err(ProtocolError::OfferTooLarge {
-                size: session_bytes.len(),
-            }
-            .into());
+            return Err(ProtocolError::OfferTooLarge { size: session_bytes.len() }.into());
         }
 
-        let body = OfferRequest {
-            session: bootstrap,
-            transport: OfferTransport::offer(sdp_offer),
-        };
+        let body = OfferRequest { session: bootstrap, transport: OfferTransport::offer(sdp_offer) };
         let payload = serde_json::to_vec(&body).map_err(ProtocolError::from)?;
         if payload.len() > MAX_OFFER_BYTES {
-            return Err(ProtocolError::OfferTooLarge {
-                size: payload.len(),
-            }
-            .into());
+            return Err(ProtocolError::OfferTooLarge { size: payload.len() }.into());
         }
 
         let mut headers = HeaderMap::new();
@@ -111,41 +93,23 @@ impl SignalingClient {
             headers.insert(HeaderName::from_static("x-skydive-preview"), val);
         }
 
-        debug!(
-            "Posting Skydive WebRTC offer ({} bytes) to {}",
-            payload.len(),
-            self.endpoint
-        );
+        debug!("Posting Skydive WebRTC offer ({} bytes) to {}", payload.len(), self.endpoint);
 
-        let resp = self
-            .http
-            .post(self.endpoint.clone())
-            .headers(headers)
-            .body(payload)
-            .send()
-            .await?;
+        let resp = self.http.post(self.endpoint.clone()).headers(headers).body(payload).send().await?;
 
         let status = resp.status();
-        let cache_expires_at = resp
-            .headers()
-            .get("openai-cache-expires-at")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
+        let cache_expires_at =
+            resp.headers().get("openai-cache-expires-at").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
         let text = resp.text().await?;
 
         if !status.is_success() {
-            return Err(TransceiverError::SignalingRejected {
-                status: status.as_u16(),
-                body: text,
-            });
+            return Err(TransceiverError::SignalingRejected { status: status.as_u16(), body: text });
         }
 
-        let answer: AnswerResponse = serde_json::from_str(&text)
-            .map_err(|e| TransceiverError::InvalidAnswer(format!("{e}: {text}")))?;
+        let answer: AnswerResponse =
+            serde_json::from_str(&text).map_err(|e| TransceiverError::InvalidAnswer(format!("{e}: {text}")))?;
         if answer.transport.sdp.trim().is_empty() {
-            return Err(TransceiverError::InvalidAnswer(
-                "empty SDP in WebRTC answer".into(),
-            ));
+            return Err(TransceiverError::InvalidAnswer("empty SDP in WebRTC answer".into()));
         }
 
         debug!(
@@ -155,10 +119,7 @@ impl SignalingClient {
             answer.transport.sdp
         );
 
-        Ok(SignalingResponse {
-            answer,
-            cache_expires_at,
-        })
+        Ok(SignalingResponse { answer, cache_expires_at })
     }
 }
 

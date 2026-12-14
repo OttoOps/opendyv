@@ -264,9 +264,7 @@ pub fn parse_dsl_line(line: &str) -> Result<CommandBody, ProtocolError> {
         return Err(ProtocolError::InvalidCommand("empty command line".into()));
     }
     if trimmed.contains('\n') || trimmed.contains('\r') {
-        return Err(ProtocolError::InvalidCommand(
-            "Invalid line break in a Skydive command.".into(),
-        ));
+        return Err(ProtocolError::InvalidCommand("Invalid line break in a Skydive command.".into()));
     }
 
     let (verb, rest) = match trimmed.split_once(char::is_whitespace) {
@@ -333,34 +331,26 @@ pub fn parse_dsl_line(line: &str) -> Result<CommandBody, ProtocolError> {
             Ok(cmd)
         }
         "sleep" => {
-            let ms: u64 = rest
-                .parse()
-                .map_err(|_| ProtocolError::InvalidCommand("Invalid sleep duration.".into()))?;
+            let ms: u64 = rest.parse().map_err(|_| ProtocolError::InvalidCommand("Invalid sleep duration.".into()))?;
             let mut cmd = CommandBody::empty(CommandKind::Sleep);
             cmd.ms = Some(ms);
             Ok(cmd)
         }
         "release" => {
             if !rest.is_empty() {
-                return Err(ProtocolError::InvalidCommand(
-                    "release takes no arguments and clears all holds.".into(),
-                ));
+                return Err(ProtocolError::InvalidCommand("release takes no arguments and clears all holds.".into()));
             }
             Ok(CommandBody::empty(CommandKind::Release))
         }
         "inspect" => {
             if !rest.is_empty() {
-                return Err(ProtocolError::InvalidCommand(
-                    "inspect takes no arguments.".into(),
-                ));
+                return Err(ProtocolError::InvalidCommand("inspect takes no arguments.".into()));
             }
             Ok(CommandBody::empty(CommandKind::Inspect))
         }
         "clear" | "annotations.clear" => {
             if !rest.is_empty() {
-                return Err(ProtocolError::InvalidCommand(
-                    "clear takes no arguments.".into(),
-                ));
+                return Err(ProtocolError::InvalidCommand("clear takes no arguments.".into()));
             }
             Ok(CommandBody::empty(CommandKind::ClearAnnotations))
         }
@@ -373,40 +363,33 @@ pub fn parse_dsl_line(line: &str) -> Result<CommandBody, ProtocolError> {
             }
             Ok(cmd)
         }
-        other => Err(ProtocolError::InvalidCommand(format!(
-            "Unsupported Skydive command: {other}"
-        ))),
+        other => Err(ProtocolError::InvalidCommand(format!("Unsupported Skydive command: {other}"))),
     }
 }
 
 fn parse_xy(s: &str) -> Result<(f64, f64), ProtocolError> {
-    let (xs, ys) = s
-        .split_once(',')
-        .ok_or_else(|| ProtocolError::InvalidCommand("Expected X,Y.".into()))?;
-    let x = xs
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| ProtocolError::InvalidCommand("Invalid Skydive point.".into()))?;
-    let y = ys
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| ProtocolError::InvalidCommand("Invalid Skydive point.".into()))?;
+    let (xs, ys) = s.split_once(',').ok_or_else(|| ProtocolError::InvalidCommand("Expected X,Y.".into()))?;
+    let x = xs.trim().parse::<f64>().map_err(|_| ProtocolError::InvalidCommand("Invalid Skydive point.".into()))?;
+    let y = ys.trim().parse::<f64>().map_err(|_| ProtocolError::InvalidCommand("Invalid Skydive point.".into()))?;
     Ok((x, y))
 }
 
 fn parse_scroll(arg: &str) -> Result<CommandBody, ProtocolError> {
     let mut cmd = CommandBody::empty(CommandKind::Scroll);
     if let Some((dy_s, dx_s)) = arg.split_once(',') {
-        cmd.dy = Some(dy_s.trim().parse::<f64>().map_err(|_| {
-            ProtocolError::InvalidCommand("Use scrollDY or scrollDY,DX with integer pixels.".into())
-        })?);
-        cmd.dx = Some(dx_s.trim().parse::<f64>().map_err(|_| {
-            ProtocolError::InvalidCommand("Use scrollDY or scrollDY,DX with integer pixels.".into())
-        })?);
+        cmd.dy =
+            Some(dy_s.trim().parse::<f64>().map_err(|_| {
+                ProtocolError::InvalidCommand("Use scrollDY or scrollDY,DX with integer pixels.".into())
+            })?);
+        cmd.dx =
+            Some(dx_s.trim().parse::<f64>().map_err(|_| {
+                ProtocolError::InvalidCommand("Use scrollDY or scrollDY,DX with integer pixels.".into())
+            })?);
     } else {
-        cmd.dy = Some(arg.trim().parse::<f64>().map_err(|_| {
-            ProtocolError::InvalidCommand("Use scrollDY or scrollDY,DX with integer pixels.".into())
-        })?);
+        cmd.dy =
+            Some(arg.trim().parse::<f64>().map_err(|_| {
+                ProtocolError::InvalidCommand("Use scrollDY or scrollDY,DX with integer pixels.".into())
+            })?);
         cmd.dx = Some(0.0);
     }
     Ok(cmd)

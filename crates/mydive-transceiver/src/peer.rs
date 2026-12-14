@@ -21,9 +21,7 @@ use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParam
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
-use mydive_protocol::{
-    ClientEvent, DATACHANNEL_ID, DATACHANNEL_LABEL, ServerEvent, VIDEO_TRACK_ID,
-};
+use mydive_protocol::{ClientEvent, DATACHANNEL_ID, DATACHANNEL_LABEL, ServerEvent, VIDEO_TRACK_ID};
 
 use crate::TransceiverError;
 
@@ -82,9 +80,7 @@ impl TransceiverPeer {
                     mime_type: MIME_TYPE_H264.to_owned(),
                     clock_rate: 90_000,
                     channels: 0,
-                    sdp_fmtp_line:
-                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
-                            .to_owned(),
+                    sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
                     rtcp_feedback: vec![],
                 },
                 payload_type: 102,
@@ -96,19 +92,13 @@ impl TransceiverPeer {
         let mut registry = Registry::new();
         registry = register_default_interceptors(registry, &mut m)?;
 
-        let api = APIBuilder::new()
-            .with_media_engine(m)
-            .with_interceptor_registry(registry)
-            .build();
+        let api = APIBuilder::new().with_media_engine(m).with_interceptor_registry(registry).build();
 
         let rtc_config = RTCConfiguration {
             ice_servers: if config.ice_servers.is_empty() {
                 vec![]
             } else {
-                vec![RTCIceServer {
-                    urls: config.ice_servers.clone(),
-                    ..Default::default()
-                }]
+                vec![RTCIceServer { urls: config.ice_servers.clone(), ..Default::default() }]
             },
             ..Default::default()
         };
@@ -121,16 +111,13 @@ impl TransceiverPeer {
                 mime_type: MIME_TYPE_H264.to_owned(),
                 clock_rate: 90_000,
                 channels: 0,
-                sdp_fmtp_line:
-                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
-                        .to_owned(),
+                sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
                 rtcp_feedback: vec![],
             },
             VIDEO_TRACK_ID.to_owned(),
             "skydive".to_owned(),
         ));
-        pc.add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
-            .await?;
+        pc.add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>).await?;
 
         // Local Opus 48 kHz stereo audio track (optional)
         let audio_track = if config.enable_audio {
@@ -145,8 +132,7 @@ impl TransceiverPeer {
                 "audio".to_owned(),
                 "skydive".to_owned(),
             ));
-            pc.add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
-                .await?;
+            pc.add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>).await?;
             Some(track)
         } else {
             None
@@ -154,11 +140,8 @@ impl TransceiverPeer {
 
         // Pre-negotiated DataChannel matching `SkydiveTransceiver.LocalPeer`:
         // setIsNegotiated: true, setChannelId: 0, label: ""
-        let dc_init = RTCDataChannelInit {
-            ordered: Some(true),
-            negotiated: Some(DATACHANNEL_ID),
-            ..Default::default()
-        };
+        let dc_init =
+            RTCDataChannelInit { ordered: Some(true), negotiated: Some(DATACHANNEL_ID), ..Default::default() };
         let dc = pc.create_data_channel(DATACHANNEL_LABEL, Some(dc_init)).await?;
 
         let dc_open = Arc::new(Notify::new());
@@ -195,14 +178,7 @@ impl TransceiverPeer {
             Box::pin(async {})
         }));
 
-        Ok(Self {
-            pc,
-            dc,
-            video_track,
-            audio_track,
-            dc_open,
-            inbound_events: Some(rx),
-        })
+        Ok(Self { pc, dc, video_track, audio_track, dc_open, inbound_events: Some(rx) })
     }
 
     /// Creates a local SDP offer and waits for ICE gathering (up to `gather_timeout`).
@@ -242,42 +218,22 @@ impl TransceiverPeer {
 
     pub async fn send_event(&self, event: &ClientEvent) -> Result<(), TransceiverError> {
         let bytes = event.to_wire_bytes()?;
-        let text = String::from_utf8(bytes)
-            .map_err(|e| TransceiverError::InvalidAnswer(format!("non-UTF-8 JSON: {e}")))?;
+        let text =
+            String::from_utf8(bytes).map_err(|e| TransceiverError::InvalidAnswer(format!("non-UTF-8 JSON: {e}")))?;
         self.dc.send_text(text).await?;
         Ok(())
     }
 
     /// Pushes one H.264 Annex-B encoded desktop frame onto the `"screen"` WebRTC video track.
-    pub async fn write_h264_frame(
-        &self,
-        annex_b: Bytes,
-        duration: Duration,
-    ) -> Result<(), TransceiverError> {
-        self.video_track
-            .write_sample(&Sample {
-                data: annex_b,
-                duration,
-                ..Default::default()
-            })
-            .await?;
+    pub async fn write_h264_frame(&self, annex_b: Bytes, duration: Duration) -> Result<(), TransceiverError> {
+        self.video_track.write_sample(&Sample { data: annex_b, duration, ..Default::default() }).await?;
         Ok(())
     }
 
     /// Pushes one Opus-encoded audio packet onto the outbound audio track.
-    pub async fn write_opus_frame(
-        &self,
-        opus_packet: Bytes,
-        duration: Duration,
-    ) -> Result<(), TransceiverError> {
+    pub async fn write_opus_frame(&self, opus_packet: Bytes, duration: Duration) -> Result<(), TransceiverError> {
         if let Some(track) = &self.audio_track {
-            track
-                .write_sample(&Sample {
-                    data: opus_packet,
-                    duration,
-                    ..Default::default()
-                })
-                .await?;
+            track.write_sample(&Sample { data: opus_packet, duration, ..Default::default() }).await?;
         }
         Ok(())
     }

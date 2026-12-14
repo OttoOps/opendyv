@@ -3,8 +3,8 @@ use uuid::Uuid;
 
 use crate::commands::CommandBody;
 use crate::memory::{
-    HistoryAttachmentChunk, HistoryAttachmentRequest, HistoryAttachmentUnavailable,
-    HistoryPageRequest, TaskStateMutation, TaskStateMutationChunk,
+    HistoryAttachmentChunk, HistoryAttachmentRequest, HistoryAttachmentUnavailable, HistoryPageRequest,
+    TaskStateMutation, TaskStateMutationChunk,
 };
 use crate::telemetry::{CommandTiming, TelemetryReport};
 use crate::{MAX_EVENT_BYTES, ProtocolError};
@@ -136,13 +136,9 @@ pub enum ServerEvent {
     #[serde(rename = "telemetry.frame")]
     TelemetryFrame(FrameTelemetry),
     #[serde(rename = "memory.update")]
-    MemoryUpdate {
-        update: TaskStateMutation,
-    },
+    MemoryUpdate { update: TaskStateMutation },
     #[serde(rename = "memory.update.chunk")]
-    MemoryUpdateChunk {
-        chunk: TaskStateMutationChunk,
-    },
+    MemoryUpdateChunk { chunk: TaskStateMutationChunk },
     #[serde(rename = "memory.history.request")]
     MemoryHistoryRequest(HistoryPageRequest),
     #[serde(rename = "memory.attachment.request")]
@@ -214,10 +210,7 @@ pub enum ClientEvent {
         reason: String,
     },
     #[serde(rename = "tool.result.submit")]
-    ToolResultSubmit {
-        call_id: String,
-        output: serde_json::Value,
-    },
+    ToolResultSubmit { call_id: String, output: serde_json::Value },
     #[serde(rename = "annotations.clear")]
     AnnotationsClear {},
     #[serde(rename = "audio_clear")]

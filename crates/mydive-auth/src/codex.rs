@@ -44,15 +44,9 @@ pub async fn resolve_credentials() -> Result<Credentials, AuthError> {
     if let Ok(token) = std::env::var("MYDIVE_ACCESS_TOKEN") {
         let token = token.trim().to_string();
         if !token.is_empty() {
-            let account_id = std::env::var("MYDIVE_ACCOUNT_ID")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty());
-            return Ok(Credentials {
-                access_token: token,
-                account_id,
-                source: AuthSource::EnvVar,
-            });
+            let account_id =
+                std::env::var("MYDIVE_ACCOUNT_ID").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+            return Ok(Credentials { access_token: token, account_id, source: AuthSource::EnvVar });
         }
     }
 
@@ -87,13 +81,9 @@ pub fn resolve_from_auth_file(path: &Path) -> Result<Credentials, AuthError> {
     let raw = std::fs::read_to_string(path)?;
     let parsed: CodexAuthJson = serde_json::from_str(&raw)?;
     if parsed.auth_mode.as_deref() == Some("apikey") {
-        return Err(AuthError::NotSignedIn(
-            "Codex is using an API key; Skydive requires ChatGPT sign-in.".into(),
-        ));
+        return Err(AuthError::NotSignedIn("Codex is using an API key; Skydive requires ChatGPT sign-in.".into()));
     }
-    let tokens = parsed
-        .tokens
-        .ok_or_else(|| AuthError::NotSignedIn("No ChatGPT tokens found in auth.json.".into()))?;
+    let tokens = parsed.tokens.ok_or_else(|| AuthError::NotSignedIn("No ChatGPT tokens found in auth.json.".into()))?;
     let access_token = tokens
         .access_token
         .filter(|t| !t.trim().is_empty())
@@ -101,32 +91,18 @@ pub fn resolve_from_auth_file(path: &Path) -> Result<Credentials, AuthError> {
     let account_id = tokens
         .account_id
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            tokens
-                .id_token
-                .as_deref()
-                .and_then(extract_chatgpt_account_id_from_jwt)
-        })
+        .or_else(|| tokens.id_token.as_deref().and_then(extract_chatgpt_account_id_from_jwt))
         .or_else(|| extract_chatgpt_account_id_from_jwt(&access_token));
 
-    Ok(Credentials {
-        access_token,
-        account_id,
-        source: AuthSource::CodexAuthFile(path.to_path_buf()),
-    })
+    Ok(Credentials { access_token, account_id, source: AuthSource::CodexAuthFile(path.to_path_buf()) })
 }
 
 /// Extracts `https://api.openai.com/auth -> chatgpt_account_id` from a JWT payload (without logging).
 fn extract_chatgpt_account_id_from_jwt(jwt: &str) -> Option<String> {
     let payload_b64 = jwt.split('.').nth(1)?;
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload_b64)
-        .ok()?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
     let v: Value = serde_json::from_slice(&decoded).ok()?;
-    v.get("https://api.openai.com/auth")?
-        .get("chatgpt_account_id")?
-        .as_str()
-        .map(|s| s.to_string())
+    v.get("https://api.openai.com/auth")?.get("chatgpt_account_id")?.as_str().map(|s| s.to_string())
 }
 
 pub fn locate_codex_cli() -> Option<PathBuf> {
@@ -189,14 +165,8 @@ async fn resolve_via_codex_app_server() -> Result<Credentials, AuthError> {
         .stderr(Stdio::null())
         .spawn()?;
 
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| AuthError::AppServer("failed to open stdin".into()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| AuthError::AppServer("failed to open stdout".into()))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| AuthError::AppServer("failed to open stdin".into()))?;
+    let stdout = child.stdout.take().ok_or_else(|| AuthError::AppServer("failed to open stdout".into()))?;
     let mut reader = BufReader::new(stdout).lines();
 
     let init_req = json!({
@@ -230,16 +200,12 @@ async fn resolve_via_codex_app_server() -> Result<Credentials, AuthError> {
         && auth_path.exists()
         && let Ok(creds) = resolve_from_auth_file(&auth_path)
     {
-        return Ok(Credentials {
-            source: AuthSource::CodexAppServer(codex_bin),
-            ..creds
-        });
+        return Ok(Credentials { source: AuthSource::CodexAppServer(codex_bin), ..creds });
     }
 
     // Or extract token fields directly if returned in JSON-RPC result.
-    let result = account_resp
-        .get("result")
-        .ok_or_else(|| AuthError::AppServer("missing result from account/read".into()))?;
+    let result =
+        account_resp.get("result").ok_or_else(|| AuthError::AppServer("missing result from account/read".into()))?;
     let token = result
         .get("accessToken")
         .or_else(|| result.pointer("/account/accessToken"))
@@ -247,8 +213,7 @@ async fn resolve_via_codex_app_server() -> Result<Credentials, AuthError> {
         .map(|s| s.to_string())
         .ok_or_else(|| {
             AuthError::NotSignedIn(
-                "Sign in with `codex login` or `mydive auth login` to authenticate with ChatGPT."
-                    .into(),
+                "Sign in with `codex login` or `mydive auth login` to authenticate with ChatGPT.".into(),
             )
         })?;
     let account_id = result
@@ -257,11 +222,7 @@ async fn resolve_via_codex_app_server() -> Result<Credentials, AuthError> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    Ok(Credentials {
-        access_token: token,
-        account_id,
-        source: AuthSource::CodexAppServer(codex_bin),
-    })
+    Ok(Credentials { access_token: token, account_id, source: AuthSource::CodexAppServer(codex_bin) })
 }
 
 /// Launches `codex login` interactively so the user can sign in with ChatGPT on Linux/Windows/macOS.
@@ -275,9 +236,7 @@ pub async fn start_codex_login() -> Result<(), AuthError> {
         .status()
         .await?;
     if !status.success() {
-        return Err(AuthError::NotSignedIn(format!(
-            "codex login exited with status {status}"
-        )));
+        return Err(AuthError::NotSignedIn(format!("codex login exited with status {status}")));
     }
     Ok(())
 }
@@ -308,9 +267,7 @@ async fn read_response_for_id(
                 return Ok(v);
             }
         }
-        Err(AuthError::AppServer(
-            "codex app-server exited before returning a response".into(),
-        ))
+        Err(AuthError::AppServer("codex app-server exited before returning a response".into()))
     })
     .await
     .map_err(|_| AuthError::AppServer("timed out waiting for codex app-server".into()))?
@@ -327,12 +284,8 @@ mod tests {
                 "chatgpt_account_id": "acct_test_123"
             }
         });
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&payload).unwrap());
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
         let jwt = format!("eyJhbGciOiJub25lIn0.{b64}.sig");
-        assert_eq!(
-            extract_chatgpt_account_id_from_jwt(&jwt).as_deref(),
-            Some("acct_test_123")
-        );
+        assert_eq!(extract_chatgpt_account_id_from_jwt(&jwt).as_deref(), Some("acct_test_123"));
     }
 }

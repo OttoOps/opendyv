@@ -4,32 +4,10 @@ use mydive_protocol::{CommandBody, CommandKind, CommandPoint};
 
 #[derive(Debug, Clone)]
 pub enum OverlayDrawable {
-    Rect {
-        id: Option<String>,
-        origin: CommandPoint,
-        width: f64,
-        height: f64,
-        color: String,
-        filled: bool,
-    },
-    Circle {
-        id: Option<String>,
-        center: CommandPoint,
-        radius: f64,
-        color: String,
-    },
-    Polyline {
-        id: Option<String>,
-        points: Vec<CommandPoint>,
-        color: String,
-        width: f64,
-    },
-    Label {
-        id: Option<String>,
-        at: CommandPoint,
-        text: String,
-        color: String,
-    },
+    Rect { id: Option<String>, origin: CommandPoint, width: f64, height: f64, color: String, filled: bool },
+    Circle { id: Option<String>, center: CommandPoint, radius: f64, color: String },
+    Polyline { id: Option<String>, points: Vec<CommandPoint>, color: String, width: f64 },
+    Label { id: Option<String>, at: CommandPoint, text: String, color: String },
 }
 
 /// Shared cross-platform drawing/ink overlay state updated by Skydive commands
@@ -62,10 +40,7 @@ impl OverlayState {
     }
 
     pub fn snapshot(&self) -> Vec<OverlayDrawable> {
-        self.drawables
-            .lock()
-            .map(|d| d.clone())
-            .unwrap_or_default()
+        self.drawables.lock().map(|d| d.clone()).unwrap_or_default()
     }
 
     pub fn apply_command(&self, cmd: &CommandBody) {
@@ -78,10 +53,10 @@ impl OverlayState {
 
         let drawable = match &cmd.kind {
             CommandKind::Box | CommandKind::Rect | CommandKind::Fill => {
-                let origin = cmd.origin.or(cmd.from).unwrap_or(CommandPoint {
-                    x: cmd.x.unwrap_or(0.0),
-                    y: cmd.y.unwrap_or(0.0),
-                });
+                let origin = cmd
+                    .origin
+                    .or(cmd.from)
+                    .unwrap_or(CommandPoint { x: cmd.x.unwrap_or(0.0), y: cmd.y.unwrap_or(0.0) });
                 let (w, h) = if let Some(to) = cmd.to {
                     ((to.x - origin.x).abs(), (to.y - origin.y).abs())
                 } else {
@@ -103,12 +78,9 @@ impl OverlayState {
                 color,
             }),
             CommandKind::Line => match (cmd.from, cmd.to) {
-                (Some(from), Some(to)) => Some(OverlayDrawable::Polyline {
-                    id: cmd.drawing_id.clone(),
-                    points: vec![from, to],
-                    color,
-                    width,
-                }),
+                (Some(from), Some(to)) => {
+                    Some(OverlayDrawable::Polyline { id: cmd.drawing_id.clone(), points: vec![from, to], color, width })
+                }
                 _ => None,
             },
             CommandKind::Polyline => cmd.points.clone().map(|points| OverlayDrawable::Polyline {
@@ -124,21 +96,12 @@ impl OverlayState {
                 width: ink.size.unwrap_or(width),
             }),
             CommandKind::Label => {
-                let at = cmd.at.or(cmd.origin).unwrap_or(CommandPoint {
-                    x: cmd.x.unwrap_or(40.0),
-                    y: cmd.y.unwrap_or(40.0),
-                });
-                let text = cmd
-                    .text
-                    .clone()
-                    .or_else(|| cmd.title.clone())
-                    .unwrap_or_default();
-                Some(OverlayDrawable::Label {
-                    id: cmd.drawing_id.clone(),
-                    at,
-                    text,
-                    color,
-                })
+                let at = cmd
+                    .at
+                    .or(cmd.origin)
+                    .unwrap_or(CommandPoint { x: cmd.x.unwrap_or(40.0), y: cmd.y.unwrap_or(40.0) });
+                let text = cmd.text.clone().or_else(|| cmd.title.clone()).unwrap_or_default();
+                Some(OverlayDrawable::Label { id: cmd.drawing_id.clone(), at, text, color })
             }
             _ => None,
         };

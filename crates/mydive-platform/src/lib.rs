@@ -45,15 +45,9 @@ pub fn detect_display_server() -> DisplayServer {
     }
     #[cfg(target_os = "linux")]
     {
-        let session_type = std::env::var("XDG_SESSION_TYPE")
-            .unwrap_or_default()
-            .to_lowercase();
-        let has_wayland = std::env::var("WAYLAND_DISPLAY")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-        let has_x11 = std::env::var("DISPLAY")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
+        let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_default().to_lowercase();
+        let has_wayland = std::env::var("WAYLAND_DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
+        let has_x11 = std::env::var("DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
         if session_type == "wayland" || has_wayland {
             DisplayServer::Wayland
         } else if session_type == "x11" || has_x11 {
@@ -89,7 +83,9 @@ pub fn collect_diagnostics() -> PlatformDiagnostics {
             }
         }
         DisplayServer::X11 => {
-            notes.push("X11 detected: screen capture uses XCB/XShm (xcap); input uses XTest (enigo) or `xdotool`.".into());
+            notes.push(
+                "X11 detected: screen capture uses XCB/XShm (xcap); input uses XTest (enigo) or `xdotool`.".into(),
+            );
         }
         DisplayServer::Windows => {
             notes.push("Windows detected: screen capture uses DXGI (xcap); input uses Win32 SendInput (enigo).".into());
