@@ -111,6 +111,7 @@ jobs:
             libclang-dev \
             libasound2-dev \
             libxdo-dev \
+            libgl1-mesa-dev \
             libegl1-mesa-dev \
             libxkbcommon-dev \
             libwayland-dev
