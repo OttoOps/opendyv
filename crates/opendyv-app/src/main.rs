@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 use opendyv_auth::{
@@ -66,9 +66,9 @@ enum Commands {
         /// Optional model override (overrides default model from tbo/primary discovery)
         #[arg(long)]
         model: Option<String>,
-        /// Reasoning effort (none, xlow, low, medium, high, xhigh, max)
-        #[arg(long, default_value = "medium")]
-        reasoning: String,
+        /// Reasoning effort (none, xlow, low, medium, high, xhigh, 2xhigh, 3xhigh, max)
+        #[arg(long, value_enum, default_value_t = ReasoningEffortArg::Medium)]
+        reasoning: ReasoningEffortArg,
         /// Target capture FPS
         #[arg(long, default_value_t = 4)]
         fps: u32,
@@ -81,6 +81,9 @@ enum Commands {
         /// Disable screen capture/video stream (signaling & DataChannel only)
         #[arg(long)]
         no_video: bool,
+        /// Emit batched startup/command timing telemetry.report events over the DataChannel
+        #[arg(long)]
+        telemetry_report: bool,
         /// STUN server URL (stun:host:port), repeatable; replaces the default stun:stun.l.google.com:19302
         #[arg(long = "ice-server", value_name = "URL", value_parser = parse_stun_url)]
         ice_servers: Vec<String>,
@@ -101,6 +104,44 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ReasoningEffortArg {
+    #[value(name = "none")]
+    None,
+    #[value(name = "xlow")]
+    Xlow,
+    #[value(name = "low")]
+    Low,
+    #[value(name = "medium")]
+    Medium,
+    #[value(name = "high")]
+    High,
+    #[value(name = "xhigh")]
+    Xhigh,
+    #[value(name = "2xhigh")]
+    TwoXHigh,
+    #[value(name = "3xhigh")]
+    ThreeXHigh,
+    #[value(name = "max")]
+    Max,
+}
+
+impl From<ReasoningEffortArg> for ReasoningEffort {
+    fn from(value: ReasoningEffortArg) -> Self {
+        match value {
+            ReasoningEffortArg::None => Self::None,
+            ReasoningEffortArg::Xlow => Self::Xlow,
+            ReasoningEffortArg::Low => Self::Low,
+            ReasoningEffortArg::Medium => Self::Medium,
+            ReasoningEffortArg::High => Self::High,
+            ReasoningEffortArg::Xhigh => Self::Xhigh,
+            ReasoningEffortArg::TwoXHigh => Self::TwoXHigh,
+            ReasoningEffortArg::ThreeXHigh => Self::ThreeXHigh,
+            ReasoningEffortArg::Max => Self::Max,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -136,21 +177,22 @@ async fn main() -> Result<()> {
             max_width,
             dry_run,
             no_video,
+            telemetry_report,
             ice_servers,
             no_ice_servers,
         } => {
-            let effort = parse_reasoning(&reasoning);
             run_session(RunOptions {
                 initial_prompt: prompt,
                 signaling_url,
                 backend_url,
                 no_discovery,
                 model,
-                reasoning_effort: effort,
+                reasoning_effort: Some(reasoning.into()),
                 fps,
                 max_width,
                 dry_run,
                 no_video,
+                send_telemetry_reports: telemetry_report,
                 ice_servers: ice_server_override(ice_servers, no_ice_servers),
             })
             .await?;
@@ -499,21 +541,6 @@ fn entitlement_hint(
     None
 }
 
-fn parse_reasoning(s: &str) -> Option<ReasoningEffort> {
-    match s.to_lowercase().as_str() {
-        "none" => Some(ReasoningEffort::None),
-        "xlow" => Some(ReasoningEffort::Xlow),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::Xhigh),
-        "2xhigh" => Some(ReasoningEffort::TwoXHigh),
-        "3xhigh" => Some(ReasoningEffort::ThreeXHigh),
-        "max" => Some(ReasoningEffort::Max),
-        _ => Some(ReasoningEffort::Medium),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,5 +745,48 @@ mod tests {
         .unwrap();
         assert!(bad_url_report.contains("Discovery warning:"), "{bad_url_report}");
         assert!(!bad_url_report.contains("assigned Skydive engine"), "{bad_url_report}");
+    }
+
+    #[test]
+    fn run_reasoning_defaults_to_medium() {
+        let cli = Cli::try_parse_from(["opendyv", "run"]).unwrap();
+        let Commands::Run { reasoning, telemetry_report, .. } = cli.command else { panic!("not a run command") };
+        assert_eq!(ReasoningEffort::from(reasoning), ReasoningEffort::Medium);
+        assert!(!telemetry_report);
+    }
+
+    #[test]
+    fn run_reasoning_accepts_all_valid_variants() {
+        let cases = [
+            ("none", ReasoningEffort::None),
+            ("xlow", ReasoningEffort::Xlow),
+            ("low", ReasoningEffort::Low),
+            ("medium", ReasoningEffort::Medium),
+            ("high", ReasoningEffort::High),
+            ("xhigh", ReasoningEffort::Xhigh),
+            ("2xhigh", ReasoningEffort::TwoXHigh),
+            ("3xhigh", ReasoningEffort::ThreeXHigh),
+            ("max", ReasoningEffort::Max),
+        ];
+        for (raw, expected) in cases {
+            let cli = Cli::try_parse_from(["opendyv", "run", "--reasoning", raw]).unwrap();
+            let Commands::Run { reasoning, .. } = cli.command else { panic!("not a run command") };
+            assert_eq!(ReasoningEffort::from(reasoning), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn run_reasoning_rejects_invalid_values() {
+        for raw in ["", "invalid", "ultra", "med", "4xhigh", "two-x-high", "MEDIUM"] {
+            let err = Cli::try_parse_from(["opendyv", "run", "--reasoning", raw]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{raw}");
+        }
+    }
+
+    #[test]
+    fn run_accepts_telemetry_report_flag() {
+        let cli = Cli::try_parse_from(["opendyv", "run", "--telemetry-report"]).unwrap();
+        let Commands::Run { telemetry_report, .. } = cli.command else { panic!("not a run command") };
+        assert!(telemetry_report);
     }
 }

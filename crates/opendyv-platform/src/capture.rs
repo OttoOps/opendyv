@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -170,12 +171,23 @@ pub struct H264ScreenCapturer {
 impl H264ScreenCapturer {
     /// Opens capture on the primary display with the given maximum encoded width and frame rate.
     pub fn open_primary(max_width: u32, fps: u32) -> Result<Self, PlatformError> {
-        Self::open_monitor(CaptureTarget::Primary, max_width, fps)
+        Self::open_primary_cancellable(max_width, fps, None)
+    }
+
+    /// Opens capture on the primary display, observing `cancel` so interactive portal prompts
+    /// (such as the Wayland ScreenCast chooser) can be interrupted promptly on shutdown.
+    pub fn open_primary_cancellable(
+        max_width: u32,
+        fps: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self, PlatformError> {
+        let opened = open_platform_backend_cancellable(&CaptureTarget::Primary, cancel)?;
+        Self::from_opened(opened, max_width, fps)
     }
 
     /// Opens capture on the display selected by `target`.
     pub fn open_monitor(target: CaptureTarget, max_width: u32, fps: u32) -> Result<Self, PlatformError> {
-        let opened = open_platform_backend(&target)?;
+        let opened = open_platform_backend_cancellable(&target, None)?;
         Self::from_opened(opened, max_width, fps)
     }
 
@@ -183,7 +195,18 @@ impl H264ScreenCapturer {
     /// stable identity and exact `(x, y, width, height)` agreement so capture stays 1:1 aligned
     /// with an already-initialized input executor.
     pub fn open_display(display: &DisplayInfo, max_width: u32, fps: u32) -> Result<Self, PlatformError> {
-        let opened = open_platform_backend(&CaptureTarget::Display(display.clone()))?;
+        Self::open_display_cancellable(display, max_width, fps, None)
+    }
+
+    /// Opens capture bound strictly to `display`, observing `cancel` so interactive portal
+    /// prompts can be interrupted promptly on shutdown.
+    pub fn open_display_cancellable(
+        display: &DisplayInfo,
+        max_width: u32,
+        fps: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self, PlatformError> {
+        let opened = open_platform_backend_cancellable(&CaptureTarget::Display(display.clone()), cancel)?;
         if (opened.display.x, opened.display.y, opened.display.width, opened.display.height)
             != (display.x, display.y, display.width, display.height)
         {
@@ -209,7 +232,7 @@ impl H264ScreenCapturer {
     #[cfg(target_os = "linux")]
     #[doc(hidden)]
     pub fn open_primary_without_shm(max_width: u32, fps: u32) -> Result<Self, PlatformError> {
-        let opened = linux::open_linux_backend_with_shm(&CaptureTarget::Primary, false)?;
+        let opened = linux::open_linux_backend_with_shm(&CaptureTarget::Primary, false, None)?;
         Self::from_opened(opened, max_width, fps)
     }
 
@@ -822,13 +845,19 @@ fn resample_rgba_triangle(
     Ok(dst)
 }
 
-fn open_platform_backend(target: &CaptureTarget) -> Result<OpenedBackend, PlatformError> {
+fn open_platform_backend_cancellable(
+    target: &CaptureTarget,
+    cancel: Option<&AtomicBool>,
+) -> Result<OpenedBackend, PlatformError> {
     #[cfg(target_os = "linux")]
     {
-        linux::open_linux_backend_with_shm(target, true)
+        linux::open_linux_backend_with_shm(target, true, cancel)
     }
     #[cfg(not(target_os = "linux"))]
     {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(PlatformError::Capture("capture shutdown cancelled startup".into()));
+        }
         xcap_backend::open_xcap_backend(target)
     }
 }
@@ -987,6 +1016,7 @@ pub(crate) use linux::{X11InputSnapshot, x11_input_snapshot};
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     use x11rb::connection::Connection;
@@ -1013,7 +1043,11 @@ mod linux {
     pub(super) fn open_linux_backend_with_shm(
         target: &CaptureTarget,
         allow_shm: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<OpenedBackend, PlatformError> {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(PlatformError::Capture("capture shutdown cancelled startup".into()));
+        }
         match crate::detect_display_server() {
             DisplayServer::X11 => {
                 if !has_nonempty_env("DISPLAY") {
@@ -1021,7 +1055,7 @@ mod linux {
                 }
                 open_x11_backend(target, allow_shm)
             }
-            DisplayServer::Wayland => super::wayland_pipewire::open_wayland_backend(target),
+            DisplayServer::Wayland => super::wayland_pipewire::open_wayland_backend(target, cancel),
             DisplayServer::Headless | DisplayServer::Windows | DisplayServer::MacOS => Err(PlatformError::Capture(
                 "no active graphical session detected ($WAYLAND_DISPLAY and $DISPLAY are unset)".into(),
             )),

@@ -1000,6 +1000,7 @@ fn call_portal_request<A>(
     portal_owner: &str,
     portal_owner_lost: &AtomicBool,
     session_closed: Option<&AtomicBool>,
+    cancel: Option<&AtomicBool>,
     method: &'static str,
     handle_token: &str,
     rpc_timeout: Duration,
@@ -1080,6 +1081,12 @@ where
                 "Wayland portal ScreenCast session closed while waiting for ScreenCast.{method} response"
             )));
         }
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            close_portal_request(conn, portal_owner, &returned_path);
+            break Err(PlatformError::Capture(format!(
+                "capture shutdown interrupted XDG Desktop Portal ScreenCast.{method}"
+            )));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             close_portal_request(conn, portal_owner, &returned_path);
@@ -1140,7 +1147,10 @@ pub(super) fn validate_portal_stream_for_version(
     Ok(())
 }
 
-fn open_portal_screencast() -> Result<OpenedPortalStream, PlatformError> {
+fn open_portal_screencast(cancel: Option<&AtomicBool>) -> Result<OpenedPortalStream, PlatformError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(PlatformError::Capture("capture shutdown cancelled Wayland portal startup".into()));
+    }
     let conn = connect_session_bus_bounded(PORTAL_CONNECT_TIMEOUT)?;
 
     let dbus_proxy = conn.with_proxy(DBUS_BUS_NAME, DBUS_OBJECT_PATH, PORTAL_RPC_TIMEOUT);
@@ -1197,6 +1207,7 @@ fn open_portal_screencast() -> Result<OpenedPortalStream, PlatformError> {
         &owner_watch.portal_owner,
         &owner_watch.portal_owner_lost,
         None,
+        cancel,
         "CreateSession",
         &create_token,
         PORTAL_RPC_TIMEOUT,
@@ -1253,6 +1264,7 @@ fn open_portal_screencast() -> Result<OpenedPortalStream, PlatformError> {
         &session.portal_owner,
         &session.portal_owner_lost,
         Some(&session.closed_by_portal),
+        cancel,
         "SelectSources",
         &select_token,
         PORTAL_RPC_TIMEOUT,
@@ -1272,6 +1284,7 @@ fn open_portal_screencast() -> Result<OpenedPortalStream, PlatformError> {
         &session.portal_owner,
         &session.portal_owner_lost,
         Some(&session.closed_by_portal),
+        cancel,
         "Start",
         &start_token,
         PORTAL_RPC_TIMEOUT,
@@ -2259,7 +2272,13 @@ fn annotate_wayland_capture_error(err: PlatformError) -> PlatformError {
     }
 }
 
-pub(super) fn open_wayland_backend(target: &CaptureTarget) -> Result<OpenedBackend, PlatformError> {
+pub(super) fn open_wayland_backend(
+    target: &CaptureTarget,
+    cancel: Option<&AtomicBool>,
+) -> Result<OpenedBackend, PlatformError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(PlatformError::Capture("capture shutdown cancelled Wayland portal startup".into()));
+    }
     let discovery_before = list_displays_detailed().map_err(annotate_wayland_capture_error)?;
     if discovery_before.coordinate_space != DisplayCoordinateSpace::Logical {
         return Err(annotate_wayland_capture_error(PlatformError::Capture(
@@ -2271,7 +2290,7 @@ pub(super) fn open_wayland_backend(target: &CaptureTarget) -> Result<OpenedBacke
     // Validate the requested target before prompting the user with a portal consent dialog.
     let requested_before = resolve_capture_target(&discovery_before, target, true)?;
 
-    let opened_portal = open_portal_screencast().map_err(annotate_wayland_capture_error)?;
+    let opened_portal = open_portal_screencast(cancel).map_err(annotate_wayland_capture_error)?;
 
     // Re-query Wayland outputs AFTER `Start` returns so an output swap or layout change while the
     // portal dialog was open cannot match a stale snapshot to the wrong monitor.

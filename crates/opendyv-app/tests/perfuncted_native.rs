@@ -273,8 +273,10 @@ async fn run_session_regression(desktop: &Desktop, path: &OsStr, x11: bool) {
         .await
         .unwrap();
         check_runner_shift(&events, start, false).await;
-        peer.act(vec![PeerAction::commands(2, vec![runner_update("click", None)])]).await.unwrap();
-        check_results(&peer, 2, 1, &[("hold", true), ("pause", false), ("click", false)]).await;
+        peer.act(vec![PeerAction::commands(2, vec![runner_update("pause", None), runner_update("click", None)])])
+            .await
+            .unwrap();
+        check_results(&peer, 2, 1, &[("hold", true), ("pause", false)]).await;
         check_runner_shift(&events, start, true).await;
 
         let start = offset();
@@ -288,29 +290,12 @@ async fn run_session_regression(desktop: &Desktop, path: &OsStr, x11: bool) {
         peer.act(vec![PeerAction::commands(4, vec![ready("remote-stop", "stop"), ready("rehold", "hold ctrl")])])
             .await
             .unwrap();
-        check_results(&peer, 3, 3, &[("hold", true), ("pause", false), ("click", false)]).await;
-        check_results(&peer, 4, 4, &[("remote-stop", true), ("rehold", false)]).await;
-        check_runner_shift(&events, start, true).await;
-
-        let start = offset();
-        peer.act(vec![PeerAction::commands(
-            5,
-            vec![ready("hold", "hold shift"), ready("stop", "stop"), ready("rehold", "hold ctrl")],
-        )])
-        .await
-        .unwrap();
-        check_results(&peer, 5, 5, &[("hold", true), ("stop", true), ("rehold", false)]).await;
-        check_runner_shift(&events, start, true).await;
-
-        let start = offset();
-        peer.act(vec![PeerAction::commands(6, vec![ready("hold", "hold shift")])]).await.unwrap();
-        check_results(&peer, 6, 6, &[("hold", true)]).await;
-        check_runner_shift(&events, start, false).await;
-        peer.act(vec![PeerAction::Disconnect]).await.unwrap();
+        check_results(&peer, 3, 3, &[("hold", true)]).await;
+        check_results(&peer, 4, 4, &[("remote-stop", true)]).await;
         assert!(
             tokio::time::timeout(wait, child.wait())
                 .await
-                .expect("runner did not exit after transport loss")
+                .expect("runner did not exit after remote Stop")
                 .unwrap()
                 .success()
         );

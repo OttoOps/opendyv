@@ -1,14 +1,16 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::future::Future;
-use std::io::BufRead;
+use std::io::{IsTerminal, Write};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, bail};
 use tokio::sync::{mpsc, watch};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
+use uuid::Uuid;
 
 use opendyv_auth::{
     AuthError, BackendClient, BackendHttpDiagnostic, Credentials, EngineDiscovery, resolve_credentials,
@@ -19,16 +21,20 @@ use opendyv_platform::{
     OverlayState, PlatformError, detect_display_server, detect_input_backend, list_displays_detailed, primary_display,
 };
 use opendyv_protocol::{
-    ClientEvent, CloseReason, CommandBody, CommandExecutionResult, CommandKind, CommandUpdate, CommandUpdateOp,
-    ReasoningEffort, SafetyOutcome, ServerEvent,
+    ClientEvent, CommandBody, CommandExecutionResult, CommandKind, CommandTiming, CommandUpdate, CommandUpdateOp,
+    MAX_EVENT_BYTES, ReasoningEffort, SafetyOutcome, ServerEvent, StartupTiming, TelemetryRecord, TelemetryReport,
 };
 use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession, TransceiverError};
 
 const MAX_PENDING_EVENTS: usize = 64;
-const MAX_PENDING_DIAGNOSTICS: usize = 64;
 const MAX_PENDING_EVENT_BYTES: usize = 512 * 1024;
 const MAX_PENDING_STDIN: usize = 16;
-const MAX_PERFUNCTED_DEFERRED_EVENTS: usize = 256;
+const MAX_TRACKED_COMMANDS: usize = 256;
+const MAX_CANCELLED_COMMANDS: usize = 512;
+const MAX_PREVIEW_BYTES: usize = 4096;
+const MAX_STDIN_LINE_BYTES: usize = 64 * 1024;
+/// Offset in milliseconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
+const NTP_UNIX_EPOCH_OFFSET_MS: u64 = 2_208_988_800_000;
 
 pub struct RunOptions {
     pub initial_prompt: Option<String>,
@@ -41,6 +47,7 @@ pub struct RunOptions {
     pub max_width: u32,
     pub dry_run: bool,
     pub no_video: bool,
+    pub send_telemetry_reports: bool,
     pub ice_servers: Option<Vec<String>>,
 }
 
@@ -163,9 +170,61 @@ fn format_connect_error(err: &TransceiverError, creds: &Credentials) -> anyhow::
     anyhow!("{}", creds.redact(&err.to_string()))
 }
 
+#[derive(Clone, Default)]
+struct TokenRedactor(Option<String>);
+
+impl TokenRedactor {
+    fn new(token: Option<String>) -> Self {
+        Self(token.filter(|t| !t.is_empty()))
+    }
+
+    fn redact(&self, text: &str) -> String {
+        match &self.0 {
+            Some(token) => text.replace(token, "<redacted>"),
+            None => text.to_string(),
+        }
+    }
+
+    fn redact_opt(&self, text: Option<&str>) -> Option<String> {
+        text.map(|s| self.redact(s))
+    }
+}
+
+impl fmt::Debug for TokenRedactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenRedactor(<redacted>)")
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct EventLoopConfig {
+    dry_run: bool,
+    interactive_stdin: bool,
+    send_telemetry_reports: bool,
+    startup_timing: Option<StartupTiming>,
+    redactor: TokenRedactor,
+    #[cfg(test)]
+    confirm_observer: Option<mpsc::UnboundedSender<String>>,
+}
+
+#[derive(Debug, Clone)]
+struct StdinLine {
+    text: String,
+    received_at: Instant,
+}
+
+impl StdinLine {
+    #[cfg(any(test, not(unix)))]
+    fn now(text: impl Into<String>) -> Self {
+        Self { text: text.into(), received_at: Instant::now() }
+    }
+}
+
 trait SessionTransport {
     fn next_event(&mut self) -> impl Future<Output = Option<ServerEvent>>;
-    fn try_next_disconnect_diagnostic(&mut self) -> Option<ServerEvent>;
+    fn try_next_disconnect_diagnostic(&mut self) -> Option<ServerEvent> {
+        None
+    }
     fn closed_watcher(&self) -> watch::Receiver<bool>;
     fn push_video_frame(&self, frame: EncodedVideoFrame) -> impl Future<Output = Result<()>>;
     fn send_text(&self, text: String) -> impl Future<Output = Result<()>>;
@@ -175,6 +234,7 @@ trait SessionTransport {
         batch_seq: Option<u64>,
         results: Vec<CommandExecutionResult>,
     ) -> impl Future<Output = Result<()>>;
+    fn send_nack(&self, batch_seq: Option<u64>, reason: String) -> impl Future<Output = Result<()>>;
     fn close(&self) -> impl Future<Output = Result<()>>;
 }
 
@@ -207,20 +267,41 @@ impl SessionTransport for SkydiveSession {
         SkydiveSession::send_command_results(self, batch_seq, results).await.map_err(Into::into)
     }
 
+    async fn send_nack(&self, batch_seq: Option<u64>, reason: String) -> Result<()> {
+        SkydiveSession::send_nack(self, batch_seq, reason).await.map_err(Into::into)
+    }
+
     async fn close(&self) -> Result<()> {
         SkydiveSession::close(self).await.map_err(Into::into)
     }
 }
 
 trait CommandRunner {
-    fn execute(&self, command_id: &str, cmd: &CommandBody) -> impl Future<Output = CommandExecutionResult>;
+    fn execute_cancellable(
+        &self,
+        command_id: &str,
+        cmd: &CommandBody,
+        cancellation: Option<&watch::Receiver<bool>>,
+    ) -> impl Future<Output = CommandExecutionResult>;
+    fn cancel_owned_input(&self) -> impl Future<Output = ()>;
     fn release_all(&self) -> impl Future<Output = Result<(), PlatformError>>;
-    fn shutdown(&self) -> impl Future<Output = Result<(), PlatformError>>;
+    fn shutdown(&self) -> impl Future<Output = Result<(), PlatformError>> {
+        self.release_all()
+    }
 }
 
 impl CommandRunner for DesktopCommandExecutor {
-    async fn execute(&self, command_id: &str, cmd: &CommandBody) -> CommandExecutionResult {
-        DesktopCommandExecutor::execute(self, command_id, cmd).await
+    async fn execute_cancellable(
+        &self,
+        command_id: &str,
+        cmd: &CommandBody,
+        cancellation: Option<&watch::Receiver<bool>>,
+    ) -> CommandExecutionResult {
+        DesktopCommandExecutor::execute_cancellable(self, command_id, cmd, cancellation).await
+    }
+
+    async fn cancel_owned_input(&self) {
+        DesktopCommandExecutor::cancel_owned_input(self).await;
     }
 
     async fn release_all(&self) -> Result<(), PlatformError> {
@@ -232,150 +313,1472 @@ impl CommandRunner for DesktopCommandExecutor {
     }
 }
 
-trait RunnerOutput {
-    fn status(&mut self, title: &str);
-    fn command_result(&mut self, command_id: &str, kind: &CommandKind, ok: bool);
-    fn safety(&mut self, outcome: SafetyOutcome, explanation: Option<&str>);
-    fn server_error(&mut self, code: Option<&str>, message: Option<&str>);
-    fn session_closed(&mut self, reason: Option<CloseReason>, message: Option<&str>);
-    fn transport_closed(&mut self);
-    fn stream_closed(&mut self);
+struct CaptureHandle {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    join: Option<JoinHandle<()>>,
 }
 
-struct StdioOutput<'a> {
-    creds: Option<&'a Credentials>,
+impl CaptureHandle {
+    fn spawn_loop<Init, Step>(
+        name: &str,
+        interval: Duration,
+        frame_tx: mpsc::Sender<EncodedVideoFrame>,
+        init: Init,
+    ) -> Result<Self>
+    where
+        Init: FnOnce(Arc<std::sync::atomic::AtomicBool>) -> Option<Step> + Send + 'static,
+        Step: FnMut() -> Result<EncodedVideoFrame, PlatformError> + 'static,
+    {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let cancel_thread = Arc::clone(&cancel_flag);
+        let handle = thread::Builder::new().name(name.into()).spawn(move || {
+            let (lock, cvar) = &*stop_thread;
+            if *lock.lock().unwrap_or_else(|e| e.into_inner()) {
+                return;
+            }
+            let Some(mut step) = init(cancel_thread) else {
+                return;
+            };
+            loop {
+                if *lock.lock().unwrap_or_else(|e| e.into_inner()) {
+                    break;
+                }
+                let tick = Instant::now();
+                match step() {
+                    Ok(frame) => match frame_tx.try_send(frame) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    },
+                    Err(err) => {
+                        warn!("Screen capture frame failed: {err}");
+                    }
+                }
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped {
+                    let Some(rem) = interval.checked_sub(tick.elapsed()) else {
+                        break;
+                    };
+                    let (guard, timeout) = cvar.wait_timeout(stopped, rem).unwrap_or_else(|e| e.into_inner());
+                    stopped = guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+                if *stopped {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self { stop, cancel_flag, join: Some(handle) })
+    }
+
+    fn signal_stop(&self) {
+        self.cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+        let (lock, cvar) = &*self.stop;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        cvar.notify_all();
+    }
+
+    async fn stop_and_join(mut self) {
+        self.signal_stop();
+        if let Some(handle) = self.join.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+    }
 }
 
-impl<'a> StdioOutput<'a> {
-    fn new(creds: &'a Credentials) -> Self {
-        Self { creds: Some(creds) }
+impl Drop for CaptureHandle {
+    fn drop(&mut self) {
+        self.signal_stop();
+        if let Some(handle) = self.join.take() {
+            join_thread_on_drop(handle);
+        }
+    }
+}
+
+fn join_thread_on_drop(handle: JoinHandle<()>) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| {
+                let _ = handle.join();
+            });
+        }
+        Ok(_) => {
+            // Never block a current-thread Tokio runtime's sole thread during Drop.
+            // The worker thread has been signaled to wake and exit promptly.
+            drop(handle);
+        }
+        Err(_) => {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+struct StdinHandle {
+    wake_tx: Option<std::os::fd::OwnedFd>,
+    join: Option<JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+struct StdinHandle {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    wake_event: Arc<windows_stdin::WakeEvent>,
+    join: Option<JoinHandle<()>>,
+}
+
+#[cfg(not(any(unix, windows)))]
+struct StdinHandle {
+    join: Option<JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+mod unix_stdin {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::thread;
+    use std::time::Instant;
+
+    use anyhow::Result;
+    use tokio::sync::mpsc;
+
+    use super::{MAX_STDIN_LINE_BYTES, StdinHandle, StdinLine};
+
+    pub(super) fn create_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `pipe` returned two valid open file descriptors owned by us.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+            // SAFETY: setting FD_CLOEXEC and O_NONBLOCK on our own pipe fds.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+                let status = libc::fcntl(fd, libc::F_GETFL);
+                if status >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK);
+                }
+            }
+        }
+        Ok((read_fd, write_fd))
+    }
+
+    pub(super) fn spawn_fd_reader(
+        input_fd: RawFd,
+        owned_input: Option<OwnedFd>,
+        stdin_tx: mpsc::Sender<StdinLine>,
+    ) -> Result<StdinHandle> {
+        let (wake_rx, wake_tx) = create_wake_pipe()?;
+        let handle = thread::Builder::new().name("opendyv-stdin".into()).spawn(move || {
+            let _keep_input = owned_input;
+            let wake_fd = wake_rx.as_raw_fd();
+            let mut pending: Vec<u8> = Vec::new();
+            let mut discard_oversized = false;
+            let mut buf = [0u8; 4096];
+
+            loop {
+                let mut pfds = [
+                    libc::pollfd { fd: input_fd, events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+                ];
+                // SAFETY: `pfds` is a valid array of 2 `pollfd` structs with open fds.
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if pfds[1].revents != 0 {
+                    break;
+                }
+                if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) == 0 {
+                    continue;
+                }
+                // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
+                let n = unsafe { libc::read(input_fd, buf.as_mut_ptr().cast(), buf.len()) };
+                let read_at = Instant::now();
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
+                        continue;
+                    }
+                    break;
+                }
+                if n == 0 {
+                    if !discard_oversized && !pending.is_empty() {
+                        let line = decode_stdin_line(&pending);
+                        let _ = stdin_tx.blocking_send(StdinLine { text: line, received_at: read_at });
+                    }
+                    break;
+                }
+                for &byte in &buf[..n as usize] {
+                    if byte == b'\n' {
+                        if discard_oversized {
+                            discard_oversized = false;
+                            pending.clear();
+                        } else {
+                            let line = decode_stdin_line(&pending);
+                            pending.clear();
+                            if stdin_tx.blocking_send(StdinLine { text: line, received_at: read_at }).is_err() {
+                                return;
+                            }
+                        }
+                    } else if !discard_oversized {
+                        if pending.len() < MAX_STDIN_LINE_BYTES {
+                            pending.push(byte);
+                        } else {
+                            discard_oversized = true;
+                            pending.clear();
+                        }
+                    }
+                }
+            }
+        })?;
+        Ok(StdinHandle { wake_tx: Some(wake_tx), join: Some(handle) })
+    }
+
+    fn decode_stdin_line(bytes: &[u8]) -> String {
+        let trimmed = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        String::from_utf8_lossy(trimmed).trim().to_string()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn decode_utf16_chunk(pending_high_surrogate: &mut Option<u16>, units: &[u16]) -> String {
+    let mut out = String::with_capacity(units.len());
+    let mut i = 0;
+    if let Some(high) = pending_high_surrogate.take() {
+        if let Some(&first) = units.first()
+            && (0xDC00..=0xDFFF).contains(&first)
+        {
+            let cp = 0x10000 + (u32::from(high - 0xD800) << 10) + u32::from(first - 0xDC00);
+            out.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
+            i = 1;
+        } else {
+            out.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u) {
+            if i + 1 < units.len() {
+                let next = units[i + 1];
+                if (0xDC00..=0xDFFF).contains(&next) {
+                    let cp = 0x10000 + (u32::from(u - 0xD800) << 10) + u32::from(next - 0xDC00);
+                    out.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
+                    i += 2;
+                } else {
+                    out.push(char::REPLACEMENT_CHARACTER);
+                    i += 1;
+                }
+            } else {
+                *pending_high_surrogate = Some(u);
+                i += 1;
+            }
+        } else if (0xDC00..=0xDFFF).contains(&u) {
+            out.push(char::REPLACEMENT_CHARACTER);
+            i += 1;
+        } else {
+            out.push(char::from_u32(u32::from(u)).unwrap_or(char::REPLACEMENT_CHARACTER));
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+mod windows_stdin {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    use anyhow::Result;
+    use tokio::sync::mpsc;
+
+    use super::{MAX_STDIN_LINE_BYTES, StdinHandle, StdinLine, decode_utf16_chunk};
+
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const FILE_TYPE_CHAR: u32 = 0x0002;
+    const FILE_TYPE_PIPE: u32 = 0x0003;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CancelSynchronousIo(h_thread: *mut c_void) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn CreateEventW(
+            lp_event_attributes: *const c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn SetEvent(h_event: *mut c_void) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn GetFileType(h_file: *mut c_void) -> u32;
+        fn GetConsoleMode(h_console_handle: *mut c_void, lp_mode: *mut u32) -> i32;
+        fn ReadConsoleW(
+            h_console_input: *mut c_void,
+            lp_buffer: *mut u16,
+            n_number_of_chars_to_read: u32,
+            lp_number_of_chars_read: *mut u32,
+            p_input_control: *const c_void,
+        ) -> i32;
+        fn PeekNamedPipe(
+            h_named_pipe: *mut c_void,
+            lp_buffer: *mut c_void,
+            n_buffer_size: u32,
+            lp_bytes_read: *mut u32,
+            lp_total_bytes_avail: *mut u32,
+            lp_bytes_left_this_message: *mut u32,
+        ) -> i32;
+        fn ReadFile(
+            h_file: *mut c_void,
+            lp_buffer: *mut c_void,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        #[cfg(test)]
+        fn WriteFile(
+            h_file: *mut c_void,
+            lp_buffer: *const c_void,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        #[cfg(test)]
+        fn CreatePipe(
+            h_read_pipe: *mut *mut c_void,
+            h_write_pipe: *mut *mut c_void,
+            lp_pipe_attributes: *const c_void,
+            n_size: u32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const *mut c_void,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
+    }
+
+    pub(super) struct WakeEvent(*mut c_void);
+
+    // SAFETY: Win32 Event HANDLEs are thread-safe kernel objects.
+    unsafe impl Send for WakeEvent {}
+    unsafe impl Sync for WakeEvent {}
+
+    impl WakeEvent {
+        fn new() -> io::Result<Self> {
+            // SAFETY: creating an unnamed manual-reset Win32 Event.
+            let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if raw.is_null() { Err(io::Error::last_os_error()) } else { Ok(Self(raw)) }
+        }
+
+        pub(super) fn signal(&self) {
+            // SAFETY: `self.0` is a valid Event HANDLE owned by `self`.
+            unsafe {
+                let _ = SetEvent(self.0);
+            }
+        }
+
+        fn raw(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for WakeEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is owned exclusively by this `WakeEvent`.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) struct OwnedWinHandle(*mut c_void);
+
+    // SAFETY: Win32 HANDLEs can be transferred across threads.
+    unsafe impl Send for OwnedWinHandle {}
+
+    impl OwnedWinHandle {
+        pub(super) fn raw(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 as isize != -1 {
+                // SAFETY: `self.0` is exclusively owned by this wrapper.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
     }
 
     #[cfg(test)]
-    fn unredacted() -> Self {
-        Self { creds: None }
-    }
-
-    fn redact(&self, text: &str) -> String {
-        self.creds.map_or_else(|| text.to_string(), |c| c.redact(text))
-    }
-
-    fn format_error(&self, code: Option<&str>, message: Option<&str>) -> String {
-        let code = code.map(|c| self.redact(c));
-        let message = message.map(|m| self.redact(m));
-        format!("[error {:?}] {:?}", code, message)
-    }
-
-    fn format_closed(&self, reason: Option<CloseReason>, message: Option<&str>) -> String {
-        let message = message.map(|m| self.redact(m));
-        format!("[closed {:?}] {:?}", reason, message)
-    }
-}
-
-impl RunnerOutput for StdioOutput<'_> {
-    fn status(&mut self, title: &str) {
-        println!("[status] {}", self.redact(title));
-    }
-
-    fn command_result(&mut self, command_id: &str, kind: &CommandKind, ok: bool) {
-        println!("[cmd {command_id}] {kind:?} -> ok={ok}");
-    }
-
-    fn safety(&mut self, outcome: SafetyOutcome, explanation: Option<&str>) {
-        let explanation = explanation.map(|e| self.redact(e));
-        println!("[safety] {:?}: {:?}", outcome, explanation);
-    }
-
-    fn server_error(&mut self, code: Option<&str>, message: Option<&str>) {
-        eprintln!("{}", self.format_error(code, message));
-    }
-
-    fn session_closed(&mut self, reason: Option<CloseReason>, message: Option<&str>) {
-        println!("{}", self.format_closed(reason, message));
-    }
-
-    fn transport_closed(&mut self) {
-        println!("Session transport closed.");
-    }
-
-    fn stream_closed(&mut self) {
-        println!("Session stream closed.");
-    }
-}
-
-fn emit_disconnect_diagnostic<O: RunnerOutput>(output: &mut O, event: ServerEvent) -> bool {
-    match event {
-        ServerEvent::Error { code, message } => {
-            output.server_error(code.as_deref(), message.as_deref());
-            false
+    pub(super) fn create_pipe() -> io::Result<(OwnedWinHandle, OwnedWinHandle)> {
+        let mut read_h: *mut c_void = std::ptr::null_mut();
+        let mut write_h: *mut c_void = std::ptr::null_mut();
+        // SAFETY: creating an anonymous pipe with default security attributes.
+        if unsafe { CreatePipe(&mut read_h, &mut write_h, std::ptr::null(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
         }
-        ServerEvent::SessionClosed { reason, message } => {
-            output.session_closed(reason, message.as_deref());
-            true
-        }
-        _ => false,
-    }
-}
-
-const TEARDOWN_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_millis(20);
-const TEARDOWN_DRAIN_MAX_WAIT: Duration = Duration::from_millis(75);
-
-async fn drain_teardown_diagnostics<S, O>(
-    session: &mut S,
-    transport_closed: &watch::Receiver<bool>,
-    buffered: impl Iterator<Item = ServerEvent>,
-    drain_session_on_close: bool,
-    output: &mut O,
-) -> bool
-where
-    S: SessionTransport,
-    O: RunnerOutput,
-{
-    // One shared deadline bounds the entire teardown drain (buffered output, synchronous queue
-    // drain, and asynchronous reads even if `transport_closed` flips mid-drain), so neither an
-    // active flood nor a slow inbound sender can stall process exit.
-    let deadline = std::time::Instant::now() + TEARDOWN_DRAIN_MAX_WAIT;
-    let mut saw_session_closed = false;
-    for event in buffered {
-        if std::time::Instant::now() >= deadline {
-            return saw_session_closed;
-        }
-        if emit_disconnect_diagnostic(output, event) {
-            saw_session_closed = true;
-        }
+        Ok((OwnedWinHandle(read_h), OwnedWinHandle(write_h)))
     }
 
-    while std::time::Instant::now() < deadline {
-        let Some(event) = session.try_next_disconnect_diagnostic() else {
-            break;
-        };
-        if emit_disconnect_diagnostic(output, event) {
-            saw_session_closed = true;
-        }
+    pub(super) fn spawn_stdio(stdin_tx: mpsc::Sender<StdinLine>) -> Result<StdinHandle> {
+        // SAFETY: querying the process standard input handle.
+        let stdin_raw = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        spawn_handle_reader(stdin_raw, None, stdin_tx)
     }
 
-    if drain_session_on_close {
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break;
+    pub(super) fn spawn_handle_reader(
+        stdin_raw: *mut c_void,
+        owned_handle: Option<OwnedWinHandle>,
+        stdin_tx: mpsc::Sender<StdinLine>,
+    ) -> Result<StdinHandle> {
+        let stdin_addr = stdin_raw as usize;
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake_event = Arc::new(WakeEvent::new()?);
+        let stop_thread = Arc::clone(&stop);
+        let wake_thread = Arc::clone(&wake_event);
+
+        let handle = thread::Builder::new().name("opendyv-stdin".into()).spawn(move || {
+            let _keep_handle = owned_handle;
+            let stdin_raw = stdin_addr as *mut c_void;
+            if stdin_raw.is_null() || stdin_raw as isize == -1 {
+                return;
             }
-            let wait = if *transport_closed.borrow() { remaining } else { TEARDOWN_DRAIN_IDLE_TIMEOUT.min(remaining) };
-            match tokio::time::timeout(wait, session.next_event()).await {
-                Ok(Some(event)) => {
-                    if emit_disconnect_diagnostic(output, event) {
-                        saw_session_closed = true;
+            // SAFETY: querying file type of valid stdin handle.
+            let file_type = unsafe { GetFileType(stdin_raw) };
+            let mut console_mode: u32 = 0;
+            // SAFETY: probing whether `stdin_raw` is a real console handle.
+            let is_console =
+                file_type == FILE_TYPE_CHAR && unsafe { GetConsoleMode(stdin_raw, &mut console_mode) } != 0;
+            let mut pending: Vec<u8> = Vec::new();
+            let mut discard_oversized = false;
+            let mut pending_surrogate: Option<u16> = None;
+            let mut buf = [0u8; 4096];
+            let mut wbuf = [0u16; 2048];
+
+            while !stop_thread.load(Ordering::Acquire) {
+                match file_type {
+                    FILE_TYPE_PIPE => {
+                        let mut avail: u32 = 0;
+                        // SAFETY: non-blocking peek on a valid pipe handle.
+                        if unsafe {
+                            PeekNamedPipe(
+                                stdin_raw,
+                                std::ptr::null_mut(),
+                                0,
+                                std::ptr::null_mut(),
+                                &mut avail,
+                                std::ptr::null_mut(),
+                            )
+                        } == 0
+                        {
+                            if !stop_thread.load(Ordering::Acquire) {
+                                flush_pending_on_eof(Instant::now(), &mut pending, &mut discard_oversized, &stdin_tx);
+                            }
+                            break;
+                        }
+                        if avail == 0 {
+                            // SAFETY: waiting on our wake event with a short poll slice for idle pipes.
+                            let rc = unsafe { WaitForSingleObject(wake_thread.raw(), 20) };
+                            if rc == WAIT_OBJECT_0 || stop_thread.load(Ordering::Acquire) {
+                                break;
+                            }
+                            continue;
+                        }
+                        let to_read = (avail as usize).min(buf.len()) as u32;
+                        let mut read_bytes: u32 = 0;
+                        // SAFETY: `avail > 0` bytes are already ready in the pipe buffer.
+                        if unsafe {
+                            ReadFile(stdin_raw, buf.as_mut_ptr().cast(), to_read, &mut read_bytes, std::ptr::null_mut())
+                        } == 0
+                        {
+                            if !stop_thread.load(Ordering::Acquire) {
+                                flush_pending_on_eof(Instant::now(), &mut pending, &mut discard_oversized, &stdin_tx);
+                            }
+                            break;
+                        }
+                        let read_at = Instant::now();
+                        if read_bytes == 0 {
+                            flush_pending_on_eof(read_at, &mut pending, &mut discard_oversized, &stdin_tx);
+                            break;
+                        }
+                        if !push_bytes(
+                            &buf[..read_bytes as usize],
+                            read_at,
+                            &mut pending,
+                            &mut discard_oversized,
+                            &stdin_tx,
+                        ) {
+                            break;
+                        }
+                    }
+                    FILE_TYPE_CHAR if is_console => {
+                        let handles = [stdin_raw, wake_thread.raw()];
+                        // SAFETY: waiting on stdin console handle and our manual-reset wake event.
+                        let rc = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                        if rc != WAIT_OBJECT_0 || stop_thread.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut chars_read: u32 = 0;
+                        // SAFETY: `wbuf` is valid for `wbuf.len()` UTF-16 code units; `CancelSynchronousIo`
+                        // interrupts if mid-line.
+                        if unsafe {
+                            ReadConsoleW(
+                                stdin_raw,
+                                wbuf.as_mut_ptr(),
+                                wbuf.len() as u32,
+                                &mut chars_read,
+                                std::ptr::null(),
+                            )
+                        } == 0
+                        {
+                            if !stop_thread.load(Ordering::Acquire) {
+                                if pending_surrogate.take().is_some() && !discard_oversized {
+                                    let mut rep = [0u8; 4];
+                                    let _ = push_bytes(
+                                        char::REPLACEMENT_CHARACTER.encode_utf8(&mut rep).as_bytes(),
+                                        Instant::now(),
+                                        &mut pending,
+                                        &mut discard_oversized,
+                                        &stdin_tx,
+                                    );
+                                }
+                                flush_pending_on_eof(Instant::now(), &mut pending, &mut discard_oversized, &stdin_tx);
+                            }
+                            break;
+                        }
+                        let read_at = Instant::now();
+                        if chars_read == 0 {
+                            if pending_surrogate.take().is_some() && !discard_oversized {
+                                let mut rep = [0u8; 4];
+                                let _ = push_bytes(
+                                    char::REPLACEMENT_CHARACTER.encode_utf8(&mut rep).as_bytes(),
+                                    read_at,
+                                    &mut pending,
+                                    &mut discard_oversized,
+                                    &stdin_tx,
+                                );
+                            }
+                            flush_pending_on_eof(read_at, &mut pending, &mut discard_oversized, &stdin_tx);
+                            break;
+                        }
+                        let utf8 = decode_utf16_chunk(&mut pending_surrogate, &wbuf[..chars_read as usize]);
+                        // A non-empty read containing only a leading high surrogate yields 0 UTF-8
+                        // bytes; keep reading for the trailing low surrogate instead of treating it as EOF.
+                        if !utf8.is_empty()
+                            && !push_bytes(utf8.as_bytes(), read_at, &mut pending, &mut discard_oversized, &stdin_tx)
+                        {
+                            break;
+                        }
+                    }
+                    _ => {
+                        let mut read_bytes: u32 = 0;
+                        // SAFETY: reading from redirected file / non-pipe stdin handle.
+                        if unsafe {
+                            ReadFile(
+                                stdin_raw,
+                                buf.as_mut_ptr().cast(),
+                                buf.len() as u32,
+                                &mut read_bytes,
+                                std::ptr::null_mut(),
+                            )
+                        } == 0
+                        {
+                            if !stop_thread.load(Ordering::Acquire) {
+                                flush_pending_on_eof(Instant::now(), &mut pending, &mut discard_oversized, &stdin_tx);
+                            }
+                            break;
+                        }
+                        let read_at = Instant::now();
+                        if read_bytes == 0 {
+                            flush_pending_on_eof(read_at, &mut pending, &mut discard_oversized, &stdin_tx);
+                            break;
+                        }
+                        if !push_bytes(
+                            &buf[..read_bytes as usize],
+                            read_at,
+                            &mut pending,
+                            &mut discard_oversized,
+                            &stdin_tx,
+                        ) {
+                            break;
+                        }
                     }
                 }
-                Ok(None) | Err(_) => break,
+            }
+        })?;
+        Ok(StdinHandle { stop, wake_event, join: Some(handle) })
+    }
+
+    fn flush_pending_on_eof(
+        read_at: Instant,
+        pending: &mut Vec<u8>,
+        discard_oversized: &mut bool,
+        stdin_tx: &mpsc::Sender<StdinLine>,
+    ) {
+        if !*discard_oversized && !pending.is_empty() {
+            let line = decode_line(pending);
+            pending.clear();
+            let _ = stdin_tx.blocking_send(StdinLine { text: line, received_at: read_at });
+        }
+    }
+
+    fn push_bytes(
+        slice: &[u8],
+        read_at: Instant,
+        pending: &mut Vec<u8>,
+        discard_oversized: &mut bool,
+        stdin_tx: &mpsc::Sender<StdinLine>,
+    ) -> bool {
+        for &byte in slice {
+            if byte == b'\n' {
+                if *discard_oversized {
+                    *discard_oversized = false;
+                    pending.clear();
+                } else {
+                    let line = decode_line(pending);
+                    pending.clear();
+                    if stdin_tx.blocking_send(StdinLine { text: line, received_at: read_at }).is_err() {
+                        return false;
+                    }
+                }
+            } else if !*discard_oversized {
+                if pending.len() < MAX_STDIN_LINE_BYTES {
+                    pending.push(byte);
+                } else {
+                    *discard_oversized = true;
+                    pending.clear();
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_all_handle(handle: &OwnedWinHandle, bytes: &[u8]) -> io::Result<()> {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let mut written: u32 = 0;
+            let chunk = &bytes[offset..];
+            // SAFETY: writing to our own valid pipe write handle.
+            if unsafe {
+                WriteFile(handle.raw(), chunk.as_ptr().cast(), chunk.len() as u32, &mut written, std::ptr::null_mut())
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            offset += written as usize;
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel_and_join(stop: &AtomicBool, wake_event: &WakeEvent, handle: JoinHandle<()>) {
+        stop.store(true, Ordering::Release);
+        wake_event.signal();
+        let raw = handle.as_raw_handle();
+        // Keep issuing `CancelSynchronousIo` while the thread has not finished (e.g. mid-line
+        // console `ReadFile`), so scheduling delays before entering `ReadFile` cannot wedge `join()`.
+        while !handle.is_finished() {
+            // SAFETY: `raw` is a live OS thread handle owned by `handle`.
+            unsafe {
+                let _ = CancelSynchronousIo(raw);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = handle.join();
+    }
+
+    fn decode_line(bytes: &[u8]) -> String {
+        let trimmed = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        String::from_utf8_lossy(trimmed).trim().to_string()
+    }
+}
+
+impl StdinHandle {
+    #[cfg(unix)]
+    fn spawn_stdio(stdin_tx: mpsc::Sender<StdinLine>) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        unix_stdin::spawn_fd_reader(std::io::stdin().as_raw_fd(), None, stdin_tx)
+    }
+
+    #[cfg(windows)]
+    fn spawn_stdio(stdin_tx: mpsc::Sender<StdinLine>) -> Result<Self> {
+        windows_stdin::spawn_stdio(stdin_tx)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn spawn_stdio(stdin_tx: mpsc::Sender<StdinLine>) -> Result<Self> {
+        use std::io::BufRead;
+        let handle = thread::Builder::new().name("opendyv-stdin".into()).spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                if stdin_tx.blocking_send(StdinLine::now(line.trim())).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self { join: Some(handle) })
+    }
+
+    #[cfg(unix)]
+    fn signal_stop(&mut self) {
+        use std::os::fd::AsRawFd;
+        if let Some(wake_tx) = self.wake_tx.take() {
+            let byte = [1u8; 1];
+            // SAFETY: writing one byte to our own non-blocking wake pipe.
+            let _ = unsafe { libc::write(wake_tx.as_raw_fd(), byte.as_ptr().cast(), 1) };
+            drop(wake_tx);
+        }
+    }
+
+    #[cfg(windows)]
+    fn signal_stop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.wake_event.signal();
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn signal_stop(&mut self) {}
+
+    async fn stop_and_join(mut self) {
+        self.signal_stop();
+        #[cfg(unix)]
+        if let Some(handle) = self.join.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+        #[cfg(windows)]
+        if let Some(handle) = self.join.take() {
+            let stop = Arc::clone(&self.stop);
+            let wake_event = Arc::clone(&self.wake_event);
+            let _ = tokio::task::spawn_blocking(move || {
+                windows_stdin::cancel_and_join(&stop, &wake_event, handle);
+            })
+            .await;
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = self.join.take();
+        }
+    }
+}
+
+impl Drop for StdinHandle {
+    fn drop(&mut self) {
+        self.signal_stop();
+        #[cfg(unix)]
+        if let Some(handle) = self.join.take() {
+            join_thread_on_drop(handle);
+        }
+        #[cfg(windows)]
+        if let Some(handle) = self.join.take() {
+            let stop = Arc::clone(&self.stop);
+            let wake_event = Arc::clone(&self.wake_event);
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| windows_stdin::cancel_and_join(&stop, &wake_event, handle));
+                }
+                Ok(_) => drop(handle),
+                Err(_) => windows_stdin::cancel_and_join(&stop, &wake_event, handle),
             }
         }
     }
-    saw_session_closed
+}
+
+fn now_ntp_ms() -> u64 {
+    let unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    unix_ms.saturating_add(NTP_UNIX_EPOCH_OFFSET_MS)
+}
+
+fn command_kind_label(kind: &CommandKind) -> &'static str {
+    match kind {
+        CommandKind::Move => "move",
+        CommandKind::Click => "click",
+        CommandKind::Drag => "drag",
+        CommandKind::Scroll => "scroll",
+        CommandKind::Press => "press",
+        CommandKind::Hold => "hold",
+        CommandKind::Hotkey => "hotkey",
+        CommandKind::Text => "text",
+        CommandKind::Sleep => "sleep",
+        CommandKind::Wait => "wait",
+        CommandKind::Stop => "stop",
+        CommandKind::Hangup => "hangup",
+        CommandKind::Release => "release",
+        CommandKind::Inspect => "inspect",
+        CommandKind::Box => "box",
+        CommandKind::Fill => "fill",
+        CommandKind::Rect => "rect",
+        CommandKind::Line => "line",
+        CommandKind::Platter => "platter",
+        CommandKind::Circle => "circle",
+        CommandKind::Arc => "arc",
+        CommandKind::Polyline => "polyline",
+        CommandKind::Label => "label",
+        CommandKind::Canvas => "canvas",
+        CommandKind::Ink => "ink",
+        CommandKind::Angle => "angle",
+        CommandKind::Confirm => "confirm",
+        CommandKind::CancelConfirmation => "confirm.cancel",
+        CommandKind::CanvasList => "canvas.list",
+        CommandKind::ClearAnnotations => "annotations.clear",
+        CommandKind::TaskActivate => "task.activate",
+        CommandKind::TaskDismiss => "task.dismiss",
+        CommandKind::TaskFinish => "task.finish",
+        CommandKind::Other(_) => "other",
+    }
+}
+
+fn allowlisted_command_type(raw: Option<&str>) -> &'static str {
+    match raw {
+        None => "none",
+        Some("move") => "move",
+        Some("click") => "click",
+        Some("drag") => "drag",
+        Some("scroll") => "scroll",
+        Some("press") => "press",
+        Some("hold") => "hold",
+        Some("hotkey") => "hotkey",
+        Some("text") => "text",
+        Some("sleep") => "sleep",
+        Some("wait") => "wait",
+        Some("stop") => "stop",
+        Some("hangup") => "hangup",
+        Some("release") => "release",
+        Some("inspect") => "inspect",
+        Some("confirm") => "confirm",
+        Some("confirm.cancel") => "confirm.cancel",
+        Some("box") => "box",
+        Some("fill") => "fill",
+        Some("rect") => "rect",
+        Some("line") => "line",
+        Some("platter") => "platter",
+        Some("circle") => "circle",
+        Some("arc") => "arc",
+        Some("polyline") => "polyline",
+        Some("label") => "label",
+        Some("canvas") => "canvas",
+        Some("canvas.list") => "canvas.list",
+        Some("ink") => "ink",
+        Some("angle") => "angle",
+        Some("annotations.clear") => "annotations.clear",
+        Some("task.activate") => "task.activate",
+        Some("task.dismiss") => "task.dismiss",
+        Some("task.finish") => "task.finish",
+        Some(_) => "other",
+    }
+}
+
+fn allowlisted_stream_field(raw: Option<&str>) -> &'static str {
+    match raw {
+        None => "none",
+        Some("text") => "text",
+        Some("title") => "title",
+        Some("key") => "key",
+        Some("name") => "name",
+        Some("button") => "button",
+        Some("action") => "action",
+        Some("x") => "x",
+        Some("y") => "y",
+        Some("dx") => "dx",
+        Some("dy") => "dy",
+        Some("ms") => "ms",
+        Some("points") => "points",
+        Some(_) => "other",
+    }
+}
+
+fn build_command_timing(
+    command_id: &str,
+    input_video_capture_ntp_ms: Option<u64>,
+    ready_ntp_ms: u64,
+    ready_at: Instant,
+    start_at: Instant,
+    execution_ms: u64,
+) -> CommandTiming {
+    CommandTiming {
+        command_id: command_id.to_string(),
+        input_video_capture_ntp_ms,
+        capture_to_ready_ms: input_video_capture_ntp_ms.map(|capture| ready_ntp_ms.saturating_sub(capture)),
+        ready_to_start_ms: start_at.saturating_duration_since(ready_at).as_millis() as u64,
+        execution_ms,
+    }
+}
+
+fn log_startup_timing(timing: &StartupTiming) {
+    info!(
+        target: "opendyv_app::telemetry",
+        event = "startup_timing",
+        offer_to_data_channel_open_ms = timing.offer_to_data_channel_open_ms,
+        data_channel_open_to_session_created_ms = timing.data_channel_open_to_session_created_ms,
+        "Recorded session startup timing"
+    );
+}
+
+fn log_command_timing(command_seq: u64, kind: &CommandKind, ok: bool, timing: &CommandTiming) {
+    info!(
+        target: "opendyv_app::telemetry",
+        event = "command_timing",
+        command_seq,
+        command_kind = command_kind_label(kind),
+        ok,
+        input_video_capture_ntp_ms = timing.input_video_capture_ntp_ms,
+        capture_to_ready_ms = timing.capture_to_ready_ms,
+        ready_to_start_ms = timing.ready_to_start_ms,
+        execution_ms = timing.execution_ms,
+        "Recorded command timing"
+    );
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const SUFFIX: &str = "...[truncated]";
+    if max_bytes <= SUFFIX.len() {
+        return String::new();
+    }
+    let mut end = max_bytes - SUFFIX.len();
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + SUFFIX.len());
+    out.push_str(&s[..end]);
+    out.push_str(SUFFIX);
+    out
+}
+
+fn fits_wire_limit(event: &ClientEvent) -> bool {
+    event.to_wire_bytes().is_ok()
+}
+
+fn fit_single_result(batch_seq: Option<u64>, mut res: CommandExecutionResult) -> Option<CommandExecutionResult> {
+    if fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: vec![res.clone()] }) {
+        return Some(res);
+    }
+    res.timing = None;
+    if fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: vec![res.clone()] }) {
+        return Some(res);
+    }
+    if let Some(output) = res.output.as_deref() {
+        res.output = Some(truncate_utf8(output, 1024));
+    }
+    if let Some(err) = res.error.as_deref() {
+        res.error = Some(truncate_utf8(err, 1024));
+    }
+    if fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: vec![res.clone()] }) {
+        return Some(res);
+    }
+    // Try status-only acknowledgement (preserving `ok` without optional output/error) before NACKing.
+    res.output = None;
+    res.error = None;
+    fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: vec![res.clone()] }).then_some(res)
+}
+
+fn partition_command_results(
+    batch_seq: Option<u64>,
+    mut results: Vec<CommandExecutionResult>,
+) -> Vec<Vec<CommandExecutionResult>> {
+    if results.is_empty() {
+        return Vec::new();
+    }
+    if fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: results.clone() }) {
+        return vec![results];
+    }
+    // Strip optional per-command timings first so the whole batch can stay in one wire frame.
+    for res in &mut results {
+        res.timing = None;
+    }
+    if fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: results.clone() }) {
+        return vec![results];
+    }
+    // Otherwise pack into bounded chunks that each fit within MAX_EVENT_BYTES.
+    let mut chunks = Vec::new();
+    let mut current: Vec<CommandExecutionResult> = Vec::new();
+    for res in results {
+        let Some(fitted) = fit_single_result(batch_seq, res) else {
+            continue;
+        };
+        current.push(fitted);
+        if !fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: current.clone() }) {
+            let last = current.pop().expect("just pushed");
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+            }
+            current.push(last);
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+async fn send_command_results_fitted<S: SessionTransport>(
+    session: &S,
+    batch_seq: Option<u64>,
+    results: Vec<CommandExecutionResult>,
+) {
+    if results.is_empty() {
+        return;
+    }
+    let chunks = partition_command_results(batch_seq, results);
+    if chunks.is_empty() {
+        warn!(batch_seq = ?batch_seq, "Command results could not fit within 64 KiB wire limit; sending nack");
+        if let Err(err) = session.send_nack(batch_seq, "command results exceed wire limit".into()).await {
+            warn!("Failed to send computer.input.nack for oversized results: {err}");
+        }
+        return;
+    }
+    for chunk in chunks {
+        if let Err(err) = session.send_command_results(batch_seq, chunk).await {
+            warn!("Failed to send command results: {err}");
+            break;
+        }
+    }
+}
+
+fn partition_telemetry_records(records: Vec<TelemetryRecord>) -> Vec<TelemetryReport> {
+    let mut reports = Vec::new();
+    let mut current: Vec<TelemetryRecord> = Vec::new();
+    for record in records {
+        let single = ClientEvent::TelemetryReport(TelemetryReport {
+            event_id: Uuid::new_v4().to_string(),
+            records: vec![record.clone()],
+        });
+        if single.to_wire_bytes().is_err() {
+            warn!(record_kind = %record.kind, "Skipping oversized telemetry record exceeding {MAX_EVENT_BYTES} bytes");
+            continue;
+        }
+        current.push(record);
+        let candidate = ClientEvent::TelemetryReport(TelemetryReport {
+            event_id: Uuid::new_v4().to_string(),
+            records: current.clone(),
+        });
+        if candidate.to_wire_bytes().is_err() {
+            let last = current.pop().expect("just pushed");
+            if !current.is_empty() {
+                reports.push(TelemetryReport {
+                    event_id: Uuid::new_v4().to_string(),
+                    records: std::mem::take(&mut current),
+                });
+            }
+            current.push(last);
+        }
+    }
+    if !current.is_empty() {
+        reports.push(TelemetryReport { event_id: Uuid::new_v4().to_string(), records: current });
+    }
+    reports
+}
+
+async fn send_telemetry_report<S: SessionTransport>(session: &S, records: Vec<TelemetryRecord>) {
+    for report in partition_telemetry_records(records) {
+        if let Err(err) = session.send_event(&ClientEvent::TelemetryReport(report)).await {
+            warn!("Failed to send telemetry.report: {err}");
+            break;
+        }
+    }
+}
+
+fn startup_timing_record(timing: &StartupTiming) -> Option<TelemetryRecord> {
+    serde_json::to_value(timing).ok().map(|data| TelemetryRecord {
+        kind: "startup_timing".into(),
+        observed_at_ntp_ms: now_ntp_ms(),
+        data,
+    })
+}
+
+fn command_timing_record(command_seq: u64, timing: &CommandTiming) -> Option<TelemetryRecord> {
+    // Use local correlation ID so server-controlled command IDs never leak into telemetry reports.
+    let sanitized = CommandTiming { command_id: format!("cmd-{command_seq}"), ..timing.clone() };
+    serde_json::to_value(&sanitized).ok().map(|data| TelemetryRecord {
+        kind: "command_timing".into(),
+        observed_at_ntp_ms: now_ntp_ms(),
+        data,
+    })
+}
+
+fn server_event_kind(ev: &ServerEvent) -> &'static str {
+    match ev {
+        ServerEvent::SessionCreated { .. } => "session.created",
+        ServerEvent::InputAccepted { .. } => "input.accepted",
+        ServerEvent::ComputerCommands { .. } => "computer.commands",
+        ServerEvent::ComputerLabelUpdated { .. } => "computer.label.updated",
+        ServerEvent::ComputerSafetyStarted { .. } => "computer.safety.started",
+        ServerEvent::ComputerSafetyFinished { .. } => "computer.safety.finished",
+        ServerEvent::ComputerInspectStarted { .. } => "computer.inspect.started",
+        ServerEvent::ToolCall { .. } => "tool.call",
+        ServerEvent::TelemetryFrame(_) => "telemetry.frame",
+        ServerEvent::MemoryUpdate { .. } => "memory.update",
+        ServerEvent::MemoryUpdateChunk { .. } => "memory.update.chunk",
+        ServerEvent::MemoryHistoryRequest(_) => "memory.history.request",
+        ServerEvent::MemoryAttachmentRequest(_) => "memory.attachment.request",
+        ServerEvent::MemoryAttachmentChunk(_) => "memory.attachment.chunk",
+        ServerEvent::MemoryAttachmentUnavailable(_) => "memory.attachment.unavailable",
+        ServerEvent::Error { .. } => "error",
+        ServerEvent::SessionClosed { .. } => "session.closed",
+        ServerEvent::Unknown => "unknown",
+    }
+}
+
+#[derive(Default)]
+struct BatchSeqTracker {
+    last_seq: Option<u64>,
+}
+
+impl BatchSeqTracker {
+    fn check_and_advance(&mut self, batch_seq: Option<u64>) -> std::result::Result<(), String> {
+        match (self.last_seq, batch_seq) {
+            (Some(last), Some(seq)) if seq == last => Err(format!("duplicate batch_seq {seq} (last={last})")),
+            (Some(last), Some(seq)) if seq < last => Err(format!("stale batch_seq {seq} (last={last})")),
+            (Some(last), None) => Err(format!("missing batch_seq after sequenced batch {last}")),
+            (_, Some(seq)) => {
+                self.last_seq = Some(seq);
+                Ok(())
+            }
+            (None, None) => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StreamedCommandState {
+    stream_seq: u64,
+    input_video_capture_ntp_ms: Option<u64>,
+    preview_bytes: usize,
+    delta_chunks: usize,
+}
+
+#[derive(Default)]
+struct CommandStreamTracker {
+    next_stream_seq: u64,
+    active: HashMap<String, StreamedCommandState>,
+    active_order: VecDeque<String>,
+    cancelled: HashSet<String>,
+    capacity_exceeded: bool,
+}
+
+impl CommandStreamTracker {
+    fn is_cancelled(&self, id: &str) -> bool {
+        !id.is_empty() && self.cancelled.contains(id)
+    }
+
+    fn capacity_exceeded(&self) -> bool {
+        self.capacity_exceeded
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.next_stream_seq = self.next_stream_seq.saturating_add(1);
+        self.next_stream_seq
+    }
+
+    /// Records a cancellation without evicting older cancellations. If the bounded
+    /// capacity is exceeded, fails closed by setting `capacity_exceeded = true`.
+    fn record_cancelled(&mut self, id: &str) -> bool {
+        if id.is_empty() {
+            warn!("Received Cancelled command update with empty id");
+            return true;
+        }
+        if self.active.remove(id).is_some() {
+            self.active_order.retain(|existing| existing != id);
+        }
+        if self.cancelled.contains(id) {
+            return true;
+        }
+        if self.cancelled.len() >= MAX_CANCELLED_COMMANDS {
+            self.capacity_exceeded = true;
+            warn!(
+                max_cancelled = MAX_CANCELLED_COMMANDS,
+                "Cancelled command tracker capacity exceeded; failing closed"
+            );
+            return false;
+        }
+        self.cancelled.insert(id.to_string());
+        true
+    }
+
+    fn ensure_active_entry(&mut self, id: &str) -> &mut StreamedCommandState {
+        if !self.active.contains_key(id) {
+            let stream_seq = self.next_seq();
+            self.active_order.push_back(id.to_string());
+            self.active.insert(
+                id.to_string(),
+                StreamedCommandState {
+                    stream_seq,
+                    input_video_capture_ntp_ms: None,
+                    preview_bytes: 0,
+                    delta_chunks: 0,
+                },
+            );
+            while self.active.len() > MAX_TRACKED_COMMANDS {
+                if let Some(evicted) = self.active_order.pop_front() {
+                    self.active.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.active.get_mut(id).expect("entry inserted above")
+    }
+
+    fn apply_non_ready(&mut self, update: &CommandUpdate) -> Option<String> {
+        match update.op {
+            CommandUpdateOp::Begin => {
+                if update.id.is_empty() {
+                    warn!("Received Begin command update with empty id");
+                    return None;
+                }
+                if self.is_cancelled(&update.id) {
+                    debug!(op = "begin", "Ignoring Begin for already-cancelled command");
+                    return None;
+                }
+                let entry = self.ensure_active_entry(&update.id);
+                if update.input_video_capture_ntp_ms.is_some() {
+                    entry.input_video_capture_ntp_ms = update.input_video_capture_ntp_ms;
+                }
+                if let Some(preview) = &update.preview {
+                    entry.preview_bytes = preview.len().min(MAX_PREVIEW_BYTES);
+                }
+                debug!(
+                    stream_seq = entry.stream_seq,
+                    op = "begin",
+                    command_type = allowlisted_command_type(update.command_type.as_deref()),
+                    has_capture_ntp_ms = entry.input_video_capture_ntp_ms.is_some(),
+                    preview_bytes = entry.preview_bytes,
+                    "Tracked streamed command begin"
+                );
+                None
+            }
+            CommandUpdateOp::Delta => {
+                if update.id.is_empty() {
+                    warn!("Received Delta command update with empty id");
+                    return None;
+                }
+                if self.is_cancelled(&update.id) {
+                    debug!(op = "delta", "Ignoring Delta for already-cancelled command");
+                    return None;
+                }
+                let entry = self.ensure_active_entry(&update.id);
+                if update.input_video_capture_ntp_ms.is_some() {
+                    entry.input_video_capture_ntp_ms = update.input_video_capture_ntp_ms;
+                }
+                let delta_bytes = update.append.as_ref().map_or(0, String::len);
+                entry.preview_bytes = entry.preview_bytes.saturating_add(delta_bytes).min(MAX_PREVIEW_BYTES);
+                entry.delta_chunks = entry.delta_chunks.saturating_add(1);
+                debug!(
+                    stream_seq = entry.stream_seq,
+                    op = "delta",
+                    field = allowlisted_stream_field(update.field.as_deref()),
+                    delta_bytes,
+                    delta_chunks = entry.delta_chunks,
+                    "Tracked streamed command delta"
+                );
+                None
+            }
+            CommandUpdateOp::Cancelled => {
+                let seq = self.active.get(&update.id).map(|e| e.stream_seq).unwrap_or_else(|| self.next_seq());
+                self.record_cancelled(&update.id);
+                info!(stream_seq = seq, op = "cancelled", "Marked streamed command cancelled");
+                (!update.id.is_empty()).then(|| update.id.clone())
+            }
+            CommandUpdateOp::Ready => None,
+        }
+    }
+
+    fn take_ready_capture_ntp_ms(&mut self, id: &str, update_capture_ntp_ms: Option<u64>) -> Option<Option<u64>> {
+        if self.is_cancelled(id) {
+            return None;
+        }
+        let tracked = if id.is_empty() {
+            None
+        } else {
+            let entry = self.active.remove(id);
+            if entry.is_some() {
+                self.active_order.retain(|existing| existing != id);
+            }
+            entry
+        };
+        Some(update_capture_ntp_ms.or_else(|| tracked.and_then(|s| s.input_video_capture_ntp_ms)))
+    }
+}
+
+struct ReadyUpdate {
+    update: CommandUpdate,
+    /// True if this was a `Confirm` whose cancellation arrived before execution;
+    /// preserved so it still acts as a failed confirmation gate suppressing later input.
+    cancelled_confirm: bool,
+}
+
+struct ReadyBatch {
+    batch_seq: Option<u64>,
+    received_at: Instant,
+    received_ntp_ms: u64,
+    updates: Vec<ReadyUpdate>,
+    /// True if a prior confirmation failure or safety denial invalidated non-control commands
+    /// that were already queued in this deferred batch.
+    suppressed: bool,
+}
+
+impl ReadyBatch {
+    fn estimated_bytes(&self) -> usize {
+        self.updates.iter().map(|u| serde_json::to_vec(&u.update).map(|v| v.len()).unwrap_or(0)).sum()
+    }
+
+    fn first_terminal_index(&self, tracker: &CommandStreamTracker) -> Option<usize> {
+        self.updates.iter().position(|u| {
+            !u.cancelled_confirm
+                && !tracker.is_cancelled(&u.update.id)
+                && u.update.command.as_ref().is_some_and(|c| matches!(c.kind, CommandKind::Stop | CommandKind::Hangup))
+        })
+    }
+
+    fn has_cancel_confirmation(&self, tracker: &CommandStreamTracker) -> bool {
+        self.updates.iter().any(|u| {
+            !u.cancelled_confirm
+                && !tracker.is_cancelled(&u.update.id)
+                && u.update.command.as_ref().is_some_and(|c| c.kind == CommandKind::CancelConfirmation)
+        })
+    }
+
+    fn apply_cancellation(&mut self, cancelled_id: &str) {
+        if cancelled_id.is_empty() {
+            return;
+        }
+        self.updates.retain_mut(|item| {
+            if item.update.id != cancelled_id {
+                return true;
+            }
+            if item.update.command.as_ref().is_some_and(|c| c.kind == CommandKind::Confirm) {
+                item.cancelled_confirm = true;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+enum IngestedBatch {
+    Rejected,
+    CapacityExceeded,
+    StreamingOnly { cancelled_ids: Vec<String> },
+    Ready { batch: ReadyBatch, cancelled_ids: Vec<String> },
+}
+
+async fn ingest_command_batch<S: SessionTransport>(
+    session: &S,
+    batch_seq_tracker: &mut BatchSeqTracker,
+    stream_tracker: &mut CommandStreamTracker,
+    pending_events: &mut PendingEvents,
+    batch_seq: Option<u64>,
+    updates: Vec<CommandUpdate>,
+) -> IngestedBatch {
+    let received_at = Instant::now();
+    let received_ntp_ms = now_ntp_ms();
+
+    if let Err(reason) = batch_seq_tracker.check_and_advance(batch_seq) {
+        warn!(
+            batch_seq = ?batch_seq,
+            last_batch_seq = ?batch_seq_tracker.last_seq,
+            reason = %reason,
+            "Rejecting out-of-order or conflicting command batch"
+        );
+        if let Err(err) = session.send_nack(batch_seq, reason).await {
+            warn!("Failed to send computer.input.nack: {err}");
+        }
+        return IngestedBatch::Rejected;
+    }
+
+    let mut cancelled_ids = Vec::new();
+    let mut ready_updates = Vec::new();
+
+    // Apply Begin/Delta/Cancelled first so Cancelled in the same batch takes effect
+    // even if listed after a Ready update for the same command id.
+    for u in updates {
+        if u.op == CommandUpdateOp::Ready {
+            if u.command.is_none() {
+                warn!("Ignoring Ready command update without command body");
+                continue;
+            }
+            ready_updates.push(u);
+        } else if let Some(cancelled_id) = stream_tracker.apply_non_ready(&u) {
+            pending_events.apply_cancellation(&cancelled_id);
+            cancelled_ids.push(cancelled_id);
+        }
+    }
+
+    if stream_tracker.capacity_exceeded() {
+        let _ = session.send_nack(batch_seq, "cancellation tracker capacity exceeded".into()).await;
+        return IngestedBatch::CapacityExceeded;
+    }
+
+    let mut prepared = Vec::new();
+    for u in ready_updates {
+        if stream_tracker.is_cancelled(&u.id) {
+            if u.command.as_ref().is_some_and(|c| c.kind == CommandKind::Confirm) {
+                info!("Preserving cancelled Confirm update as a failed confirmation gate");
+                prepared.push(ReadyUpdate { update: u, cancelled_confirm: true });
+            } else {
+                info!("Dropping Ready command cancelled in stream");
+            }
+        } else {
+            prepared.push(ReadyUpdate { update: u, cancelled_confirm: false });
+        }
+    }
+
+    if prepared.is_empty() {
+        IngestedBatch::StreamingOnly { cancelled_ids }
+    } else {
+        IngestedBatch::Ready {
+            batch: ReadyBatch { batch_seq, received_at, received_ntp_ms, updates: prepared, suppressed: false },
+            cancelled_ids,
+        }
+    }
+}
+
+enum QueuedEvent {
+    ReadyBatch(ReadyBatch),
+    Other(ServerEvent),
 }
 
 struct PendingEvents {
-    queue: VecDeque<(ServerEvent, bool, usize)>,
+    queue: VecDeque<(QueuedEvent, usize)>,
     bytes: usize,
 }
 
@@ -384,12 +1787,17 @@ impl PendingEvents {
         Self { queue: VecDeque::new(), bytes: 0 }
     }
 
-    fn push(&mut self, ev: ServerEvent) -> bool {
-        self.push_with_skip(ev, false)
+    fn push_event(&mut self, ev: ServerEvent) -> bool {
+        let size = serde_json::to_vec(&ev).map(|v| v.len()).unwrap_or(0);
+        self.push_sized(QueuedEvent::Other(ev), size)
     }
 
-    fn push_with_skip(&mut self, ev: ServerEvent, skip_commands: bool) -> bool {
-        let size = serde_json::to_vec(&ev).map(|v| v.len()).unwrap_or(0);
+    fn push_ready_batch(&mut self, batch: ReadyBatch) -> bool {
+        let size = batch.estimated_bytes();
+        self.push_sized(QueuedEvent::ReadyBatch(batch), size)
+    }
+
+    fn push_sized(&mut self, item: QueuedEvent, size: usize) -> bool {
         if self.queue.len() >= MAX_PENDING_EVENTS || self.bytes.saturating_add(size) > MAX_PENDING_EVENT_BYTES {
             warn!(
                 "Dropping deferred non-terminal event while busy (queued={}, bytes={})",
@@ -399,117 +1807,250 @@ impl PendingEvents {
             return false;
         }
         self.bytes = self.bytes.saturating_add(size);
-        self.queue.push_back((ev, skip_commands, size));
+        self.queue.push_back((item, size));
         true
     }
 
-    fn mark_all_cancelled(&mut self) {
-        for (_, skip_commands, _) in &mut self.queue {
-            *skip_commands = true;
-        }
+    fn pop_front(&mut self) -> Option<QueuedEvent> {
+        let (ev, size) = self.queue.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(size);
+        Some(ev)
     }
 
-    fn drain_cancelled_command_results(&mut self) -> Vec<(Option<u64>, Vec<CommandExecutionResult>)> {
-        let mut drained = Vec::new();
-        let mut kept = VecDeque::new();
-        let mut kept_bytes = 0usize;
-        while let Some((ev, skip_commands, size)) = self.queue.pop_front() {
-            match ev {
-                ServerEvent::ComputerCommands { batch_seq, updates } => {
-                    let skipped: Vec<CommandExecutionResult> = updates
-                        .into_iter()
-                        .filter(|u| u.op == CommandUpdateOp::Ready && u.command.is_some())
-                        .map(|u| skipped_command(u.id, "input batch cancelled"))
-                        .collect();
-                    if !skipped.is_empty() {
-                        drained.push((batch_seq, skipped));
-                    }
-                }
-                other => {
-                    kept_bytes = kept_bytes.saturating_add(size);
-                    kept.push_back((other, skip_commands, size));
-                }
+    fn apply_cancellation(&mut self, cancelled_id: &str) {
+        for (ev, _) in &mut self.queue {
+            if let QueuedEvent::ReadyBatch(batch) = ev {
+                batch.apply_cancellation(cancelled_id);
             }
         }
-        self.queue = kept;
-        self.bytes = kept_bytes;
-        drained
     }
 
-    fn pop_front(&mut self) -> Option<(ServerEvent, bool)> {
-        let (ev, skip_commands, size) = self.queue.pop_front()?;
-        self.bytes = self.bytes.saturating_sub(size);
-        Some((ev, skip_commands))
-    }
-
-    fn drain_all(&mut self) -> impl Iterator<Item = ServerEvent> + '_ {
-        self.bytes = 0;
-        self.queue.drain(..).map(|(ev, _, _)| ev)
-    }
-}
-
-fn has_executable_command(updates: &[opendyv_protocol::CommandUpdate]) -> bool {
-    updates.iter().any(|u| u.op == CommandUpdateOp::Ready && u.command.is_some())
-}
-
-/// Splits a batch's `CommandExecutionResult` list into chunks guaranteed to fit within
-/// `opendyv_protocol::MAX_EVENT_BYTES` so large cancelled/terminal batches never fail `EventTooLarge`.
-fn chunk_command_results(
-    batch_seq: Option<u64>,
-    results: Vec<CommandExecutionResult>,
-) -> Vec<Vec<CommandExecutionResult>> {
-    if results.is_empty() {
-        return Vec::new();
-    }
-    if (ClientEvent::ComputerCommandResults { batch_seq, results: results.clone() }).to_wire_bytes().is_ok() {
-        return vec![results];
-    }
-    let envelope_bytes = ClientEvent::ComputerCommandResults { batch_seq, results: Vec::new() }
-        .to_wire_bytes()
-        .map(|b| b.len())
-        .unwrap_or(64);
-    let max_payload = opendyv_protocol::MAX_EVENT_BYTES.saturating_sub(envelope_bytes);
-
-    let mut chunks = Vec::new();
-    let mut current = Vec::new();
-    let mut current_bytes = 0usize;
-    for item in results {
-        let item_bytes = serde_json::to_vec(&item).map(|b| b.len()).unwrap_or(0);
-        let sep = usize::from(!current.is_empty());
-        if !current.is_empty() && current_bytes.saturating_add(sep).saturating_add(item_bytes) > max_payload {
-            chunks.push(std::mem::take(&mut current));
-            current_bytes = 0;
+    fn suppress_queued_commands(&mut self) {
+        for (ev, _) in &mut self.queue {
+            if let QueuedEvent::ReadyBatch(batch) = ev {
+                batch.suppressed = true;
+            }
         }
-        current_bytes = current_bytes.saturating_add(usize::from(!current.is_empty())).saturating_add(item_bytes);
-        current.push(item);
     }
-    if !current.is_empty() {
-        chunks.push(current);
+
+    fn has_terminal_session_event(&self) -> bool {
+        self.queue.iter().any(|(ev, _)| {
+            matches!(ev, QueuedEvent::Other(ServerEvent::SessionClosed { .. } | ServerEvent::Error { .. }))
+        })
     }
-    chunks
+
+    fn has_safety_denial(&self) -> bool {
+        self.queue.iter().any(|(ev, _)| {
+            matches!(
+                ev,
+                QueuedEvent::Other(ServerEvent::ComputerSafetyFinished { outcome, .. })
+                    if *outcome != SafetyOutcome::Allowed
+            )
+        })
+    }
+
+    fn has_control_cancelling_confirm(&self, tracker: &CommandStreamTracker) -> bool {
+        self.queue.iter().any(|(ev, _)| match ev {
+            QueuedEvent::ReadyBatch(batch) => {
+                batch.has_cancel_confirmation(tracker) || batch.first_terminal_index(tracker).is_some()
+            }
+            QueuedEvent::Other(ServerEvent::ComputerSafetyFinished { outcome, .. }) => {
+                *outcome != SafetyOutcome::Allowed
+            }
+            QueuedEvent::Other(_) => false,
+        })
+    }
 }
 
-async fn send_command_results_chunked<S: SessionTransport>(
-    session: &S,
-    batch_seq: Option<u64>,
-    results: Vec<CommandExecutionResult>,
-) -> Result<()> {
-    for chunk in chunk_command_results(batch_seq, results) {
-        session.send_command_results(batch_seq, chunk).await?;
-    }
-    Ok(())
+enum ConfirmDecision {
+    Approved,
+    Denied { reason: &'static str },
+    Cancelled { safety_blocked: bool },
+    ExitSession { terminal_batch: Option<ReadyBatch>, fatal_error: Option<anyhow::Error> },
 }
 
-async fn handle_stdin_line<S: SessionTransport>(session: &S, overlay: &OverlayState, line: String) -> bool {
-    if line == "/quit" || line == "/exit" {
+fn bypasses_batch_suppression(kind: &CommandKind) -> bool {
+    matches!(kind, CommandKind::Stop | CommandKind::Hangup | CommandKind::CancelConfirmation | CommandKind::Release)
+}
+
+enum DrainOutcome {
+    Continue { safety_blocked: bool },
+    Exit { terminal_batch: Option<ReadyBatch>, fatal_error: Option<anyhow::Error> },
+}
+
+const MAX_DRAIN_EVENTS: usize = MAX_PENDING_EVENTS * 8;
+
+/// Non-blockingly drains any inbound transport events that are already ready in `session`'s
+/// queue so safety outcomes, cancellations, terminal closures, and simultaneously ready
+/// continuation batches are observed before dispatching the next command or finalizing a
+/// confirmation decision. Fails closed if the receive queue does not drain within budget.
+async fn drain_ready_transport_events<S: SessionTransport>(
+    session: &mut S,
+    config: &EventLoopConfig,
+    batch_seq_tracker: &mut BatchSeqTracker,
+    stream_tracker: &mut CommandStreamTracker,
+    pending_events: &mut PendingEvents,
+) -> DrainOutcome {
+    let mut safety_blocked = false;
+    let mut drained_empty = false;
+    for _ in 0..MAX_DRAIN_EVENTS {
+        let maybe_ev = tokio::select! {
+            biased;
+            ev = session.next_event() => Some(ev),
+            _ = std::future::ready(()) => None,
+        };
+        let Some(ev) = maybe_ev else {
+            drained_empty = true;
+            break;
+        };
+        match ev {
+            None => {
+                println!("Session stream closed.");
+                return DrainOutcome::Exit { terminal_batch: None, fatal_error: None };
+            }
+            Some(ServerEvent::SessionClosed { reason, message }) => {
+                println!("[closed {:?}] {:?}", reason, config.redactor.redact_opt(message.as_deref()));
+                return DrainOutcome::Exit { terminal_batch: None, fatal_error: None };
+            }
+            Some(ServerEvent::Error { code, message }) => {
+                let err = format_server_error(code.as_deref(), message.as_deref(), &config.redactor);
+                eprintln!(
+                    "[error {:?}] {:?}",
+                    config.redactor.redact_opt(code.as_deref()),
+                    config.redactor.redact_opt(message.as_deref())
+                );
+                warn!(event = "server_error", "Received fatal server error; tearing down session");
+                return DrainOutcome::Exit { terminal_batch: None, fatal_error: Some(err) };
+            }
+            Some(ServerEvent::ComputerSafetyFinished { outcome, explanation, .. }) => {
+                println!("[safety] {:?}: {:?}", outcome, config.redactor.redact_opt(explanation.as_deref()));
+                if outcome != SafetyOutcome::Allowed {
+                    safety_blocked = true;
+                }
+            }
+            Some(ServerEvent::ComputerCommands { batch_seq, updates }) => {
+                match ingest_command_batch(
+                    session,
+                    batch_seq_tracker,
+                    stream_tracker,
+                    pending_events,
+                    batch_seq,
+                    updates,
+                )
+                .await
+                {
+                    IngestedBatch::Rejected | IngestedBatch::StreamingOnly { .. } => {}
+                    IngestedBatch::CapacityExceeded => {
+                        return DrainOutcome::Exit {
+                            terminal_batch: None,
+                            fatal_error: Some(anyhow!("cancellation tracker capacity exceeded")),
+                        };
+                    }
+                    IngestedBatch::Ready { batch, .. } => {
+                        if batch.first_terminal_index(stream_tracker).is_some() {
+                            return DrainOutcome::Exit { terminal_batch: Some(batch), fatal_error: None };
+                        }
+                        if !pending_events.push_ready_batch(batch) {
+                            warn!("Deferred command queue overflowed while draining transport; tearing down session");
+                            return DrainOutcome::Exit {
+                                terminal_batch: None,
+                                fatal_error: Some(anyhow!("deferred command queue overflowed")),
+                            };
+                        }
+                    }
+                }
+            }
+            Some(other) => {
+                pending_events.push_event(other);
+            }
+        }
+    }
+    if !drained_empty {
+        warn!(
+            limit = MAX_DRAIN_EVENTS,
+            "Inbound transport drain budget exhausted under sustained traffic; tearing down session"
+        );
+        return DrainOutcome::Exit {
+            terminal_batch: None,
+            fatal_error: Some(anyhow!("inbound transport event flood exceeded drain budget")),
+        };
+    }
+    DrainOutcome::Continue { safety_blocked }
+}
+
+fn new_confirm_challenge() -> String {
+    Uuid::new_v4().simple().to_string()[..6].to_string()
+}
+
+fn parse_confirm_answer(line: &str, challenge: &str) -> Option<bool> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Some(false);
+    }
+    let mut parts = trimmed.split_whitespace();
+    let word = parts.next()?.to_ascii_lowercase();
+    let arg = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    match word.as_str() {
+        "n" | "no" => match arg {
+            None => Some(false),
+            Some(code) if code.eq_ignore_ascii_case(challenge) => Some(false),
+            Some(_) => None,
+        },
+        "y" | "yes" => match arg {
+            Some(code) if code.eq_ignore_ascii_case(challenge) => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn confirm_prompt_text(cmd: &CommandBody) -> &str {
+    cmd.title
+        .as_deref()
+        .or(cmd.text.as_deref())
+        .or(cmd.action.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Confirm requested action")
+}
+
+fn format_server_error(code: Option<&str>, message: Option<&str>, redactor: &TokenRedactor) -> anyhow::Error {
+    let safe_code = redactor.redact_opt(code).map(|s| sanitize_terminal_text(&s)).unwrap_or_else(|| "unknown".into());
+    let safe_msg =
+        redactor.redact_opt(message).map(|s| sanitize_terminal_text(&s)).unwrap_or_else(|| "no details".into());
+    anyhow!("Skydive server error ({safe_code}): {safe_msg}")
+}
+
+async fn handle_stdin_line<S: SessionTransport>(session: &S, overlay: &OverlayState, line: StdinLine) -> bool {
+    let trimmed = line.text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "/quit" || trimmed == "/exit" {
         return true;
     }
-    if line == "/clear" {
+    if trimmed == "/clear" {
         overlay.clear();
         let _ = session.send_event(&ClientEvent::AnnotationsClear {}).await;
         return false;
     }
-    if let Err(err) = session.send_text(line).await {
+    if let Err(err) = session.send_text(trimmed.to_string()).await {
         error!("Failed to send prompt: {err}");
     }
     false
@@ -527,119 +2068,490 @@ async fn wait_for_closed(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
-enum DefaultLoopExit {
-    Shutdown,
-    Quit,
-    TerminalCommand,
-    TransportClosed,
-    TransportClosedWithEvent(Box<ServerEvent>),
-    StreamClosed,
-    SessionClosed(Box<ServerEvent>),
-    DeferredOverflow,
-    DeferredOverflowWithEvent(Box<ServerEvent>),
-}
-
-#[cfg(test)]
-async fn run_event_loop<S, E, F>(
-    session: &mut S,
+async fn acknowledge_terminal_batch<S, E>(
+    session: &S,
     executor: &E,
-    overlay: &OverlayState,
-    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
-    stdin_rx: &mut mpsc::Receiver<String>,
-    shutdown: F,
+    stream_tracker: &mut CommandStreamTracker,
+    next_command_seq: &mut u64,
+    config: &EventLoopConfig,
+    batch: ReadyBatch,
 ) where
     S: SessionTransport,
     E: CommandRunner,
-    F: Future<Output = ()>,
 {
-    let mut output = StdioOutput::unredacted();
-    run_event_loop_with_output(session, executor, overlay, frame_rx, stdin_rx, shutdown, &mut output).await;
+    let Some(idx) = batch.first_terminal_index(stream_tracker) else {
+        return;
+    };
+    let item = &batch.updates[idx];
+    let Some(cmd) = item.update.command.as_ref() else {
+        return;
+    };
+    let Some(capture_ntp_ms) =
+        stream_tracker.take_ready_capture_ntp_ms(&item.update.id, item.update.input_video_capture_ntp_ms)
+    else {
+        return;
+    };
+    *next_command_seq = next_command_seq.saturating_add(1);
+    let command_seq = *next_command_seq;
+    let start_at = Instant::now();
+    let mut res = executor.execute_cancellable(&item.update.id, cmd, None).await;
+    let execution_ms = res.timing.as_ref().map_or_else(|| start_at.elapsed().as_millis() as u64, |t| t.execution_ms);
+    let timing = build_command_timing(
+        &item.update.id,
+        capture_ntp_ms,
+        batch.received_ntp_ms,
+        batch.received_at,
+        start_at,
+        execution_ms,
+    );
+    log_command_timing(command_seq, &cmd.kind, res.ok, &timing);
+    res.timing = Some(timing.clone());
+    println!("[cmd #{command_seq}] {} -> ok={}", command_kind_label(&cmd.kind), res.ok);
+    send_command_results_fitted(session, batch.batch_seq, vec![res]).await;
+    if config.send_telemetry_reports
+        && let Some(record) = command_timing_record(command_seq, &timing)
+    {
+        send_telemetry_report(session, vec![record]).await;
+    }
 }
 
-#[cfg(test)]
-async fn run_event_loop_with_output<S, E, F, O>(
-    session: &mut S,
-    executor: &E,
-    overlay: &OverlayState,
-    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
-    stdin_rx: &mut mpsc::Receiver<String>,
-    shutdown: F,
-    output: &mut O,
-) where
-    S: SessionTransport,
-    E: CommandRunner,
-    F: Future<Output = ()>,
-    O: RunnerOutput,
-{
-    let stop_capture = AtomicBool::new(false);
-    run_event_loop_with_stop_and_output(
-        session,
-        executor,
-        overlay,
-        frame_rx,
-        stdin_rx,
-        &stop_capture,
-        shutdown,
-        output,
-    )
-    .await;
+fn remaining_batch_cancels_confirm(remaining: &[ReadyUpdate], tracker: &CommandStreamTracker) -> bool {
+    remaining.iter().any(|item| {
+        !item.cancelled_confirm
+            && !tracker.is_cancelled(&item.update.id)
+            && item.update.command.as_ref().is_some_and(|c| {
+                matches!(c.kind, CommandKind::CancelConfirmation | CommandKind::Stop | CommandKind::Hangup)
+            })
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_event_loop_with_stop_and_output<S, E, F, O>(
+async fn wait_for_confirmation<S, F>(
+    session: &mut S,
+    command_id: &str,
+    cmd: &CommandBody,
+    remaining_in_batch: &[ReadyUpdate],
+    next_confirm_seq: &mut u64,
+    config: &EventLoopConfig,
+    transport_closed: &mut watch::Receiver<bool>,
+    batch_seq_tracker: &mut BatchSeqTracker,
+    stream_tracker: &mut CommandStreamTracker,
+    pending_events: &mut PendingEvents,
+    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+    video_open: &mut bool,
+    stdin_rx: &mut mpsc::Receiver<StdinLine>,
+    stdin_open: &mut bool,
+    mut shutdown: Pin<&mut F>,
+) -> ConfirmDecision
+where
+    S: SessionTransport,
+    F: Future<Output = ()>,
+{
+    // If a safety denial or control command cancelling this confirmation is already in
+    // memory (later in the same batch or in PendingEvents), honor it without blocking.
+    if pending_events.has_safety_denial() {
+        info!("Cancelling confirmation prompt because a non-allowed safety outcome is already queued");
+        return ConfirmDecision::Cancelled { safety_blocked: true };
+    }
+    if remaining_batch_cancels_confirm(remaining_in_batch, stream_tracker)
+        || pending_events.has_control_cancelling_confirm(stream_tracker)
+    {
+        info!("Cancelling confirmation prompt because a cancellation or stop control is already queued");
+        return ConfirmDecision::Cancelled { safety_blocked: false };
+    }
+
+    if config.dry_run {
+        info!("[dry-run] skipping interactive confirmation");
+        return ConfirmDecision::Approved;
+    }
+    if !config.interactive_stdin {
+        warn!("Denying confirmation request in non-interactive mode");
+        return ConfirmDecision::Denied { reason: "confirmation denied: non-interactive stdin" };
+    }
+    if !*stdin_open {
+        warn!("Denying confirmation request: stdin closed");
+        return ConfirmDecision::Denied { reason: "confirmation denied: stdin closed" };
+    }
+    if pending_events.has_terminal_session_event() {
+        info!("Skipping interactive confirmation prompt because a terminal session event is already queued");
+        return ConfirmDecision::Cancelled { safety_blocked: false };
+    }
+
+    // Drain any buffered stdin lines typed before this prompt is shown so pre-existing
+    // input can never approve a confirmation the user has not seen yet.
+    loop {
+        match stdin_rx.try_recv() {
+            Ok(line) => {
+                let trimmed = line.text.trim();
+                if trimmed == "/quit" || trimmed == "/exit" {
+                    info!("Exiting Skydive session on queued {trimmed} before confirmation prompt");
+                    return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
+                }
+                debug!("Discarded buffered stdin line collected before confirmation prompt");
+            }
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                *stdin_open = false;
+                warn!("Denying confirmation request: stdin closed");
+                return ConfirmDecision::Denied { reason: "confirmation denied: stdin closed" };
+            }
+        }
+    }
+
+    *next_confirm_seq = next_confirm_seq.saturating_add(1);
+    let confirm_seq = *next_confirm_seq;
+    let challenge = new_confirm_challenge();
+    let prompt = sanitize_terminal_text(&config.redactor.redact(confirm_prompt_text(cmd)));
+    print!("[confirm #{challenge}] \"{prompt}\" -> reply [y {challenge} / n]: ");
+    let _ = std::io::stdout().flush();
+    let prompted_at = Instant::now();
+    #[cfg(test)]
+    if let Some(observer) = &config.confirm_observer {
+        let _ = observer.send(challenge.clone());
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                info!("Shutting down Skydive session during confirmation prompt");
+                return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
+            }
+            _ = wait_for_closed(transport_closed) => {
+                println!("Session transport closed.");
+                return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
+            }
+            maybe_line = stdin_rx.recv(), if *stdin_open => {
+                match maybe_line {
+                    Some(line) => {
+                        let trimmed = line.text.trim();
+                        if trimmed == "/quit" || trimmed == "/exit" {
+                            info!("Exiting Skydive session on {trimmed} during confirmation prompt");
+                            return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
+                        }
+                        if line.received_at < prompted_at {
+                            debug!(confirm_seq, "Ignored stale stdin line captured before confirmation prompt");
+                            continue;
+                        }
+                        match parse_confirm_answer(trimmed, &challenge) {
+                            Some(true) => {
+                                // Drain any already-ready transport events before committing approval
+                                // so a simultaneously ready server cancellation, safety block, Stop,
+                                // or SessionClosed always wins over stdin approval.
+                                match drain_ready_transport_events(
+                                    session,
+                                    config,
+                                    batch_seq_tracker,
+                                    stream_tracker,
+                                    pending_events,
+                                )
+                                .await
+                                {
+                                    DrainOutcome::Exit { terminal_batch, fatal_error } => {
+                                        return ConfirmDecision::ExitSession { terminal_batch, fatal_error };
+                                    }
+                                    DrainOutcome::Continue { safety_blocked: true } => {
+                                        info!(confirm_seq, "Safety outcome cancelled confirmation before approval");
+                                        return ConfirmDecision::Cancelled { safety_blocked: true };
+                                    }
+                                    DrainOutcome::Continue { safety_blocked: false } => {
+                                        if pending_events.has_safety_denial() {
+                                            info!(
+                                                confirm_seq,
+                                                "Queued safety denial cancelled confirmation before approval"
+                                            );
+                                            return ConfirmDecision::Cancelled { safety_blocked: true };
+                                        }
+                                        if pending_events.has_terminal_session_event() {
+                                            return ConfirmDecision::ExitSession {
+                                                terminal_batch: None,
+                                                fatal_error: None,
+                                            };
+                                        }
+                                        if (!command_id.is_empty() && stream_tracker.is_cancelled(command_id))
+                                            || pending_events.has_control_cancelling_confirm(stream_tracker)
+                                        {
+                                            info!(confirm_seq, "Server cancellation arrived before approval committed");
+                                            return ConfirmDecision::Cancelled { safety_blocked: false };
+                                        }
+                                        return ConfirmDecision::Approved;
+                                    }
+                                }
+                            }
+                            Some(false) => {
+                                return ConfirmDecision::Denied { reason: "confirmation denied by user" };
+                            }
+                            None => {
+                                print!("Reply 'y {challenge}' (approve), 'n' (deny), or '/quit' to exit: ");
+                                let _ = std::io::stdout().flush();
+                            }
+                        }
+                    }
+                    None => {
+                        *stdin_open = false;
+                        warn!(confirm_seq, "Denying confirmation request: stdin closed");
+                        return ConfirmDecision::Denied { reason: "confirmation denied: stdin closed" };
+                    }
+                }
+            }
+            next_ev = session.next_event() => {
+                match next_ev {
+                    None => {
+                        println!("Session stream closed.");
+                        return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
+                    }
+                    Some(ServerEvent::SessionClosed { reason, message }) => {
+                        println!("[closed {:?}] {:?}", reason, config.redactor.redact_opt(message.as_deref()));
+                        return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
+                    }
+                    Some(ServerEvent::Error { code, message }) => {
+                        let err = format_server_error(code.as_deref(), message.as_deref(), &config.redactor);
+                        eprintln!("[error {:?}] {:?}", config.redactor.redact_opt(code.as_deref()), config.redactor.redact_opt(message.as_deref()));
+                        warn!(event = "server_error", "Received fatal server error during confirmation; tearing down session");
+                        return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: Some(err) };
+                    }
+                    Some(ServerEvent::ComputerSafetyFinished { outcome, explanation, .. }) => {
+                        println!("[safety] {:?}: {:?}", outcome, config.redactor.redact_opt(explanation.as_deref()));
+                        if outcome != SafetyOutcome::Allowed {
+                            warn!(confirm_seq, outcome = ?outcome, "Cancelling confirmation due to non-allowed safety outcome");
+                            return ConfirmDecision::Cancelled { safety_blocked: true };
+                        }
+                    }
+                    Some(ServerEvent::ComputerCommands { batch_seq, updates }) => {
+                        match ingest_command_batch(
+                            session,
+                            batch_seq_tracker,
+                            stream_tracker,
+                            pending_events,
+                            batch_seq,
+                            updates,
+                        )
+                        .await
+                        {
+                            IngestedBatch::Rejected => {}
+                            IngestedBatch::CapacityExceeded => {
+                                return ConfirmDecision::ExitSession {
+                                    terminal_batch: None,
+                                    fatal_error: Some(anyhow!("cancellation tracker capacity exceeded")),
+                                };
+                            }
+                            IngestedBatch::StreamingOnly { cancelled_ids } => {
+                                if !command_id.is_empty() && cancelled_ids.iter().any(|id| id == command_id) {
+                                    info!(confirm_seq, "Pending confirmation cancelled by stream update");
+                                    return ConfirmDecision::Cancelled { safety_blocked: false };
+                                }
+                            }
+                            IngestedBatch::Ready { batch, cancelled_ids } => {
+                                if batch.first_terminal_index(stream_tracker).is_some() {
+                                    info!("Exiting Skydive session on Stop/Hangup during confirmation prompt");
+                                    return ConfirmDecision::ExitSession {
+                                        terminal_batch: Some(batch),
+                                        fatal_error: None,
+                                    };
+                                }
+                                let cancels_confirm = batch.has_cancel_confirmation(stream_tracker)
+                                    || (!command_id.is_empty() && cancelled_ids.iter().any(|id| id == command_id));
+                                if !pending_events.push_ready_batch(batch) {
+                                    warn!("Deferred command queue overflowed during confirmation; tearing down session");
+                                    return ConfirmDecision::ExitSession {
+                                        terminal_batch: None,
+                                        fatal_error: Some(anyhow!("deferred command queue overflowed")),
+                                    };
+                                }
+                                if cancels_confirm {
+                                    info!(confirm_seq, "Pending confirmation cancelled by server");
+                                    return ConfirmDecision::Cancelled { safety_blocked: false };
+                                }
+                            }
+                        }
+                    }
+                    Some(other_ev) => {
+                        pending_events.push_event(other_ev);
+                    }
+                }
+            }
+            maybe_frame = frame_rx.recv(), if *video_open => {
+                match maybe_frame {
+                    Some(frame) => {
+                        if let Err(err) = session.push_video_frame(frame).await {
+                            warn!("Failed to push H.264 frame: {err}");
+                        }
+                    }
+                    None => {
+                        *video_open = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+const TEARDOWN_DRAIN_MAX_WAIT: Duration = Duration::from_millis(75);
+
+fn emit_disconnect_diagnostic(redactor: &TokenRedactor, event: ServerEvent) -> Option<anyhow::Error> {
+    match event {
+        ServerEvent::Error { code, message } => {
+            let err = format_server_error(code.as_deref(), message.as_deref(), redactor);
+            eprintln!(
+                "[error {:?}] {:?}",
+                redactor.redact_opt(code.as_deref()).map(|s| sanitize_terminal_text(&s)),
+                redactor.redact_opt(message.as_deref()).map(|s| sanitize_terminal_text(&s))
+            );
+            Some(err)
+        }
+        ServerEvent::SessionClosed { reason, message } => {
+            println!(
+                "[closed {:?}] {:?}",
+                reason,
+                redactor.redact_opt(message.as_deref()).map(|s| sanitize_terminal_text(&s))
+            );
+            None
+        }
+        _ => None,
+    }
+}
+
+fn drain_teardown_diagnostics<S: SessionTransport>(
+    session: &mut S,
+    redactor: &TokenRedactor,
+    pending_events: Option<&mut PendingEvents>,
+) -> Option<anyhow::Error> {
+    let deadline = Instant::now() + TEARDOWN_DRAIN_MAX_WAIT;
+    let mut fatal_err: Option<anyhow::Error> = None;
+    if let Some(pending) = pending_events {
+        while Instant::now() < deadline {
+            let Some(item) = pending.pop_front() else {
+                break;
+            };
+            if let QueuedEvent::Other(ev) = item
+                && let Some(err) = emit_disconnect_diagnostic(redactor, ev)
+                && fatal_err.is_none()
+            {
+                fatal_err = Some(err);
+            }
+        }
+    }
+    while Instant::now() < deadline {
+        let Some(ev) = session.try_next_disconnect_diagnostic() else {
+            break;
+        };
+        if let Some(err) = emit_disconnect_diagnostic(redactor, ev)
+            && fatal_err.is_none()
+        {
+            fatal_err = Some(err);
+        }
+    }
+    fatal_err
+}
+
+async fn teardown_session<S, E>(
+    session: &mut S,
+    executor: &E,
+    capture: Option<CaptureHandle>,
+    stdin_rx: &mut mpsc::Receiver<StdinLine>,
+    stdin_handle: Option<StdinHandle>,
+    redactor: &TokenRedactor,
+    pending_events: Option<&mut PendingEvents>,
+) -> Option<anyhow::Error>
+where
+    S: SessionTransport,
+    E: CommandRunner,
+{
+    // Signal background threads immediately so capture portal prompts and idle stdin begin
+    // unwinding in parallel with input release and WebRTC peer closure.
+    if let Some(ref capture) = capture {
+        capture.signal_stop();
+    }
+    if let Err(err) = executor.shutdown().await {
+        warn!("Failed to release held inputs during session teardown: {err}");
+    }
+    if let Err(err) = session.close().await {
+        warn!("Failed to close session during teardown: {err}");
+    }
+    if let Some(capture) = capture {
+        capture.stop_and_join().await;
+    }
+    stdin_rx.close();
+    if let Some(stdin_handle) = stdin_handle {
+        stdin_handle.stop_and_join().await;
+    }
+    // Drain disconnect diagnostics AFTER `session.close()` so WebRTC driver-staged errors and
+    // session.closed events flushed during close are still surfaced and propagated.
+    drain_teardown_diagnostics(session, redactor, pending_events)
+}
+
+async fn emit_startup_timing<S: SessionTransport>(session: &S, config: &mut EventLoopConfig) {
+    if let Some(startup_timing) = config.startup_timing.take() {
+        log_startup_timing(&startup_timing);
+        if config.send_telemetry_reports
+            && let Some(record) = startup_timing_record(&startup_timing)
+        {
+            send_telemetry_report(session, vec![record]).await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_event_loop_with_config<S, E, F>(
     session: &mut S,
     executor: &E,
     overlay: &OverlayState,
+    capture: Option<CaptureHandle>,
+    stdin_handle: Option<StdinHandle>,
     frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
-    stdin_rx: &mut mpsc::Receiver<String>,
-    stop_capture: &AtomicBool,
+    stdin_rx: &mut mpsc::Receiver<StdinLine>,
+    mut config: EventLoopConfig,
     shutdown: F,
-    output: &mut O,
-) where
+) -> Result<()>
+where
     S: SessionTransport,
     E: CommandRunner,
     F: Future<Output = ()>,
-    O: RunnerOutput,
 {
     tokio::pin!(shutdown);
     let mut transport_closed = session.closed_watcher();
     let mut pending_events = PendingEvents::new();
-    let mut pending_diagnostics: VecDeque<ServerEvent> = VecDeque::new();
-    let mut pending_stdin: VecDeque<String> = VecDeque::new();
+    let mut pending_stdin: VecDeque<StdinLine> = VecDeque::new();
+    let mut batch_seq_tracker = BatchSeqTracker::default();
+    let mut stream_tracker = CommandStreamTracker::default();
+    let mut next_confirm_seq: u64 = 0;
+    let mut next_command_seq: u64 = 0;
     let mut stdin_open = true;
+    let mut video_open = true;
+    let mut exit_result: Result<()> = Ok(());
 
-    let exit = loop {
+    emit_startup_timing(session, &mut config).await;
+
+    loop {
         if *transport_closed.borrow() {
-            break DefaultLoopExit::TransportClosed;
-        }
-        if let Some(ev) = pending_diagnostics.pop_front() {
-            emit_disconnect_diagnostic(output, ev);
-            continue;
+            println!("Session transport closed.");
+            break;
         }
         if let Some(line) = pending_stdin.pop_front() {
             if handle_stdin_line(session, overlay, line).await {
-                break DefaultLoopExit::Quit;
+                break;
             }
             continue;
         }
 
-        let (event, skip_commands) = if let Some(ev) = pending_events.pop_front() {
+        let queued = if let Some(ev) = pending_events.pop_front() {
             ev
         } else {
             tokio::select! {
                 biased;
                 _ = &mut shutdown => {
                     info!("Shutting down Skydive session");
-                    break DefaultLoopExit::Shutdown;
+                    break;
                 }
                 _ = wait_for_closed(&mut transport_closed) => {
-                    break DefaultLoopExit::TransportClosed;
+                    println!("Session transport closed.");
+                    break;
                 }
                 maybe_line = stdin_rx.recv(), if stdin_open => {
                     match maybe_line {
                         Some(line) => {
                             if handle_stdin_line(session, overlay, line).await {
-                                break DefaultLoopExit::Quit;
+                                break;
                             }
                         }
                         None => {
@@ -650,79 +2562,430 @@ async fn run_event_loop_with_stop_and_output<S, E, F, O>(
                 }
                 ev = session.next_event() => {
                     let Some(event) = ev else {
-                        break DefaultLoopExit::StreamClosed;
+                        println!("Session stream closed.");
+                        break;
                     };
-                    if *transport_closed.borrow() {
-                        break DefaultLoopExit::TransportClosedWithEvent(Box::new(event));
+                    match event {
+                        ServerEvent::ComputerCommands { batch_seq, updates } => {
+                            match ingest_command_batch(
+                                session,
+                                &mut batch_seq_tracker,
+                                &mut stream_tracker,
+                                &mut pending_events,
+                                batch_seq,
+                                updates,
+                            )
+                            .await
+                            {
+                                IngestedBatch::Rejected | IngestedBatch::StreamingOnly { .. } => continue,
+                                IngestedBatch::CapacityExceeded => {
+                                    exit_result = Err(anyhow!("cancellation tracker capacity exceeded"));
+                                    break;
+                                }
+                                IngestedBatch::Ready { batch, .. } => QueuedEvent::ReadyBatch(batch),
+                            }
+                        }
+                        other => QueuedEvent::Other(other),
                     }
-                    (event, false)
                 }
-                Some(frame) = frame_rx.recv() => {
-                    if let Err(err) = session.push_video_frame(frame).await {
-                        warn!("Failed to push H.264 frame: {err}");
+                maybe_frame = frame_rx.recv(), if video_open => {
+                    match maybe_frame {
+                        Some(frame) => {
+                            if let Err(err) = session.push_video_frame(frame).await {
+                                warn!("Failed to push H.264 frame: {err}");
+                            }
+                        }
+                        None => {
+                            video_open = false;
+                        }
                     }
                     continue;
                 }
             }
         };
 
-        match event {
-            ServerEvent::ComputerLabelUpdated { title, .. } => {
-                if let Some(t) = title {
-                    output.status(&t);
-                    overlay.set_status_label(Some(t));
-                }
-            }
-            ServerEvent::ComputerCommands { batch_seq, updates } => {
+        match queued {
+            QueuedEvent::ReadyBatch(batch) => {
+                let batch_seq = batch.batch_seq;
+                let received_at = batch.received_at;
+                let received_ntp_ms = batch.received_ntp_ms;
                 let mut results = Vec::new();
-                let mut extra_results: Vec<(Option<u64>, Vec<CommandExecutionResult>)> = Vec::new();
-                let mut exit_reason: Option<DefaultLoopExit> = None;
+                let mut timing_records = Vec::new();
+                let mut should_exit = false;
                 let mut skip_send_results = false;
-                let mut batch_cancelled = skip_commands || updates.iter().any(|u| u.op == CommandUpdateOp::Cancelled);
-                if batch_cancelled {
-                    pending_events.mark_all_cancelled();
-                    if let Err(err) = executor.release_all().await {
-                        warn!("Failed to release held inputs on cancelled command batch: {err}");
-                    }
-                }
+                let mut pending_terminal_batch: Option<ReadyBatch> = None;
+                let mut confirm_aborted = batch.suppressed;
+                let mut has_approved_confirm = false;
+                let mut approved_confirm_ids: Vec<String> = Vec::new();
+                let mut batch_failed = false;
 
-                for u in updates {
+                let updates = batch.updates;
+                for (idx, item) in updates.iter().enumerate() {
                     if *transport_closed.borrow() {
-                        exit_reason = Some(DefaultLoopExit::TransportClosed);
+                        println!("Session transport closed.");
+                        should_exit = true;
                         skip_send_results = true;
                         break;
                     }
-                    if u.op == CommandUpdateOp::Ready
-                        && let Some(cmd) = u.command
+                    match drain_ready_transport_events(
+                        session,
+                        &config,
+                        &mut batch_seq_tracker,
+                        &mut stream_tracker,
+                        &mut pending_events,
+                    )
+                    .await
                     {
-                        let is_terminal = matches!(cmd.kind, CommandKind::Stop | CommandKind::Hangup);
-                        if (batch_cancelled && !is_terminal) || exit_reason.is_some() {
-                            results.push(skipped_command(u.id, "input batch cancelled"));
-                            continue;
+                        DrainOutcome::Continue { safety_blocked: false } => {}
+                        DrainOutcome::Continue { safety_blocked: true } => {
+                            if let Err(err) = executor.release_all().await {
+                                warn!("Failed to release held inputs on ready safety outcome: {err}");
+                            }
+                            batch_failed = true;
+                            pending_events.suppress_queued_commands();
                         }
-                        let res = {
-                            let exec_fut = executor.execute(&u.id, &cmd);
+                        DrainOutcome::Exit { terminal_batch, fatal_error } => {
+                            should_exit = true;
+                            if let Some(err) = fatal_error {
+                                exit_result = Err(err);
+                            }
+                            if terminal_batch.is_none() {
+                                skip_send_results = true;
+                            }
+                            pending_terminal_batch = terminal_batch;
+                            break;
+                        }
+                    }
+
+                    if has_approved_confirm
+                        && (approved_confirm_ids.iter().any(|cid| stream_tracker.is_cancelled(cid))
+                            || pending_events.has_control_cancelling_confirm(&stream_tracker))
+                    {
+                        confirm_aborted = true;
+                        pending_events.suppress_queued_commands();
+                        if let Err(err) = executor.release_all().await {
+                            warn!("Failed to release held inputs after confirmation revocation: {err}");
+                        }
+                    }
+
+                    let u = &item.update;
+                    let Some(cmd) = u.command.as_ref() else {
+                        continue;
+                    };
+                    let remaining = &updates[(idx + 1)..];
+                    let is_terminal = matches!(cmd.kind, CommandKind::Stop | CommandKind::Hangup);
+
+                    if item.cancelled_confirm
+                        || (cmd.kind == CommandKind::Confirm && stream_tracker.is_cancelled(&u.id))
+                    {
+                        confirm_aborted = true;
+                        if let Err(err) = executor.release_all().await {
+                            warn!("Failed to release held inputs on cancelled confirmation: {err}");
+                        }
+                        match drain_ready_transport_events(
+                            session,
+                            &config,
+                            &mut batch_seq_tracker,
+                            &mut stream_tracker,
+                            &mut pending_events,
+                        )
+                        .await
+                        {
+                            DrainOutcome::Continue { safety_blocked } => {
+                                if safety_blocked {
+                                    if let Err(err) = executor.release_all().await {
+                                        warn!("Failed to release held inputs on safety outcome: {err}");
+                                    }
+                                    batch_failed = true;
+                                }
+                            }
+                            DrainOutcome::Exit { terminal_batch, fatal_error } => {
+                                should_exit = true;
+                                if let Some(err) = fatal_error {
+                                    exit_result = Err(err);
+                                }
+                                if terminal_batch.is_none() {
+                                    skip_send_results = true;
+                                }
+                                pending_terminal_batch = terminal_batch;
+                            }
+                        }
+                        pending_events.suppress_queued_commands();
+                        next_command_seq = next_command_seq.saturating_add(1);
+                        let command_seq = next_command_seq;
+                        let start_at = Instant::now();
+                        let timing = build_command_timing(
+                            &u.id,
+                            u.input_video_capture_ntp_ms,
+                            received_ntp_ms,
+                            received_at,
+                            start_at,
+                            0,
+                        );
+                        log_command_timing(command_seq, &cmd.kind, false, &timing);
+                        if config.send_telemetry_reports
+                            && let Some(record) = command_timing_record(command_seq, &timing)
+                        {
+                            timing_records.push(record);
+                        }
+                        results.push(CommandExecutionResult {
+                            command_id: u.id.clone(),
+                            ok: false,
+                            error: Some("confirmation cancelled".into()),
+                            output: Some("confirmation_cancelled".into()),
+                            timing: Some(timing),
+                        });
+                        println!("[cmd #{command_seq}] {} -> ok=false", command_kind_label(&cmd.kind));
+                        if should_exit {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let Some(capture_ntp_ms) =
+                        stream_tracker.take_ready_capture_ntp_ms(&u.id, u.input_video_capture_ntp_ms)
+                    else {
+                        info!("Skipping cancelled command in batch");
+                        continue;
+                    };
+
+                    if batch_failed && !bypasses_batch_suppression(&cmd.kind) {
+                        info!(
+                            command_kind = command_kind_label(&cmd.kind),
+                            "Skipping command after earlier failure in batch"
+                        );
+                        results.push(CommandExecutionResult {
+                            command_id: u.id.clone(),
+                            ok: false,
+                            error: Some("skipped after earlier command failure".into()),
+                            output: None,
+                            timing: None,
+                        });
+                        continue;
+                    }
+
+                    if confirm_aborted && !bypasses_batch_suppression(&cmd.kind) {
+                        info!(
+                            command_kind = command_kind_label(&cmd.kind),
+                            "Skipping command after denied or cancelled confirmation"
+                        );
+                        continue;
+                    }
+
+                    next_command_seq = next_command_seq.saturating_add(1);
+                    let command_seq = next_command_seq;
+                    let start_at = Instant::now();
+                    let mut cancelled_active = false;
+                    let res = if cmd.kind == CommandKind::Confirm {
+                        // Release any held keys/buttons before prompting so held modifiers cannot
+                        // interfere with entering the confirmation challenge or alter guarded input.
+                        // If release fails, fail closed and deny the confirmation instead of prompting.
+                        let pre_release_err = if !config.dry_run { executor.release_all().await.err() } else { None };
+                        if let Some(err) = pre_release_err {
+                            warn!("Denying confirmation because held inputs could not be released: {err}");
+                            confirm_aborted = true;
+                            batch_failed = true;
+                            match drain_ready_transport_events(
+                                session,
+                                &config,
+                                &mut batch_seq_tracker,
+                                &mut stream_tracker,
+                                &mut pending_events,
+                            )
+                            .await
+                            {
+                                DrainOutcome::Continue { .. } => {}
+                                DrainOutcome::Exit { terminal_batch, fatal_error } => {
+                                    should_exit = true;
+                                    if let Some(err) = fatal_error {
+                                        exit_result = Err(err);
+                                    }
+                                    if terminal_batch.is_none() {
+                                        skip_send_results = true;
+                                    }
+                                    pending_terminal_batch = terminal_batch;
+                                }
+                            }
+                            pending_events.suppress_queued_commands();
+                            Some(CommandExecutionResult {
+                                command_id: u.id.clone(),
+                                ok: false,
+                                error: Some("confirmation denied: failed to release held inputs".into()),
+                                output: Some("denied".into()),
+                                timing: None,
+                            })
+                        } else {
+                            match wait_for_confirmation(
+                                session,
+                                &u.id,
+                                cmd,
+                                remaining,
+                                &mut next_confirm_seq,
+                                &config,
+                                &mut transport_closed,
+                                &mut batch_seq_tracker,
+                                &mut stream_tracker,
+                                &mut pending_events,
+                                frame_rx,
+                                &mut video_open,
+                                stdin_rx,
+                                &mut stdin_open,
+                                shutdown.as_mut(),
+                            )
+                            .await
+                            {
+                                ConfirmDecision::Approved => {
+                                    has_approved_confirm = true;
+                                    if !u.id.is_empty() {
+                                        approved_confirm_ids.push(u.id.clone());
+                                    }
+                                    Some(CommandExecutionResult {
+                                        command_id: u.id.clone(),
+                                        ok: true,
+                                        error: None,
+                                        output: Some(if config.dry_run { "dry-run" } else { "confirmed" }.into()),
+                                        timing: None,
+                                    })
+                                }
+                                ConfirmDecision::Denied { reason } => {
+                                    confirm_aborted = true;
+                                    if let Err(err) = executor.release_all().await {
+                                        warn!("Failed to release held inputs on denied confirmation: {err}");
+                                    }
+                                    match drain_ready_transport_events(
+                                        session,
+                                        &config,
+                                        &mut batch_seq_tracker,
+                                        &mut stream_tracker,
+                                        &mut pending_events,
+                                    )
+                                    .await
+                                    {
+                                        DrainOutcome::Continue { safety_blocked } => {
+                                            if safety_blocked {
+                                                if let Err(err) = executor.release_all().await {
+                                                    warn!("Failed to release held inputs on safety outcome: {err}");
+                                                }
+                                                batch_failed = true;
+                                            }
+                                        }
+                                        DrainOutcome::Exit { terminal_batch, fatal_error } => {
+                                            should_exit = true;
+                                            if let Some(err) = fatal_error {
+                                                exit_result = Err(err);
+                                            }
+                                            if terminal_batch.is_none() {
+                                                skip_send_results = true;
+                                            }
+                                            pending_terminal_batch = terminal_batch;
+                                        }
+                                    }
+                                    pending_events.suppress_queued_commands();
+                                    Some(CommandExecutionResult {
+                                        command_id: u.id.clone(),
+                                        ok: false,
+                                        error: Some(reason.into()),
+                                        output: Some("denied".into()),
+                                        timing: None,
+                                    })
+                                }
+                                ConfirmDecision::Cancelled { mut safety_blocked } => {
+                                    confirm_aborted = true;
+                                    match drain_ready_transport_events(
+                                        session,
+                                        &config,
+                                        &mut batch_seq_tracker,
+                                        &mut stream_tracker,
+                                        &mut pending_events,
+                                    )
+                                    .await
+                                    {
+                                        DrainOutcome::Continue { safety_blocked: drained_safety } => {
+                                            safety_blocked |= drained_safety;
+                                        }
+                                        DrainOutcome::Exit { terminal_batch, fatal_error } => {
+                                            should_exit = true;
+                                            if let Some(err) = fatal_error {
+                                                exit_result = Err(err);
+                                            }
+                                            if terminal_batch.is_none() {
+                                                skip_send_results = true;
+                                            }
+                                            pending_terminal_batch = terminal_batch;
+                                        }
+                                    }
+                                    if safety_blocked {
+                                        batch_failed = true;
+                                    }
+                                    if let Err(err) = executor.release_all().await {
+                                        warn!("Failed to release held inputs on cancelled confirmation: {err}");
+                                    }
+                                    pending_events.suppress_queued_commands();
+                                    Some(CommandExecutionResult {
+                                        command_id: u.id.clone(),
+                                        ok: false,
+                                        error: Some(
+                                            if safety_blocked {
+                                                "confirmation cancelled by safety outcome"
+                                            } else {
+                                                "confirmation cancelled"
+                                            }
+                                            .into(),
+                                        ),
+                                        output: Some("confirmation_cancelled".into()),
+                                        timing: None,
+                                    })
+                                }
+                                ConfirmDecision::ExitSession { terminal_batch, fatal_error } => {
+                                    should_exit = true;
+                                    if let Some(err) = fatal_error {
+                                        exit_result = Err(err);
+                                    }
+                                    if terminal_batch.is_none() {
+                                        skip_send_results = true;
+                                    }
+                                    pending_terminal_batch = terminal_batch;
+                                    None
+                                }
+                            }
+                        }
+                    } else {
+                        let mut safety_aborted = false;
+                        let mut settle_future = false;
+                        let exec_res = {
+                            let (cancel_tx, cancel_rx) = watch::channel(false);
+                            let exec_fut = executor.execute_cancellable(&u.id, cmd, Some(&cancel_rx));
                             tokio::pin!(exec_fut);
 
-                            loop {
+                            let res = loop {
                                 tokio::select! {
                                     biased;
                                     _ = &mut shutdown => {
                                         info!("Shutting down Skydive session during command execution");
-                                        exit_reason = Some(DefaultLoopExit::Shutdown);
+                                        cancel_tx.send_replace(true);
+                                        settle_future = true;
+                                        should_exit = true;
                                         skip_send_results = true;
                                         break None;
                                     }
                                     _ = wait_for_closed(&mut transport_closed) => {
-                                        exit_reason = Some(DefaultLoopExit::TransportClosed);
+                                        println!("Session transport closed.");
+                                        cancel_tx.send_replace(true);
+                                        settle_future = true;
+                                        should_exit = true;
                                         skip_send_results = true;
                                         break None;
                                     }
+                                    res = &mut exec_fut => {
+                                        break Some(res);
+                                    }
                                     maybe_line = stdin_rx.recv(), if stdin_open => {
                                         match maybe_line {
-                                            Some(line) if line == "/quit" || line == "/exit" => {
-                                                info!("Exiting Skydive session on {line} during command execution");
-                                                exit_reason = Some(DefaultLoopExit::Quit);
+                                            Some(line) if line.text.trim() == "/quit" || line.text.trim() == "/exit" => {
+                                                info!("Exiting Skydive session on {} during command execution", line.text.trim());
+                                                cancel_tx.send_replace(true);
+                                                settle_future = true;
+                                                should_exit = true;
                                                 skip_send_results = true;
                                                 break None;
                                             }
@@ -741,261 +3004,398 @@ async fn run_event_loop_with_stop_and_output<S, E, F, O>(
                                     next_ev = session.next_event() => {
                                         match next_ev {
                                             None => {
-                                                exit_reason = Some(DefaultLoopExit::StreamClosed);
+                                                println!("Session stream closed.");
+                                                cancel_tx.send_replace(true);
+                                                settle_future = true;
+                                                should_exit = true;
                                                 skip_send_results = true;
                                                 break None;
                                             }
-                                            Some(ev) if *transport_closed.borrow() => {
-                                                exit_reason = Some(DefaultLoopExit::TransportClosedWithEvent(Box::new(ev)));
+                                            Some(ServerEvent::SessionClosed { reason, message }) => {
+                                                println!(
+                                                    "[closed {:?}] {:?}",
+                                                    reason,
+                                                    config.redactor.redact_opt(message.as_deref())
+                                                );
+                                                cancel_tx.send_replace(true);
+                                                settle_future = true;
+                                                should_exit = true;
                                                 skip_send_results = true;
                                                 break None;
                                             }
-                                            Some(ev @ ServerEvent::SessionClosed { .. }) => {
-                                                exit_reason = Some(DefaultLoopExit::SessionClosed(Box::new(ev)));
+                                            Some(ServerEvent::Error { code, message }) => {
+                                                let err = format_server_error(
+                                                    code.as_deref(),
+                                                    message.as_deref(),
+                                                    &config.redactor,
+                                                );
+                                                eprintln!(
+                                                    "[error {:?}] {:?}",
+                                                    config.redactor.redact_opt(code.as_deref()),
+                                                    config.redactor.redact_opt(message.as_deref())
+                                                );
+                                                warn!(
+                                                    event = "server_error",
+                                                    "Received fatal server error during command execution; tearing down session"
+                                                );
+                                                cancel_tx.send_replace(true);
+                                                settle_future = true;
+                                                exit_result = Err(err);
+                                                should_exit = true;
                                                 skip_send_results = true;
                                                 break None;
                                             }
-                                            Some(ev @ ServerEvent::Error { .. }) => {
-                                                if pending_diagnostics.len() < MAX_PENDING_DIAGNOSTICS {
-                                                    pending_diagnostics.push_back(ev);
-                                                } else {
+                                            Some(ServerEvent::ComputerSafetyFinished { outcome, explanation, .. }) => {
+                                                println!(
+                                                    "[safety] {:?}: {:?}",
+                                                    outcome,
+                                                    config.redactor.redact_opt(explanation.as_deref())
+                                                );
+                                                if outcome != SafetyOutcome::Allowed {
                                                     warn!(
-                                                        "Deferred diagnostic queue overflowed during active command; tearing down session"
+                                                        command_seq,
+                                                        outcome = ?outcome,
+                                                        "Cancelling active command and suppressing queued batch on non-allowed safety outcome"
                                                     );
-                                                    exit_reason = Some(DefaultLoopExit::DeferredOverflowWithEvent(Box::new(ev)));
-                                                    skip_send_results = true;
+                                                    cancel_tx.send_replace(true);
+                                                    settle_future = true;
+                                                    cancelled_active = true;
+                                                    safety_aborted = true;
                                                     break None;
                                                 }
                                             }
-                                            Some(ServerEvent::ComputerCommands { batch_seq: term_seq, updates })
-                                                if updates.iter().any(|u| {
-                                                    u.op == CommandUpdateOp::Ready
-                                                        && u.command.as_ref().is_some_and(|c| {
-                                                            matches!(c.kind, CommandKind::Stop | CommandKind::Hangup)
-                                                        })
-                                                }) =>
-                                            {
-                                                info!("Exiting Skydive session on Stop/Hangup batch during active command");
-                                                exit_reason = Some(DefaultLoopExit::TerminalCommand);
-                                                batch_cancelled = true;
-                                                extra_results.extend(pending_events.drain_cancelled_command_results());
-                                                let term_results: Vec<CommandExecutionResult> = updates
-                                                    .into_iter()
-                                                    .filter_map(|tu| {
-                                                        if tu.op != CommandUpdateOp::Ready {
-                                                            return None;
-                                                        }
-                                                        let tcmd = tu.command?;
-                                                        if matches!(tcmd.kind, CommandKind::Stop | CommandKind::Hangup) {
-                                                            Some(CommandExecutionResult {
-                                                                command_id: tu.id,
-                                                                ok: true,
-                                                                error: None,
-                                                                output: None,
-                                                                timing: None,
-                                                            })
-                                                        } else {
-                                                            Some(skipped_command(tu.id, "input batch cancelled"))
-                                                        }
-                                                    })
-                                                    .collect();
-                                                if !term_results.is_empty() {
-                                                    extra_results.push((term_seq, term_results));
-                                                }
-                                                break Some(skipped_command(u.id.clone(), "input batch cancelled"));
-                                            }
-                                            Some(ServerEvent::ComputerCommands { batch_seq, updates }) => {
-                                                let has_cancel =
-                                                    updates.iter().any(|u| u.op == CommandUpdateOp::Cancelled);
-                                                if has_cancel {
-                                                    info!("Cancelling active and deferred command batches on server Cancelled update");
-                                                    batch_cancelled = true;
-                                                    pending_events.mark_all_cancelled();
-                                                    if has_executable_command(&updates) {
-                                                        let ready_updates = updates
-                                                            .into_iter()
-                                                            .filter(|u| {
-                                                                u.op == CommandUpdateOp::Ready && u.command.is_some()
-                                                            })
-                                                            .collect();
-                                                        let filtered = ServerEvent::ComputerCommands {
-                                                            batch_seq,
-                                                            updates: ready_updates,
-                                                        };
-                                                        if !pending_events.push_with_skip(filtered, true) {
-                                                            warn!(
-                                                                "Deferred command queue overflowed during cancellation; tearing down session"
-                                                            );
-                                                            exit_reason = Some(DefaultLoopExit::DeferredOverflow);
-                                                            skip_send_results = true;
+                                            Some(ServerEvent::ComputerCommands { batch_seq: in_seq, updates: in_updates }) => {
+                                                match ingest_command_batch(
+                                                    session,
+                                                    &mut batch_seq_tracker,
+                                                    &mut stream_tracker,
+                                                    &mut pending_events,
+                                                    in_seq,
+                                                    in_updates,
+                                                )
+                                                .await
+                                                {
+                                                    IngestedBatch::Rejected => {}
+                                                    IngestedBatch::CapacityExceeded => {
+                                                        cancel_tx.send_replace(true);
+                                                        settle_future = true;
+                                                        exit_result = Err(anyhow!("cancellation tracker capacity exceeded"));
+                                                        should_exit = true;
+                                                        skip_send_results = true;
+                                                        break None;
+                                                    }
+                                                    IngestedBatch::StreamingOnly { cancelled_ids } => {
+                                                        let cmd_cancelled = !u.id.is_empty()
+                                                            && cancelled_ids.iter().any(|id| id == &u.id);
+                                                        let confirm_revoked = approved_confirm_ids
+                                                            .iter()
+                                                            .any(|cid| cancelled_ids.iter().any(|id| id == cid));
+                                                        if cmd_cancelled || confirm_revoked {
+                                                            info!(command_seq, confirm_revoked, "Cancelling active command per server update");
+                                                            if confirm_revoked {
+                                                                confirm_aborted = true;
+                                                                pending_events.suppress_queued_commands();
+                                                            }
+                                                            cancel_tx.send_replace(true);
+                                                            settle_future = true;
+                                                            cancelled_active = true;
                                                             break None;
                                                         }
                                                     }
-                                                    break Some(skipped_command(u.id.clone(), "input batch cancelled"));
-                                                }
-                                                if !has_executable_command(&updates) {
-                                                    // Streaming Begin/Delta-only updates carry no
-                                                    // executable work; ignore them rather than filling the queue.
-                                                    continue;
-                                                }
-                                                let ready_updates = updates
-                                                    .into_iter()
-                                                    .filter(|u| u.op == CommandUpdateOp::Ready && u.command.is_some())
-                                                    .collect();
-                                                let filtered = ServerEvent::ComputerCommands {
-                                                    batch_seq,
-                                                    updates: ready_updates,
-                                                };
-                                                if !pending_events.push(filtered) {
-                                                    warn!(
-                                                        "Deferred command queue overflowed during active command; tearing down session"
-                                                    );
-                                                    exit_reason = Some(DefaultLoopExit::DeferredOverflow);
-                                                    skip_send_results = true;
-                                                    break None;
+                                                    IngestedBatch::Ready { batch: in_batch, cancelled_ids } => {
+                                                        if in_batch.first_terminal_index(&stream_tracker).is_some() {
+                                                            info!("Exiting Skydive session on Stop/Hangup batch during active command");
+                                                            cancel_tx.send_replace(true);
+                                                            settle_future = true;
+                                                            should_exit = true;
+                                                            // Preserve already-completed results in the current batch
+                                                            // before acknowledging the terminal Stop/Hangup batch.
+                                                            pending_terminal_batch = Some(in_batch);
+                                                            break None;
+                                                        }
+                                                        let confirm_revoked = (has_approved_confirm
+                                                            && in_batch.has_cancel_confirmation(&stream_tracker))
+                                                            || approved_confirm_ids
+                                                                .iter()
+                                                                .any(|cid| cancelled_ids.iter().any(|id| id == cid));
+                                                        if !pending_events.push_ready_batch(in_batch) {
+                                                            warn!(
+                                                                "Deferred command queue overflowed during active command; tearing down session"
+                                                            );
+                                                            cancel_tx.send_replace(true);
+                                                            settle_future = true;
+                                                            exit_result = Err(anyhow!("deferred command queue overflowed"));
+                                                            should_exit = true;
+                                                            skip_send_results = true;
+                                                            break None;
+                                                        }
+                                                        let cmd_cancelled = !u.id.is_empty()
+                                                            && cancelled_ids.iter().any(|id| id == &u.id);
+                                                        if cmd_cancelled || confirm_revoked {
+                                                            info!(command_seq, confirm_revoked, "Cancelling active command per server update");
+                                                            if confirm_revoked {
+                                                                confirm_aborted = true;
+                                                                pending_events.suppress_queued_commands();
+                                                            }
+                                                            cancel_tx.send_replace(true);
+                                                            settle_future = true;
+                                                            cancelled_active = true;
+                                                            break None;
+                                                        }
+                                                    }
                                                 }
                                             }
                                             Some(other_ev) => {
-                                                pending_events.push(other_ev);
+                                                pending_events.push_event(other_ev);
                                             }
                                         }
                                     }
-                                    res = &mut exec_fut => {
-                                        break Some(res);
+                                }
+                            };
+
+                            if settle_future {
+                                // Wait briefly for cooperative worker/Perfuncted cancellation and child
+                                // reaping before dropping the pinned future and releasing held inputs.
+                                let _ = tokio::time::timeout(Duration::from_millis(250), &mut exec_fut).await;
+                            }
+                            res
+                        };
+
+                        if cancelled_active {
+                            if let Err(err) = executor.release_all().await {
+                                warn!("Failed to release held inputs after command cancellation: {err}");
+                            }
+                            if safety_aborted {
+                                batch_failed = true;
+                                match drain_ready_transport_events(
+                                    session,
+                                    &config,
+                                    &mut batch_seq_tracker,
+                                    &mut stream_tracker,
+                                    &mut pending_events,
+                                )
+                                .await
+                                {
+                                    DrainOutcome::Continue { .. } => {}
+                                    DrainOutcome::Exit { terminal_batch, fatal_error } => {
+                                        should_exit = true;
+                                        if let Some(err) = fatal_error {
+                                            exit_result = Err(err);
+                                        }
+                                        if terminal_batch.is_none() {
+                                            skip_send_results = true;
+                                        }
+                                        pending_terminal_batch = terminal_batch;
                                     }
                                 }
+                                pending_events.suppress_queued_commands();
                             }
-                        };
-                        if batch_cancelled
-                            && exit_reason.is_none()
-                            && let Err(err) = executor.release_all().await
-                        {
-                            warn!("Failed to release held inputs after remote cancellation: {err}");
+                            Some(CommandExecutionResult {
+                                command_id: u.id.clone(),
+                                ok: false,
+                                error: Some(
+                                    if safety_aborted {
+                                        "command cancelled by safety outcome"
+                                    } else {
+                                        "command cancelled"
+                                    }
+                                    .into(),
+                                ),
+                                output: None,
+                                timing: None,
+                            })
+                        } else {
+                            exec_res
                         }
+                    };
 
-                        let Some(res) = res else {
-                            break;
-                        };
-                        output.command_result(&u.id, &cmd.kind, res.ok);
-                        results.push(res);
-                        if is_terminal {
-                            info!("Exiting Skydive session on {:?} command", cmd.kind);
-                            exit_reason = Some(DefaultLoopExit::TerminalCommand);
-                            break;
+                    let Some(mut res) = res else {
+                        break;
+                    };
+                    if !res.ok {
+                        executor.cancel_owned_input().await;
+                        if cmd.kind != CommandKind::Confirm {
+                            batch_failed = true;
+                            if !cancelled_active && let Err(err) = executor.release_all().await {
+                                warn!("Failed to release held inputs after command failure: {err}");
+                            }
                         }
                     }
-                }
-                if !skip_send_results {
-                    if !results.is_empty()
-                        && let Err(err) = send_command_results_chunked(session, batch_seq, results).await
+                    let execution_ms =
+                        res.timing.as_ref().map_or_else(|| start_at.elapsed().as_millis() as u64, |t| t.execution_ms);
+                    let timing = build_command_timing(
+                        &u.id,
+                        capture_ntp_ms,
+                        received_ntp_ms,
+                        received_at,
+                        start_at,
+                        execution_ms,
+                    );
+                    log_command_timing(command_seq, &cmd.kind, res.ok, &timing);
+                    if config.send_telemetry_reports
+                        && let Some(record) = command_timing_record(command_seq, &timing)
                     {
-                        warn!("Failed to send command results: {err}");
+                        timing_records.push(record);
                     }
-                    for (extra_seq, extra_res) in extra_results {
-                        if !extra_res.is_empty()
-                            && let Err(err) = send_command_results_chunked(session, extra_seq, extra_res).await
-                        {
-                            warn!("Failed to send cancelled batch results: {err}");
+                    res.timing = Some(timing);
+                    println!("[cmd #{command_seq}] {} -> ok={}", command_kind_label(&cmd.kind), res.ok);
+                    results.push(res);
+                    if should_exit {
+                        break;
+                    }
+                    if is_terminal {
+                        info!(
+                            command_kind = command_kind_label(&cmd.kind),
+                            "Exiting Skydive session on terminal command"
+                        );
+                        should_exit = true;
+                        break;
+                    }
+                }
+
+                if !results.is_empty() && !skip_send_results {
+                    send_command_results_fitted(session, batch_seq, results).await;
+                }
+                if config.send_telemetry_reports && !timing_records.is_empty() && !skip_send_results {
+                    send_telemetry_report(session, timing_records).await;
+                }
+                if let Some(terminal_batch) = pending_terminal_batch {
+                    acknowledge_terminal_batch(
+                        session,
+                        executor,
+                        &mut stream_tracker,
+                        &mut next_command_seq,
+                        &config,
+                        terminal_batch,
+                    )
+                    .await;
+                }
+                if should_exit {
+                    break;
+                }
+            }
+            QueuedEvent::Other(ServerEvent::ComputerLabelUpdated { title, .. }) => {
+                if let Some(t) = title {
+                    let safe = sanitize_terminal_text(&config.redactor.redact(&t));
+                    println!("[status] {safe}");
+                    overlay.set_status_label(Some(safe));
+                }
+            }
+            QueuedEvent::Other(ServerEvent::ComputerSafetyFinished { outcome, explanation, .. }) => {
+                println!("[safety] {:?}: {:?}", outcome, config.redactor.redact_opt(explanation.as_deref()));
+                if outcome != SafetyOutcome::Allowed {
+                    if let Err(err) = executor.release_all().await {
+                        warn!("Failed to release held inputs on non-allowed safety outcome: {err}");
+                    }
+                    match drain_ready_transport_events(
+                        session,
+                        &config,
+                        &mut batch_seq_tracker,
+                        &mut stream_tracker,
+                        &mut pending_events,
+                    )
+                    .await
+                    {
+                        DrainOutcome::Continue { .. } => {}
+                        DrainOutcome::Exit { terminal_batch, fatal_error } => {
+                            if let Some(err) = fatal_error {
+                                exit_result = Err(err);
+                            }
+                            if let Some(terminal_batch) = terminal_batch {
+                                acknowledge_terminal_batch(
+                                    session,
+                                    executor,
+                                    &mut stream_tracker,
+                                    &mut next_command_seq,
+                                    &config,
+                                    terminal_batch,
+                                )
+                                .await;
+                            }
+                            break;
                         }
                     }
-                }
-                if let Some(reason) = exit_reason {
-                    break reason;
+                    pending_events.suppress_queued_commands();
                 }
             }
-            ServerEvent::ComputerSafetyFinished { outcome, explanation, .. } => {
-                output.safety(outcome, explanation.as_deref());
+            QueuedEvent::Other(ServerEvent::Error { code, message }) => {
+                let err = format_server_error(code.as_deref(), message.as_deref(), &config.redactor);
+                eprintln!(
+                    "[error {:?}] {:?}",
+                    config.redactor.redact_opt(code.as_deref()),
+                    config.redactor.redact_opt(message.as_deref())
+                );
+                warn!(event = "server_error", "Received fatal server error; tearing down session");
+                exit_result = Err(err);
+                break;
             }
-            ServerEvent::Error { code, message } => {
-                output.server_error(code.as_deref(), message.as_deref());
+            QueuedEvent::Other(ServerEvent::SessionClosed { reason, message }) => {
+                println!("[closed {:?}] {:?}", reason, config.redactor.redact_opt(message.as_deref()));
+                break;
             }
-            ev @ ServerEvent::SessionClosed { .. } => {
-                break DefaultLoopExit::SessionClosed(Box::new(ev));
+            QueuedEvent::Other(other) => {
+                debug!(event = server_event_kind(&other), "Received unhandled server event");
             }
-            other => {
-                info!("Event: {:?}", other);
-            }
-        }
-    };
-
-    if let Err(err) = executor.shutdown().await {
-        warn!("Failed to release held inputs during session teardown: {err}");
-    }
-    // Stop screen capture and close the session BEFORE draining teardown diagnostics so capture
-    // halts immediately and `TransceiverPeer::close()` flushes any WebRTC driver-staged diagnostics.
-    stop_capture.store(true, Ordering::Relaxed);
-    let _ = session.close().await;
-
-    let buffered = pending_diagnostics.into_iter().chain(pending_events.drain_all());
-    match exit {
-        DefaultLoopExit::TransportClosed => {
-            let saw_closed = drain_teardown_diagnostics(session, &transport_closed, buffered, true, output).await;
-            if !saw_closed {
-                output.transport_closed();
-            }
-        }
-        DefaultLoopExit::TransportClosedWithEvent(ev) => {
-            let saw_closed = drain_teardown_diagnostics(
-                session,
-                &transport_closed,
-                buffered.chain(std::iter::once(*ev)),
-                true,
-                output,
-            )
-            .await;
-            if !saw_closed {
-                output.transport_closed();
-            }
-        }
-        DefaultLoopExit::StreamClosed => {
-            let saw_closed = drain_teardown_diagnostics(session, &transport_closed, buffered, false, output).await;
-            if !saw_closed {
-                output.stream_closed();
-            }
-        }
-        DefaultLoopExit::SessionClosed(ev) | DefaultLoopExit::DeferredOverflowWithEvent(ev) => {
-            let _ = drain_teardown_diagnostics(
-                session,
-                &transport_closed,
-                buffered.chain(std::iter::once(*ev)),
-                true,
-                output,
-            )
-            .await;
-        }
-        DefaultLoopExit::TerminalCommand
-        | DefaultLoopExit::DeferredOverflow
-        | DefaultLoopExit::Shutdown
-        | DefaultLoopExit::Quit => {
-            let _ = drain_teardown_diagnostics(session, &transport_closed, buffered, true, output).await;
         }
     }
+
+    let teardown_err = teardown_session(
+        session,
+        executor,
+        capture,
+        stdin_rx,
+        stdin_handle,
+        &config.redactor,
+        Some(&mut pending_events),
+    )
+    .await;
+    if exit_result.is_ok()
+        && let Some(err) = teardown_err
+    {
+        exit_result = Err(err);
+    }
+    exit_result
 }
 
-async fn send_initial_prompt<S, O>(
+#[allow(clippy::too_many_arguments)]
+async fn run_managed_session<S, E, F>(
     session: &mut S,
-    prompt: String,
-    stop_capture: &AtomicBool,
-    output: &mut O,
+    executor: &E,
+    overlay: &OverlayState,
+    initial_prompt: Option<String>,
+    capture: Option<CaptureHandle>,
+    stdin_handle: Option<StdinHandle>,
+    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+    stdin_rx: &mut mpsc::Receiver<StdinLine>,
+    mut config: EventLoopConfig,
+    shutdown: F,
 ) -> Result<()>
 where
     S: SessionTransport,
-    O: RunnerOutput,
+    E: CommandRunner,
+    F: Future<Output = ()>,
 {
-    println!("> {prompt}");
-    if let Err(err) = session.send_text(prompt).await {
-        stop_capture.store(true, Ordering::Relaxed);
-        let _ = session.close().await;
-        let transport_closed = session.closed_watcher();
-        let _ = drain_teardown_diagnostics(session, &transport_closed, std::iter::empty(), true, output).await;
+    emit_startup_timing(session, &mut config).await;
+
+    let send_res = if let Some(prompt) = initial_prompt {
+        println!("> {}", config.redactor.redact(&prompt));
+        session.send_text(prompt).await
+    } else {
+        Ok(())
+    };
+
+    if let Err(err) = send_res {
+        teardown_session(session, executor, capture, stdin_rx, stdin_handle, &config.redactor, None).await;
         return Err(err);
     }
-    Ok(())
+
+    run_event_loop_with_config(session, executor, overlay, capture, stdin_handle, frame_rx, stdin_rx, config, shutdown)
+        .await
 }
 
 pub async fn run_session(opts: RunOptions) -> Result<()> {
     let creds = resolve_credentials().await?;
-    info!("Authenticated ({creds})");
+    info!(auth_source = ?creds.source, has_account_id = creds.account_id.is_some(), "Authenticated ({creds})");
 
     let target =
         resolve_session_target(&creds, opts.signaling_url, opts.backend_url.as_deref(), opts.no_discovery, opts.model)
@@ -1024,11 +3424,11 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
     let perfuncted = executor.backend() == InputBackendKind::LinuxPerfuncted;
 
     info!(
-        "Platform monitor={} ({}x{}), input backend={:?}",
-        primary.name,
-        primary.width,
-        primary.height,
-        executor.backend()
+        display_width = primary.width,
+        display_height = primary.height,
+        input_backend = ?executor.backend(),
+        dry_run = opts.dry_run,
+        "Initialized platform executor"
     );
 
     let mut peer = PeerConfig::default();
@@ -1047,808 +3447,167 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
     };
 
     let mut session = SkydiveSession::connect(&creds, cfg).await.map_err(|err| format_connect_error(&err, &creds))?;
+    let startup_timing = session.startup_timing.clone();
+    let redactor = TokenRedactor::new(Some(creds.access_token.clone()));
     println!("Connected to Skydive session {}", creds.redact(&session.session_id));
 
     // Spawn screen capture + H.264 encoder thread (if enabled).
     let (frame_tx, mut frame_rx) = mpsc::channel(4);
-    let stop_capture = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if !opts.no_video {
-        let stop_flag = Arc::clone(&stop_capture);
+    let capture = if !opts.no_video {
         let fps = opts.fps.max(1);
         let max_width = opts.max_width;
-        std::thread::spawn(move || {
-            match if perfuncted {
-                H264ScreenCapturer::open_display(&primary, max_width, fps)
+        let interval = Duration::from_secs_f64(1.0 / fps as f64);
+        match CaptureHandle::spawn_loop("opendyv-capture", interval, frame_tx, move |cancel_flag| {
+            let res = if perfuncted {
+                H264ScreenCapturer::open_display_cancellable(&primary, max_width, fps, Some(&cancel_flag))
             } else {
-                H264ScreenCapturer::open_primary(max_width, fps)
-            } {
+                H264ScreenCapturer::open_primary_cancellable(max_width, fps, Some(&cancel_flag))
+            };
+            match res {
                 Ok(mut capturer) => {
                     let (w, h) = capturer.dimensions();
-                    info!("Started H.264 screen capture at {w}x{h} @ {fps} fps");
-                    let interval = Duration::from_secs_f64(1.0 / fps as f64);
-                    while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                        let tick = std::time::Instant::now();
-                        match capturer.capture_and_encode() {
-                            Ok(frame) => {
-                                let _ = frame_tx.try_send(frame);
-                            }
-                            Err(err) => {
-                                warn!("Screen capture frame failed: {err}");
-                            }
-                        }
-                        if let Some(rem) = interval.checked_sub(tick.elapsed()) {
-                            std::thread::sleep(rem);
-                        }
-                    }
+                    info!(width = w, height = h, fps, "Started H.264 screen capture");
+                    Some(move || capturer.capture_and_encode())
                 }
                 Err(err) => {
                     warn!("Screen capture unavailable ({err}); continuing without video stream");
+                    None
                 }
             }
-        });
-    }
-
-    let mut output = StdioOutput::new(&creds);
-    if let Some(prompt) = opts.initial_prompt
-        && let Err(err) = send_initial_prompt(&mut session, prompt, &stop_capture, &mut output).await
-    {
-        executor.cancel_owned_input().await;
-        stop_capture.store(true, Ordering::Relaxed);
-        return Err(err);
-    }
-
-    // Read stdin on a detached OS thread outside Tokio's blocking pool so an idle stdin read
-    // never blocks runtime shutdown when the session exits via Stop, Hangup, SessionClosed, or Ctrl-C.
-    let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(16);
-    let _ = std::thread::Builder::new().name("opendyv-stdin".into()).spawn(move || {
-        let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            let trimmed = line.trim().to_string();
-            if !trimmed.is_empty() && stdin_tx.blocking_send(trimmed).is_err() {
-                break;
+        }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                warn!("Failed to spawn screen capture thread ({err}); continuing without video stream");
+                None
             }
         }
-    });
+    } else {
+        drop(frame_tx);
+        None
+    };
 
-    println!("Type a prompt and press Enter (or Ctrl-C to stop):");
-
-    if perfuncted {
-        return run_perfuncted_session_with_output(
-            &mut session,
-            &executor,
-            &overlay,
-            &mut frame_rx,
-            &mut stdin_rx,
-            &stop_capture,
-            async {
-                let _ = tokio::signal::ctrl_c().await;
-            },
-            &mut output,
-        )
-        .await;
-    }
-
-    run_event_loop_with_stop_and_output(
-        &mut session,
-        &executor,
-        &overlay,
-        &mut frame_rx,
-        &mut stdin_rx,
-        &stop_capture,
-        async {
-            let _ = tokio::signal::ctrl_c().await;
-        },
-        &mut output,
-    )
-    .await;
-
-    executor.cancel_owned_input().await;
-    stop_capture.store(true, Ordering::Relaxed);
-    Ok(())
-}
-
-trait PerfunctedExecutor {
-    fn execute(&self, command_id: &str, cmd: &CommandBody) -> impl Future<Output = CommandExecutionResult>;
-    fn execute_cancellable<'a>(
-        &'a self,
-        command_id: &'a str,
-        cmd: &'a CommandBody,
-        cancellation: Option<&'a watch::Receiver<bool>>,
-    ) -> impl Future<Output = CommandExecutionResult> + 'a;
-    fn cancel_owned_input(&self) -> impl Future<Output = ()>;
-}
-
-impl PerfunctedExecutor for DesktopCommandExecutor {
-    async fn execute(&self, command_id: &str, cmd: &CommandBody) -> CommandExecutionResult {
-        DesktopCommandExecutor::execute(self, command_id, cmd).await
-    }
-
-    async fn execute_cancellable(
-        &self,
-        command_id: &str,
-        cmd: &CommandBody,
-        cancellation: Option<&watch::Receiver<bool>>,
-    ) -> CommandExecutionResult {
-        DesktopCommandExecutor::execute_cancellable(self, command_id, cmd, cancellation).await
-    }
-
-    async fn cancel_owned_input(&self) {
-        DesktopCommandExecutor::cancel_owned_input(self).await
-    }
-}
-
-async fn cancel_action<E: PerfunctedExecutor>(
-    executor: &E,
-    cancel: &watch::Sender<bool>,
-    action: Pin<&mut impl Future>,
-    action_started: bool,
-) {
-    cancel.send_replace(true);
-    if action_started {
-        action.await;
-    }
-    executor.cancel_owned_input().await;
-}
-
-struct StdinState<'a> {
-    rx: &'a mut mpsc::Receiver<String>,
-    open: bool,
-    pending: VecDeque<String>,
-}
-
-#[derive(Debug)]
-enum PerfunctedBatchOutcome {
-    Completed(Vec<CommandExecutionResult>),
-    Interrupted,
-    Quit,
-    TransportClosed,
-    TransportClosedWithEvent(Box<ServerEvent>),
-    StreamClosed,
-    SessionClosed { reason: Option<CloseReason>, message: Option<String> },
-    DeferredOverflow(Box<ServerEvent>),
-    StreamingOverload,
-}
-
-enum PerfunctedLoopExit {
-    Shutdown,
-    Quit,
-    TransportClosed,
-    TransportClosedWithEvent(Box<ServerEvent>),
-    StreamClosed,
-    SessionClosed(Box<ServerEvent>),
-    SendResultsFailed,
-    DeferredOverflow(Box<ServerEvent>),
-    StreamingOverload,
-}
-
-#[cfg(test)]
-async fn run_perfuncted_session<S, E, F>(
-    session: &mut S,
-    executor: &E,
-    overlay: &OverlayState,
-    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
-    stdin_rx: &mut mpsc::Receiver<String>,
-    stop_capture: &AtomicBool,
-    shutdown: F,
-) -> Result<()>
-where
-    S: SessionTransport,
-    E: PerfunctedExecutor,
-    F: Future<Output = ()>,
-{
-    let mut output = StdioOutput::unredacted();
-    run_perfuncted_session_with_output(
-        session,
-        executor,
-        overlay,
-        frame_rx,
-        stdin_rx,
-        stop_capture,
-        shutdown,
-        &mut output,
-    )
-    .await
-}
-
-#[cfg(test)]
-async fn run_perfuncted_event_loop_with_output<S, E, F, O>(
-    session: &mut S,
-    executor: &E,
-    overlay: &OverlayState,
-    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
-    stdin_rx: &mut mpsc::Receiver<String>,
-    shutdown: F,
-    output: &mut O,
-) where
-    S: SessionTransport,
-    E: PerfunctedExecutor,
-    F: Future<Output = ()>,
-    O: RunnerOutput,
-{
-    let stop_capture = AtomicBool::new(false);
-    let _ = run_perfuncted_session_with_output(
-        session,
-        executor,
-        overlay,
-        frame_rx,
-        stdin_rx,
-        &stop_capture,
-        shutdown,
-        output,
-    )
-    .await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_perfuncted_session_with_output<S, E, F, O>(
-    session: &mut S,
-    executor: &E,
-    overlay: &OverlayState,
-    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
-    stdin_rx: &mut mpsc::Receiver<String>,
-    stop_capture: &AtomicBool,
-    shutdown: F,
-    output: &mut O,
-) -> Result<()>
-where
-    S: SessionTransport,
-    E: PerfunctedExecutor,
-    F: Future<Output = ()>,
-    O: RunnerOutput,
-{
-    tokio::pin!(shutdown);
-    let mut transport_closed = session.closed_watcher();
-    let mut deferred = DeferredEvents::new();
-    let mut frame_open = true;
-    let mut stdin = StdinState { rx: stdin_rx, open: true, pending: VecDeque::new() };
-    let mut result = Ok(());
-
-    enum OuterEvent {
-        Shutdown,
-        TransportClosed,
-        Frame(Option<EncodedVideoFrame>),
-        Stdin(Option<String>),
-        Session(Option<(ServerEvent, bool)>),
-    }
-
-    let exit = 'session: loop {
-        if *transport_closed.borrow() {
-            break 'session PerfunctedLoopExit::TransportClosed;
-        }
-        if let Some(line) = stdin.pending.pop_front() {
-            if handle_stdin_line(session, overlay, line).await {
-                break 'session PerfunctedLoopExit::Quit;
-            }
-            continue;
-        }
-        let outer = tokio::select! {
-            biased;
-            _ = &mut shutdown => OuterEvent::Shutdown,
-            _ = wait_for_closed(&mut transport_closed) => OuterEvent::TransportClosed,
-            ev = async {
-                tokio::select! {
-                    maybe_frame = frame_rx.recv(), if frame_open => OuterEvent::Frame(maybe_frame),
-                    maybe_line = stdin.rx.recv(), if stdin.open => OuterEvent::Stdin(maybe_line),
-                    ev = next_runner_event(&mut deferred, async || session.next_event().await) => {
-                        OuterEvent::Session(ev)
-                    }
-                }
-            } => ev,
-        };
-        match outer {
-            OuterEvent::Shutdown => {
-                info!("Shutting down Skydive session");
-                break 'session PerfunctedLoopExit::Shutdown;
-            }
-            OuterEvent::TransportClosed => {
-                break 'session PerfunctedLoopExit::TransportClosed;
-            }
-            OuterEvent::Frame(maybe_frame) => match maybe_frame {
-                Some(frame) => {
-                    if let Err(err) = session.push_video_frame(frame).await {
-                        warn!("Failed to push H.264 frame: {err}");
-                    }
-                }
-                None => {
-                    frame_open = false;
-                }
-            },
-            OuterEvent::Stdin(maybe_line) => match maybe_line {
-                Some(line) => {
-                    if handle_stdin_line(session, overlay, line).await {
-                        break 'session PerfunctedLoopExit::Quit;
-                    }
-                }
-                None => {
-                    stdin.open = false;
-                }
-            },
-            OuterEvent::Session(ev) => {
-                let Some((event, skip_commands)) = ev else {
-                    break 'session PerfunctedLoopExit::StreamClosed;
-                };
-                if *transport_closed.borrow() {
-                    deferred.push_front((event, true));
-                    break 'session PerfunctedLoopExit::TransportClosed;
-                }
-                match event {
-                    ServerEvent::ComputerLabelUpdated { title, .. } => {
-                        if let Some(t) = title {
-                            output.status(&t);
-                            overlay.set_status_label(Some(t));
-                        }
-                    }
-                    ServerEvent::ComputerCommands { batch_seq, updates } => {
-                        match run_perfuncted_batch_with_stdin(
-                            executor,
-                            updates,
-                            skip_commands,
-                            &mut deferred,
-                            &mut transport_closed,
-                            &mut stdin,
-                            shutdown.as_mut(),
-                            async || session.next_event().await,
-                            output,
-                        )
-                        .await
-                        {
-                            PerfunctedBatchOutcome::Completed(results) => {
-                                if !results.is_empty()
-                                    && let Err(err) = session.send_command_results(batch_seq, results).await
-                                {
-                                    warn!("Failed to send command results: {err}");
-                                    break 'session PerfunctedLoopExit::SendResultsFailed;
-                                }
-                            }
-                            PerfunctedBatchOutcome::Interrupted => {
-                                info!("Shutting down Skydive session");
-                                break 'session PerfunctedLoopExit::Shutdown;
-                            }
-                            PerfunctedBatchOutcome::Quit => {
-                                break 'session PerfunctedLoopExit::Quit;
-                            }
-                            PerfunctedBatchOutcome::TransportClosed => {
-                                break 'session PerfunctedLoopExit::TransportClosed;
-                            }
-                            PerfunctedBatchOutcome::TransportClosedWithEvent(ev) => {
-                                break 'session PerfunctedLoopExit::TransportClosedWithEvent(ev);
-                            }
-                            PerfunctedBatchOutcome::StreamClosed => {
-                                break 'session PerfunctedLoopExit::StreamClosed;
-                            }
-                            PerfunctedBatchOutcome::SessionClosed { reason, message } => {
-                                break 'session PerfunctedLoopExit::SessionClosed(Box::new(
-                                    ServerEvent::SessionClosed { reason, message },
-                                ));
-                            }
-                            PerfunctedBatchOutcome::DeferredOverflow(ev) => {
-                                let err = anyhow!(
-                                    "Perfuncted deferred event queue overflowed (limit {MAX_PERFUNCTED_DEFERRED_EVENTS} queued events) while a command was pending"
-                                );
-                                error!("{err}");
-                                result = Err(err);
-                                break 'session PerfunctedLoopExit::DeferredOverflow(ev);
-                            }
-                            PerfunctedBatchOutcome::StreamingOverload => {
-                                let err = anyhow!(
-                                    "Perfuncted streaming command updates overflowed (limit {MAX_PERFUNCTED_DEFERRED_EVENTS} consecutive updates without command progress) while a command was pending"
-                                );
-                                error!("{err}");
-                                result = Err(err);
-                                break 'session PerfunctedLoopExit::StreamingOverload;
-                            }
-                        }
-                    }
-                    ServerEvent::ComputerSafetyFinished { outcome, explanation, .. } => {
-                        if outcome != SafetyOutcome::Allowed {
-                            executor.cancel_owned_input().await;
-                        }
-                        output.safety(outcome, explanation.as_deref());
-                    }
-                    ServerEvent::Error { code, message } => {
-                        executor.cancel_owned_input().await;
-                        output.server_error(code.as_deref(), message.as_deref());
-                    }
-                    ev @ ServerEvent::SessionClosed { .. } => {
-                        break 'session PerfunctedLoopExit::SessionClosed(Box::new(ev));
-                    }
-                    other => {
-                        info!("Event: {:?}", other);
-                    }
-                }
-            }
+    let interactive_stdin = std::io::stdin().is_terminal();
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinLine>(16);
+    let stdin_handle = match StdinHandle::spawn_stdio(stdin_tx) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            warn!("Failed to spawn stdin reader ({err}); continuing without stdin");
+            None
         }
     };
 
-    executor.cancel_owned_input().await;
-    stop_capture.store(true, Ordering::Relaxed);
-    // Close the session BEFORE draining teardown diagnostics so `TransceiverPeer::close()`
-    // flushes any diagnostics still staged in WebRTC's driver queue before the drain runs.
-    let _ = session.close().await;
+    println!("Type a prompt and press Enter (or Ctrl-C to stop):");
 
-    let buffered = deferred.into_iter().map(|(ev, _)| ev);
-    match exit {
-        PerfunctedLoopExit::TransportClosed => {
-            let saw_closed = drain_teardown_diagnostics(session, &transport_closed, buffered, true, output).await;
-            if !saw_closed {
-                output.transport_closed();
-            }
-        }
-        PerfunctedLoopExit::TransportClosedWithEvent(ev) => {
-            let saw_closed = drain_teardown_diagnostics(
-                session,
-                &transport_closed,
-                buffered.chain(std::iter::once(*ev)),
-                true,
-                output,
-            )
-            .await;
-            if !saw_closed {
-                output.transport_closed();
-            }
-        }
-        PerfunctedLoopExit::StreamClosed => {
-            let saw_closed = drain_teardown_diagnostics(session, &transport_closed, buffered, false, output).await;
-            if !saw_closed {
-                output.stream_closed();
-            }
-        }
-        PerfunctedLoopExit::SessionClosed(ev) | PerfunctedLoopExit::DeferredOverflow(ev) => {
-            let _ = drain_teardown_diagnostics(
-                session,
-                &transport_closed,
-                buffered.chain(std::iter::once(*ev)),
-                true,
-                output,
-            )
-            .await;
-        }
-        PerfunctedLoopExit::SendResultsFailed
-        | PerfunctedLoopExit::Shutdown
-        | PerfunctedLoopExit::Quit
-        | PerfunctedLoopExit::StreamingOverload => {
-            let _ = drain_teardown_diagnostics(session, &transport_closed, buffered, true, output).await;
-        }
-    }
+    let loop_config = EventLoopConfig {
+        dry_run: opts.dry_run,
+        interactive_stdin,
+        send_telemetry_reports: opts.send_telemetry_reports,
+        startup_timing: Some(startup_timing),
+        redactor,
+        #[cfg(test)]
+        confirm_observer: None,
+    };
 
-    result
-}
-
-type DeferredEvents = VecDeque<(ServerEvent, bool)>;
-
-async fn next_runner_event(
-    deferred: &mut DeferredEvents,
-    mut next_event: impl AsyncFnMut() -> Option<ServerEvent>,
-) -> Option<(ServerEvent, bool)> {
-    match deferred.pop_front() {
-        Some(event) => Some(event),
-        None => next_event().await.map(|event| (event, false)),
-    }
-}
-
-fn interrupts_input(event: &ServerEvent) -> bool {
-    match event {
-        ServerEvent::ComputerCommands { updates, .. } => updates.iter().any(|u| {
-            u.op == CommandUpdateOp::Cancelled
-                || (u.op == CommandUpdateOp::Ready && u.command.as_ref().is_some_and(|cmd| stops_input(&cmd.kind)))
-        }),
-        ServerEvent::ComputerSafetyFinished { outcome, .. } => *outcome != SafetyOutcome::Allowed,
-        ServerEvent::Error { .. } => true,
-        _ => false,
-    }
-}
-
-fn is_streaming_only_command_batch(event: &ServerEvent) -> bool {
-    matches!(
-        event,
-        ServerEvent::ComputerCommands { updates, .. }
-            if !updates.iter().any(|u| {
-                u.op == CommandUpdateOp::Cancelled
-                    || (u.op == CommandUpdateOp::Ready && u.command.is_some())
-            })
-    )
-}
-
-fn stops_input(kind: &CommandKind) -> bool {
-    matches!(kind, CommandKind::Stop | CommandKind::Hangup | CommandKind::CancelConfirmation)
-}
-
-fn skipped_command(command_id: String, reason: &str) -> CommandExecutionResult {
-    CommandExecutionResult { command_id, ok: false, error: Some(reason.into()), output: None, timing: None }
-}
-
-#[cfg(test)]
-async fn run_perfuncted_batch<E: PerfunctedExecutor>(
-    executor: &E,
-    updates: Vec<CommandUpdate>,
-    skip_commands: bool,
-    deferred: &mut DeferredEvents,
-    interrupt: Pin<&mut impl Future>,
-    next_event: impl AsyncFnMut() -> Option<ServerEvent>,
-) -> PerfunctedBatchOutcome {
-    let (_closed_tx, mut transport_closed) = watch::channel(false);
-    let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-    let mut stdin = StdinState { rx: &mut stdin_rx, open: false, pending: VecDeque::new() };
-    let mut output = StdioOutput::unredacted();
-    run_perfuncted_batch_with_stdin(
-        executor,
-        updates,
-        skip_commands,
-        deferred,
-        &mut transport_closed,
-        &mut stdin,
-        interrupt,
-        next_event,
-        &mut output,
+    run_managed_session(
+        &mut session,
+        &executor,
+        &overlay,
+        opts.initial_prompt,
+        capture,
+        stdin_handle,
+        &mut frame_rx,
+        &mut stdin_rx,
+        loop_config,
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
     )
     .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_perfuncted_batch_with_stdin<E: PerfunctedExecutor, O: RunnerOutput>(
-    executor: &E,
-    updates: Vec<CommandUpdate>,
-    skip_commands: bool,
-    deferred: &mut DeferredEvents,
-    transport_closed: &mut watch::Receiver<bool>,
-    stdin: &mut StdinState<'_>,
-    mut interrupt: Pin<&mut impl Future>,
-    mut next_event: impl AsyncFnMut() -> Option<ServerEvent>,
-    output: &mut O,
-) -> PerfunctedBatchOutcome {
-    let mut results = Vec::new();
-    let mut skip = (skip_commands || updates.iter().any(|u| u.op == CommandUpdateOp::Cancelled))
-        .then_some("input batch cancelled");
-    if skip.is_some() {
-        executor.cancel_owned_input().await;
-    }
-    for update in updates {
-        if *transport_closed.borrow() {
-            executor.cancel_owned_input().await;
-            return PerfunctedBatchOutcome::TransportClosed;
-        }
-        let Some(cmd) = update.command.filter(|_| update.op == CommandUpdateOp::Ready) else { continue };
-        if let Some(reason) = skip {
-            if stops_input(&cmd.kind) {
-                // An earlier batch has already stopped. Acknowledge this
-                // control command without executing any queued input.
-                results.push(executor.execute(&update.id, &cmd).await);
-            } else {
-                results.push(skipped_command(update.id, reason));
-            }
-            continue;
-        }
-        let (cancel, signal) = watch::channel(false);
-        let mut action = std::pin::pin!(executor.execute_cancellable(&update.id, &cmd, Some(&signal)));
-        let mut action_started = false;
-        let mut streaming_streak = 0usize;
-        loop {
-            // Keep `interrupt`, `transport_closed`, `stdin`, and `next_event()` strictly ahead of
-            // `action` both before the first poll and across every suspension point, so buffered
-            // cancellations, stops, `/quit`, and disconnects always beat input injection. Reset
-            // `streaming_streak` whenever `action` is polled (meaning `next_event()` yielded
-            // Pending), and abort with an explicit overload error if an uninterrupted stream of
-            // Begin/Delta updates would starve command progress or leave held input unreleased.
-            tokio::select! {
-                biased;
-                _ = &mut interrupt => {
-                    cancel_action(executor, &cancel, action, action_started).await;
-                    return PerfunctedBatchOutcome::Interrupted;
-                }
-                _ = wait_for_closed(transport_closed) => {
-                    cancel_action(executor, &cancel, action, action_started).await;
-                    return PerfunctedBatchOutcome::TransportClosed;
-                }
-                maybe_line = stdin.rx.recv(), if stdin.open => {
-                    match maybe_line {
-                        Some(line) if line == "/quit" || line == "/exit" => {
-                            info!("Exiting Skydive session on {line} during Perfuncted batch execution");
-                            cancel_action(executor, &cancel, action, action_started).await;
-                            return PerfunctedBatchOutcome::Quit;
-                        }
-                        Some(line) => {
-                            if stdin.pending.len() < MAX_PENDING_STDIN {
-                                stdin.pending.push_back(line);
-                            } else {
-                                warn!("Dropping deferred stdin line while Perfuncted batch is busy");
-                            }
-                        }
-                        None => {
-                            stdin.open = false;
-                        }
-                    }
-                }
-                event = next_event() => {
-                    let Some(event) = event else {
-                        cancel_action(executor, &cancel, action, action_started).await;
-                        return PerfunctedBatchOutcome::StreamClosed;
-                    };
-                    if *transport_closed.borrow() {
-                        cancel_action(executor, &cancel, action, action_started).await;
-                        return PerfunctedBatchOutcome::TransportClosedWithEvent(Box::new(event));
-                    }
-                    if let ServerEvent::SessionClosed { reason, message } = event {
-                        cancel_action(executor, &cancel, action, action_started).await;
-                        return PerfunctedBatchOutcome::SessionClosed { reason, message };
-                    }
-                    if is_streaming_only_command_batch(&event) {
-                        streaming_streak += 1;
-                        if streaming_streak > MAX_PERFUNCTED_DEFERRED_EVENTS {
-                            cancel_action(executor, &cancel, action, action_started).await;
-                            return PerfunctedBatchOutcome::StreamingOverload;
-                        }
-                        continue;
-                    }
-                    if deferred.len() >= MAX_PERFUNCTED_DEFERRED_EVENTS {
-                        cancel_action(executor, &cancel, action, action_started).await;
-                        return PerfunctedBatchOutcome::DeferredOverflow(Box::new(event));
-                    }
-                    let stop = interrupts_input(&event);
-                    deferred.push_back((event, stop));
-                    if stop {
-                        cancel_action(executor, &cancel, action, action_started).await;
-                        skip = Some("input batch cancelled by the server");
-                        results.push(skipped_command(update.id.clone(), "input command cancelled by the server"));
-                        break;
-                    }
-                }
-                result = std::future::poll_fn(|cx| {
-                    action_started = true;
-                    streaming_streak = 0;
-                    action.as_mut().poll(cx)
-                }) => {
-                    output.command_result(&update.id, &cmd.kind, result.ok);
-                    if !result.ok || stops_input(&cmd.kind) {
-                        executor.cancel_owned_input().await;
-                        skip = Some("input command skipped after a failure or stop");
-                    }
-                    results.push(result);
-                    break;
-                }
-            }
-        }
-        if skip.is_some() {
-            for (_, skip) in deferred.iter_mut() {
-                *skip = true;
-            }
-        }
-    }
-    PerfunctedBatchOutcome::Completed(results)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use opendyv_protocol::{CommandUpdate, parse_dsl_line};
-    use tokio::sync::{Notify, oneshot};
+    use opendyv_auth::{AuthSource, Credentials};
+    use opendyv_lab::mock::{MockConfig, MockPeer, MockServer, PeerAction};
+    use opendyv_protocol::{CloseReason, CommandUpdate, parse_dsl_line};
+    use tokio::sync::oneshot;
+    use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum RecordedDiagnostic {
-        Error(Option<String>, Option<String>),
-        Closed(Option<CloseReason>, Option<String>),
-        TransportClosed,
-        StreamClosed,
-    }
-
-    #[derive(Default)]
-    struct RecordingOutput {
-        diagnostics: Vec<RecordedDiagnostic>,
-        timeline: Arc<Mutex<Vec<&'static str>>>,
-    }
-
-    impl RecordingOutput {
-        fn with_timeline(timeline: Arc<Mutex<Vec<&'static str>>>) -> Self {
-            Self { diagnostics: Vec::new(), timeline }
-        }
-    }
-
-    impl RunnerOutput for RecordingOutput {
-        fn status(&mut self, _title: &str) {}
-
-        fn command_result(&mut self, _command_id: &str, _kind: &CommandKind, _ok: bool) {}
-
-        fn safety(&mut self, _outcome: SafetyOutcome, _explanation: Option<&str>) {}
-
-        fn server_error(&mut self, code: Option<&str>, message: Option<&str>) {
-            self.timeline.lock().unwrap().push("server_error");
-            self.diagnostics.push(RecordedDiagnostic::Error(code.map(Into::into), message.map(Into::into)));
-        }
-
-        fn session_closed(&mut self, reason: Option<CloseReason>, message: Option<&str>) {
-            self.timeline.lock().unwrap().push("session_closed");
-            self.diagnostics.push(RecordedDiagnostic::Closed(reason, message.map(Into::into)));
-        }
-
-        fn transport_closed(&mut self) {
-            self.timeline.lock().unwrap().push("transport_closed");
-            self.diagnostics.push(RecordedDiagnostic::TransportClosed);
-        }
-
-        fn stream_closed(&mut self) {
-            self.timeline.lock().unwrap().push("stream_closed");
-            self.diagnostics.push(RecordedDiagnostic::StreamClosed);
-        }
-    }
 
     struct FakeSession {
         events: mpsc::Receiver<ServerEvent>,
         closed_rx: watch::Receiver<bool>,
         sent_results: Mutex<Vec<(Option<u64>, Vec<CommandExecutionResult>)>>,
-        frames_at_result: Mutex<Vec<(Option<u64>, usize)>>,
-        pushed_frames: AtomicUsize,
-        close_calls: AtomicUsize,
+        sent_nacks: Mutex<Vec<(Option<u64>, String)>>,
+        sent_events: Mutex<Vec<ClientEvent>>,
+        sent_texts: Mutex<Vec<String>>,
+        disconnect_diagnostics: Mutex<VecDeque<ServerEvent>>,
+        results_count_tx: watch::Sender<usize>,
+        events_count_tx: watch::Sender<usize>,
         fail_send_text: AtomicBool,
-        fail_send_results: AtomicBool,
-        send_results_attempts: AtomicUsize,
-        close_on_next_event: Mutex<Option<watch::Sender<bool>>>,
+        close_calls: AtomicUsize,
     }
 
     impl FakeSession {
         fn new(events: mpsc::Receiver<ServerEvent>) -> (Self, watch::Sender<bool>) {
             let (closed_tx, closed_rx) = watch::channel(false);
+            let (results_count_tx, _) = watch::channel(0);
+            let (events_count_tx, _) = watch::channel(0);
             (
                 Self {
                     events,
                     closed_rx,
                     sent_results: Mutex::new(Vec::new()),
-                    frames_at_result: Mutex::new(Vec::new()),
-                    pushed_frames: AtomicUsize::new(0),
-                    close_calls: AtomicUsize::new(0),
+                    sent_nacks: Mutex::new(Vec::new()),
+                    sent_events: Mutex::new(Vec::new()),
+                    sent_texts: Mutex::new(Vec::new()),
+                    disconnect_diagnostics: Mutex::new(VecDeque::new()),
+                    results_count_tx,
+                    events_count_tx,
                     fail_send_text: AtomicBool::new(false),
-                    fail_send_results: AtomicBool::new(false),
-                    send_results_attempts: AtomicUsize::new(0),
-                    close_on_next_event: Mutex::new(None),
+                    close_calls: AtomicUsize::new(0),
                 },
                 closed_tx,
             )
         }
 
-        fn drain_buffered_diagnostic(&mut self) -> Option<ServerEvent> {
-            while let Ok(ev) = self.events.try_recv() {
-                if matches!(ev, ServerEvent::Error { .. } | ServerEvent::SessionClosed { .. }) {
-                    return Some(ev);
-                }
-            }
-            None
+        fn results_watcher(&self) -> watch::Receiver<usize> {
+            self.results_count_tx.subscribe()
         }
+
+        fn events_watcher(&self) -> watch::Receiver<usize> {
+            self.events_count_tx.subscribe()
+        }
+    }
+
+    fn close_after_results(ev_tx: mpsc::Sender<ServerEvent>, mut rx: watch::Receiver<usize>, count: usize) {
+        tokio::spawn(async move {
+            let _ = rx.wait_for(|&n| n >= count).await;
+            let _ =
+                ev_tx.send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None }).await;
+        });
+    }
+
+    fn close_after_events(ev_tx: mpsc::Sender<ServerEvent>, mut rx: watch::Receiver<usize>, count: usize) {
+        tokio::spawn(async move {
+            let _ = rx.wait_for(|&n| n >= count).await;
+            let _ =
+                ev_tx.send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None }).await;
+        });
     }
 
     impl SessionTransport for FakeSession {
         async fn next_event(&mut self) -> Option<ServerEvent> {
-            loop {
-                if *self.closed_rx.borrow() {
-                    return self.drain_buffered_diagnostic();
-                }
-                tokio::select! {
-                    biased;
-                    changed = self.closed_rx.changed() => {
-                        match changed {
-                            Ok(()) if *self.closed_rx.borrow() => return self.drain_buffered_diagnostic(),
-                            Ok(()) => continue,
-                            Err(_) => return self.events.recv().await,
-                        }
-                    }
-                    ev = self.events.recv() => {
-                        if matches!(ev, Some(ServerEvent::Error { .. }))
-                            && let Some(tx) = self.close_on_next_event.lock().unwrap().take()
-                        {
-                            let _ = tx.send(true);
-                        }
-                        return ev;
-                    }
-                }
-            }
+            self.events.recv().await
         }
 
         fn try_next_disconnect_diagnostic(&mut self) -> Option<ServerEvent> {
-            self.drain_buffered_diagnostic()
+            self.disconnect_diagnostics.lock().unwrap().pop_front()
         }
 
         fn closed_watcher(&self) -> watch::Receiver<bool> {
@@ -1856,18 +3615,25 @@ mod tests {
         }
 
         async fn push_video_frame(&self, _frame: EncodedVideoFrame) -> Result<()> {
-            self.pushed_frames.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
-        async fn send_text(&self, _text: String) -> Result<()> {
+        async fn send_text(&self, text: String) -> Result<()> {
             if self.fail_send_text.load(Ordering::SeqCst) {
                 anyhow::bail!("simulated send_text failure");
             }
+            self.sent_texts.lock().unwrap().push(text);
             Ok(())
         }
 
-        async fn send_event(&self, _ev: &ClientEvent) -> Result<()> {
+        async fn send_event(&self, ev: &ClientEvent) -> Result<()> {
+            let _ = ev.to_wire_bytes()?;
+            let len = {
+                let mut guard = self.sent_events.lock().unwrap();
+                guard.push(ev.clone());
+                guard.len()
+            };
+            self.events_count_tx.send_replace(len);
             Ok(())
         }
 
@@ -1876,13 +3642,18 @@ mod tests {
             batch_seq: Option<u64>,
             results: Vec<CommandExecutionResult>,
         ) -> Result<()> {
-            self.send_results_attempts.fetch_add(1, Ordering::SeqCst);
-            if self.fail_send_results.load(Ordering::SeqCst) {
-                anyhow::bail!("simulated transport send failure");
-            }
-            let frames_so_far = self.pushed_frames.load(Ordering::SeqCst);
-            self.sent_results.lock().unwrap().push((batch_seq, results));
-            self.frames_at_result.lock().unwrap().push((batch_seq, frames_so_far));
+            let _ = ClientEvent::ComputerCommandResults { batch_seq, results: results.clone() }.to_wire_bytes()?;
+            let len = {
+                let mut guard = self.sent_results.lock().unwrap();
+                guard.push((batch_seq, results));
+                guard.len()
+            };
+            self.results_count_tx.send_replace(len);
+            Ok(())
+        }
+
+        async fn send_nack(&self, batch_seq: Option<u64>, reason: String) -> Result<()> {
+            self.sent_nacks.lock().unwrap().push((batch_seq, reason));
             Ok(())
         }
 
@@ -1895,58 +3666,29 @@ mod tests {
     #[derive(Default)]
     struct FakeRunner {
         executed: Mutex<Vec<CommandKind>>,
+        executed_ids: Mutex<Vec<String>>,
         release_calls: AtomicUsize,
-        cancel_calls: AtomicUsize,
-        cancelled_commands: AtomicUsize,
-        sleep_started: Arc<Notify>,
-        timeline: Arc<Mutex<Vec<&'static str>>>,
+        cancel_owned_calls: AtomicUsize,
+        cancel_signals_observed: AtomicUsize,
     }
 
     impl CommandRunner for FakeRunner {
-        async fn execute(&self, command_id: &str, cmd: &CommandBody) -> CommandExecutionResult {
-            PerfunctedExecutor::execute(self, command_id, cmd).await
-        }
-
-        async fn release_all(&self) -> Result<(), PlatformError> {
-            self.timeline.lock().unwrap().push("release_all");
-            self.release_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn shutdown(&self) -> Result<(), PlatformError> {
-            self.release_all().await
-        }
-    }
-
-    impl PerfunctedExecutor for FakeRunner {
-        async fn execute(&self, command_id: &str, cmd: &CommandBody) -> CommandExecutionResult {
-            self.execute_cancellable(command_id, cmd, None).await
-        }
-
-        async fn execute_cancellable<'a>(
-            &'a self,
-            command_id: &'a str,
-            cmd: &'a CommandBody,
-            cancel: Option<&'a watch::Receiver<bool>>,
+        async fn execute_cancellable(
+            &self,
+            command_id: &str,
+            cmd: &CommandBody,
+            cancellation: Option<&watch::Receiver<bool>>,
         ) -> CommandExecutionResult {
             self.executed.lock().unwrap().push(cmd.kind.clone());
+            self.executed_ids.lock().unwrap().push(command_id.to_string());
             if cmd.kind == CommandKind::Sleep {
-                self.sleep_started.notify_one();
                 let sleep = tokio::time::sleep(Duration::from_millis(cmd.ms.unwrap_or(50)));
-                if let Some(cancel) = cancel {
+                if let Some(cancel) = cancellation {
                     let mut rx = cancel.clone();
                     tokio::select! {
                         biased;
-                        _ = async {
-                            if !*rx.borrow() {
-                                while rx.changed().await.is_ok() {
-                                    if *rx.borrow() {
-                                        break;
-                                    }
-                                }
-                            }
-                        } => {
-                            self.cancelled_commands.fetch_add(1, Ordering::SeqCst);
+                        _ = rx.wait_for(|v| *v) => {
+                            self.cancel_signals_observed.fetch_add(1, Ordering::SeqCst);
                             return CommandExecutionResult {
                                 command_id: command_id.to_string(),
                                 ok: false,
@@ -1965,15 +3707,46 @@ mod tests {
                 command_id: command_id.to_string(),
                 ok: true,
                 error: None,
-                output: None,
+                output: (cmd.kind == CommandKind::Inspect).then(|| "display=1280x720 os=linux".into()),
                 timing: None,
             }
         }
 
         async fn cancel_owned_input(&self) {
-            self.timeline.lock().unwrap().push("cancel_owned_input");
-            self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+            self.cancel_owned_calls.fetch_add(1, Ordering::SeqCst);
         }
+
+        async fn release_all(&self) -> Result<(), PlatformError> {
+            self.release_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    async fn run_event_loop<S, E, F>(
+        session: &mut S,
+        executor: &E,
+        overlay: &OverlayState,
+        frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+        stdin_rx: &mut mpsc::Receiver<StdinLine>,
+        shutdown: F,
+    ) -> Result<()>
+    where
+        S: SessionTransport,
+        E: CommandRunner,
+        F: Future<Output = ()>,
+    {
+        run_event_loop_with_config(
+            session,
+            executor,
+            overlay,
+            None,
+            None,
+            frame_rx,
+            stdin_rx,
+            EventLoopConfig::default(),
+            shutdown,
+        )
+        .await
     }
 
     fn ready_update(id: &str, cmd: CommandBody) -> CommandUpdate {
@@ -1989,18 +3762,185 @@ mod tests {
         }
     }
 
+    fn ready_update_with_ntp(id: &str, cmd: CommandBody, capture_ntp_ms: Option<u64>) -> CommandUpdate {
+        CommandUpdate { input_video_capture_ntp_ms: capture_ntp_ms, ..ready_update(id, cmd) }
+    }
+
+    fn stream_update(op: CommandUpdateOp, id: &str) -> CommandUpdate {
+        CommandUpdate {
+            id: id.into(),
+            op,
+            input_video_capture_ntp_ms: None,
+            command: None,
+            preview: None,
+            append: None,
+            field: None,
+            command_type: None,
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl LogBuffer {
+        fn contents(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    thread_local! {
+        static TEST_LOG_BUFFER: std::cell::RefCell<Option<LogBuffer>> = const { std::cell::RefCell::new(None) };
+    }
+
+    struct ThreadLocalLogWriter(Option<Arc<Mutex<Vec<u8>>>>);
+
+    impl io::Write for ThreadLocalLogWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(target) = &self.0 {
+                target.lock().unwrap().extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct ThreadLocalMakeWriter;
+
+    impl<'a> MakeWriter<'a> for ThreadLocalMakeWriter {
+        type Writer = ThreadLocalLogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            let target = TEST_LOG_BUFFER.with(|slot| slot.borrow().as_ref().map(|b| Arc::clone(&b.0)));
+            ThreadLocalLogWriter(target)
+        }
+    }
+
+    struct LogCaptureGuard;
+
+    impl LogCaptureGuard {
+        fn start() -> (Self, LogBuffer) {
+            static INIT: std::sync::Once = std::sync::Once::new();
+            INIT.call_once(|| {
+                let subscriber = tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_ansi(false)
+                    .with_writer(ThreadLocalMakeWriter)
+                    .finish();
+                let _ = tracing::subscriber::set_global_default(subscriber);
+                tracing::callsite::rebuild_interest_cache();
+            });
+            let buf = LogBuffer::default();
+            TEST_LOG_BUFFER.with(|slot| {
+                *slot.borrow_mut() = Some(buf.clone());
+            });
+            (Self, buf)
+        }
+    }
+
+    impl Drop for LogCaptureGuard {
+        fn drop(&mut self) {
+            TEST_LOG_BUFFER.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    fn spawn_slow_capture_probe(frame_tx: mpsc::Sender<EncodedVideoFrame>) -> (CaptureHandle, Arc<AtomicBool>) {
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_thread = Arc::clone(&exited);
+        struct ExitMark(Arc<AtomicBool>);
+        impl Drop for ExitMark {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let mark = ExitMark(exited_thread);
+        let handle = CaptureHandle::spawn_loop("test-capture", Duration::from_secs(30), frame_tx, move |_cancel| {
+            let mark = mark;
+            Some(move || {
+                let _keep = &mark;
+                Ok(EncodedVideoFrame {
+                    annex_b: vec![0, 0, 0, 1, 0x67].into(),
+                    width: 64,
+                    height: 64,
+                    is_keyframe: true,
+                    captured_at: Instant::now(),
+                    duration: Duration::from_millis(250),
+                })
+            })
+        })
+        .unwrap();
+        (handle, exited)
+    }
+
+    fn synthetic_creds() -> Credentials {
+        Credentials {
+            access_token: "synthetic-secret-token-value".into(),
+            account_id: Some("acct-synthetic".into()),
+            source: AuthSource::EnvVar,
+        }
+    }
+
+    fn dry_run_executor(overlay: Arc<OverlayState>) -> DesktopCommandExecutor {
+        DesktopCommandExecutor::new(
+            ExecutorConfig {
+                dry_run: true,
+                display: DisplayInfo {
+                    id: 0,
+                    name: "Synthetic".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                    scale_factor: 1.0,
+                    is_primary: true,
+                },
+                force_backend: None,
+            },
+            overlay,
+        )
+        .unwrap()
+    }
+
+    async fn connect_mock_lab(peer: MockPeer) -> (MockServer, MockPeer, SkydiveSession) {
+        let config = MockConfig { answerer: Arc::new(peer.clone()), ..MockConfig::default() };
+        let server = MockServer::start(config).await.unwrap();
+        let session_cfg = SessionConfig {
+            signaling_url: Some(server.signaling_url()),
+            peer: PeerConfig { ice_servers: vec![], loopback_only: true, ..PeerConfig::default() },
+            session_created_timeout: Duration::from_secs(10),
+            ..SessionConfig::default()
+        };
+        let session = SkydiveSession::connect(&synthetic_creds(), session_cfg).await.unwrap();
+        (server, peer, session)
+    }
+
     #[test]
     fn pending_events_enforces_count_and_byte_caps() {
         let mut pending = PendingEvents::new();
         for i in 0..MAX_PENDING_EVENTS {
-            assert!(pending.push(ServerEvent::Error { code: Some(format!("e{i}")), message: None }));
+            assert!(pending.push_event(ServerEvent::InputAccepted {
+                client_event_id: Some(format!("e{i}")),
+                submission_id: None,
+            }));
         }
-        assert!(!pending.push(ServerEvent::Error { code: Some("overflow".into()), message: None }));
+        assert!(
+            !pending.push_event(ServerEvent::InputAccepted {
+                client_event_id: Some("overflow".into()),
+                submission_id: None,
+            })
+        );
         assert!(pending.pop_front().is_some());
 
-        // Oversized single event beyond remaining byte budget is dropped without exceeding cap.
-        let huge = ServerEvent::Error { code: Some("big".into()), message: Some("x".repeat(MAX_PENDING_EVENT_BYTES)) };
-        assert!(!pending.push(huge));
+        let huge = ServerEvent::InputAccepted {
+            client_event_id: Some("x".repeat(MAX_PENDING_EVENT_BYTES)),
+            submission_id: None,
+        };
+        assert!(!pending.push_event(huge));
     }
 
     #[tokio::test]
@@ -2018,25 +3958,32 @@ mod tests {
         run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, async {
             let _ = shutdown_rx.await;
         })
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn releases_held_inputs_on_quit_command() {
-        let (_ev_tx, ev_rx) = mpsc::channel(4);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (stdin_tx, mut stdin_rx) = mpsc::channel(2);
+        for cmd in ["/quit", "/exit"] {
+            let (_ev_tx, ev_rx) = mpsc::channel(4);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(2);
 
-        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-        let runner = FakeRunner::default();
-        let overlay = OverlayState::new();
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
 
-        stdin_tx.send("/quit".into()).await.unwrap();
-        run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()).await;
+            stdin_tx.send(StdinLine::now(cmd)).await.unwrap();
+            run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending())
+                .await
+                .unwrap();
 
-        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1, "{cmd}");
+            assert_eq!(session.close_calls.load(Ordering::SeqCst), 1, "{cmd}");
+        }
     }
 
     #[tokio::test]
@@ -2053,9 +4000,12 @@ mod tests {
             .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
             .await
             .unwrap();
-        run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()).await;
+        run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending())
+            .await
+            .unwrap();
 
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2081,14 +4031,18 @@ mod tests {
                 .await
                 .unwrap();
 
-            run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()).await;
+            run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending())
+                .await
+                .unwrap();
 
             assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Hold, terminal]);
             assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
             let sent = session.sent_results.lock().unwrap();
             assert_eq!(sent.len(), 1);
             assert_eq!(sent[0].0, Some(7));
             assert_eq!(sent[0].1.len(), 2);
+            assert!(sent[0].1.iter().all(|r| r.timing.is_some()));
         }
     }
 
@@ -2115,7 +4069,7 @@ mod tests {
 
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            let _ = stdin_tx.send("/quit".into()).await;
+            let _ = stdin_tx.send(StdinLine::now("/quit")).await;
         });
 
         tokio::time::timeout(
@@ -2123,10 +4077,12 @@ mod tests {
             run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()),
         )
         .await
-        .expect("event loop should exit promptly on /quit during batch sleep");
+        .expect("event loop should exit promptly on /quit during batch sleep")
+        .unwrap();
 
         assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2161,10 +4117,12 @@ mod tests {
             run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()),
         )
         .await
-        .expect("event loop should exit promptly on SessionClosed during batch sleep");
+        .expect("event loop should exit promptly on SessionClosed during batch sleep")
+        .unwrap();
 
         assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2190,7 +4148,9 @@ mod tests {
 
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            let _ = ev_tx.send(ServerEvent::Error { code: Some("noise".into()), message: None }).await;
+            let _ = ev_tx
+                .send(ServerEvent::InputAccepted { client_event_id: Some("noise".into()), submission_id: None })
+                .await;
             let _ = closed_tx.send(true);
         });
 
@@ -2199,14 +4159,16 @@ mod tests {
             run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()),
         )
         .await
-        .expect("event loop should exit promptly on transport close");
+        .expect("event loop should exit promptly on transport close")
+        .unwrap();
 
         assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn terminal_stop_batch_exits_even_when_deferred_queue_is_full() {
+    async fn terminal_stop_batch_exits_and_preserves_prior_completed_results() {
         let (ev_tx, ev_rx) = mpsc::channel(MAX_PENDING_EVENTS + 8);
         let _keep_ev_tx = ev_tx.clone();
         let (_frame_tx, mut frame_rx) = mpsc::channel(1);
@@ -2220,6 +4182,7 @@ mod tests {
             .send(ServerEvent::ComputerCommands {
                 batch_seq: Some(14),
                 updates: vec![
+                    ready_update("c0", parse_dsl_line("move 1,2").unwrap()),
                     ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
                     ready_update("c2", parse_dsl_line("click").unwrap()),
                 ],
@@ -2231,16 +4194,19 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             for i in 0..(MAX_PENDING_EVENTS + 2) {
                 let _ = ev_tx
-                    .send(ServerEvent::ComputerLabelUpdated {
-                        label_id: Some(format!("lbl-{i}")),
-                        title: Some(format!("noise-{i}")),
+                    .send(ServerEvent::InputAccepted {
+                        client_event_id: Some(format!("noise-{i}")),
+                        submission_id: None,
                     })
                     .await;
             }
             let _ = ev_tx
                 .send(ServerEvent::ComputerCommands {
                     batch_seq: Some(15),
-                    updates: vec![ready_update("c3", CommandBody::empty(CommandKind::Stop))],
+                    updates: vec![
+                        ready_update("c3", CommandBody::empty(CommandKind::Stop)),
+                        ready_update("c4", parse_dsl_line("click").unwrap()),
+                    ],
                 })
                 .await;
         });
@@ -2250,10 +4216,22 @@ mod tests {
             run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()),
         )
         .await
-        .expect("terminal Stop batch must exit even when deferred queue is full");
+        .expect("terminal Stop batch must exit even when deferred queue is full")
+        .unwrap();
 
-        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
+        // c0 completed, c1 interrupted, c2 and c4 never ran, c3 (Stop) acknowledged.
+        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c0", "c1", "c3"]);
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
+        let sent = session.sent_results.lock().unwrap();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0].0, Some(14));
+        assert_eq!(sent[0].1.len(), 1);
+        assert_eq!(sent[0].1[0].command_id, "c0");
+        assert_eq!(sent[1].0, Some(15));
+        assert_eq!(sent[1].1.len(), 1);
+        assert_eq!(sent[1].1[0].command_id, "c3");
+        assert!(sent[1].1[0].ok);
     }
 
     #[tokio::test]
@@ -2308,290 +4286,2237 @@ mod tests {
             run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()),
         )
         .await
-        .expect("session should finish active batch then exit on SessionClosed");
+        .expect("session should finish active batch then exit on SessionClosed")
+        .unwrap();
 
-        // Both commands in the original batch ran; streaming Delta batches did not abort the session.
         assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep, CommandKind::Click]);
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
     }
 
-    fn cancelled_update(id: &str) -> CommandUpdate {
-        CommandUpdate {
-            id: id.into(),
-            op: CommandUpdateOp::Cancelled,
-            input_video_capture_ntp_ms: None,
-            command: None,
-            preview: None,
-            append: None,
-            field: None,
-            command_type: None,
-        }
-    }
-
-    fn seeded_overlay_executor() -> (DesktopCommandExecutor, Arc<OverlayState>) {
-        let overlay = Arc::new(OverlayState::new());
-        let mut seed = CommandBody::empty(CommandKind::Label);
-        seed.drawing_id = Some("seed".into());
-        seed.text = Some("seeded".into());
-        overlay.apply_command(&seed);
-        let executor = DesktopCommandExecutor::new(
-            ExecutorConfig {
-                dry_run: true,
-                display: DisplayInfo {
-                    id: 0,
-                    name: "Primary".into(),
-                    x: 0,
-                    y: 0,
-                    width: 1920,
-                    height: 1080,
-                    scale_factor: 1.0,
-                    is_primary: true,
-                },
-                force_backend: None,
-            },
-            Arc::clone(&overlay),
-        )
-        .unwrap();
-        (executor, overlay)
-    }
-
-    fn assert_seeded_overlay_unchanged(overlay: &OverlayState) {
-        let snapshot = overlay.snapshot();
-        assert_eq!(snapshot.len(), 1, "expected only the seeded overlay drawable, got {snapshot:?}");
-        assert!(matches!(
-            &snapshot[0],
-            opendyv_platform::OverlayDrawable::Label { id, text, .. }
-                if id.as_deref() == Some("seed") && text == "seeded"
-        ));
-    }
-
-    fn sample_box_command(id: &str) -> CommandBody {
-        let mut cmd = CommandBody::empty(CommandKind::Box);
-        cmd.drawing_id = Some(id.into());
-        cmd.origin = Some(opendyv_protocol::CommandPoint { x: 10.0, y: 20.0 });
-        cmd.to = Some(opendyv_protocol::CommandPoint { x: 110.0, y: 120.0 });
-        cmd
-    }
-
     #[tokio::test]
-    async fn perfuncted_batch_ready_cancellation_leaves_seeded_overlay_unchanged() {
-        // Ready server cancellation event before first poll leaves seeded overlay unchanged for drawing.
-        {
-            let (executor, overlay) = seeded_overlay_executor();
-            let (ev_tx, mut ev_rx) = mpsc::channel(4);
-            ev_tx
-                .send(ServerEvent::ComputerCommands { batch_seq: Some(2), updates: vec![cancelled_update("cancel-1")] })
-                .await
-                .unwrap();
-
-            let mut deferred = VecDeque::new();
-            let interrupt = std::pin::pin!(std::future::pending::<()>());
-            let PerfunctedBatchOutcome::Completed(results) = run_perfuncted_batch(
-                &executor,
-                vec![
-                    ready_update("draw-1", sample_box_command("drawn")),
-                    ready_update("clear-2", CommandBody::empty(CommandKind::ClearAnnotations)),
-                ],
-                false,
-                &mut deferred,
-                interrupt,
-                async || ev_rx.recv().await,
-            )
-            .await
-            else {
-                panic!("server cancellation should return skipped results");
-            };
-
-            assert_eq!(results.len(), 2);
-            assert_eq!(results[0].command_id, "draw-1");
-            assert!(!results[0].ok);
-            assert_eq!(results[0].error.as_deref(), Some("input command cancelled by the server"));
-            assert_eq!(results[1].command_id, "clear-2");
-            assert!(!results[1].ok);
-            assert_eq!(results[1].error.as_deref(), Some("input batch cancelled by the server"));
-            assert_eq!(deferred.len(), 1);
-            assert!(deferred[0].1);
-            assert_seeded_overlay_unchanged(&overlay);
-        }
-
-        // Ready server cancellation event before first poll leaves seeded overlay unchanged for ClearAnnotations.
-        {
-            let (executor, overlay) = seeded_overlay_executor();
-            let (ev_tx, mut ev_rx) = mpsc::channel(4);
-            ev_tx
-                .send(ServerEvent::ComputerCommands { batch_seq: Some(3), updates: vec![cancelled_update("cancel-2")] })
-                .await
-                .unwrap();
-
-            let mut deferred = VecDeque::new();
-            let interrupt = std::pin::pin!(std::future::pending::<()>());
-            let PerfunctedBatchOutcome::Completed(results) = run_perfuncted_batch(
-                &executor,
-                vec![ready_update("clear-1", CommandBody::empty(CommandKind::ClearAnnotations))],
-                false,
-                &mut deferred,
-                interrupt,
-                async || ev_rx.recv().await,
-            )
-            .await
-            else {
-                panic!("server cancellation should return skipped results");
-            };
-
-            assert_eq!(results.len(), 1);
-            assert_eq!(results[0].command_id, "clear-1");
-            assert!(!results[0].ok);
-            assert_eq!(results[0].error.as_deref(), Some("input command cancelled by the server"));
-            assert_seeded_overlay_unchanged(&overlay);
-        }
-
-        // Ready interrupt before first poll leaves seeded overlay unchanged for both drawing and clearing.
-        for (id, cmd) in [
-            ("draw-int", sample_box_command("drawn-int")),
-            ("clear-int", CommandBody::empty(CommandKind::ClearAnnotations)),
-        ] {
-            let (executor, overlay) = seeded_overlay_executor();
-            let mut deferred = VecDeque::new();
-            let interrupt = std::pin::pin!(std::future::ready(()));
-            let outcome = run_perfuncted_batch(
-                &executor,
-                vec![ready_update(id, cmd)],
-                false,
-                &mut deferred,
-                interrupt,
-                async || std::future::pending::<Option<ServerEvent>>().await,
-            )
-            .await;
-
-            assert!(matches!(outcome, PerfunctedBatchOutcome::Interrupted));
-            assert_seeded_overlay_unchanged(&overlay);
-        }
-
-        // Normal execution without cancellation applies drawing and clears the overlay.
-        {
-            let (executor, overlay) = seeded_overlay_executor();
-            let mut deferred = VecDeque::new();
-
-            let PerfunctedBatchOutcome::Completed(draw_results) = run_perfuncted_batch(
-                &executor,
-                vec![ready_update("draw-ok", sample_box_command("drawn-ok"))],
-                false,
-                &mut deferred,
-                std::pin::pin!(std::future::pending::<()>()),
-                async || std::future::pending::<Option<ServerEvent>>().await,
-            )
-            .await
-            else {
-                panic!("uncanceled draw batch should succeed");
-            };
-
-            assert_eq!(draw_results.len(), 1);
-            assert!(draw_results[0].ok);
-            let snapshot = overlay.snapshot();
-            assert_eq!(snapshot.len(), 2);
-            assert!(matches!(
-                &snapshot[1],
-                opendyv_platform::OverlayDrawable::Rect { id, .. } if id.as_deref() == Some("drawn-ok")
-            ));
-
-            let PerfunctedBatchOutcome::Completed(clear_results) = run_perfuncted_batch(
-                &executor,
-                vec![ready_update("clear-ok", CommandBody::empty(CommandKind::ClearAnnotations))],
-                false,
-                &mut deferred,
-                std::pin::pin!(std::future::pending::<()>()),
-                async || std::future::pending::<Option<ServerEvent>>().await,
-            )
-            .await
-            else {
-                panic!("uncanceled clear batch should succeed");
-            };
-
-            assert_eq!(clear_results.len(), 1);
-            assert!(clear_results[0].ok);
-            assert!(overlay.snapshot().is_empty());
-        }
-    }
-
-    struct TrackingPerfunctedExecutor {
-        started: AtomicUsize,
-        cleanup_completed: AtomicUsize,
-        cancel_owned_calls: AtomicUsize,
-        wait_for_cancel: bool,
-        on_started: Mutex<Option<oneshot::Sender<()>>>,
-    }
-
-    impl TrackingPerfunctedExecutor {
-        fn new(wait_for_cancel: bool, on_started: Option<oneshot::Sender<()>>) -> Self {
-            Self {
-                started: AtomicUsize::new(0),
-                cleanup_completed: AtomicUsize::new(0),
-                cancel_owned_calls: AtomicUsize::new(0),
-                wait_for_cancel,
-                on_started: Mutex::new(on_started),
-            }
-        }
-    }
-
-    impl PerfunctedExecutor for TrackingPerfunctedExecutor {
-        async fn execute(&self, command_id: &str, _cmd: &CommandBody) -> CommandExecutionResult {
-            CommandExecutionResult {
-                command_id: command_id.to_string(),
-                ok: true,
-                error: None,
-                output: None,
-                timing: None,
-            }
-        }
-
-        async fn execute_cancellable<'a>(
-            &'a self,
-            command_id: &'a str,
-            _cmd: &'a CommandBody,
-            cancellation: Option<&'a watch::Receiver<bool>>,
-        ) -> CommandExecutionResult {
-            self.started.fetch_add(1, Ordering::SeqCst);
-            if let Some(tx) = self.on_started.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
-            if self.wait_for_cancel
-                && let Some(signal) = cancellation
-            {
-                let mut rx = signal.clone();
-                let _ = rx.wait_for(|&cancelled| cancelled).await;
-                self.cleanup_completed.fetch_add(1, Ordering::SeqCst);
-                return CommandExecutionResult {
-                    command_id: command_id.to_string(),
-                    ok: false,
-                    error: Some("input command cancelled".into()),
-                    output: None,
-                    timing: None,
-                };
-            }
-            CommandExecutionResult {
-                command_id: command_id.to_string(),
-                ok: true,
-                error: None,
-                output: None,
-                timing: None,
-            }
-        }
-
-        async fn cancel_owned_input(&self) {
-            self.cancel_owned_calls.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    #[tokio::test]
-    async fn default_runner_surfaces_buffered_error_and_close_once_on_transport_closed_while_idle() {
+    async fn tracks_stream_lifecycle_and_skips_cancelled_commands() {
         let (ev_tx, ev_rx) = mpsc::channel(16);
         let (_frame_tx, mut frame_rx) = mpsc::channel(1);
         let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
 
-        let (mut session, closed_tx) = FakeSession::new(ev_rx);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
         let runner = FakeRunner::default();
         let overlay = OverlayState::new();
-        let mut output = RecordingOutput::default();
+
+        let capture_ntp = now_ntp_ms().saturating_sub(75);
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![
+                    CommandUpdate {
+                        input_video_capture_ntp_ms: Some(capture_ntp),
+                        command_type: Some("move".into()),
+                        preview: Some("move 10,20".into()),
+                        ..stream_update(CommandUpdateOp::Begin, "c1")
+                    },
+                    CommandUpdate {
+                        append: Some("0".into()),
+                        field: Some("x".into()),
+                        ..stream_update(CommandUpdateOp::Delta, "c1")
+                    },
+                    stream_update(CommandUpdateOp::Begin, "c2"),
+                    stream_update(CommandUpdateOp::Cancelled, "c2"),
+                ],
+            })
+            .await
+            .unwrap();
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(2),
+                updates: vec![
+                    ready_update("c1", parse_dsl_line("move 10,20").unwrap()),
+                    ready_update("c2", parse_dsl_line("click").unwrap()),
+                    ready_update("c3", parse_dsl_line("press enter").unwrap()),
+                    stream_update(CommandUpdateOp::Cancelled, "c3"),
+                ],
+            })
+            .await
+            .unwrap();
+        close_after_results(ev_tx, session.results_watcher(), 1);
+
+        run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending())
+            .await
+            .unwrap();
+
+        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c1"]);
+        let sent = session.sent_results.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, Some(2));
+        assert_eq!(sent[0].1.len(), 1);
+        let timing = sent[0].1[0].timing.as_ref().expect("timing should be populated");
+        assert_eq!(timing.input_video_capture_ntp_ms, Some(capture_ntp));
+        assert!(timing.capture_to_ready_ms.is_some_and(|ms| ms >= 50));
+    }
+
+    #[tokio::test]
+    async fn cancelled_confirm_in_same_or_prior_batch_suppresses_guarded_input() {
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+
+        // Same-batch Cancelled for Confirm must still suppress subsequent Click!
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![
+                    ready_update("cf1", parse_dsl_line("confirm Delete?").unwrap()),
+                    ready_update("click1", parse_dsl_line("click").unwrap()),
+                    stream_update(CommandUpdateOp::Cancelled, "cf1"),
+                ],
+            })
+            .await
+            .unwrap();
+        // Prior-batch Cancelled for Confirm must also suppress subsequent Click!
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(2),
+                updates: vec![stream_update(CommandUpdateOp::Cancelled, "cf2")],
+            })
+            .await
+            .unwrap();
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(3),
+                updates: vec![
+                    ready_update("cf2", parse_dsl_line("confirm Delete again?").unwrap()),
+                    ready_update("click2", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+        close_after_results(ev_tx, session.results_watcher(), 2);
+
+        run_event_loop_with_config(
+            &mut session,
+            &runner,
+            &overlay,
+            None,
+            None,
+            &mut frame_rx,
+            &mut stdin_rx,
+            EventLoopConfig { interactive_stdin: true, ..Default::default() },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+
+        assert!(runner.executed.lock().unwrap().is_empty(), "guarded clicks must never run");
+        let sent = session.sent_results.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(!sent[0].1[0].ok);
+        assert_eq!(sent[0].1[0].output.as_deref(), Some("confirmation_cancelled"));
+        assert!(!sent[1].1[0].ok);
+        assert_eq!(sent[1].1[0].output.as_deref(), Some("confirmation_cancelled"));
+    }
+
+    #[tokio::test]
+    async fn nacks_stale_duplicate_and_conflicting_batch_seq_without_executing() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(5),
+                updates: vec![ready_update("c5", parse_dsl_line("move 1,2").unwrap())],
+            })
+            .await
+            .unwrap();
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(5),
+                updates: vec![ready_update("c5-dup", parse_dsl_line("click").unwrap())],
+            })
+            .await
+            .unwrap();
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(3),
+                updates: vec![ready_update("c3-stale", CommandBody::empty(CommandKind::Stop))],
+            })
+            .await
+            .unwrap();
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: None,
+                updates: vec![ready_update("c-none", parse_dsl_line("click").unwrap())],
+            })
+            .await
+            .unwrap();
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(6),
+                updates: vec![ready_update("c6", parse_dsl_line("press enter").unwrap())],
+            })
+            .await
+            .unwrap();
+        close_after_results(ev_tx, session.results_watcher(), 2);
+
+        run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending())
+            .await
+            .unwrap();
+
+        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c5", "c6"]);
+        let nacks = session.sent_nacks.lock().unwrap();
+        assert_eq!(nacks.len(), 3, "{nacks:?}");
+        assert_eq!(nacks[0].0, Some(5));
+        assert!(nacks[0].1.contains("duplicate"));
+        assert_eq!(nacks[1].0, Some(3));
+        assert!(nacks[1].1.contains("stale"));
+        assert_eq!(nacks[2].0, None);
+        assert!(nacks[2].1.contains("missing"));
+    }
+
+    #[tokio::test]
+    async fn confirm_binds_reply_to_prompt_challenge_and_rejects_pre_prompt_or_mismatched_input() {
+        // 1. Pre-buffered input, bare "yes", and wrong challenge must NOT approve confirm #1;
+        //    only fresh "y <challenge>" sent after the prompt approves it.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            stdin_tx.send(StdinLine { text: "y 1".into(), received_at: Instant::now() }).await.unwrap();
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf1", parse_dsl_line("confirm Run action?").unwrap()),
+                        ready_update("c2", parse_dsl_line("click").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            tokio::spawn(async move {
+                let challenge = challenge_rx.recv().await.unwrap();
+                let _ = stdin_tx.send(StdinLine::now("yes")).await;
+                let _ = stdin_tx.send(StdinLine::now("y 000000")).await;
+                let _ = stdin_tx.send(StdinLine::now(format!("y {challenge}"))).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await;
+            });
+
+            run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig { interactive_stdin: true, confirm_observer: Some(challenge_tx), ..Default::default() },
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c2"]);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].1[0].ok);
+            assert_eq!(sent[0].1[0].output.as_deref(), Some("confirmed"));
+        }
+
+        // 2. Late approval for retired confirm #1 must NOT approve confirm #2!
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf1", parse_dsl_line("confirm First?").unwrap()),
+                        ready_update("c1", parse_dsl_line("move 1,1").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            tokio::spawn(async move {
+                let first = challenge_rx.recv().await.unwrap();
+                let _ = stdin_tx.send(StdinLine::now(format!("y {first}"))).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(2),
+                        updates: vec![
+                            ready_update("cf2", parse_dsl_line("confirm Second?").unwrap()),
+                            ready_update("c2", parse_dsl_line("click").unwrap()),
+                        ],
+                    })
+                    .await;
+                let second = challenge_rx.recv().await.unwrap();
+                assert_ne!(first, second);
+                let _ = stdin_tx.send(StdinLine::now(format!("y {first}"))).await;
+                let _ = stdin_tx.send(StdinLine::now("n")).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await;
+            });
+
+            run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig { interactive_stdin: true, confirm_observer: Some(challenge_tx), ..Default::default() },
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c1"]);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert!(sent[0].1[0].ok);
+            assert!(!sent[1].1[0].ok);
+            assert_eq!(sent[1].1[0].output.as_deref(), Some("denied"));
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_or_cancelled_confirm_suppresses_deferred_continuation_batch() {
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![ready_update("cf1", parse_dsl_line("confirm Proceed?").unwrap())],
+            })
+            .await
+            .unwrap();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            // Continuation batch arrives while confirmation is still pending.
+            let _ = ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(2),
+                    updates: vec![ready_update("deferred-click", parse_dsl_line("click").unwrap())],
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            // Server cancels the confirmation; deferred batch 2 must NOT execute its click!
+            let _ = ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(3),
+                    updates: vec![ready_update("cc1", CommandBody::empty(CommandKind::CancelConfirmation))],
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ =
+                ev_tx.send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None }).await;
+        });
+
+        run_event_loop_with_config(
+            &mut session,
+            &runner,
+            &overlay,
+            None,
+            None,
+            &mut frame_rx,
+            &mut stdin_rx,
+            EventLoopConfig { interactive_stdin: true, ..Default::default() },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::CancelConfirmation]);
+    }
+
+    #[tokio::test]
+    async fn non_allowed_safety_outcome_interrupts_active_command_and_suppresses_queued_input() {
+        let (ev_tx, ev_rx) = mpsc::channel(MAX_PENDING_EVENTS + 8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![
+                    ready_update("s1", parse_dsl_line("sleep 5000").unwrap()),
+                    ready_update("click-in-batch", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            // Fill pending queue first, including a deferred input batch.
+            let _ = ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(2),
+                    updates: vec![ready_update("click-deferred", parse_dsl_line("click").unwrap())],
+                })
+                .await;
+            for i in 0..MAX_PENDING_EVENTS {
+                let _ = ev_tx
+                    .send(ServerEvent::InputAccepted {
+                        client_event_id: Some(format!("fill-{i}")),
+                        submission_id: None,
+                    })
+                    .await;
+            }
+            // Safety Blocked must still interrupt immediately even when queue is full!
+            let _ = ev_tx
+                .send(ServerEvent::ComputerSafetyFinished {
+                    check_id: Some("chk-1".into()),
+                    outcome: SafetyOutcome::Blocked,
+                    explanation: Some("blocked".into()),
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ =
+                ev_tx.send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None }).await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()),
+        )
+        .await
+        .expect("SafetyOutcome::Blocked must interrupt sleep promptly")
+        .unwrap();
+
+        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["s1"]);
+        assert_eq!(runner.cancel_signals_observed.load(Ordering::SeqCst), 1);
+        assert!(runner.release_calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn failed_command_aborts_following_input_in_batch_while_preserving_stop() {
+        struct FailingMoveRunner {
+            executed_ids: Mutex<Vec<String>>,
+        }
+        impl CommandRunner for FailingMoveRunner {
+            async fn execute_cancellable(
+                &self,
+                command_id: &str,
+                cmd: &CommandBody,
+                _cancellation: Option<&watch::Receiver<bool>>,
+            ) -> CommandExecutionResult {
+                self.executed_ids.lock().unwrap().push(command_id.to_string());
+                CommandExecutionResult {
+                    command_id: command_id.to_string(),
+                    ok: cmd.kind != CommandKind::Move,
+                    error: (cmd.kind == CommandKind::Move).then(|| "out of bounds".into()),
+                    output: None,
+                    timing: None,
+                }
+            }
+            async fn cancel_owned_input(&self) {}
+            async fn release_all(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+
+        let (ev_tx, ev_rx) = mpsc::channel(4);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FailingMoveRunner { executed_ids: Mutex::new(Vec::new()) };
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![
+                    ready_update("m1", parse_dsl_line("move 9999,9999").unwrap()),
+                    ready_update("c1", parse_dsl_line("click").unwrap()),
+                    ready_update("s1", CommandBody::empty(CommandKind::Stop)),
+                ],
+            })
+            .await
+            .unwrap();
+
+        run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending())
+            .await
+            .unwrap();
+
+        // c1 must NOT run after m1 failed; s1 (Stop) still executes and exits cleanly.
+        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["m1", "s1"]);
+        let sent = session.sent_results.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.len(), 3);
+        assert!(!sent[0].1[0].ok);
+        assert!(!sent[0].1[1].ok);
+        assert!(sent[0].1[2].ok);
+    }
+
+    #[tokio::test]
+    async fn confirm_does_not_hang_when_control_is_already_in_same_batch_or_deferred() {
+        // 1. Same batch: [Confirm, CancelConfirmation] -> must not wait for stdin!
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(4);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf1", parse_dsl_line("confirm Proceed?").unwrap()),
+                        ready_update("click1", parse_dsl_line("click").unwrap()),
+                        ready_update("cc1", CommandBody::empty(CommandKind::CancelConfirmation)),
+                    ],
+                })
+                .await
+                .unwrap();
+            close_after_results(ev_tx, session.results_watcher(), 1);
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig { interactive_stdin: true, ..Default::default() },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("Confirm followed by CancelConfirmation in same batch must not hang")
+            .unwrap();
+
+            assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::CancelConfirmation]);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent[0].1.len(), 2);
+            assert!(!sent[0].1[0].ok);
+            assert!(sent[0].1[1].ok);
+        }
+
+        // 2. Deferred queue: during sleep, both Confirm (batch 2) and CancelConfirmation (batch 3)
+        //    arrive -> Confirm must see batch 3 already in PendingEvents and not hang!
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![ready_update("s1", parse_dsl_line("sleep 30").unwrap())],
+                })
+                .await
+                .unwrap();
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(2),
+                    updates: vec![
+                        ready_update("cf2", parse_dsl_line("confirm Deferred?").unwrap()),
+                        ready_update("click2", parse_dsl_line("click").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(3),
+                    updates: vec![ready_update("cc2", CommandBody::empty(CommandKind::CancelConfirmation))],
+                })
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await;
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig { interactive_stdin: true, ..Default::default() },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("Confirm with deferred CancelConfirmation must not hang")
+            .unwrap();
+
+            assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep, CommandKind::CancelConfirmation]);
+        }
+    }
+
+    #[tokio::test]
+    async fn confirm_cancelled_by_server_cancel_confirmation() {
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![
+                    ready_update("cf1", parse_dsl_line("confirm Proceed?").unwrap()),
+                    ready_update("c2", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        let mut results_rx = session.results_watcher();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(2),
+                    updates: vec![ready_update("cc1", CommandBody::empty(CommandKind::CancelConfirmation))],
+                })
+                .await;
+            let _ = results_rx.wait_for(|&n| n >= 2).await;
+            let _ =
+                ev_tx.send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None }).await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig { interactive_stdin: true, ..Default::default() },
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("CancelConfirmation should wake pending Confirm promptly")
+        .unwrap();
+
+        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::CancelConfirmation]);
+        let sent = session.sent_results.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0, Some(1));
+        assert!(!sent[0].1[0].ok);
+        assert_eq!(sent[0].1[0].output.as_deref(), Some("confirmation_cancelled"));
+        assert_eq!(sent[1].0, Some(2));
+        assert!(sent[1].1[0].ok);
+    }
+
+    #[tokio::test]
+    async fn confirm_respects_dry_run_and_non_interactive_stdin_and_eof() {
+        // Non-interactive stdin denies without hanging and never auto-approves.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(4);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf-ni", parse_dsl_line("confirm Dangerous action?").unwrap()),
+                        ready_update("c2", parse_dsl_line("click").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+            close_after_results(ev_tx, session.results_watcher(), 1);
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig { dry_run: false, interactive_stdin: false, ..Default::default() },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("non-interactive Confirm must not hang")
+            .unwrap();
+
+            assert!(runner.executed.lock().unwrap().is_empty());
+            let sent = session.sent_results.lock().unwrap();
+            assert!(!sent[0].1[0].ok);
+            assert!(sent[0].1[0].error.as_deref().unwrap().contains("non-interactive"));
+        }
+
+        // EOF during interactive confirmation denies without hanging.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(4);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            drop(stdin_tx);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![ready_update("cf-eof", parse_dsl_line("confirm Proceed?").unwrap())],
+                })
+                .await
+                .unwrap();
+            close_after_results(ev_tx, session.results_watcher(), 1);
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig { dry_run: false, interactive_stdin: true, ..Default::default() },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("EOF on stdin during Confirm must not hang")
+            .unwrap();
+
+            let sent = session.sent_results.lock().unwrap();
+            assert!(!sent[0].1[0].ok);
+            assert!(sent[0].1[0].error.as_deref().unwrap().contains("stdin closed"));
+        }
+
+        // --dry-run completes without prompting or blocking on stdin.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(4);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![ready_update("cf-dry", parse_dsl_line("confirm Preview?").unwrap())],
+                })
+                .await
+                .unwrap();
+            close_after_results(ev_tx, session.results_watcher(), 1);
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig { dry_run: true, interactive_stdin: false, ..Default::default() },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("dry-run Confirm must not hang")
+            .unwrap();
+
+            let sent = session.sent_results.lock().unwrap();
+            assert!(sent[0].1[0].ok);
+            assert_eq!(sent[0].1[0].output.as_deref(), Some("dry-run"));
+        }
+    }
+
+    #[tokio::test]
+    async fn emits_structured_timing_logs_and_telemetry_without_leaking_secrets_or_metadata() {
+        let (_log_guard, log_buf) = LogCaptureGuard::start();
+
+        let secret_token = "synthetic-oauth-secret-999";
+        let private_prompt = "PRIVATE_USER_PROMPT_DO_NOT_LOG";
+        let private_text = "PRIVATE_TYPED_PASSWORD_123";
+        let private_preview = "PRIVATE_STREAM_PREVIEW_456";
+        let private_cmd_id = "PRIVATE_CMD_ID_CANARY_789";
+        let private_cmd_type = "PRIVATE_CMD_TYPE_CANARY";
+        let private_field = "PRIVATE_FIELD_CANARY";
+        let private_other_kind = "PRIVATE_OTHER_KIND_CANARY";
+
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let overlay = Arc::new(OverlayState::new());
+        // Exercise the real DesktopCommandExecutor so platform debug/info logs are verified too.
+        let executor = dry_run_executor(Arc::clone(&overlay));
+
+        let capture_ntp = now_ntp_ms().saturating_sub(40);
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![
+                    CommandUpdate {
+                        preview: Some(private_preview.into()),
+                        command_type: Some(private_cmd_type.into()),
+                        ..stream_update(CommandUpdateOp::Begin, &format!("{private_cmd_id}-{secret_token}"))
+                    },
+                    CommandUpdate {
+                        field: Some(private_field.into()),
+                        append: Some("x".into()),
+                        ..stream_update(CommandUpdateOp::Delta, &format!("{private_cmd_id}-{secret_token}"))
+                    },
+                    ready_update_with_ntp(
+                        &format!("{private_cmd_id}-{secret_token}"),
+                        parse_dsl_line(&format!("type {private_text}")).unwrap(),
+                        Some(capture_ntp),
+                    ),
+                    ready_update("other-kind-id", CommandBody::empty(CommandKind::Other(private_other_kind.into()))),
+                ],
+            })
+            .await
+            .unwrap();
+        close_after_events(ev_tx, session.events_watcher(), 2);
+
+        let config = EventLoopConfig {
+            dry_run: true,
+            interactive_stdin: false,
+            send_telemetry_reports: true,
+            startup_timing: Some(StartupTiming {
+                offer_to_data_channel_open_ms: 42,
+                data_channel_open_to_session_created_ms: 17,
+            }),
+            redactor: TokenRedactor::new(Some(secret_token.into())),
+            confirm_observer: None,
+        };
+
+        run_managed_session(
+            &mut session,
+            &executor,
+            &overlay,
+            Some(private_prompt.into()),
+            None,
+            None,
+            &mut frame_rx,
+            &mut stdin_rx,
+            config,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+
+        let logs = log_buf.contents();
+        assert!(logs.contains("startup_timing"), "missing startup_timing log: {logs}");
+        assert!(logs.contains("offer_to_data_channel_open_ms=42"), "{logs}");
+        assert!(logs.contains("data_channel_open_to_session_created_ms=17"), "{logs}");
+        assert!(logs.contains("command_timing"), "missing command_timing log: {logs}");
+        assert!(logs.contains("command_seq=1"), "{logs}");
+        assert!(logs.contains("command_kind=\"other\""), "{logs}");
+        assert!(logs.contains("ready_to_start_ms="), "{logs}");
+        assert!(logs.contains("execution_ms="), "{logs}");
+        for canary in [
+            secret_token,
+            private_prompt,
+            private_text,
+            private_preview,
+            private_cmd_id,
+            private_cmd_type,
+            private_field,
+            private_other_kind,
+        ] {
+            assert!(!logs.contains(canary), "canary {canary} leaked in logs: {logs}");
+        }
+
+        let sent_events = session.sent_events.lock().unwrap();
+        let reports: Vec<&TelemetryReport> = sent_events
+            .iter()
+            .filter_map(|e| match e {
+                ClientEvent::TelemetryReport(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), 2, "expected startup and command telemetry reports: {reports:?}");
+        assert_eq!(reports[0].records[0].kind, "startup_timing");
+        assert_eq!(reports[1].records[0].kind, "command_timing");
+        let serialized = serde_json::to_string(&reports).unwrap();
+        for canary in [
+            secret_token,
+            private_prompt,
+            private_text,
+            private_preview,
+            private_cmd_id,
+            private_cmd_type,
+            private_field,
+            private_other_kind,
+        ] {
+            assert!(!serialized.contains(canary), "canary {canary} leaked in telemetry: {serialized}");
+        }
+    }
+
+    #[test]
+    fn status_only_fallback_preserves_acknowledgement_near_wire_limit() {
+        // Construct a single Inspect result whose command_id + output exceeds 65,536 bytes,
+        // while status-only (output=None, error=None) fits cleanly within MAX_EVENT_BYTES.
+        let huge_id = "x".repeat(65_430);
+        let res = CommandExecutionResult {
+            command_id: huge_id.clone(),
+            ok: true,
+            error: None,
+            output: Some("display=1920x1080 os=linux".into()),
+            timing: Some(CommandTiming {
+                command_id: huge_id,
+                input_video_capture_ntp_ms: None,
+                capture_to_ready_ms: None,
+                ready_to_start_ms: 1,
+                execution_ms: 2,
+            }),
+        };
+        let chunks = partition_command_results(Some(1), vec![res]);
+        assert_eq!(chunks.len(), 1, "status-only result must fit in one chunk instead of NACKing");
+        assert_eq!(chunks[0].len(), 1);
+        assert!(chunks[0][0].ok);
+        assert!(chunks[0][0].output.is_none());
+        assert!(chunks[0][0].error.is_none());
+        assert!(
+            ClientEvent::ComputerCommandResults { batch_seq: Some(1), results: chunks[0].clone() }
+                .to_wire_bytes()
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_stdin_reader_timestamps_at_read_under_channel_backpressure() {
+        use std::os::fd::AsRawFd;
+
+        let (read_fd, write_fd) = unix_stdin::create_wake_pipe().unwrap();
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(2);
+        let stdin_handle = unix_stdin::spawn_fd_reader(read_fd.as_raw_fd(), Some(read_fd), stdin_tx).unwrap();
+
+        // Write 4 lines in a single burst so lines 3 and 4 stall on the 2-slot channel.
+        let burst = b"line1\nline2\nline3\nline4\n";
+        // SAFETY: writing to our own valid pipe fd.
+        assert_eq!(
+            unsafe { libc::write(write_fd.as_raw_fd(), burst.as_ptr().cast(), burst.len()) },
+            burst.len() as isize
+        );
+
+        // Wait until lines 1 and 2 have filled the channel and the reader is stalled on line 3.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let prompt_time = Instant::now();
+        // Drain lines 1..4 and verify ALL 4 carry read_at <= prompt_time (captured at read, not send!).
+        for expected in ["line1", "line2", "line3", "line4"] {
+            let line = tokio::time::timeout(Duration::from_secs(2), stdin_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(line.text, expected);
+            assert!(line.received_at <= prompt_time, "stalled line {expected} must retain its original read timestamp");
+        }
+
+        stdin_rx.close();
+        drop(write_fd);
+        tokio::time::timeout(Duration::from_secs(2), stdin_handle.stop_and_join()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_executor_execute_cancellable_stops_sleep_promptly_on_cancel_signal() {
+        let overlay = Arc::new(OverlayState::new());
+        let executor = dry_run_executor(overlay);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel_tx.send_replace(true);
+        });
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            executor.execute_cancellable("sl1", &parse_dsl_line("sleep 5000").unwrap(), Some(&cancel_rx)),
+        )
+        .await
+        .expect("execute_cancellable must cancel Sleep promptly on non-perfuncted backends");
+        assert!(!res.ok);
+    }
+
+    #[tokio::test]
+    async fn large_command_batch_fits_within_wire_limit_for_results_and_telemetry() {
+        let (ev_tx, ev_rx) = mpsc::channel(4);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+
+        // 300 inspect commands would exceed 64 KiB if all CommandTimings were sent in one frame.
+        let updates: Vec<CommandUpdate> = (0..300)
+            .map(|i| ready_update(&format!("inspect-{i:04}"), CommandBody::empty(CommandKind::Inspect)))
+            .collect();
+        ev_tx.send(ServerEvent::ComputerCommands { batch_seq: Some(1), updates }).await.unwrap();
+        // Close after command results and telemetry reports are sent (telemetry reports are
+        // emitted right after command results in the same batch iteration).
+        let mut events_rx = session.events_watcher();
+        tokio::spawn(async move {
+            let _ = events_rx.wait_for(|&n| n >= 1).await;
+            // Allow any additional chunked telemetry reports for the same batch to flush.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ =
+                ev_tx.send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None }).await;
+        });
+
+        run_event_loop_with_config(
+            &mut session,
+            &runner,
+            &overlay,
+            None,
+            None,
+            &mut frame_rx,
+            &mut stdin_rx,
+            EventLoopConfig { send_telemetry_reports: true, ..Default::default() },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+
+        let sent = session.sent_results.lock().unwrap();
+        let total_results: usize = sent.iter().map(|(_, r)| r.len()).sum();
+        assert_eq!(total_results, 300, "all 300 results must be delivered within wire limit");
+
+        let telemetry_records: usize = session
+            .sent_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                ClientEvent::TelemetryReport(r) => Some(r.records.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(telemetry_records, 300, "all 300 telemetry records must be delivered across chunked reports");
+    }
+
+    #[tokio::test]
+    async fn cancellation_tracker_fails_closed_when_capacity_exceeded_and_purges_deferred() {
+        // 1. Deferred Ready command is removed immediately when Cancelled arrives.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![ready_update("s1", parse_dsl_line("sleep 30").unwrap())],
+                })
+                .await
+                .unwrap();
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(2),
+                    updates: vec![ready_update("deferred-click", parse_dsl_line("click").unwrap())],
+                })
+                .await
+                .unwrap();
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(3),
+                    updates: vec![stream_update(CommandUpdateOp::Cancelled, "deferred-click")],
+                })
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await;
+            });
+
+            run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending())
+                .await
+                .unwrap();
+            assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["s1"]);
+        }
+
+        // 2. Exceeding MAX_CANCELLED_COMMANDS fails closed rather than evicting old cancellations.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            let updates: Vec<CommandUpdate> = (0..=MAX_CANCELLED_COMMANDS)
+                .map(|i| stream_update(CommandUpdateOp::Cancelled, &format!("c-{i}")))
+                .collect();
+            ev_tx.send(ServerEvent::ComputerCommands { batch_seq: Some(1), updates }).await.unwrap();
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(2),
+                    updates: vec![ready_update("c-0", parse_dsl_line("click").unwrap())],
+                })
+                .await
+                .unwrap();
+
+            let err =
+                run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending())
+                    .await
+                    .unwrap_err();
+            assert!(err.to_string().contains("cancellation tracker capacity exceeded"));
+            assert!(runner.executed.lock().unwrap().is_empty(), "evicted cancelled command must never execute");
+            assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_session_tears_down_and_joins_capture_on_initial_prompt_error() {
+        let (_ev_tx, ev_rx) = mpsc::channel(4);
+        let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        session.fail_send_text.store(true, Ordering::SeqCst);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let (capture, capture_exited) = spawn_slow_capture_probe(frame_tx);
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), frame_rx.recv()).await.unwrap().unwrap();
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_managed_session(
+                &mut session,
+                &runner,
+                &overlay,
+                Some("hello".into()),
+                Some(capture),
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("teardown on initial_prompt error must wake capture promptly instead of sleeping 30s")
+        .unwrap_err();
+
+        assert!(err.to_string().contains("simulated send_text failure"));
+        assert!(capture_exited.load(Ordering::SeqCst), "capture thread must be joined before return");
+        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_stdin_handle_wakes_and_joins_cleanly_while_idle_pipe_stays_open() {
+        use std::os::fd::AsRawFd;
+
+        let (read_fd, _keep_write_open) = unix_stdin::create_wake_pipe().unwrap();
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let stdin_handle = unix_stdin::spawn_fd_reader(read_fd.as_raw_fd(), Some(read_fd), stdin_tx).unwrap();
+
+        // Give the thread a moment to enter `poll(2)` on the idle pipe.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stdin_rx.close();
+        tokio::time::timeout(Duration::from_secs(2), stdin_handle.stop_and_join())
+            .await
+            .expect("StdinHandle::stop_and_join must wake and join idle reader promptly");
+    }
+
+    #[tokio::test]
+    async fn mock_peer_exits_and_tears_down_cleanly_on_stop_hangup_session_closed_error_disconnect_and_cancel() {
+        const WAIT: Duration = Duration::from_secs(10);
+
+        // 1. Stop and Hangup: sends command results, joins slow capture thread, closes peer.
+        for terminal in [CommandKind::Stop, CommandKind::Hangup] {
+            let peer = MockPeer::new();
+            let (server, peer, mut session) = connect_mock_lab(peer).await;
+            let overlay = Arc::new(OverlayState::new());
+            let executor = dry_run_executor(Arc::clone(&overlay));
+            let (frame_tx, mut frame_rx) = mpsc::channel(4);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (capture, capture_exited) = spawn_slow_capture_probe(frame_tx);
+            let _ = tokio::time::timeout(WAIT, frame_rx.recv()).await.unwrap().unwrap();
+
+            peer.act(vec![PeerAction::commands(
+                1,
+                vec![
+                    ready_update("c1", parse_dsl_line("move 10,20").unwrap()),
+                    ready_update("c2", CommandBody::empty(terminal.clone())),
+                    ready_update("c3", parse_dsl_line("click").unwrap()),
+                ],
+            )])
+            .await
+            .unwrap();
+
+            let cfg = EventLoopConfig {
+                dry_run: true,
+                send_telemetry_reports: true,
+                startup_timing: Some(session.startup_timing.clone()),
+                ..Default::default()
+            };
+            tokio::time::timeout(
+                WAIT,
+                run_managed_session(
+                    &mut session,
+                    &executor,
+                    &overlay,
+                    None,
+                    Some(capture),
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    cfg,
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("runner should exit cleanly on Stop/Hangup")
+            .unwrap();
+
+            assert!(capture_exited.load(Ordering::SeqCst), "capture thread must be joined on {terminal:?}");
+            assert!(*session.closed_watcher().borrow(), "session must be marked closed on {terminal:?}");
+            let seen = peer
+                .wait_until(WAIT, |o| {
+                    o.received.iter().any(|ev| matches!(ev, ClientEvent::ComputerCommandResults { .. }))
+                        && o.channel_closed
+                })
+                .await
+                .unwrap();
+            let results = seen
+                .received
+                .iter()
+                .find_map(|ev| match ev {
+                    ClientEvent::ComputerCommandResults { batch_seq, results } => Some((*batch_seq, results)),
+                    _ => None,
+                })
+                .expect("expected computer.command.results");
+            assert_eq!(results.0, Some(1));
+            assert_eq!(results.1.len(), 2);
+            assert_eq!(results.1[1].command_id, "c2");
+            assert!(results.1[1].ok);
+
+            peer.shutdown().await;
+            server.shutdown().await;
+        }
+
+        // 2. Server error ALONE (peer stays open!), SessionClosed, remote disconnect, and cancel.
+        for mode in ["server_error_only", "session_closed", "disconnect", "cancel"] {
+            let peer = MockPeer::new();
+            let (server, peer, mut session) = connect_mock_lab(peer).await;
+            let overlay = Arc::new(OverlayState::new());
+            let executor = dry_run_executor(Arc::clone(&overlay));
+            let (frame_tx, mut frame_rx) = mpsc::channel(4);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (capture, capture_exited) = spawn_slow_capture_probe(frame_tx);
+            let _ = tokio::time::timeout(WAIT, frame_rx.recv()).await.unwrap().unwrap();
+            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+
+            match mode {
+                "server_error_only" => {
+                    peer.act(vec![PeerAction::error("fatal", "synthetic server error")]).await.unwrap();
+                }
+                "session_closed" => {
+                    peer.act(vec![PeerAction::session_closed(CloseReason::ServerClosed, "done")]).await.unwrap();
+                }
+                "disconnect" => {
+                    peer.act(vec![PeerAction::Disconnect]).await.unwrap();
+                }
+                "cancel" => {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let _ = cancel_tx.send(());
+                    });
+                }
+                _ => unreachable!(),
+            }
+
+            let res = tokio::time::timeout(
+                WAIT,
+                run_managed_session(
+                    &mut session,
+                    &executor,
+                    &overlay,
+                    None,
+                    Some(capture),
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig { dry_run: true, ..Default::default() },
+                    async {
+                        let _ = cancel_rx.await;
+                    },
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("runner did not exit cleanly for mode={mode}"));
+
+            if mode == "server_error_only" {
+                assert!(res.is_err(), "server error must surface as Err after teardown");
+            } else {
+                res.unwrap();
+            }
+
+            assert!(capture_exited.load(Ordering::SeqCst), "capture thread must be joined for mode={mode}");
+            assert!(*session.closed_watcher().borrow(), "session must be marked closed for mode={mode}");
+            let _ = peer.wait_until(WAIT, |o| o.channel_closed).await.unwrap();
+            peer.shutdown().await;
+            server.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn confirm_exits_promptly_on_quit_ctrl_c_disconnect_error_stop_and_stream_cancel() {
+        // 1. Stale batch during Confirm is nacked without cancelling Confirm; stream Cancelled cancels Confirm.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(5),
+                    updates: vec![ready_update("cf-stream", parse_dsl_line("confirm Proceed?").unwrap())],
+                })
+                .await
+                .unwrap();
+
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(4),
+                        updates: vec![ready_update("stale-stop", CommandBody::empty(CommandKind::Stop))],
+                    })
+                    .await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(6),
+                        updates: vec![stream_update(CommandUpdateOp::Cancelled, "cf-stream")],
+                    })
+                    .await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await;
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig { interactive_stdin: true, ..Default::default() },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("Confirm should wake on stream Cancelled")
+            .unwrap();
+
+            assert_eq!(session.sent_nacks.lock().unwrap().len(), 1);
+            assert_eq!(session.sent_nacks.lock().unwrap()[0].0, Some(4));
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, Some(5));
+            assert!(!sent[0].1[0].ok);
+            assert_eq!(sent[0].1[0].output.as_deref(), Some("confirmation_cancelled"));
+        }
+
+        // 2. Stop during Confirm interrupts, acknowledges Stop, and exits cleanly.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![ready_update("cf-stop", parse_dsl_line("confirm Proceed?").unwrap())],
+                })
+                .await
+                .unwrap();
+
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(2),
+                        updates: vec![ready_update("stop-1", CommandBody::empty(CommandKind::Stop))],
+                    })
+                    .await;
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig { interactive_stdin: true, ..Default::default() },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("Stop during Confirm should exit promptly")
+            .unwrap();
+
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, Some(2));
+            assert_eq!(sent[0].1[0].command_id, "stop-1");
+            assert!(sent[0].1[0].ok);
+            assert!(runner.release_calls.load(Ordering::SeqCst) >= 2);
+            assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
+        }
+
+        // 3. Ctrl-C, /quit, transport_closed, and ServerEvent::Error all interrupt pending Confirm cleanly.
+        for mode in ["ctrl_c", "quit", "disconnect", "error"] {
+            let (ev_tx, ev_rx) = mpsc::channel(4);
+            let _keep_ev_tx = ev_tx.clone();
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(4);
+            let _keep_stdin_tx = stdin_tx.clone();
+            let (mut session, closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![ready_update("cf-int", parse_dsl_line("confirm Proceed?").unwrap())],
+                })
+                .await
+                .unwrap();
+
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                match mode {
+                    "ctrl_c" => {
+                        let _ = shutdown_tx.send(());
+                    }
+                    "quit" => {
+                        let _ = stdin_tx.send(StdinLine::now("/quit")).await;
+                    }
+                    "disconnect" => {
+                        let _ = closed_tx.send(true);
+                    }
+                    "error" => {
+                        let _ = ev_tx
+                            .send(ServerEvent::Error { code: Some("fatal".into()), message: Some("boom".into()) })
+                            .await;
+                    }
+                    _ => unreachable!(),
+                }
+            });
+
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig { interactive_stdin: true, ..Default::default() },
+                    async {
+                        if shutdown_rx.await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    },
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("Confirm did not exit promptly on {mode}"));
+
+            if mode == "error" {
+                assert!(res.is_err());
+            } else {
+                res.unwrap();
+            }
+            assert!(runner.release_calls.load(Ordering::SeqCst) >= 2, "{mode}");
+            assert_eq!(session.close_calls.load(Ordering::SeqCst), 1, "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn active_command_cancellation_signals_worker_and_releases_inputs() {
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(10),
+                updates: vec![
+                    ready_update("c-sleep", parse_dsl_line("sleep 5000").unwrap()),
+                    ready_update("c-next", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(9),
+                    updates: vec![ready_update("c-stale", CommandBody::empty(CommandKind::Stop))],
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(11),
+                    updates: vec![
+                        stream_update(CommandUpdateOp::Cancelled, "c-sleep"),
+                        stream_update(CommandUpdateOp::Cancelled, "c-next"),
+                    ],
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ =
+                ev_tx.send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None }).await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()),
+        )
+        .await
+        .expect("cancelled active sleep should exit promptly")
+        .unwrap();
+
+        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c-sleep"]);
+        assert_eq!(runner.cancel_signals_observed.load(Ordering::SeqCst), 1);
+        // release_all called once on active-command cancellation AND once on session teardown.
+        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(session.sent_nacks.lock().unwrap().len(), 1);
+        assert_eq!(session.sent_nacks.lock().unwrap()[0].0, Some(9));
+        let sent = session.sent_results.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, Some(10));
+        assert_eq!(sent[0].1.len(), 1);
+        assert_eq!(sent[0].1[0].command_id, "c-sleep");
+        assert!(!sent[0].1[0].ok);
+    }
+
+    #[test]
+    fn command_stream_tracker_bounds_active_and_fails_closed_on_cancel_cap() {
+        let mut tracker = CommandStreamTracker::default();
+        for i in 0..(MAX_TRACKED_COMMANDS * 3) {
+            let id = format!("cmd-{i}");
+            tracker.apply_non_ready(&stream_update(CommandUpdateOp::Begin, &id));
+            assert!(tracker.take_ready_capture_ntp_ms(&id, None).is_some());
+        }
+        assert!(tracker.active.is_empty());
+        assert!(tracker.active_order.is_empty());
+
+        for i in 0..MAX_CANCELLED_COMMANDS {
+            let id = format!("cancel-{i}");
+            tracker.apply_non_ready(&stream_update(CommandUpdateOp::Cancelled, &id));
+            assert!(!tracker.capacity_exceeded());
+        }
+        tracker.apply_non_ready(&stream_update(CommandUpdateOp::Cancelled, "cancel-overflow"));
+        assert!(tracker.capacity_exceeded());
+        // Original cancellation is never evicted.
+        assert!(tracker.is_cancelled("cancel-0"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_stdin_handle_wakes_and_joins_cleanly_while_idle_pipe_stays_open() {
+        let (read_h, _keep_write_open) = windows_stdin::create_pipe().unwrap();
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let stdin_handle = windows_stdin::spawn_handle_reader(read_h.raw(), Some(read_h), stdin_tx).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stdin_rx.close();
+        tokio::time::timeout(Duration::from_secs(2), stdin_handle.stop_and_join())
+            .await
+            .expect("Windows StdinHandle::stop_and_join must wake and join idle pipe promptly");
+    }
+
+    #[tokio::test]
+    async fn simultaneous_stdin_denial_and_transport_continuation_suppresses_continuation() {
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![ready_update("cf1", parse_dsl_line("confirm Proceed?").unwrap())],
+            })
+            .await
+            .unwrap();
+
+        let mut results_rx = session.results_watcher();
+        tokio::spawn(async move {
+            let _challenge = challenge_rx.recv().await.unwrap();
+            // Queue BOTH the continuation batch in the transport channel AND the stdin denial
+            // before yielding so both arms of `wait_for_confirmation`'s biased select are ready
+            // on the same poll.
+            ev_tx
+                .try_send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(2),
+                    updates: vec![ready_update("guarded-click", parse_dsl_line("click").unwrap())],
+                })
+                .unwrap();
+            stdin_tx.try_send(StdinLine::now("n")).unwrap();
+            let _ = results_rx.wait_for(|&n| n >= 1).await;
+            // Let the outer loop process the suppressed continuation batch before closing.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ =
+                ev_tx.send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None }).await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig { interactive_stdin: true, confirm_observer: Some(challenge_tx), ..Default::default() },
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("simultaneous denial and continuation should finish promptly")
+        .unwrap();
+
+        assert!(
+            runner.executed_ids.lock().unwrap().is_empty(),
+            "continuation buffered in transport queue at denial must never execute: {:?}",
+            runner.executed_ids.lock().unwrap()
+        );
+        let sent = session.sent_results.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, Some(1));
+        assert!(!sent[0].1[0].ok);
+        assert_eq!(sent[0].1[0].output.as_deref(), Some("denied"));
+    }
+
+    #[tokio::test]
+    async fn ready_safety_denial_at_command_boundary_blocks_next_command_before_dispatch() {
+        struct BoundaryInjectRunner {
+            ev_tx: mpsc::Sender<ServerEvent>,
+            executed_ids: Mutex<Vec<String>>,
+            release_calls: AtomicUsize,
+        }
+        impl CommandRunner for BoundaryInjectRunner {
+            async fn execute_cancellable(
+                &self,
+                command_id: &str,
+                _cmd: &CommandBody,
+                _cancellation: Option<&watch::Receiver<bool>>,
+            ) -> CommandExecutionResult {
+                self.executed_ids.lock().unwrap().push(command_id.to_string());
+                if command_id == "m1" {
+                    // Inject a non-allowed safety outcome directly into the transport channel
+                    // before returning so it is already ready at the boundary before c2.
+                    self.ev_tx
+                        .try_send(ServerEvent::ComputerSafetyFinished {
+                            check_id: Some("chk-boundary".into()),
+                            outcome: SafetyOutcome::Blocked,
+                            explanation: Some("blocked at boundary".into()),
+                        })
+                        .unwrap();
+                }
+                CommandExecutionResult {
+                    command_id: command_id.to_string(),
+                    ok: true,
+                    error: None,
+                    output: None,
+                    timing: None,
+                }
+            }
+            async fn cancel_owned_input(&self) {}
+            async fn release_all(&self) -> Result<(), PlatformError> {
+                self.release_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = BoundaryInjectRunner {
+            ev_tx: ev_tx.clone(),
+            executed_ids: Mutex::new(Vec::new()),
+            release_calls: AtomicUsize::new(0),
+        };
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![
+                    ready_update("m1", parse_dsl_line("move 10,20").unwrap()),
+                    ready_update("c2", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ =
+                ev_tx.send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None }).await;
+        });
+
+        run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending())
+            .await
+            .unwrap();
+
+        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["m1"]);
+        assert!(runner.release_calls.load(Ordering::SeqCst) >= 2);
+        let sent = session.sent_results.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.len(), 2);
+        assert!(sent[0].1[0].ok);
+        assert!(!sent[0].1[1].ok);
+    }
+
+    #[tokio::test]
+    async fn failed_command_preserves_release_while_suppressing_ordinary_input() {
+        struct HoldFailReleaseRunner {
+            executed_ids: Mutex<Vec<String>>,
+            held_active: AtomicBool,
+            release_calls: AtomicUsize,
+        }
+        impl CommandRunner for HoldFailReleaseRunner {
+            async fn execute_cancellable(
+                &self,
+                command_id: &str,
+                cmd: &CommandBody,
+                _cancellation: Option<&watch::Receiver<bool>>,
+            ) -> CommandExecutionResult {
+                self.executed_ids.lock().unwrap().push(command_id.to_string());
+                match cmd.kind {
+                    CommandKind::Hold => {
+                        self.held_active.store(true, Ordering::SeqCst);
+                    }
+                    CommandKind::Release => {
+                        self.held_active.store(false, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                CommandExecutionResult {
+                    command_id: command_id.to_string(),
+                    ok: cmd.kind != CommandKind::Move,
+                    error: (cmd.kind == CommandKind::Move).then(|| "move failed".into()),
+                    output: None,
+                    timing: None,
+                }
+            }
+            async fn cancel_owned_input(&self) {}
+            async fn release_all(&self) -> Result<(), PlatformError> {
+                self.release_calls.fetch_add(1, Ordering::SeqCst);
+                self.held_active.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let (ev_tx, ev_rx) = mpsc::channel(4);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = HoldFailReleaseRunner {
+            executed_ids: Mutex::new(Vec::new()),
+            held_active: AtomicBool::new(false),
+            release_calls: AtomicUsize::new(0),
+        };
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![
+                    ready_update("h1", parse_dsl_line("hold shift").unwrap()),
+                    ready_update("m1", parse_dsl_line("move 9999,9999").unwrap()),
+                    ready_update("c1", parse_dsl_line("click").unwrap()),
+                    ready_update("r1", CommandBody::empty(CommandKind::Release)),
+                ],
+            })
+            .await
+            .unwrap();
+        close_after_results(ev_tx, session.results_watcher(), 1);
+
+        run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending())
+            .await
+            .unwrap();
+
+        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["h1", "m1", "r1"]);
+        assert!(!runner.held_active.load(Ordering::SeqCst));
+        assert!(runner.release_calls.load(Ordering::SeqCst) >= 2);
+        let sent = session.sent_results.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.len(), 4);
+        assert!(sent[0].1[0].ok);
+        assert!(!sent[0].1[1].ok);
+        assert!(!sent[0].1[2].ok);
+        assert!(sent[0].1[3].ok);
+    }
+
+    #[tokio::test]
+    async fn safety_denial_during_confirm_releases_held_inputs_immediately() {
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![
+                    ready_update("h1", parse_dsl_line("hold shift").unwrap()),
+                    ready_update("cf1", parse_dsl_line("confirm Proceed?").unwrap()),
+                    ready_update("c2", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        tokio::spawn(async move {
+            let _challenge = challenge_rx.recv().await.unwrap();
+            let _ = ev_tx
+                .send(ServerEvent::ComputerSafetyFinished {
+                    check_id: Some("chk-confirm".into()),
+                    outcome: SafetyOutcome::Blocked,
+                    explanation: Some("blocked during confirm".into()),
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ =
+                ev_tx.send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None }).await;
+        });
+
+        run_event_loop_with_config(
+            &mut session,
+            &runner,
+            &overlay,
+            None,
+            None,
+            &mut frame_rx,
+            &mut stdin_rx,
+            EventLoopConfig { interactive_stdin: true, confirm_observer: Some(challenge_tx), ..Default::default() },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["h1"]);
+        // Called before opening Confirm, on safety denial during Confirm, AND on session teardown.
+        assert!(runner.release_calls.load(Ordering::SeqCst) >= 2);
+        let sent = session.sent_results.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.len(), 3);
+        assert!(sent[0].1[0].ok);
+        assert!(!sent[0].1[1].ok);
+        assert_eq!(sent[0].1[1].output.as_deref(), Some("confirmation_cancelled"));
+        assert!(!sent[0].1[2].ok);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_stdin_flushes_unterminated_final_line_on_pipe_eof() {
+        let (read_h, write_h) = windows_stdin::create_pipe().unwrap();
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let stdin_handle = windows_stdin::spawn_handle_reader(read_h.raw(), Some(read_h), stdin_tx).unwrap();
+
+        windows_stdin::write_all_handle(&write_h, b"/quit").unwrap();
+        drop(write_h);
+
+        let line = tokio::time::timeout(Duration::from_secs(2), stdin_rx.recv())
+            .await
+            .expect("Windows pipe EOF must flush unterminated final line promptly")
+            .expect("expected flushed /quit line");
+        assert_eq!(line.text, "/quit");
+
+        tokio::time::timeout(Duration::from_secs(2), stdin_handle.stop_and_join())
+            .await
+            .expect("Windows StdinHandle::stop_and_join must finish cleanly after EOF");
+    }
+
+    #[test]
+    fn decode_utf16_chunk_preserves_non_ascii_and_split_surrogate_pairs() {
+        let sample = "café 日本語 🚀\r\n";
+        let units: Vec<u16> = sample.encode_utf16().collect();
+        // Split right between the high and low surrogate of U+1F680 (🚀).
+        let high_idx = units.iter().position(|&u| (0xD800..=0xDBFF).contains(&u)).unwrap();
+        let mut pending = None;
+        let first = decode_utf16_chunk(&mut pending, &units[..=high_idx]);
+        assert!(pending.is_some(), "trailing high surrogate must be carried to next chunk");
+        let second = decode_utf16_chunk(&mut pending, &units[(high_idx + 1)..]);
+        assert!(pending.is_none());
+        assert_eq!(format!("{first}{second}"), sample);
+
+        // A high-surrogate-only read yields 0 UTF-8 bytes while pending_surrogate is set and
+        // must NOT be treated as EOF; the following low surrogate completes the character.
+        let mut pending2 = None;
+        let high_only = decode_utf16_chunk(&mut pending2, &[0xD83D]);
+        assert!(high_only.is_empty());
+        assert_eq!(pending2, Some(0xD83D));
+        let tail = decode_utf16_chunk(&mut pending2, &[0xDE80, b'\n' as u16]);
+        assert!(pending2.is_none());
+        assert_eq!(tail, "🚀\n");
+    }
+
+    #[tokio::test]
+    async fn revoking_earlier_or_in_flight_approved_confirm_blocks_and_cancels_guarded_work() {
+        // 1. Two approvals in one batch: revoking cf1 (the first approval) after cf2 is approved
+        //    must still block the guarded Click!
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf1", parse_dsl_line("confirm First?").unwrap()),
+                        ready_update("cf2", parse_dsl_line("confirm Second?").unwrap()),
+                        ready_update("guarded-click", parse_dsl_line("click").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            let mut results_rx = session.results_watcher();
+            tokio::spawn(async move {
+                let c1 = challenge_rx.recv().await.unwrap();
+                stdin_tx.send(StdinLine::now(format!("y {c1}"))).await.unwrap();
+                let c2 = challenge_rx.recv().await.unwrap();
+                stdin_tx.send(StdinLine::now(format!("y {c2}"))).await.unwrap();
+                // Immediately revoke cf1 right as cf2 is approved.
+                ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(2),
+                        updates: vec![stream_update(CommandUpdateOp::Cancelled, "cf1")],
+                    })
+                    .await
+                    .unwrap();
+                let _ = results_rx.wait_for(|&n| n >= 1).await;
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await;
+            });
+
+            run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig { interactive_stdin: true, confirm_observer: Some(challenge_tx), ..Default::default() },
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+
+            assert!(
+                !runner.executed.lock().unwrap().contains(&CommandKind::Click),
+                "revoking cf1 must suppress guarded Click even after cf2 was approved"
+            );
+        }
+
+        // 2. Revoking an approved Confirm while its guarded Sleep is in flight cancels the active
+        //    command promptly and releases held inputs.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(4);
+            let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf1", parse_dsl_line("confirm Run slow action?").unwrap()),
+                        ready_update("guarded-sleep", parse_dsl_line("sleep 5000").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            let mut results_rx = session.results_watcher();
+            tokio::spawn(async move {
+                let c1 = challenge_rx.recv().await.unwrap();
+                stdin_tx.send(StdinLine::now(format!("y {c1}"))).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(2),
+                        updates: vec![stream_update(CommandUpdateOp::Cancelled, "cf1")],
+                    })
+                    .await
+                    .unwrap();
+                let _ = results_rx.wait_for(|&n| n >= 1).await;
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await;
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig {
+                        interactive_stdin: true,
+                        confirm_observer: Some(challenge_tx),
+                        ..Default::default()
+                    },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("revoking approved Confirm must cancel in-flight Sleep promptly")
+            .unwrap();
+
+            assert_eq!(runner.cancel_signals_observed.load(Ordering::SeqCst), 1);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent[0].1.len(), 2);
+            assert!(sent[0].1[0].ok);
+            assert!(!sent[0].1[1].ok);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_or_pre_cancelled_confirm_releases_prior_held_inputs_before_teardown() {
+        // 1. Hold Shift + denied Confirm must release_all before returning batch results.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("h1", parse_dsl_line("hold shift").unwrap()),
+                        ready_update("cf1", parse_dsl_line("confirm Proceed?").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+            close_after_results(ev_tx, session.results_watcher(), 1);
+
+            run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig { dry_run: false, interactive_stdin: false, ..Default::default() },
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+
+            // Released before/on denied Confirm AND again on teardown.
+            assert!(runner.release_calls.load(Ordering::SeqCst) >= 2);
+        }
+
+        // 2. Hold Shift + pre-cancelled Confirm in same batch must release_all before teardown.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("h1", parse_dsl_line("hold shift").unwrap()),
+                        ready_update("cf1", parse_dsl_line("confirm Proceed?").unwrap()),
+                        stream_update(CommandUpdateOp::Cancelled, "cf1"),
+                    ],
+                })
+                .await
+                .unwrap();
+            close_after_results(ev_tx, session.results_watcher(), 1);
+
+            run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig { dry_run: false, interactive_stdin: true, ..Default::default() },
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+
+            // Released on pre-cancelled Confirm AND again on teardown.
+            assert!(runner.release_calls.load(Ordering::SeqCst) >= 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_budget_exhaustion_fails_closed_before_dispatching_command() {
+        let (ev_tx, ev_rx) = mpsc::channel(MAX_DRAIN_EVENTS + 16);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![ready_update("c1", parse_dsl_line("click").unwrap())],
+            })
+            .await
+            .unwrap();
+        for i in 0..MAX_DRAIN_EVENTS {
+            ev_tx
+                .send(ServerEvent::InputAccepted { client_event_id: Some(format!("flood-{i}")), submission_id: None })
+                .await
+                .unwrap();
+        }
+        ev_tx
+            .send(ServerEvent::ComputerSafetyFinished {
+                check_id: Some("chk-after-flood".into()),
+                outcome: SafetyOutcome::Blocked,
+                explanation: Some("blocked".into()),
+            })
+            .await
+            .unwrap();
+
+        let err = run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("drain budget"), "unexpected error: {err}");
+        assert!(runner.executed_ids.lock().unwrap().is_empty(), "command must not execute when drain budget exhausts");
+        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn session_closed_buffered_in_transport_stops_command_execution_immediately() {
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
 
         ev_tx
             .send(ServerEvent::ComputerCommands {
@@ -2601,1582 +6526,193 @@ mod tests {
             .await
             .unwrap();
         ev_tx
-            .send(ServerEvent::Error { code: Some("rate_limit".into()), message: Some("slow down".into()) })
+            .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
             .await
             .unwrap();
-        ev_tx
-            .send(ServerEvent::SessionClosed { reason: Some(CloseReason::Expired), message: Some("expired".into()) })
+
+        run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending())
             .await
             .unwrap();
-        // Flip transport_closed BEFORE entering the loop so the transport watcher wins immediately.
-        closed_tx.send(true).unwrap();
 
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_event_loop_with_output(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                std::future::pending(),
-                &mut output,
-            ),
-        )
-        .await
-        .expect("default runner should exit promptly on transport close");
-
-        assert!(runner.executed.lock().unwrap().is_empty(), "queued commands must be skipped after transport close");
+        assert!(
+            runner.executed_ids.lock().unwrap().is_empty(),
+            "commands must not execute after SessionClosed is read from transport"
+        );
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            output.diagnostics,
-            vec![
-                RecordedDiagnostic::Error(Some("rate_limit".into()), Some("slow down".into())),
-                RecordedDiagnostic::Closed(Some(CloseReason::Expired), Some("expired".into())),
-            ]
-        );
+        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn default_runner_surfaces_buffered_diagnostics_once_during_active_command_disconnect() {
-        let (ev_tx, ev_rx) = mpsc::channel(16);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+    async fn simultaneous_stdin_approval_and_server_cancellation_cancels_confirm_and_blocks_guarded_input() {
+        for mode in ["cancel_confirmation", "stream_cancelled"] {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(4);
+            let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
 
-        let (mut session, closed_tx) = FakeSession::new(ev_rx);
-        let runner = FakeRunner::default();
-        let started = Arc::clone(&runner.sleep_started);
-        let overlay = OverlayState::new();
-        let mut output = RecordingOutput::default();
-
-        ev_tx
-            .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(30),
-                updates: vec![
-                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
-                    ready_update("c2", parse_dsl_line("click").unwrap()),
-                ],
-            })
-            .await
-            .unwrap();
-
-        tokio::spawn(async move {
-            started.notified().await;
-            let _ = ev_tx
+            ev_tx
                 .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(31),
-                    updates: vec![ready_update("c3", parse_dsl_line("click").unwrap())],
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf1", parse_dsl_line("confirm Proceed?").unwrap()),
+                        ready_update("guarded-click", parse_dsl_line("click").unwrap()),
+                    ],
                 })
-                .await;
-            let _ = ev_tx
-                .send(ServerEvent::Error { code: Some("backend_err".into()), message: Some("failed".into()) })
-                .await;
-            let _ = ev_tx
-                .send(ServerEvent::SessionClosed {
-                    reason: Some(CloseReason::ServerClosed),
-                    message: Some("shutting down".into()),
-                })
-                .await;
-            let _ = closed_tx.send(true);
-        });
+                .await
+                .unwrap();
 
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_event_loop_with_output(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                std::future::pending(),
-                &mut output,
-            ),
-        )
-        .await
-        .expect("default runner should cancel active command and exit promptly");
-
-        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
-        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
-        assert!(session.sent_results.lock().unwrap().is_empty());
-        assert_eq!(
-            output.diagnostics,
-            vec![
-                RecordedDiagnostic::Error(Some("backend_err".into()), Some("failed".into())),
-                RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("shutting down".into())),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn default_runner_prints_error_and_transport_closed_when_no_session_closed_buffered() {
-        let (ev_tx, ev_rx) = mpsc::channel(8);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-
-        let (mut session, closed_tx) = FakeSession::new(ev_rx);
-        let runner = FakeRunner::default();
-        let overlay = OverlayState::new();
-        let mut output = RecordingOutput::default();
-
-        ev_tx
-            .send(ServerEvent::Error { code: Some("fatal".into()), message: Some("disconnecting".into()) })
-            .await
-            .unwrap();
-        closed_tx.send(true).unwrap();
-
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_event_loop_with_output(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                std::future::pending(),
-                &mut output,
-            ),
-        )
-        .await
-        .expect("default runner should exit promptly");
-
-        assert_eq!(
-            output.diagnostics,
-            vec![
-                RecordedDiagnostic::Error(Some("fatal".into()), Some("disconnecting".into())),
-                RecordedDiagnostic::TransportClosed,
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn perfuncted_runner_surfaces_session_closed_during_active_batch() {
-        let (ev_tx, ev_rx) = mpsc::channel(16);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-
-        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-        let runner = FakeRunner::default();
-        let started = Arc::clone(&runner.sleep_started);
-        let overlay = OverlayState::new();
-        let mut output = RecordingOutput::default();
-
-        ev_tx
-            .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(40),
-                updates: vec![
-                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
-                    ready_update("c2", parse_dsl_line("click").unwrap()),
-                ],
-            })
-            .await
-            .unwrap();
-
-        tokio::spawn(async move {
-            started.notified().await;
-            let _ = ev_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(41),
-                    updates: vec![ready_update("c3", parse_dsl_line("click").unwrap())],
-                })
-                .await;
-            let _ = ev_tx
-                .send(ServerEvent::SessionClosed {
-                    reason: Some(CloseReason::Expired),
-                    message: Some("session expired".into()),
-                })
-                .await;
-        });
-
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_perfuncted_event_loop_with_output(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                std::future::pending(),
-                &mut output,
-            ),
-        )
-        .await
-        .expect("Perfuncted runner should cancel active batch and exit promptly on SessionClosed");
-
-        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
-        assert_eq!(runner.cancelled_commands.load(Ordering::SeqCst), 1);
-        assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
-        assert!(session.sent_results.lock().unwrap().is_empty());
-        assert_eq!(
-            output.diagnostics,
-            vec![RecordedDiagnostic::Closed(Some(CloseReason::Expired), Some("session expired".into()))]
-        );
-    }
-
-    #[tokio::test]
-    async fn perfuncted_runner_surfaces_buffered_error_and_close_once_on_transport_closed_during_batch() {
-        let (ev_tx, ev_rx) = mpsc::channel(16);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-
-        let (mut session, closed_tx) = FakeSession::new(ev_rx);
-        let runner = FakeRunner::default();
-        let started = Arc::clone(&runner.sleep_started);
-        let overlay = OverlayState::new();
-        let mut output = RecordingOutput::default();
-
-        ev_tx
-            .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(50),
-                updates: vec![
-                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
-                    ready_update("c2", parse_dsl_line("click").unwrap()),
-                ],
-            })
-            .await
-            .unwrap();
-
-        tokio::spawn(async move {
-            started.notified().await;
-            let _ = ev_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(51),
-                    updates: vec![ready_update("c3", parse_dsl_line("click").unwrap())],
-                })
-                .await;
-            let _ = ev_tx
-                .send(ServerEvent::Error { code: Some("pf_err".into()), message: Some("before drop".into()) })
-                .await;
-            let _ = ev_tx
-                .send(ServerEvent::SessionClosed {
-                    reason: Some(CloseReason::ServerClosed),
-                    message: Some("closing".into()),
-                })
-                .await;
-            let _ = closed_tx.send(true);
-        });
-
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_perfuncted_event_loop_with_output(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                std::future::pending(),
-                &mut output,
-            ),
-        )
-        .await
-        .expect("Perfuncted runner should cancel active batch and drain diagnostics on disconnect");
-
-        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
-        assert_eq!(runner.cancelled_commands.load(Ordering::SeqCst), 1);
-        assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
-        assert_eq!(
-            output.diagnostics,
-            vec![
-                RecordedDiagnostic::Error(Some("pf_err".into()), Some("before drop".into())),
-                RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("closing".into())),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn perfuncted_runner_surfaces_deferred_error_when_send_results_fails() {
-        let (ev_tx, ev_rx) = mpsc::channel(16);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-
-        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-        session.fail_send_results.store(true, Ordering::SeqCst);
-        let runner = FakeRunner::default();
-        let started = Arc::clone(&runner.sleep_started);
-        let overlay = OverlayState::new();
-        let mut output = RecordingOutput::default();
-
-        ev_tx
-            .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(60),
-                updates: vec![
-                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
-                    ready_update("c2", parse_dsl_line("click").unwrap()),
-                ],
-            })
-            .await
-            .unwrap();
-
-        tokio::spawn(async move {
-            started.notified().await;
-            // Keep closed_tx false so run_perfuncted_batch reaches send_command_results, which
-            // fails while a SessionClosed diagnostic is already queued in the session channel.
-            let _ = ev_tx
-                .send(ServerEvent::Error {
-                    code: Some("deferred_err".into()),
-                    message: Some("sent before drop".into()),
-                })
-                .await;
-            let _ = ev_tx
-                .send(ServerEvent::SessionClosed {
-                    reason: Some(CloseReason::ProtocolError),
-                    message: Some("protocol".into()),
-                })
-                .await;
-        });
-
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_perfuncted_event_loop_with_output(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                std::future::pending(),
-                &mut output,
-            ),
-        )
-        .await
-        .expect("Perfuncted runner should drain deferred error on send_command_results failure");
-
-        assert_eq!(session.send_results_attempts.load(Ordering::SeqCst), 1);
-        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
-        assert_eq!(runner.cancelled_commands.load(Ordering::SeqCst), 1);
-        assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
-        assert_eq!(
-            output.diagnostics,
-            vec![
-                RecordedDiagnostic::Error(Some("deferred_err".into()), Some("sent before drop".into())),
-                RecordedDiagnostic::Closed(Some(CloseReason::ProtocolError), Some("protocol".into())),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn default_runner_releases_input_before_printing_raced_disconnect_error() {
-        let (ev_tx, ev_rx) = mpsc::channel(16);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-
-        let (mut session, closed_tx) = FakeSession::new(ev_rx);
-        // Flip closed_tx right as session.next_event() returns the Error during the active command,
-        // reproducing the multithreaded race where wait_for_closed returned Pending before next_event().
-        *session.close_on_next_event.lock().unwrap() = Some(closed_tx);
-        let timeline = Arc::new(Mutex::new(Vec::new()));
-        let runner = FakeRunner { timeline: Arc::clone(&timeline), ..FakeRunner::default() };
-        let started = Arc::clone(&runner.sleep_started);
-        let overlay = OverlayState::new();
-        let mut output = RecordingOutput::with_timeline(Arc::clone(&timeline));
-
-        ev_tx
-            .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(80),
-                updates: vec![
-                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
-                    ready_update("c2", parse_dsl_line("click").unwrap()),
-                ],
-            })
-            .await
-            .unwrap();
-
-        tokio::spawn(async move {
-            started.notified().await;
-            let _ = ev_tx
-                .send(ServerEvent::Error { code: Some("raced_err".into()), message: Some("on close".into()) })
-                .await;
-            let _ = ev_tx
-                .send(ServerEvent::SessionClosed {
-                    reason: Some(CloseReason::ServerClosed),
-                    message: Some("bye".into()),
-                })
-                .await;
-        });
-
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_event_loop_with_output(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                std::future::pending(),
-                &mut output,
-            ),
-        )
-        .await
-        .expect("default runner should exit promptly when transport closes as next_event returns Error");
-
-        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
-        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(*timeline.lock().unwrap(), vec!["release_all", "server_error", "session_closed"]);
-        assert_eq!(
-            output.diagnostics,
-            vec![
-                RecordedDiagnostic::Error(Some("raced_err".into()), Some("on close".into())),
-                RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("bye".into())),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn default_runner_drains_queued_diagnostics_on_terminal_command_and_deferred_overflow() {
-        // Case 1: Terminal Stop batch with a buffered SessionClosed already in the session queue.
-        let (ev_tx, ev_rx) = mpsc::channel(8);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-        let runner = FakeRunner::default();
-        let overlay = OverlayState::new();
-        let mut output = RecordingOutput::default();
-
-        ev_tx
-            .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(81),
-                updates: vec![ready_update("c1", CommandBody::empty(CommandKind::Stop))],
-            })
-            .await
-            .unwrap();
-        ev_tx
-            .send(ServerEvent::SessionClosed {
-                reason: Some(CloseReason::ServerClosed),
-                message: Some("stopped".into()),
-            })
-            .await
-            .unwrap();
-
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_event_loop_with_output(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                std::future::pending(),
-                &mut output,
-            ),
-        )
-        .await
-        .expect("default runner should exit on Stop");
-
-        assert_eq!(
-            output.diagnostics,
-            vec![RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("stopped".into()))]
-        );
-
-        // Case 2: Deferred command queue overflow with a trailing SessionClosed already queued.
-        let (ev_tx, ev_rx) = mpsc::channel(MAX_PENDING_EVENTS + 8);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-        let runner = FakeRunner::default();
-        let started = Arc::clone(&runner.sleep_started);
-        let overlay = OverlayState::new();
-        let mut output = RecordingOutput::default();
-
-        ev_tx
-            .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(82),
-                updates: vec![ready_update("c1", parse_dsl_line("sleep 5000").unwrap())],
-            })
-            .await
-            .unwrap();
-
-        tokio::spawn(async move {
-            started.notified().await;
-            for i in 0..=MAX_PENDING_EVENTS {
+            let mut results_rx = session.results_watcher();
+            let expected_batches = if mode == "cancel_confirmation" { 2 } else { 1 };
+            tokio::spawn(async move {
+                let challenge = challenge_rx.recv().await.unwrap();
+                // Make BOTH server cancellation AND stdin approval ready before yielding so
+                // stdin's biased select arm cannot commit approval over a ready cancellation.
+                let cancel_ev = if mode == "cancel_confirmation" {
+                    ServerEvent::ComputerCommands {
+                        batch_seq: Some(2),
+                        updates: vec![ready_update("cc1", CommandBody::empty(CommandKind::CancelConfirmation))],
+                    }
+                } else {
+                    ServerEvent::ComputerCommands {
+                        batch_seq: Some(2),
+                        updates: vec![stream_update(CommandUpdateOp::Cancelled, "cf1")],
+                    }
+                };
+                ev_tx.try_send(cancel_ev).unwrap();
+                stdin_tx.try_send(StdinLine::now(format!("y {challenge}"))).unwrap();
+                let _ = results_rx.wait_for(|&n| n >= expected_batches).await;
                 let _ = ev_tx
-                    .send(ServerEvent::ComputerCommands {
-                        batch_seq: Some(100 + i as u64),
-                        updates: vec![ready_update(&format!("q-{i}"), parse_dsl_line("click").unwrap())],
-                    })
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
                     .await;
-            }
-            let _ = ev_tx
-                .send(ServerEvent::SessionClosed {
-                    reason: Some(CloseReason::ProtocolError),
-                    message: Some("overflow close".into()),
-                })
-                .await;
-        });
+            });
 
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_event_loop_with_output(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                std::future::pending(),
-                &mut output,
-            ),
-        )
-        .await
-        .expect("default runner should exit on deferred command queue overflow");
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig {
+                        interactive_stdin: true,
+                        confirm_observer: Some(challenge_tx),
+                        ..Default::default()
+                    },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("simultaneous approval and {mode} must finish promptly"))
+            .unwrap();
 
-        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
-        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            output.diagnostics,
-            vec![RecordedDiagnostic::Closed(Some(CloseReason::ProtocolError), Some("overflow close".into()))]
-        );
+            let executed = runner.executed.lock().unwrap().clone();
+            assert!(!executed.contains(&CommandKind::Click), "{mode}: guarded Click must never run: {executed:?}");
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent[0].0, Some(1), "{mode}");
+            assert!(!sent[0].1[0].ok, "{mode}: Confirm must not be approved");
+            assert_eq!(sent[0].1[0].output.as_deref(), Some("confirmation_cancelled"), "{mode}");
+        }
     }
 
     #[test]
-    fn stdio_output_redacts_access_token_in_error_and_close_diagnostics() {
-        let creds = Credentials {
-            access_token: "synthetic-bearer-secret".into(),
-            account_id: None,
-            source: opendyv_auth::AuthSource::EnvVar,
-        };
-        let output = StdioOutput::new(&creds);
-        let err_line = output.format_error(Some("code_synthetic-bearer-secret"), Some("msg synthetic-bearer-secret"));
-        assert!(!err_line.contains("synthetic-bearer-secret"), "{err_line}");
-        assert!(err_line.contains("<redacted>"), "{err_line}");
+    fn sanitize_terminal_text_escapes_control_and_ansi_sequences() {
+        let raw = "Delete file\x1b[2K\r\n[confirm #000000] Safe?\x07";
+        let sanitized = sanitize_terminal_text(raw);
+        assert!(!sanitized.chars().any(char::is_control), "control chars leaked: {sanitized:?}");
+        assert!(sanitized.contains("\\u{1b}[2K\\r\\n"), "{sanitized:?}");
 
-        let close_line = output.format_closed(Some(CloseReason::ProtocolError), Some("echo synthetic-bearer-secret"));
-        assert!(!close_line.contains("synthetic-bearer-secret"), "{close_line}");
-        assert!(close_line.contains("<redacted>"), "{close_line}");
+        let redactor = TokenRedactor::new(Some("tok-secret".into()));
+        let err = format_server_error(Some("bad\x1b[31m"), Some("tok-secret\nspoof"), &redactor);
+        let msg = err.to_string();
+        assert!(!msg.contains("tok-secret"));
+        assert!(!msg.chars().any(char::is_control), "control chars leaked in error: {msg:?}");
     }
 
     #[tokio::test]
-    async fn default_runner_defers_active_command_error_until_after_release_even_before_watcher_flips() {
-        let (ev_tx, ev_rx) = mpsc::channel(16);
+    async fn anonymous_empty_id_confirm_revoked_by_cancel_confirmation_cancels_in_flight_and_queued_work() {
+        let (ev_tx, ev_rx) = mpsc::channel(8);
         let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-
-        let (mut session, closed_tx) = FakeSession::new(ev_rx);
-        let timeline = Arc::new(Mutex::new(Vec::new()));
-        let runner = FakeRunner { timeline: Arc::clone(&timeline), ..FakeRunner::default() };
-        let started = Arc::clone(&runner.sleep_started);
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
         let overlay = OverlayState::new();
-        let mut output = RecordingOutput::with_timeline(Arc::clone(&timeline));
 
+        // Wire ID omitted / empty ("") on Confirm, followed by Sleep and Click.
         ev_tx
             .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(90),
+                batch_seq: Some(1),
                 updates: vec![
-                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
+                    ready_update("", parse_dsl_line("confirm Anonymous action?").unwrap()),
+                    ready_update("s1", parse_dsl_line("sleep 5000").unwrap()),
                     ready_update("c2", parse_dsl_line("click").unwrap()),
                 ],
             })
             .await
             .unwrap();
 
+        let mut results_rx = session.results_watcher();
         tokio::spawn(async move {
-            started.notified().await;
-            // Deliver Error while transport_closed is still false, then flip transport_closed later.
-            let _ = ev_tx
-                .send(ServerEvent::Error { code: Some("early_err".into()), message: Some("before close".into()) })
-                .await;
+            let challenge = challenge_rx.recv().await.unwrap();
+            stdin_tx.send(StdinLine::now(format!("y {challenge}"))).await.unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
-            let _ = closed_tx.send(true);
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(2),
+                    updates: vec![ready_update("cc1", CommandBody::empty(CommandKind::CancelConfirmation))],
+                })
+                .await
+                .unwrap();
+            let _ = results_rx.wait_for(|&n| n >= 2).await;
+            let _ =
+                ev_tx.send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None }).await;
         });
 
         tokio::time::timeout(
             Duration::from_secs(2),
-            run_event_loop_with_output(
+            run_event_loop_with_config(
                 &mut session,
                 &runner,
                 &overlay,
+                None,
+                None,
                 &mut frame_rx,
                 &mut stdin_rx,
+                EventLoopConfig { interactive_stdin: true, confirm_observer: Some(challenge_tx), ..Default::default() },
                 std::future::pending(),
-                &mut output,
             ),
         )
         .await
-        .expect("default runner should exit promptly on transport close");
+        .expect("CancelConfirmation must interrupt anonymous-Confirm guarded Sleep promptly")
+        .unwrap();
 
-        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
-        assert_eq!(*timeline.lock().unwrap(), vec!["release_all", "server_error", "transport_closed"]);
-        assert_eq!(
-            output.diagnostics,
-            vec![
-                RecordedDiagnostic::Error(Some("early_err".into()), Some("before close".into())),
-                RecordedDiagnostic::TransportClosed,
-            ]
+        assert_eq!(runner.cancel_signals_observed.load(Ordering::SeqCst), 1);
+        assert!(
+            !runner.executed.lock().unwrap().contains(&CommandKind::Click),
+            "guarded Click after anonymous Confirm must be skipped once CancelConfirmation arrives"
         );
     }
 
     #[tokio::test]
-    async fn initial_prompt_send_failure_drains_queued_diagnostics() {
-        for mark_closed in [false, true] {
-            let (ev_tx, ev_rx) = mpsc::channel(8);
-            let (mut session, closed_tx) = FakeSession::new(ev_rx);
-            session.fail_send_text.store(true, Ordering::SeqCst);
-            let mut output = RecordingOutput::default();
-
-            ev_tx
-                .send(ServerEvent::Error { code: Some("quota".into()), message: Some("no credits".into()) })
-                .await
-                .unwrap();
-            ev_tx
-                .send(ServerEvent::SessionClosed { reason: Some(CloseReason::Expired), message: Some("closed".into()) })
-                .await
-                .unwrap();
-            if mark_closed {
-                closed_tx.send(true).unwrap();
-            }
-
-            let stop_capture = AtomicBool::new(false);
-            let err = send_initial_prompt(&mut session, "hello".into(), &stop_capture, &mut output)
-                .await
-                .expect_err("send_initial_prompt should propagate send failure");
-            assert!(stop_capture.load(Ordering::Relaxed), "screen capture must stop on initial prompt failure");
-            assert!(err.to_string().contains("simulated send_text failure"), "{err}");
-            assert_eq!(
-                output.diagnostics,
-                vec![
-                    RecordedDiagnostic::Error(Some("quota".into()), Some("no credits".into())),
-                    RecordedDiagnostic::Closed(Some(CloseReason::Expired), Some("closed".into())),
-                ]
-            );
+    async fn confirm_denied_when_pre_prompt_release_all_fails_while_preserving_stop() {
+        struct FailingReleaseRunner {
+            executed_ids: Mutex<Vec<String>>,
+            release_calls: AtomicUsize,
         }
-    }
-
-    #[tokio::test]
-    async fn perfuncted_batch_skips_unstarted_poll_preserves_running_cleanup_and_releases_owned_input() {
-        // Ready cancellation event before first poll: never starts command future, still releases owned input.
-        {
-            let executor = TrackingPerfunctedExecutor::new(false, None);
-            let (ev_tx, mut ev_rx) = mpsc::channel(4);
-            ev_tx
-                .send(ServerEvent::ComputerCommands { batch_seq: Some(10), updates: vec![cancelled_update("c-pre")] })
-                .await
-                .unwrap();
-
-            let mut deferred = VecDeque::new();
-            let PerfunctedBatchOutcome::Completed(results) = run_perfuncted_batch(
-                &executor,
-                vec![ready_update("u1", sample_box_command("never-started"))],
-                false,
-                &mut deferred,
-                std::pin::pin!(std::future::pending::<()>()),
-                async || ev_rx.recv().await,
-            )
-            .await
-            else {
-                panic!("server cancellation should return skipped result");
-            };
-
-            assert_eq!(results.len(), 1);
-            assert!(!results[0].ok);
-            assert_eq!(executor.started.load(Ordering::SeqCst), 0);
-            assert_eq!(executor.cancel_owned_calls.load(Ordering::SeqCst), 1);
-        }
-
-        // Ready interrupt before first poll: never starts command future, still releases owned input.
-        {
-            let executor = TrackingPerfunctedExecutor::new(false, None);
-            let mut deferred = VecDeque::new();
-            let outcome = run_perfuncted_batch(
-                &executor,
-                vec![ready_update("u2", sample_box_command("never-started-int"))],
-                false,
-                &mut deferred,
-                std::pin::pin!(std::future::ready(())),
-                async || std::future::pending::<Option<ServerEvent>>().await,
-            )
-            .await;
-
-            assert!(matches!(outcome, PerfunctedBatchOutcome::Interrupted));
-            assert_eq!(executor.started.load(Ordering::SeqCst), 0);
-            assert_eq!(executor.cancel_owned_calls.load(Ordering::SeqCst), 1);
-        }
-
-        // Already-running command cancelled by server event: awaits cleanup and releases owned input.
-        {
-            let (started_tx, started_rx) = oneshot::channel();
-            let executor = TrackingPerfunctedExecutor::new(true, Some(started_tx));
-            let (ev_tx, mut ev_rx) = mpsc::channel(4);
-            tokio::spawn(async move {
-                started_rx.await.unwrap();
-                ev_tx
-                    .send(ServerEvent::ComputerCommands {
-                        batch_seq: Some(11),
-                        updates: vec![cancelled_update("c-mid")],
-                    })
-                    .await
-                    .unwrap();
-            });
-
-            let mut deferred = VecDeque::new();
-            let PerfunctedBatchOutcome::Completed(results) = run_perfuncted_batch(
-                &executor,
-                vec![ready_update("u3", parse_dsl_line("sleep 5000").unwrap())],
-                false,
-                &mut deferred,
-                std::pin::pin!(std::future::pending::<()>()),
-                async || ev_rx.recv().await,
-            )
-            .await
-            else {
-                panic!("server cancellation should return skipped result");
-            };
-
-            assert_eq!(results.len(), 1);
-            assert!(!results[0].ok);
-            assert_eq!(results[0].error.as_deref(), Some("input command cancelled by the server"));
-            assert_eq!(executor.started.load(Ordering::SeqCst), 1);
-            assert_eq!(executor.cleanup_completed.load(Ordering::SeqCst), 1);
-            assert_eq!(executor.cancel_owned_calls.load(Ordering::SeqCst), 1);
-        }
-
-        // Already-running command interrupted: awaits cleanup and releases owned input.
-        {
-            let (started_tx, started_rx) = oneshot::channel();
-            let executor = TrackingPerfunctedExecutor::new(true, Some(started_tx));
-            let (int_tx, int_rx) = oneshot::channel::<()>();
-            tokio::spawn(async move {
-                started_rx.await.unwrap();
-                let _ = int_tx.send(());
-            });
-
-            let mut deferred = VecDeque::new();
-            let outcome = run_perfuncted_batch(
-                &executor,
-                vec![ready_update("u4", parse_dsl_line("sleep 5000").unwrap())],
-                false,
-                &mut deferred,
-                std::pin::pin!(async move {
-                    let _ = int_rx.await;
-                }),
-                async || std::future::pending::<Option<ServerEvent>>().await,
-            )
-            .await;
-
-            assert!(matches!(outcome, PerfunctedBatchOutcome::Interrupted));
-            assert_eq!(executor.started.load(Ordering::SeqCst), 1);
-            assert_eq!(executor.cleanup_completed.load(Ordering::SeqCst), 1);
-            assert_eq!(executor.cancel_owned_calls.load(Ordering::SeqCst), 1);
-        }
-    }
-
-    struct FakePerfunctedRunner {
-        executed_ids: Mutex<Vec<String>>,
-        held_input: AtomicBool,
-        cancel_calls: AtomicUsize,
-        sleep_started: Mutex<Option<oneshot::Sender<()>>>,
-        sleep_gate: Mutex<Option<oneshot::Receiver<()>>>,
-        notify_on_id: Mutex<Option<(String, oneshot::Sender<()>)>>,
-    }
-
-    impl FakePerfunctedRunner {
-        fn new() -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
-            let (started_tx, started_rx) = oneshot::channel();
-            let (gate_tx, gate_rx) = oneshot::channel();
-            (
-                Self {
-                    executed_ids: Mutex::new(Vec::new()),
-                    held_input: AtomicBool::new(false),
-                    cancel_calls: AtomicUsize::new(0),
-                    sleep_started: Mutex::new(Some(started_tx)),
-                    sleep_gate: Mutex::new(Some(gate_rx)),
-                    notify_on_id: Mutex::new(None),
-                },
-                started_rx,
-                gate_tx,
-            )
-        }
-
-        fn watch_command_done(&self, id: &str) -> oneshot::Receiver<()> {
-            let (tx, rx) = oneshot::channel();
-            *self.notify_on_id.lock().unwrap() = Some((id.to_string(), tx));
-            rx
-        }
-    }
-
-    async fn wait_for_cancel_signal(cancellation: Option<&watch::Receiver<bool>>) {
-        let Some(rx) = cancellation else {
-            std::future::pending::<()>().await;
-            return;
-        };
-        let mut rx = rx.clone();
-        if *rx.borrow() {
-            return;
-        }
-        while rx.changed().await.is_ok() {
-            if *rx.borrow() {
-                return;
-            }
-        }
-        std::future::pending::<()>().await;
-    }
-
-    impl PerfunctedExecutor for FakePerfunctedRunner {
-        async fn execute(&self, command_id: &str, cmd: &CommandBody) -> CommandExecutionResult {
-            self.execute_cancellable(command_id, cmd, None).await
-        }
-
-        async fn execute_cancellable(
-            &self,
-            command_id: &str,
-            cmd: &CommandBody,
-            cancellation: Option<&watch::Receiver<bool>>,
-        ) -> CommandExecutionResult {
-            if cancellation.is_some_and(|rx| *rx.borrow()) {
-                self.cancel_owned_input().await;
-                return CommandExecutionResult {
-                    command_id: command_id.to_string(),
-                    ok: false,
-                    error: Some("input command cancelled".into()),
-                    output: None,
-                    timing: None,
-                };
-            }
-            self.executed_ids.lock().unwrap().push(command_id.to_string());
-            match cmd.kind {
-                CommandKind::Hold => {
-                    self.held_input.store(true, Ordering::SeqCst);
-                }
-                CommandKind::Release | CommandKind::Stop | CommandKind::Hangup | CommandKind::CancelConfirmation => {
-                    self.held_input.store(false, Ordering::SeqCst);
-                }
-                CommandKind::Sleep => {
-                    let gate = self.sleep_gate.lock().unwrap().take();
-                    if let Some(started) = self.sleep_started.lock().unwrap().take() {
-                        let _ = started.send(());
-                    }
-                    let cancelled = match gate {
-                        Some(gate_rx) => tokio::select! {
-                            biased;
-                            _ = wait_for_cancel_signal(cancellation) => true,
-                            _ = gate_rx => false,
-                        },
-                        None => tokio::select! {
-                            biased;
-                            _ = wait_for_cancel_signal(cancellation) => true,
-                            _ = tokio::time::sleep(Duration::from_millis(cmd.ms.unwrap_or(50))) => false,
-                        },
-                    };
-                    if cancelled {
-                        self.cancel_owned_input().await;
-                        return CommandExecutionResult {
-                            command_id: command_id.to_string(),
-                            ok: false,
-                            error: Some("input command cancelled".into()),
-                            output: None,
-                            timing: None,
-                        };
-                    }
-                }
-                _ => {}
-            }
-            let result = CommandExecutionResult {
-                command_id: command_id.to_string(),
-                ok: true,
-                error: None,
-                output: None,
-                timing: None,
-            };
-            let maybe_tx = {
-                let mut guard = self.notify_on_id.lock().unwrap();
-                if guard.as_ref().is_some_and(|(target, _)| target == command_id) {
-                    guard.take().map(|(_, tx)| tx)
-                } else {
-                    None
-                }
-            };
-            if let Some(tx) = maybe_tx {
-                let _ = tx.send(());
-            }
-            result
-        }
-
-        async fn cancel_owned_input(&self) {
-            self.held_input.store(false, Ordering::SeqCst);
-            self.cancel_calls.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    fn label_event(index: usize) -> ServerEvent {
-        ServerEvent::ComputerLabelUpdated {
-            label_id: Some(format!("lbl-{index}")),
-            title: Some(format!("step-{index}")),
-        }
-    }
-
-    #[tokio::test]
-    async fn perfuncted_allows_256_deferred_label_updates_and_reports_active_batch() {
-        let (ev_tx, ev_rx) = mpsc::channel(1);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-        let stop_capture = AtomicBool::new(false);
-
-        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-        let (runner, sleep_started, sleep_gate) = FakePerfunctedRunner::new();
-        let batch_done = runner.watch_command_done("c-click");
-        let overlay = OverlayState::new();
-
-        let producer = tokio::spawn(async move {
-            ev_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(1),
-                    updates: vec![
-                        ready_update("c-sleep", parse_dsl_line("sleep 5000").unwrap()),
-                        ready_update("c-click", parse_dsl_line("click").unwrap()),
-                    ],
-                })
-                .await
-                .unwrap();
-            sleep_started.await.unwrap();
-            for i in 0..MAX_PERFUNCTED_DEFERRED_EVENTS {
-                ev_tx.send(label_event(i)).await.unwrap();
-            }
-            // Wait until the 256th event has been pulled from the channel into `deferred`.
-            let _permit = ev_tx.reserve().await.unwrap();
-            tokio::task::yield_now().await;
-            drop(_permit);
-
-            let _ = sleep_gate.send(());
-            batch_done.await.unwrap();
-            ev_tx
-                .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
-                .await
-                .unwrap();
-        });
-
-        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
-            let res = run_perfuncted_session(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                &stop_capture,
-                std::future::pending(),
-            )
-            .await;
-            if res.is_err() {
-                producer.abort();
-            } else {
-                producer.await.unwrap();
-            }
-            res
-        })
-        .await
-        .expect("Perfuncted session should complete cleanly at the 256-event boundary");
-
-        outcome.expect("256 deferred label updates must not fail the session");
-        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c-sleep", "c-click"]);
-        let sent = session.sent_results.lock().unwrap();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].0, Some(1));
-        assert_eq!(
-            sent[0].1.iter().map(|r| (r.command_id.as_str(), r.ok)).collect::<Vec<_>>(),
-            vec![("c-sleep", true), ("c-click", true)]
-        );
-        assert_eq!(overlay.status_label().as_deref(), Some("step-255"));
-        assert!(stop_capture.load(Ordering::Relaxed));
-        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn perfuncted_allows_256_deferred_command_batches_in_order() {
-        let (ev_tx, ev_rx) = mpsc::channel(1);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-        let stop_capture = AtomicBool::new(false);
-
-        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-        let (runner, sleep_started, sleep_gate) = FakePerfunctedRunner::new();
-        let last_deferred_done = runner.watch_command_done(&format!("deferred-{}", MAX_PERFUNCTED_DEFERRED_EVENTS - 1));
-        let overlay = OverlayState::new();
-
-        let producer = tokio::spawn(async move {
-            ev_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(1),
-                    updates: vec![
-                        ready_update("c-sleep", parse_dsl_line("sleep 5000").unwrap()),
-                        ready_update("c-after-sleep", parse_dsl_line("click").unwrap()),
-                    ],
-                })
-                .await
-                .unwrap();
-            sleep_started.await.unwrap();
-            for i in 0..MAX_PERFUNCTED_DEFERRED_EVENTS {
-                let seq = 2 + i as u64;
-                ev_tx
-                    .send(ServerEvent::ComputerCommands {
-                        batch_seq: Some(seq),
-                        updates: vec![ready_update(&format!("deferred-{i}"), parse_dsl_line("click").unwrap())],
-                    })
-                    .await
-                    .unwrap();
-            }
-            let _permit = ev_tx.reserve().await.unwrap();
-            tokio::task::yield_now().await;
-            drop(_permit);
-
-            let _ = sleep_gate.send(());
-            last_deferred_done.await.unwrap();
-            ev_tx
-                .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
-                .await
-                .unwrap();
-        });
-
-        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
-            let res = run_perfuncted_session(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                &stop_capture,
-                std::future::pending(),
-            )
-            .await;
-            if res.is_err() {
-                producer.abort();
-            } else {
-                producer.await.unwrap();
-            }
-            res
-        })
-        .await
-        .expect("Perfuncted session should drain 256 deferred command batches in order");
-
-        outcome.expect("256 deferred command batches must succeed");
-        let sent = session.sent_results.lock().unwrap();
-        assert_eq!(sent.len(), 1 + MAX_PERFUNCTED_DEFERRED_EVENTS);
-        assert_eq!(sent[0].0, Some(1));
-        assert_eq!(
-            sent[0].1.iter().map(|r| (r.command_id.as_str(), r.ok)).collect::<Vec<_>>(),
-            vec![("c-sleep", true), ("c-after-sleep", true)]
-        );
-        for i in 0..MAX_PERFUNCTED_DEFERRED_EVENTS {
-            assert_eq!(sent[i + 1].0, Some(2 + i as u64));
-            assert_eq!(sent[i + 1].1.len(), 1);
-            assert_eq!(sent[i + 1].1[0].command_id, format!("deferred-{i}"));
-            assert!(sent[i + 1].1[0].ok);
-        }
-        assert!(stop_capture.load(Ordering::Relaxed));
-        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn perfuncted_257th_label_update_errors_and_releases_held_input() {
-        let (ev_tx, ev_rx) = mpsc::channel(1);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-        let stop_capture = AtomicBool::new(false);
-
-        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-        let (runner, sleep_started, _sleep_gate) = FakePerfunctedRunner::new();
-        let overlay = OverlayState::new();
-
-        let producer = tokio::spawn(async move {
-            ev_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(10),
-                    updates: vec![
-                        ready_update("c-hold", parse_dsl_line("hold shift").unwrap()),
-                        ready_update("c-sleep", parse_dsl_line("sleep 5000").unwrap()),
-                        ready_update("c-click", parse_dsl_line("click").unwrap()),
-                    ],
-                })
-                .await
-                .unwrap();
-            sleep_started.await.unwrap();
-            for i in 0..=MAX_PERFUNCTED_DEFERRED_EVENTS {
-                let _ = ev_tx.send(label_event(i)).await;
-            }
-        });
-
-        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
-            let res = run_perfuncted_session(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                &stop_capture,
-                std::future::pending(),
-            )
-            .await;
-            producer.await.unwrap();
-            res
-        })
-        .await
-        .expect("Perfuncted session should abort promptly on deferred queue overflow");
-
-        let err = outcome.expect_err("257th deferred event must return an explicit overload error, not Ok(())");
-        let msg = err.to_string();
-        assert!(msg.contains("overflowed"), "expected overflow error message, got: {msg}");
-        assert!(msg.contains("256"), "expected queue limit in error message, got: {msg}");
-        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c-hold", "c-sleep"]);
-        assert!(!runner.held_input.load(Ordering::SeqCst), "held input must be released on overload teardown");
-        assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
-        assert!(session.sent_results.lock().unwrap().is_empty());
-        assert!(stop_capture.load(Ordering::Relaxed));
-        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn perfuncted_batch_keeps_deferred_queue_bounded_at_256_on_overflow() {
-        let (ev_tx, mut ev_rx) = mpsc::channel(1);
-        let (runner, sleep_started, _sleep_gate) = FakePerfunctedRunner::new();
-        let mut deferred = VecDeque::new();
-
-        let producer = tokio::spawn(async move {
-            sleep_started.await.unwrap();
-            for i in 0..=MAX_PERFUNCTED_DEFERRED_EVENTS {
-                let _ = ev_tx
-                    .send(ServerEvent::ComputerCommands {
-                        batch_seq: Some(2 + i as u64),
-                        updates: vec![ready_update(&format!("queued-{i}"), parse_dsl_line("click").unwrap())],
-                    })
-                    .await;
-            }
-        });
-
-        let interrupt = std::pin::pin!(std::future::pending::<()>());
-        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
-            let res = run_perfuncted_batch(
-                &runner,
-                vec![
-                    ready_update("c-hold", parse_dsl_line("hold shift").unwrap()),
-                    ready_update("c-sleep", parse_dsl_line("sleep 5000").unwrap()),
-                    ready_update("c-click", parse_dsl_line("click").unwrap()),
-                ],
-                false,
-                &mut deferred,
-                interrupt,
-                async || ev_rx.recv().await,
-            )
-            .await;
-            producer.await.unwrap();
-            res
-        })
-        .await
-        .expect("run_perfuncted_batch should exit promptly on 257th event");
-
-        assert!(matches!(outcome, PerfunctedBatchOutcome::DeferredOverflow(_)));
-        assert_eq!(deferred.len(), MAX_PERFUNCTED_DEFERRED_EVENTS);
-        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c-hold", "c-sleep"]);
-        assert!(!runner.held_input.load(Ordering::SeqCst));
-        assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
-    }
-
-    #[tokio::test]
-    async fn perfuncted_handles_disconnect_promptly_at_capacity() {
-        #[derive(Clone, Copy)]
-        enum DisconnectKind {
-            SessionClosed,
-            StreamEof,
-            Interrupt,
-        }
-
-        for kind in [DisconnectKind::SessionClosed, DisconnectKind::StreamEof, DisconnectKind::Interrupt] {
-            // 1. Verify distinct `PerfunctedBatchOutcome` variants at 256 capacity.
-            {
-                let (ev_tx, mut ev_rx) = mpsc::channel(1);
-                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-                let (done_tx, done_rx) = oneshot::channel::<()>();
-                let (runner, sleep_started, _sleep_gate) = FakePerfunctedRunner::new();
-                let mut deferred = VecDeque::new();
-
-                let producer_shutdown_tx = matches!(kind, DisconnectKind::Interrupt).then_some(shutdown_tx);
-                let _keep_shutdown_tx = if producer_shutdown_tx.is_some() { None } else { Some(()) };
-                let producer = tokio::spawn(async move {
-                    sleep_started.await.unwrap();
-                    for i in 0..MAX_PERFUNCTED_DEFERRED_EVENTS {
-                        ev_tx.send(label_event(i)).await.unwrap();
-                    }
-                    let _permit = ev_tx.reserve().await.unwrap();
-                    tokio::task::yield_now().await;
-                    drop(_permit);
-
-                    match kind {
-                        DisconnectKind::SessionClosed => {
-                            ev_tx
-                                .send(ServerEvent::SessionClosed {
-                                    reason: Some(CloseReason::ServerClosed),
-                                    message: Some("bye".into()),
-                                })
-                                .await
-                                .unwrap();
-                            let _ = done_rx.await;
-                        }
-                        DisconnectKind::StreamEof => {
-                            drop(ev_tx);
-                            let _ = done_rx.await;
-                        }
-                        DisconnectKind::Interrupt => {
-                            producer_shutdown_tx.unwrap().send(()).unwrap();
-                            let _ = done_rx.await;
-                        }
-                    }
-                });
-
-                let interrupt = std::pin::pin!(async {
-                    if matches!(kind, DisconnectKind::Interrupt) {
-                        let _ = shutdown_rx.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                });
-                let batch_outcome = tokio::time::timeout(Duration::from_secs(2), async {
-                    let res = run_perfuncted_batch(
-                        &runner,
-                        vec![
-                            ready_update("c-hold", parse_dsl_line("hold shift").unwrap()),
-                            ready_update("c-sleep", parse_dsl_line("sleep 5000").unwrap()),
-                            ready_update("c-click", parse_dsl_line("click").unwrap()),
-                        ],
-                        false,
-                        &mut deferred,
-                        interrupt,
-                        async || ev_rx.recv().await,
-                    )
-                    .await;
-                    let _ = done_tx.send(());
-                    producer.await.unwrap();
-                    res
-                })
-                .await
-                .expect("batch disconnect at 256 capacity must complete promptly");
-                let _ = _keep_shutdown_tx;
-
-                match kind {
-                    DisconnectKind::SessionClosed => assert!(matches!(
-                        batch_outcome,
-                        PerfunctedBatchOutcome::SessionClosed {
-                            reason: Some(CloseReason::ServerClosed),
-                            message: Some(ref msg),
-                        } if msg == "bye"
-                    )),
-                    DisconnectKind::StreamEof => {
-                        assert!(matches!(batch_outcome, PerfunctedBatchOutcome::StreamClosed))
-                    }
-                    DisconnectKind::Interrupt => {
-                        assert!(matches!(batch_outcome, PerfunctedBatchOutcome::Interrupted))
-                    }
-                }
-                assert_eq!(deferred.len(), MAX_PERFUNCTED_DEFERRED_EVENTS);
-                assert!(!runner.held_input.load(Ordering::SeqCst));
-            }
-
-            // 2. Verify full `run_perfuncted_session` cleanup and clean Ok(()) exit at 256 capacity.
-            let (ev_tx, ev_rx) = mpsc::channel(1);
-            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-            let stop_capture = AtomicBool::new(false);
-            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-            let (done_tx, done_rx) = oneshot::channel::<()>();
-
-            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-            let (runner, sleep_started, _sleep_gate) = FakePerfunctedRunner::new();
-            let overlay = OverlayState::new();
-
-            let (producer_shutdown_tx, _keep_shutdown_tx) = if matches!(kind, DisconnectKind::Interrupt) {
-                (Some(shutdown_tx), None)
-            } else {
-                (None, Some(shutdown_tx))
-            };
-
-            let producer = tokio::spawn(async move {
-                ev_tx
-                    .send(ServerEvent::ComputerCommands {
-                        batch_seq: Some(30),
-                        updates: vec![
-                            ready_update("c-hold", parse_dsl_line("hold shift").unwrap()),
-                            ready_update("c-sleep", parse_dsl_line("sleep 5000").unwrap()),
-                            ready_update("c-click", parse_dsl_line("click").unwrap()),
-                        ],
-                    })
-                    .await
-                    .unwrap();
-                sleep_started.await.unwrap();
-                for i in 0..MAX_PERFUNCTED_DEFERRED_EVENTS {
-                    ev_tx.send(label_event(i)).await.unwrap();
-                }
-                let _permit = ev_tx.reserve().await.unwrap();
-                tokio::task::yield_now().await;
-                drop(_permit);
-
-                match kind {
-                    DisconnectKind::SessionClosed => {
-                        ev_tx
-                            .send(ServerEvent::SessionClosed {
-                                reason: Some(CloseReason::ServerClosed),
-                                message: Some("bye".into()),
-                            })
-                            .await
-                            .unwrap();
-                        let _ = done_rx.await;
-                    }
-                    DisconnectKind::StreamEof => {
-                        drop(ev_tx);
-                        let _ = done_rx.await;
-                    }
-                    DisconnectKind::Interrupt => {
-                        producer_shutdown_tx.unwrap().send(()).unwrap();
-                        // Keep channel open until runner exits on shutdown.
-                        let _ = done_rx.await;
-                    }
-                }
-            });
-
-            let outcome = tokio::time::timeout(Duration::from_secs(2), async {
-                let res = run_perfuncted_session(
-                    &mut session,
-                    &runner,
-                    &overlay,
-                    &mut frame_rx,
-                    &mut stdin_rx,
-                    &stop_capture,
-                    async {
-                        if shutdown_rx.await.is_err() {
-                            std::future::pending::<()>().await;
-                        }
-                    },
-                )
-                .await;
-                let _ = done_tx.send(());
-                producer.await.unwrap();
-                res
-            })
-            .await
-            .expect("disconnect at 256 capacity must complete promptly");
-            drop(_keep_shutdown_tx);
-
-            outcome.expect("disconnect at 256 capacity must exit cleanly without reporting overflow");
-            assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c-hold", "c-sleep"]);
-            assert!(!runner.held_input.load(Ordering::SeqCst));
-            assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
-            assert!(stop_capture.load(Ordering::Relaxed));
-            assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn perfuncted_handles_cancellation_and_stop_promptly_at_capacity() {
-        let triggers = [
-            ServerEvent::ComputerCommands {
-                batch_seq: Some(41),
-                updates: vec![CommandUpdate {
-                    id: "c-sleep".into(),
-                    op: CommandUpdateOp::Cancelled,
-                    input_video_capture_ntp_ms: None,
-                    command: None,
-                    preview: None,
-                    append: None,
-                    field: None,
-                    command_type: None,
-                }],
-            },
-            ServerEvent::ComputerCommands {
-                batch_seq: Some(42),
-                updates: vec![ready_update("c-stop", CommandBody::empty(CommandKind::Stop))],
-            },
-        ];
-
-        for trigger in triggers {
-            let (ev_tx, ev_rx) = mpsc::channel(1);
-            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-            let stop_capture = AtomicBool::new(false);
-
-            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-            let (runner, sleep_started, _sleep_gate) = FakePerfunctedRunner::new();
-            let overlay = OverlayState::new();
-
-            let producer = tokio::spawn(async move {
-                ev_tx
-                    .send(ServerEvent::ComputerCommands {
-                        batch_seq: Some(40),
-                        updates: vec![
-                            ready_update("c-hold", parse_dsl_line("hold shift").unwrap()),
-                            ready_update("c-sleep", parse_dsl_line("sleep 5000").unwrap()),
-                            ready_update("c-click", parse_dsl_line("click").unwrap()),
-                        ],
-                    })
-                    .await
-                    .unwrap();
-                sleep_started.await.unwrap();
-                for i in 0..MAX_PERFUNCTED_DEFERRED_EVENTS {
-                    ev_tx
-                        .send(ServerEvent::ComputerCommands {
-                            batch_seq: Some(100 + i as u64),
-                            updates: vec![ready_update(&format!("queued-{i}"), parse_dsl_line("click").unwrap())],
-                        })
-                        .await
-                        .unwrap();
-                }
-                let _ = ev_tx.send(trigger).await;
-            });
-
-            let outcome = tokio::time::timeout(Duration::from_secs(2), async {
-                let res = run_perfuncted_session(
-                    &mut session,
-                    &runner,
-                    &overlay,
-                    &mut frame_rx,
-                    &mut stdin_rx,
-                    &stop_capture,
-                    std::future::pending(),
-                )
-                .await;
-                producer.await.unwrap();
-                res
-            })
-            .await
-            .expect("cancellation or Stop at capacity must abort promptly");
-
-            assert!(outcome.is_err(), "overflow at capacity must return an error, not Ok(())");
-            assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c-hold", "c-sleep"]);
-            assert!(!runner.held_input.load(Ordering::SeqCst));
-            assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
-            assert!(stop_capture.load(Ordering::Relaxed));
-            assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn perfuncted_streaming_delta_before_control_keeps_control_priority() {
-        let delta = || ServerEvent::ComputerCommands {
-            batch_seq: Some(60),
-            updates: vec![CommandUpdate {
-                id: "delta-pre".into(),
-                op: CommandUpdateOp::Delta,
-                input_video_capture_ntp_ms: None,
-                command: None,
-                preview: None,
-                append: Some("x".into()),
-                field: Some("text".into()),
-                command_type: Some("text".into()),
-            }],
-        };
-
-        enum ControlCase {
-            Cancelled,
-            Stop,
-            SessionClosed,
-            StreamEof,
-        }
-
-        for delta_count in [1, MAX_PERFUNCTED_DEFERRED_EVENTS] {
-            for case in [ControlCase::Cancelled, ControlCase::Stop, ControlCase::SessionClosed, ControlCase::StreamEof]
-            {
-                let mut buffered: VecDeque<ServerEvent> = (0..delta_count).map(|_| delta()).collect();
-                match case {
-                    ControlCase::Cancelled => buffered.push_back(ServerEvent::ComputerCommands {
-                        batch_seq: Some(61),
-                        updates: vec![CommandUpdate {
-                            id: "c-press".into(),
-                            op: CommandUpdateOp::Cancelled,
-                            input_video_capture_ntp_ms: None,
-                            command: None,
-                            preview: None,
-                            append: None,
-                            field: None,
-                            command_type: None,
-                        }],
-                    }),
-                    ControlCase::Stop => buffered.push_back(ServerEvent::ComputerCommands {
-                        batch_seq: Some(62),
-                        updates: vec![ready_update("c-stop", CommandBody::empty(CommandKind::Stop))],
-                    }),
-                    ControlCase::SessionClosed => buffered.push_back(ServerEvent::SessionClosed {
-                        reason: Some(CloseReason::ServerClosed),
-                        message: Some("closed".into()),
-                    }),
-                    ControlCase::StreamEof => {}
-                }
-
-                let (runner, _sleep_started, _sleep_gate) = FakePerfunctedRunner::new();
-                let mut deferred = VecDeque::new();
-                let interrupt = std::pin::pin!(std::future::pending::<()>());
-                let outcome = run_perfuncted_batch(
-                    &runner,
-                    vec![ready_update("c-press", parse_dsl_line("press a").unwrap())],
-                    false,
-                    &mut deferred,
-                    interrupt,
-                    async || buffered.pop_front(),
-                )
-                .await;
-
-                assert!(
-                    runner.executed_ids.lock().unwrap().is_empty(),
-                    "input must not execute when {delta_count} Delta(s) are immediately followed by a buffered control event"
-                );
-                match case {
-                    ControlCase::Cancelled | ControlCase::Stop => {
-                        let PerfunctedBatchOutcome::Completed(results) = outcome else {
-                            panic!("expected cancelled batch completion, got {outcome:?}");
-                        };
-                        assert_eq!(results.len(), 1);
-                        assert_eq!(results[0].command_id, "c-press");
-                        assert!(!results[0].ok);
-                        assert_eq!(deferred.len(), 1);
-                        assert!(deferred[0].1);
-                    }
-                    ControlCase::SessionClosed => {
-                        assert!(matches!(
-                            outcome,
-                            PerfunctedBatchOutcome::SessionClosed {
-                                reason: Some(CloseReason::ServerClosed),
-                                message: Some(ref msg),
-                            } if msg == "closed"
-                        ));
-                    }
-                    ControlCase::StreamEof => {
-                        assert!(matches!(outcome, PerfunctedBatchOutcome::StreamClosed));
-                    }
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn perfuncted_control_beats_suspended_preparation_after_256_deltas() {
-        struct SuspendedPrepRunner {
-            prep_started: Mutex<Option<oneshot::Sender<()>>>,
-            prep_gate: Mutex<Option<oneshot::Receiver<()>>>,
-            dispatched_ids: Mutex<Vec<String>>,
-            cancel_calls: AtomicUsize,
-        }
-
-        impl PerfunctedExecutor for SuspendedPrepRunner {
-            async fn execute(&self, command_id: &str, cmd: &CommandBody) -> CommandExecutionResult {
-                self.execute_cancellable(command_id, cmd, None).await
-            }
-
+        impl CommandRunner for FailingReleaseRunner {
             async fn execute_cancellable(
                 &self,
                 command_id: &str,
                 _cmd: &CommandBody,
-                cancellation: Option<&watch::Receiver<bool>>,
+                _cancellation: Option<&watch::Receiver<bool>>,
             ) -> CommandExecutionResult {
-                if let Some(started) = self.prep_started.lock().unwrap().take() {
-                    let _ = started.send(());
-                }
-                let gate = self.prep_gate.lock().unwrap().take();
-                if let Some(gate) = gate {
-                    let cancelled = tokio::select! {
-                        biased;
-                        _ = wait_for_cancel_signal(cancellation) => true,
-                        _ = gate => false,
-                    };
-                    if cancelled || cancellation.is_some_and(|rx| *rx.borrow()) {
-                        return CommandExecutionResult {
-                            command_id: command_id.to_string(),
-                            ok: false,
-                            error: Some("input command cancelled during preparation".into()),
-                            output: None,
-                            timing: None,
-                        };
-                    }
-                }
-                // Observable input dispatch (analogous to spawning `pf` after cursor validation).
-                self.dispatched_ids.lock().unwrap().push(command_id.to_string());
+                self.executed_ids.lock().unwrap().push(command_id.to_string());
                 CommandExecutionResult {
                     command_id: command_id.to_string(),
                     ok: true,
@@ -4185,1264 +6721,249 @@ mod tests {
                     timing: None,
                 }
             }
-
-            async fn cancel_owned_input(&self) {
-                self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+            async fn cancel_owned_input(&self) {}
+            async fn release_all(&self) -> Result<(), PlatformError> {
+                self.release_calls.fetch_add(1, Ordering::SeqCst);
+                Err(PlatformError::Input("failed to release stuck shift".into()))
             }
         }
 
-        let delta = || ServerEvent::ComputerCommands {
-            batch_seq: Some(70),
-            updates: vec![CommandUpdate {
-                id: "delta-mid".into(),
-                op: CommandUpdateOp::Delta,
-                input_video_capture_ntp_ms: None,
-                command: None,
-                preview: None,
-                append: Some("x".into()),
-                field: Some("text".into()),
-                command_type: Some("text".into()),
-            }],
-        };
-
-        enum ControlCase {
-            Stop,
-            Cancelled,
-            SessionClosed,
-        }
-
-        for case in [ControlCase::Stop, ControlCase::Cancelled, ControlCase::SessionClosed] {
-            let (started_tx, started_rx) = oneshot::channel();
-            let (prep_tx, prep_rx) = oneshot::channel();
-            let (events_ready_tx, mut events_ready_rx) = watch::channel(false);
-
-            let mut buffered: VecDeque<ServerEvent> = (0..MAX_PERFUNCTED_DEFERRED_EVENTS).map(|_| delta()).collect();
-            match case {
-                ControlCase::Stop => buffered.push_back(ServerEvent::ComputerCommands {
-                    batch_seq: Some(71),
-                    updates: vec![ready_update("c-stop", CommandBody::empty(CommandKind::Stop))],
-                }),
-                ControlCase::Cancelled => buffered.push_back(ServerEvent::ComputerCommands {
-                    batch_seq: Some(72),
-                    updates: vec![CommandUpdate {
-                        id: "c-click".into(),
-                        op: CommandUpdateOp::Cancelled,
-                        input_video_capture_ntp_ms: None,
-                        command: None,
-                        preview: None,
-                        append: None,
-                        field: None,
-                        command_type: None,
-                    }],
-                }),
-                ControlCase::SessionClosed => buffered.push_back(ServerEvent::SessionClosed {
-                    reason: Some(CloseReason::ServerClosed),
-                    message: Some("closed".into()),
-                }),
-            }
-
-            let runner = SuspendedPrepRunner {
-                prep_started: Mutex::new(Some(started_tx)),
-                prep_gate: Mutex::new(Some(prep_rx)),
-                dispatched_ids: Mutex::new(Vec::new()),
-                cancel_calls: AtomicUsize::new(0),
-            };
-
-            let trigger = tokio::spawn(async move {
-                started_rx.await.unwrap();
-                // Preparation completes simultaneously with 256 Deltas + a control event.
-                let _ = prep_tx.send(());
-                let _ = events_ready_tx.send(true);
-            });
-
-            let mut deferred = VecDeque::new();
-            let interrupt = std::pin::pin!(std::future::pending::<()>());
-            let outcome = tokio::time::timeout(Duration::from_secs(2), async {
-                let res = run_perfuncted_batch(
-                    &runner,
-                    vec![ready_update("c-click", parse_dsl_line("click").unwrap())],
-                    false,
-                    &mut deferred,
-                    interrupt,
-                    async || {
-                        while !*events_ready_rx.borrow() {
-                            if events_ready_rx.changed().await.is_err() {
-                                return None;
-                            }
-                        }
-                        buffered.pop_front()
-                    },
-                )
-                .await;
-                trigger.await.unwrap();
-                res
-            })
-            .await
-            .expect("suspended preparation must resolve promptly on buffered control event");
-
-            assert!(
-                runner.dispatched_ids.lock().unwrap().is_empty(),
-                "buffered control after 256 Deltas must beat suspended preparation before input dispatch"
-            );
-            assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
-            match case {
-                ControlCase::Stop | ControlCase::Cancelled => {
-                    let PerfunctedBatchOutcome::Completed(results) = outcome else {
-                        panic!("expected cancelled batch completion, got {outcome:?}");
-                    };
-                    assert_eq!(results.len(), 1);
-                    assert!(!results[0].ok);
-                    assert_eq!(deferred.len(), 1);
-                    assert!(deferred[0].1);
-                }
-                ControlCase::SessionClosed => {
-                    assert!(matches!(
-                        outcome,
-                        PerfunctedBatchOutcome::SessionClosed {
-                            reason: Some(CloseReason::ServerClosed),
-                            message: Some(ref msg),
-                        } if msg == "closed"
-                    ));
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn perfuncted_streaming_flood_fails_with_overload_and_releases_held_input() {
-        let delta_event = |seq: u64| ServerEvent::ComputerCommands {
-            batch_seq: Some(seq),
-            updates: vec![CommandUpdate {
-                id: format!("delta-{seq}"),
-                op: CommandUpdateOp::Delta,
-                input_video_capture_ntp_ms: None,
-                command: None,
-                preview: None,
-                append: Some("x".into()),
-                field: Some("text".into()),
-                command_type: Some("text".into()),
-            }],
-        };
-
-        // 1. Always-ready Delta source starting BEFORE the first action poll on a pending
-        // `release` while input is held: must fail with StreamingOverload and release held
-        // input rather than starving indefinitely.
-        {
-            let deltas_consumed = AtomicUsize::new(0);
-            let (runner, _sleep_started, _sleep_gate) = FakePerfunctedRunner::new();
-            runner.held_input.store(true, Ordering::SeqCst);
-            let mut deferred = VecDeque::new();
-            let interrupt = std::pin::pin!(std::future::pending::<()>());
-            let outcome = run_perfuncted_batch(
-                &runner,
-                vec![ready_update("c-release", parse_dsl_line("release").unwrap())],
-                false,
-                &mut deferred,
-                interrupt,
-                async || {
-                    let seq = deltas_consumed.fetch_add(1, Ordering::SeqCst);
-                    assert!(
-                        seq <= MAX_PERFUNCTED_DEFERRED_EVENTS,
-                        "unbounded Delta flood starved an unstarted command past {MAX_PERFUNCTED_DEFERRED_EVENTS} events"
-                    );
-                    Some(delta_event(seq as u64))
-                },
-            )
-            .await;
-
-            assert!(matches!(outcome, PerfunctedBatchOutcome::StreamingOverload));
-            assert_eq!(deltas_consumed.load(Ordering::SeqCst), MAX_PERFUNCTED_DEFERRED_EVENTS + 1);
-            assert!(runner.executed_ids.lock().unwrap().is_empty());
-            assert!(!runner.held_input.load(Ordering::SeqCst), "held input must be released on streaming overload");
-            assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
-            assert!(deferred.is_empty());
-        }
-
-        // 2. Always-ready Delta flood starting AFTER a command is already running and ready:
-        // must also abort promptly with StreamingOverload and release held input.
-        {
-            let deltas_consumed = AtomicUsize::new(0);
-            let (runner, sleep_started, sleep_gate) = FakePerfunctedRunner::new();
-            let (start_deltas_tx, mut start_deltas_rx) = watch::channel(false);
-
-            let trigger = tokio::spawn(async move {
-                sleep_started.await.unwrap();
-                let _ = sleep_gate.send(());
-                let _ = start_deltas_tx.send(true);
-            });
-
-            let mut deferred = VecDeque::new();
-            let interrupt = std::pin::pin!(std::future::pending::<()>());
-            let outcome = tokio::time::timeout(Duration::from_secs(2), async {
-                let res = run_perfuncted_batch(
-                    &runner,
-                    vec![
-                        ready_update("c-hold", parse_dsl_line("hold shift").unwrap()),
-                        ready_update("c-sleep", parse_dsl_line("sleep 5000").unwrap()),
-                    ],
-                    false,
-                    &mut deferred,
-                    interrupt,
-                    async || {
-                        while !*start_deltas_rx.borrow() {
-                            if start_deltas_rx.changed().await.is_err() {
-                                return None;
-                            }
-                        }
-                        let seq = deltas_consumed.fetch_add(1, Ordering::SeqCst);
-                        assert!(
-                            seq <= MAX_PERFUNCTED_DEFERRED_EVENTS,
-                            "unbounded Delta flood starved a ready command past {MAX_PERFUNCTED_DEFERRED_EVENTS} events"
-                        );
-                        Some(delta_event(seq as u64))
-                    },
-                )
-                .await;
-                trigger.await.unwrap();
-                res
-            })
-            .await
-            .expect("streaming flood after command start must abort promptly");
-
-            assert!(matches!(outcome, PerfunctedBatchOutcome::StreamingOverload));
-            assert_eq!(deltas_consumed.load(Ordering::SeqCst), MAX_PERFUNCTED_DEFERRED_EVENTS + 1);
-            assert!(!runner.held_input.load(Ordering::SeqCst));
-            assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
-        }
-
-        // 3. Intermittent streaming-only Delta batches totaling >256 during a Sleep (with
-        // Pending gaps between bursts so the action is polled) continue cleanly without overflow.
-        {
-            let (ev_tx, ev_rx) = mpsc::channel(1);
-            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-            let stop_capture = AtomicBool::new(false);
-
-            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-            let (runner, sleep_started, sleep_gate) = FakePerfunctedRunner::new();
-            let batch_done = runner.watch_command_done("c-click");
-            let overlay = OverlayState::new();
-
-            let producer = tokio::spawn(async move {
-                ev_tx
-                    .send(ServerEvent::ComputerCommands {
-                        batch_seq: Some(50),
-                        updates: vec![
-                            ready_update("c-sleep", parse_dsl_line("sleep 5000").unwrap()),
-                            ready_update("c-click", parse_dsl_line("click").unwrap()),
-                        ],
-                    })
-                    .await
-                    .unwrap();
-                sleep_started.await.unwrap();
-                for i in 0..(MAX_PERFUNCTED_DEFERRED_EVENTS + 32) {
-                    ev_tx.send(delta_event(51 + i as u64)).await.unwrap();
-                    let _permit = ev_tx.reserve().await.unwrap();
-                    tokio::task::yield_now().await;
-                    drop(_permit);
-                }
-                let _ = sleep_gate.send(());
-                batch_done.await.unwrap();
-                ev_tx
-                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
-                    .await
-                    .unwrap();
-            });
-
-            let outcome = tokio::time::timeout(Duration::from_secs(2), async {
-                let res = run_perfuncted_session(
-                    &mut session,
-                    &runner,
-                    &overlay,
-                    &mut frame_rx,
-                    &mut stdin_rx,
-                    &stop_capture,
-                    std::future::pending(),
-                )
-                .await;
-                if res.is_err() {
-                    producer.abort();
-                } else {
-                    producer.await.unwrap();
-                }
-                res
-            })
-            .await
-            .expect("intermittent streaming-only Delta batches must complete cleanly");
-
-            outcome.expect("intermittent streaming-only Delta batches must not overflow");
-            assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c-sleep", "c-click"]);
-        }
-    }
-
-    #[tokio::test]
-    async fn perfuncted_delivers_video_frames_during_deferred_batch_replay() {
-        let (ev_tx, ev_rx) = mpsc::channel(1);
-        let (frame_tx, mut frame_rx) = mpsc::channel(4);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-        let stop_capture = AtomicBool::new(false);
-
-        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-        let (runner, sleep_started, sleep_gate) = FakePerfunctedRunner::new();
-        let final_seq = 1 + MAX_PERFUNCTED_DEFERRED_EVENTS as u64;
-        let last_deferred_done = runner.watch_command_done(&format!("deferred-{}", MAX_PERFUNCTED_DEFERRED_EVENTS - 1));
-        let overlay = OverlayState::new();
-
-        let producer = tokio::spawn(async move {
-            ev_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(1),
-                    updates: vec![ready_update("c-sleep", parse_dsl_line("sleep 5000").unwrap())],
-                })
-                .await
-                .unwrap();
-            sleep_started.await.unwrap();
-            for i in 0..MAX_PERFUNCTED_DEFERRED_EVENTS {
-                ev_tx
-                    .send(ServerEvent::ComputerCommands {
-                        batch_seq: Some(2 + i as u64),
-                        updates: vec![ready_update(&format!("deferred-{i}"), parse_dsl_line("click").unwrap())],
-                    })
-                    .await
-                    .unwrap();
-            }
-            let _permit = ev_tx.reserve().await.unwrap();
-            tokio::task::yield_now().await;
-            drop(_permit);
-
-            for _ in 0..4 {
-                frame_tx
-                    .send(EncodedVideoFrame {
-                        annex_b: Default::default(),
-                        width: 640,
-                        height: 360,
-                        is_keyframe: false,
-                        captured_at: std::time::Instant::now(),
-                        duration: Duration::from_millis(250),
-                    })
-                    .await
-                    .unwrap();
-            }
-            assert_eq!(frame_tx.capacity(), 0);
-
-            let _ = sleep_gate.send(());
-            last_deferred_done.await.unwrap();
-            ev_tx
-                .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
-                .await
-                .unwrap();
-        });
-
-        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
-            let res = run_perfuncted_session(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                &stop_capture,
-                std::future::pending(),
-            )
-            .await;
-            if res.is_err() {
-                producer.abort();
-            } else {
-                producer.await.unwrap();
-            }
-            res
-        })
-        .await
-        .expect("Perfuncted session should complete deferred replay without starving frames");
-
-        outcome.expect("deferred replay with frames must succeed");
-        let frames_at_final_deferred = session
-            .frames_at_result
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|(seq, frames)| (*seq == Some(final_seq)).then_some(*frames))
-            .expect("final deferred batch results must be recorded");
-        assert!(
-            frames_at_final_deferred > 0,
-            "at least one video frame must be pushed before the final deferred batch finishes replaying"
-        );
-        assert_eq!(session.pushed_frames.load(Ordering::SeqCst), 4);
-    }
-
-    #[tokio::test]
-    async fn perfuncted_runner_skips_queued_commands_and_surfaces_diagnostics_when_transport_closed_idle() {
-        let (ev_tx, ev_rx) = mpsc::channel(16);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-
-        let (mut session, closed_tx) = FakeSession::new(ev_rx);
-        let runner = FakeRunner::default();
-        let overlay = OverlayState::new();
-        let mut output = RecordingOutput::default();
-
-        ev_tx
-            .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(70),
-                updates: vec![ready_update("c1", parse_dsl_line("click").unwrap())],
-            })
-            .await
-            .unwrap();
-        ev_tx.send(ServerEvent::Error { code: Some("idle_err".into()), message: Some("reason".into()) }).await.unwrap();
-        closed_tx.send(true).unwrap();
-
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_perfuncted_event_loop_with_output(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                std::future::pending(),
-                &mut output,
-            ),
-        )
-        .await
-        .expect("Perfuncted runner should exit promptly when transport is closed");
-
-        assert!(runner.executed.lock().unwrap().is_empty());
-        assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
-        assert_eq!(
-            output.diagnostics,
-            vec![
-                RecordedDiagnostic::Error(Some("idle_err".into()), Some("reason".into())),
-                RecordedDiagnostic::TransportClosed,
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn default_runner_tears_down_and_preserves_all_errors_when_diagnostic_buffer_overflows() {
-        let total_errors = MAX_PENDING_DIAGNOSTICS + 5;
-        let (ev_tx, ev_rx) = mpsc::channel(total_errors + 8);
+        let (ev_tx, ev_rx) = mpsc::channel(4);
         let (_frame_tx, mut frame_rx) = mpsc::channel(1);
         let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
         let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-        let runner = FakeRunner::default();
-        let started = Arc::clone(&runner.sleep_started);
+        let runner = FailingReleaseRunner { executed_ids: Mutex::new(Vec::new()), release_calls: AtomicUsize::new(0) };
         let overlay = OverlayState::new();
-        let mut output = RecordingOutput::default();
 
         ev_tx
             .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(95),
+                batch_seq: Some(1),
                 updates: vec![
-                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
+                    ready_update("h1", parse_dsl_line("hold shift").unwrap()),
+                    ready_update("cf1", parse_dsl_line("confirm Click?").unwrap()),
                     ready_update("c2", parse_dsl_line("click").unwrap()),
+                    ready_update("s1", CommandBody::empty(CommandKind::Stop)),
                 ],
             })
             .await
             .unwrap();
 
-        tokio::spawn(async move {
-            started.notified().await;
-            for i in 0..total_errors {
-                let _ = ev_tx
-                    .send(ServerEvent::Error { code: Some(format!("err-{i}")), message: Some("burst".into()) })
-                    .await;
-            }
-            let _ = ev_tx
-                .send(ServerEvent::SessionClosed {
-                    reason: Some(CloseReason::ServerClosed),
-                    message: Some("end".into()),
-                })
-                .await;
-        });
-
         tokio::time::timeout(
             Duration::from_secs(2),
-            run_event_loop_with_output(
+            run_event_loop_with_config(
                 &mut session,
                 &runner,
                 &overlay,
+                None,
+                None,
                 &mut frame_rx,
                 &mut stdin_rx,
+                EventLoopConfig { dry_run: false, interactive_stdin: true, ..Default::default() },
                 std::future::pending(),
-                &mut output,
             ),
         )
         .await
-        .expect("default runner should tear down cleanly on diagnostic burst");
+        .expect("Confirm must deny immediately when pre-prompt release_all fails")
+        .unwrap();
 
-        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
-        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(output.diagnostics.len(), total_errors + 1);
-        for (i, diag) in output.diagnostics.iter().enumerate().take(total_errors) {
-            assert_eq!(*diag, RecordedDiagnostic::Error(Some(format!("err-{i}")), Some("burst".into())));
-        }
-        assert_eq!(
-            output.diagnostics[total_errors],
-            RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("end".into()))
-        );
-    }
-
-    #[tokio::test]
-    async fn shutdown_racing_disconnect_still_drains_deferred_and_queued_diagnostics_in_both_runners() {
-        // Default runner: Ctrl-C wins while a deferred Error and a queued SessionClosed exist.
-        {
-            let (ev_tx, ev_rx) = mpsc::channel(8);
-            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-            let (mut session, closed_tx) = FakeSession::new(ev_rx);
-            let timeline = Arc::new(Mutex::new(Vec::new()));
-            let runner = FakeRunner { timeline: Arc::clone(&timeline), ..FakeRunner::default() };
-            let started = Arc::clone(&runner.sleep_started);
-            let overlay = OverlayState::new();
-            let mut output = RecordingOutput::with_timeline(Arc::clone(&timeline));
-            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-
-            ev_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(96),
-                    updates: vec![ready_update("c1", parse_dsl_line("sleep 5000").unwrap())],
-                })
-                .await
-                .unwrap();
-
-            tokio::spawn(async move {
-                started.notified().await;
-                let _ =
-                    ev_tx.send(ServerEvent::Error { code: Some("race_err".into()), message: Some("m".into()) }).await;
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                let _ = ev_tx
-                    .send(ServerEvent::SessionClosed {
-                        reason: Some(CloseReason::Expired),
-                        message: Some("gone".into()),
-                    })
-                    .await;
-                let _ = closed_tx.send(true);
-                let _ = shutdown_tx.send(());
-            });
-
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                run_event_loop_with_output(
-                    &mut session,
-                    &runner,
-                    &overlay,
-                    &mut frame_rx,
-                    &mut stdin_rx,
-                    async {
-                        let _ = shutdown_rx.await;
-                    },
-                    &mut output,
-                ),
-            )
-            .await
-            .expect("default runner should exit promptly");
-
-            assert_eq!(timeline.lock().unwrap()[0], "release_all");
-            assert_eq!(
-                output.diagnostics,
-                vec![
-                    RecordedDiagnostic::Error(Some("race_err".into()), Some("m".into())),
-                    RecordedDiagnostic::Closed(Some(CloseReason::Expired), Some("gone".into())),
-                ]
-            );
-        }
-
-        // Perfuncted runner: Ctrl-C during an active batch cancels input, skips remaining commands,
-        // and surfaces a staged diagnostic arriving shortly after shutdown while transport is open.
-        {
-            let (ev_tx, ev_rx) = mpsc::channel(8);
-            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-            let runner = FakeRunner::default();
-            let started = Arc::clone(&runner.sleep_started);
-            let overlay = OverlayState::new();
-            let mut output = RecordingOutput::default();
-            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-
-            ev_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(97),
-                    updates: vec![
-                        ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
-                        ready_update("c2", parse_dsl_line("click").unwrap()),
-                    ],
-                })
-                .await
-                .unwrap();
-
-            tokio::spawn(async move {
-                started.notified().await;
-                let _ = shutdown_tx.send(());
-                // Simulate a diagnostic staged in WebRTC's driver arriving 5ms after shutdown.
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                let _ = ev_tx
-                    .send(ServerEvent::SessionClosed {
-                        reason: Some(CloseReason::ServerClosed),
-                        message: Some("staged close".into()),
-                    })
-                    .await;
-            });
-
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                run_perfuncted_event_loop_with_output(
-                    &mut session,
-                    &runner,
-                    &overlay,
-                    &mut frame_rx,
-                    &mut stdin_rx,
-                    async {
-                        let _ = shutdown_rx.await;
-                    },
-                    &mut output,
-                ),
-            )
-            .await
-            .expect("Perfuncted runner should exit promptly on active-batch Ctrl-C");
-
-            assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
-            assert_eq!(runner.cancelled_commands.load(Ordering::SeqCst), 1);
-            assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
-            assert_eq!(
-                output.diagnostics,
-                vec![RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("staged close".into()))]
-            );
-        }
-
-        // Perfuncted runner: /quit during an active batch cancels immediately, skips the next
-        // command in the batch, and drains queued diagnostics.
-        {
-            let (ev_tx, ev_rx) = mpsc::channel(8);
-            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-            let (stdin_tx, mut stdin_rx) = mpsc::channel(4);
-            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-            let runner = FakeRunner::default();
-            let started = Arc::clone(&runner.sleep_started);
-            let overlay = OverlayState::new();
-            let mut output = RecordingOutput::default();
-
-            ev_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(98),
-                    updates: vec![
-                        ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
-                        ready_update("c2", parse_dsl_line("click").unwrap()),
-                    ],
-                })
-                .await
-                .unwrap();
-
-            tokio::spawn(async move {
-                started.notified().await;
-                let _ = stdin_tx.send("/quit".into()).await;
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                let _ = ev_tx
-                    .send(ServerEvent::Error { code: Some("quit_err".into()), message: Some("on quit".into()) })
-                    .await;
-            });
-
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                run_perfuncted_event_loop_with_output(
-                    &mut session,
-                    &runner,
-                    &overlay,
-                    &mut frame_rx,
-                    &mut stdin_rx,
-                    std::future::pending(),
-                    &mut output,
-                ),
-            )
-            .await
-            .expect("Perfuncted runner should cancel active batch promptly on /quit");
-
-            assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
-            assert_eq!(runner.cancelled_commands.load(Ordering::SeqCst), 1);
-            assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
-            assert_eq!(
-                output.diagnostics,
-                vec![RecordedDiagnostic::Error(Some("quit_err".into()), Some("on quit".into()))]
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn open_transport_teardown_drain_respects_total_deadline_under_error_flood() {
-        let (ev_tx, ev_rx) = mpsc::channel(16);
-        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-        let transport_closed = session.closed_watcher();
-        let mut output = RecordingOutput::default();
-
-        let producer = tokio::spawn(async move {
-            let mut n = 0usize;
-            while ev_tx.send(ServerEvent::Error { code: Some(format!("flood-{n}")), message: None }).await.is_ok() {
-                n += 1;
-                tokio::task::yield_now().await;
-            }
-        });
-
-        let started = std::time::Instant::now();
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            drain_teardown_diagnostics(&mut session, &transport_closed, std::iter::empty(), true, &mut output),
-        )
-        .await
-        .expect("open-transport teardown drain must finish within its deadline under continuous flood");
-        assert!(started.elapsed() < Duration::from_millis(500));
-        producer.abort();
-    }
-
-    #[tokio::test]
-    async fn runners_close_session_before_draining_teardown_diagnostics() {
-        struct CloseStagingSession {
-            events: mpsc::Receiver<ServerEvent>,
-            closed_tx: watch::Sender<bool>,
-            closed_rx: watch::Receiver<bool>,
-            staged_on_close: Mutex<VecDeque<ServerEvent>>,
-            released_on_close: Mutex<VecDeque<ServerEvent>>,
-            fail_send_text: bool,
-            stop_capture: Arc<AtomicBool>,
-            timeline: Arc<Mutex<Vec<&'static str>>>,
-        }
-
-        impl CloseStagingSession {
-            fn new(
-                events: mpsc::Receiver<ServerEvent>,
-                staged: ServerEvent,
-                fail_send_text: bool,
-                stop_capture: Arc<AtomicBool>,
-                timeline: Arc<Mutex<Vec<&'static str>>>,
-            ) -> Self {
-                let (closed_tx, closed_rx) = watch::channel(false);
-                Self {
-                    events,
-                    closed_tx,
-                    closed_rx,
-                    staged_on_close: Mutex::new(VecDeque::from([staged])),
-                    released_on_close: Mutex::new(VecDeque::new()),
-                    fail_send_text,
-                    stop_capture,
-                    timeline,
-                }
-            }
-        }
-
-        impl SessionTransport for CloseStagingSession {
-            async fn next_event(&mut self) -> Option<ServerEvent> {
-                if let Some(ev) = self.released_on_close.lock().unwrap().pop_front() {
-                    return Some(ev);
-                }
-                if *self.closed_rx.borrow() {
-                    return None;
-                }
-                self.events.recv().await
-            }
-
-            fn try_next_disconnect_diagnostic(&mut self) -> Option<ServerEvent> {
-                self.released_on_close.lock().unwrap().pop_front()
-            }
-
-            fn closed_watcher(&self) -> watch::Receiver<bool> {
-                self.closed_rx.clone()
-            }
-
-            async fn push_video_frame(&self, _frame: EncodedVideoFrame) -> Result<()> {
-                Ok(())
-            }
-
-            async fn send_text(&self, _text: String) -> Result<()> {
-                if self.fail_send_text {
-                    anyhow::bail!("simulated send_text failure");
-                }
-                Ok(())
-            }
-
-            async fn send_event(&self, _ev: &ClientEvent) -> Result<()> {
-                Ok(())
-            }
-
-            async fn send_command_results(
-                &self,
-                _batch_seq: Option<u64>,
-                _results: Vec<CommandExecutionResult>,
-            ) -> Result<()> {
-                Ok(())
-            }
-
-            async fn close(&self) -> Result<()> {
-                assert!(
-                    self.stop_capture.load(Ordering::Relaxed),
-                    "screen capture must already be stopped before session.close()"
-                );
-                self.timeline.lock().unwrap().push("session_close");
-                let mut staged = self.staged_on_close.lock().unwrap();
-                let mut released = self.released_on_close.lock().unwrap();
-                while let Some(ev) = staged.pop_front() {
-                    released.push_back(ev);
-                }
-                let _ = self.closed_tx.send(true);
-                Ok(())
-            }
-        }
-
-        // Default runner: release_all -> stop_capture -> session.close() -> drain close-staged diagnostic.
-        {
-            let (_ev_tx, ev_rx) = mpsc::channel(4);
-            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-            let stop_capture = Arc::new(AtomicBool::new(false));
-            let timeline = Arc::new(Mutex::new(Vec::new()));
-            let mut session = CloseStagingSession::new(
-                ev_rx,
-                ServerEvent::SessionClosed {
-                    reason: Some(CloseReason::ServerClosed),
-                    message: Some("default-staged".into()),
-                },
-                false,
-                Arc::clone(&stop_capture),
-                Arc::clone(&timeline),
-            );
-            let runner = FakeRunner { timeline: Arc::clone(&timeline), ..FakeRunner::default() };
-            let overlay = OverlayState::new();
-            let mut output = RecordingOutput::with_timeline(Arc::clone(&timeline));
-
-            run_event_loop_with_stop_and_output(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                &stop_capture,
-                std::future::ready(()),
-                &mut output,
-            )
-            .await;
-
-            assert!(stop_capture.load(Ordering::Relaxed));
-            assert_eq!(*timeline.lock().unwrap(), vec!["release_all", "session_close", "session_closed"]);
-            assert_eq!(
-                output.diagnostics,
-                vec![RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("default-staged".into()))]
-            );
-        }
-
-        // Perfuncted runner: cancel_owned_input -> stop_capture -> session.close() -> drain close-staged diagnostic.
-        {
-            let (_ev_tx, ev_rx) = mpsc::channel(4);
-            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-            let stop_capture = Arc::new(AtomicBool::new(false));
-            let timeline = Arc::new(Mutex::new(Vec::new()));
-            let mut session = CloseStagingSession::new(
-                ev_rx,
-                ServerEvent::SessionClosed {
-                    reason: Some(CloseReason::ServerClosed),
-                    message: Some("perfuncted-staged".into()),
-                },
-                false,
-                Arc::clone(&stop_capture),
-                Arc::clone(&timeline),
-            );
-            let runner = FakeRunner { timeline: Arc::clone(&timeline), ..FakeRunner::default() };
-            let overlay = OverlayState::new();
-            let mut output = RecordingOutput::with_timeline(Arc::clone(&timeline));
-
-            run_perfuncted_session_with_output(
-                &mut session,
-                &runner,
-                &overlay,
-                &mut frame_rx,
-                &mut stdin_rx,
-                &stop_capture,
-                std::future::ready(()),
-                &mut output,
-            )
-            .await
-            .unwrap();
-
-            assert!(stop_capture.load(Ordering::Relaxed));
-            assert_eq!(*timeline.lock().unwrap(), vec!["cancel_owned_input", "session_close", "session_closed"]);
-            assert_eq!(
-                output.diagnostics,
-                vec![RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("perfuncted-staged".into()))]
-            );
-        }
-
-        // Initial prompt failure: stop_capture -> session.close() -> drain close-staged diagnostic.
-        {
-            let (_ev_tx, ev_rx) = mpsc::channel(4);
-            let stop_capture = Arc::new(AtomicBool::new(false));
-            let timeline = Arc::new(Mutex::new(Vec::new()));
-            let mut session = CloseStagingSession::new(
-                ev_rx,
-                ServerEvent::Error { code: Some("prompt_staged".into()), message: Some("from-close".into()) },
-                true,
-                Arc::clone(&stop_capture),
-                Arc::clone(&timeline),
-            );
-            let mut output = RecordingOutput::with_timeline(Arc::clone(&timeline));
-
-            let err = send_initial_prompt(&mut session, "hello".into(), &stop_capture, &mut output).await.unwrap_err();
-            assert!(stop_capture.load(Ordering::Relaxed));
-            assert!(err.to_string().contains("simulated send_text failure"));
-            assert_eq!(*timeline.lock().unwrap(), vec!["session_close", "server_error"]);
-            assert_eq!(
-                output.diagnostics,
-                vec![RecordedDiagnostic::Error(Some("prompt_staged".into()), Some("from-close".into()))]
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn teardown_drain_respects_deadline_across_slow_buffered_output() {
-        struct SlowOutput {
-            emitted: usize,
-            delay: Duration,
-        }
-
-        impl RunnerOutput for SlowOutput {
-            fn status(&mut self, _title: &str) {}
-            fn command_result(&mut self, _command_id: &str, _kind: &CommandKind, _ok: bool) {}
-            fn safety(&mut self, _outcome: SafetyOutcome, _explanation: Option<&str>) {}
-            fn server_error(&mut self, _code: Option<&str>, _message: Option<&str>) {
-                std::thread::sleep(self.delay);
-                self.emitted += 1;
-            }
-            fn session_closed(&mut self, _reason: Option<CloseReason>, _message: Option<&str>) {
-                self.emitted += 1;
-            }
-            fn transport_closed(&mut self) {}
-            fn stream_closed(&mut self) {}
-        }
-
-        let (_ev_tx, ev_rx) = mpsc::channel(4);
-        let (mut session, closed_tx) = FakeSession::new(ev_rx);
-        closed_tx.send(true).unwrap();
-        let transport_closed = session.closed_watcher();
-        let buffered: Vec<ServerEvent> =
-            (0..20).map(|i| ServerEvent::Error { code: Some(format!("slow-{i}")), message: None }).collect();
-        let mut output = SlowOutput { emitted: 0, delay: Duration::from_millis(25) };
-
-        let started = std::time::Instant::now();
-        drain_teardown_diagnostics(&mut session, &transport_closed, buffered.into_iter(), true, &mut output).await;
-        assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "slow buffered output exceeded teardown deadline: {:?}",
-            started.elapsed()
-        );
-        assert!(output.emitted > 0 && output.emitted < 20, "expected bounded partial emit, got {}", output.emitted);
-    }
-
-    #[tokio::test]
-    async fn teardown_drain_respects_deadline_when_transport_closed_flips_mid_drain() {
-        struct StallingAfterCloseSession {
-            closed_tx: watch::Sender<bool>,
-            closed_rx: watch::Receiver<bool>,
-            sent_first: bool,
-        }
-
-        impl SessionTransport for StallingAfterCloseSession {
-            async fn next_event(&mut self) -> Option<ServerEvent> {
-                if !self.sent_first {
-                    self.sent_first = true;
-                    let _ = self.closed_tx.send(true);
-                    return Some(ServerEvent::Error { code: Some("first".into()), message: Some("m".into()) });
-                }
-                // Simulate a transport where `transport_closed` flipped to true but the inbound
-                // sender still has not closed yet; teardown must still respect its 75ms budget.
-                std::future::pending().await
-            }
-
-            fn try_next_disconnect_diagnostic(&mut self) -> Option<ServerEvent> {
-                None
-            }
-
-            fn closed_watcher(&self) -> watch::Receiver<bool> {
-                self.closed_rx.clone()
-            }
-
-            async fn push_video_frame(&self, _frame: EncodedVideoFrame) -> Result<()> {
-                Ok(())
-            }
-
-            async fn send_text(&self, _text: String) -> Result<()> {
-                Ok(())
-            }
-
-            async fn send_event(&self, _ev: &ClientEvent) -> Result<()> {
-                Ok(())
-            }
-
-            async fn send_command_results(
-                &self,
-                _batch_seq: Option<u64>,
-                _results: Vec<CommandExecutionResult>,
-            ) -> Result<()> {
-                Ok(())
-            }
-
-            async fn close(&self) -> Result<()> {
-                Ok(())
-            }
-        }
-
-        let (closed_tx, closed_rx) = watch::channel(false);
-        let mut session = StallingAfterCloseSession { closed_tx, closed_rx: closed_rx.clone(), sent_first: false };
-        let mut output = RecordingOutput::default();
-
-        let started = std::time::Instant::now();
-        tokio::time::timeout(
-            Duration::from_millis(200),
-            drain_teardown_diagnostics(&mut session, &closed_rx, std::iter::empty(), true, &mut output),
-        )
-        .await
-        .expect("teardown drain must remain bounded even if transport_closed flips mid-drain");
-        assert!(started.elapsed() < Duration::from_millis(200));
-        assert_eq!(output.diagnostics, vec![RecordedDiagnostic::Error(Some("first".into()), Some("m".into()))]);
-    }
-
-    #[tokio::test]
-    async fn remote_cancelled_command_batch_releases_held_inputs_and_skips_remaining_commands() {
-        let (ev_tx, ev_rx) = mpsc::channel(16);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-
-        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-        let runner = FakeRunner::default();
-        let overlay = OverlayState::new();
-
-        ev_tx
-            .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(30),
-                updates: vec![
-                    ready_update("h1", parse_dsl_line("hold ctrl").unwrap()),
-                    ready_update("s1", parse_dsl_line("sleep 200").unwrap()),
-                    ready_update("c2", parse_dsl_line("click").unwrap()),
-                ],
-            })
-            .await
-            .unwrap();
-
-        let producer_tx = ev_tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let _ = producer_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(31),
-                    updates: vec![CommandUpdate {
-                        id: "c1".into(),
-                        op: CommandUpdateOp::Cancelled,
-                        input_video_capture_ntp_ms: None,
-                        command: None,
-                        preview: None,
-                        append: None,
-                        field: None,
-                        command_type: None,
-                    }],
-                })
-                .await;
-            let _ = producer_tx
-                .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
-                .await;
-        });
-
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()),
-        )
-        .await
-        .expect("session should exit on SessionClosed");
-
-        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Hold, CommandKind::Sleep]);
+        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["h1", "s1"]);
         assert!(runner.release_calls.load(Ordering::SeqCst) >= 2);
+        let sent = session.sent_results.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].1[1].ok);
+        assert_eq!(sent[0].1[1].output.as_deref(), Some("denied"));
+        assert!(sent[0].1[1].error.as_deref().unwrap_or_default().contains("release held inputs"));
     }
 
     #[tokio::test]
-    async fn remote_cancellation_cancels_deferred_batches_and_preserves_mixed_batch_results() {
-        let (ev_tx, ev_rx) = mpsc::channel(16);
+    async fn teardown_disconnect_diagnostic_error_propagates_nonzero_exit() {
+        let (_ev_tx, ev_rx) = mpsc::channel(4);
         let (_frame_tx, mut frame_rx) = mpsc::channel(1);
         let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-
-        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let (mut session, closed_tx) = FakeSession::new(ev_rx);
+        session.disconnect_diagnostics.lock().unwrap().push_back(ServerEvent::Error {
+            code: Some("fatal_disconnect".into()),
+            message: Some("server failed with tok-secret".into()),
+        });
         let runner = FakeRunner::default();
         let overlay = OverlayState::new();
 
-        ev_tx
-            .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(40),
-                updates: vec![
-                    ready_update("s1", parse_dsl_line("sleep 200").unwrap()),
-                    ready_update("c1", parse_dsl_line("click").unwrap()),
-                ],
-            })
-            .await
-            .unwrap();
+        // Transport closes immediately before idle loop reads any server event directly.
+        closed_tx.send_replace(true);
 
-        let producer_tx = ev_tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let _ = producer_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(41),
-                    updates: vec![ready_update("deferred-move", parse_dsl_line("move 10,10").unwrap())],
-                })
-                .await;
-            let _ = producer_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(42),
-                    updates: vec![
-                        CommandUpdate {
-                            id: "deferred-move".into(),
-                            op: CommandUpdateOp::Cancelled,
-                            input_video_capture_ntp_ms: None,
-                            command: None,
-                            preview: None,
-                            append: None,
-                            field: None,
-                            command_type: None,
-                        },
-                        ready_update("mixed-ready", parse_dsl_line("press a").unwrap()),
-                    ],
-                })
-                .await;
-            let _ = producer_tx
-                .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
-                .await;
-        });
-
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()),
+        let err = run_event_loop_with_config(
+            &mut session,
+            &runner,
+            &overlay,
+            None,
+            None,
+            &mut frame_rx,
+            &mut stdin_rx,
+            EventLoopConfig { redactor: TokenRedactor::new(Some("tok-secret".into())), ..Default::default() },
+            std::future::pending(),
         )
         .await
-        .expect("session should exit on SessionClosed");
+        .unwrap_err();
 
-        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
-
-        type BatchResultSummary = (Option<u64>, Vec<(String, bool)>);
-        let sent = session.sent_results.lock().unwrap().clone();
-        let summary: Vec<BatchResultSummary> =
-            sent.into_iter().map(|(seq, res)| (seq, res.into_iter().map(|r| (r.command_id, r.ok)).collect())).collect();
-        assert_eq!(
-            summary,
-            vec![
-                (Some(40), vec![("s1".into(), false), ("c1".into(), false)]),
-                (Some(41), vec![("deferred-move".into(), false)]),
-                (Some(42), vec![("mixed-ready".into(), false)]),
-            ]
-        );
+        let msg = err.to_string();
+        assert!(msg.contains("fatal_disconnect"), "unexpected error: {msg}");
+        assert!(!msg.contains("tok-secret"), "secret leaked in propagated error: {msg}");
     }
 
     #[tokio::test]
-    async fn mixed_cancelled_hangup_and_ready_batch_reports_all_batch_results_before_exiting() {
-        let (ev_tx, ev_rx) = mpsc::channel(16);
-        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+    async fn capture_handle_stop_interrupts_blocking_initialization_promptly() {
+        let (frame_tx, _frame_rx) = mpsc::channel(2);
+        let started_init = Arc::new(AtomicBool::new(false));
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let started_flag = Arc::clone(&started_init);
+        let interrupted_flag = Arc::clone(&interrupted);
 
-        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-        let runner = FakeRunner::default();
-        let overlay = OverlayState::new();
-
-        ev_tx
-            .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(50),
-                updates: vec![
-                    ready_update("s1", parse_dsl_line("sleep 200").unwrap()),
-                    ready_update("c1", parse_dsl_line("click").unwrap()),
-                ],
-            })
-            .await
-            .unwrap();
-
-        let producer_tx = ev_tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let _ = producer_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(51),
-                    updates: vec![ready_update("def-1", parse_dsl_line("move 10,10").unwrap())],
-                })
-                .await;
-            let _ = producer_tx
-                .send(ServerEvent::ComputerCommands {
-                    batch_seq: Some(52),
-                    updates: vec![
-                        CommandUpdate {
-                            id: "def-1".into(),
-                            op: CommandUpdateOp::Cancelled,
-                            input_video_capture_ntp_ms: None,
-                            command: None,
-                            preview: None,
-                            append: None,
-                            field: None,
-                            command_type: None,
-                        },
-                        ready_update("mixed-click", parse_dsl_line("click").unwrap()),
-                        ready_update("hup-1", CommandBody::empty(CommandKind::Hangup)),
-                    ],
-                })
-                .await;
-        });
-
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()),
-        )
-        .await
-        .expect("session should exit promptly on mixed Hangup batch");
-
-        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
-        type BatchResultSummary = (Option<u64>, Vec<(String, bool)>);
-        let summary: Vec<BatchResultSummary> = session
-            .sent_results
-            .lock()
-            .unwrap()
-            .clone()
-            .into_iter()
-            .map(|(seq, res)| (seq, res.into_iter().map(|r| (r.command_id, r.ok)).collect()))
-            .collect();
-        assert_eq!(
-            summary,
-            vec![
-                (Some(50), vec![("s1".into(), false), ("c1".into(), false)]),
-                (Some(51), vec![("def-1".into(), false)]),
-                (Some(52), vec![("mixed-click".into(), false), ("hup-1".into(), true)]),
-            ]
-        );
-    }
-
-    #[test]
-    fn oversized_cancelled_terminal_results_chunk_within_wire_limit() {
-        let mut results: Vec<CommandExecutionResult> =
-            (0..1050).map(|i| skipped_command(format!("c{i}"), "input batch cancelled")).collect();
-        results.push(CommandExecutionResult {
-            command_id: "hup-1".into(),
-            ok: true,
-            error: None,
-            output: None,
-            timing: None,
-        });
-        assert!(
-            ClientEvent::ComputerCommandResults { batch_seq: Some(99), results: results.clone() }
-                .to_wire_bytes()
-                .is_err()
-        );
-
-        let chunks = chunk_command_results(Some(99), results);
-        assert!(chunks.len() >= 2);
-        let mut total = 0usize;
-        let mut saw_hangup = false;
-        for chunk in chunks {
-            total += chunk.len();
-            if chunk.iter().any(|r| r.command_id == "hup-1" && r.ok) {
-                saw_hangup = true;
+        let capture = CaptureHandle::spawn_loop("init-cancel", Duration::from_secs(30), frame_tx, move |cancel| {
+            started_flag.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
             }
-            assert!(
-                ClientEvent::ComputerCommandResults { batch_seq: Some(99), results: chunk }.to_wire_bytes().is_ok()
-            );
+            if cancel.load(Ordering::Acquire) {
+                interrupted_flag.store(true, Ordering::Release);
+            }
+            None::<fn() -> Result<EncodedVideoFrame, PlatformError>>
+        })
+        .unwrap();
+
+        while !started_init.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(total, 1051);
-        assert!(saw_hangup);
+        tokio::time::timeout(Duration::from_secs(2), capture.stop_and_join())
+            .await
+            .expect("CaptureHandle::stop_and_join must interrupt blocking init promptly");
+        assert!(interrupted.load(Ordering::Acquire), "init closure must observe cancel flag");
+    }
+
+    #[tokio::test]
+    async fn mock_peer_handles_stream_updates_stale_batch_nack_and_confirm_cancellation() {
+        const WAIT: Duration = Duration::from_secs(10);
+
+        let peer = MockPeer::new();
+        let (server, peer, mut session) = connect_mock_lab(peer).await;
+        let overlay = Arc::new(OverlayState::new());
+        let executor = dry_run_executor(Arc::clone(&overlay));
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+
+        let capture_ntp = now_ntp_ms().saturating_sub(30);
+        peer.act(vec![PeerAction::commands(
+            1,
+            vec![
+                CommandUpdate {
+                    input_video_capture_ntp_ms: Some(capture_ntp),
+                    command_type: Some("move".into()),
+                    ..stream_update(CommandUpdateOp::Begin, "c1")
+                },
+                stream_update(CommandUpdateOp::Delta, "c1"),
+                ready_update("c1", parse_dsl_line("move 10,20").unwrap()),
+                stream_update(CommandUpdateOp::Begin, "c2"),
+                stream_update(CommandUpdateOp::Cancelled, "c2"),
+            ],
+        )])
+        .await
+        .unwrap();
+        peer.act(vec![PeerAction::commands(1, vec![ready_update("c-dup", parse_dsl_line("click").unwrap())])])
+            .await
+            .unwrap();
+        peer.act(vec![PeerAction::commands(
+            2,
+            vec![
+                ready_update("cf1", parse_dsl_line("confirm Apply change?").unwrap()),
+                ready_update("c-after-confirm", parse_dsl_line("click").unwrap()),
+            ],
+        )])
+        .await
+        .unwrap();
+
+        let peer_cancel = peer.clone();
+        tokio::spawn(async move {
+            let _ = peer_cancel
+                .wait_until(WAIT, |o| {
+                    o.received.iter().any(|e| matches!(e, ClientEvent::ComputerInputNack { batch_seq: Some(1), .. }))
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = peer_cancel
+                .act(vec![PeerAction::commands(
+                    3,
+                    vec![ready_update("cc1", CommandBody::empty(CommandKind::CancelConfirmation))],
+                )])
+                .await;
+            let _ = peer_cancel
+                .wait_until(WAIT, |o| {
+                    o.received
+                        .iter()
+                        .any(|e| matches!(e, ClientEvent::ComputerCommandResults { batch_seq: Some(3), .. }))
+                })
+                .await;
+            let _ = peer_cancel.act(vec![PeerAction::session_closed(CloseReason::ServerClosed, "finished")]).await;
+        });
+
+        let cfg = EventLoopConfig {
+            dry_run: false,
+            interactive_stdin: true,
+            send_telemetry_reports: true,
+            startup_timing: Some(session.startup_timing.clone()),
+            ..Default::default()
+        };
+        tokio::time::timeout(
+            WAIT,
+            run_managed_session(
+                &mut session,
+                &executor,
+                &overlay,
+                None,
+                None,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                cfg,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("MockPeer lifecycle test should complete promptly")
+        .unwrap();
+
+        let seen = peer
+            .wait_until(WAIT, |o| {
+                o.received.iter().any(|e| matches!(e, ClientEvent::ComputerCommandResults { batch_seq: Some(3), .. }))
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            seen.received.iter().any(|e| matches!(e, ClientEvent::ComputerInputNack { batch_seq: Some(1), .. })),
+            "expected nack for duplicate batch_seq 1: {:?}",
+            seen.received
+        );
+        let batch2 = seen
+            .received
+            .iter()
+            .find_map(|e| match e {
+                ClientEvent::ComputerCommandResults { batch_seq: Some(2), results } => Some(results),
+                _ => None,
+            })
+            .expect("expected results for batch 2");
+        assert_eq!(batch2.len(), 1);
+        assert_eq!(batch2[0].command_id, "cf1");
+        assert!(!batch2[0].ok);
+        assert_eq!(batch2[0].output.as_deref(), Some("confirmation_cancelled"));
+
+        assert!(
+            seen.received.iter().any(|e| matches!(e, ClientEvent::TelemetryReport(_))),
+            "expected telemetry.report event: {:?}",
+            seen.received
+        );
+
+        peer.shutdown().await;
+        server.shutdown().await;
     }
 
     fn test_creds() -> Credentials {

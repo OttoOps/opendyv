@@ -499,7 +499,10 @@ impl WorkerState {
         }
 
         if !is_input_command(&cmd.kind) {
-            return Err(PlatformError::Input(format!("unsupported desktop command: {:?}", cmd.kind)));
+            return Err(PlatformError::Input(format!(
+                "unsupported desktop command: {}",
+                command_kind_label(&cmd.kind)
+            )));
         }
 
         let display = self.display.clone();
@@ -573,6 +576,45 @@ fn run_input_worker(
     // Always release any remaining held inputs before dropping the backend handle.
     if let Err(err) = state.release_all() {
         warn!("Failed to release held inputs during input worker shutdown: {err}");
+    }
+}
+
+fn command_kind_label(kind: &CommandKind) -> &'static str {
+    match kind {
+        CommandKind::Move => "move",
+        CommandKind::Click => "click",
+        CommandKind::Drag => "drag",
+        CommandKind::Scroll => "scroll",
+        CommandKind::Press => "press",
+        CommandKind::Hold => "hold",
+        CommandKind::Hotkey => "hotkey",
+        CommandKind::Text => "text",
+        CommandKind::Sleep => "sleep",
+        CommandKind::Wait => "wait",
+        CommandKind::Stop => "stop",
+        CommandKind::Hangup => "hangup",
+        CommandKind::Release => "release",
+        CommandKind::Inspect => "inspect",
+        CommandKind::Box => "box",
+        CommandKind::Fill => "fill",
+        CommandKind::Rect => "rect",
+        CommandKind::Line => "line",
+        CommandKind::Platter => "platter",
+        CommandKind::Circle => "circle",
+        CommandKind::Arc => "arc",
+        CommandKind::Polyline => "polyline",
+        CommandKind::Label => "label",
+        CommandKind::Canvas => "canvas",
+        CommandKind::Ink => "ink",
+        CommandKind::Angle => "angle",
+        CommandKind::Confirm => "confirm",
+        CommandKind::CancelConfirmation => "confirm.cancel",
+        CommandKind::CanvasList => "canvas.list",
+        CommandKind::ClearAnnotations => "annotations.clear",
+        CommandKind::TaskActivate => "task.activate",
+        CommandKind::TaskDismiss => "task.dismiss",
+        CommandKind::TaskFinish => "task.finish",
+        CommandKind::Other(_) => "other",
     }
 }
 
@@ -784,7 +826,7 @@ impl DesktopCommandExecutor {
         cmd: &CommandBody,
         cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<Option<String>, PlatformError> {
-        debug!("Executing Skydive command ({:?}): {:?}", self.backend, cmd.kind);
+        debug!("Executing Skydive command ({:?}): {}", self.backend, command_kind_label(&cmd.kind));
         if is_command_cancelled(cancellation) {
             self.cancel_owned_input().await;
             return Err(PlatformError::Input("input command cancelled".into()));
@@ -864,11 +906,14 @@ impl DesktopCommandExecutor {
         }
 
         if !is_input_command(&cmd.kind) {
-            return Err(PlatformError::Input(format!("unsupported desktop command: {:?}", cmd.kind)));
+            return Err(PlatformError::Input(format!(
+                "unsupported desktop command: {}",
+                command_kind_label(&cmd.kind)
+            )));
         }
 
         if self.config.dry_run || self.backend == InputBackendKind::DryRun {
-            info!("[dry-run] would execute {:?}", cmd.kind);
+            info!("[dry-run] would execute {}", command_kind_label(&cmd.kind));
             return Ok(Some("dry-run".into()));
         }
 
@@ -1326,7 +1371,7 @@ fn execute_on_driver(
             }
         }
         other => {
-            return Err(PlatformError::Input(format!("unsupported desktop command: {other:?}")));
+            return Err(PlatformError::Input(format!("unsupported desktop command: {}", command_kind_label(other))));
         }
     }
     Ok(None)
