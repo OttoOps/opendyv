@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow};
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
-use opendyv_auth::resolve_credentials;
+use opendyv_auth::{Credentials, resolve_credentials};
 use opendyv_platform::{
     DesktopCommandExecutor, DisplayInfo, EncodedVideoFrame, ExecutorConfig, H264ScreenCapturer, InputBackendKind,
     OverlayState, PlatformError, list_displays_detailed, primary_display,
@@ -22,6 +22,7 @@ use opendyv_protocol::{
 use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession};
 
 const MAX_PENDING_EVENTS: usize = 64;
+const MAX_PENDING_DIAGNOSTICS: usize = 64;
 const MAX_PENDING_EVENT_BYTES: usize = 512 * 1024;
 const MAX_PENDING_STDIN: usize = 16;
 const MAX_PERFUNCTED_DEFERRED_EVENTS: usize = 256;
@@ -40,6 +41,7 @@ pub struct RunOptions {
 
 trait SessionTransport {
     fn next_event(&mut self) -> impl Future<Output = Option<ServerEvent>>;
+    fn try_next_disconnect_diagnostic(&mut self) -> Option<ServerEvent>;
     fn closed_watcher(&self) -> watch::Receiver<bool>;
     fn push_video_frame(&self, frame: EncodedVideoFrame) -> impl Future<Output = Result<()>>;
     fn send_text(&self, text: String) -> impl Future<Output = Result<()>>;
@@ -55,6 +57,10 @@ trait SessionTransport {
 impl SessionTransport for SkydiveSession {
     async fn next_event(&mut self) -> Option<ServerEvent> {
         SkydiveSession::next_event(self).await
+    }
+
+    fn try_next_disconnect_diagnostic(&mut self) -> Option<ServerEvent> {
+        SkydiveSession::try_next_disconnect_diagnostic(self)
     }
 
     fn closed_watcher(&self) -> watch::Receiver<bool> {
@@ -97,6 +103,148 @@ impl CommandRunner for DesktopCommandExecutor {
     }
 }
 
+trait RunnerOutput {
+    fn status(&mut self, title: &str);
+    fn command_result(&mut self, command_id: &str, kind: &CommandKind, ok: bool);
+    fn safety(&mut self, outcome: SafetyOutcome, explanation: Option<&str>);
+    fn server_error(&mut self, code: Option<&str>, message: Option<&str>);
+    fn session_closed(&mut self, reason: Option<CloseReason>, message: Option<&str>);
+    fn transport_closed(&mut self);
+    fn stream_closed(&mut self);
+}
+
+struct StdioOutput<'a> {
+    creds: Option<&'a Credentials>,
+}
+
+impl<'a> StdioOutput<'a> {
+    fn new(creds: &'a Credentials) -> Self {
+        Self { creds: Some(creds) }
+    }
+
+    #[cfg(test)]
+    fn unredacted() -> Self {
+        Self { creds: None }
+    }
+
+    fn redact(&self, text: &str) -> String {
+        self.creds.map_or_else(|| text.to_string(), |c| c.redact(text))
+    }
+
+    fn format_error(&self, code: Option<&str>, message: Option<&str>) -> String {
+        let code = code.map(|c| self.redact(c));
+        let message = message.map(|m| self.redact(m));
+        format!("[error {:?}] {:?}", code, message)
+    }
+
+    fn format_closed(&self, reason: Option<CloseReason>, message: Option<&str>) -> String {
+        let message = message.map(|m| self.redact(m));
+        format!("[closed {:?}] {:?}", reason, message)
+    }
+}
+
+impl RunnerOutput for StdioOutput<'_> {
+    fn status(&mut self, title: &str) {
+        println!("[status] {}", self.redact(title));
+    }
+
+    fn command_result(&mut self, command_id: &str, kind: &CommandKind, ok: bool) {
+        println!("[cmd {command_id}] {kind:?} -> ok={ok}");
+    }
+
+    fn safety(&mut self, outcome: SafetyOutcome, explanation: Option<&str>) {
+        let explanation = explanation.map(|e| self.redact(e));
+        println!("[safety] {:?}: {:?}", outcome, explanation);
+    }
+
+    fn server_error(&mut self, code: Option<&str>, message: Option<&str>) {
+        eprintln!("{}", self.format_error(code, message));
+    }
+
+    fn session_closed(&mut self, reason: Option<CloseReason>, message: Option<&str>) {
+        println!("{}", self.format_closed(reason, message));
+    }
+
+    fn transport_closed(&mut self) {
+        println!("Session transport closed.");
+    }
+
+    fn stream_closed(&mut self) {
+        println!("Session stream closed.");
+    }
+}
+
+fn emit_disconnect_diagnostic<O: RunnerOutput>(output: &mut O, event: ServerEvent) -> bool {
+    match event {
+        ServerEvent::Error { code, message } => {
+            output.server_error(code.as_deref(), message.as_deref());
+            false
+        }
+        ServerEvent::SessionClosed { reason, message } => {
+            output.session_closed(reason, message.as_deref());
+            true
+        }
+        _ => false,
+    }
+}
+
+const TEARDOWN_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_millis(20);
+const TEARDOWN_DRAIN_MAX_WAIT: Duration = Duration::from_millis(75);
+
+async fn drain_teardown_diagnostics<S, O>(
+    session: &mut S,
+    transport_closed: &watch::Receiver<bool>,
+    buffered: impl Iterator<Item = ServerEvent>,
+    drain_session_on_close: bool,
+    output: &mut O,
+) -> bool
+where
+    S: SessionTransport,
+    O: RunnerOutput,
+{
+    // One shared deadline bounds the entire teardown drain (buffered output, synchronous queue
+    // drain, and asynchronous reads even if `transport_closed` flips mid-drain), so neither an
+    // active flood nor a slow inbound sender can stall process exit.
+    let deadline = std::time::Instant::now() + TEARDOWN_DRAIN_MAX_WAIT;
+    let mut saw_session_closed = false;
+    for event in buffered {
+        if std::time::Instant::now() >= deadline {
+            return saw_session_closed;
+        }
+        if emit_disconnect_diagnostic(output, event) {
+            saw_session_closed = true;
+        }
+    }
+
+    while std::time::Instant::now() < deadline {
+        let Some(event) = session.try_next_disconnect_diagnostic() else {
+            break;
+        };
+        if emit_disconnect_diagnostic(output, event) {
+            saw_session_closed = true;
+        }
+    }
+
+    if drain_session_on_close {
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let wait = if *transport_closed.borrow() { remaining } else { TEARDOWN_DRAIN_IDLE_TIMEOUT.min(remaining) };
+            match tokio::time::timeout(wait, session.next_event()).await {
+                Ok(Some(event)) => {
+                    if emit_disconnect_diagnostic(output, event) {
+                        saw_session_closed = true;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+    saw_session_closed
+}
+
 struct PendingEvents {
     queue: VecDeque<(ServerEvent, usize)>,
     bytes: usize,
@@ -126,6 +274,11 @@ impl PendingEvents {
         let (ev, size) = self.queue.pop_front()?;
         self.bytes = self.bytes.saturating_sub(size);
         Some(ev)
+    }
+
+    fn drain_all(&mut self) -> impl Iterator<Item = ServerEvent> + '_ {
+        self.bytes = 0;
+        self.queue.drain(..).map(|(ev, _)| ev)
     }
 }
 
@@ -160,6 +313,19 @@ async fn wait_for_closed(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
+enum DefaultLoopExit {
+    Shutdown,
+    Quit,
+    TerminalCommand,
+    TransportClosed,
+    TransportClosedWithEvent(Box<ServerEvent>),
+    StreamClosed,
+    SessionClosed(Box<ServerEvent>),
+    DeferredOverflow,
+    DeferredOverflowWithEvent(Box<ServerEvent>),
+}
+
+#[cfg(test)]
 async fn run_event_loop<S, E, F>(
     session: &mut S,
     executor: &E,
@@ -172,20 +338,73 @@ async fn run_event_loop<S, E, F>(
     E: CommandRunner,
     F: Future<Output = ()>,
 {
+    let mut output = StdioOutput::unredacted();
+    run_event_loop_with_output(session, executor, overlay, frame_rx, stdin_rx, shutdown, &mut output).await;
+}
+
+#[cfg(test)]
+async fn run_event_loop_with_output<S, E, F, O>(
+    session: &mut S,
+    executor: &E,
+    overlay: &OverlayState,
+    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+    stdin_rx: &mut mpsc::Receiver<String>,
+    shutdown: F,
+    output: &mut O,
+) where
+    S: SessionTransport,
+    E: CommandRunner,
+    F: Future<Output = ()>,
+    O: RunnerOutput,
+{
+    let stop_capture = AtomicBool::new(false);
+    run_event_loop_with_stop_and_output(
+        session,
+        executor,
+        overlay,
+        frame_rx,
+        stdin_rx,
+        &stop_capture,
+        shutdown,
+        output,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_event_loop_with_stop_and_output<S, E, F, O>(
+    session: &mut S,
+    executor: &E,
+    overlay: &OverlayState,
+    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+    stdin_rx: &mut mpsc::Receiver<String>,
+    stop_capture: &AtomicBool,
+    shutdown: F,
+    output: &mut O,
+) where
+    S: SessionTransport,
+    E: CommandRunner,
+    F: Future<Output = ()>,
+    O: RunnerOutput,
+{
     tokio::pin!(shutdown);
     let mut transport_closed = session.closed_watcher();
     let mut pending_events = PendingEvents::new();
+    let mut pending_diagnostics: VecDeque<ServerEvent> = VecDeque::new();
     let mut pending_stdin: VecDeque<String> = VecDeque::new();
     let mut stdin_open = true;
 
-    loop {
+    let exit = loop {
         if *transport_closed.borrow() {
-            println!("Session transport closed.");
-            break;
+            break DefaultLoopExit::TransportClosed;
+        }
+        if let Some(ev) = pending_diagnostics.pop_front() {
+            emit_disconnect_diagnostic(output, ev);
+            continue;
         }
         if let Some(line) = pending_stdin.pop_front() {
             if handle_stdin_line(session, overlay, line).await {
-                break;
+                break DefaultLoopExit::Quit;
             }
             continue;
         }
@@ -197,17 +416,16 @@ async fn run_event_loop<S, E, F>(
                 biased;
                 _ = &mut shutdown => {
                     info!("Shutting down Skydive session");
-                    break;
+                    break DefaultLoopExit::Shutdown;
                 }
                 _ = wait_for_closed(&mut transport_closed) => {
-                    println!("Session transport closed.");
-                    break;
+                    break DefaultLoopExit::TransportClosed;
                 }
                 maybe_line = stdin_rx.recv(), if stdin_open => {
                     match maybe_line {
                         Some(line) => {
                             if handle_stdin_line(session, overlay, line).await {
-                                break;
+                                break DefaultLoopExit::Quit;
                             }
                         }
                         None => {
@@ -218,9 +436,11 @@ async fn run_event_loop<S, E, F>(
                 }
                 ev = session.next_event() => {
                     let Some(event) = ev else {
-                        println!("Session stream closed.");
-                        break;
+                        break DefaultLoopExit::StreamClosed;
                     };
+                    if *transport_closed.borrow() {
+                        break DefaultLoopExit::TransportClosedWithEvent(Box::new(event));
+                    }
                     event
                 }
                 Some(frame) = frame_rx.recv() => {
@@ -235,16 +455,21 @@ async fn run_event_loop<S, E, F>(
         match event {
             ServerEvent::ComputerLabelUpdated { title, .. } => {
                 if let Some(t) = title {
-                    println!("[status] {t}");
+                    output.status(&t);
                     overlay.set_status_label(Some(t));
                 }
             }
             ServerEvent::ComputerCommands { batch_seq, updates } => {
                 let mut results = Vec::new();
-                let mut should_exit = false;
+                let mut exit_reason: Option<DefaultLoopExit> = None;
                 let mut skip_send_results = false;
 
                 for u in updates {
+                    if *transport_closed.borrow() {
+                        exit_reason = Some(DefaultLoopExit::TransportClosed);
+                        skip_send_results = true;
+                        break;
+                    }
                     if u.op == CommandUpdateOp::Ready
                         && let Some(cmd) = u.command
                     {
@@ -257,13 +482,12 @@ async fn run_event_loop<S, E, F>(
                                 biased;
                                 _ = &mut shutdown => {
                                     info!("Shutting down Skydive session during command execution");
-                                    should_exit = true;
+                                    exit_reason = Some(DefaultLoopExit::Shutdown);
                                     skip_send_results = true;
                                     break None;
                                 }
                                 _ = wait_for_closed(&mut transport_closed) => {
-                                    println!("Session transport closed.");
-                                    should_exit = true;
+                                    exit_reason = Some(DefaultLoopExit::TransportClosed);
                                     skip_send_results = true;
                                     break None;
                                 }
@@ -271,7 +495,7 @@ async fn run_event_loop<S, E, F>(
                                     match maybe_line {
                                         Some(line) if line == "/quit" || line == "/exit" => {
                                             info!("Exiting Skydive session on {line} during command execution");
-                                            should_exit = true;
+                                            exit_reason = Some(DefaultLoopExit::Quit);
                                             skip_send_results = true;
                                             break None;
                                         }
@@ -290,16 +514,31 @@ async fn run_event_loop<S, E, F>(
                                 next_ev = session.next_event() => {
                                     match next_ev {
                                         None => {
-                                            println!("Session stream closed.");
-                                            should_exit = true;
+                                            exit_reason = Some(DefaultLoopExit::StreamClosed);
                                             skip_send_results = true;
                                             break None;
                                         }
-                                        Some(ServerEvent::SessionClosed { reason, message }) => {
-                                            println!("[closed {:?}] {:?}", reason, message);
-                                            should_exit = true;
+                                        Some(ev) if *transport_closed.borrow() => {
+                                            exit_reason = Some(DefaultLoopExit::TransportClosedWithEvent(Box::new(ev)));
                                             skip_send_results = true;
                                             break None;
+                                        }
+                                        Some(ev @ ServerEvent::SessionClosed { .. }) => {
+                                            exit_reason = Some(DefaultLoopExit::SessionClosed(Box::new(ev)));
+                                            skip_send_results = true;
+                                            break None;
+                                        }
+                                        Some(ev @ ServerEvent::Error { .. }) => {
+                                            if pending_diagnostics.len() < MAX_PENDING_DIAGNOSTICS {
+                                                pending_diagnostics.push_back(ev);
+                                            } else {
+                                                warn!(
+                                                    "Deferred diagnostic queue overflowed during active command; tearing down session"
+                                                );
+                                                exit_reason = Some(DefaultLoopExit::DeferredOverflowWithEvent(Box::new(ev)));
+                                                skip_send_results = true;
+                                                break None;
+                                            }
                                         }
                                         Some(ServerEvent::ComputerCommands { updates, .. })
                                             if updates.iter().any(|u| {
@@ -310,7 +549,7 @@ async fn run_event_loop<S, E, F>(
                                             }) =>
                                         {
                                             info!("Exiting Skydive session on Stop/Hangup batch during active command");
-                                            should_exit = true;
+                                            exit_reason = Some(DefaultLoopExit::TerminalCommand);
                                             skip_send_results = true;
                                             break None;
                                         }
@@ -332,7 +571,7 @@ async fn run_event_loop<S, E, F>(
                                                 warn!(
                                                     "Deferred command queue overflowed during active command; tearing down session"
                                                 );
-                                                should_exit = true;
+                                                exit_reason = Some(DefaultLoopExit::DeferredOverflow);
                                                 skip_send_results = true;
                                                 break None;
                                             }
@@ -351,11 +590,11 @@ async fn run_event_loop<S, E, F>(
                         let Some(res) = res else {
                             break;
                         };
-                        println!("[cmd {}] {:?} -> ok={}", u.id, cmd.kind, res.ok);
+                        output.command_result(&u.id, &cmd.kind, res.ok);
                         results.push(res);
                         if is_terminal {
                             info!("Exiting Skydive session on {:?} command", cmd.kind);
-                            should_exit = true;
+                            exit_reason = Some(DefaultLoopExit::TerminalCommand);
                             break;
                         }
                     }
@@ -366,29 +605,98 @@ async fn run_event_loop<S, E, F>(
                 {
                     warn!("Failed to send command results: {err}");
                 }
-                if should_exit {
-                    break;
+                if let Some(reason) = exit_reason {
+                    break reason;
                 }
             }
             ServerEvent::ComputerSafetyFinished { outcome, explanation, .. } => {
-                println!("[safety] {:?}: {:?}", outcome, explanation);
+                output.safety(outcome, explanation.as_deref());
             }
             ServerEvent::Error { code, message } => {
-                eprintln!("[error {:?}] {:?}", code, message);
+                output.server_error(code.as_deref(), message.as_deref());
             }
-            ServerEvent::SessionClosed { reason, message } => {
-                println!("[closed {:?}] {:?}", reason, message);
-                break;
+            ev @ ServerEvent::SessionClosed { .. } => {
+                break DefaultLoopExit::SessionClosed(Box::new(ev));
             }
             other => {
                 info!("Event: {:?}", other);
             }
         }
-    }
+    };
 
     if let Err(err) = executor.release_all().await {
         warn!("Failed to release held inputs during session teardown: {err}");
     }
+    // Stop screen capture and close the session BEFORE draining teardown diagnostics so capture
+    // halts immediately and `TransceiverPeer::close()` flushes any WebRTC driver-staged diagnostics.
+    stop_capture.store(true, Ordering::Relaxed);
+    let _ = session.close().await;
+
+    let buffered = pending_diagnostics.into_iter().chain(pending_events.drain_all());
+    match exit {
+        DefaultLoopExit::TransportClosed => {
+            let saw_closed = drain_teardown_diagnostics(session, &transport_closed, buffered, true, output).await;
+            if !saw_closed {
+                output.transport_closed();
+            }
+        }
+        DefaultLoopExit::TransportClosedWithEvent(ev) => {
+            let saw_closed = drain_teardown_diagnostics(
+                session,
+                &transport_closed,
+                buffered.chain(std::iter::once(*ev)),
+                true,
+                output,
+            )
+            .await;
+            if !saw_closed {
+                output.transport_closed();
+            }
+        }
+        DefaultLoopExit::StreamClosed => {
+            let saw_closed = drain_teardown_diagnostics(session, &transport_closed, buffered, false, output).await;
+            if !saw_closed {
+                output.stream_closed();
+            }
+        }
+        DefaultLoopExit::SessionClosed(ev) | DefaultLoopExit::DeferredOverflowWithEvent(ev) => {
+            let _ = drain_teardown_diagnostics(
+                session,
+                &transport_closed,
+                buffered.chain(std::iter::once(*ev)),
+                true,
+                output,
+            )
+            .await;
+        }
+        DefaultLoopExit::TerminalCommand
+        | DefaultLoopExit::DeferredOverflow
+        | DefaultLoopExit::Shutdown
+        | DefaultLoopExit::Quit => {
+            let _ = drain_teardown_diagnostics(session, &transport_closed, buffered, true, output).await;
+        }
+    }
+}
+
+async fn send_initial_prompt<S, O>(
+    session: &mut S,
+    prompt: String,
+    stop_capture: &AtomicBool,
+    output: &mut O,
+) -> Result<()>
+where
+    S: SessionTransport,
+    O: RunnerOutput,
+{
+    println!("> {prompt}");
+    if let Err(err) = session.send_text(prompt).await {
+        stop_capture.store(true, Ordering::Relaxed);
+        let _ = session.close().await;
+        let transport_closed = session.closed_watcher();
+        let _ = drain_teardown_diagnostics(session, &transport_closed, std::iter::empty(), true, output).await;
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub async fn run_session(opts: RunOptions) -> Result<()> {
@@ -481,9 +789,13 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
         });
     }
 
-    if let Some(prompt) = opts.initial_prompt {
-        println!("> {prompt}");
-        session.send_text(prompt).await?;
+    let mut output = StdioOutput::new(&creds);
+    if let Some(prompt) = opts.initial_prompt
+        && let Err(err) = send_initial_prompt(&mut session, prompt, &stop_capture, &mut output).await
+    {
+        executor.cancel_owned_input().await;
+        stop_capture.store(true, Ordering::Relaxed);
+        return Err(err);
     }
 
     // Read stdin on a detached OS thread outside Tokio's blocking pool so an idle stdin read
@@ -505,7 +817,7 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
     println!("Type a prompt and press Enter (or Ctrl-C to stop):");
 
     if perfuncted {
-        return run_perfuncted_session(
+        return run_perfuncted_session_with_output(
             &mut session,
             &executor,
             &overlay,
@@ -515,18 +827,27 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
             async {
                 let _ = tokio::signal::ctrl_c().await;
             },
+            &mut output,
         )
         .await;
     }
 
-    run_event_loop(&mut session, &executor, &overlay, &mut frame_rx, &mut stdin_rx, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    run_event_loop_with_stop_and_output(
+        &mut session,
+        &executor,
+        &overlay,
+        &mut frame_rx,
+        &mut stdin_rx,
+        &stop_capture,
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+        &mut output,
+    )
     .await;
 
     executor.cancel_owned_input().await;
     stop_capture.store(true, Ordering::Relaxed);
-    let _ = session.close().await;
     Ok(())
 }
 
@@ -573,16 +894,38 @@ async fn cancel_action<E: PerfunctedExecutor>(
     executor.cancel_owned_input().await;
 }
 
+struct StdinState<'a> {
+    rx: &'a mut mpsc::Receiver<String>,
+    open: bool,
+    pending: VecDeque<String>,
+}
+
 #[derive(Debug)]
 enum PerfunctedBatchOutcome {
     Completed(Vec<CommandExecutionResult>),
     Interrupted,
+    Quit,
+    TransportClosed,
+    TransportClosedWithEvent(Box<ServerEvent>),
     StreamClosed,
     SessionClosed { reason: Option<CloseReason>, message: Option<String> },
-    DeferredOverflow,
+    DeferredOverflow(Box<ServerEvent>),
     StreamingOverload,
 }
 
+enum PerfunctedLoopExit {
+    Shutdown,
+    Quit,
+    TransportClosed,
+    TransportClosedWithEvent(Box<ServerEvent>),
+    StreamClosed,
+    SessionClosed(Box<ServerEvent>),
+    SendResultsFailed,
+    DeferredOverflow(Box<ServerEvent>),
+    StreamingOverload,
+}
+
+#[cfg(test)]
 async fn run_perfuncted_session<S, E, F>(
     session: &mut S,
     executor: &E,
@@ -597,27 +940,99 @@ where
     E: PerfunctedExecutor,
     F: Future<Output = ()>,
 {
+    let mut output = StdioOutput::unredacted();
+    run_perfuncted_session_with_output(
+        session,
+        executor,
+        overlay,
+        frame_rx,
+        stdin_rx,
+        stop_capture,
+        shutdown,
+        &mut output,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn run_perfuncted_event_loop_with_output<S, E, F, O>(
+    session: &mut S,
+    executor: &E,
+    overlay: &OverlayState,
+    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+    stdin_rx: &mut mpsc::Receiver<String>,
+    shutdown: F,
+    output: &mut O,
+) where
+    S: SessionTransport,
+    E: PerfunctedExecutor,
+    F: Future<Output = ()>,
+    O: RunnerOutput,
+{
+    let stop_capture = AtomicBool::new(false);
+    let _ = run_perfuncted_session_with_output(
+        session,
+        executor,
+        overlay,
+        frame_rx,
+        stdin_rx,
+        &stop_capture,
+        shutdown,
+        output,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_perfuncted_session_with_output<S, E, F, O>(
+    session: &mut S,
+    executor: &E,
+    overlay: &OverlayState,
+    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+    stdin_rx: &mut mpsc::Receiver<String>,
+    stop_capture: &AtomicBool,
+    shutdown: F,
+    output: &mut O,
+) -> Result<()>
+where
+    S: SessionTransport,
+    E: PerfunctedExecutor,
+    F: Future<Output = ()>,
+    O: RunnerOutput,
+{
     tokio::pin!(shutdown);
-    let mut deferred = VecDeque::new();
+    let mut transport_closed = session.closed_watcher();
+    let mut deferred = DeferredEvents::new();
     let mut frame_open = true;
-    let mut stdin_open = true;
+    let mut stdin = StdinState { rx: stdin_rx, open: true, pending: VecDeque::new() };
     let mut result = Ok(());
 
     enum OuterEvent {
         Shutdown,
+        TransportClosed,
         Frame(Option<EncodedVideoFrame>),
         Stdin(Option<String>),
         Session(Option<(ServerEvent, bool)>),
     }
 
-    'session: loop {
+    let exit = 'session: loop {
+        if *transport_closed.borrow() {
+            break 'session PerfunctedLoopExit::TransportClosed;
+        }
+        if let Some(line) = stdin.pending.pop_front() {
+            if handle_stdin_line(session, overlay, line).await {
+                break 'session PerfunctedLoopExit::Quit;
+            }
+            continue;
+        }
         let outer = tokio::select! {
             biased;
             _ = &mut shutdown => OuterEvent::Shutdown,
+            _ = wait_for_closed(&mut transport_closed) => OuterEvent::TransportClosed,
             ev = async {
                 tokio::select! {
                     maybe_frame = frame_rx.recv(), if frame_open => OuterEvent::Frame(maybe_frame),
-                    maybe_line = stdin_rx.recv(), if stdin_open => OuterEvent::Stdin(maybe_line),
+                    maybe_line = stdin.rx.recv(), if stdin.open => OuterEvent::Stdin(maybe_line),
                     ev = next_runner_event(&mut deferred, async || session.next_event().await) => {
                         OuterEvent::Session(ev)
                     }
@@ -627,7 +1042,10 @@ where
         match outer {
             OuterEvent::Shutdown => {
                 info!("Shutting down Skydive session");
-                break;
+                break 'session PerfunctedLoopExit::Shutdown;
+            }
+            OuterEvent::TransportClosed => {
+                break 'session PerfunctedLoopExit::TransportClosed;
             }
             OuterEvent::Frame(maybe_frame) => match maybe_frame {
                 Some(frame) => {
@@ -642,33 +1060,39 @@ where
             OuterEvent::Stdin(maybe_line) => match maybe_line {
                 Some(line) => {
                     if handle_stdin_line(session, overlay, line).await {
-                        break;
+                        break 'session PerfunctedLoopExit::Quit;
                     }
                 }
                 None => {
-                    stdin_open = false;
+                    stdin.open = false;
                 }
             },
             OuterEvent::Session(ev) => {
                 let Some((event, skip_commands)) = ev else {
-                    println!("Session stream closed.");
-                    break;
+                    break 'session PerfunctedLoopExit::StreamClosed;
                 };
+                if *transport_closed.borrow() {
+                    deferred.push_front((event, true));
+                    break 'session PerfunctedLoopExit::TransportClosed;
+                }
                 match event {
                     ServerEvent::ComputerLabelUpdated { title, .. } => {
                         if let Some(t) = title {
-                            println!("[status] {t}");
+                            output.status(&t);
                             overlay.set_status_label(Some(t));
                         }
                     }
                     ServerEvent::ComputerCommands { batch_seq, updates } => {
-                        match run_perfuncted_batch(
+                        match run_perfuncted_batch_with_stdin(
                             executor,
                             updates,
                             skip_commands,
                             &mut deferred,
+                            &mut transport_closed,
+                            &mut stdin,
                             shutdown.as_mut(),
                             async || session.next_event().await,
+                            output,
                         )
                         .await
                         {
@@ -676,30 +1100,38 @@ where
                                 if !results.is_empty()
                                     && let Err(err) = session.send_command_results(batch_seq, results).await
                                 {
-                                    executor.cancel_owned_input().await;
                                     warn!("Failed to send command results: {err}");
-                                    break 'session;
+                                    break 'session PerfunctedLoopExit::SendResultsFailed;
                                 }
                             }
                             PerfunctedBatchOutcome::Interrupted => {
                                 info!("Shutting down Skydive session");
-                                break 'session;
+                                break 'session PerfunctedLoopExit::Shutdown;
+                            }
+                            PerfunctedBatchOutcome::Quit => {
+                                break 'session PerfunctedLoopExit::Quit;
+                            }
+                            PerfunctedBatchOutcome::TransportClosed => {
+                                break 'session PerfunctedLoopExit::TransportClosed;
+                            }
+                            PerfunctedBatchOutcome::TransportClosedWithEvent(ev) => {
+                                break 'session PerfunctedLoopExit::TransportClosedWithEvent(ev);
                             }
                             PerfunctedBatchOutcome::StreamClosed => {
-                                println!("Session stream closed.");
-                                break 'session;
+                                break 'session PerfunctedLoopExit::StreamClosed;
                             }
                             PerfunctedBatchOutcome::SessionClosed { reason, message } => {
-                                println!("[closed {:?}] {:?}", reason, message);
-                                break 'session;
+                                break 'session PerfunctedLoopExit::SessionClosed(Box::new(
+                                    ServerEvent::SessionClosed { reason, message },
+                                ));
                             }
-                            PerfunctedBatchOutcome::DeferredOverflow => {
+                            PerfunctedBatchOutcome::DeferredOverflow(ev) => {
                                 let err = anyhow!(
                                     "Perfuncted deferred event queue overflowed (limit {MAX_PERFUNCTED_DEFERRED_EVENTS} queued events) while a command was pending"
                                 );
                                 error!("{err}");
                                 result = Err(err);
-                                break 'session;
+                                break 'session PerfunctedLoopExit::DeferredOverflow(ev);
                             }
                             PerfunctedBatchOutcome::StreamingOverload => {
                                 let err = anyhow!(
@@ -707,7 +1139,7 @@ where
                                 );
                                 error!("{err}");
                                 result = Err(err);
-                                break 'session;
+                                break 'session PerfunctedLoopExit::StreamingOverload;
                             }
                         }
                     }
@@ -715,15 +1147,14 @@ where
                         if outcome != SafetyOutcome::Allowed {
                             executor.cancel_owned_input().await;
                         }
-                        println!("[safety] {:?}: {:?}", outcome, explanation);
+                        output.safety(outcome, explanation.as_deref());
                     }
                     ServerEvent::Error { code, message } => {
                         executor.cancel_owned_input().await;
-                        eprintln!("[error {:?}] {:?}", code, message);
+                        output.server_error(code.as_deref(), message.as_deref());
                     }
-                    ServerEvent::SessionClosed { reason, message } => {
-                        println!("[closed {:?}] {:?}", reason, message);
-                        break;
+                    ev @ ServerEvent::SessionClosed { .. } => {
+                        break 'session PerfunctedLoopExit::SessionClosed(Box::new(ev));
                     }
                     other => {
                         info!("Event: {:?}", other);
@@ -731,11 +1162,59 @@ where
                 }
             }
         }
-    }
+    };
 
     executor.cancel_owned_input().await;
     stop_capture.store(true, Ordering::Relaxed);
+    // Close the session BEFORE draining teardown diagnostics so `TransceiverPeer::close()`
+    // flushes any diagnostics still staged in WebRTC's driver queue before the drain runs.
     let _ = session.close().await;
+
+    let buffered = deferred.into_iter().map(|(ev, _)| ev);
+    match exit {
+        PerfunctedLoopExit::TransportClosed => {
+            let saw_closed = drain_teardown_diagnostics(session, &transport_closed, buffered, true, output).await;
+            if !saw_closed {
+                output.transport_closed();
+            }
+        }
+        PerfunctedLoopExit::TransportClosedWithEvent(ev) => {
+            let saw_closed = drain_teardown_diagnostics(
+                session,
+                &transport_closed,
+                buffered.chain(std::iter::once(*ev)),
+                true,
+                output,
+            )
+            .await;
+            if !saw_closed {
+                output.transport_closed();
+            }
+        }
+        PerfunctedLoopExit::StreamClosed => {
+            let saw_closed = drain_teardown_diagnostics(session, &transport_closed, buffered, false, output).await;
+            if !saw_closed {
+                output.stream_closed();
+            }
+        }
+        PerfunctedLoopExit::SessionClosed(ev) | PerfunctedLoopExit::DeferredOverflow(ev) => {
+            let _ = drain_teardown_diagnostics(
+                session,
+                &transport_closed,
+                buffered.chain(std::iter::once(*ev)),
+                true,
+                output,
+            )
+            .await;
+        }
+        PerfunctedLoopExit::SendResultsFailed
+        | PerfunctedLoopExit::Shutdown
+        | PerfunctedLoopExit::Quit
+        | PerfunctedLoopExit::StreamingOverload => {
+            let _ = drain_teardown_diagnostics(session, &transport_closed, buffered, true, output).await;
+        }
+    }
+
     result
 }
 
@@ -782,13 +1261,44 @@ fn skipped_command(command_id: String, reason: &str) -> CommandExecutionResult {
     CommandExecutionResult { command_id, ok: false, error: Some(reason.into()), output: None, timing: None }
 }
 
+#[cfg(test)]
 async fn run_perfuncted_batch<E: PerfunctedExecutor>(
     executor: &E,
     updates: Vec<CommandUpdate>,
     skip_commands: bool,
     deferred: &mut DeferredEvents,
+    interrupt: Pin<&mut impl Future>,
+    next_event: impl AsyncFnMut() -> Option<ServerEvent>,
+) -> PerfunctedBatchOutcome {
+    let (_closed_tx, mut transport_closed) = watch::channel(false);
+    let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+    let mut stdin = StdinState { rx: &mut stdin_rx, open: false, pending: VecDeque::new() };
+    let mut output = StdioOutput::unredacted();
+    run_perfuncted_batch_with_stdin(
+        executor,
+        updates,
+        skip_commands,
+        deferred,
+        &mut transport_closed,
+        &mut stdin,
+        interrupt,
+        next_event,
+        &mut output,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_perfuncted_batch_with_stdin<E: PerfunctedExecutor, O: RunnerOutput>(
+    executor: &E,
+    updates: Vec<CommandUpdate>,
+    skip_commands: bool,
+    deferred: &mut DeferredEvents,
+    transport_closed: &mut watch::Receiver<bool>,
+    stdin: &mut StdinState<'_>,
     mut interrupt: Pin<&mut impl Future>,
     mut next_event: impl AsyncFnMut() -> Option<ServerEvent>,
+    output: &mut O,
 ) -> PerfunctedBatchOutcome {
     let mut results = Vec::new();
     let mut skip = (skip_commands || updates.iter().any(|u| u.op == CommandUpdateOp::Cancelled))
@@ -797,6 +1307,10 @@ async fn run_perfuncted_batch<E: PerfunctedExecutor>(
         executor.cancel_owned_input().await;
     }
     for update in updates {
+        if *transport_closed.borrow() {
+            executor.cancel_owned_input().await;
+            return PerfunctedBatchOutcome::TransportClosed;
+        }
         let Some(cmd) = update.command.filter(|_| update.op == CommandUpdateOp::Ready) else { continue };
         if let Some(reason) = skip {
             if stops_input(&cmd.kind) {
@@ -813,23 +1327,50 @@ async fn run_perfuncted_batch<E: PerfunctedExecutor>(
         let mut action_started = false;
         let mut streaming_streak = 0usize;
         loop {
-            // Keep `interrupt` and `next_event()` strictly ahead of `action` both before the
-            // first poll and across every suspension point, so buffered cancellations, stops,
-            // and disconnects always beat input injection. Reset `streaming_streak` whenever
-            // `action` is polled (meaning `next_event()` yielded Pending), and abort with an
-            // explicit overload error if an uninterrupted stream of Begin/Delta updates would
-            // starve command progress or leave held input unreleased.
+            // Keep `interrupt`, `transport_closed`, `stdin`, and `next_event()` strictly ahead of
+            // `action` both before the first poll and across every suspension point, so buffered
+            // cancellations, stops, `/quit`, and disconnects always beat input injection. Reset
+            // `streaming_streak` whenever `action` is polled (meaning `next_event()` yielded
+            // Pending), and abort with an explicit overload error if an uninterrupted stream of
+            // Begin/Delta updates would starve command progress or leave held input unreleased.
             tokio::select! {
                 biased;
                 _ = &mut interrupt => {
                     cancel_action(executor, &cancel, action, action_started).await;
                     return PerfunctedBatchOutcome::Interrupted;
                 }
+                _ = wait_for_closed(transport_closed) => {
+                    cancel_action(executor, &cancel, action, action_started).await;
+                    return PerfunctedBatchOutcome::TransportClosed;
+                }
+                maybe_line = stdin.rx.recv(), if stdin.open => {
+                    match maybe_line {
+                        Some(line) if line == "/quit" || line == "/exit" => {
+                            info!("Exiting Skydive session on {line} during Perfuncted batch execution");
+                            cancel_action(executor, &cancel, action, action_started).await;
+                            return PerfunctedBatchOutcome::Quit;
+                        }
+                        Some(line) => {
+                            if stdin.pending.len() < MAX_PENDING_STDIN {
+                                stdin.pending.push_back(line);
+                            } else {
+                                warn!("Dropping deferred stdin line while Perfuncted batch is busy");
+                            }
+                        }
+                        None => {
+                            stdin.open = false;
+                        }
+                    }
+                }
                 event = next_event() => {
                     let Some(event) = event else {
                         cancel_action(executor, &cancel, action, action_started).await;
                         return PerfunctedBatchOutcome::StreamClosed;
                     };
+                    if *transport_closed.borrow() {
+                        cancel_action(executor, &cancel, action, action_started).await;
+                        return PerfunctedBatchOutcome::TransportClosedWithEvent(Box::new(event));
+                    }
                     if let ServerEvent::SessionClosed { reason, message } = event {
                         cancel_action(executor, &cancel, action, action_started).await;
                         return PerfunctedBatchOutcome::SessionClosed { reason, message };
@@ -844,7 +1385,7 @@ async fn run_perfuncted_batch<E: PerfunctedExecutor>(
                     }
                     if deferred.len() >= MAX_PERFUNCTED_DEFERRED_EVENTS {
                         cancel_action(executor, &cancel, action, action_started).await;
-                        return PerfunctedBatchOutcome::DeferredOverflow;
+                        return PerfunctedBatchOutcome::DeferredOverflow(Box::new(event));
                     }
                     let stop = interrupts_input(&event);
                     deferred.push_back((event, stop));
@@ -860,7 +1401,7 @@ async fn run_perfuncted_batch<E: PerfunctedExecutor>(
                     streaming_streak = 0;
                     action.as_mut().poll(cx)
                 }) => {
-                    println!("[cmd {}] {:?} -> ok={}", update.id, cmd.kind, result.ok);
+                    output.command_result(&update.id, &cmd.kind, result.ok);
                     if !result.ok || stops_input(&cmd.kind) {
                         executor.cancel_owned_input().await;
                         skip = Some("input command skipped after a failure or stop");
@@ -882,12 +1423,60 @@ async fn run_perfuncted_batch<E: PerfunctedExecutor>(
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use opendyv_protocol::{CommandUpdate, parse_dsl_line};
-    use tokio::sync::oneshot;
+    use tokio::sync::{Notify, oneshot};
 
     use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum RecordedDiagnostic {
+        Error(Option<String>, Option<String>),
+        Closed(Option<CloseReason>, Option<String>),
+        TransportClosed,
+        StreamClosed,
+    }
+
+    #[derive(Default)]
+    struct RecordingOutput {
+        diagnostics: Vec<RecordedDiagnostic>,
+        timeline: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl RecordingOutput {
+        fn with_timeline(timeline: Arc<Mutex<Vec<&'static str>>>) -> Self {
+            Self { diagnostics: Vec::new(), timeline }
+        }
+    }
+
+    impl RunnerOutput for RecordingOutput {
+        fn status(&mut self, _title: &str) {}
+
+        fn command_result(&mut self, _command_id: &str, _kind: &CommandKind, _ok: bool) {}
+
+        fn safety(&mut self, _outcome: SafetyOutcome, _explanation: Option<&str>) {}
+
+        fn server_error(&mut self, code: Option<&str>, message: Option<&str>) {
+            self.timeline.lock().unwrap().push("server_error");
+            self.diagnostics.push(RecordedDiagnostic::Error(code.map(Into::into), message.map(Into::into)));
+        }
+
+        fn session_closed(&mut self, reason: Option<CloseReason>, message: Option<&str>) {
+            self.timeline.lock().unwrap().push("session_closed");
+            self.diagnostics.push(RecordedDiagnostic::Closed(reason, message.map(Into::into)));
+        }
+
+        fn transport_closed(&mut self) {
+            self.timeline.lock().unwrap().push("transport_closed");
+            self.diagnostics.push(RecordedDiagnostic::TransportClosed);
+        }
+
+        fn stream_closed(&mut self) {
+            self.timeline.lock().unwrap().push("stream_closed");
+            self.diagnostics.push(RecordedDiagnostic::StreamClosed);
+        }
+    }
 
     struct FakeSession {
         events: mpsc::Receiver<ServerEvent>,
@@ -896,6 +1485,10 @@ mod tests {
         frames_at_result: Mutex<Vec<(Option<u64>, usize)>>,
         pushed_frames: AtomicUsize,
         close_calls: AtomicUsize,
+        fail_send_text: AtomicBool,
+        fail_send_results: AtomicBool,
+        send_results_attempts: AtomicUsize,
+        close_on_next_event: Mutex<Option<watch::Sender<bool>>>,
     }
 
     impl FakeSession {
@@ -909,15 +1502,54 @@ mod tests {
                     frames_at_result: Mutex::new(Vec::new()),
                     pushed_frames: AtomicUsize::new(0),
                     close_calls: AtomicUsize::new(0),
+                    fail_send_text: AtomicBool::new(false),
+                    fail_send_results: AtomicBool::new(false),
+                    send_results_attempts: AtomicUsize::new(0),
+                    close_on_next_event: Mutex::new(None),
                 },
                 closed_tx,
             )
+        }
+
+        fn drain_buffered_diagnostic(&mut self) -> Option<ServerEvent> {
+            while let Ok(ev) = self.events.try_recv() {
+                if matches!(ev, ServerEvent::Error { .. } | ServerEvent::SessionClosed { .. }) {
+                    return Some(ev);
+                }
+            }
+            None
         }
     }
 
     impl SessionTransport for FakeSession {
         async fn next_event(&mut self) -> Option<ServerEvent> {
-            self.events.recv().await
+            loop {
+                if *self.closed_rx.borrow() {
+                    return self.drain_buffered_diagnostic();
+                }
+                tokio::select! {
+                    biased;
+                    changed = self.closed_rx.changed() => {
+                        match changed {
+                            Ok(()) if *self.closed_rx.borrow() => return self.drain_buffered_diagnostic(),
+                            Ok(()) => continue,
+                            Err(_) => return self.events.recv().await,
+                        }
+                    }
+                    ev = self.events.recv() => {
+                        if matches!(ev, Some(ServerEvent::Error { .. }))
+                            && let Some(tx) = self.close_on_next_event.lock().unwrap().take()
+                        {
+                            let _ = tx.send(true);
+                        }
+                        return ev;
+                    }
+                }
+            }
+        }
+
+        fn try_next_disconnect_diagnostic(&mut self) -> Option<ServerEvent> {
+            self.drain_buffered_diagnostic()
         }
 
         fn closed_watcher(&self) -> watch::Receiver<bool> {
@@ -930,6 +1562,9 @@ mod tests {
         }
 
         async fn send_text(&self, _text: String) -> Result<()> {
+            if self.fail_send_text.load(Ordering::SeqCst) {
+                anyhow::bail!("simulated send_text failure");
+            }
             Ok(())
         }
 
@@ -942,6 +1577,10 @@ mod tests {
             batch_seq: Option<u64>,
             results: Vec<CommandExecutionResult>,
         ) -> Result<()> {
+            self.send_results_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_send_results.load(Ordering::SeqCst) {
+                anyhow::bail!("simulated transport send failure");
+            }
             let frames_so_far = self.pushed_frames.load(Ordering::SeqCst);
             self.sent_results.lock().unwrap().push((batch_seq, results));
             self.frames_at_result.lock().unwrap().push((batch_seq, frames_so_far));
@@ -958,13 +1597,66 @@ mod tests {
     struct FakeRunner {
         executed: Mutex<Vec<CommandKind>>,
         release_calls: AtomicUsize,
+        cancel_calls: AtomicUsize,
+        cancelled_commands: AtomicUsize,
+        sleep_started: Arc<Notify>,
+        timeline: Arc<Mutex<Vec<&'static str>>>,
     }
 
     impl CommandRunner for FakeRunner {
         async fn execute(&self, command_id: &str, cmd: &CommandBody) -> CommandExecutionResult {
+            PerfunctedExecutor::execute(self, command_id, cmd).await
+        }
+
+        async fn release_all(&self) -> Result<(), PlatformError> {
+            self.timeline.lock().unwrap().push("release_all");
+            self.release_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl PerfunctedExecutor for FakeRunner {
+        async fn execute(&self, command_id: &str, cmd: &CommandBody) -> CommandExecutionResult {
+            self.execute_cancellable(command_id, cmd, None).await
+        }
+
+        async fn execute_cancellable<'a>(
+            &'a self,
+            command_id: &'a str,
+            cmd: &'a CommandBody,
+            cancel: Option<&'a watch::Receiver<bool>>,
+        ) -> CommandExecutionResult {
             self.executed.lock().unwrap().push(cmd.kind.clone());
             if cmd.kind == CommandKind::Sleep {
-                tokio::time::sleep(Duration::from_millis(cmd.ms.unwrap_or(50))).await;
+                self.sleep_started.notify_one();
+                let sleep = tokio::time::sleep(Duration::from_millis(cmd.ms.unwrap_or(50)));
+                if let Some(cancel) = cancel {
+                    let mut rx = cancel.clone();
+                    tokio::select! {
+                        biased;
+                        _ = async {
+                            if !*rx.borrow() {
+                                while rx.changed().await.is_ok() {
+                                    if *rx.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
+                        } => {
+                            self.cancelled_commands.fetch_add(1, Ordering::SeqCst);
+                            return CommandExecutionResult {
+                                command_id: command_id.to_string(),
+                                ok: false,
+                                error: Some("cancelled".into()),
+                                output: None,
+                                timing: None,
+                            };
+                        }
+                        _ = sleep => {}
+                    }
+                } else {
+                    sleep.await;
+                }
             }
             CommandExecutionResult {
                 command_id: command_id.to_string(),
@@ -975,9 +1667,9 @@ mod tests {
             }
         }
 
-        async fn release_all(&self) -> Result<(), PlatformError> {
-            self.release_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+        async fn cancel_owned_input(&self) {
+            self.timeline.lock().unwrap().push("cancel_owned_input");
+            self.cancel_calls.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1235,7 +1927,12 @@ mod tests {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
             for i in 0..(MAX_PENDING_EVENTS + 2) {
-                let _ = ev_tx.send(ServerEvent::Error { code: Some(format!("noise-{i}")), message: None }).await;
+                let _ = ev_tx
+                    .send(ServerEvent::ComputerLabelUpdated {
+                        label_id: Some(format!("lbl-{i}")),
+                        title: Some(format!("noise-{i}")),
+                    })
+                    .await;
             }
             let _ = ev_tx
                 .send(ServerEvent::ComputerCommands {
@@ -1544,11 +2241,11 @@ mod tests {
             }
         }
 
-        async fn execute_cancellable(
-            &self,
-            command_id: &str,
-            _cmd: &CommandBody,
-            cancellation: Option<&watch::Receiver<bool>>,
+        async fn execute_cancellable<'a>(
+            &'a self,
+            command_id: &'a str,
+            _cmd: &'a CommandBody,
+            cancellation: Option<&'a watch::Receiver<bool>>,
         ) -> CommandExecutionResult {
             self.started.fetch_add(1, Ordering::SeqCst);
             if let Some(tx) = self.on_started.lock().unwrap().take() {
@@ -1579,6 +2276,661 @@ mod tests {
 
         async fn cancel_owned_input(&self) {
             self.cancel_owned_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn default_runner_surfaces_buffered_error_and_close_once_on_transport_closed_while_idle() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+
+        let (mut session, closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let mut output = RecordingOutput::default();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![ready_update("c1", parse_dsl_line("click").unwrap())],
+            })
+            .await
+            .unwrap();
+        ev_tx
+            .send(ServerEvent::Error { code: Some("rate_limit".into()), message: Some("slow down".into()) })
+            .await
+            .unwrap();
+        ev_tx
+            .send(ServerEvent::SessionClosed { reason: Some(CloseReason::Expired), message: Some("expired".into()) })
+            .await
+            .unwrap();
+        // Flip transport_closed BEFORE entering the loop so the transport watcher wins immediately.
+        closed_tx.send(true).unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                std::future::pending(),
+                &mut output,
+            ),
+        )
+        .await
+        .expect("default runner should exit promptly on transport close");
+
+        assert!(runner.executed.lock().unwrap().is_empty(), "queued commands must be skipped after transport close");
+        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            output.diagnostics,
+            vec![
+                RecordedDiagnostic::Error(Some("rate_limit".into()), Some("slow down".into())),
+                RecordedDiagnostic::Closed(Some(CloseReason::Expired), Some("expired".into())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn default_runner_surfaces_buffered_diagnostics_once_during_active_command_disconnect() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+
+        let (mut session, closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let started = Arc::clone(&runner.sleep_started);
+        let overlay = OverlayState::new();
+        let mut output = RecordingOutput::default();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(30),
+                updates: vec![
+                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
+                    ready_update("c2", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        tokio::spawn(async move {
+            started.notified().await;
+            let _ = ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(31),
+                    updates: vec![ready_update("c3", parse_dsl_line("click").unwrap())],
+                })
+                .await;
+            let _ = ev_tx
+                .send(ServerEvent::Error { code: Some("backend_err".into()), message: Some("failed".into()) })
+                .await;
+            let _ = ev_tx
+                .send(ServerEvent::SessionClosed {
+                    reason: Some(CloseReason::ServerClosed),
+                    message: Some("shutting down".into()),
+                })
+                .await;
+            let _ = closed_tx.send(true);
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                std::future::pending(),
+                &mut output,
+            ),
+        )
+        .await
+        .expect("default runner should cancel active command and exit promptly");
+
+        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
+        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+        assert!(session.sent_results.lock().unwrap().is_empty());
+        assert_eq!(
+            output.diagnostics,
+            vec![
+                RecordedDiagnostic::Error(Some("backend_err".into()), Some("failed".into())),
+                RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("shutting down".into())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn default_runner_prints_error_and_transport_closed_when_no_session_closed_buffered() {
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+
+        let (mut session, closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let mut output = RecordingOutput::default();
+
+        ev_tx
+            .send(ServerEvent::Error { code: Some("fatal".into()), message: Some("disconnecting".into()) })
+            .await
+            .unwrap();
+        closed_tx.send(true).unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                std::future::pending(),
+                &mut output,
+            ),
+        )
+        .await
+        .expect("default runner should exit promptly");
+
+        assert_eq!(
+            output.diagnostics,
+            vec![
+                RecordedDiagnostic::Error(Some("fatal".into()), Some("disconnecting".into())),
+                RecordedDiagnostic::TransportClosed,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn perfuncted_runner_surfaces_session_closed_during_active_batch() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let started = Arc::clone(&runner.sleep_started);
+        let overlay = OverlayState::new();
+        let mut output = RecordingOutput::default();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(40),
+                updates: vec![
+                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
+                    ready_update("c2", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        tokio::spawn(async move {
+            started.notified().await;
+            let _ = ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(41),
+                    updates: vec![ready_update("c3", parse_dsl_line("click").unwrap())],
+                })
+                .await;
+            let _ = ev_tx
+                .send(ServerEvent::SessionClosed {
+                    reason: Some(CloseReason::Expired),
+                    message: Some("session expired".into()),
+                })
+                .await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_perfuncted_event_loop_with_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                std::future::pending(),
+                &mut output,
+            ),
+        )
+        .await
+        .expect("Perfuncted runner should cancel active batch and exit promptly on SessionClosed");
+
+        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
+        assert_eq!(runner.cancelled_commands.load(Ordering::SeqCst), 1);
+        assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
+        assert!(session.sent_results.lock().unwrap().is_empty());
+        assert_eq!(
+            output.diagnostics,
+            vec![RecordedDiagnostic::Closed(Some(CloseReason::Expired), Some("session expired".into()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn perfuncted_runner_surfaces_buffered_error_and_close_once_on_transport_closed_during_batch() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+
+        let (mut session, closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let started = Arc::clone(&runner.sleep_started);
+        let overlay = OverlayState::new();
+        let mut output = RecordingOutput::default();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(50),
+                updates: vec![
+                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
+                    ready_update("c2", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        tokio::spawn(async move {
+            started.notified().await;
+            let _ = ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(51),
+                    updates: vec![ready_update("c3", parse_dsl_line("click").unwrap())],
+                })
+                .await;
+            let _ = ev_tx
+                .send(ServerEvent::Error { code: Some("pf_err".into()), message: Some("before drop".into()) })
+                .await;
+            let _ = ev_tx
+                .send(ServerEvent::SessionClosed {
+                    reason: Some(CloseReason::ServerClosed),
+                    message: Some("closing".into()),
+                })
+                .await;
+            let _ = closed_tx.send(true);
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_perfuncted_event_loop_with_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                std::future::pending(),
+                &mut output,
+            ),
+        )
+        .await
+        .expect("Perfuncted runner should cancel active batch and drain diagnostics on disconnect");
+
+        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
+        assert_eq!(runner.cancelled_commands.load(Ordering::SeqCst), 1);
+        assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            output.diagnostics,
+            vec![
+                RecordedDiagnostic::Error(Some("pf_err".into()), Some("before drop".into())),
+                RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("closing".into())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn perfuncted_runner_surfaces_deferred_error_when_send_results_fails() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        session.fail_send_results.store(true, Ordering::SeqCst);
+        let runner = FakeRunner::default();
+        let started = Arc::clone(&runner.sleep_started);
+        let overlay = OverlayState::new();
+        let mut output = RecordingOutput::default();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(60),
+                updates: vec![
+                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
+                    ready_update("c2", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        tokio::spawn(async move {
+            started.notified().await;
+            // Keep closed_tx false so run_perfuncted_batch reaches send_command_results, which
+            // fails while a SessionClosed diagnostic is already queued in the session channel.
+            let _ = ev_tx
+                .send(ServerEvent::Error {
+                    code: Some("deferred_err".into()),
+                    message: Some("sent before drop".into()),
+                })
+                .await;
+            let _ = ev_tx
+                .send(ServerEvent::SessionClosed {
+                    reason: Some(CloseReason::ProtocolError),
+                    message: Some("protocol".into()),
+                })
+                .await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_perfuncted_event_loop_with_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                std::future::pending(),
+                &mut output,
+            ),
+        )
+        .await
+        .expect("Perfuncted runner should drain deferred error on send_command_results failure");
+
+        assert_eq!(session.send_results_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
+        assert_eq!(runner.cancelled_commands.load(Ordering::SeqCst), 1);
+        assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            output.diagnostics,
+            vec![
+                RecordedDiagnostic::Error(Some("deferred_err".into()), Some("sent before drop".into())),
+                RecordedDiagnostic::Closed(Some(CloseReason::ProtocolError), Some("protocol".into())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn default_runner_releases_input_before_printing_raced_disconnect_error() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+
+        let (mut session, closed_tx) = FakeSession::new(ev_rx);
+        // Flip closed_tx right as session.next_event() returns the Error during the active command,
+        // reproducing the multithreaded race where wait_for_closed returned Pending before next_event().
+        *session.close_on_next_event.lock().unwrap() = Some(closed_tx);
+        let timeline = Arc::new(Mutex::new(Vec::new()));
+        let runner = FakeRunner { timeline: Arc::clone(&timeline), ..FakeRunner::default() };
+        let started = Arc::clone(&runner.sleep_started);
+        let overlay = OverlayState::new();
+        let mut output = RecordingOutput::with_timeline(Arc::clone(&timeline));
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(80),
+                updates: vec![
+                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
+                    ready_update("c2", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        tokio::spawn(async move {
+            started.notified().await;
+            let _ = ev_tx
+                .send(ServerEvent::Error { code: Some("raced_err".into()), message: Some("on close".into()) })
+                .await;
+            let _ = ev_tx
+                .send(ServerEvent::SessionClosed {
+                    reason: Some(CloseReason::ServerClosed),
+                    message: Some("bye".into()),
+                })
+                .await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                std::future::pending(),
+                &mut output,
+            ),
+        )
+        .await
+        .expect("default runner should exit promptly when transport closes as next_event returns Error");
+
+        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
+        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*timeline.lock().unwrap(), vec!["release_all", "server_error", "session_closed"]);
+        assert_eq!(
+            output.diagnostics,
+            vec![
+                RecordedDiagnostic::Error(Some("raced_err".into()), Some("on close".into())),
+                RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("bye".into())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn default_runner_drains_queued_diagnostics_on_terminal_command_and_deferred_overflow() {
+        // Case 1: Terminal Stop batch with a buffered SessionClosed already in the session queue.
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let mut output = RecordingOutput::default();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(81),
+                updates: vec![ready_update("c1", CommandBody::empty(CommandKind::Stop))],
+            })
+            .await
+            .unwrap();
+        ev_tx
+            .send(ServerEvent::SessionClosed {
+                reason: Some(CloseReason::ServerClosed),
+                message: Some("stopped".into()),
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                std::future::pending(),
+                &mut output,
+            ),
+        )
+        .await
+        .expect("default runner should exit on Stop");
+
+        assert_eq!(
+            output.diagnostics,
+            vec![RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("stopped".into()))]
+        );
+
+        // Case 2: Deferred command queue overflow with a trailing SessionClosed already queued.
+        let (ev_tx, ev_rx) = mpsc::channel(MAX_PENDING_EVENTS + 8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let started = Arc::clone(&runner.sleep_started);
+        let overlay = OverlayState::new();
+        let mut output = RecordingOutput::default();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(82),
+                updates: vec![ready_update("c1", parse_dsl_line("sleep 5000").unwrap())],
+            })
+            .await
+            .unwrap();
+
+        tokio::spawn(async move {
+            started.notified().await;
+            for i in 0..=MAX_PENDING_EVENTS {
+                let _ = ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(100 + i as u64),
+                        updates: vec![ready_update(&format!("q-{i}"), parse_dsl_line("click").unwrap())],
+                    })
+                    .await;
+            }
+            let _ = ev_tx
+                .send(ServerEvent::SessionClosed {
+                    reason: Some(CloseReason::ProtocolError),
+                    message: Some("overflow close".into()),
+                })
+                .await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                std::future::pending(),
+                &mut output,
+            ),
+        )
+        .await
+        .expect("default runner should exit on deferred command queue overflow");
+
+        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
+        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            output.diagnostics,
+            vec![RecordedDiagnostic::Closed(Some(CloseReason::ProtocolError), Some("overflow close".into()))]
+        );
+    }
+
+    #[test]
+    fn stdio_output_redacts_access_token_in_error_and_close_diagnostics() {
+        let creds = Credentials {
+            access_token: "synthetic-bearer-secret".into(),
+            account_id: None,
+            source: opendyv_auth::AuthSource::EnvVar,
+        };
+        let output = StdioOutput::new(&creds);
+        let err_line = output.format_error(Some("code_synthetic-bearer-secret"), Some("msg synthetic-bearer-secret"));
+        assert!(!err_line.contains("synthetic-bearer-secret"), "{err_line}");
+        assert!(err_line.contains("<redacted>"), "{err_line}");
+
+        let close_line = output.format_closed(Some(CloseReason::ProtocolError), Some("echo synthetic-bearer-secret"));
+        assert!(!close_line.contains("synthetic-bearer-secret"), "{close_line}");
+        assert!(close_line.contains("<redacted>"), "{close_line}");
+    }
+
+    #[tokio::test]
+    async fn default_runner_defers_active_command_error_until_after_release_even_before_watcher_flips() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+
+        let (mut session, closed_tx) = FakeSession::new(ev_rx);
+        let timeline = Arc::new(Mutex::new(Vec::new()));
+        let runner = FakeRunner { timeline: Arc::clone(&timeline), ..FakeRunner::default() };
+        let started = Arc::clone(&runner.sleep_started);
+        let overlay = OverlayState::new();
+        let mut output = RecordingOutput::with_timeline(Arc::clone(&timeline));
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(90),
+                updates: vec![
+                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
+                    ready_update("c2", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        tokio::spawn(async move {
+            started.notified().await;
+            // Deliver Error while transport_closed is still false, then flip transport_closed later.
+            let _ = ev_tx
+                .send(ServerEvent::Error { code: Some("early_err".into()), message: Some("before close".into()) })
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = closed_tx.send(true);
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                std::future::pending(),
+                &mut output,
+            ),
+        )
+        .await
+        .expect("default runner should exit promptly on transport close");
+
+        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
+        assert_eq!(*timeline.lock().unwrap(), vec!["release_all", "server_error", "transport_closed"]);
+        assert_eq!(
+            output.diagnostics,
+            vec![
+                RecordedDiagnostic::Error(Some("early_err".into()), Some("before close".into())),
+                RecordedDiagnostic::TransportClosed,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_prompt_send_failure_drains_queued_diagnostics() {
+        for mark_closed in [false, true] {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (mut session, closed_tx) = FakeSession::new(ev_rx);
+            session.fail_send_text.store(true, Ordering::SeqCst);
+            let mut output = RecordingOutput::default();
+
+            ev_tx
+                .send(ServerEvent::Error { code: Some("quota".into()), message: Some("no credits".into()) })
+                .await
+                .unwrap();
+            ev_tx
+                .send(ServerEvent::SessionClosed { reason: Some(CloseReason::Expired), message: Some("closed".into()) })
+                .await
+                .unwrap();
+            if mark_closed {
+                closed_tx.send(true).unwrap();
+            }
+
+            let stop_capture = AtomicBool::new(false);
+            let err = send_initial_prompt(&mut session, "hello".into(), &stop_capture, &mut output)
+                .await
+                .expect_err("send_initial_prompt should propagate send failure");
+            assert!(stop_capture.load(Ordering::Relaxed), "screen capture must stop on initial prompt failure");
+            assert!(err.to_string().contains("simulated send_text failure"), "{err}");
+            assert_eq!(
+                output.diagnostics,
+                vec![
+                    RecordedDiagnostic::Error(Some("quota".into()), Some("no credits".into())),
+                    RecordedDiagnostic::Closed(Some(CloseReason::Expired), Some("closed".into())),
+                ]
+            );
         }
     }
 
@@ -2101,7 +3453,7 @@ mod tests {
         .await
         .expect("run_perfuncted_batch should exit promptly on 257th event");
 
-        assert!(matches!(outcome, PerfunctedBatchOutcome::DeferredOverflow));
+        assert!(matches!(outcome, PerfunctedBatchOutcome::DeferredOverflow(_)));
         assert_eq!(deferred.len(), MAX_PERFUNCTED_DEFERRED_EVENTS);
         assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c-hold", "c-sleep"]);
         assert!(!runner.held_input.load(Ordering::SeqCst));
@@ -2912,5 +4264,637 @@ mod tests {
             "at least one video frame must be pushed before the final deferred batch finishes replaying"
         );
         assert_eq!(session.pushed_frames.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn perfuncted_runner_skips_queued_commands_and_surfaces_diagnostics_when_transport_closed_idle() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+
+        let (mut session, closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let mut output = RecordingOutput::default();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(70),
+                updates: vec![ready_update("c1", parse_dsl_line("click").unwrap())],
+            })
+            .await
+            .unwrap();
+        ev_tx.send(ServerEvent::Error { code: Some("idle_err".into()), message: Some("reason".into()) }).await.unwrap();
+        closed_tx.send(true).unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_perfuncted_event_loop_with_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                std::future::pending(),
+                &mut output,
+            ),
+        )
+        .await
+        .expect("Perfuncted runner should exit promptly when transport is closed");
+
+        assert!(runner.executed.lock().unwrap().is_empty());
+        assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            output.diagnostics,
+            vec![
+                RecordedDiagnostic::Error(Some("idle_err".into()), Some("reason".into())),
+                RecordedDiagnostic::TransportClosed,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn default_runner_tears_down_and_preserves_all_errors_when_diagnostic_buffer_overflows() {
+        let total_errors = MAX_PENDING_DIAGNOSTICS + 5;
+        let (ev_tx, ev_rx) = mpsc::channel(total_errors + 8);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let started = Arc::clone(&runner.sleep_started);
+        let overlay = OverlayState::new();
+        let mut output = RecordingOutput::default();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(95),
+                updates: vec![
+                    ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
+                    ready_update("c2", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        tokio::spawn(async move {
+            started.notified().await;
+            for i in 0..total_errors {
+                let _ = ev_tx
+                    .send(ServerEvent::Error { code: Some(format!("err-{i}")), message: Some("burst".into()) })
+                    .await;
+            }
+            let _ = ev_tx
+                .send(ServerEvent::SessionClosed {
+                    reason: Some(CloseReason::ServerClosed),
+                    message: Some("end".into()),
+                })
+                .await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                std::future::pending(),
+                &mut output,
+            ),
+        )
+        .await
+        .expect("default runner should tear down cleanly on diagnostic burst");
+
+        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
+        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(output.diagnostics.len(), total_errors + 1);
+        for (i, diag) in output.diagnostics.iter().enumerate().take(total_errors) {
+            assert_eq!(*diag, RecordedDiagnostic::Error(Some(format!("err-{i}")), Some("burst".into())));
+        }
+        assert_eq!(
+            output.diagnostics[total_errors],
+            RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("end".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_racing_disconnect_still_drains_deferred_and_queued_diagnostics_in_both_runners() {
+        // Default runner: Ctrl-C wins while a deferred Error and a queued SessionClosed exist.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, closed_tx) = FakeSession::new(ev_rx);
+            let timeline = Arc::new(Mutex::new(Vec::new()));
+            let runner = FakeRunner { timeline: Arc::clone(&timeline), ..FakeRunner::default() };
+            let started = Arc::clone(&runner.sleep_started);
+            let overlay = OverlayState::new();
+            let mut output = RecordingOutput::with_timeline(Arc::clone(&timeline));
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(96),
+                    updates: vec![ready_update("c1", parse_dsl_line("sleep 5000").unwrap())],
+                })
+                .await
+                .unwrap();
+
+            tokio::spawn(async move {
+                started.notified().await;
+                let _ =
+                    ev_tx.send(ServerEvent::Error { code: Some("race_err".into()), message: Some("m".into()) }).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed {
+                        reason: Some(CloseReason::Expired),
+                        message: Some("gone".into()),
+                    })
+                    .await;
+                let _ = closed_tx.send(true);
+                let _ = shutdown_tx.send(());
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_output(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    async {
+                        let _ = shutdown_rx.await;
+                    },
+                    &mut output,
+                ),
+            )
+            .await
+            .expect("default runner should exit promptly");
+
+            assert_eq!(timeline.lock().unwrap()[0], "release_all");
+            assert_eq!(
+                output.diagnostics,
+                vec![
+                    RecordedDiagnostic::Error(Some("race_err".into()), Some("m".into())),
+                    RecordedDiagnostic::Closed(Some(CloseReason::Expired), Some("gone".into())),
+                ]
+            );
+        }
+
+        // Perfuncted runner: Ctrl-C during an active batch cancels input, skips remaining commands,
+        // and surfaces a staged diagnostic arriving shortly after shutdown while transport is open.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let started = Arc::clone(&runner.sleep_started);
+            let overlay = OverlayState::new();
+            let mut output = RecordingOutput::default();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(97),
+                    updates: vec![
+                        ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
+                        ready_update("c2", parse_dsl_line("click").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            tokio::spawn(async move {
+                started.notified().await;
+                let _ = shutdown_tx.send(());
+                // Simulate a diagnostic staged in WebRTC's driver arriving 5ms after shutdown.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed {
+                        reason: Some(CloseReason::ServerClosed),
+                        message: Some("staged close".into()),
+                    })
+                    .await;
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_perfuncted_event_loop_with_output(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    async {
+                        let _ = shutdown_rx.await;
+                    },
+                    &mut output,
+                ),
+            )
+            .await
+            .expect("Perfuncted runner should exit promptly on active-batch Ctrl-C");
+
+            assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
+            assert_eq!(runner.cancelled_commands.load(Ordering::SeqCst), 1);
+            assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
+            assert_eq!(
+                output.diagnostics,
+                vec![RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("staged close".into()))]
+            );
+        }
+
+        // Perfuncted runner: /quit during an active batch cancels immediately, skips the next
+        // command in the batch, and drains queued diagnostics.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(4);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let started = Arc::clone(&runner.sleep_started);
+            let overlay = OverlayState::new();
+            let mut output = RecordingOutput::default();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(98),
+                    updates: vec![
+                        ready_update("c1", parse_dsl_line("sleep 5000").unwrap()),
+                        ready_update("c2", parse_dsl_line("click").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            tokio::spawn(async move {
+                started.notified().await;
+                let _ = stdin_tx.send("/quit".into()).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = ev_tx
+                    .send(ServerEvent::Error { code: Some("quit_err".into()), message: Some("on quit".into()) })
+                    .await;
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_perfuncted_event_loop_with_output(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    std::future::pending(),
+                    &mut output,
+                ),
+            )
+            .await
+            .expect("Perfuncted runner should cancel active batch promptly on /quit");
+
+            assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
+            assert_eq!(runner.cancelled_commands.load(Ordering::SeqCst), 1);
+            assert!(runner.cancel_calls.load(Ordering::SeqCst) >= 1);
+            assert_eq!(
+                output.diagnostics,
+                vec![RecordedDiagnostic::Error(Some("quit_err".into()), Some("on quit".into()))]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_transport_teardown_drain_respects_total_deadline_under_error_flood() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let transport_closed = session.closed_watcher();
+        let mut output = RecordingOutput::default();
+
+        let producer = tokio::spawn(async move {
+            let mut n = 0usize;
+            while ev_tx.send(ServerEvent::Error { code: Some(format!("flood-{n}")), message: None }).await.is_ok() {
+                n += 1;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            drain_teardown_diagnostics(&mut session, &transport_closed, std::iter::empty(), true, &mut output),
+        )
+        .await
+        .expect("open-transport teardown drain must finish within its deadline under continuous flood");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        producer.abort();
+    }
+
+    #[tokio::test]
+    async fn runners_close_session_before_draining_teardown_diagnostics() {
+        struct CloseStagingSession {
+            events: mpsc::Receiver<ServerEvent>,
+            closed_tx: watch::Sender<bool>,
+            closed_rx: watch::Receiver<bool>,
+            staged_on_close: Mutex<VecDeque<ServerEvent>>,
+            released_on_close: Mutex<VecDeque<ServerEvent>>,
+            fail_send_text: bool,
+            stop_capture: Arc<AtomicBool>,
+            timeline: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl CloseStagingSession {
+            fn new(
+                events: mpsc::Receiver<ServerEvent>,
+                staged: ServerEvent,
+                fail_send_text: bool,
+                stop_capture: Arc<AtomicBool>,
+                timeline: Arc<Mutex<Vec<&'static str>>>,
+            ) -> Self {
+                let (closed_tx, closed_rx) = watch::channel(false);
+                Self {
+                    events,
+                    closed_tx,
+                    closed_rx,
+                    staged_on_close: Mutex::new(VecDeque::from([staged])),
+                    released_on_close: Mutex::new(VecDeque::new()),
+                    fail_send_text,
+                    stop_capture,
+                    timeline,
+                }
+            }
+        }
+
+        impl SessionTransport for CloseStagingSession {
+            async fn next_event(&mut self) -> Option<ServerEvent> {
+                if let Some(ev) = self.released_on_close.lock().unwrap().pop_front() {
+                    return Some(ev);
+                }
+                if *self.closed_rx.borrow() {
+                    return None;
+                }
+                self.events.recv().await
+            }
+
+            fn try_next_disconnect_diagnostic(&mut self) -> Option<ServerEvent> {
+                self.released_on_close.lock().unwrap().pop_front()
+            }
+
+            fn closed_watcher(&self) -> watch::Receiver<bool> {
+                self.closed_rx.clone()
+            }
+
+            async fn push_video_frame(&self, _frame: EncodedVideoFrame) -> Result<()> {
+                Ok(())
+            }
+
+            async fn send_text(&self, _text: String) -> Result<()> {
+                if self.fail_send_text {
+                    anyhow::bail!("simulated send_text failure");
+                }
+                Ok(())
+            }
+
+            async fn send_event(&self, _ev: &ClientEvent) -> Result<()> {
+                Ok(())
+            }
+
+            async fn send_command_results(
+                &self,
+                _batch_seq: Option<u64>,
+                _results: Vec<CommandExecutionResult>,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn close(&self) -> Result<()> {
+                assert!(
+                    self.stop_capture.load(Ordering::Relaxed),
+                    "screen capture must already be stopped before session.close()"
+                );
+                self.timeline.lock().unwrap().push("session_close");
+                let mut staged = self.staged_on_close.lock().unwrap();
+                let mut released = self.released_on_close.lock().unwrap();
+                while let Some(ev) = staged.pop_front() {
+                    released.push_back(ev);
+                }
+                let _ = self.closed_tx.send(true);
+                Ok(())
+            }
+        }
+
+        // Default runner: release_all -> stop_capture -> session.close() -> drain close-staged diagnostic.
+        {
+            let (_ev_tx, ev_rx) = mpsc::channel(4);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let stop_capture = Arc::new(AtomicBool::new(false));
+            let timeline = Arc::new(Mutex::new(Vec::new()));
+            let mut session = CloseStagingSession::new(
+                ev_rx,
+                ServerEvent::SessionClosed {
+                    reason: Some(CloseReason::ServerClosed),
+                    message: Some("default-staged".into()),
+                },
+                false,
+                Arc::clone(&stop_capture),
+                Arc::clone(&timeline),
+            );
+            let runner = FakeRunner { timeline: Arc::clone(&timeline), ..FakeRunner::default() };
+            let overlay = OverlayState::new();
+            let mut output = RecordingOutput::with_timeline(Arc::clone(&timeline));
+
+            run_event_loop_with_stop_and_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                &stop_capture,
+                std::future::ready(()),
+                &mut output,
+            )
+            .await;
+
+            assert!(stop_capture.load(Ordering::Relaxed));
+            assert_eq!(*timeline.lock().unwrap(), vec!["release_all", "session_close", "session_closed"]);
+            assert_eq!(
+                output.diagnostics,
+                vec![RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("default-staged".into()))]
+            );
+        }
+
+        // Perfuncted runner: cancel_owned_input -> stop_capture -> session.close() -> drain close-staged diagnostic.
+        {
+            let (_ev_tx, ev_rx) = mpsc::channel(4);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let stop_capture = Arc::new(AtomicBool::new(false));
+            let timeline = Arc::new(Mutex::new(Vec::new()));
+            let mut session = CloseStagingSession::new(
+                ev_rx,
+                ServerEvent::SessionClosed {
+                    reason: Some(CloseReason::ServerClosed),
+                    message: Some("perfuncted-staged".into()),
+                },
+                false,
+                Arc::clone(&stop_capture),
+                Arc::clone(&timeline),
+            );
+            let runner = FakeRunner { timeline: Arc::clone(&timeline), ..FakeRunner::default() };
+            let overlay = OverlayState::new();
+            let mut output = RecordingOutput::with_timeline(Arc::clone(&timeline));
+
+            run_perfuncted_session_with_output(
+                &mut session,
+                &runner,
+                &overlay,
+                &mut frame_rx,
+                &mut stdin_rx,
+                &stop_capture,
+                std::future::ready(()),
+                &mut output,
+            )
+            .await
+            .unwrap();
+
+            assert!(stop_capture.load(Ordering::Relaxed));
+            assert_eq!(*timeline.lock().unwrap(), vec!["cancel_owned_input", "session_close", "session_closed"]);
+            assert_eq!(
+                output.diagnostics,
+                vec![RecordedDiagnostic::Closed(Some(CloseReason::ServerClosed), Some("perfuncted-staged".into()))]
+            );
+        }
+
+        // Initial prompt failure: stop_capture -> session.close() -> drain close-staged diagnostic.
+        {
+            let (_ev_tx, ev_rx) = mpsc::channel(4);
+            let stop_capture = Arc::new(AtomicBool::new(false));
+            let timeline = Arc::new(Mutex::new(Vec::new()));
+            let mut session = CloseStagingSession::new(
+                ev_rx,
+                ServerEvent::Error { code: Some("prompt_staged".into()), message: Some("from-close".into()) },
+                true,
+                Arc::clone(&stop_capture),
+                Arc::clone(&timeline),
+            );
+            let mut output = RecordingOutput::with_timeline(Arc::clone(&timeline));
+
+            let err = send_initial_prompt(&mut session, "hello".into(), &stop_capture, &mut output).await.unwrap_err();
+            assert!(stop_capture.load(Ordering::Relaxed));
+            assert!(err.to_string().contains("simulated send_text failure"));
+            assert_eq!(*timeline.lock().unwrap(), vec!["session_close", "server_error"]);
+            assert_eq!(
+                output.diagnostics,
+                vec![RecordedDiagnostic::Error(Some("prompt_staged".into()), Some("from-close".into()))]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn teardown_drain_respects_deadline_across_slow_buffered_output() {
+        struct SlowOutput {
+            emitted: usize,
+            delay: Duration,
+        }
+
+        impl RunnerOutput for SlowOutput {
+            fn status(&mut self, _title: &str) {}
+            fn command_result(&mut self, _command_id: &str, _kind: &CommandKind, _ok: bool) {}
+            fn safety(&mut self, _outcome: SafetyOutcome, _explanation: Option<&str>) {}
+            fn server_error(&mut self, _code: Option<&str>, _message: Option<&str>) {
+                std::thread::sleep(self.delay);
+                self.emitted += 1;
+            }
+            fn session_closed(&mut self, _reason: Option<CloseReason>, _message: Option<&str>) {
+                self.emitted += 1;
+            }
+            fn transport_closed(&mut self) {}
+            fn stream_closed(&mut self) {}
+        }
+
+        let (_ev_tx, ev_rx) = mpsc::channel(4);
+        let (mut session, closed_tx) = FakeSession::new(ev_rx);
+        closed_tx.send(true).unwrap();
+        let transport_closed = session.closed_watcher();
+        let buffered: Vec<ServerEvent> =
+            (0..20).map(|i| ServerEvent::Error { code: Some(format!("slow-{i}")), message: None }).collect();
+        let mut output = SlowOutput { emitted: 0, delay: Duration::from_millis(25) };
+
+        let started = std::time::Instant::now();
+        drain_teardown_diagnostics(&mut session, &transport_closed, buffered.into_iter(), true, &mut output).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "slow buffered output exceeded teardown deadline: {:?}",
+            started.elapsed()
+        );
+        assert!(output.emitted > 0 && output.emitted < 20, "expected bounded partial emit, got {}", output.emitted);
+    }
+
+    #[tokio::test]
+    async fn teardown_drain_respects_deadline_when_transport_closed_flips_mid_drain() {
+        struct StallingAfterCloseSession {
+            closed_tx: watch::Sender<bool>,
+            closed_rx: watch::Receiver<bool>,
+            sent_first: bool,
+        }
+
+        impl SessionTransport for StallingAfterCloseSession {
+            async fn next_event(&mut self) -> Option<ServerEvent> {
+                if !self.sent_first {
+                    self.sent_first = true;
+                    let _ = self.closed_tx.send(true);
+                    return Some(ServerEvent::Error { code: Some("first".into()), message: Some("m".into()) });
+                }
+                // Simulate a transport where `transport_closed` flipped to true but the inbound
+                // sender still has not closed yet; teardown must still respect its 75ms budget.
+                std::future::pending().await
+            }
+
+            fn try_next_disconnect_diagnostic(&mut self) -> Option<ServerEvent> {
+                None
+            }
+
+            fn closed_watcher(&self) -> watch::Receiver<bool> {
+                self.closed_rx.clone()
+            }
+
+            async fn push_video_frame(&self, _frame: EncodedVideoFrame) -> Result<()> {
+                Ok(())
+            }
+
+            async fn send_text(&self, _text: String) -> Result<()> {
+                Ok(())
+            }
+
+            async fn send_event(&self, _ev: &ClientEvent) -> Result<()> {
+                Ok(())
+            }
+
+            async fn send_command_results(
+                &self,
+                _batch_seq: Option<u64>,
+                _results: Vec<CommandExecutionResult>,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let mut session = StallingAfterCloseSession { closed_tx, closed_rx: closed_rx.clone(), sent_first: false };
+        let mut output = RecordingOutput::default();
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            drain_teardown_diagnostics(&mut session, &closed_rx, std::iter::empty(), true, &mut output),
+        )
+        .await
+        .expect("teardown drain must remain bounded even if transport_closed flips mid-drain");
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(output.diagnostics, vec![RecordedDiagnostic::Error(Some("first".into()), Some("m".into()))]);
     }
 }

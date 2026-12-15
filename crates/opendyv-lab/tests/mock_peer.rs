@@ -232,6 +232,34 @@ async fn server_error_before_session_created_fails_the_connect() {
 }
 
 #[tokio::test]
+async fn server_error_then_disconnect_during_startup_preserves_error() {
+    let peer = MockPeer::with_open_script(vec![
+        PeerAction::error("synthetic_denied", &format!("quota exhausted for {TOKEN}")),
+        PeerAction::Disconnect,
+    ]);
+    let lab = Lab::start(peer).await;
+
+    let err = tokio::time::timeout(WAIT, lab.connect())
+        .await
+        .expect("connect hung on startup error followed by disconnect")
+        .err()
+        .expect("connect should fail on startup server error");
+    match err {
+        TransceiverError::InvalidAnswer(message) => {
+            assert!(message.contains("synthetic_denied"), "{message}");
+            assert!(message.contains("quota exhausted for <redacted>"), "{message}");
+            assert!(!message.contains(TOKEN), "startup error leaked bearer token: {message}");
+        }
+        other => panic!("expected InvalidAnswer carrying startup error, got {other:?}"),
+    }
+    lab.peer
+        .wait_until(WAIT, |o| o.channel_closed && o.connection_state == Some(RTCPeerConnectionState::Closed))
+        .await
+        .expect("peer should be closed after startup error and disconnect");
+    lab.shutdown().await;
+}
+
+#[tokio::test]
 async fn server_error_mid_session_reaches_the_event_stream() {
     let lab = Lab::start(MockPeer::new()).await;
     let mut session = lab.connect().await.unwrap();
@@ -321,11 +349,14 @@ async fn peer_disconnect_signals_eof_even_with_buffered_non_terminal_events() {
     let lab = Lab::start(MockPeer::new()).await;
     let mut session = lab.connect().await.unwrap();
 
-    // Queue non-terminal events before disconnecting without calling next_event().
+    // Queue non-diagnostic, non-terminal events before disconnecting without calling next_event().
     lab.peer
         .act(vec![
-            PeerAction::error("buffered_1", "before disconnect"),
-            PeerAction::error("buffered_2", "before disconnect"),
+            PeerAction::Event(ServerEvent::ComputerLabelUpdated {
+                label_id: Some("lbl-1".into()),
+                title: Some("working".into()),
+            }),
+            PeerAction::commands(1, vec![update(CommandUpdateOp::Ready, "cmd-1", Some(move_to(10.0, 20.0)), None)]),
             PeerAction::Disconnect,
         ])
         .await
@@ -340,6 +371,96 @@ async fn peer_disconnect_signals_eof_even_with_buffered_non_terminal_events() {
 
     let ended = tokio::time::timeout(WAIT, session.next_event()).await;
     assert!(matches!(ended, Ok(None)), "buffered events delayed disconnect EOF: {ended:?}");
+    let _ = session.close().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_disconnect_preserves_buffered_error_diagnostic_once_then_reaches_eof() {
+    let lab = Lab::start(MockPeer::new()).await;
+    let mut session = lab.connect().await.unwrap();
+
+    lab.peer
+        .act(vec![
+            PeerAction::Event(ServerEvent::ComputerLabelUpdated {
+                label_id: Some("lbl-1".into()),
+                title: Some("before error".into()),
+            }),
+            PeerAction::error("synthetic_disconnect_err", "upstream failed"),
+            PeerAction::commands(2, vec![update(CommandUpdateOp::Ready, "cmd-2", Some(move_to(20.0, 30.0)), None)]),
+            PeerAction::Disconnect,
+        ])
+        .await
+        .unwrap();
+    lab.peer
+        .wait_until(WAIT, |o| o.channel_closed && o.connection_state == Some(RTCPeerConnectionState::Closed))
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, session.wait_for_transport_closed())
+        .await
+        .expect("transport closed signal did not fire");
+
+    match next_event(&mut session).await {
+        ServerEvent::Error { code, message } => {
+            assert_eq!(code.as_deref(), Some("synthetic_disconnect_err"));
+            assert_eq!(message.as_deref(), Some("upstream failed"));
+        }
+        other => panic!("expected buffered error diagnostic, got {other:?}"),
+    }
+    let ended = tokio::time::timeout(WAIT, session.next_event()).await;
+    assert!(matches!(ended, Ok(None)), "event stream did not reach EOF after draining error: {ended:?}");
+    let _ = session.close().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_disconnect_preserves_buffered_error_and_session_closed_once_then_reaches_eof() {
+    let lab = Lab::start(MockPeer::new()).await;
+    let mut session = lab.connect().await.unwrap();
+
+    lab.peer
+        .act(vec![
+            PeerAction::Event(ServerEvent::ComputerLabelUpdated {
+                label_id: Some("lbl-1".into()),
+                title: Some("before diagnostics".into()),
+            }),
+            PeerAction::error("synthetic_before_close", &format!("details {TOKEN}")),
+            PeerAction::commands(3, vec![update(CommandUpdateOp::Ready, "cmd-3", Some(move_to(30.0, 40.0)), None)]),
+            PeerAction::session_closed(CloseReason::Expired, &format!("session timed out {TOKEN}")),
+            PeerAction::Event(ServerEvent::ComputerLabelUpdated {
+                label_id: Some("lbl-2".into()),
+                title: Some("trailing".into()),
+            }),
+            PeerAction::Disconnect,
+        ])
+        .await
+        .unwrap();
+    lab.peer
+        .wait_until(WAIT, |o| o.channel_closed && o.connection_state == Some(RTCPeerConnectionState::Closed))
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, session.wait_for_transport_closed())
+        .await
+        .expect("transport closed signal did not fire");
+
+    match next_event(&mut session).await {
+        ServerEvent::Error { code, message } => {
+            assert_eq!(code.as_deref(), Some("synthetic_before_close"));
+            assert_eq!(message.as_deref(), Some("details <redacted>"));
+        }
+        other => panic!("expected buffered error diagnostic first, got {other:?}"),
+    }
+    match next_event(&mut session).await {
+        ServerEvent::SessionClosed { reason, message } => {
+            assert_eq!(reason, Some(CloseReason::Expired));
+            assert_eq!(message.as_deref(), Some("session timed out <redacted>"));
+        }
+        other => panic!("expected buffered session.closed diagnostic second, got {other:?}"),
+    }
+    let ended = tokio::time::timeout(WAIT, session.next_event()).await;
+    assert!(matches!(ended, Ok(None)), "event stream did not reach EOF after draining diagnostics: {ended:?}");
+    let ended_again = tokio::time::timeout(WAIT, session.next_event()).await;
+    assert!(matches!(ended_again, Ok(None)), "subsequent next_event must stay at EOF: {ended_again:?}");
     let _ = session.close().await;
     lab.shutdown().await;
 }

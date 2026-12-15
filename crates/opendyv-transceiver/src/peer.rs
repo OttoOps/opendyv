@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -30,13 +31,15 @@ use webrtc::peer_connection::{
 };
 use webrtc::rtp_transceiver::RtpSender;
 
-use opendyv_protocol::{ClientEvent, DATACHANNEL_ID, DATACHANNEL_LABEL, ServerEvent, VIDEO_TRACK_ID};
+use opendyv_protocol::{ClientEvent, DATACHANNEL_ID, DATACHANNEL_LABEL, ProtocolError, ServerEvent, VIDEO_TRACK_ID};
 
 use crate::TransceiverError;
 
 const VIDEO_PAYLOAD_TYPE: u8 = 102;
 const AUDIO_PAYLOAD_TYPE: u8 = 111;
 const DC_TASK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const DC_CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const MAX_OVERFLOW_DIAGNOSTICS: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
@@ -263,6 +266,45 @@ struct MediaSender {
     payload_type: AtomicU8,
 }
 
+#[derive(Default)]
+pub(crate) struct OverflowDiagnostics {
+    queue: VecDeque<ServerEvent>,
+    omitted_errors: usize,
+}
+
+impl OverflowDiagnostics {
+    pub(crate) fn push(&mut self, event: ServerEvent) {
+        if !is_disconnect_diagnostic(&event) {
+            return;
+        }
+        if self.queue.len() < MAX_OVERFLOW_DIAGNOSTICS {
+            self.queue.push_back(event);
+        } else if matches!(event, ServerEvent::SessionClosed { .. }) {
+            if let Some(pos) = self.queue.iter().position(|e| !matches!(e, ServerEvent::SessionClosed { .. })) {
+                self.queue.remove(pos);
+                self.omitted_errors = self.omitted_errors.saturating_add(1);
+                self.queue.push_back(event);
+            }
+        } else {
+            self.omitted_errors = self.omitted_errors.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<ServerEvent> {
+        if let Some(ev) = self.queue.pop_front() {
+            return Some(ev);
+        }
+        if self.omitted_errors > 0 {
+            let omitted = std::mem::take(&mut self.omitted_errors);
+            return Some(ServerEvent::Error {
+                code: Some("diagnostics_truncated".into()),
+                message: Some(format!("omitted {omitted} additional server error(s) during disconnect")),
+            });
+        }
+        None
+    }
+}
+
 pub struct TransceiverPeer {
     pc: Arc<dyn PeerConnection>,
     dc: Arc<dyn DataChannel>,
@@ -270,6 +312,8 @@ pub struct TransceiverPeer {
     audio: Option<MediaSender>,
     lifecycle: Arc<watch::Sender<PeerLifecycle>>,
     disconnected: Arc<watch::Sender<bool>>,
+    pending_event: Arc<StdMutex<Option<ServerEvent>>>,
+    overflow_diagnostics: Arc<StdMutex<OverflowDiagnostics>>,
     #[cfg(test)]
     send_blocked: Arc<watch::Sender<bool>>,
     gathering: Arc<watch::Sender<RTCIceGatheringState>>,
@@ -420,6 +464,8 @@ impl TransceiverPeer {
         };
 
         let (tx, rx) = mpsc::channel(256);
+        let pending_event = Arc::new(StdMutex::new(None));
+        let overflow_diagnostics = Arc::new(StdMutex::new(OverflowDiagnostics::default()));
         #[cfg(test)]
         let send_blocked = Arc::new(watch::Sender::new(false));
         let dc_task = spawn_data_channel_task(
@@ -427,6 +473,8 @@ impl TransceiverPeer {
             Arc::clone(&lifecycle),
             Arc::clone(&disconnected),
             tx,
+            Arc::clone(&pending_event),
+            Arc::clone(&overflow_diagnostics),
             #[cfg(test)]
             Arc::clone(&send_blocked),
         );
@@ -438,6 +486,8 @@ impl TransceiverPeer {
             audio,
             lifecycle,
             disconnected,
+            pending_event,
+            overflow_diagnostics,
             #[cfg(test)]
             send_blocked,
             gathering,
@@ -459,6 +509,14 @@ impl TransceiverPeer {
 
     pub(crate) fn closed_error(&self) -> TransceiverError {
         self.lifecycle.borrow().open_wait_error().unwrap_or(TransceiverError::DataChannelClosed)
+    }
+
+    pub(crate) fn pending_event(&self) -> Arc<StdMutex<Option<ServerEvent>>> {
+        Arc::clone(&self.pending_event)
+    }
+
+    pub(crate) fn overflow_diagnostics(&self) -> Arc<StdMutex<OverflowDiagnostics>> {
+        Arc::clone(&self.overflow_diagnostics)
     }
 
     /// Creates a local SDP offer and waits for ICE gathering (up to `gather_timeout`).
@@ -600,11 +658,8 @@ impl TransceiverPeer {
     pub async fn close(&self) -> Result<(), TransceiverError> {
         self.lifecycle.send_if_modified(PeerLifecycle::mark_closed);
         mark_disconnected(&self.disconnected);
-        let _ = self.dc.close().await;
-        let pc_res = self.pc.close().await;
-        if pc_res.is_ok() {
-            self.pc_closed.store(true, Ordering::Release);
-        }
+        // Stop `dc_task` BEFORE closing `dc`/`pc` so its bounded diagnostic drain can read
+        // any diagnostics still staged in WebRTC's driver queue before the driver shuts down.
         let mut guard = self.dc_task.lock().await;
         if let Some(handle) = guard.as_mut() {
             if tokio::time::timeout(DC_TASK_STOP_TIMEOUT, handle).await.is_err() {
@@ -615,6 +670,12 @@ impl TransceiverPeer {
             } else {
                 *guard = None;
             }
+        }
+        drop(guard);
+        let _ = self.dc.close().await;
+        let pc_res = self.pc.close().await;
+        if pc_res.is_ok() {
+            self.pc_closed.store(true, Ordering::Release);
         }
         pc_res?;
         Ok(())
@@ -685,11 +746,71 @@ async fn setup_media_and_channel(
     Ok((video, audio, dc))
 }
 
+pub(crate) fn is_disconnect_diagnostic(event: &ServerEvent) -> bool {
+    matches!(event, ServerEvent::Error { .. } | ServerEvent::SessionClosed { .. })
+}
+
+fn push_overflow_diagnostic(overflow: &StdMutex<OverflowDiagnostics>, event: ServerEvent) {
+    overflow.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+}
+
+async fn wait_for_dc_closing_or_closed(dc: &Arc<dyn DataChannel>) {
+    loop {
+        if matches!(dc.ready_state().await, Ok(RTCDataChannelState::Closing | RTCDataChannelState::Closed) | Err(_)) {
+            return;
+        }
+        tokio::time::sleep(DC_CLOSE_POLL_INTERVAL).await;
+    }
+}
+
+fn sanitize_wire_parse_error(err: &ProtocolError) -> String {
+    match err {
+        ProtocolError::EventTooLarge { size } => format!("event exceeds maximum 64 KiB wire limit ({size} bytes)"),
+        ProtocolError::OfferTooLarge { size } => format!("offer payload exceeds 10 MiB limit ({size} bytes)"),
+        ProtocolError::InvalidJson(json_err) => format!(
+            "invalid JSON payload ({:?} at line {}, column {})",
+            json_err.classify(),
+            json_err.line(),
+            json_err.column()
+        ),
+        ProtocolError::InvalidCommand(_) => "invalid Skydive command payload".into(),
+    }
+}
+
+async fn drain_ready_dc_diagnostics(
+    dc: &Arc<dyn DataChannel>,
+    overflow: &StdMutex<OverflowDiagnostics>,
+    locally_closed: bool,
+) {
+    // Allow brief asynchronous wakeups so webrtc's driver can flush retained DataChannel events
+    // into `dc.poll()` after consuming earlier slots, while keeping teardown strictly bounded.
+    let deadline = Instant::now() + Duration::from_millis(75);
+    let idle_wait = Duration::from_millis(if locally_closed { 10 } else { 15 });
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let wait = idle_wait.min(remaining);
+        match tokio::time::timeout(wait, dc.poll()).await {
+            Ok(Some(DataChannelEvent::OnMessage(msg))) => {
+                if let Ok(ev) = ServerEvent::parse_wire(&msg.data) {
+                    push_overflow_diagnostic(overflow, ev);
+                }
+            }
+            Ok(Some(DataChannelEvent::OnClose)) | Ok(None) | Err(_) => break,
+            Ok(Some(_)) => continue,
+        }
+    }
+}
+
 fn spawn_data_channel_task(
     dc: Arc<dyn DataChannel>,
     lifecycle: Arc<watch::Sender<PeerLifecycle>>,
     disconnected: Arc<watch::Sender<bool>>,
     tx: mpsc::Sender<ServerEvent>,
+    pending_event: Arc<StdMutex<Option<ServerEvent>>>,
+    overflow_diagnostics: Arc<StdMutex<OverflowDiagnostics>>,
     #[cfg(test)] send_blocked: Arc<watch::Sender<bool>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -697,14 +818,21 @@ fn spawn_data_channel_task(
         let mut tx = Some(tx);
         'poll: loop {
             if lifecycle_rx.borrow().locally_closed {
+                drain_ready_dc_diagnostics(&dc, &overflow_diagnostics, true).await;
                 break;
             }
             let event = tokio::select! {
                 biased;
                 event = dc.poll() => event,
-                _ = lifecycle_rx.wait_for(|s| s.is_terminated()) => break,
+                _ = lifecycle_rx.wait_for(|s| s.is_terminated()) => {
+                    None
+                }
             };
             let Some(event) = event else {
+                if lifecycle_rx.borrow().is_terminated() {
+                    let locally_closed = lifecycle_rx.borrow().locally_closed;
+                    drain_ready_dc_diagnostics(&dc, &overflow_diagnostics, locally_closed).await;
+                }
                 break;
             };
             match event {
@@ -724,24 +852,56 @@ fn spawn_data_channel_task(
                                 }
                                 Err(mpsc::error::TrySendError::Full(ev)) => {
                                     // Preserve every accepted DataChannel message in arrival order
-                                    // before OnClose; interrupt backpressured forwarding on local
-                                    // close() or terminal peer/ICE failure/close.
+                                    // before OnClose (keeping webrtc's bounded SCTP backpressure);
+                                    // stage the in-flight event in `pending_event` so non-blocking
+                                    // teardown can observe it, announce DataChannel-only closure via
+                                    // `disconnected` while waiting for capacity, and preserve
+                                    // in-flight/driver-staged diagnostics on terminal failure.
+                                    *pending_event.lock().unwrap_or_else(|e| e.into_inner()) = Some(ev);
                                     #[cfg(test)]
                                     send_blocked.send_replace(true);
-                                    let sent = tokio::select! {
-                                        biased;
-                                        res = sender.send(ev) => Some(res),
-                                        _ = lifecycle_rx.wait_for(|s| s.is_terminated()) => None,
+                                    let mut dc_close_announced = *disconnected.borrow();
+                                    let permit = loop {
+                                        tokio::select! {
+                                            biased;
+                                            res = sender.reserve() => break Some(res),
+                                            _ = lifecycle_rx.wait_for(|s| s.is_terminated()) => break None,
+                                            _ = wait_for_dc_closing_or_closed(&dc), if !dc_close_announced => {
+                                                mark_disconnected(&disconnected);
+                                                dc_close_announced = true;
+                                            }
+                                        }
                                     };
                                     #[cfg(test)]
                                     send_blocked.send_replace(false);
-                                    match sent {
-                                        Some(Ok(())) => {}
+                                    match permit {
+                                        Some(Ok(permit)) => {
+                                            // Publish into `tx` before releasing `pending_event` so
+                                            // non-blocking teardown never sees both empty in transit.
+                                            let mut guard = pending_event.lock().unwrap_or_else(|e| e.into_inner());
+                                            if let Some(ev) = guard.take() {
+                                                permit.send(ev);
+                                            }
+                                        }
                                         Some(Err(_)) => {
+                                            let _ = pending_event.lock().unwrap_or_else(|e| e.into_inner()).take();
                                             debug!("Inbound event receiver dropped");
                                             receiver_dropped = true;
                                         }
-                                        None => break 'poll,
+                                        None => {
+                                            // Move into `overflow_diagnostics` before releasing
+                                            // `pending_event` so teardown cannot miss the handoff.
+                                            {
+                                                let mut guard = pending_event.lock().unwrap_or_else(|e| e.into_inner());
+                                                if let Some(ev) = guard.take() {
+                                                    push_overflow_diagnostic(&overflow_diagnostics, ev);
+                                                }
+                                            }
+                                            let locally_closed = lifecycle_rx.borrow().locally_closed;
+                                            drain_ready_dc_diagnostics(&dc, &overflow_diagnostics, locally_closed)
+                                                .await;
+                                            break 'poll;
+                                        }
                                     }
                                 }
                             }
@@ -751,7 +911,7 @@ fn spawn_data_channel_task(
                         }
                     }
                     Err(err) => {
-                        warn!("Rejected inbound Skydive event: {err}");
+                        warn!("Rejected inbound Skydive event: {}", sanitize_wire_parse_error(&err));
                     }
                 },
                 DataChannelEvent::OnClosing => {
@@ -1168,7 +1328,16 @@ a=end-of-candidates\r\n";
         }
         remote_dc.send_text(r#"{"type":"session.closed","reason":"server_closed","message":"done"}"#).await.unwrap();
         wait_until_send_blocked(&client, &events).await;
+        let mut closed_rx = client.closed_watcher();
+        assert!(!*closed_rx.borrow());
         remote_dc.close().await.unwrap();
+
+        // DataChannel-only closure must be published via closed_watcher() promptly even while
+        // the inbound queue is full and OnClose has not been polled yet.
+        tokio::time::timeout(Duration::from_secs(2), closed_rx.wait_for(|closed| *closed))
+            .await
+            .expect("closed_watcher did not fire on DataChannel-only close under backpressure")
+            .unwrap();
 
         // wait_for_data_channel_open must not return Ok(()) from cached Open once dc is closed,
         // even while the inbound queue is still full and OnClose has not been polled yet.
@@ -1232,11 +1401,25 @@ a=end-of-candidates\r\n";
         for fail_ice in [false, true] {
             let (client, events, remote_pc, remote_dc) = connect_loopback_pair().await;
 
-            let payload = r#"{"type":"error","code":"synthetic_burst","message":"fill"}"#;
-            for _ in 0..270 {
-                remote_dc.send_text(payload).await.unwrap();
+            // Fill all 256 mpsc slots with non-diagnostic events, put an Error in slot #257
+            // (held in-flight by dc_task on sender.reserve()), then send >256 more filler events
+            // plus a trailing SessionClosed so the WebRTC driver queue itself fills and retains
+            // the trailing SessionClosed until dc.poll() wakes it.
+            let filler = r#"{"type":"computer.label.updated","label_id":"l","title":"fill"}"#;
+            for _ in 0..256 {
+                remote_dc.send_text(filler).await.unwrap();
             }
+            remote_dc.send_text(r#"{"type":"error","code":"in_flight_err","message":"preserved"}"#).await.unwrap();
+            for _ in 0..260 {
+                remote_dc.send_text(filler).await.unwrap();
+            }
+            remote_dc
+                .send_text(r#"{"type":"session.closed","reason":"server_closed","message":"done"}"#)
+                .await
+                .unwrap();
             wait_until_send_blocked(&client, &events).await;
+            // Give loopback SCTP a brief moment to deliver the post-257 burst to the client driver.
+            tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(!events.is_closed());
 
             if fail_ice {
@@ -1246,7 +1429,8 @@ a=end-of-candidates\r\n";
             }
 
             // dc_task must exit and drop its sender promptly while the queue remains full and
-            // before close() or any recv() drain.
+            // before close() or any recv() drain, while preserving both the in-flight Error and
+            // the driver-staged trailing SessionClosed.
             tokio::time::timeout(Duration::from_secs(2), async {
                 while !events.is_closed() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1257,8 +1441,125 @@ a=end-of-candidates\r\n";
                 panic!("inbound sender stayed alive on terminal failure under backpressure (fail_ice={fail_ice})")
             });
 
+            let overflow = client.overflow_diagnostics();
+            let mut stashed = Vec::new();
+            while let Some(ev) = overflow.lock().unwrap().pop_front() {
+                stashed.push(ev);
+            }
+            assert!(
+                stashed.iter().any(|ev| matches!(
+                    ev,
+                    ServerEvent::Error { code: Some(code), message: Some(msg) }
+                        if code == "in_flight_err" && msg == "preserved"
+                )),
+                "in-flight Error diagnostic was dropped on terminal failure (fail_ice={fail_ice}): {stashed:?}"
+            );
+            assert!(
+                stashed.iter().any(|ev| matches!(
+                    ev,
+                    ServerEvent::SessionClosed { reason: Some(opendyv_protocol::CloseReason::ServerClosed), message: Some(msg) }
+                        if msg == "done"
+                )),
+                "driver-staged SessionClosed diagnostic was dropped on terminal failure (fail_ice={fail_ice}): {stashed:?}"
+            );
+
             client.close().await.unwrap();
             let _ = remote_pc.close().await;
         }
+    }
+
+    #[test]
+    fn overflow_diagnostics_reports_truncation_instead_of_silently_dropping_errors() {
+        let mut overflow = OverflowDiagnostics::default();
+        for i in 0..(MAX_OVERFLOW_DIAGNOSTICS + 3) {
+            overflow.push(ServerEvent::Error { code: Some(format!("e{i}")), message: None });
+        }
+        overflow.push(ServerEvent::SessionClosed {
+            reason: Some(opendyv_protocol::CloseReason::Expired),
+            message: Some("done".into()),
+        });
+        let mut drained = Vec::new();
+        while let Some(ev) = overflow.pop_front() {
+            drained.push(ev);
+        }
+        assert!(
+            drained.iter().any(|ev| matches!(
+                ev,
+                ServerEvent::SessionClosed { reason: Some(opendyv_protocol::CloseReason::Expired), .. }
+            )),
+            "SessionClosed must be preserved when overflow is full"
+        );
+        assert!(
+            drained.iter().any(|ev| matches!(
+                ev,
+                ServerEvent::Error { code: Some(code), message: Some(msg) }
+                    if code == "diagnostics_truncated" && msg.contains("4")
+            )),
+            "expected explicit truncation notice for 4 omitted errors, got tail {:?}",
+            drained.last()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_close_under_full_driver_backpressure_preserves_staged_session_closed() {
+        let (client, events, remote_pc, remote_dc) = connect_loopback_pair().await;
+
+        // Fill all 256 app mpsc slots, stage an Error in slot #257 (held in `pending_event`),
+        // fill WebRTC's 256-slot DataChannel queue, and send a trailing SessionClosed staged
+        // in WebRTC's driver queue before calling local `client.close()`.
+        let filler = r#"{"type":"computer.label.updated","label_id":"l","title":"fill"}"#;
+        for _ in 0..256 {
+            remote_dc.send_text(filler).await.unwrap();
+        }
+        remote_dc.send_text(r#"{"type":"error","code":"local_close_err","message":"in-flight"}"#).await.unwrap();
+        for _ in 0..260 {
+            remote_dc.send_text(filler).await.unwrap();
+        }
+        remote_dc
+            .send_text(r#"{"type":"session.closed","reason":"server_closed","message":"staged-in-driver"}"#)
+            .await
+            .unwrap();
+        wait_until_send_blocked(&client, &events).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        tokio::time::timeout(Duration::from_secs(2), client.close())
+            .await
+            .expect("local close should finish promptly under full driver backpressure")
+            .unwrap();
+        assert!(events.is_closed(), "local close must stop dc_task and close inbound sender");
+
+        let overflow = client.overflow_diagnostics();
+        let mut stashed = Vec::new();
+        while let Some(ev) = overflow.lock().unwrap().pop_front() {
+            stashed.push(ev);
+        }
+        assert!(
+            stashed.iter().any(|ev| matches!(
+                ev,
+                ServerEvent::Error { code: Some(code), message: Some(msg) }
+                    if code == "local_close_err" && msg == "in-flight"
+            )),
+            "in-flight Error was lost on local close: {stashed:?}"
+        );
+        assert!(
+            stashed.iter().any(|ev| matches!(
+                ev,
+                ServerEvent::SessionClosed { reason: Some(opendyv_protocol::CloseReason::ServerClosed), message: Some(msg) }
+                    if msg == "staged-in-driver"
+            )),
+            "WebRTC driver-staged SessionClosed was lost on local close: {stashed:?}"
+        );
+
+        let _ = remote_pc.close().await;
+    }
+
+    #[test]
+    fn sanitize_wire_parse_error_omits_untrusted_payload_values() {
+        let token = "synthetic-secret-token";
+        let payload = format!(r#"{{"type":"session.closed","reason":"{token}"}}"#);
+        let err = ServerEvent::parse_wire(payload.as_bytes()).unwrap_err();
+        let sanitized = sanitize_wire_parse_error(&err);
+        assert!(!sanitized.contains(token), "sanitized error leaked payload token: {sanitized}");
+        assert!(sanitized.contains("invalid JSON payload"), "{sanitized}");
     }
 }
