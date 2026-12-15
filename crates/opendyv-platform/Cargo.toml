@@ -28,6 +28,3 @@ serde_json.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 x11rb.workspace = true
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }

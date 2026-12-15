@@ -1126,21 +1126,25 @@ mod tests {
         assert!(pf.input().is_empty(), "{:?}", pf.input());
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn x11_check_times_out_while_the_layout_query_is_stalled() {
         let mut pf = FakePf::new("stalled");
+        pf.backend.modern.set(true).unwrap();
         let (release, stalled) = std::sync::mpsc::channel::<()>();
         let stalled = std::sync::Mutex::new(stalled);
         pf.backend.x11_layout = Arc::new(move |_, _, _| {
-            let _ = stalled.lock().unwrap().recv();
+            let _ = stalled.lock().unwrap().recv_timeout(X11_LAYOUT_TIMEOUT * 5);
             Ok(dual_head())
         });
         let selected = monitor(11, "HDMI-1", 800, 1024, 768);
-        let Err(err) = pf.run(&selected, POINTER_GESTURES[2]).await else {
+        let started = Instant::now();
+        let result = pf.run(&selected, POINTER_GESTURES[2]).await;
+        drop(release);
+        let Err(err) = result else {
             panic!("click ran without a completed X11 check");
         };
-        drop(release);
-        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(err.to_string().contains("X11 output check timed out"), "{err}");
+        assert!(started.elapsed() < X11_LAYOUT_TIMEOUT * 2, "{:?}", started.elapsed());
         assert!(pf.input().is_empty(), "{:?}", pf.input());
     }
 
