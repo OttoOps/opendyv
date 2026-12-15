@@ -8,12 +8,38 @@ use opendyv_platform::{
     DisplayServer, InputBackendKind, OverlayDrawable, detect_display_server, detect_input_backend,
     overlay::{OverlayStyle, normalized},
 };
-use opendyv_protocol::CommandPoint;
+use opendyv_protocol::{CommandPoint, MAX_EVENT_BYTES};
 
 use crate::runner::RunOptions;
 use session::Session;
 
 const MAX_PREVIEW_LABEL_BYTES: usize = 1024;
+const PROMPT_ID: &str = "launcher_prompt";
+
+struct PromptBuffer<'a>(&'a mut String);
+
+impl egui::TextBuffer for PromptBuffer<'_> {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        self.0
+    }
+
+    fn insert_text(&mut self, text: &str, index: egui::text::CharIndex) -> usize {
+        let remaining = MAX_EVENT_BYTES.saturating_sub(self.0.len());
+        self.0.insert_text(&text[..text.floor_char_boundary(remaining)], index)
+    }
+
+    fn delete_char_range(&mut self, range: std::ops::Range<egui::text::CharIndex>) {
+        self.0.delete_char_range(range);
+    }
+
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<PromptBuffer<'static>>()
+    }
+}
 
 struct OpenDyvGui {
     icon: egui::TextureHandle,
@@ -130,9 +156,9 @@ impl OpenDyvGui {
         });
         ui.horizontal(|ui| {
             let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.prompt)
+                egui::TextEdit::singleline(&mut PromptBuffer(&mut self.prompt))
+                    .id(egui::Id::unique(PROMPT_ID))
                     .hint_text("Ask Skydive about your desktop…")
-                    .char_limit(opendyv_protocol::MAX_EVENT_BYTES)
                     .desired_width(ui.available_width() - 64.0),
             );
             let send = ui.add_enabled(self.ready() && !self.prompt.trim().is_empty(), egui::Button::new("Send"));
@@ -286,10 +312,78 @@ pub fn launch_gui(session_options: RunOptions) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Color32, Rect, Shape, Stroke, epaint::color::ColorMode, pos2, vec2};
+    use clap::Parser;
+    use egui::{Color32, Event, Key, Modifiers, Rect, Shape, Stroke, epaint::color::ColorMode, pos2, vec2};
     use opendyv_platform::OverlayState;
     use opendyv_protocol::{CommandBody, CommandKind};
     use serde_json::json;
+
+    fn launcher() -> (egui::Context, OpenDyvGui) {
+        let crate::Commands::Gui(args) =
+            crate::Cli::try_parse_from(["opendyv", "gui", "--dry-run", "--no-video", "--no-audio"]).unwrap().command
+        else {
+            unreachable!()
+        };
+        let ctx = egui::Context::default();
+        let icon = ctx.load_texture("icon", egui::ColorImage::filled([1, 1], Color32::WHITE), Default::default());
+        let app = OpenDyvGui::new(icon, args.into(), &ctx);
+        (ctx, app)
+    }
+
+    fn input(ctx: &egui::Context, app: &mut OpenDyvGui, events: Vec<Event>) {
+        let input = egui::RawInput { events, ..Default::default() };
+        ctx.run_ui(input, |ui| app.controls(ui)).textures_delta.clear();
+        assert!(!app.session.active());
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn paste_edits_only_the_focused_prompt_at_the_caret_or_selection() {
+        let (ctx, mut app) = launcher();
+        input(&ctx, &mut app, vec![Event::Paste("ignored".into())]);
+        assert!(app.prompt.is_empty());
+        let id = egui::Id::unique(PROMPT_ID);
+        ctx.memory_mut(|m| m.request_focus(id));
+        input(&ctx, &mut app, vec![Event::Text("a!".into()), key(Key::ArrowLeft, Modifiers::NONE)]);
+        input(&ctx, &mut app, vec![Event::Paste("é\n界".into())]);
+        assert_eq!(app.prompt, "aé 界!");
+        input(&ctx, &mut app, vec![key(Key::ArrowLeft, Modifiers::SHIFT), Event::Paste("🌐".into())]);
+        assert_eq!(app.prompt, "aé 🌐!");
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn pasted_command_waits_for_enter() {
+        let (ctx, mut app) = launcher();
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(PROMPT_ID)));
+        input(&ctx, &mut app, vec![Event::Paste("/clear\n".into())]);
+        assert_eq!(app.prompt, "/clear ");
+        input(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert!(app.prompt.is_empty());
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn paste_respects_utf8_byte_limit_and_preserves_the_suffix() {
+        let (ctx, mut app) = launcher();
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(PROMPT_ID)));
+        input(&ctx, &mut app, vec![Event::Text("!".into()), key(Key::ArrowLeft, Modifiers::NONE)]);
+        let prefix = "a".repeat(MAX_EVENT_BYTES - 4);
+        input(&ctx, &mut app, vec![Event::Paste(format!("{prefix}é界"))]);
+        assert_eq!(app.prompt.len(), MAX_EVENT_BYTES - 1);
+        assert!(app.prompt.ends_with("é!"));
+        input(&ctx, &mut app, vec![Event::Paste("xy".into())]);
+        assert_eq!(app.prompt.len(), MAX_EVENT_BYTES);
+        assert!(app.prompt.ends_with("éx!"));
+        assert!(app.error.is_none());
+        input(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(app.error.as_deref(), Some("Prompt exceeds the session message limit"));
+        assert_eq!(app.prompt.len(), MAX_EVENT_BYTES);
+    }
 
     fn render(state: &OverlayState) -> Vec<Shape> {
         let bounds = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 200.0));
