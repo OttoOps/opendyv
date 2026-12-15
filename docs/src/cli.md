@@ -84,28 +84,55 @@ DataChannel.
 - `--no-ice-servers`: use no ICE servers (host candidates only, including
   loopback) for offline local runs. Conflicts with `--ice-server`.
 
-Interactive stdin while a session is active and no confirmation is waiting:
+While a session is active and no confirmation is waiting, `opendyv` reads stdin
+line by line:
 
 - `/clear`: clear active overlay annotations.
 - `/quit` or `/exit`: end the session cleanly.
-- Any other non-blank line is sent to Skydive as a prompt.
+- Any other non-blank line: send it to Skydive as a prompt. `opendyv` ignores
+  blank lines, discards lines longer than 64 KiB in the Unix and Windows stdin
+  readers, and logs an error without sending if the serialized DataChannel
+  event exceeds 64 KiB.
+
+While a command is running, `/quit` and `/exit` request cancellation of the
+running command as soon as `opendyv` receives the line, give it up to 250 ms to
+settle, and start tearing down the session. `opendyv` defers up to 16 other
+lines it receives while executing commands and drops any further lines beyond
+16. Once the current command batch finishes, `opendyv` handles those deferred
+lines as ordinary input if the session continues.
 
 When Skydive asks you to confirm an action, `opendyv` prints
-`[confirm #<code>] "<prompt>" -> reply [y <code> / n]`, with a new random code
-each time, and reads your next lines as the reply. Type `y` and that code to
-approve, or `n` to deny; `/quit` or `/exit` ends the session. Lines typed
-before the prompt appeared cannot approve it: `opendyv` discards the ones
-waiting to be read, except `/quit` and `/exit`. Lines it set aside while an
-earlier command ran are handled as ordinary input once the commands finish.
-When stdin is not a terminal, or has closed, confirmations are denied. With `--dry-run` they are approved without a
-prompt, because no input is injected.
+`[confirm #<code>] "<prompt>" -> reply [y <code> / n]:`, with a new random code
+each time, and waits for a reply on stdin. Reply `y <code>` or `yes <code>` to
+approve, or `n`, `no`, `n <code>`, `no <code>`, or a blank line to deny; both
+the reply word and the code are case-insensitive. Before committing an
+approval, `opendyv` drains ready server events, so a cancellation, safety
+denial, or terminal session event still prevents approval even after a matching
+reply. Enter `/quit` or `/exit` to end the session. Any other line re-prompts
+until you enter a valid reply.
 
-When Skydive cancels a command that has not started, `opendyv` drops it,
-except a cancelled `confirm`, which counts as a refused confirmation, so the
-commands it guards do not run. When Skydive cancels the running command, `opendyv` interrupts it where it can (long
-typing and scrolling run in small chunks) and then tries to release the keys
-and buttons it holds; a failed release is logged. A `stop` or `hangup` that
-was not itself cancelled still runs.
+Before printing a confirmation prompt, `opendyv` drains and discards lines
+waiting in its stdin queue. After printing and flushing the prompt, it records
+the time and discards any arriving line whose reader timestamp is earlier than
+that time. `/quit` and `/exit` are the exception in both cases and still end
+the session. `opendyv` keeps lines it already deferred while executing an
+earlier command and handles them as ordinary input once the current command
+batch finishes, if the session continues.
+
+With `--dry-run`, `opendyv` approves confirmations without prompting because it
+injects no input, even when stdin is not a terminal or has closed. A cancelled
+confirmation, a safety denial, or a queued `stop` or `hangup` still cancels the
+confirmation in `--dry-run`. Without `--dry-run`, `opendyv` denies
+confirmations when the executor returns an error releasing held inputs before
+prompting, when stdin is not a terminal, or when stdin reaches EOF without a
+valid reply.
+
+When Skydive cancels a command that has not started, `opendyv` drops it, except
+a cancelled `confirm`, which counts as a refused confirmation, so the commands
+it guards do not run. When Skydive cancels the running command, `opendyv`
+interrupts it where it can, tries to release the keys and buttons it holds, and
+logs any release error the executor returns. A `stop` or `hangup` that was not
+itself cancelled still runs.
 
 A server error ends the session, and `opendyv run` exits non-zero.
 
