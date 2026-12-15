@@ -1,18 +1,25 @@
+# All crates share `workspace.package.version`, so they form one version
+# group: a `feat` in any crate bumps the minor version of the whole
+# workspace. Every crate reads its current version from the shared `vX.Y.Z`
+# tags, but only `opendyv-app` creates the tag, and its root CHANGELOG.md
+# collects the commits of every crate.
+
 [workspace]
 git_only = true
+git_tag_name = "v{{ version }}"
 git_tag_enable = false
 git_release_enable = false
 release_always = false
 semver_check = false
 features_always_increment_minor = true
-pr_labels = ["release"]
-version_group = "opendyv"
 changelog_update = false
+pr_name = "chore: release v{{ version }}"
+pr_labels = ["release"]
 
 [[package]]
 name = "opendyv-app"
+version_group = "opendyv"
 git_tag_enable = true
-git_tag_name = "v{{ version }}"
 changelog_update = true
 changelog_path = "CHANGELOG.md"
 changelog_include = [
@@ -21,3 +28,19 @@ changelog_include = [
   "opendyv-transceiver",
   "opendyv-platform",
 ]
+
+[[package]]
+name = "opendyv-protocol"
+version_group = "opendyv"
+
+[[package]]
+name = "opendyv-auth"
+version_group = "opendyv"
+
+[[package]]
+name = "opendyv-transceiver"
+version_group = "opendyv"
+
+[[package]]
+name = "opendyv-platform"
+version_group = "opendyv"
