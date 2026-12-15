@@ -39,13 +39,15 @@ Start an interactive login flow via the Codex CLI:
 opendyv auth login
 ```
 
-## Probing backend endpoints
+## Checking your Skydive access
 
-`opendyv probe` queries both Skydive backend endpoints using your resolved
-credentials:
+`opendyv probe` uses your resolved credentials against both Skydive backend
+endpoints:
 
-- `GET <base>/tbo/primary`
-- `GET <base>/wham/usage`
+- `GET <base>/tbo/primary`: the signaling URL and default model assigned to
+  your account. `opendyv run` uses the same endpoint for
+  [engine discovery](cli.md#engine-discovery).
+- `GET <base>/wham/usage`: your plan, rate-limit status, and credits.
 
 By default `<base>` is `https://chatgpt.com/backend-api`. Override it with
 `--backend-url <URL>` or `OPENDYV_BACKEND_URL` (for example, when pointing at
@@ -57,3 +59,9 @@ opendyv probe --backend-url http://127.0.0.1:9000/backend-api
 
 Plain `http://` is accepted only for loopback hosts (`127.0.0.0/8`, `::1`, and
 `localhost`); see [Security model](security.md).
+
+A 401 means the token is invalid or expired: run `opendyv auth login` or
+`codex login`, or update `OPENDYV_ACCESS_TOKEN`. A 403 means the account or
+workspace lacks Skydive access, or `OPENDYV_ACCOUNT_ID` names the wrong account.
+A 429 means you have reached a rate limit or usage quota. See
+[Troubleshooting](troubleshooting.md#backend-401-403-and-429).

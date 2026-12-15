@@ -10,6 +10,7 @@
 - [Platform support](platforms.md)
 - [Perfuncted input backend](perfuncted.md)
 - [Security model](security.md)
+- [Troubleshooting](troubleshooting.md)
 
 # Testing and labs
 

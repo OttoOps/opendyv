@@ -22,11 +22,24 @@ With `--peer`, the mock peer:
 - prints frame, keyframe, and size counts as they change, and prints a summary
   on Ctrl-C.
 
-Point `opendyv run` at the signaling URL printed by `opendyv-mock`:
+`opendyv-mock` prints its backend base URL and signaling URL when it starts.
+Point `opendyv run` at the signaling URL:
 
 ```sh
 OPENDYV_ACCESS_TOKEN=synthetic cargo run -- run \
   --signaling-url <URL> \
+  --no-ice-servers \
+  --dry-run
+```
+
+Or let `opendyv run` find the signaling URL through
+[engine discovery](cli.md#engine-discovery): the mock's default `tbo/primary`
+response points at its own signaling endpoint, with the model
+`synthetic-model`.
+
+```sh
+OPENDYV_ACCESS_TOKEN=synthetic cargo run -- run \
+  --backend-url http://127.0.0.1:<PORT>/backend-api \
   --no-ice-servers \
   --dry-run
 ```
@@ -51,7 +64,7 @@ tests.
 | `--port <PORT>` | `0` | Port to bind on `127.0.0.1` (`0` picks a free port) |
 | `--peer` | off | Answer offers with a live loopback WebRTC peer (conflicts with `--answer-sdp`) |
 | `--answer-sdp <FILE>` | built-in canned SDP | SDP file returned as the answer to every `POST /realtime/sd` offer |
-| `--tbo-json <FILE>` | built-in default | JSON payload served from `GET /backend-api/tbo/primary` |
+| `--tbo-json <FILE>` | points at the mock's own signaling endpoint | JSON payload served from `GET /backend-api/tbo/primary` |
 | `--usage-json <FILE>` | built-in default | JSON payload served from `GET /backend-api/wham/usage` |
 | `--session-id <ID>` | built-in default | Session ID returned in every signaling answer |
 
