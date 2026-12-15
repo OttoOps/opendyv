@@ -72,10 +72,12 @@ hotkeys. X11 supports Perfuncted 2.3.0 and verifies relative destinations in X11
 root pixels. Perfuncted 2.3.1 adds middle- and right-button drags and in-place
 clicks. X11 scrolling and in-place clicks require a single unscaled output
 and a pointer inside that output. Coordinate-based input uses an unscaled
-selected display. Before each X11 pointer command, OpenDyv reads the RandR
-layout again and rejects the command, with no input sent, if the selected
-output is gone, has a different output ID or name, or has moved, been resized
-or rescaled.
+selected display. Before each X11 pointer dispatch to `pf`, OpenDyv reads the
+RandR layout and the output's active CRTC again. It stops before that dispatch
+if the selected output is gone, has a different output ID or name, has moved,
+been resized or rescaled, or no longer scans out the selected rectangle. A
+two-axis scroll dispatches each axis separately, so a layout change between
+them can leave the first axis applied.
 
 Wayland requires Perfuncted 2.3.1 or later in the 2.x series and a compositor
 with the wlroots virtual pointer and virtual keyboard protocols. This path is

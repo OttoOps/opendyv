@@ -923,6 +923,9 @@ mod xcap_backend {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use linux::{X11InputSnapshot, x11_input_snapshot};
+
+#[cfg(target_os = "linux")]
 mod linux {
     use std::time::{Duration, Instant};
 
@@ -939,7 +942,7 @@ mod linux {
 
     use super::{CaptureBackend, CaptureTarget, CapturedFrame, OpenedBackend, resolve_capture_target};
     use crate::display::x11::{
-        DeadlineStream, SharedDeadline, connect_x11_with_deadline, list_x11_displays_on_connection,
+        DeadlineStream, SharedDeadline, connect_x11_to, connect_x11_with_deadline, list_x11_displays_on_connection,
     };
     use crate::display::{DISCOVERY_TIMEOUT, DisplayDiscovery, DisplayInfo, has_nonempty_env};
     use crate::{DisplayServer, PlatformError};
@@ -1193,6 +1196,29 @@ mod linux {
             root_height,
         )?;
         Ok((rect, matched))
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct X11InputSnapshot {
+        pub(crate) layout: DisplayDiscovery,
+        pub(crate) crtc: Option<(i32, i32, u32, u32)>,
+    }
+
+    pub(crate) fn x11_input_snapshot(
+        display: &str,
+        output: u32,
+        deadline: Instant,
+    ) -> Result<X11InputSnapshot, PlatformError> {
+        let (conn, screen_num, _) = connect_x11_to(Some(display), deadline)?;
+        let root = conn.setup().roots.get(screen_num).ok_or(PlatformError::NoDisplay)?.root;
+        let timestamps = query_randr_timestamps(&conn, root)?;
+        let layout = list_x11_displays_on_connection(&conn, screen_num)?;
+        let crtc = if layout.displays.iter().any(|display| display.id == output) {
+            query_output_crtc_rect(&conn, output, timestamps.config_timestamp)?
+        } else {
+            None
+        };
+        Ok(X11InputSnapshot { layout, crtc })
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

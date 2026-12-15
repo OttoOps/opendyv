@@ -12,8 +12,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, OnceCell};
 
+use crate::capture::X11InputSnapshot;
 use crate::input::{CommandCancellation, wait_for_command_cancellation};
-use crate::{DisplayDiscovery, DisplayInfo, DisplayServer, PlatformError};
+use crate::{DisplayInfo, DisplayServer, PlatformError};
 
 mod script;
 use script::Script;
@@ -25,7 +26,7 @@ const MAX_TEXT_BYTES: usize = 4096;
 const MAX_SCROLL_CLICKS: u32 = 120;
 const X11_LAYOUT_TIMEOUT: Duration = Duration::from_secs(2);
 
-type X11Layout = Arc<dyn Fn(String) -> Result<DisplayDiscovery, PlatformError> + Send + Sync>;
+type X11Layout = Arc<dyn Fn(String, u32) -> Result<X11InputSnapshot, PlatformError> + Send + Sync>;
 
 pub(crate) struct Perfuncted {
     executable: PathBuf,
@@ -90,8 +91,8 @@ impl Perfuncted {
             modern: OnceCell::new(),
             selected_output: std::sync::OnceLock::new(),
             script: Mutex::new(None),
-            x11_layout: Arc::new(|display| {
-                crate::display::x11::list_x11_displays_on(&display, Instant::now() + X11_LAYOUT_TIMEOUT)
+            x11_layout: Arc::new(|display, output| {
+                crate::capture::x11_input_snapshot(&display, output, Instant::now() + X11_LAYOUT_TIMEOUT)
             }),
             uinput: c"/dev/uinput",
         })
@@ -293,7 +294,6 @@ impl Perfuncted {
                 call.coordinates("--dx", "--dy", dx, dy);
                 self.run(call, false, cancellation).await?;
             } else {
-                self.verify_x11_output(display, cancellation).await?;
                 self.move_relative(display, cmd, cancellation).await?;
             }
         } else {
@@ -303,9 +303,6 @@ impl Perfuncted {
             let uses_current_pointer = matches!(cmd.kind, CommandKind::Scroll)
                 || (cmd.kind == CommandKind::Click && cmd.x.is_none() && cmd.y.is_none());
             for invocation in invocations {
-                if !wayland && pointer {
-                    self.verify_x11_output(display, cancellation).await?;
-                }
                 if !wayland && uses_current_pointer {
                     let scoped = self.scoped_display(display, "x11", cancellation).await?;
                     let cursor = self.run(Invocation::new(&["cursor", "--json"]), true, cancellation).await?;
@@ -314,6 +311,9 @@ impl Perfuncted {
                     if !(left..=right).contains(&x) || !(top..=bottom).contains(&y) {
                         return Err(input_error("X11 pointer is outside the selected display"));
                     }
+                }
+                if !wayland && pointer {
+                    self.verify_x11_output(display, cancellation).await?;
                 }
                 match (held.as_mut().filter(|script| !script.held.is_empty()), invocation.args[0].as_str()) {
                     (Some(script), "key") => {
@@ -382,15 +382,17 @@ impl Perfuncted {
         };
         let display = display.to_str().ok_or_else(|| input_error("X11 DISPLAY is not valid UTF-8"))?.to_owned();
         let layout = Arc::clone(&self.x11_layout);
-        let query = tokio::task::spawn_blocking(move || layout(display));
-        let discovery = tokio::select! {
+        let output = selected.id;
+        let query = tokio::task::spawn_blocking(move || layout(display, output));
+        let snapshot = tokio::select! {
             biased;
             _ = wait_for_command_cancellation(cancellation) => return Err(input_error("pf command cancelled")),
+            _ = tokio::signal::ctrl_c() => return Err(input_error("pf command interrupted")),
             result = query => result.map_err(|_| input_error("X11 output check did not complete"))?,
         };
-        let discovery =
-            discovery.map_err(|err| input_error(format!("could not verify the selected X11 output: {err}")))?;
-        live_x11_output(&discovery, selected)
+        let snapshot =
+            snapshot.map_err(|err| input_error(format!("could not verify the selected X11 output: {err}")))?;
+        live_x11_output(&snapshot, selected)
     }
 
     async fn move_relative(
@@ -410,6 +412,7 @@ impl Perfuncted {
         if !(left..=right).contains(&x) || !(top..=bottom).contains(&y) {
             return Err(input_error("relative pointer destination is outside the selected display"));
         }
+        self.verify_x11_output(display, cancellation).await?;
         let mut call = Invocation::new(&["move"]);
         call.coordinates("--x", "--y", x, y);
         self.run(call, false, cancellation).await?;
@@ -521,7 +524,8 @@ fn scoped_output(reply: &[u8], selected: &DisplayInfo, backend: &str) -> Result<
     Ok(output)
 }
 
-fn live_x11_output(layout: &DisplayDiscovery, selected: &DisplayInfo) -> Result<(), PlatformError> {
+fn live_x11_output(snapshot: &X11InputSnapshot, selected: &DisplayInfo) -> Result<(), PlatformError> {
+    let layout = &snapshot.layout;
     if !layout.geometry_authoritative {
         return Err(input_error("the current X11 output layout is not authoritative for pointer input"));
     }
@@ -533,6 +537,9 @@ fn live_x11_output(layout: &DisplayDiscovery, selected: &DisplayInfo) -> Result<
         || live.scale_factor != selected.scale_factor
     {
         return Err(input_error("the selected X11 output moved or changed since the session started"));
+    }
+    if snapshot.crtc != Some((live.x, live.y, live.width, live.height)) {
+        return Err(input_error("the selected X11 output's active CRTC moved or does not match its RandR monitor"));
     }
     Ok(())
 }
@@ -825,7 +832,9 @@ fn plan(display: &DisplayInfo, cmd: &CommandBody, modern: bool) -> Result<Vec<In
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DesktopCommandExecutor, ExecutorConfig, InputBackendKind, OverlayState, detect_display_server};
+    use crate::{
+        DesktopCommandExecutor, DisplayDiscovery, ExecutorConfig, InputBackendKind, OverlayState, detect_display_server,
+    };
     use opendyv_protocol::CommandPoint;
 
     fn display() -> DisplayInfo {
@@ -965,13 +974,18 @@ mod tests {
         }
     }
 
-    fn dual_head() -> DisplayDiscovery {
-        layout(vec![monitor(10, "DP-1", 0, 800, 600), monitor(11, "HDMI-1", 800, 1024, 768)])
+    fn snapshot(layout: DisplayDiscovery) -> X11InputSnapshot {
+        let crtc = layout.displays.iter().find(|d| d.id == 11).map(|d| (d.x, d.y, d.width, d.height));
+        X11InputSnapshot { layout, crtc }
+    }
+
+    fn dual_head() -> X11InputSnapshot {
+        snapshot(layout(vec![monitor(10, "DP-1", 0, 800, 600), monitor(11, "HDMI-1", 800, 1024, 768)]))
     }
 
     struct FakePf {
         dir: PathBuf,
-        layout: Arc<std::sync::Mutex<DisplayDiscovery>>,
+        layout: Arc<std::sync::Mutex<X11InputSnapshot>>,
         backend: Perfuncted,
     }
 
@@ -1013,8 +1027,8 @@ mod tests {
                 modern: OnceCell::new(),
                 selected_output: std::sync::OnceLock::new(),
                 script: Mutex::new(None),
-                x11_layout: Arc::new(move |display| {
-                    assert_eq!(display, ":fake");
+                x11_layout: Arc::new(move |display, output| {
+                    assert_eq!((display.as_str(), output), (":fake", 11));
                     Ok(live.lock().unwrap().clone())
                 }),
                 uinput: c"/nonexistent/opendyv-test-uinput",
@@ -1070,28 +1084,21 @@ mod tests {
     async fn x11_gestures_reject_a_moved_missing_or_replaced_output() {
         let pf = FakePf::new("changed");
         let selected = monitor(11, "HDMI-1", 800, 1024, 768);
-        let unverifiable = DisplayDiscovery { geometry_authoritative: false, ..dual_head() };
-        let renamed = layout(vec![monitor(10, "DP-1", 0, 800, 600), monitor(11, "HDMI-2", 800, 1024, 768)]);
-        let scaled = layout(vec![
-            monitor(10, "DP-1", 0, 800, 600),
-            DisplayInfo { scale_factor: 2.0, ..monitor(11, "HDMI-1", 800, 1024, 768) },
-        ]);
+        let mut unverifiable = dual_head();
+        unverifiable.layout.geometry_authoritative = false;
+        let fixed_monitor_moved_crtc = X11InputSnapshot { crtc: Some((1920, 0, 1024, 768)), ..dual_head() };
+        let inactive_crtc = X11InputSnapshot { crtc: None, ..dual_head() };
+        let two = |second| snapshot(layout(vec![monitor(10, "DP-1", 0, 800, 600), second]));
         let changes = [
-            ("moved", layout(vec![monitor(10, "DP-1", 0, 800, 600), monitor(11, "HDMI-1", 1920, 1024, 768)]), "moved"),
-            (
-                "resized",
-                layout(vec![monitor(10, "DP-1", 0, 800, 600), monitor(11, "HDMI-1", 800, 1280, 1024)]),
-                "moved",
-            ),
-            ("missing", layout(vec![monitor(10, "DP-1", 0, 800, 600)]), "no longer present"),
-            (
-                "replaced",
-                layout(vec![monitor(10, "DP-1", 0, 800, 600), monitor(12, "DP-2", 800, 1024, 768)]),
-                "no longer present",
-            ),
-            ("renamed", renamed, "no longer present"),
-            ("rescaled", scaled, "moved"),
+            ("moved", two(monitor(11, "HDMI-1", 1920, 1024, 768)), "moved"),
+            ("resized", two(monitor(11, "HDMI-1", 800, 1280, 1024)), "moved"),
+            ("missing", snapshot(layout(vec![monitor(10, "DP-1", 0, 800, 600)])), "no longer present"),
+            ("replaced", two(monitor(12, "DP-2", 800, 1024, 768)), "no longer present"),
+            ("renamed", two(monitor(11, "HDMI-2", 800, 1024, 768)), "no longer present"),
+            ("rescaled", two(DisplayInfo { scale_factor: 2.0, ..monitor(11, "HDMI-1", 800, 1024, 768) }), "moved"),
             ("unverifiable", unverifiable, "not authoritative"),
+            ("fixed monitor, moved CRTC", fixed_monitor_moved_crtc, "active CRTC"),
+            ("inactive CRTC", inactive_crtc, "active CRTC"),
         ];
         for (change, live, reason) in changes {
             *pf.layout.lock().unwrap() = live;
