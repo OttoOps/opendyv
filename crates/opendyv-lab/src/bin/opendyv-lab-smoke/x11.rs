@@ -27,7 +27,14 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     supervisor.start("openbox", "openbox", ["--sm-disable"])?;
     supervisor.wait_for(context.timeout, "openbox to manage the screen", |supervisor, until| {
         let output = supervisor.try_run("xprop", ["-root", "_NET_SUPPORTING_WM_CHECK"], until)?;
-        Ok(output.stdout_text().contains("window id #").then_some(()))
+        let Some(support_window) =
+            output.success().then(|| parse_supporting_wm_window(&output.stdout_text())).flatten()
+        else {
+            return Ok(None);
+        };
+        let focus = supervisor.try_run("xdotool", ["getwindowfocus"], until)?;
+        let focused = focus.success().then(|| focus.stdout_text().trim().parse::<u64>().ok()).flatten();
+        Ok((focused == Some(support_window)).then_some(()))
     })?;
     (context.say)("session: openbox manages the screen");
 
@@ -113,6 +120,12 @@ fn start_xvfb(supervisor: &mut Supervisor, context: &Context) -> Result<String> 
     })
 }
 
+fn parse_supporting_wm_window(xprop: &str) -> Option<u64> {
+    let (_, tail) = xprop.split_once("window id #")?;
+    let hex = tail.trim().split([',', ' ', '\n', '\r']).next()?.strip_prefix("0x")?;
+    u64::from_str_radix(hex, 16).ok().filter(|&id| id != 0)
+}
+
 fn fullscreen_lab_window(xwininfo: &str, state: &str) -> bool {
     let field = |name: &str| {
         xwininfo
@@ -185,5 +198,20 @@ xwininfo: Window id: 0x400002 \"opendyv-lab\"
         assert!(!fullscreen_lab_window(&INFO.replace("X:  0", "X:  1"), state));
         assert!(!fullscreen_lab_window(&INFO.replace("Height: 720", "Height: 700"), state));
         assert!(!fullscreen_lab_window(&INFO.replace("opendyv-lab", "Openbox"), state));
+    }
+
+    #[test]
+    fn supporting_wm_window_parser_extracts_nonzero_hex_id() {
+        assert_eq!(
+            parse_supporting_wm_window("_NET_SUPPORTING_WM_CHECK(WINDOW): window id # 0x20011f\n"),
+            Some(0x20011f)
+        );
+        assert_eq!(
+            parse_supporting_wm_window("_NET_SUPPORTING_WM_CHECK(WINDOW): window id # 0x40000E, 0x0"),
+            Some(0x40000e)
+        );
+        assert_eq!(parse_supporting_wm_window("_NET_SUPPORTING_WM_CHECK(WINDOW): window id # 0x0\n"), None);
+        assert_eq!(parse_supporting_wm_window("_NET_SUPPORTING_WM_CHECK:  not found.\n"), None);
+        assert_eq!(parse_supporting_wm_window("_NET_SUPPORTING_WM_CHECK:  no such atom on any window.\n"), None);
     }
 }
