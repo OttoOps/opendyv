@@ -31,6 +31,40 @@ impl fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
+/// Configures a child `Command` with the smoke supervisor's process-isolation guarantees:
+/// unblocks inherited signals (such as `SIGTERM`), places the child in its own process group,
+/// sets `PR_SET_PDEATHSIG(SIGKILL)`, verifies the parent is still alive, and optionally exposes
+/// `handed_fd` as descriptor `HANDED_FD`.
+pub fn configure_child_isolation(command: &mut Command, parent: i32, handed_fd: Option<RawFd>) {
+    // SAFETY: the hook runs between fork and exec and calls only async-signal-safe functions.
+    unsafe {
+        command.pre_exec(move || {
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            let rc = libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc));
+            }
+            if libc::setpgid(0, 0) != 0 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            match handed_fd {
+                Some(HANDED_FD) if libc::fcntl(HANDED_FD, libc::F_SETFD, 0) != 0 => {
+                    return Err(io::Error::last_os_error());
+                }
+                Some(fd) if fd != HANDED_FD && libc::dup2(fd, HANDED_FD) < 0 => {
+                    return Err(io::Error::last_os_error());
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+    }
+}
+
 pub fn signal_name(signal: i32) -> String {
     match signal {
         libc::SIGINT => "SIGINT".into(),
@@ -203,34 +237,7 @@ impl Supervisor {
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        let parent = self.me;
-        // SAFETY: the hook runs between fork and exec and calls only async-signal-safe functions.
-        unsafe {
-            command.pre_exec(move || {
-                let mut empty: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut empty);
-                let rc = libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
-                if rc != 0 {
-                    return Err(io::Error::from_raw_os_error(rc));
-                }
-                if libc::setpgid(0, 0) != 0 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::getppid() != parent {
-                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                match handed_fd {
-                    Some(HANDED_FD) if libc::fcntl(HANDED_FD, libc::F_SETFD, 0) != 0 => {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Some(fd) if fd != HANDED_FD && libc::dup2(fd, HANDED_FD) < 0 => {
-                        return Err(io::Error::last_os_error());
-                    }
-                    _ => {}
-                }
-                Ok(())
-            });
-        }
+        configure_child_isolation(&mut command, self.me, handed_fd);
         command
     }
 

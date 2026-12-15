@@ -26,11 +26,12 @@ use opendyv_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::expect::LogTail;
-use crate::supervisor::{Supervisor, check_interrupt, deadline, pause};
+use crate::supervisor::{Supervisor, check_interrupt, configure_child_isolation, deadline, pause};
 use crate::{Context, HEIGHT, WIDTH};
 
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_BARRIER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PROBE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Sends an ordered barrier marker request to `opendyv-lab`'s `--barrier-sock` and waits until the
 /// lab has queued the user event onto its main event loop.
@@ -1790,6 +1791,18 @@ fn read_ydotool_calls(path: &Path, expected_socket: &str) -> Result<Vec<Vec<Stri
         .collect()
 }
 
+/// Matches `opendyv_platform::ydotool::YDOTOOL_HELP_PROBE_TIMEOUT` so interpreter qualification
+/// rejects launchers too slow to pass the live `ydotool mousemove --help` probe.
+const YDOTOOL_HELP_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn is_executable_by_current_process(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -1804,59 +1817,104 @@ fn is_executable_by_current_process(path: &Path) -> bool {
     unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
 }
 
-fn can_run_python3_under_cleared_env(path: &Path) -> bool {
-    if !is_executable_by_current_process(path) {
-        return false;
+fn kill_unreaped_probe_group(child: &mut std::process::Child) {
+    let pid = child.id() as i32;
+    if pid > 0 && matches!(child.try_wait(), Ok(None)) {
+        // SAFETY: `child` was placed into its own process group (`setpgid(0, 0)`) by
+        // `configure_child_isolation` and has not been reaped yet.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
-    let Ok(mut child) = std::process::Command::new(path)
-        .args(["-c", "import json, os, sys"])
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Qualifies `python3` by generating the real `ydotool` stub wrapper against a disposable log and
+/// running `mousemove --help` under the same cleared environment and 500 ms timeout as
+/// `opendyv_platform::ydotool::is_supported_ydotool_cli_at`, using the supervisor's process
+/// isolation (`setpgid`, unblocked signals, `PR_SET_PDEATHSIG`) and interrupt polling.
+fn qualify_python3_candidate(python3: &Path, probe_parent: &Path, timeout: Duration) -> Result<bool> {
+    check_interrupt()?;
+    if !is_executable_by_current_process(python3) {
+        return Ok(false);
+    }
+
+    fs::create_dir_all(probe_parent)?;
+    let probe_id = NEXT_PROBE_ID.fetch_add(1, Ordering::Relaxed);
+    let probe_dir = probe_parent.join(format!(".ydotool-python-probe-{}-{probe_id}", std::process::id()));
+    let _cleanup = RemoveDirOnDrop(probe_dir.clone());
+    let probe_bin = probe_dir.join("bin");
+    let probe_log = probe_dir.join("probe.jsonl");
+    let probe_out_path = probe_dir.join("probe.out");
+    let probe_sock = "/tmp/opendyv-ydotool-probe.sock";
+
+    let probe_stub = write_ydotool_stub_files(&probe_bin, &probe_dir, &probe_log, python3)?;
+    let out_file = fs::File::create(&probe_out_path)?;
+
+    let mut cmd = std::process::Command::new(&probe_stub);
+    cmd.args(["mousemove", "--help"])
         .env_clear()
+        .env("YDOTOOL_SOCKET", probe_sock)
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
-        return false;
+        .stdout(out_file)
+        .stderr(std::process::Stdio::null());
+    configure_child_isolation(&mut cmd, std::process::id() as i32, None);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return Ok(false);
     };
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Err(err) = check_interrupt() {
+            kill_unreaped_probe_group(&mut child);
+            return Err(err);
+        }
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
+                    kill_unreaped_probe_group(&mut child);
+                    return Ok(false);
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
+                kill_unreaped_probe_group(&mut child);
+                return Ok(false);
             }
         }
+    };
+    if !status.success() {
+        return Ok(false);
     }
+    let stdout = fs::read_to_string(&probe_out_path).unwrap_or_default();
+    if !(stdout.contains("--absolute") && stdout.contains("--wheel")) {
+        return Ok(false);
+    }
+    let Ok(calls) = read_ydotool_calls(&probe_log, probe_sock) else {
+        return Ok(false);
+    };
+    Ok(calls == [vec!["mousemove".to_string(), "--help".to_string()]])
 }
 
-fn resolve_python3_path(path_env: &OsStr) -> Result<PathBuf> {
+fn resolve_python3_path(path_env: &OsStr, probe_parent: &Path) -> Result<PathBuf> {
     let cwd = std::env::current_dir().context("cannot determine current directory for python3 lookup")?;
     for dir in std::env::split_paths(path_env) {
         let candidate = if dir.as_os_str().is_empty() { cwd.join("python3") } else { dir.join("python3") };
         let abs = if candidate.is_absolute() { candidate } else { cwd.join(candidate) };
-        if can_run_python3_under_cleared_env(&abs) {
+        if qualify_python3_candidate(&abs, probe_parent, YDOTOOL_HELP_PROBE_TIMEOUT)? {
             return Ok(abs);
         }
     }
     for fallback in ["/usr/bin/python3", "/bin/python3"] {
         let path = PathBuf::from(fallback);
-        if can_run_python3_under_cleared_env(&path) {
+        if qualify_python3_candidate(&path, probe_parent, YDOTOOL_HELP_PROBE_TIMEOUT)? {
             return Ok(path);
         }
     }
     bail!(
-        "usable python3 executable (running with cleared env) not found in PATH or standard locations (/usr/bin/python3, /bin/python3)"
+        "usable python3 executable (passing the cleared-env {} ms help probe) not found in PATH or standard locations (/usr/bin/python3, /bin/python3)",
+        YDOTOOL_HELP_PROBE_TIMEOUT.as_millis()
     )
 }
 
@@ -1874,19 +1932,9 @@ fn sh_single_quote_bytes(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Writes an executable `ydotool` stub into `bin_dir` backed by a Python script in `stub_dir`.
-///
-/// The wrapper uses `/bin/sh` with an absolute `python3` path and embeds `invocations_log` as the
-/// default log path so `opendyv_platform::ydotool`'s env-cleared `mousemove --help` probe still
-/// executes and records invocations (preserving `--dry-run` zero-invocation checks).
-fn write_ydotool_stub(bin_dir: &Path, stub_dir: &Path, invocations_log: &Path, path_env: &OsStr) -> Result<PathBuf> {
-    let cwd = std::env::current_dir().context("cannot determine current directory for ydotool stub")?;
-    let abs_stub_dir = if stub_dir.is_absolute() { stub_dir.to_path_buf() } else { cwd.join(stub_dir) };
-    let abs_log = if invocations_log.is_absolute() { invocations_log.to_path_buf() } else { cwd.join(invocations_log) };
-    let python3 = resolve_python3_path(path_env)?;
-
+fn write_ydotool_stub_files(bin_dir: &Path, abs_stub_dir: &Path, abs_log: &Path, python3: &Path) -> Result<PathBuf> {
     fs::create_dir_all(bin_dir)?;
-    fs::create_dir_all(&abs_stub_dir)?;
+    fs::create_dir_all(abs_stub_dir)?;
 
     let stub_py = abs_stub_dir.join("ydotool-stub.py");
     let log_bytes = format!("{:?}", abs_log.as_os_str().as_bytes());
@@ -1913,6 +1961,20 @@ if len(args) >= 2 and args[0] == "mousemove" and args[1] == "--help":
     fs::write(&stub_path, wrapper)?;
     fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o755))?;
     Ok(stub_path)
+}
+
+/// Writes an executable `ydotool` stub into `bin_dir` backed by a Python script in `stub_dir`.
+///
+/// The wrapper uses `/bin/sh` with an absolute `python3` path qualified against the cleared-env
+/// 500 ms `mousemove --help` probe and embeds `invocations_log` as the default log path so
+/// `opendyv_platform::ydotool`'s env-cleared probe still executes and records invocations
+/// (preserving `--dry-run` zero-invocation checks).
+fn write_ydotool_stub(bin_dir: &Path, stub_dir: &Path, invocations_log: &Path, path_env: &OsStr) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().context("cannot determine current directory for ydotool stub")?;
+    let abs_stub_dir = if stub_dir.is_absolute() { stub_dir.to_path_buf() } else { cwd.join(stub_dir) };
+    let abs_log = if invocations_log.is_absolute() { invocations_log.to_path_buf() } else { cwd.join(invocations_log) };
+    let python3 = resolve_python3_path(path_env, &abs_stub_dir)?;
+    write_ydotool_stub_files(bin_dir, &abs_stub_dir, &abs_log, &python3)
 }
 
 /// Verifies hardened `ydotool` 1.x fallback auto-detection (`AF_UNIX/SOCK_DGRAM` socket + `--help`
@@ -2414,18 +2476,23 @@ mod tests {
     }
 
     #[test]
-    fn resolve_python3_skips_inaccessible_and_env_dependent_candidates() {
+    fn resolve_python3_skips_inaccessible_env_dependent_and_slow_candidates() {
         let _serial = crate::supervisor::TEST_PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = crate::TestDir::new();
+        let probe_dir = dir.join("probes");
         let bad_perm_dir = dir.join("bad-perm-bin");
         let bad_env_dir = dir.join("bad-env-bin");
+        let slow_dir = dir.join("slow-bin");
         let good_dir = dir.join("good-bin");
         fs::create_dir_all(&bad_perm_dir).unwrap();
         fs::create_dir_all(&bad_env_dir).unwrap();
+        fs::create_dir_all(&slow_dir).unwrap();
         fs::create_dir_all(&good_dir).unwrap();
 
+        let real_python = resolve_python3_path(OsStr::new(""), &probe_dir).unwrap();
+
         let bad_perm_py = bad_perm_dir.join("python3");
-        fs::write(&bad_perm_py, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&bad_perm_py, format!("#!/bin/sh\nexec '{}' \"$@\"\n", real_python.display())).unwrap();
         // Mode 0o010 sets an execute bit (`mode & 0o111 != 0`) while denying execute to the owner.
         fs::set_permissions(&bad_perm_py, fs::Permissions::from_mode(0o010)).unwrap();
 
@@ -2433,29 +2500,81 @@ mod tests {
         // a custom directory on caller PATH, so it works with caller PATH but fails once
         // `env_clear()` resets PATH.
         let custom_interp = bad_env_dir.join("custom-py-interp");
-        fs::write(&custom_interp, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&custom_interp, format!("#!/bin/sh\nexec '{}' \"$@\"\n", real_python.display())).unwrap();
         fs::set_permissions(&custom_interp, fs::Permissions::from_mode(0o700)).unwrap();
         let bad_env_py = bad_env_dir.join("python3");
         fs::write(&bad_env_py, "#!/bin/sh\nexec custom-py-interp \"$@\"\n").unwrap();
         fs::set_permissions(&bad_env_py, fs::Permissions::from_mode(0o700)).unwrap();
 
+        // Simulates a slow launcher that exceeds `YDOTOOL_HELP_PROBE_TIMEOUT` (500 ms).
+        let slow_py = slow_dir.join("python3");
+        fs::write(&slow_py, format!("#!/bin/sh\nsleep 0.8\nexec '{}' \"$@\"\n", real_python.display())).unwrap();
+        fs::set_permissions(&slow_py, fs::Permissions::from_mode(0o700)).unwrap();
+
         let good_py = good_dir.join("python3");
-        fs::write(&good_py, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&good_py, format!("#!/bin/sh\nexec '{}' \"$@\"\n", real_python.display())).unwrap();
         fs::set_permissions(&good_py, fs::Permissions::from_mode(0o700)).unwrap();
 
-        let joined = std::env::join_paths([&bad_perm_dir, &bad_env_dir, &good_dir]).unwrap();
-        let resolved = resolve_python3_path(joined.as_os_str()).unwrap();
-        // Running as root bypasses owner execute bits; non-root must skip both bad candidates.
+        let joined = std::env::join_paths([&bad_perm_dir, &bad_env_dir, &slow_dir, &good_dir]).unwrap();
+        let resolved = resolve_python3_path(joined.as_os_str(), &probe_dir).unwrap();
+        // Running as root bypasses owner execute bits; non-root must skip all three bad candidates.
         if unsafe { libc::geteuid() } != 0 {
             assert_eq!(resolved, good_py);
         } else {
             assert!(resolved == bad_perm_py || resolved == good_py);
         }
 
-        // Also verify falling back to system python3 when every PATH candidate requires PATH.
-        let shim_only = std::env::join_paths([&bad_env_dir]).unwrap();
-        let fallback_resolved = resolve_python3_path(shim_only.as_os_str()).unwrap();
+        // Also verify falling back to system python3 when every PATH candidate is env-dependent or slow.
+        let bad_only = std::env::join_paths([&bad_env_dir, &slow_dir]).unwrap();
+        let fallback_resolved = resolve_python3_path(bad_only.as_os_str(), &probe_dir).unwrap();
         assert_ne!(fallback_resolved, bad_env_py);
+        assert_ne!(fallback_resolved, slow_py);
         assert!(fallback_resolved == Path::new("/usr/bin/python3") || fallback_resolved == Path::new("/bin/python3"));
+    }
+
+    #[test]
+    fn python3_candidate_probe_isolates_process_group_and_unblocks_sigterm() {
+        let _serial = crate::supervisor::TEST_PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = crate::TestDir::new();
+        let probe_dir = dir.join("probes");
+        let real_python = resolve_python3_path(OsStr::new(""), &probe_dir).unwrap();
+        let inspector = dir.join("inspect-python3");
+        let report_path = dir.join("isolation.json");
+        let parent_pgid = unsafe { libc::getpgrp() };
+
+        // Candidate records its own pid/pgid/blocked-signal mask before forwarding to real Python.
+        let script = format!(
+            "#!/bin/sh\nexec '{}' -c 'import json, os, signal, sys\nwith open({:?}, \"w\", encoding=\"utf-8\") as f:\n    json.dump({{\"pid\": os.getpid(), \"pgid\": os.getpgrp(), \"sigterm_blocked\": int(signal.SIGTERM) in signal.pthread_sigmask(signal.SIG_BLOCK, set())}}, f)\nos.execv({:?}, [{:?}] + sys.argv[1:])' \"$@\"\n",
+            real_python.display(),
+            report_path.to_string_lossy(),
+            real_python.to_string_lossy(),
+            real_python.to_string_lossy(),
+        );
+        fs::write(&inspector, script).unwrap();
+        fs::set_permissions(&inspector, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Temporarily block SIGTERM on this thread (mirroring `take_over_signals_and_orphans`),
+        // verify the probe child still sees SIGTERM unblocked and its own process group.
+        let mut block_term: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut prev_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut block_term);
+            libc::sigaddset(&mut block_term, libc::SIGTERM);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &block_term, &mut prev_mask), 0);
+        }
+        let ok = qualify_python3_candidate(&inspector, &probe_dir, YDOTOOL_HELP_PROBE_TIMEOUT);
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
+        }
+        assert!(ok.unwrap(), "inspector candidate should qualify cleanly");
+
+        let report: serde_json::Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert_eq!(report["pid"], report["pgid"], "probe child must lead its own process group: {report}");
+        assert_ne!(
+            report["pgid"].as_i64(),
+            Some(i64::from(parent_pgid)),
+            "probe child must leave parent pgid: {report}"
+        );
+        assert_eq!(report["sigterm_blocked"], serde_json::json!(false), "probe child must unblock SIGTERM: {report}");
     }
 }
