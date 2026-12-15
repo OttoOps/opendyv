@@ -46,6 +46,7 @@ opendyv-auth = { path = "../opendyv-auth" }
 reqwest.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+base64.workspace = true
 libc.workspace = true
 opendyv-platform = { path = "../opendyv-platform" }
 reis.workspace = true

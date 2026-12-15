@@ -1,3 +1,9 @@
+use std::fmt;
+
+use anyhow::{Result, ensure};
+use openh264::decoder::DecodedYUV;
+use openh264::formats::YUVSource;
+
 pub const COLUMNS: u32 = 16;
 pub const ROWS: u32 = 10;
 
@@ -26,6 +32,38 @@ impl Rgb {
 
     pub const fn from_xrgb(pixel: u32) -> Self {
         Self::new((pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pixels: Vec<[u8; 3]>,
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Frame").field("width", &self.width).field("height", &self.height).finish_non_exhaustive()
+    }
+}
+
+impl Frame {
+    pub fn new(width: u32, height: u32, pixels: Vec<Rgb>) -> Result<Self> {
+        ensure!(pixels.len() == width as usize * height as usize, "frame has the wrong number of pixels");
+        Ok(Self { width, height, pixels: pixels.into_iter().map(|p| [p.r, p.g, p.b]).collect() })
+    }
+
+    pub fn from_yuv(picture: &DecodedYUV<'_>) -> Self {
+        let (width, height) = picture.dimensions();
+        let mut pixels = vec![[0; 3]; width * height];
+        picture.write_rgb8(pixels.as_flattened_mut());
+        Self { width: width as u32, height: height as u32, pixels }
+    }
+
+    pub fn pixel(&self, x: u32, y: u32) -> Rgb {
+        let [r, g, b] = self.pixels[y as usize * self.width as usize + x as usize];
+        Rgb::new(r, g, b)
     }
 }
 

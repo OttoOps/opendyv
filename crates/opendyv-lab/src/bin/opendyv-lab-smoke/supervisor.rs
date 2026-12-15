@@ -326,7 +326,7 @@ impl Supervisor {
         self.try_run_named_with(program, OsStr::new(program), args, &[], deadline)
     }
 
-    fn try_run_named_with<I, S>(
+    pub fn try_run_named_with<I, S>(
         &mut self,
         name: &str,
         program: impl AsRef<OsStr>,

@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 mod capture;
 #[cfg(target_os = "linux")]
+mod e2e;
+#[cfg(target_os = "linux")]
 mod expect;
 #[cfg(target_os = "linux")]
 mod gui;
@@ -56,8 +58,8 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    CaptureProbe, Context, DisplayProbe, HEIGHT, WIDTH, check_capture, probe_capture, probe_capture_error,
-    probe_capture_paced, probe_capture_without_shm, probe_displays,
+    CaptureProbe, Context, DisplayProbe, H264_CELL_TOLERANCE, HEIGHT, WIDTH, check_capture, probe_capture,
+    probe_capture_error, probe_capture_paced, probe_capture_without_shm, probe_displays,
 };
 
 #[cfg(target_os = "linux")]
@@ -75,7 +77,7 @@ mod linux {
 
     use anyhow::{Context as _, Result, bail};
     use clap::{Parser, ValueEnum};
-    use opendyv_lab::fiducial::{Pattern, Rgb};
+    use opendyv_lab::fiducial::Pattern;
     use opendyv_platform::capture::PipeWireStreamIdentity;
     use opendyv_platform::{
         DisplayCoordinateSpace, DisplayInfo, DisplayServer, H264ScreenCapturer, detect_display_server,
@@ -92,7 +94,7 @@ mod linux {
     pub const WIDTH: u32 = 1280;
     pub const HEIGHT: u32 = 720;
     const CAPTURE_RETRY: Duration = Duration::from_millis(250);
-    const H264_CELL_TOLERANCE: u8 = 32;
+    pub const H264_CELL_TOLERANCE: u8 = 32;
     const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
     #[derive(Debug, Parser)]
@@ -504,16 +506,7 @@ mod linux {
             decoded_dims = (dw as u32, dh as u32);
             frames_decoded += 1;
 
-            let mut rgb_bytes = vec![0u8; dw * dh * 3];
-            decoded.write_rgb8(&mut rgb_bytes);
-            let pixels: Vec<Rgb> = rgb_bytes.as_chunks::<3>().0.iter().map(|&[r, g, b]| Rgb::new(r, g, b)).collect();
-            let frame = match Frame::new(dw as u32, dh as u32, pixels) {
-                Ok(frame) => frame,
-                Err(err) => {
-                    eprintln!("decoded RGB frame construction failed: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let frame = Frame::from_yuv(&decoded);
             let Some(pattern) = Pattern::new(dw as u32, dh as u32) else {
                 eprintln!("decoded frame {dw}x{dh} is smaller than the fiducial grid");
                 return ExitCode::FAILURE;

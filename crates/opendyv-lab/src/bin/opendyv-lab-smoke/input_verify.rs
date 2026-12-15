@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{BufRead, BufReader, Write as _};
@@ -12,17 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use opendyv_lab::mock::{MockConfig, MockPeer, MockServer, PeerAction};
 use opendyv_lab::record::{Button, Event, Modifiers, Record, ScrollUnit};
 use opendyv_platform::{
     DesktopCommandExecutor, DisplayInfo, DisplayServer, ExecutorConfig, InputBackendKind, OverlayState,
     PlatformDiagnostics, collect_diagnostics, detect_display_server, detect_input_backend, list_displays_detailed,
     primary_display,
 };
-use opendyv_protocol::{
-    ClientEvent, CommandBody, CommandExecutionResult, CommandKind, CommandPoint, CommandUpdate, CommandUpdateOp,
-    parse_dsl_line,
-};
+use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandPoint, parse_dsl_line};
 use serde::{Deserialize, Serialize};
 
 use crate::expect::LogTail;
@@ -474,7 +469,7 @@ fn is_modifier_code(code: &str) -> bool {
     )
 }
 
-fn assert_no_trailing_events_via_barrier(
+pub fn assert_no_trailing_events_via_barrier(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
     timeout: Duration,
@@ -1507,127 +1502,6 @@ pub fn verify_teardown_release(
     Ok(())
 }
 
-/// Runs the real `opendyv run --dry-run` against an in-process `MockServer` + `MockPeer`, sending
-/// every structured desktop input command over WebRTC DataChannel, waiting for `MockPeer` to
-/// record every batch-1 result before sending `Stop`, and verifying every result reports
-/// `ok: true, output: "dry-run"`.
-fn run_app_dry_run_session(
-    supervisor: &mut Supervisor,
-    app_bin: &Path,
-    extra_env: &[(&str, &str)],
-    timeout: Duration,
-) -> Result<usize> {
-    let structured = all_desktop_input_commands();
-    let expected_ids: Vec<&'static str> = structured.iter().map(|(id, _)| *id).collect();
-    let updates: Vec<CommandUpdate> = structured
-        .into_iter()
-        .map(|(id, body)| CommandUpdate {
-            op: CommandUpdateOp::Ready,
-            id: id.into(),
-            input_video_capture_ntp_ms: None,
-            command: Some(body),
-            preview: None,
-            append: None,
-            field: None,
-            command_type: None,
-        })
-        .collect();
-    let stop_update = CommandUpdate {
-        op: CommandUpdateOp::Ready,
-        id: "stop-dry-run".into(),
-        input_video_capture_ntp_ms: None,
-        command: Some(CommandBody::empty(CommandKind::Stop)),
-        preview: None,
-        append: None,
-        field: None,
-        command_type: None,
-    };
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .context("cannot build Tokio runtime for dry-run mock server")?;
-
-    let peer = MockPeer::with_open_script(vec![PeerAction::SessionCreated, PeerAction::commands(1, updates)]);
-    let server = rt
-        .block_on(MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..MockConfig::default() }))
-        .context("cannot start local mock server for opendyv run --dry-run")?;
-    let signaling_url = server.signaling_url();
-
-    let mut run_env: Vec<(&str, &str)> = Vec::with_capacity(extra_env.len() + 1);
-    run_env.extend_from_slice(extra_env);
-    run_env.push(("OPENDYV_ACCESS_TOKEN", "synthetic-lab-dry-run-token"));
-
-    let outcome = (|| -> Result<usize> {
-        let pid = supervisor.start_with(
-            "opendyv-run-dry-run",
-            app_bin,
-            [
-                "run",
-                "--dry-run",
-                "--no-video",
-                "--no-audio",
-                "--no-ice-servers",
-                "--no-discovery",
-                "--signaling-url",
-                signaling_url.as_str(),
-            ],
-            &run_env,
-            None,
-        )?;
-
-        // Wait until `MockPeer` has recorded every batch-1 command result while `supervisor` still
-        // monitors `opendyv run` for any premature exit or crash.
-        let batch1_results =
-            supervisor.wait_for(timeout, "opendyv run --dry-run batch 1 command results", |_, _| {
-                let obs = peer.observation();
-                let mut by_id: HashMap<String, CommandExecutionResult> = HashMap::new();
-                for ev in &obs.received {
-                    if let ClientEvent::ComputerCommandResults { results, .. } = ev {
-                        for res in results {
-                            by_id.insert(res.command_id.clone(), res.clone());
-                        }
-                    }
-                }
-                Ok(expected_ids.iter().all(|id| by_id.contains_key(*id)).then_some(by_id))
-            })?;
-
-        for id in &expected_ids {
-            let res = &batch1_results[*id];
-            ensure!(res.ok, "opendyv run --dry-run returned unexpected result for {id}: {res:?}");
-        }
-
-        // Now mark `opendyv run` as expecting clean exit, send `Stop` as batch 2, and wait for exit 0.
-        let expected_exit = supervisor.expect_daemon_exit(pid)?;
-        rt.block_on(peer.act(vec![PeerAction::commands(2, vec![stop_update])]))
-            .context("cannot send Stop command to opendyv run --dry-run")?;
-        supervisor.finish_expected_daemon(expected_exit, deadline(timeout)?)?;
-
-        // Wait within a bounded window for `MockPeer` to record the batch-2 `stop-dry-run` result
-        // as well, catching cases where `runner` fails to send the Stop result before exiting 0.
-        let stop_res = supervisor.wait_for(timeout, "opendyv run --dry-run batch 2 stop-dry-run result", |_, _| {
-            let obs = peer.observation();
-            for ev in &obs.received {
-                if let ClientEvent::ComputerCommandResults { results, .. } = ev
-                    && let Some(res) = results.iter().find(|r| r.command_id == "stop-dry-run")
-                {
-                    return Ok(Some(res.clone()));
-                }
-            }
-            Ok(None)
-        })?;
-        ensure!(stop_res.ok, "opendyv run --dry-run returned unexpected Stop result: {stop_res:?}");
-        Ok(expected_ids.len())
-    })();
-
-    rt.block_on(async {
-        peer.shutdown().await;
-        server.shutdown().await;
-    });
-    outcome
-}
-
 /// Verifies `--dry-run` through the real `opendyv` application binary (`opendyv exec --dry-run` for
 /// every DSL line and `opendyv run --dry-run` over loopback WebRTC for every structured desktop
 /// command), asserting zero synthetic input events reach `opendyv-lab`.
@@ -1658,7 +1532,7 @@ pub fn verify_dry_run_isolation(
         );
     }
 
-    let structured_count = run_app_dry_run_session(supervisor, context.app_bin, extra_env, context.timeout)?;
+    let structured_count = crate::e2e::verify_without_video(supervisor, context, extra_env)?;
 
     assert_no_trailing_events_via_barrier(supervisor, log, context.timeout, label, request_marker)?;
 

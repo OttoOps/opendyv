@@ -4,12 +4,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use opendyv_auth::{AuthSource, Credentials};
+use opendyv_lab::fiducial::{COLUMNS, Cell, Pattern, ROWS, cell_color};
 use opendyv_lab::mock::{MockConfig, MockPeer, MockServer, PeerObservation, VideoObservation};
 use opendyv_protocol::VIDEO_TRACK_ID;
 use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession};
 use openh264::OpenH264API;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, FrameType};
-use openh264::formats::YUVBuffer;
+use openh264::formats::{RgbSliceU8, YUVBuffer};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{ChildStdout, Command};
 
@@ -110,6 +111,13 @@ async fn pushed_h264_frames_reach_the_peer_and_decode() {
     assert_eq!(video.frames, FRAMES);
     assert_eq!(video.keyframes, keyframes);
     assert_eq!(video.dimensions, Some((WIDTH, HEIGHT)));
+    let rgb = video.rgb.as_ref().unwrap();
+    assert_eq!((rgb.width, rgb.height), (WIDTH as u32, HEIGHT as u32));
+    let snapshot = seen.clone();
+    assert!(Arc::ptr_eq(rgb, screen_video(&snapshot).unwrap().rgb.as_ref().unwrap()));
+    let pixel = rgb.pixel(8, 4);
+    assert!(pixel.r.abs_diff(pixel.g) <= 2 && pixel.g.abs_diff(pixel.b) <= 2, "{pixel:?}");
+    assert!(pixel.r.abs_diff(130) < 10, "expected the last stripe frame, got {pixel:?}");
     let expected = frames.last().unwrap().mean_luma;
     let decoded = video.mean_luma.unwrap();
     assert!((decoded - expected).abs() < 3.0, "newest frame's mean luma {decoded}, encoded {expected}");
@@ -117,6 +125,41 @@ async fn pushed_h264_frames_reach_the_peer_and_decode() {
     session.close().await.unwrap();
     let seen = peer.wait_until(WAIT, |o| o.channel_closed && screen_video(o).is_some_and(|v| v.closed)).await.unwrap();
     assert!(screen_video(&seen).unwrap().errors.is_empty(), "{:?}", seen.video);
+    peer.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn decoded_screen_matches_every_fiducial_color() {
+    let pattern = Pattern::new(WIDTH as u32, HEIGHT as u32).unwrap();
+    let mut pixels = vec![0; WIDTH * HEIGHT];
+    pattern.fill_xrgb(&mut pixels);
+    let rgb: Vec<_> = pixels.into_iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, p as u8]).collect();
+    let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (WIDTH, HEIGHT)));
+    let mut encoder = Encoder::new().unwrap();
+    let frame = Bytes::from(encoder.encode(&yuv).unwrap().to_vec());
+    let peer = MockPeer::new();
+    let server =
+        MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..MockConfig::default() }).await.unwrap();
+    let session = SkydiveSession::connect(&creds(), session_config(server.signaling_url())).await.unwrap();
+    session.push_video_frame(frame, FRAME_DURATION).await.unwrap();
+    let seen = peer.wait_until(WAIT, |o| screen_video(o).is_some_and(|v| v.rgb.is_some())).await.unwrap();
+    let decoded = screen_video(&seen).unwrap().rgb.as_ref().unwrap();
+    for row in 0..ROWS {
+        for column in 0..COLUMNS {
+            let cell = Cell { column, row };
+            let (x, y) = pattern.cell_bounds(cell).unwrap().center();
+            let actual = decoded.pixel(x, y);
+            let expected = cell_color(cell);
+            assert!(
+                actual.r.abs_diff(expected.r) <= 32
+                    && actual.g.abs_diff(expected.g) <= 32
+                    && actual.b.abs_diff(expected.b) <= 32,
+                "{cell:?}: expected {expected:?}, got {actual:?}"
+            );
+        }
+    }
+    session.close().await.unwrap();
     peer.shutdown().await;
     server.shutdown().await;
 }

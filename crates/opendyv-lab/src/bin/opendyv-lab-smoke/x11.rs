@@ -101,6 +101,8 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         input_verify::send_lab_marker(&barrier_sock, marker_id)
     };
     input_verify::verify_dry_run_isolation(supervisor, &mut log, context, "x11", &[], &mut x11_barrier)?;
+    crate::e2e::doctor(supervisor, context, DisplayServer::X11)?;
+    crate::e2e::verify(supervisor, context, &mut log, &mut x11_barrier)?;
     input_verify::verify_full_input_suite(
         supervisor,
         &mut log,

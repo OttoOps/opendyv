@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, watch};
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 
 use super::peer::PeerObservation;
+use crate::fiducial::Frame;
 
 /// Errors kept per track; later ones only raise `error_count`.
 pub const MAX_VIDEO_ERRORS: usize = 32;
@@ -37,6 +38,7 @@ pub struct VideoObservation {
     pub keyframes: usize,
     /// Width and height of the newest decoded frame.
     pub dimensions: Option<(usize, usize)>,
+    pub rgb: Option<Arc<Frame>>,
     /// Mean luma (Y) over the visible area of the newest decoded frame.
     pub mean_luma: Option<f64>,
     /// Every depacketizing or decoding failure, including the ones past `errors`.
@@ -166,6 +168,7 @@ fn decode_units(mut queued: mpsc::Receiver<Bytes>, report: &Report) {
                 }
                 v.dimensions = Some((frame.width, frame.height));
                 v.mean_luma = Some(frame.mean_luma);
+                v.rgb = Some(Arc::new(frame.rgb));
             }),
             Err(error) => report.error(error),
         }
@@ -304,6 +307,7 @@ pub(super) struct DecodedFrame {
     pub width: usize,
     pub height: usize,
     pub mean_luma: f64,
+    pub rgb: Frame,
 }
 
 pub(super) struct FrameDecoder(Decoder);
@@ -325,7 +329,7 @@ impl FrameDecoder {
         let luma: u64 =
             picture.y().chunks(stride).take(height).flat_map(|row| &row[..width]).map(|&y| u64::from(y)).sum();
         let pixels = (width * height).max(1);
-        Ok(DecodedFrame { width, height, mean_luma: luma as f64 / pixels as f64 })
+        Ok(DecodedFrame { width, height, mean_luma: luma as f64 / pixels as f64, rgb: Frame::from_yuv(&picture) })
     }
 }
 

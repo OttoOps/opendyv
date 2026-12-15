@@ -11,23 +11,7 @@ const TRUE_COLOR: u32 = 4;
 const DIRECT_COLOR: u32 = 5;
 const MISMATCH_EXAMPLES: usize = 5;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Frame {
-    pub width: u32,
-    pub height: u32,
-    pixels: Vec<Rgb>,
-}
-
-impl Frame {
-    pub fn new(width: u32, height: u32, pixels: Vec<Rgb>) -> Result<Self> {
-        ensure!(pixels.len() == width as usize * height as usize, "frame has the wrong number of pixels");
-        Ok(Self { width, height, pixels })
-    }
-
-    pub fn pixel(&self, x: u32, y: u32) -> Rgb {
-        self.pixels[y as usize * self.width as usize + x as usize]
-    }
-}
+pub use opendyv_lab::fiducial::Frame;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comparison {
@@ -90,7 +74,6 @@ pub struct CellComparison {
     pub examples: Vec<(u32, u32, Rgb, Rgb, u8)>,
 }
 
-#[cfg(test)]
 impl CellComparison {
     pub fn matches(&self) -> bool {
         self.mismatched == 0

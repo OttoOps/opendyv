@@ -91,6 +91,7 @@ pub struct PeerObservation {
     pub channel_closed: bool,
     pub connection_state: Option<RTCPeerConnectionState>,
     pub received: Vec<ClientEvent>,
+    pub command_result_messages: Vec<Bytes>,
     /// Data channel messages that did not parse as a client event.
     pub unparsed: Vec<String>,
     /// Sends the peer attempted that the data channel refused.
@@ -581,7 +582,12 @@ async fn run_connection(
                     continue;
                 };
                 let prompted = matches!(event, ClientEvent::InputTextAppend { .. });
-                peer.observed.send_modify(|o| o.received.push(event));
+                peer.observed.send_modify(|o| {
+                    if matches!(event, ClientEvent::ComputerCommandResults { .. }) {
+                        o.command_result_messages.push(message.data.freeze());
+                    }
+                    o.received.push(event);
+                });
                 let reply = match shared.upgrade() {
                     Some(shared) if prompted => lock(&shared.replies).pop_front(),
                     _ => None,

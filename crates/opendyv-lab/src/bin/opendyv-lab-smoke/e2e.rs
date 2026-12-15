@@ -1,0 +1,342 @@
+use std::collections::HashSet;
+use std::fs;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context as _, Result, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use opendyv_lab::fiducial::Pattern;
+use opendyv_lab::mock::{
+    Endpoint, Fault, MockConfig, MockPeer, MockServer, PeerAction, PeerObservation, RequestOutcome, SIGNALING_PATH,
+    TBO_PRIMARY_PATH, USAGE_PATH,
+};
+use opendyv_platform::DisplayServer;
+use opendyv_protocol::{CommandBody, CommandKind, CommandUpdate, CommandUpdateOp, VIDEO_TRACK_ID};
+use serde_json::{Value, json};
+use tokio::time::timeout;
+
+use crate::capture::compare_cells_tolerant;
+use crate::expect::LogTail;
+use crate::input_verify::{all_desktop_input_commands, assert_no_trailing_events_via_barrier};
+use crate::supervisor::{Supervisor, ToolOutput, deadline, describe_status, process_group_empty};
+use crate::{Context, H264_CELL_TOLERANCE, HEIGHT, WIDTH};
+
+fn synthetic_token() -> Result<String> {
+    let exp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 3600;
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(json!({"exp": exp}).to_string());
+    Ok(format!("{header}.{payload}."))
+}
+
+fn cli(supervisor: &mut Supervisor, context: &Context, args: &[&str], token: &str) -> Result<ToolOutput> {
+    let output = supervisor.try_run_named_with(
+        args[0],
+        context.app_bin,
+        args,
+        &[("OPENDYV_ACCESS_TOKEN", token)],
+        deadline(context.timeout)?,
+    )?;
+    ensure!(
+        !output.stdout_text().contains(token) && !output.stderr.contains(token),
+        "{} exposed the synthetic access token",
+        args[0]
+    );
+    Ok(output)
+}
+
+pub fn doctor(supervisor: &mut Supervisor, context: &Context, session: DisplayServer) -> Result<()> {
+    let output = cli(supervisor, context, &["doctor", "--json"], &synthetic_token()?)?;
+    ensure!(output.success(), "doctor failed ({}): {}", describe_status(output.status), output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).context("invalid doctor JSON")?;
+    let platform = &report["platform"];
+    let (display, space, backend) = match session {
+        DisplayServer::X11 => {
+            ensure!(platform["linux"]["x11"]["xtest_available"] == true, "XTEST unavailable");
+            ("x11", "physical", "enigo")
+        }
+        DisplayServer::Wayland => {
+            ensure!(platform["linux"]["portal"]["libei_socket_reachable"] == true, "lab EIS unreachable");
+            ("wayland", "logical", "linux_wayland_portal")
+        }
+        _ => anyhow::bail!("unsupported lab session {session:?}"),
+    };
+    ensure!(
+        platform["os"] == "linux"
+            && platform["display_server"] == display
+            && platform["display_coordinate_space"] == space
+            && platform["input_backend"] == backend,
+        "unexpected doctor platform: {platform}"
+    );
+    let displays = platform["displays"].as_array().context("missing displays")?;
+    ensure!(
+        displays.len() == 1
+            && displays[0]["width"] == WIDTH
+            && displays[0]["height"] == HEIGHT
+            && displays[0]["is_primary"] == true,
+        "unexpected doctor displays: {displays:?}"
+    );
+    for check in ["capture", "input", "auth"] {
+        let readiness = &report["readiness"][check];
+        ensure!(readiness["status"] == "ready", "doctor {check} not ready: {readiness}");
+    }
+    ensure!(
+        report["auth"]["authenticated"] == true && report["auth"]["source"] == "env_var",
+        "doctor did not recognize synthetic environment auth"
+    );
+    (context.say)(&format!("e2e doctor: linux {display} {space} {WIDTH}x{HEIGHT}, capture, {backend} and auth ready"));
+    Ok(())
+}
+
+fn check_requests(server: &MockServer, start: usize, expected: &[(&str, u16)]) -> Result<()> {
+    let requests = server.requests();
+    let actual: Vec<_> = requests[start..].iter().map(|r| (r.path.as_str(), r.outcome)).collect();
+    ensure!(
+        actual.iter().copied().eq(expected.iter().map(|&(path, status)| (path, RequestOutcome::Responded(status)))),
+        "expected requests {expected:?}, observed {actual:?}"
+    );
+    Ok(())
+}
+
+fn probe(supervisor: &mut Supervisor, context: &Context, server: &MockServer, token: &str) -> Result<()> {
+    let args = ["probe", "--backend-url", &server.backend_base_url()];
+    let healthy = cli(supervisor, context, &args, token)?;
+    check_requests(server, 0, &[(TBO_PRIMARY_PATH, 200), (USAGE_PATH, 200)])?;
+    let report = healthy.stdout_text();
+    ensure!(
+        healthy.success()
+            && report.contains("tbo/primary OK:")
+            && report.contains("synthetic-model")
+            && report.contains("wham/usage OK:")
+            && report.contains("Plan          : synthetic"),
+        "unexpected probe success report: {report}"
+    );
+    for (endpoint, name) in [(Endpoint::TboPrimary, "tbo/primary"), (Endpoint::Usage, "wham/usage")] {
+        for (status, hint) in [(401, "opendyv auth login"), (403, "OPENDYV_ACCOUNT_ID"), (429, "Wait before retrying")]
+        {
+            let start = server.requests().len();
+            server.push_fault(endpoint, Fault::Status(status));
+            let output = cli(supervisor, context, &args, token)?;
+            let (primary, usage) = if endpoint == Endpoint::TboPrimary { (status, 200) } else { (200, status) };
+            check_requests(server, start, &[(TBO_PRIMARY_PATH, primary), (USAGE_PATH, usage)])?;
+            ensure!(
+                libc::WIFEXITED(output.status) && !output.success(),
+                "probe {name} {status}: expected failure, got {}",
+                describe_status(output.status)
+            );
+            let report = output.stdout_text();
+            ensure!(
+                report.lines().any(|line| line.starts_with(&format!("{name} error:"))
+                    && line.contains(&status.to_string())
+                    && line.contains(hint)),
+                "missing actionable {name} {status} error: {report}"
+            );
+        }
+    }
+    (context.say)("e2e probe: tbo/primary and wham/usage each verified for 200, 401, 403 and 429");
+    Ok(())
+}
+
+pub fn overlay_commands() -> [Value; 8] {
+    [
+        json!({"type":"box","x":0.05,"y":0.4,"size":[0.15,0.2]}),
+        json!({"type":"rect","x":0.25,"y":0.4,"size":[0.15,0.2]}),
+        json!({"type":"fill","x":0.1,"y":0.1,"size":[0.8,0.2],"style":{"color":"#ff00ff"}}),
+        json!({"type":"circle","center":{"x":0.55,"y":0.5},"radius":0.1}),
+        json!({"type":"line","from":{"x":0.7,"y":0.4},"to":{"x":0.9,"y":0.6}}),
+        json!({"type":"polyline","points":[{"x":0.1,"y":0.7},{"x":0.2,"y":0.9},{"x":0.3,"y":0.7}]}),
+        json!({"type":"ink","ink":{"tool":"pen","gesture":"stroke","points":[{"x":0.4,"y":0.8},{"x":0.6,"y":0.8}],"size":12}}),
+        json!({"type":"label","at":{"x":0.7,"y":0.75},"text":"Lab"}),
+    ]
+}
+
+fn update(command: &Value) -> serde_json::Result<CommandUpdate> {
+    serde_json::from_value(json!({"op":"ready", "id":command["type"], "command":command}))
+}
+
+fn ready(id: &str, command: CommandBody) -> CommandUpdate {
+    CommandUpdate {
+        op: CommandUpdateOp::Ready,
+        id: id.into(),
+        command: Some(command),
+        input_video_capture_ntp_ms: None,
+        preview: None,
+        append: None,
+        field: None,
+        command_type: None,
+    }
+}
+
+fn results_complete(seen: &PeerObservation, start: usize, ids: &[String]) -> Result<bool> {
+    ensure!(seen.unparsed.is_empty() && seen.send_errors.is_empty(), "invalid or unsent DataChannel event");
+    let mut missing: HashSet<_> = ids.iter().map(String::as_str).collect();
+    ensure!(missing.len() == ids.len(), "duplicate scripted command ID");
+    for message in &seen.command_result_messages[start..] {
+        let event: Value = serde_json::from_slice(message)?;
+        ensure!(
+            event["type"] == "computer.command.results"
+                && event["event_id"].as_str().is_some_and(|id| !id.is_empty())
+                && event.get("batch_seq").is_none()
+                && event.get("held_modifiers").is_none_or(|held| held == &json!([])),
+            "unexpected results envelope: {event}"
+        );
+        let results = event["results"].as_array().context("missing command results")?;
+        ensure!(!results.is_empty(), "empty command results");
+        for result in results {
+            let id = result["command_id"].as_str().context("missing command ID")?;
+            ensure!(missing.remove(id), "unexpected or repeated result for {id}");
+            ensure!(*result == json!({"command_id": id, "status": "succeeded"}), "unexpected wire result: {result}");
+        }
+    }
+    Ok(missing.is_empty())
+}
+
+pub async fn verify_batch(
+    supervisor: &mut Supervisor,
+    peer: &MockPeer,
+    wait: Duration,
+    batch: u64,
+    commands: &[Value],
+) -> Result<()> {
+    let updates = commands.iter().map(update).collect::<serde_json::Result<Vec<_>>>()?;
+    let start = peer.observation().command_result_messages.len();
+    let ids: Vec<_> = updates.iter().map(|update| update.id.clone()).collect();
+    timeout(wait, peer.act(vec![PeerAction::commands(batch, updates)])).await??;
+    supervisor.wait_for(wait, &format!("batch {batch} results"), |_, _| {
+        Ok(results_complete(&peer.observation(), start, &ids)?.then_some(()))
+    })
+}
+
+fn verify_video(supervisor: &mut Supervisor, context: &Context, peer: &MockPeer) -> Result<()> {
+    let pattern = Pattern::new(WIDTH, HEIGHT).unwrap();
+    let mut previous = 0;
+    for _ in 0..2 {
+        let video = supervisor.wait_for(context.timeout, "a new decoded screen frame", |_, _| {
+            let seen = peer.observation();
+            let Some(video) = seen.video.iter().find(|v| v.track_id == VIDEO_TRACK_ID) else { return Ok(None) };
+            ensure!(video.error_count == 0, "screen decode failed: {:?}", video.errors);
+            Ok((video.frames > previous).then(|| video.clone()))
+        })?;
+        previous = video.frames;
+        ensure!(video.mime_type.eq_ignore_ascii_case("video/H264"), "unexpected codec {}", video.mime_type);
+        let frame = video.rgb.as_ref().context("missing decoded RGB")?;
+        let comparison = compare_cells_tolerant(frame, &pattern, H264_CELL_TOLERANCE)?;
+        ensure!(comparison.matches(), "screen frame {previous}: {comparison}");
+        (context.say)(&format!("e2e H.264 frame {previous}: {comparison}"));
+    }
+    Ok(())
+}
+
+pub fn verify(
+    supervisor: &mut Supervisor,
+    context: &Context,
+    log: &mut LogTail,
+    request_marker: &mut dyn FnMut(&mut Supervisor, u64) -> Result<()>,
+) -> Result<()> {
+    let count = dry_run(supervisor, context, &[], true)?;
+    assert_no_trailing_events_via_barrier(supervisor, log, context.timeout, "e2e dry-run", request_marker)?;
+    (context.say)(&format!("e2e dry-run: {count} input and overlay commands, 0 target events, clean stop"));
+    Ok(())
+}
+
+pub fn verify_without_video(supervisor: &mut Supervisor, context: &Context, env: &[(&str, &str)]) -> Result<usize> {
+    dry_run(supervisor, context, env, false)
+}
+
+fn dry_run(supervisor: &mut Supervisor, context: &Context, env: &[(&str, &str)], video: bool) -> Result<usize> {
+    let wait = context.timeout;
+    let token = synthetic_token()?;
+    let mut run_env = env.to_vec();
+    run_env.push(("OPENDYV_ACCESS_TOKEN", &token));
+    let mut updates: Vec<_> = all_desktop_input_commands().into_iter().map(|(id, cmd)| ready(id, cmd)).collect();
+    if video {
+        for command in overlay_commands() {
+            updates.push(update(&command)?);
+        }
+        updates.push(ready("clear", CommandBody::empty(CommandKind::ClearAnnotations)));
+    }
+    let mut ids: Vec<_> = updates.iter().map(|u| u.id.clone()).collect();
+    let peer = MockPeer::with_open_script(vec![PeerAction::SessionCreated, PeerAction::commands(1, updates)]);
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let server = runtime.block_on(MockServer::start(MockConfig {
+        answerer: Arc::new(peer.clone()),
+        expected_token: Some(token.clone()),
+        ..Default::default()
+    }))?;
+    let outcome = runtime.block_on(async {
+        let mut args = vec!["run", "--dry-run", "--no-audio", "--no-ice-servers"];
+        let backend = server.backend_base_url();
+        let signaling = server.signaling_url();
+        if video {
+            probe(supervisor, context, &server, &token)?;
+            args.extend(["--backend-url", &backend]);
+        } else {
+            args.extend(["--no-video", "--no-discovery", "--signaling-url", &signaling]);
+        }
+        let start = server.requests().len();
+        let name = if video { "opendyv-e2e-dry-run" } else { "opendyv-run-dry-run" };
+        let pid = supervisor.start_with(name, context.app_bin, args, &run_env, None)?;
+        supervisor.wait_for(wait, "dry-run command results", |_, _| {
+            Ok(results_complete(&peer.observation(), 0, &ids)?.then_some(()))
+        })?;
+        if video {
+            check_requests(&server, start, &[(TBO_PRIMARY_PATH, 200), (SIGNALING_PATH, 200)])?;
+            verify_video(supervisor, context, &peer)?;
+        }
+        ensure!(peer.observation().offered_audio == [false], "unexpected audio negotiation");
+        let stop = ready("stop-dry-run", CommandBody::empty(CommandKind::Stop));
+        ids.push(stop.id.clone());
+        let child = supervisor.expect_daemon_exit(pid)?;
+        timeout(wait, peer.act(vec![PeerAction::commands(2, vec![stop])])).await??;
+        supervisor.finish_expected_daemon(child, deadline(wait)?)?;
+        supervisor.wait_for(wait, "dry-run workers to exit", |_, _| Ok(process_group_empty(pid)?.then_some(())))?;
+        supervisor.wait_for(wait, "dry-run peer and tracks to close", |_, _| {
+            let seen = peer.observation();
+            Ok((seen.channel_closed && seen.video.iter().all(|v| v.closed)).then_some(()))
+        })?;
+        ensure!(results_complete(&peer.observation(), 0, &ids)?, "missing dry-run stop result");
+        let log = fs::read_to_string(supervisor.dir().join("logs").join(format!("{name}.log")))?;
+        ensure!(!log.contains(&token), "dry-run exposed the synthetic access token");
+        Ok(ids.len() - 1)
+    });
+    let shutdown = runtime.block_on(async {
+        timeout(wait, async {
+            peer.shutdown().await;
+            server.shutdown().await;
+        })
+        .await
+    });
+    runtime.shutdown_timeout(wait);
+    shutdown.context("timed out shutting down dry-run mock")?;
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observation(results: Value) -> PeerObservation {
+        let event = json!({"type":"computer.command.results","event_id":"event1","results":results});
+        PeerObservation { command_result_messages: vec![event.to_string().into()], ..Default::default() }
+    }
+
+    #[test]
+    fn wire_results_require_each_command_id_exactly_once() {
+        let ids = ["move".into(), "clear".into()];
+        let first = json!({"command_id":"move","status":"succeeded"});
+        let second = json!({"command_id":"clear","status":"succeeded"});
+        assert!(!results_complete(&observation(json!([first])), 0, &ids).unwrap());
+        assert!(results_complete(&observation(json!([second, first])), 0, &ids).unwrap());
+        assert!(results_complete(&observation(json!([first, first])), 0, &ids).is_err());
+    }
+
+    #[test]
+    fn wire_results_reject_legacy_success_and_plain_diagnostic_output() {
+        for result in [
+            json!({"command_id":"move","ok":true}),
+            json!({"command_id":"move","status":"succeeded","output":"dry-run"}),
+            json!({"command_id":"move","status":"failed"}),
+        ] {
+            assert!(results_complete(&observation(json!([result])), 0, &["move".into()]).is_err());
+        }
+    }
+}

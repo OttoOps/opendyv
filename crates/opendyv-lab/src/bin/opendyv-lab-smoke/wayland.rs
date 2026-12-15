@@ -163,6 +163,10 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     )?;
     supervisor.set_env("LIBEI_SOCKET", eis_socket_name);
 
+    crate::e2e::doctor(supervisor, context, DisplayServer::Wayland)?;
+    let (doctor_conns, _) = eis_bridge.sync_snapshot(supervisor, context.timeout)?;
+    ensure!(doctor_conns > 0, "doctor did not probe the lab EIS socket");
+
     let mut eis_barrier = |sup: &mut Supervisor, marker_id: u64| -> Result<()> {
         let _ = eis_bridge.sync_snapshot(sup, context.timeout)?;
         input.sync(sup)?;
@@ -171,7 +175,8 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
 
     // Under `--dry-run`, `opendyv` must emit 0 synthetic events AND never open `$LIBEI_SOCKET`.
     input_verify::verify_dry_run_isolation(supervisor, &mut log, context, "wayland EIS env", &[], &mut eis_barrier)?;
-    let (dry_run_conns, _) = eis_bridge.sync_snapshot(supervisor, context.timeout)?;
+    crate::e2e::verify(supervisor, context, &mut log, &mut eis_barrier)?;
+    let dry_run_conns = eis_bridge.sync_snapshot(supervisor, context.timeout)?.0 - doctor_conns;
     ensure!(dry_run_conns == 0, "Wayland --dry-run opened {dry_run_conns} EIS socket connection(s), expected 0");
     (context.say)("dry-run (wayland EIS env): verified 0 connections opened to $LIBEI_SOCKET");
 

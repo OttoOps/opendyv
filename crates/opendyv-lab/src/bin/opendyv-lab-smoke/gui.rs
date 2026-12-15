@@ -1,76 +1,20 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context as _, Result, ensure};
 use opendyv_lab::fiducial::Rgb;
 use opendyv_lab::mock::{MockConfig, MockPeer, MockServer, PeerAction};
-use opendyv_protocol::{ClientEvent, CommandUpdate, SafetyOutcome, ServerEvent};
-use serde_json::{Value, json};
+use opendyv_protocol::{ClientEvent, SafetyOutcome, ServerEvent};
+use serde_json::json;
 use tokio::time::timeout;
 
 use crate::capture::Frame;
+use crate::e2e::{overlay_commands, verify_batch};
 use crate::supervisor::{Supervisor, deadline, process_group_empty};
 use crate::{Context, HEIGHT, WIDTH};
 
 const PROMPT: &str = "Mark the lab preview";
-
-fn initial_commands() -> [Value; 9] {
-    [
-        json!({"type":"move","at":{"x":10,"y":20}}),
-        json!({"type":"box","x":0.05,"y":0.4,"size":[0.15,0.2]}),
-        json!({"type":"rect","x":0.25,"y":0.4,"size":[0.15,0.2]}),
-        json!({"type":"fill","x":0.1,"y":0.1,"size":[0.8,0.2],"style":{"color":"#ff00ff"}}),
-        json!({"type":"circle","center":{"x":0.55,"y":0.5},"radius":0.1}),
-        json!({"type":"line","from":{"x":0.7,"y":0.4},"to":{"x":0.9,"y":0.6}}),
-        json!({"type":"polyline","points":[{"x":0.1,"y":0.7},{"x":0.2,"y":0.9},{"x":0.3,"y":0.7}]}),
-        json!({"type":"ink","ink":{"tool":"pen","gesture":"stroke","points":[{"x":0.4,"y":0.8},{"x":0.6,"y":0.8}],"size":12}}),
-        json!({"type":"label","at":{"x":0.7,"y":0.75},"text":"Lab"}),
-    ]
-}
-
-async fn verify_batch(
-    supervisor: &mut Supervisor,
-    peer: &MockPeer,
-    wait: Duration,
-    batch: u64,
-    commands: &[Value],
-) -> Result<()> {
-    let updates = commands
-        .iter()
-        .map(|command| {
-            serde_json::from_value::<CommandUpdate>(json!({"op":"ready","id":command["type"],"command":command}))
-        })
-        .collect::<serde_json::Result<Vec<_>>>()?;
-    timeout(wait, peer.act(vec![PeerAction::commands(batch, updates)])).await??;
-    supervisor.wait_for(wait, &format!("GUI batch {batch} results"), |_, _| {
-        let seen = peer.observation();
-        let results: Vec<_> = seen
-            .received
-            .iter()
-            .filter_map(|event| match event {
-                ClientEvent::ComputerCommandResults { batch_seq: Some(seq), results } if *seq == batch => Some(results),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        for result in &results {
-            ensure!(result.ok, "GUI command failed: {result:?}");
-            if result.command_id == "move" {
-                ensure!(result.output.as_deref() == Some("dry-run"), "GUI did not simulate move: {result:?}");
-            }
-        }
-        if results.len() < commands.len() {
-            return Ok(None);
-        }
-        ensure!(
-            results.len() == commands.len()
-                && commands.iter().all(|cmd| results.iter().any(|r| cmd["type"] == r.command_id)),
-            "unexpected GUI batch {batch} results: {results:?}"
-        );
-        Ok(Some(()))
-    })
-}
 
 fn fill_position(frame: &Frame) -> Option<(u32, u32)> {
     for y in 0..frame.height {
@@ -141,7 +85,9 @@ pub fn verify(
         })?;
         (context.say)("gui: mock peer received the initial prompt and decoded a desktop frame");
 
-        verify_batch(supervisor, &peer, wait, 1, &initial_commands()).await?;
+        let mut commands = vec![json!({"type":"move","at":{"x":10,"y":20}})];
+        commands.extend(overlay_commands());
+        verify_batch(supervisor, &peer, wait, 1, &commands).await?;
         let drawn = supervisor.dir().join("gui-drawn");
         let mut position = supervisor
             .wait_for(wait, "GUI preview fill", |sup, until| Ok(fill_position(&screen(sup, until, &drawn)?)))?;

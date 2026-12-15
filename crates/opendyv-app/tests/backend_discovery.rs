@@ -324,7 +324,7 @@ async fn cli_redacts_echoed_credentials_in_401_403_429_responses_across_run_and_
         let server = EchoErrorServer::start(status_line).await;
         let probe = run_cli(&["probe", "--backend-url", &format!("{}/backend-api", server.origin)]).await;
         assert_eq!(server.stop(), 2, "probe must query both tbo/primary and wham/usage");
-        assert!(probe.status.success());
+        assert!(!probe.status.success());
         assert_no_secrets(&probe);
         let stdout = String::from_utf8_lossy(&probe.stdout);
         let tbo_line =
@@ -455,7 +455,7 @@ async fn probe_surfaces_plan_rate_limit_entitlement_and_error_hints_without_leak
     limited_server.push_fault(Endpoint::TboPrimary, Fault::Status(403));
 
     let limited = run_cli(&["probe", "--backend-url", &limited_server.backend_base_url()]).await;
-    assert!(limited.status.success(), "stderr: {}", String::from_utf8_lossy(&limited.stderr));
+    assert!(!limited.status.success(), "stderr: {}", String::from_utf8_lossy(&limited.stderr));
     assert_no_secrets(&limited);
     let limited_out = String::from_utf8_lossy(&limited.stdout);
     assert!(limited_out.contains("403 Forbidden"), "{limited_out}");
@@ -470,7 +470,7 @@ async fn probe_surfaces_plan_rate_limit_entitlement_and_error_hints_without_leak
     fault_server.push_fault(Endpoint::Usage, Fault::Status(429));
 
     let faulted = run_cli(&["probe", "--backend-url", &fault_server.backend_base_url()]).await;
-    assert!(faulted.status.success(), "stderr: {}", String::from_utf8_lossy(&faulted.stderr));
+    assert!(!faulted.status.success(), "stderr: {}", String::from_utf8_lossy(&faulted.stderr));
     assert_no_secrets(&faulted);
     let faulted_out = String::from_utf8_lossy(&faulted.stdout);
     assert!(faulted_out.contains("401 Unauthorized"), "{faulted_out}");

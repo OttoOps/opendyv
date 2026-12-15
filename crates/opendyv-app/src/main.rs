@@ -812,14 +812,17 @@ async fn cmd_probe(backend_url: Option<&str>) -> Result<()> {
     let _ = std::io::stdout().flush();
 
     let tbo_result = client.fetch_tbo_primary(&creds).await;
+    let tbo_ok = tbo_result.is_ok();
     let (tbo_section, tbo_summary) = format_tbo_primary_section(&client, tbo_result, &creds)?;
     print!("{tbo_section}");
     let _ = std::io::stdout().flush();
 
     let usage_result = client.fetch_usage(&creds).await;
+    let usage_ok = usage_result.is_ok();
     let usage_section = format_usage_section(usage_result, &tbo_summary, &creds);
     print!("{usage_section}");
     let _ = std::io::stdout().flush();
+    anyhow::ensure!(tbo_ok && usage_ok, "one or more backend probes failed");
     Ok(())
 }
 
