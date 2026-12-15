@@ -56,7 +56,9 @@ The `publish-image` job in `.github/workflows/ci.yml` publishes
 plus the runner UID and GID for D-Bus and bind mount ownership. A push
 builds missing tags. The Monday refresh and a manual CI run on `main`
 rebuild the image even when the inputs are unchanged, picking up Ubuntu
-and stable Rust updates.
+and stable Rust updates. The `candidate-image` job stages a run-specific
+tag. Both checks must pull that exact digest and pass before `publish-image`
+updates the shared tag. A failed pull or check leaves the prior tag in place.
 
 Pull requests and merge groups have read-only package access. If the tag
 is missing or inaccessible, each job builds from its checkout without

@@ -3,8 +3,8 @@ set -euo pipefail
 
 inputs=(lab/Containerfile lab/install-deps.sh .cargo-lane/golden-setup.sh)
 hash=$(sha256sum "${inputs[@]}" | sha256sum | cut -d' ' -f1)
-OPENDYV_LAB_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-lab:$hash-$(id -u)-$(id -g)"
-export OPENDYV_LAB_IMAGE
+repo="ghcr.io/${GITHUB_REPOSITORY,,}-lab"
+stable="$repo:$hash-$(id -u)-$(id -g)"
 
 DOCKER_CONFIG=$(mktemp -d)
 export DOCKER_CONFIG
@@ -16,19 +16,33 @@ fi
 unset GH_TOKEN
 
 case "$1" in
-  publish)
-    if [[ $GITHUB_EVENT_NAME == push ]] && docker buildx imagetools inspect "$OPENDYV_LAB_IMAGE" >/dev/null; then
-      echo "Already published $OPENDYV_LAB_IMAGE"
+  stage)
+    if [[ $GITHUB_EVENT_NAME == push ]] && docker buildx imagetools inspect "$stable" >/dev/null; then
+      echo "Already published $stable"
       exit 0
     fi
-    lab/container build
-    docker push "$OPENDYV_LAB_IMAGE"
+    candidate="$repo:candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+    OPENDYV_LAB_IMAGE=$candidate lab/container build
+    docker push "$candidate"
+    digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$candidate")
+    [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+    echo "digest=$digest" >> "$GITHUB_OUTPUT"
+    ;;
+  publish)
+    docker buildx imagetools create --prefer-index=false --tag "$stable" "$repo@${CANDIDATE_DIGEST:?}"
     ;;
   prepare)
-    if docker pull "$OPENDYV_LAB_IMAGE"; then
-      image_id=$(docker image inspect --format '{{.Id}}' "$OPENDYV_LAB_IMAGE")
+    image=$stable
+    if [[ -n ${CANDIDATE_DIGEST:-} ]]; then
+      image="$repo@$CANDIDATE_DIGEST"
+    fi
+    if docker pull "$image"; then
+      image_id=$(docker image inspect --format '{{.Id}}' "$image")
+    elif [[ -n ${CANDIDATE_DIGEST:-} ]]; then
+      echo "::error::Cannot validate $image"
+      exit 1
     else
-      echo "::warning::Building $OPENDYV_LAB_IMAGE locally because it could not be pulled"
+      echo "::warning::Building $stable locally because it could not be pulled"
       image_id=$(lab/container build)
     fi
     {

@@ -57,11 +57,13 @@ jobs:
           echo "code=$code"
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
-  publish-image:
+  candidate-image:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.stage.outputs.digest }}
     permissions:
       contents: read
       packages: write
@@ -69,14 +71,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Publish the Linux CI image
+      - name: Stage the Linux CI image
+        id: stage
         env:
           GH_TOKEN: ${{ github.token }}
-        run: lab/ci-image publish
+        run: lab/ci-image stage
 
   platform:
     name: check (${{ matrix.os }})
-    needs: [changes, publish-image]
+    needs: [changes, candidate-image]
     permissions:
       contents: read
       packages: read
@@ -114,6 +117,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
+          CANDIDATE_DIGEST: ${{ needs.candidate-image.outputs.digest }}
         run: lab/ci-image prepare
 
       - uses: dtolnay/rust-toolchain@stable
@@ -149,7 +153,7 @@ jobs:
 
   lab-smoke:
     name: lab smoke (ubuntu-latest)
-    needs: [changes, publish-image]
+    needs: [changes, candidate-image]
     permissions:
       contents: read
       packages: read
@@ -201,3 +205,20 @@ jobs:
             true/success/success|false/skipped/skipped) ;;
             *) exit 1 ;;
           esac
+
+  publish-image:
+    needs: [candidate-image, check]
+    if: needs.candidate-image.outputs.digest != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Promote the tested Linux CI image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_DIGEST: ${{ needs.candidate-image.outputs.digest }}
+        run: lab/ci-image publish

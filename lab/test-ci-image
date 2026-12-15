@@ -10,6 +10,7 @@ cp "$root"/lab/{ci-image,container,Containerfile,install-deps.sh} lab/
 cp "$root"/.cargo-lane/golden-setup.sh .cargo-lane/
 
 export PATH="$tmp:$PATH" CONTAINER_ENGINE=docker GITHUB_WORKSPACE="$tmp" GITHUB_ENV="$tmp/env"
+export GITHUB_RUN_ID=42 GITHUB_RUN_ATTEMPT=1 GITHUB_OUTPUT="$tmp/outputs"
 export GITHUB_REPOSITORY=Owner/Project GITHUB_ACTOR=ci GH_TOKEN=test
 cat > docker <<'DOCKER'
 #!/usr/bin/env bash
@@ -17,7 +18,17 @@ set -euo pipefail
 echo "$1" >> calls
 case "$1" in
   login) cat >/dev/null ;;
-  pull|buildx) echo "${!#}" > tag; [[ ${HIT:-} == yes ]] ;;
+  pull) echo "$2" > tag; [[ ${HIT:-} == yes ]] ;;
+  buildx)
+    if [[ $3 == create ]]; then
+      echo "$6" > tag
+      echo "$7" > source
+    elif [[ ${!#} == *:candidate-* ]]; then
+      printf 'sha256:%064d' 1
+    else
+      [[ ${HIT:-} == yes ]]
+    fi
+    ;;
   image) echo sha256:remote ;;
   build)
     while [[ $1 != --iidfile ]]; do shift; done
@@ -33,6 +44,7 @@ chmod +x docker
 run_image() {
   : > calls
   : > "$GITHUB_ENV"
+  : > "$GITHUB_OUTPUT"
   lab/ci-image "$1" > output
   [[ $(paste -sd ' ' calls) == "$2" ]]
 }
@@ -44,10 +56,20 @@ original=$(<tag)
 run_image prepare 'login pull build'
 grep -qx OPENDYV_LAB_IMAGE_ID=sha256:local env
 export GITHUB_EVENT_NAME=push
-HIT=yes run_image publish 'login buildx'
-run_image publish 'login buildx build push'
-[[ $(<tag) == "$original" ]]
-GITHUB_EVENT_NAME=schedule HIT=yes run_image publish 'login build push'
+HIT=yes run_image stage 'login buildx'
+[[ ! -s $GITHUB_OUTPUT ]]
+run_image stage 'login buildx build push buildx'
+[[ $(<tag) == ghcr.io/owner/project-lab:candidate-42-1 ]]
+GITHUB_EVENT_NAME=schedule HIT=yes run_image stage 'login build push buildx'
+digest=$(printf 'sha256:%064d' 1)
+grep -qx "digest=$digest" "$GITHUB_OUTPUT"
+CANDIDATE_DIGEST=$digest HIT=yes run_image prepare 'login pull image'
+[[ $(<tag) == "ghcr.io/owner/project-lab@$digest" ]]
+: > calls
+if CANDIDATE_DIGEST=$digest lab/ci-image prepare > output; then exit 1; fi
+[[ $(paste -sd ' ' calls) == 'login pull' ]]
+CANDIDATE_DIGEST=$digest run_image publish 'login buildx'
+[[ $(<tag) == "$original" && $(<source) == "ghcr.io/owner/project-lab@$digest" ]]
 for file in lab/Containerfile lab/install-deps.sh .cargo-lane/golden-setup.sh; do
   echo >> "$file"
   run_image prepare 'login pull build'
@@ -55,6 +77,6 @@ for file in lab/Containerfile lab/install-deps.sh .cargo-lane/golden-setup.sh; d
   cp "$root/$file" "$file"
 done
 : > calls
-if FAIL_BUILD=yes lab/ci-image publish; then exit 1; fi
+if FAIL_BUILD=yes lab/ci-image stage; then exit 1; fi
 if grep -qx push calls; then exit 1; fi
 echo 'Linux CI image tests passed'
