@@ -492,13 +492,16 @@ impl OverflowDiagnostics {
         if self.queue.len() < MAX_OVERFLOW_DIAGNOSTICS {
             self.queue.push_back(event);
         } else if matches!(event, ServerEvent::SessionClosed { .. }) {
-            if let Some(pos) = self.queue.iter().position(|e| !matches!(e, ServerEvent::SessionClosed { .. })) {
-                self.queue.remove(pos);
+            if !self.queue.iter().any(|e| matches!(e, ServerEvent::SessionClosed { .. })) {
+                self.queue.pop_back();
                 self.omitted_errors = self.omitted_errors.saturating_add(1);
                 self.queue.push_back(event);
             }
-        } else {
+        } else if self.queue.iter().any(|e| matches!(e, ServerEvent::Error { .. })) {
             self.omitted_errors = self.omitted_errors.saturating_add(1);
+        } else {
+            self.queue.pop_back();
+            self.queue.push_back(event);
         }
     }
 
@@ -2275,6 +2278,7 @@ a=end-of-candidates\r\n";
         while let Some(ev) = overflow.pop_front() {
             drained.push(ev);
         }
+        assert!(matches!(drained.first(), Some(ServerEvent::Error { code: Some(code), .. }) if code == "e0"));
         assert!(
             drained.iter().any(|ev| matches!(
                 ev,
@@ -2291,6 +2295,20 @@ a=end-of-candidates\r\n";
             "expected explicit truncation notice for 4 omitted errors, got tail {:?}",
             drained.last()
         );
+    }
+
+    #[test]
+    fn repeated_closes_preserve_the_first_overflow_error() {
+        let mut overflow = OverflowDiagnostics::default();
+        for _ in 0..MAX_OVERFLOW_DIAGNOSTICS {
+            overflow.push(ServerEvent::SessionClosed { reason: None, message: None });
+        }
+        overflow.push(ServerEvent::Error { code: Some("first".into()), message: None });
+        overflow.push(ServerEvent::SessionClosed { reason: None, message: None });
+        overflow.push(ServerEvent::Error { code: Some("later".into()), message: None });
+        let first_error =
+            std::iter::from_fn(|| overflow.pop_front()).find(|ev| matches!(ev, ServerEvent::Error { .. }));
+        assert!(matches!(first_error, Some(ServerEvent::Error { code: Some(code), .. }) if code == "first"));
     }
 
     #[tokio::test]
