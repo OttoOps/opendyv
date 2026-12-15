@@ -1,11 +1,12 @@
 # Validation lab
 
-The validation lab opens `opendyv gui` on a private X11 or headless Wayland
-desktop and connects it to a local mock Skydive peer. After the launcher
-closes, the runner opens the `opendyv-lab` target window, compares a screen
-capture with its fiducial grid pixel for pixel and checks the JSONL log for
-pointer, wheel and key events. Both sessions run alongside your desktop
-without touching it.
+The lab runs the compiled `opendyv` client against a local mock Skydive
+backend and WebRTC peer. It starts a private X11 desktop with Xvfb and
+Openbox or a headless Wayland desktop with Sway, PipeWire, a ScreenCast
+portal and an in-lab EIS server. Both run the same five
+[end-to-end scenarios](#automated-end-to-end-scenarios) without a Skydive
+account. The [native Ubuntu checklist](#native-ubuntu-desktop-smoke-checklist)
+requires a separate pass on each desktop.
 
 ## Run the smoke tests
 
@@ -16,10 +17,11 @@ lab/container x11
 lab/container wayland
 ```
 
-The first run creates the `opendyv-lab:local` image from `lab/Containerfile`
-and builds the app and lab binaries inside it. Later runs reuse both. The
-Cargo registry, the build output and the kept work directories live under
-`~/.cache/opendyv-lab`, or `$OPENDYV_LAB_CACHE` when it is set. The container
+The wrapper builds `opendyv-lab:local` from `lab/Containerfile` and runs
+`lab/smoke` inside it. Later runs can reuse cached image layers and Cargo
+builds. The Cargo registry, build output and kept work directories live under
+`$OPENDYV_LAB_CACHE`, which defaults to `$XDG_CACHE_HOME/opendyv-lab` or
+`~/.cache/opendyv-lab`. The container
 mounts the repository read-only and runs as your user. It gets no display
 socket, no session bus and no runtime directory from the host, and it has its
 own network namespace, so the abstract X11 sockets of your desktop are out of
@@ -28,8 +30,8 @@ The image supplies a passwd entry for your UID so D-Bus can identify the
 caller. Rootless Podman uses `--userns=keep-id` to preserve ownership of the
 cache. `lab/container shell` opens a shell in the same image.
 
-On Ubuntu 24.04, which is the container's base image, you can run the tests
-without a container:
+On Ubuntu 24.04 with `build-essential` and stable Rust 1.95 or later, you
+can run the same isolated desktops without a container.
 
 ```sh
 lab/install-deps.sh
@@ -68,7 +70,8 @@ includes that ID in its cache key and caches the Cargo registry and build
 output under `lab-cache/`. The platform job uploads
 `lab-cache/target/release/opendyv` as `opendyv-linux-x86_64`.
 
-The `lab-smoke` job runs as the ordinary runner user.
+The `lab-smoke` job appears as `lab smoke (ubuntu-latest)` and runs as the
+ordinary runner user.
 
 - It is gated by the `changes` job's `code` output. On pull requests and
   merge groups, path and release-bump filtering runs it whenever code,
@@ -91,7 +94,8 @@ The `lab-smoke` job runs as the ordinary runner user.
 | --- | --- | --- |
 | Display server | Xvfb on the first free display, 1280x720, depth 24 | sway (1.9 in the Ubuntu 24.04 container), headless backend, pixman renderer, output `HEADLESS-1` at 1280x720 scale 1 |
 | Window manager | openbox | sway, with no bar, no borders and Xwayland off |
-| Capture | `xwd -root`, read as XWD | `grim -t ppm` over wlr-screencopy |
+| Reference capture | `xwd -root`, read as XWD | `grim -t ppm` over wlr-screencopy |
+| Client capture | MIT-SHM or `GetImage` | Portal `ScreenCast` and PipeWire |
 | Input | XTEST through `xdotool` and `DesktopCommandExecutor` (`enigo`) | a wlroots virtual pointer and virtual keyboard held open by the smoke runner, bridged to an in-lab EIS v3 server over `$LIBEI_SOCKET` for `DesktopCommandExecutor` (`LinuxWaylandPortal`), plus a scoped `ydotool` 1.x fallback probe over a live `AF_UNIX`/`SOCK_DGRAM` socket |
 | Session services | none | private D-Bus session bus, PipeWire, WirePlumber, `xdg-desktop-portal` with `xdg-desktop-portal-wlr` |
 
@@ -111,9 +115,54 @@ remove a device on every call. The seat then gains and loses its pointer
 before the lab window binds a `wl_pointer`, so the window never sees the
 events.
 
-## What the smoke test checks
+## Automated end-to-end scenarios
 
-`opendyv-lab-smoke x11` and `opendyv-lab-smoke wayland` run the same steps:
+Both `lab/smoke` commands and their `lab/container` equivalents run these
+checks. The runner supplies a synthetic token and checks for it in the
+output of `doctor` and `probe` and the session logs. It points `probe` and
+`run` at the mock with `--backend-url` and passes `--no-ice-servers` to
+`run` so WebRTC uses only host candidates.
+
+1. **`opendyv doctor --json`** must report Linux, one primary 1280x720
+   display and ready capture, input and authentication. The runner checks
+   `auth.source` for `env_var`. On X11 it expects physical coordinates,
+   XTEST and `enigo`. On Wayland it expects logical coordinates, a reachable
+   EIS socket and `linux_wayland_portal`. The video checks below exercise
+   the capture backend.
+2. **`opendyv probe`** requests `tbo/primary` and then `wham/usage`. Two
+   HTTP 200 responses must produce the synthetic model and plan and exit
+   zero. The mock then returns 401, 403 and 429 on each endpoint in turn
+   while the other returns 200. Each run must query both endpoints, name
+   the failed endpoint and status, print a recovery hint and exit nonzero.
+3. **`opendyv run --dry-run --no-audio`** discovers the signaling URL,
+   connects over WebRTC and receives scripted input, drawing and clear
+   commands. The peer checks `computer.command.results` for exactly one
+   `succeeded` result per command ID and decodes two successive samples of
+   the H.264 screen track. Each sample must match all 160 color cells in
+   the fullscreen `opendyv-lab` grid within the codec tolerance. After
+   `stop`, the runner asks the target to write a marker to its JSONL log.
+   No input events may precede that marker during the dry run.
+   On Wayland the runner also checks for zero new EIS connections,
+   counting the earlier `doctor` probe separately.
+4. **`opendyv run --no-audio`** repeats discovery and video checks with
+   live input. The runner compares `move`, `click`, `drag`, `scroll`, `text`,
+   `press`, `hold`, `hotkey` and `release` against the ordered pointer,
+   button, wheel and key events in the JSONL log. It checks the results
+   for eight drawing commands, waits for a newer matching frame and checks
+   for stray input before sending `annotations.clear` separately. The CLI
+   keeps annotations in memory. The GUI check below verifies visible pixels.
+5. **Shutdown** starts a fresh live session for each of `stop`, `hangup`,
+   `session.closed` and `SIGINT`. The target must see the left mouse button,
+   Shift and Control go down before the trigger and come up on exit.
+   By the shutdown deadline the client must exit zero, leave its process
+   group empty and stop streaming. The peer must observe a closed video
+   track, DataChannel and peer connection without a decode or connection
+   failure. On Wayland the runner also checks for EIS disconnects and
+   waits for the session's PipeWire video nodes to disappear.
+
+## GUI, capture and input checks
+
+The runner also tests the launcher and the individual platform backends.
 
 1. Start the session and wait until it is ready. For X11 that means Xvfb
    reports its display and openbox sets `_NET_SUPPORTING_WM_CHECK` and focuses
@@ -186,7 +235,7 @@ events.
      `MockServer`/`MockPeer` WebRTC peer for every structured desktop command.
      Confirm every `opendyv exec --dry-run` call returns `ok: true` with output
      `"dry-run"`, every `opendyv run --dry-run` WebRTC command result succeeds
-     (`status: "succeeded"`, deserialized as `ok: true`), and zero synthetic
+     (`status: "succeeded"`), and zero synthetic
      input events reach `opendyv-lab`. On Wayland with
      `$LIBEI_SOCKET` active, also confirm zero connections open to the EIS
      socket; with a mock `ydotoold` socket on `PATH`, confirm zero `ydotool`
@@ -232,6 +281,8 @@ events.
    geometry, and frame/logical coordinate resolution.
 10. Stop every process the session started and confirm that none is left.
 
+## Reading the results
+
 The output has one line per step and ends with `PASS <session>`,
 `FAIL <session>: <reason>` or `INTERRUPTED <session>`. Lines that start with
 `GAP` name behavior the run did not check.
@@ -241,13 +292,6 @@ would block. It retries the final line for up to 250 ms and checks for
 interrupts on each attempt. Use the exit code if the pipe stays full.
 The runner removes the work directory only after it decides the exit code
 is zero and you haven't passed `--keep`. Failures and interrupts keep it.
-
-```text
-wayland: capture (grim, wlr-screencopy): 921600/921600 pixels match the fiducial
-wayland: input (wlroots virtual pointer and keyboard): one wheel step up logged one scroll
-wayland: cleanup: 8 process(es) stopped, none left
-PASS wayland in 0.7 s
-```
 
 | Exit code | Meaning |
 | --- | --- |
@@ -259,7 +303,8 @@ PASS wayland in 0.7 s
 wait for each step, 20 by default. The commands in a readiness check share
 one deadline. All capture attempts and comparisons share another.
 `--keep` keeps the work directory after a
-pass. `--lab-bin <path>` tests another `opendyv-lab` binary.
+pass. Use `--lab-bin <path>` to test another `opendyv-lab` target or
+`--app-bin <path>` to test another `opendyv` client.
 
 ## Isolation and cleanup
 
@@ -303,54 +348,146 @@ including to children it adopts during cleanup. The run fails if `waitpid`
 cannot confirm that the runner has no children left. A separate thread
 handles Wayland input so a stalled compositor cannot block cleanup.
 
-## Known gaps
+## Limits of the lab
 
-- The Wayland session has no Xwayland. Native Wayland display discovery is
-  exercised against sway (`wl_output` + `xdg-output-unstable-v1`), including a
-  second HiDPI output at scale 2. Screen capture is exercised end-to-end over
-  both `grim` (wlr-screencopy) and `H264ScreenCapturer` (XDG Desktop Portal
-  `ScreenCast` + PipeWire `wayland-pipewire`) against `xdg-desktop-portal-wlr`
-  without an interactive chooser dialog.
-- Wayland EIS input is verified end-to-end against `opendyv-lab` through an
-  in-lab EIS v3 server over `$LIBEI_SOCKET` bridged to sway's wlroots virtual
-  pointer and virtual keyboard (compiled from the standard US XKB layout). The
-  `ydotool` fallback is verified with a scoped CLI stub over a live
-  `AF_UNIX`/`SOCK_DGRAM` socket. Kernel `/dev/uinput` delivery through a real
-  `ydotoold` daemon requires root or `uinput` group access that neither the
-  container nor a stock CI runner has, and interactive GNOME or KDE
-  `RemoteDesktop` portal consent dialogs are outside the headless sway session.
-- The fiducial capture and input checks run at scale 1 with one output;
-  multi-output HiDPI (scale 2) is currently verified for display discovery on
-  Wayland.
-- Only sway is covered on Wayland in automated CI. GNOME, KDE and Weston are
-  not.
-- No test shows that the WirePlumber override keeps the host's devices
-  closed. In the container, WirePlumber lists no ALSA device even with its
-  defaults, so the two setups look the same there.
+- The mock accepts synthetic credentials and offers without audio. The
+  five scenarios do not test a real account, microphone or speakers.
+  The default Skydive endpoint rejected offers without audio with HTTP 400
+  during testing on 2026-12-15. Linux builds currently report `macos` in
+  `session.computer.platform` because that endpoint rejected `linux`.
+- Headless Sway runs without Xwayland. The lab selects the monitor without
+  a chooser and connects to its own EIS server through `$LIBEI_SOCKET`.
+  That skips interactive GNOME or KDE consent and compositor EIS setup.
+  The `ydotool` stub tests the CLI and socket contract. It cannot verify
+  kernel input delivery through a real `ydotoold` and `/dev/uinput`.
+- The five scenarios use one output at scale 1. Separate probes cover X11
+  capture at high DPI and Wayland display discovery with a second scaled
+  output. They do not verify live control across mixed-DPI monitors.
+- The container exposes no ALSA devices even with WirePlumber's defaults,
+  so the lab cannot verify the effect of disabling its device monitors.
 
-## Manual verification on GNOME Wayland
+## Native Ubuntu desktop smoke checklist
 
-Because automated CI runs headless sway with `xdg-desktop-portal-wlr`, verify
-interactive portal consent, PipeWire streaming, and GNOME/Mutter teardown on a
-live GNOME Wayland desktop:
+Run the checklist twice on Ubuntu GNOME, once logged into Wayland and once
+into a native X11 session. An Xwayland window inside GNOME Wayland still
+belongs to the Wayland pass. Both results are pending on
+[#24](https://github.com/OttoOps/opendyv/issues/24).
+
+Use a disposable desktop with a blank editor, no private windows or
+notifications, and a headset. Live sessions share the screen and can open
+the microphone even with `--dry-run`. Only enable live control when it is
+safe for the peer to click and type. Use the default backends with
+`OPENDYV_INPUT_BACKEND`, `LIBEI_SOCKET`, `OPENDYV_BACKEND_URL` and
+`OPENDYV_SIGNALING_URL` unset. Build from the checkout you are testing.
 
 ```sh
-cargo run -- doctor --json
-cargo run -p opendyv-lab --bin opendyv-lab-smoke -- probe-capture --max-width 1280 --fps 2 --frames 5 --pace-ms 150
+cargo build --locked --target-dir target -p opendyv-app --bin opendyv
+export PATH="$PWD/target/debug:$PATH"
+git rev-parse HEAD
+echo "$XDG_SESSION_TYPE"
 ```
 
-Checklist:
+### Desktop and account
 
-1. `opendyv doctor --json` reports `display_server: wayland`, `display_coordinate_space: logical`,
-   accurate logical dimensions and HiDPI `scale_factor`, and the Portal/PipeWire capture note.
-2. `probe-capture` opens GNOME's screen-sharing portal dialog once (no per-frame prompts or
-   screenshot flashes).
-3. Cancelling the portal dialog returns a clear cancellation error and leaves no GNOME
-   recording indicator active.
-4. Accepting the primary monitor (while moving the pointer or showing a changing window so a
-   damage-driven compositor emits live frames) streams H.264 frames (`wayland-pipewire`),
-   enforces live PipeWire source-frame progress across the paced loop, verifies `Session::Close()`
-   and PipeWire producer/consumer/link cleanup on `H264ScreenCapturer::stop()`, and clears the
-   GNOME recording indicator (`opendyv run` stops and joins the capture worker on Ctrl-C and
-   `/quit` since #67; fail-fast capture startup is still pending in the follow-up runner
-   lifecycle PR for `#18`).
+- [ ] Run `opendyv doctor --json`. Check `platform.display_server`,
+  `platform.display_coordinate_space`, `platform.displays` and
+  `platform.input_backend` against the desktop. Expect `wayland`, `logical`
+  and `linux_wayland_portal` for GNOME EIS, or `x11`, `physical` and
+  `enigo` with XTEST. Verify the primary monitor, dimensions and scale.
+  Check `readiness` for capture, input, audio and auth. If the portal is
+  idle, repeat after activation. Record any fallback backend separately.
+- [ ] With a signed-in Skydive account, run `opendyv probe` and check
+  `echo $?` immediately. Expect zero and both OK sections. Check the
+  primary URL, entitlement hints and usage before starting a live session.
+  Record a failed request and its nonzero exit without posting credentials.
+
+### Local capture and consent
+
+Run the capture probe in the desktop session. On Wayland it needs
+`pw-dump` from `pipewire-bin`. Keep a window moving during capture so the
+compositor has fresh frames to send.
+
+```sh
+cargo run --locked -p opendyv-lab --bin opendyv-lab-smoke -- \
+  probe-capture --max-width 1280 --fps 2 --frames 5 --pace-ms 150
+```
+
+- [ ] On Wayland, cancel the screen-sharing chooser first. Expect an
+  error, a nonzero exit and no remaining sharing indicator. Repeat and
+  select the primary monitor. Expect one consent prompt for the stream,
+  `wayland-pipewire`, positive `late_source_frames_delta`,
+  `teardown_verified: true`, `remaining_pipewire_streams: 0` and the
+  indicator to disappear on exit.
+- [ ] On X11, expect direct capture without a portal prompt. Check for
+  `x11-shm` or the `x11-getimage` fallback. Repeat with `--no-shm` appended
+  to the probe command to exercise `x11-getimage`.
+- [ ] On both desktops, check that `frames_decoded` is 5 and the encoded
+  and decoded dimensions agree. A normal desktop lacks the lab grid, so
+  `cells_mismatched` can be nonzero.
+
+### Audio on the native desktop
+
+Use the loopback peer for a repeatable audio test, including when the
+live endpoint rejects `--no-audio`. Start it in a second terminal.
+
+```sh
+cargo run --locked -p opendyv-lab --bin opendyv-mock -- --peer --port 9000
+```
+
+- [ ] Run the client below. Accept screen sharing on Wayland. Check that
+  the peer reports increasing video frame counts without errors and no
+  audio track. Check the desktop sound settings for no client recording
+  or playback stream.
+  Enter `/quit`, then stop the mock with Ctrl-C.
+
+```sh
+env -u OPENDYV_ACCOUNT_ID OPENDYV_ACCESS_TOKEN=synthetic \
+  opendyv run --dry-run --no-audio --no-ice-servers \
+  --signaling-url http://127.0.0.1:9000/realtime/sd
+```
+
+- [ ] Restart the mock with `--send-audio-frames 100` appended. Repeat
+  the client command without `--no-audio`. Check that you hear the tone
+  and that the mock reports increasing Opus frame and sample counts with
+  zero decode errors. Enter `/quit` and check that recording, playback
+  and screen sharing stop. Stop the mock with Ctrl-C.
+
+### Live Skydive session
+
+Use your own account for these checks. Audio is enabled. The loopback
+commands above set synthetic credentials only for those processes.
+
+- [ ] Run `opendyv run --dry-run`. On Wayland, cancel screen sharing once
+  and check that startup fails before WebRTC connects. Restart and accept
+  sharing. On both desktops, change a word in the editor and ask the peer
+  to read it aloud, click in the editor and type `sample`. Verify the word
+  and look for the click and text commands in the terminal. Neither
+  command should change the pointer, focus or text. Expect no remote-control
+  prompt. Enter `/quit` and verify capture ends.
+- [ ] On GNOME Wayland, run `opendyv run` and deny remote control when
+  requested. Check for an input error and no injected events or switch
+  to `ydotool`. End the session if it stays open. Repeat and allow remote
+  control and screen sharing. On X11, run `opendyv run` directly.
+- [ ] Ask the peer to click in the blank editor, type `sample` and select
+  it with a drag. Verify the target, text and selection. Ask it to hold
+  Shift while you type `a` and verify you get `A` with Caps Lock off. Ask
+  it to release Shift and verify you get `a`. Repeat the hold and send
+  SIGINT while Shift is down. Use `kill -INT <pid>` from another terminal
+  with the PID of this `opendyv run` process. Verify you get `a` after exit.
+  Check that capture, audio and any sharing or control indicators stop.
+- [ ] Start `opendyv gui` without a prompt. Check for a disconnected
+  launcher, select Dry run and choose Connect. Verify Connected,
+  send a prompt asking for a box around the editor and check the command
+  result and drawing in Annotations. Choose Clear and verify it disappears.
+- [ ] Press Esc with the launcher focused. Wait for Disconnected, reconnect
+  and click STOP (Esc). While disconnected, uncheck Dry run and verify
+  LIVE CONTROL. Reconnect, ask for one click in the editor, verify it
+  lands there and close the window during the session. Check for released
+  input and stopped capture and audio after each action, and verify the
+  process exits on window close.
+
+Record the date, commit, Ubuntu and desktop versions, session type, scale,
+backends and a pass, failure or blocked result for each applicable check on
+[#24](https://github.com/OttoOps/opendyv/issues/24). If a command never
+arrived, record that check as unverified. Omit tokens, account identifiers,
+private paths, screenshots and raw logs.

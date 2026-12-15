@@ -7,17 +7,18 @@ session, and GUI subcommands.
 
 ### `opendyv doctor`
 
-Prints your OS and architecture, the detected display server (`Wayland`,
-`X11`, `Windows`, `MacOS`, or `Headless`), the input backend, each display's
-geometry and scale, the number of audio devices, your sign-in status with its
-account ID, and notes on what each detected backend needs. On Wayland with no
-usable input backend, the notes say how to enable one; see
-[Platform support](platforms.md).
+Reports your OS, architecture, display server, monitor geometry and scale, coordinate
+space, input backend and audio devices. It checks local sign-in without
+refreshing credentials or contacting Skydive. It reports whether an account
+ID is present and omits its value. Use `opendyv probe` to check live access.
 
-- `--json`: emit structured JSON output, which adds the display coordinate
-  space and the audio device details. The input backend is one of `enigo`,
-  `linux_wayland_portal`, `linux_ydotool`, `linux_perfuncted`, `unavailable`,
-  or `dry_run`.
+With `--json`, inspect `platform`, `auth` and `readiness`. A successful
+report can still show degraded or unavailable capture, input, audio or
+authentication. On Linux, `platform.linux` includes X11, portal and PipeWire
+probes. The audio inventory is passive and an idle portal can report
+pending activation. The `platform.input_backend` values are `enigo`,
+`linux_wayland_portal`, `linux_ydotool`, `linux_perfuncted`, `unavailable`
+and `dry_run`. See [Platform support](platforms.md).
 
 ### `opendyv auth [status | login]`
 
@@ -40,8 +41,10 @@ prints a section for each as it finishes:
   reset time when reported), and credits. When the rate limit is reached, or
   the plan is `free`, or `tbo/primary` answered 403, it adds a hint.
 
-A 401, 403, or 429 from either endpoint is printed with a short summary and
-what to do next; see [Troubleshooting](troubleshooting.md#backend-401-403-and-429).
+If either request fails, `probe` prints both sections and exits nonzero.
+A 401, 403 or 429 includes a [recovery hint](troubleshooting.md#backend-401-403-and-429).
+A successful response can still report a missing engine or an exhausted
+quota, so check the output as well as the exit status.
 
 - `--backend-url <URL>` (env: `OPENDYV_BACKEND_URL`): override the backend base
   URL (defaults to `https://chatgpt.com/backend-api`). Plain `http://` is
@@ -91,7 +94,9 @@ session ends the run.
   DataChannel only.
 - `--no-audio`: disable microphone capture, remote audio playback, and WebRTC
   audio track negotiation without opening any audio device. For a text-only
-  session without a display, use `--dry-run --no-video --no-audio`.
+  session without a display, use `--dry-run --no-video --no-audio` with
+  the mock peer. The default endpoint has
+  [rejected offers without audio](troubleshooting.md#live-session-rejected-before-sessioncreated).
 - `--telemetry-report`: send batched startup and command timing as
   `telemetry.report` events over the DataChannel. Off by default.
 - `--ice-server <URL>`: repeatable `stun:host[:port]` URL replacing the default

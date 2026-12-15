@@ -5,8 +5,8 @@
 This site documents the `main` branch. Releases up to v0.7.0 predate engine
 discovery in `opendyv run` (`--backend-url`, `--no-discovery`), the Wayland
 portal/EIS input backend and the hardened `ydotool` backend, confirmation
-codes, and `--telemetry-report`. Until the next release, build from source to
-use them.
+codes, and `--telemetry-report`. Build from source to test the same revision as the
+[validation lab](validation-lab.md).
 
 Each [release](https://github.com/OttoOps/opendyv/releases) carries a Linux
 x86_64 archive, `opendyv-<version>-x86_64-unknown-linux-gnu.tar.gz`, a
@@ -36,16 +36,29 @@ Use Git and stable Rust 1.95 or later on Linux, Windows, or macOS.
 
 ### Debian and Ubuntu
 
-Install the native libraries for Wayland, X11, PipeWire, D-Bus, ALSA,
-OpenH264/bindgen, and EGL. This is the list CI installs:
+Install the C and C++ build tools and the native development packages
+that the Ubuntu lab image uses for the workspace.
 
 ```sh
 sudo apt-get update
 sudo apt-get install -y \
-  pkg-config libdbus-1-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev \
+  build-essential pkg-config libdbus-1-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev \
   libxrandr-dev libpipewire-0.3-dev libclang-dev libasound2-dev libxdo-dev \
   libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev libwayland-dev
 ```
+
+### Linux desktop requirements
+
+Run the client as your desktop user. On X11, you need access to the X
+display and XTEST for input. On GNOME Wayland, check that the session bus,
+PipeWire, a session manager such as WirePlumber, `xdg-desktop-portal` and
+`xdg-desktop-portal-gnome` are available. Screen sharing needs ScreenCast.
+Remote control needs RemoteDesktop with EIS or a
+[supported input backend](platforms.md#wayland-input-backends).
+For voice, configure a default microphone and audio output.
+
+The [validation lab](validation-lab.md) installs its own desktop tools,
+including Xvfb and Sway, when you build the container.
 
 ### Windows
 
@@ -85,7 +98,8 @@ opendyv auth status
 opendyv auth login
 ```
 
-Check that your account has a Skydive engine and is within its rate limits:
+Check the assigned engine and rate limits. If either backend request fails,
+`probe` exits nonzero. Read the entitlement and usage hints even on success.
 
 ```sh
 opendyv probe
@@ -101,7 +115,10 @@ opendyv exec "move 640,360" --dry-run
 Run a live session in `--dry-run` mode, so you can watch the commands Skydive
 sends before you let it control input. Live sessions share your screen and also
 capture from your default microphone (and play assistant audio) whenever the
-peer accepts audio, so pass `--no-audio` when you only want screen sharing:
+peer accepts audio. The example disables audio. The default endpoint has
+[rejected offers without audio](troubleshooting.md#live-session-rejected-before-sessioncreated).
+If that happens, retry without `--no-audio` only if you want to share audio.
+For a local test, use the [mock peer](mock-server.md#full-loopback-webrtc-peer).
 
 ```sh
 opendyv run "Describe what is on my screen" --dry-run --no-audio
@@ -113,12 +130,12 @@ overlay annotations, `/audio-clear` to flush queued assistant audio playback, or
 action outside `--dry-run`, reply `y` followed by the code in the prompt, or
 `n`; see [CLI and GUI](cli.md#opendyv-run-prompt). Drop `--dry-run` once the
 commands look right, and drop `--no-audio` when you want live voice audio. On
-Wayland, the first session may show a screen-sharing prompt and a
-remote-control prompt; see [Platform support](platforms.md).
+Wayland, screen sharing can prompt even in dry run. Live control can
+prompt separately for [input permission](platforms.md#portal-and-eis).
 
 To see annotations as Skydive draws them, open the [floating launcher](cli.md#opendyv-gui)
 with `opendyv gui --dry-run --no-audio` and send a prompt. This shares your
 screen. Add `--no-video` to keep the session text only.
 
-To try all of this with no account and no network, run the
-[mock Skydive server](mock-server.md).
+To exercise scripted commands without an account, run the
+[validation lab](validation-lab.md#automated-end-to-end-scenarios).

@@ -31,10 +31,23 @@ cargo build --release              # writes target/release/opendyv
 target/release/opendyv doctor      # display server, input backend, monitors, audio, auth
 ```
 
-On Linux the build needs the Wayland, X11, PipeWire, D-Bus and ALSA
-development packages. [Getting started](https://ottoops.com/opendyv/getting-started.html)
-lists them, shows how to verify a release archive, and walks through a first
-session.
+On Debian and Ubuntu, install `build-essential` and the
+[Linux build dependencies](docs/src/getting-started.md#debian-and-ubuntu)
+before building. Run the client in the desktop session you want to share.
+
+- **X11** uses MIT-SHM for capture with a `GetImage` fallback. Input uses
+  XTEST through `enigo`. You can opt into
+  [Perfuncted](docs/src/perfuncted.md) with `OPENDYV_INPUT_BACKEND=perfuncted`.
+- **Wayland** needs a session bus, a ScreenCast portal and PipeWire for
+  capture. Input uses the RemoteDesktop portal with EIS or a direct EIS
+  socket. The `ydotool` fallback needs a compatible 1.x CLI and a reachable
+  `ydotoold` with access to `/dev/uinput`. Denying consent blocks input.
+
+`--dry-run` prevents pointer and keyboard input. It still shares your screen
+and can use your microphone. `--no-audio` omits audio negotiation, which
+[can prevent a live connection](docs/src/troubleshooting.md#live-session-rejected-before-sessioncreated).
+[Getting started](https://ottoops.com/opendyv/getting-started.html) covers
+archive verification and your first session.
 
 ## Commands
 
@@ -42,7 +55,7 @@ session.
 |---|---|
 | `opendyv doctor` | [Reports](https://ottoops.com/opendyv/cli.html#opendyv-doctor) the display server, input backend, monitors, audio devices and sign-in, with notes on what is missing. |
 | `opendyv auth status`, `login` | [Shows or creates](https://ottoops.com/opendyv/authentication.html) the ChatGPT/Codex sign-in that opendyv reuses. |
-| `opendyv probe` | [Checks](https://ottoops.com/opendyv/cli.html#opendyv-probe) your Skydive engine, plan and rate limits. |
+| `opendyv probe` | [Checks](https://ottoops.com/opendyv/cli.html#opendyv-probe) your Skydive engine, plan and rate limits. Exits nonzero if either request fails. |
 | `opendyv run [PROMPT]` | [Runs a live session](https://ottoops.com/opendyv/cli.html#opendyv-run-prompt). Start with `--dry-run`. |
 | `opendyv exec <COMMAND>` | [Runs one Skydive command](https://ottoops.com/opendyv/cli.html#opendyv-exec-command) locally, to test input. |
 | `opendyv gui [PROMPT]` | Runs a session in the [floating launcher](https://ottoops.com/opendyv/cli.html#opendyv-gui), where you can see commands and annotations. |
@@ -58,7 +71,9 @@ opendyv does with your token, screen and input is in the
 
 [Epic #15](https://github.com/OttoOps/opendyv/issues/15) tracks Linux bring-up.
 Implemented features are available on `main`.
-[Issue #24](https://github.com/OttoOps/opendyv/issues/24) tracks the remaining checks.
+The [validation lab](docs/validation-lab.md) runs five end-to-end scenarios
+on X11 and headless Wayland in CI. [Issue #24](https://github.com/OttoOps/opendyv/issues/24)
+stays open until both native Ubuntu desktop results are recorded.
 
 | # | Step | Status |
 |:-:|---|:-:|
@@ -66,7 +81,7 @@ Implemented features are available on `main`.
 | 2 | Live sessions on Linux: screen streaming, input and sign-in on X11 and Wayland | Implemented, hardening underway |
 | 3 | Audio in sessions | Implemented |
 | 4 | A launcher that runs sessions and draws Skydive's annotations | Implemented |
-| 5 | End-to-end verification on Linux in CI and on real desktops | In progress |
+| 5 | End-to-end verification on Linux | Lab running in CI, native GNOME Wayland and X11 checks pending |
 | 6 | Windows and macOS builds and releases | Paused during Linux bring-up |
 
 ## Contributing

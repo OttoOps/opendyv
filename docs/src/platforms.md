@@ -6,8 +6,9 @@ encoding (OpenH264 constrained baseline Level 3.1 matching
 Linux, Windows, and macOS.
 
 Run `opendyv doctor` on your machine to see the detected display server,
-input backend, monitors, and actionable platform notes. `opendyv doctor --json`
-adds the display coordinate space.
+coordinate space, input backend, monitors and readiness checks. Use
+`opendyv doctor --json` for the underlying Linux probes. An idle portal
+can appear unavailable until a live session activates it.
 
 ## Linux (Wayland and X11)
 
@@ -20,15 +21,20 @@ adds the display coordinate space.
 ### Screen capture
 
 - **Wayland**: uses the XDG Desktop Portal `ScreenCast` interface and PipeWire.
-  Desktop compositors such as GNOME prompt once per session for screen-sharing
-  consent and stream live frames over PipeWire until teardown.
+  You need a session bus and a portal backend that supports monitor
+  capture. GNOME can ask which monitor to share even with `--dry-run`.
+  Choose the primary monitor. If capture fails to start, the client stops
+  before it connects over WebRTC.
 - **X11**: uses direct bounded X11 MIT-SHM with automatic `GetImage` fallback
   via `x11rb`.
 
 ### X11 input
 
-X11 input uses XTest through `enigo`. Set `OPENDYV_INPUT_BACKEND=perfuncted` to
-use the [Perfuncted backend](perfuncted.md) instead.
+X11 input uses the XTEST extension through `enigo` and `libxdo`. To opt
+into [Perfuncted](perfuncted.md), put `pf` 2.3.0 or later in the 2.x
+series on `PATH` and set `OPENDYV_INPUT_BACKEND=perfuncted`. This backend
+uses XTEST for pointer commands and `pf` for keyboard commands. Persistent
+holds are unavailable on X11 with Perfuncted.
 
 ### Wayland input backends
 
@@ -36,7 +42,8 @@ Wayland compositors do not let ordinary clients inject input, so `opendyv`
 picks the first of these that the session supports, without showing any
 prompt while it checks:
 
-1. **Perfuncted**, when `OPENDYV_INPUT_BACKEND=perfuncted` is set. See
+1. **Perfuncted**, when `OPENDYV_INPUT_BACKEND=perfuncted` is set.
+   This requires wlroots virtual input and one unscaled output. See
    [Perfuncted input backend](perfuncted.md).
 2. **XDG Desktop Portal `RemoteDesktop` with EIS** (`linux_wayland_portal`),
    when `$LIBEI_SOCKET` names a reachable EIS socket (a relative name is

@@ -86,7 +86,8 @@ again.
 
 Open an [issue](https://github.com/OttoOps/opendyv/issues) with the
 `opendyv doctor` output and the commit or release you ran. Remove tokens, your
-account ID (the `Auth` line of `doctor`, or `auth.account_id` with `--json`),
-`~/.codex/auth.json` contents, screenshots with private data, other personal
-data, and machine-specific paths first. Report security problems privately through the
+account ID, `~/.codex/auth.json` contents, screenshots with private data, other
+personal data and machine-specific paths first. `opendyv auth status` prints
+the account ID. `doctor` only reports whether one is present.
+Report security problems privately through the
 [security policy](https://github.com/OttoOps/opendyv/blob/main/.github/SECURITY.md).
