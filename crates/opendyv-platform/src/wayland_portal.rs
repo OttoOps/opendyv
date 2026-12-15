@@ -349,7 +349,15 @@ struct XkbKeyboardState {
     latched: u32,
     locked: u32,
     active_group: u32,
+    injected_shift: bool,
     shift_release: Option<ei::Callback>,
+}
+
+impl XkbKeyboardState {
+    fn shift_mask(&self) -> u32 {
+        let index = self.keymap.mod_get_index("Shift");
+        if index == xkb::MOD_INVALID { 0 } else { 1u32 << index }
+    }
 }
 
 enum KeyboardKeymap {
@@ -918,6 +926,7 @@ impl EisClient {
                                         latched: 0,
                                         locked: 0,
                                         active_group: 0,
+                                        injected_shift: false,
                                         shift_release: None,
                                     }),
                                 );
@@ -1112,7 +1121,7 @@ impl EisClient {
         let shift = (mapped.needs_shift && !self.shift_held).then(|| self.shift_evdev_for_keyboard(keyboard));
         check_cancelled(is_cancelled)?;
         if let Some(code) = shift {
-            self.emit_key_frame(device, keyboard, code, ei::keyboard::KeyState::Press);
+            self.press_key_frame(device, keyboard, code, true);
             self.flush_input(is_cancelled)?;
             let ready = self.before_step(device, keyboard, is_cancelled).and_then(|()| {
                 if self.resolve_key_with_modifiers(keyboard, key, literal_text, true)? != mapped
@@ -1134,24 +1143,33 @@ impl EisClient {
                 return Err(err);
             }
         }
-        self.emit_key_frame(device, keyboard, mapped.code, ei::keyboard::KeyState::Press);
-        self.release_key_frame(device, keyboard, mapped.code, matches!(key, Key::Shift | Key::LShift | Key::RShift));
+        let is_shift = matches!(key, Key::Shift | Key::LShift | Key::RShift);
+        self.press_key_frame(device, keyboard, mapped.code, is_shift);
+        self.release_key_frame(device, keyboard, mapped.code, is_shift);
         if let Some(code) = shift {
             self.release_key_frame(device, keyboard, code, true);
         }
         self.flush_input(is_cancelled)
     }
 
+    fn press_key_frame(&mut self, device: &ei::Device, keyboard: &ei::Keyboard, code: u32, is_shift: bool) {
+        if is_shift && let Some(KeyboardKeymap::Valid(state)) = self.keyboards.get_mut(keyboard) {
+            // EIS reports aggregate Shift. Pressing the other Shift need not generate a modifier update.
+            state.injected_shift = state.shift_release.is_some() || state.depressed & state.shift_mask() == 0;
+        }
+        self.emit_key_frame(device, keyboard, code, ei::keyboard::KeyState::Press);
+    }
+
     fn release_key_frame(&mut self, device: &ei::Device, keyboard: &ei::Keyboard, code: u32, is_shift: bool) {
         self.emit_key_frame(device, keyboard, code, ei::keyboard::KeyState::Released);
-        if is_shift && let Some(KeyboardKeymap::Valid(state)) = self.keyboards.get_mut(keyboard) {
+        if is_shift
+            && let Some(KeyboardKeymap::Valid(state)) = self.keyboards.get_mut(keyboard)
+            && std::mem::take(&mut state.injected_shift)
+        {
             // A Shift-up echo may belong to an older click. Only the latest sync covers
             // every modifier update caused by the releases we have already sent.
             state.shift_release = Some(self.connection.sync(1));
-            let shift_idx = state.keymap.mod_get_index("Shift");
-            if shift_idx != xkb::MOD_INVALID {
-                state.depressed &= !(1u32 << shift_idx);
-            }
+            state.depressed &= !state.shift_mask();
         }
     }
 
@@ -1456,7 +1474,7 @@ impl InputDriver for EisClient {
                     )));
                 }
                 check_cancelled(is_cancelled)?;
-                self.emit_key_frame(&device, &keyboard, mapped.code, ei::keyboard::KeyState::Press);
+                self.press_key_frame(&device, &keyboard, mapped.code, is_shift_key);
                 self.flush_input(is_cancelled)?;
                 self.pressed_keys.insert(key, (device, keyboard, mapped.code));
                 // Clear any stale pause invalidation for this key so a fresh hold created after
@@ -2045,8 +2063,7 @@ fn lookup_keysym_in_state(
     let keymap = &state.keymap;
     let num_layouts = keymap.num_layouts();
     let group = if num_layouts == 0 { 0 } else { state.active_group % num_layouts };
-    let shift_idx = keymap.mod_get_index("Shift");
-    let shift_mask = if shift_idx == xkb::MOD_INVALID { 0 } else { 1u32 << shift_idx };
+    let shift_mask = state.shift_mask();
 
     // Synchronize Shift deterministically regardless of when the compositor echoes `Modifiers`:
     // - If we just released Shift and the compositor has not echoed Shift=0 yet, strip the stale
@@ -2721,6 +2738,36 @@ xkb_symbols "test" {
                 RecordedEisEvent::Key(33, false),
                 RecordedEisEvent::Key(32, true),
                 RecordedEisEvent::Key(32, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn releasing_injected_shift_preserves_independently_held_shift() {
+        let (stream, server) = MockEisServer::spawn(false, true, vec![(100, 50, 1920, 1080)]);
+        let mut eis = EisClient::from_stream(stream, wayland_display(), EIS_SETUP_TIMEOUT).unwrap();
+        server
+            .actions_tx
+            .send(ServerAction::SetKeyboardModifiers { depressed: 1, latched: 0, locked: 0, group: 0 })
+            .unwrap();
+        let resume = server.block_reads();
+        eis.key(Key::Shift, Direction::Press).unwrap();
+        eis.key(Key::Shift, Direction::Release).unwrap();
+        let pending = eis.text("a");
+        resume.send(()).unwrap();
+        eis.sync_roundtrip(Instant::now() + EIS_SETUP_TIMEOUT).unwrap();
+        let synced = eis.text("a");
+        eis.text("A").unwrap();
+        drop(eis);
+        let events = input_events(server.finish());
+        assert!(pending.is_err() && synced.is_err(), "pending={pending:?}, synced={synced:?}, events={events:?}");
+        assert_eq!(
+            events,
+            [
+                RecordedEisEvent::Key(KEY_LEFTSHIFT, true),
+                RecordedEisEvent::Key(KEY_LEFTSHIFT, false),
+                RecordedEisEvent::Key(KEY_A, true),
+                RecordedEisEvent::Key(KEY_A, false),
             ]
         );
     }
