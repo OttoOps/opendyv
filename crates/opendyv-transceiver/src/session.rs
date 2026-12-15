@@ -114,9 +114,12 @@ impl SkydiveSession {
                 }
             }
             Err(TransceiverError::DataChannelClosed)
-        })
-        .await
-        .map_err(|_| TransceiverError::Timeout("Skydive session.created"))??;
+        });
+        let created_ev = tokio::select! {
+            biased;
+            _ = peer.wait_for_disconnect() => return Err(TransceiverError::DataChannelClosed),
+            result = created_ev => result.map_err(|_| TransceiverError::Timeout("Skydive session.created"))??,
+        };
 
         let _ = created_ev;
         let dc_to_created_ms = channel_opened.elapsed().as_millis() as u64;
@@ -139,7 +142,11 @@ impl SkydiveSession {
     }
 
     pub async fn next_event(&mut self) -> Option<ServerEvent> {
-        self.events.recv().await
+        tokio::select! {
+            biased;
+            _ = self.peer.wait_for_disconnect() => None,
+            event = self.events.recv() => event,
+        }
     }
 
     pub async fn send_text(&self, text: impl Into<String>) -> Result<(), TransceiverError> {

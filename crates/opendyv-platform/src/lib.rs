@@ -3,6 +3,8 @@ pub mod capture;
 pub mod display;
 pub mod input;
 pub mod overlay;
+#[cfg(target_os = "linux")]
+mod perfuncted;
 
 use serde::{Deserialize, Serialize};
 
@@ -91,9 +93,10 @@ pub fn collect_diagnostics() -> PlatformDiagnostics {
             }
         }
         DisplayServer::X11 => {
-            notes.push(
-                "X11 detected: screen capture uses XCB/XShm (xcap); input uses XTest (enigo) or `xdotool`.".into(),
-            );
+            notes.push("X11 detected: screen capture uses XCB/XShm (xcap).".into());
+            if input_backend != InputBackendKind::LinuxPerfuncted {
+                notes.push("Input uses XTest (enigo) or `xdotool`.".into());
+            }
         }
         DisplayServer::Windows => {
             notes.push("Windows detected: screen capture uses DXGI (xcap); input uses Win32 SendInput (enigo).".into());
@@ -104,6 +107,10 @@ pub fn collect_diagnostics() -> PlatformDiagnostics {
         DisplayServer::Headless => {
             notes.push("No active graphical session detected ($WAYLAND_DISPLAY / $DISPLAY unset).".into());
         }
+    }
+
+    if input_backend == InputBackendKind::LinuxPerfuncted {
+        notes.push("Perfuncted input selected via OPENDYV_INPUT_BACKEND. X11 requires pf 2.3.0 or later in the 2.x series. Wayland requires pf 2.3.1 or later in the 2.x series, native wlroots virtual input, and one unscaled output.".into());
     }
 
     PlatformDiagnostics {

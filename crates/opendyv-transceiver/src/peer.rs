@@ -68,12 +68,16 @@ enum ChannelLifecycle {
 
 struct PeerEvents {
     gathering: Arc<watch::Sender<RTCIceGatheringState>>,
+    disconnected: Arc<watch::Sender<bool>>,
 }
 
 #[async_trait]
 impl PeerConnectionEventHandler for PeerEvents {
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         info!("WebRTC peer connection state: {state}");
+        if matches!(state, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) {
+            self.disconnected.send_replace(true);
+        }
     }
 
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
@@ -98,6 +102,7 @@ pub struct TransceiverPeer {
     video: MediaSender,
     audio: Option<MediaSender>,
     dc_lifecycle: Arc<watch::Sender<ChannelLifecycle>>,
+    disconnected: Arc<watch::Sender<bool>>,
     gathering: Arc<watch::Sender<RTCIceGatheringState>>,
     dc_task: JoinHandle<()>,
     inbound_events: Option<mpsc::Receiver<ServerEvent>>,
@@ -169,7 +174,9 @@ impl TransceiverPeer {
         };
 
         let gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
-        let handler = Arc::new(PeerEvents { gathering: Arc::clone(&gathering) });
+        let disconnected = Arc::new(watch::Sender::new(false));
+        let handler =
+            Arc::new(PeerEvents { gathering: Arc::clone(&gathering), disconnected: Arc::clone(&disconnected) });
 
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
@@ -241,9 +248,9 @@ impl TransceiverPeer {
 
         let dc_lifecycle = Arc::new(watch::Sender::new(ChannelLifecycle::Pending));
         let (tx, rx) = mpsc::channel(256);
-
         let dc_poll = Arc::clone(&dc);
         let dc_lifecycle_clone = Arc::clone(&dc_lifecycle);
+        let dc_disconnected = Arc::clone(&disconnected);
         let dc_task = tokio::spawn(async move {
             while let Some(event) = dc_poll.poll().await {
                 match event {
@@ -263,12 +270,14 @@ impl TransceiverPeer {
                     },
                     DataChannelEvent::OnClose => {
                         dc_lifecycle_clone.send_replace(ChannelLifecycle::Closed);
+                        dc_disconnected.send_replace(true);
                         break;
                     }
                     _ => {}
                 }
             }
             dc_lifecycle_clone.send_replace(ChannelLifecycle::Closed);
+            dc_disconnected.send_replace(true);
         });
 
         Ok(Self {
@@ -277,6 +286,7 @@ impl TransceiverPeer {
             video,
             audio,
             dc_lifecycle,
+            disconnected,
             gathering,
             dc_task,
             inbound_events: Some(rx),
@@ -333,6 +343,11 @@ impl TransceiverPeer {
 
     pub fn take_event_receiver(&mut self) -> Option<mpsc::Receiver<ServerEvent>> {
         self.inbound_events.take()
+    }
+
+    pub(crate) async fn wait_for_disconnect(&self) {
+        let mut disconnected = self.disconnected.subscribe();
+        let _ = disconnected.wait_for(|closed| *closed).await;
     }
 
     pub async fn send_event(&self, event: &ClientEvent) -> Result<(), TransceiverError> {

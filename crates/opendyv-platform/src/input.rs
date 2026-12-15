@@ -18,10 +18,25 @@ pub enum InputBackendKind {
     Enigo,
     LinuxYdotool,
     LinuxXdotool,
+    LinuxPerfuncted,
     DryRun,
 }
 
+pub(crate) type CommandCancellation<'a> = Option<&'a tokio::sync::watch::Receiver<bool>>;
+
+pub(crate) async fn wait_for_command_cancellation(cancellation: CommandCancellation<'_>) {
+    match cancellation {
+        Some(cancellation) => {
+            let _ = cancellation.clone().wait_for(|cancelled| *cancelled).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 pub fn detect_input_backend(server: DisplayServer) -> InputBackendKind {
+    if cfg!(target_os = "linux") && std::env::var("OPENDYV_INPUT_BACKEND").as_deref() == Ok("perfuncted") {
+        return InputBackendKind::LinuxPerfuncted;
+    }
     match server {
         DisplayServer::Wayland => {
             if command_exists("ydotool") {
@@ -59,6 +74,8 @@ pub struct DesktopCommandExecutor {
     config: ExecutorConfig,
     backend: InputBackendKind,
     enigo: Option<Mutex<Enigo>>,
+    #[cfg(target_os = "linux")]
+    perfuncted: Option<crate::perfuncted::Perfuncted>,
     overlay: Arc<OverlayState>,
 }
 
@@ -70,6 +87,15 @@ impl DesktopCommandExecutor {
         } else {
             config.force_backend.unwrap_or_else(|| detect_input_backend(server))
         };
+
+        #[cfg(target_os = "linux")]
+        let perfuncted = (backend == InputBackendKind::LinuxPerfuncted)
+            .then(|| crate::perfuncted::Perfuncted::new(server))
+            .transpose()?;
+        #[cfg(not(target_os = "linux"))]
+        if backend == InputBackendKind::LinuxPerfuncted {
+            return Err(PlatformError::Input("Perfuncted requires Linux".into()));
+        }
 
         let enigo = if backend == InputBackendKind::Enigo {
             match Enigo::new(&Settings::default()) {
@@ -83,16 +109,39 @@ impl DesktopCommandExecutor {
             None
         };
 
-        Ok(Self { config, backend, enigo, overlay })
+        Ok(Self {
+            config,
+            backend,
+            enigo,
+            #[cfg(target_os = "linux")]
+            perfuncted,
+            overlay,
+        })
     }
 
     pub fn backend(&self) -> InputBackendKind {
         self.backend
     }
 
+    pub async fn cancel_owned_input(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(perfuncted) = &self.perfuncted {
+            perfuncted.cancel().await;
+        }
+    }
+
     pub async fn execute(&self, command_id: &str, cmd: &CommandBody) -> CommandExecutionResult {
+        self.execute_cancellable(command_id, cmd, None).await
+    }
+
+    pub async fn execute_cancellable(
+        &self,
+        command_id: &str,
+        cmd: &CommandBody,
+        cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> CommandExecutionResult {
         let started = Instant::now();
-        let res = self.execute_inner(cmd).await;
+        let res = self.execute_inner(cmd, cancellation).await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
         match res {
@@ -125,7 +174,11 @@ impl DesktopCommandExecutor {
         }
     }
 
-    async fn execute_inner(&self, cmd: &CommandBody) -> Result<Option<String>, PlatformError> {
+    async fn execute_inner(
+        &self,
+        cmd: &CommandBody,
+        cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Option<String>, PlatformError> {
         debug!("Executing Skydive command ({:?}): {:?}", self.backend, cmd.kind);
 
         // Overlay / annotation commands are handled in-process across all platforms.
@@ -150,10 +203,27 @@ impl DesktopCommandExecutor {
             }
             CommandKind::Sleep => {
                 let ms = cmd.ms.unwrap_or(100).min(10_000);
-                tokio::time::sleep(Duration::from_millis(ms)).await;
+                let sleep = tokio::time::sleep(Duration::from_millis(ms));
+                if self.backend == InputBackendKind::LinuxPerfuncted {
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_command_cancellation(cancellation) => {
+                            self.cancel_owned_input().await;
+                            return Err(PlatformError::Input("input command cancelled".into()));
+                        }
+                        _ = tokio::signal::ctrl_c() => {
+                            self.cancel_owned_input().await;
+                            return Err(PlatformError::Input("input session interrupted".into()));
+                        }
+                        _ = sleep => {}
+                    }
+                } else {
+                    sleep.await;
+                }
                 return Ok(None);
             }
             CommandKind::Stop | CommandKind::Hangup => {
+                self.cancel_owned_input().await;
                 info!("Received {:?} command", cmd.kind);
                 return Ok(Some(format!("{:?}", cmd.kind)));
             }
@@ -161,6 +231,7 @@ impl DesktopCommandExecutor {
                 return Ok(Some("confirmation_requested".into()));
             }
             CommandKind::CancelConfirmation => {
+                self.cancel_owned_input().await;
                 return Ok(Some("confirmation_cancelled".into()));
             }
             CommandKind::Inspect => {
@@ -175,8 +246,13 @@ impl DesktopCommandExecutor {
         }
 
         if self.backend == InputBackendKind::DryRun {
-            info!("[dry-run] would execute {:?}", cmd);
+            info!("[dry-run] would execute {:?}", cmd.kind);
             return Ok(Some("dry-run".into()));
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(perfuncted) = &self.perfuncted {
+            return perfuncted.execute(&self.config.display, cmd, cancellation).await;
         }
 
         if self.backend == InputBackendKind::LinuxYdotool {

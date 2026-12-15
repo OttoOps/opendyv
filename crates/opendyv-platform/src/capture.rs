@@ -41,7 +41,25 @@ impl H264ScreenCapturer {
             .or_else(|| distinct_origins.then(|| origins.iter().position(|&pos| pos == (0, 0))).flatten())
             .unwrap_or(0);
         let monitor = monitors.into_iter().nth(primary_idx).ok_or(PlatformError::NoDisplay)?;
+        Self::open_monitor(monitor, max_width, fps)
+    }
 
+    pub fn open_display(display: &crate::DisplayInfo, max_width: u32, fps: u32) -> Result<Self, PlatformError> {
+        let monitor = Monitor::all()
+            .map_err(|e| PlatformError::Capture(e.to_string()))?
+            .into_iter()
+            .find(|m| {
+                m.id().ok() == Some(display.id)
+                    && m.x().ok() == Some(display.x)
+                    && m.y().ok() == Some(display.y)
+                    && m.width().ok() == Some(display.width)
+                    && m.height().ok() == Some(display.height)
+            })
+            .ok_or(PlatformError::NoDisplay)?;
+        Self::open_monitor(monitor, max_width, fps)
+    }
+
+    fn open_monitor(monitor: Monitor, max_width: u32, fps: u32) -> Result<Self, PlatformError> {
         let src_w = monitor.width().unwrap_or(1280).max(16);
         let src_h = monitor.height().unwrap_or(720).max(16);
 

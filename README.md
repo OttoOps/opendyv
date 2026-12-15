@@ -55,8 +55,56 @@ cargo run -- gui
 - **Input injection**:
   - **X11**: Uses XTest directly via `enigo`.
   - **Wayland**: Auto-detects `ydotool` (backed by `/dev/uinput`). Start `ydotoold` with access to `/dev/uinput` for synthetic pointer/keyboard events on compositors that restrict Wayland input protocols.
+
 - **Validation lab**: `lab/container x11` and `lab/container wayland` check capture and input against the `opendyv-lab` target in a private Xvfb or headless sway session. See [docs/validation-lab.md](docs/validation-lab.md).
 - **Mock Skydive server**: `cargo run -p opendyv-lab --bin opendyv-mock -- --peer` serves the mock backend and signaling endpoints on `127.0.0.1` with a real loopback WebRTC peer behind them, so a session runs end to end with no account and no external network. The peer sends `session.created`, records client events, and decodes the client's H.264 `"screen"` track with OpenH264. It prints the frame, keyframe and size counts as they change, and a summary on Ctrl-C. Point a client at the signaling URL it prints: `OPENDYV_ACCESS_TOKEN=synthetic cargo run -- run --signaling-url <URL> --no-ice-servers --dry-run`. Without `--peer`, the mock answers every offer with a canned SDP (`--answer-sdp <file>` replaces it) for signaling-only tests.
+
+**Optional Perfuncted input backend on Linux.** With the Perfuncted 2.3.x CLI on
+`PATH`, set `OPENDYV_INPUT_BACKEND=perfuncted` for `opendyv run` or
+`opendyv exec`. `opendyv doctor` reports the selection. Without that setting,
+OpenDyv keeps its existing backend selection.
+
+```sh
+OPENDYV_INPUT_BACKEND=perfuncted opendyv exec --dry-run 'move 0.5,0.5'
+```
+
+The backend supports moves, single/double/triple clicks with coordinates,
+left-button drags, literal typing, key presses, and atomic
+hotkeys. X11 supports Perfuncted 2.3.0 and verifies relative destinations in X11
+root pixels. Perfuncted 2.3.1 adds middle- and right-button drags and in-place
+clicks. X11 scrolling and in-place clicks require a single unscaled output
+and a pointer inside that output. Coordinate-based input uses an unscaled
+selected display.
+
+Wayland requires Perfuncted 2.3.1 or later in the 2.x series and a compositor
+with the wlroots virtual pointer and virtual keyboard protocols. This path is
+tested on Sway with one unscaled output at the origin. Relative moves use
+native logical units and are subject to compositor constraints and edge
+clamping. Display-wide cursor readback is unavailable on Sway. OpenDyv rejects
+Wayland scroll requests because the published CLI can exit before the
+compositor observes the scroll frame. GNOME and KDE
+portal input, scaled outputs and multiple Wayland outputs are outside this
+backend's supported configuration.
+
+On supported Wayland sessions, `hold shift` and other supported keyboard holds
+use a local Perfuncted input script scoped to the OpenDyv session. `release`
+releases every key owned by that script. Pointer commands can run while keys
+are held. Text containing an opening brace or control characters
+requires releasing keys first. Mouse button holds and persistent X11 holds
+return an error. Use an atomic drag or hotkey for those interactions.
+
+Perfuncted requires a session without writable `/dev/uinput`. OpenDyv reports
+backend errors without switching to a different backend. `--dry-run` bypasses
+input initialization and never launches `pf`.
+
+To run the Linux native input regression, install Xvfb, xauth, xdpyinfo, xev,
+xdotool, Sway, wev, and GNU stdbuf. Run as an unprivileged user and set
+`OPENDYV_TEST_PF_230` and `OPENDYV_TEST_PF_231` to absolute paths of the two
+published `pf` binaries in separate directories.
+
+```sh
+cargo test --locked -p opendyv-app --test perfuncted_native published_perfuncted -- --ignored --nocapture
+```
 
 ### Windows
 - Screen capture uses DXGI (`xcap`), input uses Win32 `SendInput` (`enigo`), audio uses WASAPI (`cpal`).
