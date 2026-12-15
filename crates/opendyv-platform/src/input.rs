@@ -7,6 +7,7 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Se
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
+use unicode_segmentation::UnicodeSegmentation;
 
 use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandTiming};
 
@@ -18,8 +19,7 @@ use crate::{DisplayServer, PlatformError, detect_display_server};
 const PIXELS_PER_SCROLL_TICK: f64 = 120.0;
 /// Upper bound on wheel ticks emitted by a single scroll command.
 const MAX_SCROLL_TICKS: i32 = 100;
-/// Maximum characters typed per driver call so long `text` commands stay interruptible on cancel.
-const TEXT_CHUNK_CHARS: usize = 8;
+const TEXT_CHUNK_GRAPHEMES: usize = 8;
 /// Maximum scroll ticks emitted per driver call so large scrolls stay interruptible on cancel.
 const SCROLL_CHUNK_TICKS: i32 = 4;
 /// Maximum cleanup attempts per held input before retiring it from retry tracking.
@@ -42,6 +42,13 @@ pub(crate) type CommandCancellation<'a> = Option<&'a tokio::sync::watch::Receive
 
 fn is_command_cancelled(cancellation: CommandCancellation<'_>) -> bool {
     cancellation.is_some_and(|signal| *signal.borrow())
+}
+
+pub(crate) fn check_cancelled(is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+    if is_cancelled() {
+        return Err(PlatformError::Input("input command cancelled".into()));
+    }
+    Ok(())
 }
 
 pub(crate) async fn wait_for_command_cancellation(cancellation: CommandCancellation<'_>) {
@@ -150,6 +157,65 @@ pub(crate) trait InputDriver {
     }
     fn text(&mut self, text: &str) -> Result<(), PlatformError>;
     fn key(&mut self, key: Key, direction: Direction) -> Result<(), PlatformError>;
+
+    /// Multi-step drivers check before each action. A successful press must return Ok even
+    /// if cancelled during dispatch so the executor can track and release it. Cleanup uses
+    /// the unconditional methods above.
+    fn move_mouse_cancellable(
+        &mut self,
+        x: i32,
+        y: i32,
+        coordinate: Coordinate,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        check_cancelled(is_cancelled)?;
+        self.move_mouse(x, y, coordinate)
+    }
+
+    fn location_cancellable(&self, is_cancelled: &dyn Fn() -> bool) -> Result<(i32, i32), PlatformError> {
+        check_cancelled(is_cancelled)?;
+        self.location()
+    }
+
+    fn button_cancellable(
+        &mut self,
+        button: Button,
+        direction: Direction,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        check_cancelled(is_cancelled)?;
+        self.button(button, direction)
+    }
+
+    fn scroll_cancellable(
+        &mut self,
+        length: i32,
+        axis: Axis,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        check_cancelled(is_cancelled)?;
+        self.scroll(length, axis)
+    }
+
+    fn validate_text_cancellable(&self, text: &str, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+        check_cancelled(is_cancelled)?;
+        self.validate_text(text)
+    }
+
+    fn text_cancellable(&mut self, text: &str, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+        check_cancelled(is_cancelled)?;
+        self.text(text)
+    }
+
+    fn key_cancellable(
+        &mut self,
+        key: Key,
+        direction: Direction,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        check_cancelled(is_cancelled)?;
+        self.key(key, direction)
+    }
 
     /// Returns true if `key` maps to a native press/release key on this backend, or false if the
     /// backend requires an atomic `Direction::Click` (e.g. Windows unmapped `Key::Unicode` or
@@ -294,6 +360,15 @@ impl InputDriver for Enigo {
 
     fn scroll(&mut self, length: i32, axis: Axis) -> Result<(), PlatformError> {
         Mouse::scroll(self, length, axis).map_err(|e| PlatformError::Input(e.to_string()))
+    }
+
+    fn scroll_cancellable(
+        &mut self,
+        length: i32,
+        axis: Axis,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        scroll_by_tick(self, length, axis, is_cancelled)
     }
 
     fn text(&mut self, text: &str) -> Result<(), PlatformError> {
@@ -497,7 +572,7 @@ impl HeldState {
 enum WorkerRequest {
     Execute {
         teardown_epoch: u64,
-        cancelled: Arc<AtomicBool>,
+        cancellation: Option<tokio::sync::watch::Receiver<bool>>,
         cmd: Box<CommandBody>,
         reply: oneshot::Sender<Result<Option<String>, PlatformError>>,
     },
@@ -615,19 +690,6 @@ impl Drop for InputWorker {
     }
 }
 
-struct RequestCancelGuard {
-    cancelled: Arc<AtomicBool>,
-    armed: bool,
-}
-
-impl Drop for RequestCancelGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.cancelled.store(true, Ordering::Release);
-        }
-    }
-}
-
 struct WorkerState {
     backend: InputBackendKind,
     display: DisplayInfo,
@@ -670,9 +732,7 @@ impl WorkerState {
     }
 
     fn execute(&mut self, cmd: &CommandBody, is_cancelled: &dyn Fn() -> bool) -> Result<Option<String>, PlatformError> {
-        if is_cancelled() {
-            return Err(PlatformError::Input("input command cancelled".into()));
-        }
+        check_cancelled(is_cancelled)?;
 
         if !is_input_command(&cmd.kind) {
             return Err(PlatformError::Input(format!(
@@ -719,9 +779,12 @@ fn run_input_worker(
 
     while let Ok(req) = rx.recv() {
         match req {
-            WorkerRequest::Execute { teardown_epoch: epoch, cancelled, cmd, reply } => {
-                let is_cancelled =
-                    || cancelled.load(Ordering::Acquire) || signals.teardown_epoch.load(Ordering::Acquire) != epoch;
+            WorkerRequest::Execute { teardown_epoch: epoch, cancellation, cmd, reply } => {
+                let is_cancelled = || {
+                    reply.is_closed()
+                        || signals.teardown_epoch.load(Ordering::Acquire) != epoch
+                        || is_command_cancelled(cancellation.as_ref())
+                };
                 let res = state.execute(&cmd, &is_cancelled);
                 let _ = reply.send(res);
             }
@@ -1104,34 +1167,24 @@ impl DesktopCommandExecutor {
         };
 
         let teardown_epoch = worker.current_epoch();
-        let cancelled = Arc::new(AtomicBool::new(false));
         let (reply_tx, reply_rx) = oneshot::channel();
-        let mut cancel_guard = RequestCancelGuard { cancelled: Arc::clone(&cancelled), armed: true };
         worker.send(WorkerRequest::Execute {
             teardown_epoch,
-            cancelled,
+            cancellation: cancellation.cloned(),
             cmd: Box::new(cmd.clone()),
             reply: reply_tx,
         })?;
-        if cancellation.is_some() {
-            tokio::select! {
-                biased;
-                _ = wait_for_command_cancellation(cancellation) => {
-                    drop(cancel_guard);
-                    let _ = self.release_worker_held(false).await;
-                    Err(PlatformError::Input("input command cancelled".into()))
-                }
-                res = reply_rx => {
-                    cancel_guard.armed = false;
-                    res.map_err(|_| PlatformError::Input("input worker terminated unexpectedly".into()))?
+        tokio::select! {
+            biased;
+            _ = wait_for_command_cancellation(cancellation), if cancellation.is_some() => {}
+            res = reply_rx => {
+                if !is_command_cancelled(cancellation) {
+                    return res.map_err(|_| PlatformError::Input("input worker terminated unexpectedly".into()))?;
                 }
             }
-        } else {
-            let res =
-                reply_rx.await.map_err(|_| PlatformError::Input("input worker terminated unexpectedly".into()))?;
-            cancel_guard.armed = false;
-            res
         }
+        let _ = self.release_worker_held(false).await;
+        Err(PlatformError::Input("input command cancelled".into()))
     }
 }
 
@@ -1223,42 +1276,57 @@ fn build_backend_factory(
     }
 }
 
-fn click_button(driver: &mut dyn InputDriver, held: &mut HeldState, btn: Button) -> Result<(), PlatformError> {
-    driver.button(btn, Direction::Press)?;
-    held.record_button_down(btn);
-    match driver.button(btn, Direction::Release) {
-        Ok(()) => {
-            held.record_button_up(btn);
-            Ok(())
+fn press_input(
+    driver: &mut dyn InputDriver,
+    held: &mut HeldState,
+    input: HeldInput,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<(), PlatformError> {
+    match input {
+        HeldInput::Button(button) => {
+            driver.button_cancellable(button, Direction::Press, is_cancelled)?;
+            held.record_button_down(button);
         }
-        Err(err) => {
-            held.record_release_uncertain(HeldInput::Button(btn));
-            Err(err)
+        HeldInput::Key(key) => {
+            driver.key_cancellable(key, Direction::Press, is_cancelled)?;
+            held.record_key_down_on_driver(driver, key);
         }
     }
+    Ok(())
 }
 
-fn click_key(driver: &mut dyn InputDriver, held: &mut HeldState, key: Key) -> Result<(), PlatformError> {
+fn release_input(driver: &mut dyn InputDriver, held: &mut HeldState, input: HeldInput) -> Result<(), PlatformError> {
+    let result = match input {
+        HeldInput::Button(button) => driver.button(button, Direction::Release),
+        HeldInput::Key(key) => driver.key(key, Direction::Release),
+    };
+    match result {
+        Ok(()) => match input {
+            HeldInput::Button(button) => held.record_button_up(button),
+            HeldInput::Key(key) => held.record_key_up_on_driver(driver, key),
+        },
+        Err(_) => held.record_release_uncertain(input),
+    }
+    result
+}
+
+fn click_key(
+    driver: &mut dyn InputDriver,
+    held: &mut HeldState,
+    key: Key,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<(), PlatformError> {
     if !driver.supports_split_key_click(key) {
         // Unmapped Unicode characters on Windows fall back to a direction-agnostic Unicode
         // injection in Enigo (`queue_char`), so emit once instead of double-typing.
-        driver.key(key, Direction::Click)?;
+        driver.key_cancellable(key, Direction::Click, is_cancelled)?;
         held.record_key_up_on_driver(driver, key);
         return Ok(());
     }
 
-    driver.key(key, Direction::Press)?;
-    held.record_key_down_on_driver(driver, key);
-    let release_res = match driver.key(key, Direction::Release) {
-        Ok(()) => {
-            held.record_key_up_on_driver(driver, key);
-            Ok(())
-        }
-        Err(err) => {
-            held.record_release_uncertain(HeldInput::Key(key));
-            Err(err)
-        }
-    };
+    let input = HeldInput::Key(key);
+    press_input(driver, held, input, is_cancelled)?;
+    let release_res = release_input(driver, held, input);
 
     // On Linux X11, libxdo's keysequence release for shifted Unicode keysyms (e.g. `+`, `!`)
     // implicitly releases Shift (enigo's xdo backend has no raw keycode API). Re-assert Shift so
@@ -1266,12 +1334,26 @@ fn click_key(driver: &mut dyn InputDriver, held: &mut HeldState, key: Key) -> Re
     if driver.needs_shift_reassert_after_unicode_click()
         && matches!(key, Key::Unicode(_))
         && held.is_key_confirmed_held(Key::Shift)
-        && let Err(err) = driver.key(Key::Shift, Direction::Press)
+        && !is_cancelled()
+        && let Err(err) = driver.key_cancellable(Key::Shift, Direction::Press, is_cancelled)
     {
         warn!("Failed to re-assert held Shift after Unicode key click: {err}");
     }
 
     release_res
+}
+
+fn scroll_by_tick(
+    driver: &mut dyn InputDriver,
+    length: i32,
+    axis: Axis,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<(), PlatformError> {
+    for _ in 0..length.unsigned_abs() {
+        check_cancelled(is_cancelled)?;
+        driver.scroll(length.signum(), axis)?;
+    }
+    Ok(())
 }
 
 fn emit_scroll_chunked(
@@ -1282,12 +1364,9 @@ fn emit_scroll_chunked(
 ) -> Result<(), PlatformError> {
     let sign = remaining.signum();
     while remaining != 0 {
-        if is_cancelled() {
-            return Err(PlatformError::Input("input command cancelled".into()));
-        }
         let step_mag = remaining.abs().min(SCROLL_CHUNK_TICKS);
         let step = step_mag * sign;
-        driver.scroll(step, axis)?;
+        driver.scroll_cancellable(step, axis, is_cancelled)?;
         remaining -= step;
     }
     Ok(())
@@ -1298,27 +1377,14 @@ fn emit_text_chunked(
     text: &str,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(), PlatformError> {
-    driver.validate_text(text)?;
+    driver.validate_text_cancellable(text, is_cancelled)?;
+    let boundaries = text.grapheme_indices(true).step_by(TEXT_CHUNK_GRAPHEMES).skip(1);
     let mut start = 0;
-    let mut chars_in_chunk = 0;
-    for (idx, _) in text.char_indices() {
-        if chars_in_chunk == TEXT_CHUNK_CHARS {
-            if is_cancelled() {
-                return Err(PlatformError::Input("input command cancelled".into()));
-            }
-            driver.text(&text[start..idx])?;
-            start = idx;
-            chars_in_chunk = 0;
-        }
-        chars_in_chunk += 1;
+    for (end, _) in boundaries {
+        driver.text_cancellable(&text[start..end], is_cancelled)?;
+        start = end;
     }
-    if start < text.len() {
-        if is_cancelled() {
-            return Err(PlatformError::Input("input command cancelled".into()));
-        }
-        driver.text(&text[start..])?;
-    }
-    Ok(())
+    driver.text_cancellable(&text[start..], is_cancelled)
 }
 
 fn checked_move_target_for_driver(
@@ -1327,6 +1393,7 @@ fn checked_move_target_for_driver(
     y: i32,
     coord: Coordinate,
     coord_mode: CoordMode,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(i32, i32, Coordinate), PlatformError> {
     if coord == Coordinate::Rel
         && coord_mode == CoordMode::CursorAbsoluteFallback
@@ -1334,7 +1401,7 @@ fn checked_move_target_for_driver(
     {
         // Compute the absolute destination from a single cursor sample in wider i64 arithmetic so
         // native Windows/macOS Enigo backends never perform unchecked `i32` addition.
-        let (cx, cy) = driver.location()?;
+        let (cx, cy) = driver.location_cancellable(is_cancelled)?;
         let tx = i32::try_from(i64::from(cx) + i64::from(x)).map_err(|_| {
             PlatformError::Input(format!("relative offset ({x}, {y}) from cursor ({cx}, {cy}) overflows i32"))
         })?;
@@ -1357,22 +1424,22 @@ fn execute_on_driver(
     match &cmd.kind {
         CommandKind::Move => {
             let (x, y, coord) = resolve_move_target(display, cmd, coord_mode)?;
-            let (tx, ty, target_coord) = checked_move_target_for_driver(driver, x, y, coord, coord_mode)?;
-            driver.move_mouse(tx, ty, target_coord)?;
+            let (tx, ty, target_coord) = checked_move_target_for_driver(driver, x, y, coord, coord_mode, is_cancelled)?;
+            driver.move_mouse_cancellable(tx, ty, target_coord, is_cancelled)?;
         }
         CommandKind::Click => {
             let btn = parse_mouse_button(cmd.button.as_deref())?;
             let count = parse_click_count(cmd.action.as_deref());
             if cmd.x.is_some() || cmd.y.is_some() {
                 let (x, y, coord) = resolve_move_target(display, cmd, coord_mode)?;
-                let (tx, ty, target_coord) = checked_move_target_for_driver(driver, x, y, coord, coord_mode)?;
-                driver.move_mouse(tx, ty, target_coord)?;
+                let (tx, ty, target_coord) =
+                    checked_move_target_for_driver(driver, x, y, coord, coord_mode, is_cancelled)?;
+                driver.move_mouse_cancellable(tx, ty, target_coord, is_cancelled)?;
             }
+            let input = HeldInput::Button(btn);
             for _ in 0..count {
-                if is_cancelled() {
-                    return Err(PlatformError::Input("input command cancelled".into()));
-                }
-                click_button(driver, held, btn)?;
+                press_input(driver, held, input, is_cancelled)?;
+                release_input(driver, held, input)?;
             }
         }
         CommandKind::Drag => {
@@ -1401,10 +1468,16 @@ fn execute_on_driver(
                 }
             }
             if let Some((fx, fy)) = from_pt {
-                driver.move_mouse(fx, fy, Coordinate::Abs)?;
+                driver.move_mouse_cancellable(fx, fy, Coordinate::Abs, is_cancelled)?;
             }
-            let (tx, ty, target_coord) =
-                checked_move_target_for_driver(driver, to_target.0, to_target.1, to_target.2, coord_mode)?;
+            let (tx, ty, target_coord) = checked_move_target_for_driver(
+                driver,
+                to_target.0,
+                to_target.1,
+                to_target.2,
+                coord_mode,
+                is_cancelled,
+            )?;
             let (drag_tx, drag_ty, drag_coord) = if target_coord == Coordinate::Abs
                 && driver.drag_uses_relative_segment()
             {
@@ -1415,23 +1488,13 @@ fn execute_on_driver(
             } else {
                 (tx, ty, target_coord)
             };
-            if is_cancelled() {
-                return Err(PlatformError::Input("input command cancelled".into()));
+            let input = HeldInput::Button(btn);
+            press_input(driver, held, input, is_cancelled)?;
+            let move_res = driver.move_mouse_cancellable(drag_tx, drag_ty, drag_coord, is_cancelled);
+            let release_res = release_input(driver, held, input);
+            if let Err(err) = &release_res {
+                warn!("Failed to release drag button {btn:?}: {err}");
             }
-            driver.button(btn, Direction::Press)?;
-            held.record_button_down(btn);
-
-            let move_res = driver.move_mouse(drag_tx, drag_ty, drag_coord);
-
-            let release_res = driver.button(btn, Direction::Release);
-            match &release_res {
-                Ok(()) => held.record_button_up(btn),
-                Err(err) => {
-                    held.record_release_uncertain(HeldInput::Button(btn));
-                    warn!("Failed to release drag button {btn:?}: {err}");
-                }
-            }
-
             move_res?;
             release_res?;
         }
@@ -1458,28 +1521,30 @@ fn execute_on_driver(
                 .or(cmd.character.as_deref())
                 .ok_or_else(|| PlatformError::Input("missing key in press command".into()))?;
             let key = parse_key(key_name)?;
-            click_key(driver, held, key)?;
+            click_key(driver, held, key, is_cancelled)?;
         }
         CommandKind::Hold => {
             let key_name = cmd.key.as_deref().or(cmd.character.as_deref());
-            match (cmd.button.as_deref(), key_name) {
+            let input = match (cmd.button.as_deref(), key_name) {
                 (Some(_), Some(_)) => {
                     return Err(PlatformError::Input("hold command cannot specify both button and key".into()));
                 }
-                (Some(btn_name), None) => {
-                    let btn = parse_mouse_button(Some(btn_name))?;
-                    driver.button(btn, Direction::Press)?;
-                    held.record_button_down(btn);
-                }
-                (None, Some(key_name)) => {
-                    let key = parse_key(key_name)?;
-                    driver.key(key, Direction::Press)?;
-                    held.record_key_down_on_driver(driver, key);
-                }
+                (Some(btn), None) => HeldInput::Button(parse_mouse_button(Some(btn))?),
+                (None, Some(key)) => HeldInput::Key(parse_key(key)?),
                 (None, None) => {
                     return Err(PlatformError::Input("missing button or key in hold command".into()));
                 }
+            };
+            let already_held = held
+                .items
+                .iter()
+                .any(|entry| !entry.release_uncertain && driver.release_clears_hold(input, entry.input));
+            press_input(driver, held, input, is_cancelled)?;
+            let result = check_cancelled(is_cancelled);
+            if !already_held && result.is_err() {
+                release_input(driver, held, input)?;
             }
+            return result.map(|()| None);
         }
         CommandKind::Release => {
             release_all_on_driver(driver, held, ReleasePassKind::Standard)?;
@@ -1513,59 +1578,28 @@ fn execute_on_driver(
 
             // Reuse modifiers confirmed held by an explicit `hold` command; acquire and unwind
             // only modifiers newly pressed for this hotkey.
-            let mut acquired_modifiers: Vec<Key> = Vec::with_capacity(modifiers.len());
-            let mut action_err: Option<PlatformError> = None;
-
-            for &modifier in modifiers {
-                if is_cancelled() {
-                    action_err = Some(PlatformError::Input("input command cancelled".into()));
-                    break;
-                }
-                if held.is_key_confirmed_held_on_driver(driver, modifier)
-                    || (driver.can_reuse_physical_key_hold(modifier)
-                        && acquired_modifiers
-                            .iter()
-                            .any(|&acq| driver.release_clears_hold(HeldInput::Key(modifier), HeldInput::Key(acq))))
-                {
-                    continue;
-                }
-                match driver.key(modifier, Direction::Press) {
-                    Ok(()) => {
-                        held.record_key_down_on_driver(driver, modifier);
-                        acquired_modifiers.push(modifier);
+            let mut acquired_modifiers = Vec::with_capacity(modifiers.len());
+            let action = (|| {
+                for &modifier in modifiers {
+                    check_cancelled(is_cancelled)?;
+                    if held.is_key_confirmed_held_on_driver(driver, modifier) {
+                        continue;
                     }
-                    Err(err) => {
-                        action_err = Some(err);
-                        break;
-                    }
+                    let input = HeldInput::Key(modifier);
+                    press_input(driver, held, input, is_cancelled)?;
+                    acquired_modifiers.push(input);
+                }
+                click_key(driver, held, final_key, is_cancelled)
+            })();
+
+            let mut release_err = None;
+            for input in acquired_modifiers.into_iter().rev() {
+                if let Err(err) = release_input(driver, held, input) {
+                    warn!("Failed to release hotkey modifier {input:?}: {err}");
+                    release_err.get_or_insert(err);
                 }
             }
-
-            if action_err.is_none() {
-                if is_cancelled() {
-                    action_err = Some(PlatformError::Input("input command cancelled".into()));
-                } else if let Err(err) = click_key(driver, held, final_key) {
-                    action_err = Some(err);
-                }
-            }
-
-            let mut release_err: Option<PlatformError> = None;
-            for &modifier in acquired_modifiers.iter().rev() {
-                match driver.key(modifier, Direction::Release) {
-                    Ok(()) => held.record_key_up_on_driver(driver, modifier),
-                    Err(err) => {
-                        held.record_release_uncertain(HeldInput::Key(modifier));
-                        warn!("Failed to release hotkey modifier {modifier:?}: {err}");
-                        if release_err.is_none() {
-                            release_err = Some(err);
-                        }
-                    }
-                }
-            }
-
-            if let Some(err) = action_err {
-                return Err(err);
-            }
+            action?;
             if let Some(err) = release_err {
                 return Err(err);
             }
@@ -1574,6 +1608,7 @@ fn execute_on_driver(
             return Err(PlatformError::Input(format!("unsupported desktop command: {}", command_kind_label(other))));
         }
     }
+    check_cancelled(is_cancelled)?;
     Ok(None)
 }
 
@@ -1802,6 +1837,7 @@ mod tests {
     #[derive(Default)]
     struct MockDriverState {
         events: Vec<DriverEvent>,
+        cancel_after: Option<(usize, tokio::sync::watch::Sender<bool>)>,
         cursor: (i32, i32),
         track_cursor_on_abs: bool,
         unmapped_unicode_keys: Vec<char>,
@@ -1812,6 +1848,17 @@ mod tests {
         fail_on_button: Option<(Button, Direction, String)>,
         text_chunk_delay: Option<Duration>,
         key_press_delay: Option<Duration>,
+    }
+
+    impl MockDriverState {
+        fn record(&mut self, event: DriverEvent) {
+            self.events.push(event);
+            if let Some((count, sender)) = &self.cancel_after
+                && self.events.len() == *count
+            {
+                sender.send_replace(true);
+            }
+        }
     }
 
     struct MockDriver {
@@ -1837,7 +1884,7 @@ mod tests {
             if st.track_cursor_on_abs && coordinate == Coordinate::Abs {
                 st.cursor = (x, y);
             }
-            st.events.push(DriverEvent::Move { x, y, coord: coordinate });
+            st.record(DriverEvent::Move { x, y, coord: coordinate });
             Ok(())
         }
 
@@ -1856,22 +1903,31 @@ mod tests {
                 st.fail_on_button = None;
                 return Err(PlatformError::Input(err));
             }
-            st.events.push(DriverEvent::Button { button, direction });
+            st.record(DriverEvent::Button { button, direction });
             Ok(())
         }
 
         fn scroll(&mut self, length: i32, axis: Axis) -> Result<(), PlatformError> {
             self.record_thread();
             let mut st = self.state.lock().unwrap();
-            st.events.push(DriverEvent::Scroll { length, axis });
+            st.record(DriverEvent::Scroll { length, axis });
             Ok(())
+        }
+
+        fn scroll_cancellable(
+            &mut self,
+            length: i32,
+            axis: Axis,
+            is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<(), PlatformError> {
+            scroll_by_tick(self, length, axis, is_cancelled)
         }
 
         fn text(&mut self, text: &str) -> Result<(), PlatformError> {
             self.record_thread();
             let delay = {
                 let mut st = self.state.lock().unwrap();
-                st.events.push(DriverEvent::Text(text.to_string()));
+                st.record(DriverEvent::Text(text.to_string()));
                 st.text_chunk_delay
             };
             if let Some(delay) = delay {
@@ -1892,7 +1948,7 @@ mod tests {
                     st.fail_on_key = None;
                     return Err(PlatformError::Input(err));
                 }
-                st.events.push(DriverEvent::Key { key, direction });
+                st.record(DriverEvent::Key { key, direction });
                 if direction == Direction::Press { st.key_press_delay } else { None }
             };
             if let Some(delay) = delay {
@@ -2166,6 +2222,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn text_chunks_preserve_controls_and_extended_graphemes() {
+        for cluster in ["\r\n", "e\u{301}", "👩🏽‍💻", "🇨🇦", "a\u{301}\u{302}\u{303}\u{304}\u{305}\u{306}\u{307}\u{308}"]
+        {
+            let (exec, state, _) = mock_executor(false);
+            let prefix = "a".repeat(TEXT_CHUNK_GRAPHEMES - 1);
+            let text = format!("{prefix}{cluster}\tb\nc\\d\re");
+            let mut cmd = CommandBody::empty(CommandKind::Text);
+            cmd.text = Some(text.clone());
+            assert!(exec.execute("text", &cmd).await.ok);
+            let state = state.lock().unwrap();
+            let chunks: Vec<_> = state
+                .events
+                .iter()
+                .map(|event| match event {
+                    DriverEvent::Text(text) => text.as_str(),
+                    _ => panic!("unexpected input: {event:?}"),
+                })
+                .collect();
+            assert!(chunks.len() >= 2);
+            assert_eq!(chunks.concat(), text);
+            assert!(chunks.iter().any(|chunk| chunk.contains(cluster)), "{chunks:?}");
+        }
+    }
+
+    #[test]
+    fn cancellation_during_drag_press_skips_move_and_releases_button() {
+        let state = Arc::new(Mutex::new(MockDriverState::default()));
+        let mut driver = MockDriver { state: Arc::clone(&state), x11_mode: true };
+        let mut held = HeldState::default();
+        let mut drag = CommandBody::empty(CommandKind::Drag);
+        drag.from = Some(CommandPoint { x: 10.0, y: 20.0 });
+        drag.to = Some(CommandPoint { x: 40.0, y: 60.0 });
+        let result = execute_on_driver(&mut driver, &test_display(), CoordMode::X11I16, &mut held, &drag, &|| {
+            state.lock().unwrap().events.len() >= 2
+        });
+        assert_eq!(
+            state.lock().unwrap().events,
+            [
+                DriverEvent::Move { x: 110, y: 70, coord: Coordinate::Abs },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+            ]
+        );
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert!(held.is_empty());
+    }
+
+    async fn assert_cancelled_after(cmd: CommandBody, after: usize, mut expected: Vec<DriverEvent>) {
+        let (exec, state, _) = mock_executor(false);
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        state.lock().unwrap().cancel_after = Some((after, sender));
+        let result = exec.execute_cancellable("cancel", &cmd, Some(&receiver)).await;
+        assert!(!result.ok);
+        assert!(result.error.unwrap().contains("cancelled"));
+        assert_eq!(state.lock().unwrap().events, expected);
+
+        assert!(exec.execute("next", &parse_dsl_line("press delete").unwrap()).await.ok);
+        exec.release_all().await.unwrap();
+        expected.extend([
+            DriverEvent::Key { key: Key::Delete, direction: Direction::Press },
+            DriverEvent::Key { key: Key::Delete, direction: Direction::Release },
+        ]);
+        assert_eq!(state.lock().unwrap().events, expected);
+    }
+
+    #[tokio::test]
+    async fn cancellation_inside_scroll_stops_remaining_ticks_and_second_axis() {
+        assert_cancelled_after(
+            parse_dsl_line("scroll -1200,240").unwrap(),
+            2,
+            vec![DriverEvent::Scroll { length: -1, axis: Axis::Vertical }; 2],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_text_chunk_preserves_embedded_controls() {
+        let mut cmd = CommandBody::empty(CommandKind::Text);
+        cmd.text = Some("a\tb\nc\\d\r\nmore".into());
+        assert_cancelled_after(cmd, 1, vec![DriverEvent::Text("a\tb\nc\\d\r\n".into())]).await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_triple_click_releases_once_and_skips_remaining_clicks() {
+        let mut cmd = CommandBody::empty(CommandKind::Click);
+        cmd.action = Some("triple".into());
+        assert_cancelled_after(
+            cmd,
+            1,
+            vec![
+                DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_hotkey_unwinds_modifiers_in_reverse_order() {
+        assert_cancelled_after(
+            parse_dsl_line("hotkey ctrl+shift+alt+a").unwrap(),
+            2,
+            vec![
+                DriverEvent::Key { key: Key::Control, direction: Direction::Press },
+                DriverEvent::Key { key: Key::Shift, direction: Direction::Press },
+                DriverEvent::Key { key: Key::Shift, direction: Direction::Release },
+                DriverEvent::Key { key: Key::Control, direction: Direction::Release },
+            ],
+        )
+        .await;
+    }
+
+    #[test]
+    fn cancelled_hold_releases_only_the_new_input_without_teardown() {
+        for (line, input) in
+            [("hold left", HeldInput::Button(Button::Left)), ("hold ctrl", HeldInput::Key(Key::Control))]
+        {
+            let state = Arc::new(Mutex::new(MockDriverState::default()));
+            let mut driver = MockDriver { state: Arc::clone(&state), x11_mode: true };
+            let mut held = HeldState::default();
+            let prior = HeldInput::Key(Key::Shift);
+            press_input(&mut driver, &mut held, prior, &|| false).unwrap();
+            let cmd = parse_dsl_line(line).unwrap();
+            let result = execute_on_driver(&mut driver, &test_display(), CoordMode::X11I16, &mut held, &cmd, &|| {
+                state.lock().unwrap().events.len() >= 2
+            });
+            assert!(result.unwrap_err().to_string().contains("cancelled"));
+            assert_eq!(held.snapshot_reverse_with_remaining(None), [(prior, None)]);
+            let release = match input {
+                HeldInput::Key(key) => DriverEvent::Key { key, direction: Direction::Release },
+                HeldInput::Button(button) => DriverEvent::Button { button, direction: Direction::Release },
+            };
+            assert_eq!(state.lock().unwrap().events.last(), Some(&release));
+        }
+    }
+
+    #[tokio::test]
     async fn drag_releases_button_even_on_move_error() {
         let (exec, state, _) = mock_executor(false);
         state.lock().unwrap().fail_on_move = Some("synthetic move failure".into());
@@ -2291,7 +2484,7 @@ mod tests {
         let exec = Arc::new(exec);
 
         let mut text_cmd = CommandBody::empty(CommandKind::Text);
-        text_cmd.text = Some("a".repeat(TEXT_CHUNK_CHARS * 6));
+        text_cmd.text = Some("a".repeat(TEXT_CHUNK_GRAPHEMES * 6));
         let click_cmd = parse_dsl_line("click").unwrap();
 
         let text_handle = {
@@ -2349,7 +2542,7 @@ mod tests {
         state.lock().unwrap().text_chunk_delay = Some(Duration::from_millis(25));
 
         assert!(exec.execute("h1", &parse_dsl_line("hold shift").unwrap()).await.ok);
-        let long_text = "a".repeat(TEXT_CHUNK_CHARS * 10);
+        let long_text = "a".repeat(TEXT_CHUNK_GRAPHEMES * 10);
         let mut cmd = CommandBody::empty(CommandKind::Text);
         cmd.text = Some(long_text);
 
@@ -2434,7 +2627,7 @@ mod tests {
         assert!(exec.execute("h1", &parse_dsl_line("hold shift").unwrap()).await.ok);
 
         let mut cmd = CommandBody::empty(CommandKind::Text);
-        cmd.text = Some("a".repeat(TEXT_CHUNK_CHARS * 4));
+        cmd.text = Some("a".repeat(TEXT_CHUNK_GRAPHEMES * 4));
         let _ = tokio::time::timeout(Duration::from_millis(15), exec.execute("t1", &cmd)).await;
 
         let started = Instant::now();
@@ -2779,7 +2972,7 @@ mod tests {
 
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let mut long_text = CommandBody::empty(CommandKind::Text);
-        long_text.text = Some("a".repeat(TEXT_CHUNK_CHARS * 10));
+        long_text.text = Some("a".repeat(TEXT_CHUNK_GRAPHEMES * 10));
 
         let cancel_handle = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(35)).await;

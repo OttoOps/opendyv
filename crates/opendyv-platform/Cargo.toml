@@ -19,6 +19,7 @@ serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+unicode-segmentation.workspace = true
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 xcap.workspace = true
