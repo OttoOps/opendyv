@@ -20,7 +20,7 @@ cancel that prompt, `opendyv` does not fall back to `ydotool`. A direct
 
 ## Dry-run guarantees
 
-Passing `--dry-run` to `opendyv run` or `opendyv exec` logs parsed commands
+Passing `--dry-run` to `opendyv run`, `gui` or `exec` logs parsed commands
 without initializing live input backends or injecting pointer or keyboard
 events. Ink and annotation commands still update `opendyv`'s overlay state.
 

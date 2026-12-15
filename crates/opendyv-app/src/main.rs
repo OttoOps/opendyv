@@ -53,62 +53,80 @@ enum Commands {
         backend_url: Option<String>,
     },
     /// Connect to Skydive over WebRTC and run a live interactive desktop session
-    Run {
-        /// Optional prompt sent after session creation and the first video write (unless video is off)
-        prompt: Option<String>,
-        /// Override Skydive signaling URL (defaults to https://chatgpt.com/realtime/sd); skips tbo/primary discovery
-        #[arg(long, env = "OPENDYV_SIGNALING_URL")]
-        signaling_url: Option<String>,
-        /// Override the backend base URL for tbo/primary discovery (defaults to https://chatgpt.com/backend-api); plain http:// only for loopback
-        #[arg(long, env = "OPENDYV_BACKEND_URL", value_name = "URL")]
-        backend_url: Option<String>,
-        /// Skip tbo/primary backend discovery and connect directly to the signaling URL
-        #[arg(long)]
-        no_discovery: bool,
-        /// Optional model override (overrides default model from tbo/primary discovery)
-        #[arg(long)]
-        model: Option<String>,
-        /// Reasoning effort (none, xlow, low, medium, high, xhigh, 2xhigh, 3xhigh, max)
-        #[arg(long, value_enum, default_value_t = ReasoningEffortArg::Medium)]
-        reasoning: ReasoningEffortArg,
-        /// Target capture FPS
-        #[arg(long, default_value_t = 4)]
-        fps: u32,
-        /// Max encoded screen width in pixels
-        #[arg(long, default_value_t = 1280)]
-        max_width: u32,
-        /// Do not execute real mouse/keyboard actions; log commands only
-        #[arg(long)]
-        dry_run: bool,
-        /// Disable screen capture/video stream (audio stays enabled unless --no-audio is also passed)
-        #[arg(long)]
-        no_video: bool,
-        /// Disable microphone capture, remote audio playback, and WebRTC audio track negotiation (use --dry-run --no-video without a display)
-        #[arg(long)]
-        no_audio: bool,
-        /// Emit batched startup/command timing telemetry.report events over the DataChannel
-        #[arg(long)]
-        telemetry_report: bool,
-        /// STUN server URL (stun:host:port), repeatable; replaces the default stun:stun.l.google.com:19302
-        #[arg(long = "ice-server", value_name = "URL", value_parser = parse_stun_url)]
-        ice_servers: Vec<String>,
-        /// Use no ICE servers: host candidates only, loopback included, for offline local use
-        #[arg(long, conflicts_with = "ice_servers")]
-        no_ice_servers: bool,
-    },
-    /// Launch the cross-platform floating Skydive launcher & overlay UI
-    Gui {
-        #[arg(long, env = "OPENDYV_SIGNALING_URL")]
-        signaling_url: Option<String>,
-        #[arg(long)]
-        dry_run: bool,
-    },
+    Run(SessionArgs),
+    /// Open the floating launcher. A prompt starts a session immediately.
+    Gui(SessionArgs),
     /// Parse and execute one Skydive DSL command locally (for testing input/overlay backends)
     Exec {
         command: String,
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct SessionArgs {
+    /// Optional prompt sent after session creation and the first video write (unless video is off)
+    prompt: Option<String>,
+    /// Override Skydive signaling URL (defaults to https://chatgpt.com/realtime/sd); skips tbo/primary discovery
+    #[arg(long, env = "OPENDYV_SIGNALING_URL")]
+    signaling_url: Option<String>,
+    /// Override the backend base URL for tbo/primary discovery (defaults to https://chatgpt.com/backend-api); plain http:// only for loopback
+    #[arg(long, env = "OPENDYV_BACKEND_URL", value_name = "URL")]
+    backend_url: Option<String>,
+    /// Skip tbo/primary backend discovery and connect directly to the signaling URL
+    #[arg(long)]
+    no_discovery: bool,
+    /// Optional model override (overrides default model from tbo/primary discovery)
+    #[arg(long)]
+    model: Option<String>,
+    /// Reasoning effort (none, xlow, low, medium, high, xhigh, 2xhigh, 3xhigh, max)
+    #[arg(long, value_enum, default_value_t = ReasoningEffortArg::Medium)]
+    reasoning: ReasoningEffortArg,
+    /// Target capture FPS
+    #[arg(long, default_value_t = 4)]
+    fps: u32,
+    /// Max encoded screen width in pixels
+    #[arg(long, default_value_t = 1280)]
+    max_width: u32,
+    /// Do not execute real mouse/keyboard actions; log commands only
+    #[arg(long)]
+    dry_run: bool,
+    /// Disable screen capture/video stream (audio stays enabled unless --no-audio is also passed)
+    #[arg(long)]
+    no_video: bool,
+    /// Disable microphone capture, remote audio playback, and WebRTC audio track negotiation (use --dry-run --no-video without a display)
+    #[arg(long)]
+    no_audio: bool,
+    /// Emit batched startup/command timing telemetry.report events over the DataChannel
+    #[arg(long)]
+    telemetry_report: bool,
+    /// STUN server URL (stun:host:port), repeatable; replaces the default stun:stun.l.google.com:19302
+    #[arg(long = "ice-server", value_name = "URL", value_parser = parse_stun_url)]
+    ice_servers: Vec<String>,
+    /// Use no ICE servers: host candidates only, loopback included, for offline local use
+    #[arg(long, conflicts_with = "ice_servers")]
+    no_ice_servers: bool,
+}
+
+impl From<SessionArgs> for RunOptions {
+    fn from(args: SessionArgs) -> Self {
+        Self {
+            initial_prompt: args.prompt,
+            signaling_url: args.signaling_url,
+            backend_url: args.backend_url,
+            no_discovery: args.no_discovery,
+            model: args.model,
+            reasoning_effort: Some(args.reasoning.into()),
+            fps: args.fps,
+            max_width: args.max_width,
+            dry_run: args.dry_run,
+            no_video: args.no_video,
+            no_audio: args.no_audio,
+            send_telemetry_reports: args.telemetry_report,
+            ice_servers: ice_server_override(args.ice_servers, args.no_ice_servers),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -171,42 +189,8 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Probe { backend_url } => cmd_probe(backend_url.as_deref()).await?,
-        Commands::Run {
-            prompt,
-            signaling_url,
-            backend_url,
-            no_discovery,
-            model,
-            reasoning,
-            fps,
-            max_width,
-            dry_run,
-            no_video,
-            no_audio,
-            telemetry_report,
-            ice_servers,
-            no_ice_servers,
-        } => {
-            run_session(RunOptions {
-                initial_prompt: prompt,
-                signaling_url,
-                backend_url,
-                no_discovery,
-                model,
-                reasoning_effort: Some(reasoning.into()),
-                fps,
-                max_width,
-                dry_run,
-                no_video,
-                no_audio,
-                send_telemetry_reports: telemetry_report,
-                ice_servers: ice_server_override(ice_servers, no_ice_servers),
-            })
-            .await?;
-        }
-        Commands::Gui { signaling_url, dry_run } => {
-            gui::launch_gui(signaling_url, dry_run)?;
-        }
+        Commands::Run(args) => run_session(args.into()).await?,
+        Commands::Gui(args) => gui::launch_gui(args.into())?,
         Commands::Exec { command, dry_run } => {
             let parsed = parse_dsl_line(&command)?;
             let detected_backend = (!dry_run).then(|| detect_input_backend(detect_display_server()));
@@ -1040,9 +1024,52 @@ mod tests {
         assert_eq!(shown.matches("opendyv auth login").count(), 1, "{shown}");
     }
 
+    #[test]
+    fn gui_passes_session_options_and_validates_ice_servers() {
+        let cli = Cli::try_parse_from([
+            "opendyv",
+            "gui",
+            "inspect",
+            "--signaling-url",
+            "http://127.0.0.1:8888/sd",
+            "--backend-url",
+            "http://127.0.0.1:8888/backend-api",
+            "--no-discovery",
+            "--model",
+            "example",
+            "--reasoning",
+            "high",
+            "--fps",
+            "6",
+            "--max-width",
+            "800",
+            "--dry-run",
+            "--no-video",
+            "--no-audio",
+            "--telemetry-report",
+            "--ice-server",
+            "stun:localhost:3478",
+        ])
+        .unwrap();
+        let Commands::Gui(args) = cli.command else { unreachable!() };
+        let opts = RunOptions::from(args);
+        assert_eq!(opts.initial_prompt.as_deref(), Some("inspect"));
+        assert_eq!(opts.signaling_url.as_deref(), Some("http://127.0.0.1:8888/sd"));
+        assert_eq!(opts.backend_url.as_deref(), Some("http://127.0.0.1:8888/backend-api"));
+        assert!(opts.no_discovery);
+        assert_eq!(opts.model.as_deref(), Some("example"));
+        assert_eq!(opts.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!((opts.fps, opts.max_width), (6, 800));
+        assert!(opts.dry_run && opts.no_video && opts.no_audio && opts.send_telemetry_reports);
+        assert_eq!(opts.ice_servers.unwrap(), ["stun:localhost:3478"]);
+        assert!(Cli::try_parse_from(["opendyv", "gui", "--ice-server", "stun:localhost", "--no-ice-servers"]).is_err());
+    }
+
     fn run_ice(args: &[&str]) -> Option<Vec<String>> {
         let cli = Cli::try_parse_from([&["opendyv", "run"], args].concat()).unwrap();
-        let Commands::Run { ice_servers, no_ice_servers, .. } = cli.command else { panic!("not a run command") };
+        let Commands::Run(SessionArgs { ice_servers, no_ice_servers, .. }) = cli.command else {
+            panic!("not a run command")
+        };
         ice_server_override(ice_servers, no_ice_servers)
     }
 
@@ -1117,7 +1144,7 @@ mod tests {
             "--no-discovery",
         ])
         .unwrap();
-        let Commands::Run { backend_url, no_discovery, no_audio, .. } = cli.command else {
+        let Commands::Run(SessionArgs { backend_url, no_discovery, no_audio, .. }) = cli.command else {
             panic!("not a run command")
         };
         assert_eq!(backend_url.as_deref(), Some("http://127.0.0.1:9000/backend-api"));
@@ -1128,7 +1155,7 @@ mod tests {
     #[test]
     fn run_parses_no_audio_flag() {
         let cli = Cli::try_parse_from(["opendyv", "run", "--no-audio"]).unwrap();
-        let Commands::Run { no_audio, .. } = cli.command else { panic!("not a run command") };
+        let Commands::Run(SessionArgs { no_audio, .. }) = cli.command else { panic!("not a run command") };
         assert!(no_audio);
     }
 
@@ -1243,7 +1270,9 @@ mod tests {
     #[test]
     fn run_reasoning_defaults_to_medium() {
         let cli = Cli::try_parse_from(["opendyv", "run"]).unwrap();
-        let Commands::Run { reasoning, telemetry_report, .. } = cli.command else { panic!("not a run command") };
+        let Commands::Run(SessionArgs { reasoning, telemetry_report, .. }) = cli.command else {
+            panic!("not a run command")
+        };
         assert_eq!(ReasoningEffort::from(reasoning), ReasoningEffort::Medium);
         assert!(!telemetry_report);
     }
@@ -1263,7 +1292,7 @@ mod tests {
         ];
         for (raw, expected) in cases {
             let cli = Cli::try_parse_from(["opendyv", "run", "--reasoning", raw]).unwrap();
-            let Commands::Run { reasoning, .. } = cli.command else { panic!("not a run command") };
+            let Commands::Run(SessionArgs { reasoning, .. }) = cli.command else { panic!("not a run command") };
             assert_eq!(ReasoningEffort::from(reasoning), expected, "{raw}");
         }
     }
@@ -1279,7 +1308,7 @@ mod tests {
     #[test]
     fn run_accepts_telemetry_report_flag() {
         let cli = Cli::try_parse_from(["opendyv", "run", "--telemetry-report"]).unwrap();
-        let Commands::Run { telemetry_report, .. } = cli.command else { panic!("not a run command") };
+        let Commands::Run(SessionArgs { telemetry_report, .. }) = cli.command else { panic!("not a run command") };
         assert!(telemetry_report);
     }
 

@@ -1,0 +1,417 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::thread;
+
+use anyhow::{Result, bail};
+use eframe::egui;
+use opendyv_auth::{AuthError, Credentials, sanitize_diagnostic_text};
+use opendyv_platform::{InputBackendKind, OverlayState};
+use opendyv_protocol::{ClientEvent, MAX_EVENT_BYTES};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::runner::{RunOptions, SessionEvent, SessionHooks, StdinLine, run_with_hooks};
+
+const LOG_CAPACITY: usize = 100;
+
+#[derive(Clone, Default)]
+pub(super) struct View {
+    pub target: Option<(egui::Vec2, InputBackendKind)>,
+    pub connected: bool,
+    pub status: String,
+    pub safety: String,
+    pub log: VecDeque<String>,
+    pub error: Option<String>,
+    stopping: bool,
+    finished: bool,
+}
+
+impl View {
+    fn apply(&mut self, event: SessionEvent) {
+        let line = match event {
+            SessionEvent::Target { width, height, backend } => {
+                self.target = Some((egui::vec2(width as f32, height as f32), backend));
+                return;
+            }
+            SessionEvent::Connected => {
+                self.connected = true;
+                return;
+            }
+            SessionEvent::Stopping => {
+                self.stopping = true;
+                return;
+            }
+            SessionEvent::Status(status) => {
+                self.status = status;
+                return;
+            }
+            SessionEvent::Safety(outcome) => {
+                self.safety.clone_from(&outcome);
+                format!("Safety: {outcome}")
+            }
+            SessionEvent::Log(line) => line,
+            SessionEvent::Error(message) => {
+                self.error = Some(message);
+                return;
+            }
+        };
+        if self.log.len() == LOG_CAPACITY {
+            self.log.pop_front();
+        }
+        self.log.push_back(line);
+    }
+}
+
+struct Publisher {
+    updates: watch::Sender<View>,
+    ctx: egui::Context,
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.updates.send_modify(|view| view.finished = true);
+        self.ctx.request_repaint();
+    }
+}
+
+struct Worker {
+    input: mpsc::Sender<StdinLine>,
+    stop: Option<oneshot::Sender<()>>,
+    updates: watch::Receiver<View>,
+    thread: thread::JoinHandle<Result<()>>,
+}
+
+pub(super) struct Session {
+    options: RunOptions,
+    worker: Option<Worker>,
+    pub overlay: Arc<OverlayState>,
+    pub view: View,
+    pub dry_run: bool,
+}
+
+impl Session {
+    pub fn new(options: RunOptions) -> Self {
+        Self { dry_run: options.dry_run, options, worker: None, overlay: Arc::default(), view: View::default() }
+    }
+
+    pub fn active(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    pub fn can_change_mode(&self) -> bool {
+        !self.active() && !self.options.dry_run
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| worker.stop.is_none() || self.view.stopping)
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(worker) = &mut self.worker
+            && let Some(stop) = worker.stop.take()
+        {
+            let _ = stop.send(());
+        }
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
+            self.stop();
+        }
+        let Some(worker) = &mut self.worker else { return };
+        if worker.updates.has_changed().unwrap_or(true) {
+            self.view = worker.updates.borrow_and_update().clone();
+        }
+        if self.view.finished {
+            self.join();
+        }
+    }
+
+    fn join(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.view.connected = false;
+            match worker.thread.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    self.view.error = Some(sanitize_diagnostic_text(&err.to_string()).chars().take(1024).collect());
+                }
+                Err(_) => self.view.error = Some("Session worker stopped unexpectedly".into()),
+            }
+        }
+    }
+
+    pub fn submit(
+        &mut self,
+        ctx: &egui::Context,
+        prompt: Option<&str>,
+        credentials: impl Future<Output = Result<Credentials, AuthError>> + Send + 'static,
+    ) -> Result<()> {
+        let prompt = prompt.map(str::trim);
+        if let Some(text) = prompt {
+            match text {
+                "" => return Ok(()),
+                "/quit" | "/exit" => {
+                    self.stop();
+                    return Ok(());
+                }
+                "/clear" if !self.active() => {
+                    self.overlay.clear();
+                    return Ok(());
+                }
+                "/audio-clear" if !self.active() => bail!("Connect before clearing audio"),
+                _ => {}
+            }
+            if text.len() > MAX_EVENT_BYTES || ClientEvent::text_prompt(text).to_wire_bytes().is_err() {
+                bail!("Prompt exceeds the session message limit");
+            }
+        }
+        if let Some(worker) = &self.worker {
+            if self.stopping() || !self.view.connected {
+                bail!("Wait for the session to finish connecting or stopping");
+            }
+            if let Some(text) = prompt {
+                worker.input.try_send(StdinLine::now(text)).map_err(|err| match err {
+                    mpsc::error::TrySendError::Full(_) => anyhow::anyhow!("Prompt queue full. Try again shortly."),
+                    mpsc::error::TrySendError::Closed(_) => anyhow::anyhow!("Session closed"),
+                })?;
+            }
+            return Ok(());
+        }
+
+        let mut options = self.options.clone();
+        options.dry_run |= self.dry_run;
+        options.initial_prompt = prompt.map(str::to_owned);
+        self.overlay.clear();
+        self.overlay.set_status_label(None);
+        self.view = View::default();
+        let (tx, input) = mpsc::channel(16);
+        let (stop, stopped) = oneshot::channel();
+        let (updates, rx) = watch::channel(View::default());
+        let publisher = Publisher { updates, ctx: ctx.clone() };
+        let overlay = self.overlay.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let thread = thread::Builder::new().name("opendyv-session".into()).spawn(move || {
+            let observe = Arc::new(move |event| {
+                publisher.updates.send_modify(|view| view.apply(event));
+                publisher.ctx.request_repaint();
+            });
+            let hooks = SessionHooks { overlay, input, observe };
+            runtime.block_on(run_with_hooks(options, credentials, Some(hooks), async {
+                let _ = stopped.await;
+            }))
+        })?;
+        self.worker = Some(Worker { input: tx, stop: Some(stop), updates: rx, thread });
+        Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+        self.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use clap::Parser;
+    use opendyv_auth::AuthSource;
+    use opendyv_lab::mock::{MockConfig, MockPeer, MockServer, PeerAction};
+    use opendyv_protocol::{CommandUpdate, SafetyOutcome, ServerEvent};
+    use serde_json::json;
+    use tokio::time::timeout;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    async fn credentials() -> Result<Credentials, AuthError> {
+        Ok(Credentials {
+            access_token: "synthetic-gui-token".into(),
+            account_id: Some("synthetic-account".into()),
+            source: AuthSource::EnvVar,
+        })
+    }
+
+    async fn launcher(peer: &MockPeer) -> (MockServer, Session, egui::Context) {
+        let server =
+            MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+        let args = crate::Cli::try_parse_from([
+            "opendyv",
+            "gui",
+            "--dry-run",
+            "--no-video",
+            "--no-audio",
+            "--no-ice-servers",
+            "--signaling-url",
+            &server.signaling_url(),
+        ])
+        .unwrap();
+        let crate::Commands::Gui(args) = args.command else { unreachable!() };
+        (server, Session::new(args.into()), egui::Context::default())
+    }
+
+    async fn wait(session: &mut Session, ctx: &egui::Context, ready: impl Fn(&View) -> bool) {
+        let mut updates = session.worker.as_ref().unwrap().updates.clone();
+        timeout(WAIT, updates.wait_for(|view| ready(view) || view.finished)).await.unwrap().unwrap();
+        session.poll(ctx);
+        assert!(ready(&session.view), "session ended early: {:?}", session.view.error);
+    }
+
+    fn ready(id: &str, command: serde_json::Value) -> CommandUpdate {
+        serde_json::from_value(json!({"op":"ready","id":id,"command":command})).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mode_is_locked_until_shutdown_even_when_authentication_hangs() {
+        let crate::Commands::Gui(args) = crate::Cli::try_parse_from(["opendyv", "gui"]).unwrap().command else {
+            unreachable!()
+        };
+        let mut session = Session::new(args.into());
+        assert!(session.can_change_mode());
+        session.dry_run = true;
+        let ctx = egui::Context::default();
+        session.submit(&ctx, None, std::future::pending()).unwrap();
+        assert!(!session.can_change_mode());
+        session.stop();
+        assert!(!session.can_change_mode());
+        wait(&mut session, &ctx, |view| view.finished).await;
+        assert!(session.can_change_mode());
+        assert!(session.dry_run);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prompt_connects_and_tracks_live_events_until_escape() {
+        let peer = MockPeer::new();
+        let (server, mut session, ctx) = launcher(&peer).await;
+        assert!(!session.can_change_mode());
+        assert!(session.submit(&ctx, Some(&"a".repeat(MAX_EVENT_BYTES)), credentials()).is_err());
+        assert!(!session.active());
+        session.submit(&ctx, Some("inspect"), credentials()).unwrap();
+        assert!(matches!(peer.wait_for_received(1, WAIT).await.unwrap(),
+            ClientEvent::InputTextAppend { text, .. } if text == "inspect"));
+        wait(&mut session, &ctx, |view| view.connected).await;
+        assert_eq!(session.view.target.unwrap().1, InputBackendKind::DryRun);
+        assert_eq!(peer.observation().offered_audio, [false]);
+
+        let repaint = Arc::new(tokio::sync::Notify::new());
+        let notify = repaint.clone();
+        ctx.set_repaint_observer(move |_| notify.notify_one());
+        peer.act(vec![
+            PeerAction::Event(ServerEvent::ComputerLabelUpdated {
+                label_id: None,
+                title: Some("Inspecting synthetic-gui-token".into()),
+            }),
+            PeerAction::Event(ServerEvent::ComputerSafetyFinished {
+                check_id: None,
+                outcome: SafetyOutcome::Allowed,
+                explanation: Some("synthetic-account".into()),
+            }),
+            PeerAction::commands(
+                1,
+                vec![
+                    ready("ask", json!({"type":"confirm","title":"Continue?"})),
+                    ready("move", json!({"type":"move","at":{"x":10,"y":20}})),
+                    ready("draw", json!({"type":"label","text":"Here"})),
+                ],
+            ),
+        ])
+        .await
+        .unwrap();
+        timeout(WAIT, repaint.notified()).await.unwrap();
+        let ClientEvent::ComputerCommandResults { results, .. } = peer.wait_for_received(2, WAIT).await.unwrap() else {
+            panic!("missing command results")
+        };
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|r| r.ok), "{results:?}");
+        assert_eq!(results[1].output.as_deref(), Some("dry-run"));
+        session.poll(&ctx);
+        assert_eq!(session.view.status, "Inspecting <redacted>");
+        assert_eq!(session.view.safety.trim(), "Allowed <redacted>");
+        assert!(session.view.log.iter().any(|line| line.contains("Confirmation simulated")));
+        assert!(session.view.log.iter().any(|line| line.contains("move -> ok=true")));
+        assert_eq!(session.overlay.snapshot().len(), 1);
+        session.submit(&ctx, Some("/clear"), credentials()).unwrap();
+        assert!(matches!(peer.wait_for_received(3, WAIT).await.unwrap(), ClientEvent::AnnotationsClear {}));
+        assert!(session.overlay.snapshot().is_empty());
+        session.submit(&ctx, Some("again"), credentials()).unwrap();
+        assert!(matches!(peer.wait_for_received(4, WAIT).await.unwrap(),
+            ClientEvent::InputTextAppend { text, .. } if text == "again"));
+        assert_eq!(peer.observation().answered, 1);
+
+        peer.act(vec![PeerAction::commands(
+            2,
+            vec![
+                ready("mark", json!({"type":"rect","x":4,"y":5})),
+                ready("sleep", json!({"type":"sleep","ms":10000})),
+                ready("later", json!({"type":"label","text":"too late"})),
+            ],
+        )])
+        .await
+        .unwrap();
+        wait(&mut session, &ctx, |view| view.log.iter().any(|l| l.contains("rect -> ok=true"))).await;
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        ctx.run_ui(input, |ui| session.poll(ui.ctx())).textures_delta.clear();
+        if session.active() {
+            timeout(Duration::from_secs(3), wait(&mut session, &ctx, |view| view.finished)).await.unwrap();
+        }
+        assert!(!session.active());
+        assert!(session.view.error.is_none());
+        assert_eq!(session.overlay.snapshot().len(), 1);
+        peer.wait_until(WAIT, |seen| seen.channel_closed).await.unwrap();
+        peer.shutdown().await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_during_handshake_and_close_after_connect_join_the_worker() {
+        for handshake in [true, false] {
+            let peer = if handshake { MockPeer::with_open_script(vec![]) } else { MockPeer::new() };
+            let (server, mut session, ctx) = launcher(&peer).await;
+            session.submit(&ctx, None, credentials()).unwrap();
+            peer.wait_until(WAIT, |seen| seen.channel_opened).await.unwrap();
+            if handshake {
+                session.stop();
+                assert!(session.stopping());
+                wait(&mut session, &ctx, |view| view.finished).await;
+                assert!(!session.active());
+                assert!(session.view.error.is_none());
+            } else {
+                wait(&mut session, &ctx, |view| view.connected).await;
+                let mut input = egui::RawInput::default();
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+                ctx.run_ui(input, |ui| session.poll(ui.ctx())).textures_delta.clear();
+                assert!(session.stopping() || !session.active());
+                drop(session);
+            }
+            peer.wait_until(WAIT, |seen| seen.channel_closed).await.unwrap();
+            peer.shutdown().await;
+            server.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fatal_errors_survive_shutdown_and_reconnect_starts_fresh() {
+        let peer = MockPeer::new();
+        let (server, mut session, ctx) = launcher(&peer).await;
+        peer.push_reply(vec![PeerAction::error("failure", "synthetic-gui-token")]);
+        session.submit(&ctx, Some("first"), credentials()).unwrap();
+        wait(&mut session, &ctx, |view| view.finished).await;
+        let message = session.view.error.as_ref().unwrap();
+        assert!(message.contains("failure") && !message.contains("synthetic-gui-token"), "{message}");
+        session.submit(&ctx, Some("second"), credentials()).unwrap();
+        wait(&mut session, &ctx, |view| view.connected).await;
+        assert!(session.view.error.is_none());
+        assert_eq!(peer.observation().answered, 2);
+        drop(session);
+        peer.shutdown().await;
+        server.shutdown().await;
+    }
+}

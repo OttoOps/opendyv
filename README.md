@@ -45,7 +45,7 @@ session.
 | `opendyv probe` | [Checks](https://ottoops.com/opendyv/cli.html#opendyv-probe) your Skydive engine, plan and rate limits. |
 | `opendyv run [PROMPT]` | [Runs a live session](https://ottoops.com/opendyv/cli.html#opendyv-run-prompt). Start with `--dry-run`. |
 | `opendyv exec <COMMAND>` | [Runs one Skydive command](https://ottoops.com/opendyv/cli.html#opendyv-exec-command) locally, to test input. |
-| `opendyv gui` | Opens a preview of the [floating launcher](https://ottoops.com/opendyv/cli.html#opendyv-gui); it does not run sessions yet. |
+| `opendyv gui [PROMPT]` | Runs a session in the [floating launcher](https://ottoops.com/opendyv/cli.html#opendyv-gui), where you can see commands and annotations. |
 
 How capture and input work on each platform is in
 [Platform support](https://ottoops.com/opendyv/platforms.html). When something
@@ -64,7 +64,7 @@ tracks the detail.
 | 1 | Offline test lab: a mock Skydive server and isolated X11 and Wayland desktops | Done |
 | 2 | Live sessions on Linux: screen streaming, input and sign-in on X11 and Wayland | In progress |
 | 3 | Audio in sessions | In progress |
-| 4 | A launcher that runs sessions and draws Skydive's annotations | Not started |
+| 4 | A launcher that runs sessions and draws Skydive's annotations | In progress |
 | 5 | Verified end to end on Linux, in CI and on real desktops | Not started |
 | 6 | Windows and macOS builds and releases | Paused during Linux bring-up |
 

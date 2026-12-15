@@ -1,85 +1,160 @@
-use std::sync::Arc;
+mod session;
 
 use anyhow::Result;
 use eframe::egui;
 
+use opendyv_auth::resolve_credentials;
 use opendyv_platform::{
-    DisplayServer, OverlayDrawable, OverlayState, collect_diagnostics, detect_display_server,
+    DisplayServer, InputBackendKind, OverlayDrawable, detect_display_server, detect_input_backend,
     overlay::{OverlayStyle, normalized},
 };
-use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
+use opendyv_protocol::CommandPoint;
+
+use crate::runner::RunOptions;
+use session::Session;
 
 const MAX_PREVIEW_LABEL_BYTES: usize = 1024;
 
 struct OpenDyvGui {
     icon: egui::TextureHandle,
     prompt: String,
-    status: String,
-    signaling_url: Option<String>,
-    dry_run: bool,
-    overlay: Arc<OverlayState>,
-    display: egui::Vec2,
+    session: Session,
+    server: DisplayServer,
+    backend: InputBackendKind,
+    error: Option<String>,
     revision: u64,
     drawables: Vec<OverlayDrawable>,
-    log: Vec<String>,
 }
 
 impl OpenDyvGui {
-    fn new(icon: egui::TextureHandle, signaling_url: Option<String>, dry_run: bool) -> Self {
-        let diag = collect_diagnostics();
-        let display = diag
-            .displays
-            .iter()
-            .find(|d| d.is_primary)
-            .or(diag.displays.first())
-            .filter(|d| d.width > 0 && d.height > 0)
-            .map(|d| egui::vec2(d.width as f32, d.height as f32))
-            .unwrap_or(egui::vec2(1920.0, 1080.0));
-        let status =
-            format!("Ready • {}/{} • {:?} • {:?}", diag.os, diag.arch, diag.display_server, diag.input_backend);
-        Self {
+    fn new(icon: egui::TextureHandle, mut options: RunOptions, ctx: &egui::Context) -> Self {
+        let initial = options.initial_prompt.take();
+        let server = detect_display_server();
+        let backend = if options.dry_run { InputBackendKind::DryRun } else { detect_input_backend(server) };
+        let mut app = Self {
             icon,
             prompt: String::new(),
-            status,
-            signaling_url,
-            dry_run,
-            overlay: Arc::new(OverlayState::new()),
-            display,
+            session: Session::new(options),
+            server,
+            backend,
+            error: None,
             revision: 0,
             drawables: Vec::new(),
-            log: vec![
-                "opendyv floating launcher initialized.".into(),
-                "Preview only. Use `opendyv run` for live sessions.".into(),
-            ],
+        };
+        if let Some(prompt) = initial {
+            app.prompt = prompt;
+            app.send(ctx);
+        }
+        app
+    }
+
+    fn send(&mut self, ctx: &egui::Context) {
+        self.error = self.session.submit(ctx, Some(&self.prompt), resolve_credentials()).err().map(|e| e.to_string());
+        if self.error.is_none() {
+            self.prompt.clear();
         }
     }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.strong("Annotations");
-            if self.drawables.is_empty() {
-                if ui.small_button("Show example").clicked() {
-                    let mut outline = CommandBody::empty(CommandKind::Box);
-                    outline.from = Some(CommandPoint { x: 0.2, y: 0.3 });
-                    outline.to = Some(CommandPoint { x: 0.8, y: 0.7 });
-                    self.overlay.apply_command(&outline);
-                    let mut label = CommandBody::empty(CommandKind::Label);
-                    label.at = Some(CommandPoint { x: 0.24, y: 0.4 });
-                    label.text = Some("Example".into());
-                    self.overlay.apply_command(&label);
-                }
-            } else if ui.small_button("Clear").clicked() {
-                self.overlay.clear();
+            if ui.add_enabled(self.ready(), egui::Button::new("Clear").small()).clicked() {
+                self.error =
+                    self.session.submit(ui.ctx(), Some("/clear"), resolve_credentials()).err().map(|e| e.to_string());
             }
         });
-        if let Some((revision, items)) = self.overlay.snapshot_since(self.revision) {
+        if let Some((revision, items)) = self.session.overlay.snapshot_since(self.revision) {
             self.revision = revision;
             self.drawables = items;
             ui.ctx().request_repaint();
         }
         let (area, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::hover());
         painter.rect_filled(area.rect, 6, egui::Color32::from_rgb(10, 13, 19));
-        paint_annotations(&painter, area.rect.shrink(6.0), self.display, &self.drawables);
+        if let Some((display, _)) = self.session.view.target {
+            paint_annotations(&painter, area.rect.shrink(6.0), display, &self.drawables);
+        }
+    }
+
+    fn ready(&self) -> bool {
+        !self.session.active() || (self.session.view.connected && !self.session.stopping())
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        let active = self.session.active();
+        let stopping = self.session.stopping();
+        let state = if stopping {
+            "Stopping"
+        } else if self.session.view.connected {
+            "Connected"
+        } else if active {
+            "Connecting"
+        } else {
+            "Disconnected"
+        };
+        ui.horizontal(|ui| {
+            ui.image((self.icon.id(), egui::Vec2::splat(24.0)));
+            ui.heading("opendyv");
+            ui.label(state);
+            if active {
+                if ui.add_enabled(!stopping, egui::Button::new("Disconnect")).clicked() {
+                    self.session.stop();
+                }
+            } else if ui.button("Connect").clicked() {
+                self.error = self.session.submit(ui.ctx(), None, resolve_credentials()).err().map(|e| e.to_string());
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let stop = egui::Button::new(egui::RichText::new("STOP (Esc)").strong().color(egui::Color32::WHITE))
+                    .fill(egui::Color32::from_rgb(172, 35, 42));
+                if ui.add_enabled(active && !stopping, stop).clicked() {
+                    self.session.stop();
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.add_enabled(self.session.can_change_mode(), egui::Checkbox::new(&mut self.session.dry_run, "Dry run"))
+                .on_hover_text("Disables desktop input. Video and audio use the launch flags.");
+            let (mode, color) = if self.session.dry_run {
+                ("DRY RUN", egui::Color32::LIGHT_BLUE)
+            } else {
+                ("LIVE CONTROL", egui::Color32::LIGHT_RED)
+            };
+            ui.colored_label(color, egui::RichText::new(mode).strong());
+            let backend = if self.session.dry_run {
+                InputBackendKind::DryRun
+            } else if active {
+                self.session.view.target.map_or(self.backend, |(_, backend)| backend)
+            } else {
+                self.backend
+            };
+            ui.small(format!("{:?} / {backend:?}", self.server));
+        });
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.prompt)
+                    .hint_text("Ask Skydive about your desktop…")
+                    .char_limit(opendyv_protocol::MAX_EVENT_BYTES)
+                    .desired_width(ui.available_width() - 64.0),
+            );
+            let send = ui.add_enabled(self.ready() && !self.prompt.trim().is_empty(), egui::Button::new("Send"));
+            if send.clicked() || (self.ready() && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                self.send(ui.ctx());
+            }
+        });
+        let view = &self.session.view;
+        if let Some(error) = view.error.as_ref().or(self.error.as_ref()) {
+            ui.add(egui::Label::new(egui::RichText::new(error).color(egui::Color32::LIGHT_RED)).truncate());
+        }
+        if active && !view.status.is_empty() {
+            ui.add(egui::Label::new(format!("Status: {}", view.status)).truncate());
+        }
+        if !view.safety.is_empty() {
+            ui.add(egui::Label::new(format!("Safety: {}", view.safety)).truncate());
+        }
+        egui::ScrollArea::vertical().max_height(72.0).stick_to_bottom(true).show(ui, |ui| {
+            for line in &view.log {
+                ui.add(egui::Label::new(egui::RichText::new(line).monospace().size(11.5)).truncate());
+            }
+        });
     }
 }
 
@@ -164,6 +239,14 @@ impl eframe::App for OpenDyvGui {
         [0.0, 0.0, 0.0, 0.0]
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.session.poll(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.session.stop();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default()
             .frame(
@@ -174,44 +257,14 @@ impl eframe::App for OpenDyvGui {
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.image((self.icon.id(), egui::Vec2::splat(24.0)));
-                    ui.heading(egui::RichText::new("opendyv").color(egui::Color32::from_rgb(125, 211, 252)).strong());
-                    ui.label(egui::RichText::new(&self.status).small().color(egui::Color32::LIGHT_GRAY));
-                });
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.prompt)
-                            .hint_text("Ask Skydive to inspect or control your desktop...")
-                            .desired_width(420.0),
-                    );
-                    let submitted = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        || ui.button("Send").clicked();
-                    if submitted && !self.prompt.trim().is_empty() {
-                        let text = std::mem::take(&mut self.prompt);
-                        self.log.push(format!("> {text}"));
-                        if let Some(url) = &self.signaling_url {
-                            self.log.push(format!("(target signaling: {url}, dry_run={})", self.dry_run));
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical().max_height(72.0).show(ui, |ui| {
-                    for line in &self.log {
-                        ui.label(egui::RichText::new(line).monospace().size(11.5));
-                    }
-                });
-
+                self.controls(ui);
                 ui.add_space(6.0);
                 self.preview(ui);
             });
     }
 }
 
-pub fn launch_gui(signaling_url: Option<String>, dry_run: bool) -> Result<()> {
+pub fn launch_gui(session_options: RunOptions) -> Result<()> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png"))?;
     let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
     let options = eframe::NativeOptions {
@@ -224,7 +277,7 @@ pub fn launch_gui(signaling_url: Option<String>, dry_run: bool) -> Result<()> {
         Box::new(move |cc| {
             let filtering = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
             let texture = cc.egui_ctx.load_texture("opendyv", image, filtering);
-            Ok(Box::new(OpenDyvGui::new(texture, signaling_url, dry_run)))
+            Ok(Box::new(OpenDyvGui::new(texture, session_options, &cc.egui_ctx)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("failed to start GUI: {e}"))
@@ -234,6 +287,8 @@ pub fn launch_gui(signaling_url: Option<String>, dry_run: bool) -> Result<()> {
 mod tests {
     use super::*;
     use egui::{Color32, Rect, Shape, Stroke, epaint::color::ColorMode, pos2, vec2};
+    use opendyv_platform::OverlayState;
+    use opendyv_protocol::{CommandBody, CommandKind};
     use serde_json::json;
 
     fn render(state: &OverlayState) -> Vec<Shape> {

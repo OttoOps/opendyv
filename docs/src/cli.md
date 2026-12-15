@@ -240,14 +240,29 @@ decoded success body.
 
 ### `opendyv gui`
 
-Opens a preview of the cross-platform floating `egui` launcher. It does not
-connect to Skydive yet: a submitted prompt only goes to the window's own log,
-together with the signaling URL and dry-run setting when a signaling URL is
-set. Use `opendyv run` for live and dry-run sessions.
+The launcher takes the [same flags and optional prompt as `run`](#opendyv-run-prompt).
+With a prompt, it starts the session as the window opens. Otherwise, choose
+Connect or send your first prompt to start a session.
 
-- `--signaling-url <URL>` (env: `OPENDYV_SIGNALING_URL`): signaling URL shown
-  in the log.
-- `--dry-run`: dry-run setting shown in the log.
+```sh
+opendyv gui --dry-run --no-audio --no-video
+```
+
+Check the mode before you connect. LIVE CONTROL lets Skydive use your mouse
+and keyboard. DRY RUN disables that input, but you still share your screen
+and microphone unless you turn them off as in the example. You can change
+the mode while disconnected. If you launch with `--dry-run`, the launcher
+stays in DRY RUN until you quit.
+
+The window shows the session status, safety decisions and command results.
+The launcher denies live confirmation requests because it has no interactive
+terminal. Use `opendyv run` if you need to approve them.
+
+Clear or `/clear` clears the annotation preview and sends `annotations.clear`
+when connected. To end the session, choose Disconnect or STOP, press Esc
+with the launcher focused, or close the window. The launcher waits for
+input release and for capture and audio workers to exit before you can
+connect again.
 
 ### `opendyv exec <COMMAND>`
 
@@ -267,7 +282,7 @@ opendyv exec "move 640,360" --dry-run
 | --- | --- |
 | `OPENDYV_ACCESS_TOKEN` | Bearer token override (skips Codex file/RPC discovery) |
 | `OPENDYV_ACCOUNT_ID` | Optional ChatGPT account ID used alongside `OPENDYV_ACCESS_TOKEN` |
-| `OPENDYV_BACKEND_URL` | Default for `--backend-url` in `probe` and `run` |
+| `OPENDYV_BACKEND_URL` | Default for `--backend-url` in `probe`, `run` and `gui` |
 | `OPENDYV_SIGNALING_URL` | Default for `--signaling-url` in `run` and `gui` |
 | `OPENDYV_INPUT_BACKEND` | Set to `perfuncted` on Linux to opt into the [Perfuncted backend](perfuncted.md) |
 | `LIBEI_SOCKET` | EIS socket to use for Wayland input before asking the XDG Desktop Portal; see [Platform support](platforms.md#wayland-input-backends) |

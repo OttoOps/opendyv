@@ -116,8 +116,9 @@ commands look right, and drop `--no-audio` when you want live voice audio. On
 Wayland, the first session may show a screen-sharing prompt and a
 remote-control prompt; see [Platform support](platforms.md).
 
-`opendyv gui` opens a preview of the floating launcher; it does not run
-sessions yet.
+To see annotations as Skydive draws them, open the [floating launcher](cli.md#opendyv-gui)
+with `opendyv gui --dry-run --no-audio` and send a prompt. This shares your
+screen. Add `--no-video` to keep the session text only.
 
 To try all of this with no account and no network, run the
 [mock Skydive server](mock-server.md).
