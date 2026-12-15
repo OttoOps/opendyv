@@ -279,8 +279,12 @@ impl SkydiveSession {
         self.peer.write_h264_frame(annex_b, duration).await
     }
 
-    pub async fn push_audio_frame(&self, opus_packet: Bytes, duration: Duration) -> Result<(), TransceiverError> {
-        self.peer.write_opus_frame(opus_packet, duration).await
+    pub fn push_audio_frame(
+        &self,
+        opus_packet: Bytes,
+        duration: Duration,
+    ) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<> {
+        self.peer.write_opus_frame(opus_packet, duration)
     }
 
     pub async fn close(&self) -> Result<(), TransceiverError> {

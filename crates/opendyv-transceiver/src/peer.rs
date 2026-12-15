@@ -977,24 +977,32 @@ impl TransceiverPeer {
     ///
     /// Maps WebRTC send errors to payload-free diagnostics so `webrtc`'s channel-send `Debug`
     /// error formatting can never leak encoded microphone audio payloads into logs.
-    pub async fn write_opus_frame(&self, opus_packet: Bytes, duration: Duration) -> Result<(), TransceiverError> {
-        if let Some(audio) = &self.audio {
-            let payload_type = audio.payload_type.load(Ordering::Relaxed);
-            audio
-                .track
-                .sample_writer(audio.ssrc, payload_type)
-                .write_sample(&Sample { data: opus_packet, duration, ..Sample::new(Instant::now()) })
-                .await
-                .map_err(|_| self.sanitize_audio_send_error())?;
-        }
-        Ok(())
-    }
-
-    fn sanitize_audio_send_error(&self) -> TransceiverError {
-        if self.lifecycle.borrow().is_terminated() || *self.disconnected.borrow() {
-            TransceiverError::AudioSendFailed("WebRTC transport closed")
-        } else {
-            TransceiverError::AudioSendFailed("WebRTC audio track write failed")
+    pub fn write_opus_frame(
+        &self,
+        opus_packet: Bytes,
+        duration: Duration,
+    ) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<> {
+        let audio = self
+            .audio
+            .as_ref()
+            .map(|audio| (Arc::clone(&audio.track), audio.ssrc, audio.payload_type.load(Ordering::Relaxed)));
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let disconnected = Arc::clone(&self.disconnected);
+        async move {
+            if let Some((track, ssrc, payload_type)) = audio {
+                track
+                    .sample_writer(ssrc, payload_type)
+                    .write_sample(&Sample { data: opus_packet, duration, ..Sample::new(Instant::now()) })
+                    .await
+                    .map_err(|_| {
+                        if lifecycle.borrow().is_terminated() || *disconnected.borrow() {
+                            TransceiverError::AudioSendFailed("WebRTC transport closed")
+                        } else {
+                            TransceiverError::AudioSendFailed("WebRTC audio track write failed")
+                        }
+                    })?;
+            }
+            Ok(())
         }
     }
 

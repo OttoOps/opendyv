@@ -229,7 +229,7 @@ trait SessionTransport {
     }
     fn closed_watcher(&self) -> watch::Receiver<bool>;
     fn push_video_frame(&self, frame: EncodedVideoFrame) -> impl Future<Output = Result<()>>;
-    fn push_audio_frame(&self, frame: EncodedAudioFrame) -> impl Future<Output = Result<()>>;
+    fn push_audio_frame(&self, frame: EncodedAudioFrame) -> impl Future<Output = Result<()>> + Send + 'static;
     fn clear_audio(&self) -> impl Future<Output = Result<()>>;
     fn audio_clear_epoch(&self) -> u64;
     fn send_text(&self, text: String) -> impl Future<Output = Result<()>>;
@@ -260,8 +260,9 @@ impl SessionTransport for SkydiveSession {
         SkydiveSession::push_video_frame(self, frame.annex_b, frame.duration).await.map_err(Into::into)
     }
 
-    async fn push_audio_frame(&self, frame: EncodedAudioFrame) -> Result<()> {
-        SkydiveSession::push_audio_frame(self, frame.opus, frame.duration).await.map_err(Into::into)
+    fn push_audio_frame(&self, frame: EncodedAudioFrame) -> impl Future<Output = Result<()>> + Send + 'static {
+        let write = SkydiveSession::push_audio_frame(self, frame.opus, frame.duration);
+        async move { write.await.map_err(Into::into) }
     }
 
     async fn clear_audio(&self) -> Result<()> {
@@ -511,7 +512,7 @@ impl AudioPlaybackControl for AudioPlaybackSink {
     }
 
     fn clear(&self) {
-        AudioPlaybackSink::clear(self);
+        self.notify_external_clear();
     }
 
     fn is_running(&self) -> bool {
@@ -691,6 +692,7 @@ struct SessionAudio {
     capture: Option<AudioCaptureHandle>,
     capture_rx: mpsc::Receiver<EncodedAudioFrame>,
     capture_open: bool,
+    pending_write: Option<Pin<Box<dyn Future<Output = Result<()>> + Send>>>,
     playback: Option<AudioPlaybackHandle>,
     pending_capture: Option<PendingCaptureTask>,
     pending_playback: Option<PendingPlaybackTask>,
@@ -705,6 +707,7 @@ impl SessionAudio {
             capture: None,
             capture_rx: rx,
             capture_open: false,
+            pending_write: None,
             playback: None,
             pending_capture: None,
             pending_playback: None,
@@ -720,6 +723,7 @@ impl SessionAudio {
     ) -> Self {
         Self {
             capture_open: capture.is_some(),
+            pending_write: None,
             capture,
             capture_rx,
             playback,
@@ -741,7 +745,15 @@ impl SessionAudio {
 
     fn has_activity(&self) -> bool {
         !self.startup_aborted.load(std::sync::atomic::Ordering::Acquire)
-            && (self.pending_capture.is_some() || self.capture_open || self.pending_playback.is_some())
+            && (self.pending_capture.is_some()
+                || self.capture_open
+                || self.pending_write.is_some()
+                || self.pending_playback.is_some())
+    }
+
+    fn start_write(&mut self, session: &impl SessionTransport, frame: EncodedAudioFrame) {
+        debug_assert!(self.pending_write.is_none());
+        self.pending_write = Some(Box::pin(session.push_audio_frame(frame)));
     }
 
     /// Drives pending audio device startup and yields outbound encoded microphone frames as soon
@@ -749,9 +761,10 @@ impl SessionAudio {
     async fn next_activity(&mut self) -> Option<EncodedAudioFrame> {
         loop {
             let poll_pending_cap = self.pending_capture.is_some();
-            let poll_cap_rx = !poll_pending_cap && self.capture_open;
+            let writing = self.pending_write.is_some();
+            let poll_cap_rx = !poll_pending_cap && self.capture_open && !writing;
             let poll_pending_play = self.pending_playback.is_some();
-            if !poll_pending_cap && !poll_cap_rx && !poll_pending_play {
+            if !poll_pending_cap && !poll_cap_rx && !poll_pending_play && !writing {
                 return None;
             }
             tokio::select! {
@@ -807,6 +820,12 @@ impl SessionAudio {
                         }
                     }
                 }
+                result = async { self.pending_write.as_mut().expect("guarded").await }, if writing => {
+                    self.pending_write = None;
+                    if let Err(err) = result {
+                        warn!("Failed to push Opus audio frame: {err}");
+                    }
+                }
                 maybe_frame = self.capture_rx.recv(), if poll_cap_rx => {
                     match maybe_frame {
                         Some(frame) => return Some(frame),
@@ -828,6 +847,7 @@ impl SessionAudio {
         self.startup_aborted.store(true, std::sync::atomic::Ordering::Release);
         self.capture_open = false;
         self.capture_rx.close();
+        self.pending_write = None;
         if let Some(ref playback) = self.playback {
             playback.signal_stop();
         }
@@ -962,6 +982,7 @@ where
         capture: None,
         capture_rx: rx,
         capture_open: false,
+        pending_write: None,
         playback: None,
         pending_capture,
         pending_playback,
@@ -2436,7 +2457,7 @@ const MAX_DRAIN_EVENTS: usize = MAX_PENDING_EVENTS * 8;
 async fn drain_ready_transport_events<S: SessionTransport>(
     session: &mut S,
     config: &EventLoopConfig,
-    audio_playback: Option<&AudioPlaybackHandle>,
+    audio: &mut SessionAudio,
     batch_seq_tracker: &mut BatchSeqTracker,
     stream_tracker: &mut CommandStreamTracker,
     pending_events: &mut PendingEvents,
@@ -2456,10 +2477,12 @@ async fn drain_ready_transport_events<S: SessionTransport>(
         match ev {
             None => {
                 println!("Session stream closed.");
+                audio.signal_stop();
                 return DrainOutcome::Exit { terminal_batch: None, fatal_error: None };
             }
             Some(ServerEvent::SessionClosed { reason, message }) => {
                 println!("[closed {:?}] {:?}", reason, config.redactor.redact_opt(message.as_deref()));
+                audio.signal_stop();
                 return DrainOutcome::Exit { terminal_batch: None, fatal_error: None };
             }
             Some(ServerEvent::Error { code, message }) => {
@@ -2470,6 +2493,7 @@ async fn drain_ready_transport_events<S: SessionTransport>(
                     config.redactor.redact_opt(message.as_deref())
                 );
                 warn!(event = "server_error", "Received fatal server error; tearing down session");
+                audio.signal_stop();
                 return DrainOutcome::Exit { terminal_batch: None, fatal_error: Some(err) };
             }
             Some(ServerEvent::ComputerSafetyFinished { outcome, explanation, .. }) => {
@@ -2491,6 +2515,7 @@ async fn drain_ready_transport_events<S: SessionTransport>(
                 {
                     IngestedBatch::Rejected | IngestedBatch::StreamingOnly { .. } => {}
                     IngestedBatch::CapacityExceeded => {
+                        audio.signal_stop();
                         return DrainOutcome::Exit {
                             terminal_batch: None,
                             fatal_error: Some(anyhow!("cancellation tracker capacity exceeded")),
@@ -2498,10 +2523,12 @@ async fn drain_ready_transport_events<S: SessionTransport>(
                     }
                     IngestedBatch::Ready { batch, .. } => {
                         if batch.first_terminal_index(stream_tracker).is_some() {
+                            audio.signal_stop();
                             return DrainOutcome::Exit { terminal_batch: Some(batch), fatal_error: None };
                         }
                         if !pending_events.push_ready_batch(batch) {
                             warn!("Deferred command queue overflowed while draining transport; tearing down session");
+                            audio.signal_stop();
                             return DrainOutcome::Exit {
                                 terminal_batch: None,
                                 fatal_error: Some(anyhow!("deferred command queue overflowed")),
@@ -2511,9 +2538,7 @@ async fn drain_ready_transport_events<S: SessionTransport>(
                 }
             }
             Some(ServerEvent::AudioClear {}) => {
-                if let Some(playback) = audio_playback {
-                    playback.notify_clear(session.audio_clear_epoch());
-                }
+                audio.notify_clear(session.audio_clear_epoch());
                 debug!("Cleared audio playback buffer on server audio_clear");
             }
             Some(other) => {
@@ -2526,6 +2551,7 @@ async fn drain_ready_transport_events<S: SessionTransport>(
             limit = MAX_DRAIN_EVENTS,
             "Inbound transport drain budget exhausted under sustained traffic; tearing down session"
         );
+        audio.signal_stop();
         return DrainOutcome::Exit {
             terminal_batch: None,
             fatal_error: Some(anyhow!("inbound transport event flood exceeded drain budget")),
@@ -2753,85 +2779,6 @@ async fn next_media_item(
     }
 }
 
-enum AudioPushOutcome {
-    Continue,
-    Exit,
-}
-
-/// Sends one encoded Opus frame onto the WebRTC audio track while remaining responsive to
-/// Ctrl-C shutdown, transport disconnect, and stdin (`/quit`, `/exit`, `/audio-clear`).
-/// When `cancel_on_stdin_input` is true (during interactive confirmation), any other stdin line
-/// is deferred into `deferred_stdin` and immediately cancels a stalled audio write so the
-/// confirmation reply is processed without waiting on WebRTC backpressure.
-#[allow(clippy::too_many_arguments)]
-async fn push_audio_frame_cancellable<S, F>(
-    session: &S,
-    frame: EncodedAudioFrame,
-    audio: &SessionAudio,
-    transport_closed: &mut watch::Receiver<bool>,
-    stdin_rx: &mut mpsc::Receiver<StdinLine>,
-    stdin_open: &mut bool,
-    deferred_stdin: &mut VecDeque<StdinLine>,
-    cancel_on_stdin_input: bool,
-    mut shutdown: Pin<&mut F>,
-) -> AudioPushOutcome
-where
-    S: SessionTransport,
-    F: Future<Output = ()>,
-{
-    let push_fut = session.push_audio_frame(frame);
-    tokio::pin!(push_fut);
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut shutdown => {
-                info!("Shutting down Skydive session while audio frame write is pending");
-                return AudioPushOutcome::Exit;
-            }
-            _ = wait_for_closed(transport_closed) => {
-                println!("Session transport closed.");
-                return AudioPushOutcome::Exit;
-            }
-            maybe_line = stdin_rx.recv(), if *stdin_open => {
-                match maybe_line {
-                    Some(line) if line.text.trim() == "/quit" || line.text.trim() == "/exit" => {
-                        info!("Exiting Skydive session on {} while audio frame write is pending", line.text.trim());
-                        return AudioPushOutcome::Exit;
-                    }
-                    Some(line) if line.text.trim() == "/audio-clear" => {
-                        if let Err(err) = session.clear_audio().await {
-                            warn!("Failed to send audio_clear while audio frame write is pending: {err}");
-                        }
-                        audio.notify_clear(session.audio_clear_epoch());
-                    }
-                    Some(line) => {
-                        if deferred_stdin.len() < MAX_PENDING_STDIN {
-                            deferred_stdin.push_back(line);
-                        } else {
-                            warn!("Dropping deferred stdin line while audio frame write is pending");
-                        }
-                        if cancel_on_stdin_input {
-                            return AudioPushOutcome::Continue;
-                        }
-                    }
-                    None => {
-                        *stdin_open = false;
-                        if cancel_on_stdin_input {
-                            return AudioPushOutcome::Continue;
-                        }
-                    }
-                }
-            }
-            res = &mut push_fut => {
-                if let Err(err) = res {
-                    warn!("Failed to push Opus audio frame: {err}");
-                }
-                return AudioPushOutcome::Continue;
-            }
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_confirmation<S, F>(
     session: &mut S,
@@ -2859,15 +2806,7 @@ where
     // Drain any transport events that arrived during pre-prompt input release or right
     // before entering --dry-run approval so safety denials, terminal controls, and stream
     // cancellations (for this confirm or an earlier approved confirm) take effect first.
-    match drain_ready_transport_events(
-        session,
-        config,
-        audio.playback(),
-        batch_seq_tracker,
-        stream_tracker,
-        pending_events,
-    )
-    .await
+    match drain_ready_transport_events(session, config, audio, batch_seq_tracker, stream_tracker, pending_events).await
     {
         DrainOutcome::Exit { terminal_batch, fatal_error } => {
             return ConfirmDecision::ExitSession { terminal_batch, fatal_error };
@@ -2952,72 +2891,7 @@ where
     }
 
     let mut prefer_audio = false;
-    let mut deferred_confirm_stdin: VecDeque<StdinLine> = VecDeque::new();
     loop {
-        if let Some(line) = deferred_confirm_stdin.pop_front() {
-            let trimmed = line.text.trim();
-            if trimmed == "/quit" || trimmed == "/exit" {
-                info!("Exiting Skydive session on {trimmed} during confirmation prompt");
-                return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
-            }
-            if trimmed == "/audio-clear" {
-                if let Err(err) = session.clear_audio().await {
-                    warn!("Failed to send audio_clear during confirmation prompt: {err}");
-                }
-                audio.notify_clear(session.audio_clear_epoch());
-                continue;
-            }
-            if line.received_at < prompted_at {
-                debug!(confirm_seq, "Ignored stale stdin line captured before confirmation prompt");
-                continue;
-            }
-            match parse_confirm_answer(trimmed, &challenge) {
-                Some(true) => {
-                    match drain_ready_transport_events(
-                        session,
-                        config,
-                        audio.playback(),
-                        batch_seq_tracker,
-                        stream_tracker,
-                        pending_events,
-                    )
-                    .await
-                    {
-                        DrainOutcome::Exit { terminal_batch, fatal_error } => {
-                            return ConfirmDecision::ExitSession { terminal_batch, fatal_error };
-                        }
-                        DrainOutcome::Continue { safety_blocked: true } => {
-                            info!(confirm_seq, "Safety outcome cancelled confirmation before approval");
-                            return ConfirmDecision::Cancelled { safety_blocked: true };
-                        }
-                        DrainOutcome::Continue { safety_blocked: false } => {
-                            if pending_events.has_safety_denial() {
-                                info!(confirm_seq, "Queued safety denial cancelled confirmation before approval");
-                                return ConfirmDecision::Cancelled { safety_blocked: true };
-                            }
-                            if pending_events.has_terminal_session_event() {
-                                return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
-                            }
-                            if (!command_id.is_empty() && stream_tracker.is_cancelled(command_id))
-                                || pending_events.has_control_cancelling_confirm(stream_tracker)
-                            {
-                                info!(confirm_seq, "Server cancellation arrived before approval committed");
-                                return ConfirmDecision::Cancelled { safety_blocked: false };
-                            }
-                            return ConfirmDecision::Approved;
-                        }
-                    }
-                }
-                Some(false) => {
-                    return ConfirmDecision::Denied { reason: "confirmation denied by user" };
-                }
-                None => {
-                    print!("Reply 'y {challenge}' (approve), 'n' (deny), or '/quit' to exit: ");
-                    let _ = std::io::stdout().flush();
-                }
-            }
-            continue;
-        }
         if !*stdin_open {
             warn!(confirm_seq, "Denying confirmation request: stdin closed");
             return ConfirmDecision::Denied { reason: "confirmation denied: stdin closed" };
@@ -3059,7 +2933,7 @@ where
                                 match drain_ready_transport_events(
                                     session,
                                     config,
-                                    audio.playback(),
+                                    audio,
                                     batch_seq_tracker,
                                     stream_tracker,
                                     pending_events,
@@ -3207,25 +3081,7 @@ where
                     MediaItem::Video(None) => {
                         *video_open = false;
                     }
-                    MediaItem::Audio(Some(frame)) => {
-                        if matches!(
-                            push_audio_frame_cancellable(
-                                session,
-                                frame,
-                                audio,
-                                transport_closed,
-                                stdin_rx,
-                                stdin_open,
-                                &mut deferred_confirm_stdin,
-                                true,
-                                shutdown.as_mut(),
-                            )
-                            .await,
-                            AudioPushOutcome::Exit
-                        ) {
-                            return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
-                        }
-                    }
+                    MediaItem::Audio(Some(frame)) => audio.start_write(session, frame),
                     MediaItem::Audio(None) => {}
                 }
             }
@@ -3491,25 +3347,7 @@ where
                         MediaItem::Video(None) => {
                             video_open = false;
                         }
-                        MediaItem::Audio(Some(frame)) => {
-                            if matches!(
-                                push_audio_frame_cancellable(
-                                    session,
-                                    frame,
-                                    &audio,
-                                    &mut transport_closed,
-                                    stdin_rx,
-                                    &mut stdin_open,
-                                    &mut pending_stdin,
-                                    false,
-                                    shutdown.as_mut(),
-                                )
-                                .await,
-                                AudioPushOutcome::Exit
-                            ) {
-                                break;
-                            }
-                        }
+                        MediaItem::Audio(Some(frame)) => audio.start_write(session, frame),
                         MediaItem::Audio(None) => {}
                     }
                     continue;
@@ -3543,7 +3381,7 @@ where
                     match drain_ready_transport_events(
                         session,
                         &config,
-                        audio.playback(),
+                        &mut audio,
                         &mut batch_seq_tracker,
                         &mut stream_tracker,
                         &mut pending_events,
@@ -3604,7 +3442,7 @@ where
                         match drain_ready_transport_events(
                             session,
                             &config,
-                            audio.playback(),
+                            &mut audio,
                             &mut batch_seq_tracker,
                             &mut stream_tracker,
                             &mut pending_events,
@@ -3635,7 +3473,7 @@ where
                             match drain_ready_transport_events(
                                 session,
                                 &config,
-                                audio.playback(),
+                                &mut audio,
                                 &mut batch_seq_tracker,
                                 &mut stream_tracker,
                                 &mut pending_events,
@@ -3746,7 +3584,7 @@ where
                             match drain_ready_transport_events(
                                 session,
                                 &config,
-                                audio.playback(),
+                                &mut audio,
                                 &mut batch_seq_tracker,
                                 &mut stream_tracker,
                                 &mut pending_events,
@@ -3816,7 +3654,7 @@ where
                                     match drain_ready_transport_events(
                                         session,
                                         &config,
-                                        audio.playback(),
+                                        &mut audio,
                                         &mut batch_seq_tracker,
                                         &mut stream_tracker,
                                         &mut pending_events,
@@ -3861,7 +3699,7 @@ where
                                     match drain_ready_transport_events(
                                         session,
                                         &config,
-                                        audio.playback(),
+                                        &mut audio,
                                         &mut batch_seq_tracker,
                                         &mut stream_tracker,
                                         &mut pending_events,
@@ -4131,33 +3969,16 @@ where
                                         }
                                     }
                                     maybe_audio = audio.next_activity(), if audio.has_activity() => {
-                                        if let Some(frame) = maybe_audio
-                                            && matches!(
-                                                push_audio_frame_cancellable(
-                                                    session,
-                                                    frame,
-                                                    &audio,
-                                                    &mut transport_closed,
-                                                    stdin_rx,
-                                                    &mut stdin_open,
-                                                    &mut pending_stdin,
-                                                    false,
-                                                    shutdown.as_mut(),
-                                                )
-                                                .await,
-                                                AudioPushOutcome::Exit
-                                            )
-                                        {
-                                            cancel_tx.send_replace(true);
-                                            settle_future = true;
-                                            should_exit = true;
-                                            skip_send_results = true;
-                                            break None;
+                                        if let Some(frame) = maybe_audio {
+                                            audio.start_write(session, frame);
                                         }
                                     }
                                 }
                             };
 
+                            if should_exit {
+                                audio.signal_stop();
+                            }
                             if settle_future {
                                 // Wait briefly for cooperative worker/Perfuncted cancellation and child
                                 // reaping before dropping the pinned future and releasing held inputs.
@@ -4175,7 +3996,7 @@ where
                                 match drain_ready_transport_events(
                                     session,
                                     &config,
-                                    audio.playback(),
+                                    &mut audio,
                                     &mut batch_seq_tracker,
                                     &mut stream_tracker,
                                     &mut pending_events,
@@ -4298,7 +4119,7 @@ where
                     match drain_ready_transport_events(
                         session,
                         &config,
-                        audio.playback(),
+                        &mut audio,
                         &mut batch_seq_tracker,
                         &mut stream_tracker,
                         &mut pending_events,
@@ -4650,7 +4471,7 @@ mod tests {
         sent_nacks: Mutex<Vec<(Option<u64>, String)>>,
         sent_events: Mutex<Vec<ClientEvent>>,
         sent_texts: Mutex<Vec<String>>,
-        sent_audio: Mutex<Vec<EncodedAudioFrame>>,
+        sent_audio: Arc<Mutex<Vec<EncodedAudioFrame>>>,
         disconnect_diagnostics: Mutex<VecDeque<ServerEvent>>,
         results_count_tx: watch::Sender<usize>,
         events_count_tx: watch::Sender<usize>,
@@ -4677,7 +4498,7 @@ mod tests {
                     sent_nacks: Mutex::new(Vec::new()),
                     sent_events: Mutex::new(Vec::new()),
                     sent_texts: Mutex::new(Vec::new()),
-                    sent_audio: Mutex::new(Vec::new()),
+                    sent_audio: Arc::default(),
                     disconnect_diagnostics: Mutex::new(VecDeque::new()),
                     results_count_tx,
                     events_count_tx,
@@ -4745,21 +4566,23 @@ mod tests {
             Ok(())
         }
 
-        async fn push_audio_frame(&self, frame: EncodedAudioFrame) -> Result<()> {
-            if let Some(tx) = self.audio_send_entered_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
+        fn push_audio_frame(&self, frame: EncodedAudioFrame) -> impl Future<Output = Result<()>> + Send + 'static {
+            let entered = self.audio_send_entered_tx.lock().unwrap().take();
             let gate = self.audio_send_release_rx.lock().unwrap().take();
-            if let Some(rx) = gate {
-                let _ = rx.await;
-            }
-            let len = {
-                let mut guard = self.sent_audio.lock().unwrap();
+            let sent = Arc::clone(&self.sent_audio);
+            let count = self.audio_count_tx.clone();
+            async move {
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = gate {
+                    let _ = rx.await;
+                }
+                let mut guard = sent.lock().unwrap();
                 guard.push(frame);
-                guard.len()
-            };
-            self.audio_count_tx.send_replace(len);
-            Ok(())
+                count.send_replace(guard.len());
+                Ok(())
+            }
         }
 
         async fn clear_audio(&self) -> Result<()> {
@@ -10420,6 +10243,15 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_stop_halts_audio_forwarding_while_input_cleanup_is_held_pending() {
+        check_stop_during_cleanup(false).await;
+    }
+
+    #[tokio::test]
+    async fn drained_stop_halts_audio_before_terminal_acknowledgement() {
+        check_stop_during_cleanup(true).await;
+    }
+
+    async fn check_stop_during_cleanup(drain: bool) {
         struct PendingStopRunner {
             entered_tx: Mutex<Option<oneshot::Sender<()>>>,
             release_rx: Mutex<Option<oneshot::Receiver<()>>>,
@@ -10480,9 +10312,18 @@ mod tests {
         let (_frame_tx, mut frame_rx) = mpsc::channel(4);
         let (_stdin_tx, mut stdin_rx) = mpsc::channel(8);
 
+        if drain {
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![ready_update("before-stop", parse_dsl_line("inspect").unwrap())],
+                })
+                .await
+                .unwrap();
+        }
         ev_tx
             .send(ServerEvent::ComputerCommands {
-                batch_seq: Some(1),
+                batch_seq: Some(if drain { 2 } else { 1 }),
                 updates: vec![ready_update("stop-1", parse_dsl_line("stop").unwrap())],
             })
             .await
@@ -10523,19 +10364,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_quit_and_disconnect_exit_promptly_while_audio_write_is_stalled() {
+    async fn local_and_server_controls_interrupt_stalled_audio_writes() {
         enum Trigger {
             CtrlC,
             QuitStdin,
             Disconnect,
+            Stop,
+            Safety,
         }
 
         let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.4, 1).unwrap().pop().unwrap();
-        for trigger in [Trigger::CtrlC, Trigger::QuitStdin, Trigger::Disconnect] {
-            let (_ev_tx, ev_rx) = mpsc::channel(8);
+        for trigger in [Trigger::CtrlC, Trigger::QuitStdin, Trigger::Disconnect, Trigger::Stop, Trigger::Safety] {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
             let (mut session, closed_tx) = FakeSession::new(ev_rx);
             let (send_entered_tx, send_entered_rx) = oneshot::channel();
-            let (_send_release_tx, send_release_rx) = oneshot::channel();
+            let (send_release_tx, send_release_rx) = oneshot::channel();
             *session.audio_send_entered_tx.lock().unwrap() = Some(send_entered_tx);
             *session.audio_send_release_rx.lock().unwrap() = Some(send_release_rx);
 
@@ -10554,7 +10397,18 @@ mod tests {
                 .await
                 .unwrap();
 
-            let executor = FakeRunner::default();
+            if matches!(trigger, Trigger::Safety) {
+                ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(1),
+                        updates: vec![ready_update("sleep", parse_dsl_line("sleep 5000").unwrap())],
+                    })
+                    .await
+                    .unwrap();
+            }
+            let executor = Arc::new(FakeRunner::default());
+            let observer = Arc::clone(&executor);
+            let mut results = session.results_watcher();
             let overlay = OverlayState::new();
             let (_frame_tx, mut frame_rx) = mpsc::channel(4);
             let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
@@ -10563,7 +10417,7 @@ mod tests {
             let driver = tokio::spawn(async move {
                 run_managed_session_with_audio(
                     &mut session,
-                    &executor,
+                    executor.as_ref(),
                     &overlay,
                     None,
                     None,
@@ -10592,6 +10446,28 @@ mod tests {
                 Trigger::Disconnect => {
                     let _ = closed_tx.send(true);
                 }
+                Trigger::Stop => {
+                    ev_tx
+                        .send(ServerEvent::ComputerCommands {
+                            batch_seq: Some(1),
+                            updates: vec![ready_update("stop", parse_dsl_line("stop").unwrap())],
+                        })
+                        .await
+                        .unwrap();
+                }
+                Trigger::Safety => {
+                    ev_tx
+                        .send(ServerEvent::ComputerSafetyFinished {
+                            check_id: None,
+                            outcome: SafetyOutcome::Blocked,
+                            explanation: None,
+                        })
+                        .await
+                        .unwrap();
+                    tokio::time::timeout(Duration::from_secs(2), results.changed()).await.unwrap().unwrap();
+                    assert_eq!(observer.cancel_signals_observed.load(Ordering::SeqCst), 1);
+                    stdin_tx.send(StdinLine::now("/quit")).await.unwrap();
+                }
             }
 
             tokio::time::timeout(Duration::from_secs(2), driver)
@@ -10599,6 +10475,10 @@ mod tests {
                 .expect("session hung while audio write was stalled")
                 .unwrap()
                 .unwrap();
+            if matches!(trigger, Trigger::Stop) {
+                assert_eq!(*observer.executed.lock().unwrap(), [CommandKind::Stop]);
+            }
+            assert!(send_release_tx.is_closed());
             assert_eq!(capture_stop_calls.load(Ordering::SeqCst), 1);
         }
     }

@@ -811,6 +811,7 @@ struct PlaybackDecoderState {
 struct PlaybackRing {
     samples: VecDeque<f32>,
     epoch: (u64, u64),
+    server_epoch: Option<(u64, u64)>,
 }
 
 struct AudioPlaybackBufferInner {
@@ -879,6 +880,7 @@ impl AudioPlaybackBuffer {
                 ring: Mutex::new(PlaybackRing {
                     samples: VecDeque::with_capacity(max_samples.min(OPUS_SAMPLE_RATE as usize * ch)),
                     epoch: initial_epoch,
+                    server_epoch: None,
                 }),
             }),
         })
@@ -1036,6 +1038,11 @@ impl AudioPlaybackBuffer {
         ring.samples.clear();
     }
 
+    #[cfg(target_os = "linux")]
+    fn set_server_epoch(&self, epoch: (u64, u64)) {
+        self.inner.ring.lock().unwrap_or_else(|e| e.into_inner()).server_epoch = Some(epoch);
+    }
+
     /// Drains buffered audio into `output`, padding any shortfall with silence.
     ///
     /// Checks both local and external clear epochs under the ring lock and revalidates before
@@ -1063,6 +1070,8 @@ impl AudioPlaybackBuffer {
             if ring.epoch != current {
                 ring.samples.clear();
                 ring.epoch = current;
+                (0, current)
+            } else if ring.server_epoch.is_some_and(|epoch| epoch != current) {
                 (0, current)
             } else {
                 let available_aligned = (ring.samples.len() / ch) * ch;
@@ -2058,6 +2067,13 @@ impl AudioPlaybackSink {
     /// any backend supporting server-side queue flush (such as direct PulseAudio).
     pub fn clear(&self) {
         self.buffer.clear();
+        self.signal.notify_flush();
+    }
+
+    pub fn notify_external_clear(&self) {
+        if self.signal.external_clear_epoch.is_none() {
+            self.buffer.clear();
+        }
         self.signal.notify_flush();
     }
 
@@ -3243,6 +3259,9 @@ where
 {
     let err_signal = Arc::clone(&signal);
     let err_fn = move |err: cpal::Error| {
+        if err_signal.is_cancelled() || !err_signal.running.load(Ordering::Acquire) {
+            return;
+        }
         if is_transient_input_stream_error(err.kind()) {
             debug!("Transient audio input stream event ({:?}): {err}", err.kind());
             return;
@@ -3507,7 +3526,7 @@ struct PulseAudioPlaybackStream {
 impl Drop for PulseAudioPlaybackStream {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
-        self.cancel_notify.notify_waiters();
+        self.cancel_notify.notify_one();
         if let Some(handle) = self.monitor_thread.take() {
             let _ = handle.join();
         }
@@ -3892,6 +3911,8 @@ fn open_direct_pulseaudio_output_on_socket(
         max_buffer_duration,
         signal.external_clear_epoch(),
     )?;
+    let mut last_flushed_epoch = buffer.current_epoch_pair();
+    buffer.set_server_epoch(last_flushed_epoch);
     let params = build_pulseaudio_playback_stream_params(sink_info.index);
 
     let cancel = Arc::new(AtomicBool::new(false));
@@ -3954,9 +3975,6 @@ fn open_direct_pulseaudio_output_on_socket(
     let monitor_notify = Arc::clone(&cancel_notify);
     let monitor_flush = signal.flush_notify();
     let monitor_buffer = buffer.clone();
-    // Snapshot the clear epoch BEFORE spawning the monitor thread so any `clear()` called right
-    // after startup returns is never swallowed by thread startup latency.
-    let mut last_flushed_epoch = monitor_buffer.current_epoch_pair();
     let monitor_signal = Arc::clone(&signal);
     let monitor_stream = stream.clone();
     let monitor_thread = match thread::Builder::new().name("opendyv-pa-out-mon".into()).spawn(move || {
@@ -3968,19 +3986,32 @@ fn open_direct_pulseaudio_output_on_socket(
                 }
                 let current_epoch = monitor_buffer.current_epoch_pair();
                 if current_epoch != last_flushed_epoch {
-                    last_flushed_epoch = current_epoch;
-                    let _ = tokio::time::timeout(Duration::from_millis(250), monitor_stream.flush()).await;
+                    let flush = tokio::select! {
+                        biased;
+                        () = monitor_notify.notified() => break,
+                        result = tokio::time::timeout(Duration::from_millis(250), monitor_stream.flush()) => result,
+                    };
+                    match flush {
+                        Ok(Ok(())) => {
+                            monitor_buffer.set_server_epoch(current_epoch);
+                            last_flushed_epoch = current_epoch;
+                        }
+                        Ok(Err(err)) => {
+                            monitor_signal.fail(format!("PulseAudio playback flush failed: {err}"));
+                            break;
+                        }
+                        Err(_) => {
+                            monitor_signal.fail("PulseAudio playback flush timed out".into());
+                            break;
+                        }
+                    }
                     continue;
                 }
                 if tokio::time::Instant::now() >= next_health_check {
                     let poll_res = tokio::select! {
                         biased;
                         () = monitor_notify.notified() => break,
-                        () = monitor_flush.notified() => {
-                            last_flushed_epoch = monitor_buffer.current_epoch_pair();
-                            let _ = tokio::time::timeout(Duration::from_millis(250), monitor_stream.flush()).await;
-                            continue;
-                        }
+                        () = monitor_flush.notified() => continue,
                         res = tokio::time::timeout(Duration::from_secs(2), monitor_stream.timing_info()) => res,
                     };
                     match poll_res {
@@ -4006,10 +4037,7 @@ fn open_direct_pulseaudio_output_on_socket(
                 tokio::select! {
                     biased;
                     () = monitor_notify.notified() => break,
-                    () = monitor_flush.notified() => {
-                        last_flushed_epoch = monitor_buffer.current_epoch_pair();
-                        let _ = tokio::time::timeout(Duration::from_millis(250), monitor_stream.flush()).await;
-                    }
+                    () = monitor_flush.notified() => continue,
                     () = tokio::time::sleep_until(next_health_check) => {}
                 }
             }
@@ -4145,6 +4173,9 @@ where
 {
     let err_signal = Arc::clone(&signal);
     let err_fn = move |err: cpal::Error| {
+        if err_signal.is_cancelled() || !err_signal.running.load(Ordering::Acquire) {
+            return;
+        }
         if is_transient_output_stream_error(err.kind()) {
             debug!("Transient audio output stream event ({:?}): {err}", err.kind());
             return;
@@ -6623,10 +6654,11 @@ mod tests {
         let run_mock_pb_server = |server_sock: UnixStream, reply_sink_index: u32| {
             let saw_no_move = Arc::new(AtomicBool::new(false));
             let saw_uncork = Arc::new(AtomicBool::new(false));
-            let saw_flush = Arc::new(AtomicBool::new(false));
+            let (flush_tx, flush_rx) = std_mpsc::channel();
+            let (queued_tx, queued_rx) = std_mpsc::channel();
+            let (pcm_tx, pcm_rx) = std_mpsc::channel();
             let no_move_bg = Arc::clone(&saw_no_move);
             let uncork_bg = Arc::clone(&saw_uncork);
-            let flush_bg = Arc::clone(&saw_flush);
             let handle = thread::spawn(move || {
                 let mut write_sock = server_sock.try_clone().unwrap();
                 let mut reader = BufReader::new(server_sock);
@@ -6639,11 +6671,23 @@ mod tests {
                     channel_map,
                     ..Default::default()
                 };
+                let mut pending_ack = None;
+                let mut request_after_ack = false;
+                let mut expect_pcm = false;
+                let request = Command::Request(Request { channel: 0, length: 7680 });
                 while let Ok(desc) = read_descriptor(&mut reader) {
                     if desc.channel != u32::MAX {
-                        let mut skip = vec![0u8; desc.length as usize];
-                        if reader.read_exact(&mut skip).is_err() {
+                        let mut pcm = vec![0u8; desc.length as usize];
+                        if reader.read_exact(&mut pcm).is_err() {
                             break;
+                        }
+                        if let Some(seq) = pending_ack.take() {
+                            pcm_tx.send(pcm).unwrap();
+                            write_command_message(&mut write_sock, seq, &Command::Reply, ver).unwrap();
+                            request_after_ack = true;
+                        } else if expect_pcm {
+                            pcm_tx.send(pcm).unwrap();
+                            expect_pcm = false;
                         }
                         continue;
                     }
@@ -6688,12 +6732,7 @@ mod tests {
                         Command::CorkPlaybackStream(_) => {
                             uncork_bg.store(true, Ordering::Release);
                             let _ = write_command_message(&mut write_sock, seq, &Command::Reply, ver);
-                            let _ = write_command_message(
-                                &mut write_sock,
-                                u32::MAX,
-                                &Command::Request(Request { channel: 0, length: 7680 }),
-                                ver,
-                            );
+                            let _ = write_command_message(&mut write_sock, u32::MAX, &request, ver);
                         }
                         Command::GetPlaybackLatency(_) => {
                             let latency = PlaybackLatency {
@@ -6708,10 +6747,18 @@ mod tests {
                                 playing_for: 0,
                             };
                             let _ = write_reply_message(&mut write_sock, seq, &latency, ver);
+                            if request_after_ack {
+                                request_after_ack = false;
+                                expect_pcm = true;
+                                write_command_message(&mut write_sock, u32::MAX, &request, ver).unwrap();
+                            }
                         }
                         Command::FlushPlaybackStream(_) => {
-                            flush_bg.store(true, Ordering::Release);
-                            let _ = write_command_message(&mut write_sock, seq, &Command::Reply, ver);
+                            if flush_tx.send(()).is_err() || queued_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                                break;
+                            }
+                            pending_ack = Some(seq);
+                            write_command_message(&mut write_sock, u32::MAX, &request, ver).unwrap();
                         }
                         _ => {
                             let _ = write_command_message(&mut write_sock, seq, &Command::Reply, ver);
@@ -6719,7 +6766,7 @@ mod tests {
                     }
                 }
             });
-            (handle, saw_no_move, saw_uncork, saw_flush)
+            (handle, saw_no_move, saw_uncork, (flush_rx, queued_tx, pcm_rx))
         };
 
         // 1. Mismatched attached sink index is rejected before uncorking.
@@ -6741,21 +6788,36 @@ mod tests {
 
         // 2. Verified sink starts cleanly with `no_move=true` and sends `FlushPlaybackStream` on `clear()`.
         let (ok_client, ok_server) = UnixStream::pair().unwrap();
-        let (ok_handle, ok_no_move, _, ok_flush) = run_mock_pb_server(ok_server, 5);
+        let (ok_handle, ok_no_move, _, (flush_rx, queued_tx, pcm_rx)) = run_mock_pb_server(ok_server, 5);
+        let external = Arc::new(AtomicU64::new(0));
         let mut sink = AudioPlaybackSink::start_with_opener(
-            AudioPlaybackConfig { startup_timeout: Duration::from_secs(2), ..Default::default() },
+            AudioPlaybackConfig {
+                startup_timeout: Duration::from_secs(2),
+                external_clear_epoch: Some(Arc::clone(&external)),
+                ..Default::default()
+            },
             move |max_dur, signal| {
                 open_direct_pulseaudio_output_on_socket(ok_client, None, max_dur, signal, Duration::from_secs(2))
             },
         )
         .expect("verified PulseAudio playback sink failed to start");
         assert!(ok_no_move.load(Ordering::Acquire));
-        sink.clear();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !ok_flush.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
+        for local in [true, false] {
+            if local {
+                sink.clear();
+            } else {
+                external.fetch_add(1, Ordering::AcqRel);
+            }
+            flush_rx.recv_timeout(Duration::from_secs(2)).expect("missing server flush");
+            sink.push_pcm_48k_stereo(&[0.5; 1920]).unwrap();
+            sink.notify_external_clear();
+            queued_tx.send(()).unwrap();
+            let before = pcm_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let after = pcm_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(before.iter().all(|&byte| byte == 0));
+            assert_eq!(&after[..4], &0.5f32.to_le_bytes());
+            assert!(flush_rx.try_recv().is_err(), "duplicate server flush");
         }
-        assert!(ok_flush.load(Ordering::Acquire), "sink.clear() must issue PulseAudio FlushPlaybackStream");
         sink.stop();
         ok_handle.join().unwrap();
     }
