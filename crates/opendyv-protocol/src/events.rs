@@ -178,6 +178,14 @@ impl ServerEvent {
             let nested = &value["error"];
             *code = code.take().or_else(|| nested["code"].as_str().map(str::to_owned));
             *message = message.take().or_else(|| nested["message"].as_str().map(str::to_owned));
+            let param =
+                value["param"].as_str().or_else(|| nested["param"].as_str()).map(str::trim).filter(|p| !p.is_empty());
+            if let Some(param) = param {
+                *message = Some(match message.take() {
+                    Some(msg) if !msg.is_empty() => format!("{msg} (param: {param})"),
+                    _ => format!("param: {param}"),
+                });
+            }
         }
         Ok(event)
     }
@@ -267,11 +275,16 @@ mod tests {
     fn reads_nested_realtime_errors_and_preserves_flat_fields() {
         let nested = br#"{"type":"error","error":{"type":"invalid_request_error","code":"invalid_value","message":"Unsupported platform","param":"session.computer.platform"}}"#;
         let flat = br#"{"type":"error","code":"invalid_value","message":"Unsupported platform"}"#;
-        for wire in [nested.as_slice(), flat.as_slice()] {
-            assert!(matches!(ServerEvent::parse_wire(wire).unwrap(),
-                ServerEvent::Error { code: Some(code), message: Some(message) }
-                if code == "invalid_value" && message == "Unsupported platform"));
-        }
+        assert!(matches!(
+            ServerEvent::parse_wire(nested).unwrap(),
+            ServerEvent::Error { code: Some(code), message: Some(message) }
+            if code == "invalid_value" && message == "Unsupported platform (param: session.computer.platform)"
+        ));
+        assert!(matches!(
+            ServerEvent::parse_wire(flat).unwrap(),
+            ServerEvent::Error { code: Some(code), message: Some(message) }
+            if code == "invalid_value" && message == "Unsupported platform"
+        ));
     }
 
     #[test]

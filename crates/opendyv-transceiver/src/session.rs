@@ -7,7 +7,8 @@ use tracing::info;
 
 use opendyv_auth::Credentials;
 use opendyv_protocol::{
-    ClientEvent, CommandExecutionResult, ReasoningEffort, ServerEvent, SkydiveAppBootstrap, StartupTiming,
+    ClientEvent, CommandExecutionResult, ComputerConfig, ComputerDrawing, ComputerKeyboard, ComputerTiming,
+    ReasoningEffort, ServerEvent, SkydiveAppBootstrap, StartupTiming,
 };
 
 use crate::TransceiverError;
@@ -49,12 +50,9 @@ impl Default for SessionConfig {
 }
 
 impl SessionConfig {
-    fn peer_for(&self, signaling: &SignalingClient) -> PeerConfig {
+    fn peer_for(&self, _signaling: &SignalingClient) -> PeerConfig {
         let mut peer = self.peer.clone();
         peer.enable_audio = self.enable_audio;
-        if signaling.uses_realtime_sd() {
-            peer.negotiated_channel_id = None;
-        }
         peer
     }
 }
@@ -143,20 +141,26 @@ impl SkydiveSession {
         let offer_sdp = peer.create_offer_sdp(peer_cfg.ice_gather_timeout).await?;
 
         let bootstrap = SkydiveAppBootstrap {
+            session_type: Some("skydive".into()),
+            computer: Some(ComputerConfig {
+                platform: crate::signaling::live_computer_platform(std::env::consts::OS).into(),
+                reasoning_effort: config.reasoning_effort,
+                command_extensions: Some(vec!["confirm".into(), "hangup".into()]),
+                timing: Some(ComputerTiming::relative()),
+                keyboard: Some(ComputerKeyboard::standard(false)),
+                drawing: Some(ComputerDrawing::from_flags(config.enable_ink, config.enable_ink)),
+                previews: Some(vec!["label_text".into()]),
+                inspect: config.enable_inspect.then_some(true),
+            }),
             model: config.model,
             context: config.context,
-            reasoning_effort: config.reasoning_effort,
-            symbolic_hotkeys: Some(false),
-            previews: Some(true),
-            canvases: Some(config.enable_ink),
-            ink: Some(config.enable_ink),
-            inspect: Some(config.enable_inspect),
             frame_telemetry: Some(true),
             ..Default::default()
         };
 
         let offer_sent = Instant::now();
-        let resp = signaling.exchange_offer(creds, bootstrap, offer_sdp).await?;
+        let resp =
+            signaling.exchange_offer_with_dcid(creds, bootstrap, offer_sdp, peer_cfg.negotiated_channel_id).await?;
         let expected_id = resp.answer.session.id.clone();
 
         peer.apply_answer_sdp(resp.answer.transport.sdp)
@@ -573,11 +577,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_channel_uses_dcep_while_the_lab_keeps_stream_zero() {
+    fn live_and_lab_channels_both_use_prenegotiated_stream_zero() {
         let config = SessionConfig::default();
         let live = SignalingClient::new(None, None).unwrap();
         let lab = SignalingClient::new(Some("http://127.0.0.1/realtime/sd"), None).unwrap();
-        assert_eq!(config.peer_for(&live).negotiated_channel_id, None);
+        assert_eq!(config.peer_for(&live).negotiated_channel_id, Some(0));
         assert_eq!(config.peer_for(&lab).negotiated_channel_id, Some(0));
     }
 

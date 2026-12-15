@@ -5,7 +5,8 @@ pub mod memory;
 pub mod telemetry;
 
 pub use bootstrap::{
-    AnswerResponse, AnswerSession, AnswerTransport, OfferRequest, OfferTransport, ReasoningEffort, SkydiveAppBootstrap,
+    AnswerResponse, AnswerSession, AnswerTransport, ComputerConfig, ComputerDrawing, ComputerKeyboard, ComputerTiming,
+    OfferRequest, OfferTransport, ReasoningEffort, SkydiveAppBootstrap,
 };
 pub use commands::{
     CommandBody, CommandKind, CommandPoint, CommandStyle, InkCommand, InkGesture, InkTool, Placement, parse_dsl_line,

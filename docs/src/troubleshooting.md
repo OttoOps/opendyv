@@ -10,8 +10,9 @@ On December 15, 2026, the default Skydive endpoint accepted only `"macos"` and
 `"windows"` for `session.computer.platform`, rejecting `"linux"` with
 `Invalid value for session.computer.platform. Supported values are macos, windows.`
 Linux builds currently report `"macos"` as a temporary workaround; if the
-endpoint changes its accepted values again, use the [mock server](mock-server.md)
-to test the client offline.
+endpoint changes its accepted values or schema again, startup errors now show
+the server's `code`, `message`, and `param`, and you can use the
+[mock server](mock-server.md) to test the client offline.
 
 The same endpoint rejected offers without an audio media section with HTTP 400.
 `--no-audio` intentionally omits that section and remains suitable for the lab.

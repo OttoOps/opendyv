@@ -4,8 +4,8 @@ use url::Url;
 
 use opendyv_auth::{Credentials, backend::skydive_user_agent, check_credential_target, credential_http_client};
 use opendyv_protocol::{
-    AnswerResponse, DEFAULT_SIGNALING_URL, MAX_BOOTSTRAP_BYTES, MAX_OFFER_BYTES, OfferRequest, OfferTransport,
-    ProtocolError, SkydiveAppBootstrap,
+    AnswerResponse, ComputerConfig, DATACHANNEL_ID, DEFAULT_SIGNALING_URL, MAX_BOOTSTRAP_BYTES, MAX_OFFER_BYTES,
+    OfferRequest, OfferTransport, ProtocolError, SkydiveAppBootstrap,
 };
 
 use crate::TransceiverError;
@@ -56,12 +56,21 @@ impl SignalingClient {
 
     fn prepare_session(&self, mut session: SkydiveAppBootstrap) -> SkydiveAppBootstrap {
         if self.uses_realtime_sd() {
-            session.session_type = Some("skydive".into());
+            session.session_type.get_or_insert_with(|| "skydive".into());
             // On 2026-12-15, the live endpoint accepted only "macos" and "windows" here
             // and rejected "linux" over the DataChannel before session.created.
             // Report "macos" for now on Linux until the endpoint accepts "linux".
-            let platform = live_computer_platform(std::env::consts::OS);
-            session.computer = Some(opendyv_protocol::bootstrap::Computer { platform: platform.into() });
+            match &mut session.computer {
+                Some(computer) => {
+                    computer.platform = live_computer_platform(&computer.platform).into();
+                }
+                None => {
+                    session.computer = Some(ComputerConfig {
+                        platform: live_computer_platform(std::env::consts::OS).into(),
+                        ..Default::default()
+                    });
+                }
+            }
         }
         session
     }
@@ -73,13 +82,25 @@ impl SignalingClient {
         bootstrap: SkydiveAppBootstrap,
         sdp_offer: String,
     ) -> Result<SignalingResponse, TransceiverError> {
+        self.exchange_offer_with_dcid(creds, bootstrap, sdp_offer, Some(DATACHANNEL_ID)).await
+    }
+
+    /// Performs the Skydive v1 HTTP SDP offer/answer exchange with an explicit pre-negotiated
+    /// DataChannel ID (`transport.dcid`), or `None` for in-band DCEP negotiation.
+    pub async fn exchange_offer_with_dcid(
+        &self,
+        creds: &Credentials,
+        bootstrap: SkydiveAppBootstrap,
+        sdp_offer: String,
+        dcid: Option<u16>,
+    ) -> Result<SignalingResponse, TransceiverError> {
         let bootstrap = self.prepare_session(bootstrap);
         let session_bytes = serde_json::to_vec(&bootstrap).map_err(ProtocolError::from)?;
         if session_bytes.len() > MAX_BOOTSTRAP_BYTES {
             return Err(ProtocolError::OfferTooLarge { size: session_bytes.len() }.into());
         }
 
-        let body = OfferRequest { session: bootstrap, transport: OfferTransport::offer(sdp_offer) };
+        let body = OfferRequest { session: bootstrap, transport: OfferTransport::offer_with_dcid(sdp_offer, dcid) };
         let payload = serde_json::to_vec(&body).map_err(ProtocolError::from)?;
         if payload.len() > MAX_OFFER_BYTES {
             return Err(ProtocolError::OfferTooLarge { size: payload.len() }.into());
@@ -152,7 +173,7 @@ impl SignalingClient {
     }
 }
 
-fn live_computer_platform(os: &str) -> &str {
+pub(crate) fn live_computer_platform(os: &str) -> &str {
     match os {
         "linux" => "macos",
         other => other,
