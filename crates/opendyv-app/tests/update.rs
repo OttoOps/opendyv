@@ -95,7 +95,9 @@ async fn checks_current_newer_and_ahead_without_downgrading() {
         assert!(out.contains(&format!("installed: {CURRENT}, latest stable: {version}")), "{out}");
         assert!(out.contains(message), "{out}");
     }
-    let out = mock(cli(&["update"]), latest(CURRENT), 0).await;
+    let mut cmd = cli(&["update"]);
+    cmd.env("FLATPAK_ID", "example.test");
+    let out = mock(cmd, vec![redirect("/releases/latest", &format!("tag/v{CURRENT}"))], 0).await;
     assert!(out.contains("up to date"));
 }
 
@@ -116,7 +118,13 @@ async fn explicit_version_skips_latest_and_permits_an_older_target() {
 async fn managed_update_directs_user_to_package_manager() {
     let mut cmd = cli(&["update"]);
     cmd.env("FLATPAK_ID", "example.test").env_remove("SNAP");
-    assert!(mock(cmd, latest(NEWER), 0).await.contains("flatpak"));
+    let tag = redirect("/releases/latest", &format!("tag/v{NEWER}"));
+    assert!(mock(cmd, vec![tag.clone()], 0).await.contains("flatpak"));
+
+    let mut check = cli(&["update", "--check"]);
+    check.env("FLATPAK_ID", "example.test");
+    let err = mock(check, vec![tag, ok(&sums(NEWER).0, "")], 1).await;
+    assert!(err.contains("missing from SHA256SUMS"));
 }
 
 #[tokio::test]

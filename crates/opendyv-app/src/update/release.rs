@@ -130,19 +130,28 @@ impl Releases {
         Ok(bytes)
     }
 
-    pub(super) async fn resolve(&self, version: Option<Version>) -> Result<Version> {
-        let target =
-            target_triple(env::consts::OS, env::consts::ARCH, cfg!(target_env = "gnu"), cfg!(target_env = "msvc"))?;
+    pub(super) async fn resolve(&self, version: Option<Version>, archive_target: Option<&str>) -> Result<Version> {
         let version = match version {
             Some(v) => v,
             None => self.latest().await.context("cannot determine latest stable release")?,
         };
-        let ext = if target.contains("windows") { "zip" } else { "tar.gz" };
-        let archive = format!("opendyv-{version}-{target}.{ext}");
-        let sums = self.checksums(&version).await.with_context(|| format!("cannot fetch SHA256SUMS for v{version}"))?;
-        listed_sum(std::str::from_utf8(&sums).context("invalid SHA256SUMS encoding")?, &archive)?;
+        if let Some(target) = archive_target {
+            self.require_asset(&version, target).await?;
+        }
         Ok(version)
     }
+
+    async fn require_asset(&self, version: &Version, target: &str) -> Result<()> {
+        let ext = if target.contains("windows") { "zip" } else { "tar.gz" };
+        let archive = format!("opendyv-{version}-{target}.{ext}");
+        let sums = self.checksums(version).await.with_context(|| format!("cannot fetch SHA256SUMS for v{version}"))?;
+        listed_sum(std::str::from_utf8(&sums).context("invalid SHA256SUMS encoding")?, &archive)?;
+        Ok(())
+    }
+}
+
+pub(super) fn current_target() -> Result<&'static str> {
+    target_triple(env::consts::OS, env::consts::ARCH, cfg!(target_env = "gnu"), cfg!(target_env = "msvc"))
 }
 
 fn target_triple(os: &str, arch: &str, gnu: bool, msvc: bool) -> Result<&'static str> {

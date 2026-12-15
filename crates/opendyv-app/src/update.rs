@@ -29,7 +29,9 @@ pub async fn run(args: Args) -> Result<ExitCode> {
     let installed = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let releases = release::Releases::from_env()?;
     let requested = args.version.is_some();
-    let target = tokio::time::timeout(Duration::from_secs(30), releases.resolve(args.version))
+    let manager = if args.check { None } else { install::manager()? };
+    let archive_target = if manager.is_none() { Some(release::current_target()?) } else { None };
+    let target = tokio::time::timeout(Duration::from_secs(30), releases.resolve(args.version, archive_target))
         .await
         .context("release lookup timed out")??;
     let label = if requested { "requested" } else { "latest stable" };
@@ -44,7 +46,7 @@ pub async fn run(args: Args) -> Result<ExitCode> {
         println!("{} available.", if installed > target { "Requested downgrade" } else { "Update" });
         return Ok(ExitCode::from(10));
     }
-    if let Some(manager) = install::manager()? {
+    if let Some(manager) = manager {
         println!("Use {manager} to update this installation of opendyv.");
         return Ok(ExitCode::SUCCESS);
     }
