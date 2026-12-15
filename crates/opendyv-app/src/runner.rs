@@ -70,7 +70,9 @@ async fn resolve_session_target(
         Some(base) => BackendClient::with_base_url(base)?,
         None => BackendClient::new()?,
     };
-    info!("Discovering Skydive engine from {}", client.tbo_primary_url());
+    let backend_origin =
+        sanitize_diagnostic_text(&creds.redact(&client.tbo_primary_url().origin().ascii_serialization()));
+    info!("Discovering Skydive engine via tbo/primary at {backend_origin}");
     let result = client.fetch_tbo_primary(creds).await;
     apply_discovery_result(result, backend_url.is_some(), &client, model, creds)
 }
@@ -83,6 +85,7 @@ fn apply_discovery_result(
     creds: &Credentials,
 ) -> Result<ResolvedTarget> {
     let tbo_url = client.tbo_primary_url();
+    let backend_origin = sanitize_diagnostic_text(&creds.redact(&tbo_url.origin().ascii_serialization()));
     match result {
         Ok(engine) => {
             let model = match (explicit_model, engine.default_model) {
@@ -112,7 +115,7 @@ fn apply_discovery_result(
                 },
                 None if has_explicit_backend_url => {
                     bail!(
-                        "tbo/primary at {tbo_url} returned no primary signaling URL; refusing to fall back to the default production signaling URL while --backend-url is set. Pass --signaling-url or --no-discovery to connect directly."
+                        "tbo/primary at {backend_origin} returned no primary signaling URL; refusing to fall back to the default production signaling URL while --backend-url is set. Pass --signaling-url to target your signaling endpoint directly."
                     );
                 }
                 None => {
@@ -125,19 +128,24 @@ fn apply_discovery_result(
             if let Some(diag) = err.http_diagnostic()
                 && diag.is_actionable_rejection()
             {
+                let bypass_hint = if has_explicit_backend_url {
+                    "pass --signaling-url to target your signaling endpoint directly"
+                } else {
+                    "pass --signaling-url, or pass --no-discovery to connect directly to https://chatgpt.com/realtime/sd"
+                };
                 bail!(
-                    "tbo/primary discovery failed: {} (pass --signaling-url or --no-discovery to bypass discovery)",
+                    "tbo/primary discovery failed at {backend_origin}: {} ({bypass_hint})",
                     creds.redact(&diag.to_string())
                 );
             }
             if has_explicit_backend_url {
                 bail!(
-                    "tbo/primary discovery failed at {tbo_url}: {} (pass --signaling-url or --no-discovery to connect directly)",
+                    "tbo/primary discovery failed at {backend_origin}: {} (pass --signaling-url to target your signaling endpoint directly)",
                     creds.redact(&err.to_string())
                 );
             }
             warn!(
-                "tbo/primary discovery failed ({}); falling back to default signaling URL (pass --no-discovery to skip discovery)",
+                "tbo/primary discovery failed ({}); falling back to default signaling URL https://chatgpt.com/realtime/sd (pass --no-discovery to skip discovery)",
                 creds.redact(&err.to_string())
             );
             Ok(ResolvedTarget { signaling_url: None, model: explicit_model, discovered: false })
@@ -5515,9 +5523,26 @@ mod tests {
             assert!(shown.contains(&status.to_string()), "{shown}");
             assert!(shown.contains(expected_snippet), "{shown}");
             assert!(shown.contains("--no-discovery"), "{shown}");
+            assert!(shown.contains("https://chatgpt.com/realtime/sd"), "{shown}");
             assert!(!shown.contains("synthetic-test-token"), "leaked token: {shown}");
             assert!(!shown.contains("acct-synthetic"), "leaked account_id: {shown}");
         }
+
+        // Custom backend rejection must omit custom path segments and must not suggest bare --no-discovery.
+        let custom_client =
+            BackendClient::with_base_url("http://127.0.0.1:9000/private-tenant-path/backend-api").unwrap();
+        let custom_err = apply_discovery_result(
+            Err(AuthError::Http { status: 403, body: r#"{"error":{"message":"denied"}}"#.into() }),
+            true,
+            &custom_client,
+            None,
+            &creds,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(custom_err.contains("--signaling-url"), "{custom_err}");
+        assert!(!custom_err.contains("--no-discovery"), "{custom_err}");
+        assert!(!custom_err.contains("private-tenant-path"), "leaked custom path: {custom_err}");
     }
 
     #[test]
@@ -5557,26 +5582,34 @@ mod tests {
             ResolvedTarget { signaling_url: None, model: Some("discovered-default".into()), discovered: true }
         );
 
-        // Explicit --backend-url refuses silent fallback to production on 500 or missing URL.
+        // Explicit --backend-url refuses silent fallback to production on 500 or missing URL
+        // and never suggests bare --no-discovery or exposes custom backend paths.
+        let custom_err_500 = apply_discovery_result(
+            Err(AuthError::Http { status: 500, body: "{}".into() }),
+            true,
+            &local_client,
+            None,
+            &creds,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
-            apply_discovery_result(
-                Err(AuthError::Http { status: 500, body: "{}".into() }),
-                true,
-                &local_client,
-                None,
-                &creds,
-            )
-            .is_err()
+            custom_err_500.contains("--signaling-url") && !custom_err_500.contains("--no-discovery"),
+            "{custom_err_500}"
         );
+
+        let custom_missing = apply_discovery_result(
+            Ok(EngineDiscovery { raw: serde_json::json!({}), primary_url: None, default_model: None }),
+            true,
+            &local_client,
+            None,
+            &creds,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
-            apply_discovery_result(
-                Ok(EngineDiscovery { raw: serde_json::json!({}), primary_url: None, default_model: None }),
-                true,
-                &local_client,
-                None,
-                &creds,
-            )
-            .is_err()
+            custom_missing.contains("--signaling-url") && !custom_missing.contains("--no-discovery"),
+            "{custom_missing}"
         );
 
         // Non-loopback backend cannot redirect credentials to plain http:// or an unapproved HTTPS origin.

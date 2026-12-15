@@ -26,31 +26,48 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    /// Replaces the access token (and account ID, if present) in already-decoded text bound for output or logs.
+    /// Replaces the access token (and account ID, if present) in already-decoded text bound for output or logs,
+    /// redacting the union of any overlapping matches in the original text without scanning replacement markers.
     pub fn redact(&self, text: &str) -> String {
-        let mut secrets: [&str; 2] = [self.access_token.as_str(), self.account_id.as_deref().unwrap_or("")];
-        if secrets[1].len() > secrets[0].len() {
-            secrets.swap(0, 1);
-        }
-        let active: Vec<&str> = secrets.into_iter().filter(|s| !s.is_empty()).collect();
-        if active.is_empty() || !active.iter().any(|s| text.contains(s)) {
+        let secrets: Vec<&str> = [self.access_token.as_str(), self.account_id.as_deref().unwrap_or("")]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        if secrets.is_empty() {
             return text.to_string();
         }
-        if active.len() == 1 {
-            return text.replace(active[0], "<redacted>");
-        }
-        let mut out = String::with_capacity(text.len());
-        let mut rest = text;
-        while !rest.is_empty() {
-            if let Some(&matched) = active.iter().find(|&&secret| rest.starts_with(secret)) {
-                out.push_str("<redacted>");
-                rest = &rest[matched.len()..];
-            } else {
-                let ch = rest.chars().next().expect("non-empty str");
-                out.push(ch);
-                rest = &rest[ch.len_utf8()..];
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for secret in secrets {
+            let mut offset = 0;
+            while let Some(pos) = text[offset..].find(secret) {
+                let start = offset + pos;
+                let end = start + secret.len();
+                ranges.push((start, end));
+                offset = start + text[start..].chars().next().map_or(1, char::len_utf8);
             }
         }
+        if ranges.is_empty() {
+            return text.to_string();
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        for (start, end) in merged {
+            out.push_str(&text[cursor..start]);
+            out.push_str("<redacted>");
+            cursor = end;
+        }
+        out.push_str(&text[cursor..]);
         out
     }
 
@@ -268,5 +285,16 @@ mod tests {
             source: AuthSource::EnvVar,
         };
         assert_eq!(tricky.redact("a synthetic-token b red c"), "a <redacted> b <redacted> c");
+
+        // Partially overlapping account_id + access_token must redact the full union so no token suffix leaks.
+        let overlapping = Credentials {
+            access_token: "123secret-token".into(),
+            account_id: Some("acct123".into()),
+            source: AuthSource::EnvVar,
+        };
+        let redacted = overlapping.redact("prefix acct123secret-token suffix");
+        assert_eq!(redacted, "prefix <redacted> suffix");
+        assert!(!redacted.contains("secret-token"));
+        assert!(!redacted.contains("acct123"));
     }
 }

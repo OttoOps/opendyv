@@ -297,7 +297,9 @@ async fn cmd_probe(backend_url: Option<&str>) -> Result<()> {
         None => BackendClient::new()?,
     };
     let creds = resolve_credentials().await?;
-    println!("Probing Skydive backend endpoints at {} and {}...", client.tbo_primary_url(), client.usage_url());
+    let backend_origin =
+        sanitize_diagnostic_text(&creds.redact(&client.tbo_primary_url().origin().ascii_serialization()));
+    println!("Probing Skydive backend endpoints (tbo/primary and wham/usage) at {backend_origin}...");
     let _ = std::io::stdout().flush();
 
     let tbo_result = client.fetch_tbo_primary(&creds).await;
@@ -350,7 +352,7 @@ fn format_tbo_primary_section(
                 None => {
                     let _ = writeln!(
                         out,
-                        "  Entitlement hint: tbo/primary returned no primary signaling URL; your account may not have an assigned Skydive engine (use --signaling-url or --no-discovery to connect directly)."
+                        "  Entitlement hint: tbo/primary returned no primary signaling URL; your account may not have an assigned Skydive engine (use --signaling-url to target a signaling endpoint directly, or --no-discovery for the default https://chatgpt.com/realtime/sd endpoint)."
                     );
                 }
             }

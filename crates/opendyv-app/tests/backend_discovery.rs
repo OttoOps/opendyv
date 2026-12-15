@@ -351,7 +351,12 @@ async fn run_reports_redacted_actionable_errors_on_tbo_primary_401_403_429() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(expected_status_label), "missing {expected_status_label} in stderr:\n{stderr}");
         assert!(stderr.contains(expected_hint), "missing {expected_hint} in stderr:\n{stderr}");
-        assert!(stderr.contains("--no-discovery"), "missing --no-discovery hint in stderr:\n{stderr}");
+        assert!(stderr.contains("--signaling-url"), "missing --signaling-url hint in stderr:\n{stderr}");
+        assert!(
+            !stderr.contains("--no-discovery"),
+            "custom backend error must not suggest bare --no-discovery:\n{stderr}"
+        );
+        assert!(!stderr.contains("/backend-api/tbo/primary"), "custom backend path must not be logged:\n{stderr}");
     }
 
     assert!(server.requests_to(SIGNALING_PATH).is_empty(), "signaling must not be contacted after 401/403/429");
