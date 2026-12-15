@@ -26,7 +26,22 @@ from your configured repositories.
 | Debian or Ubuntu | `sudo apt install ./opendyv_*_amd64.deb` |
 | Fedora | `sudo dnf install ./opendyv-*.x86_64.rpm` |
 
-For a manual install, run `tar -xzf opendyv-*-x86_64-unknown-linux-gnu.tar.gz`
+### Manual install
+
+The archive does not bundle shared libraries. Even on Wayland, the loader
+needs `libxdo.so.3` before `opendyv doctor` can run. On Debian 13 or Ubuntu
+24.04 and later, install the runtime packages with
+
+```sh
+sudo apt install libxdo3 libxkbcommon0 libdbus-1-3 libstdc++6 libgcc-s1 \
+  libpipewire-0.3-0t64 libasound2t64 libc6
+```
+
+Check `ldd --version` for your glibc version. The v0.13.0 archive requires
+glibc 2.43 or newer. If your distribution ships an older version, use a
+compatible release or [build from source](#build-from-source).
+
+Run `tar -xzf opendyv-*-x86_64-unknown-linux-gnu.tar.gz`
 and copy the extracted `opendyv` binary to a directory on your `PATH`.
 If switching to a package, check `command -v opendyv` for an older copy
 that takes precedence over `/usr/bin/opendyv`.

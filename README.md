@@ -31,8 +31,9 @@ then run the matching command in the download directory.
 | Debian or Ubuntu | `sudo apt install ./opendyv_*_amd64.deb` |
 | Fedora | `sudo dnf install ./opendyv-*.x86_64.rpm` |
 
-If your release only offers a `.tar.gz` archive, extract it and copy the
-`opendyv` binary to a directory on your `PATH`.
+For a `.tar.gz` archive, [install the runtime libraries](https://ottoops.com/opendyv/getting-started.html#manual-install)
+first. Even on Wayland, the binary needs `libxdo.so.3` to start. Extract the
+archive and copy `opendyv` to a directory on your `PATH`.
 
 Run `opendyv doctor` in the desktop session you want to share to check your
 display server, input backend, monitors, audio and sign-in.
