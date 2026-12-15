@@ -47,11 +47,18 @@ pub(crate) struct PassiveLinuxAudioInventory {
 }
 
 #[cfg(target_os = "linux")]
+const ALSA_CHAR_MAJOR: u32 = 116;
+
+#[cfg(target_os = "linux")]
 fn snd_node_is_accessible(path: &std::path::Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-    if std::fs::metadata(path).is_err() {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_char_device() || libc::major(meta.rdev()) != ALSA_CHAR_MAJOR {
         return false;
     }
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
@@ -166,5 +173,29 @@ mod tests {
         assert_eq!(container_inv.devices.len(), 4);
         assert_eq!(container_inv.accessible_input_nodes, 0);
         assert_eq!(container_inv.accessible_output_nodes, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snd_node_is_accessible_rejects_regular_files_and_non_alsa_char_devices() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "opendyv-snd-node-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_pcm = dir.join("pcmC0D0p");
+        std::fs::write(&fake_pcm, b"").unwrap();
+        std::fs::set_permissions(&fake_pcm, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+        assert!(!snd_node_is_accessible(&fake_pcm), "regular placeholder file must not count as ALSA PCM device");
+        assert!(
+            !snd_node_is_accessible(std::path::Path::new("/dev/null")),
+            "non-ALSA character device (/dev/null, major 1) must not count as ALSA PCM device"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

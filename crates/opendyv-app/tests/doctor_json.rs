@@ -312,6 +312,31 @@ fn doctor_probes_simulated_linux_wayland_x11_and_headless_states_offline() {
     assert!(!ydotool_env.contains("acct-wayland-secret"), "ydotool inherited account_id: {ydotool_env}");
     let _ = std::fs::remove_file(&ydotool_env_log);
 
+    // Verify the pidfd-supervised ydotool probe still succeeds under inherited SIGCHLD=SIG_IGN.
+    {
+        use std::os::unix::process::CommandExt;
+
+        let mut sigign_cmd = isolated_doctor_cmd(temp.path());
+        sigign_cmd
+            .args(["doctor", "--json"])
+            .env("PATH", &bin_dir)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("WAYLAND_DISPLAY", "nonexistent-wayland")
+            .env("OPENDYV_ACCESS_TOKEN", &valid_jwt);
+        // SAFETY: `signal(SIGCHLD, SIG_IGN)` is async-signal-safe between `fork` and `exec`.
+        unsafe {
+            sigign_cmd.pre_exec(|| {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let sigign_out = sigign_cmd.output().expect("doctor --json under SIGCHLD=SIG_IGN");
+        assert!(sigign_out.status.success());
+        let sigign_parsed: serde_json::Value = serde_json::from_slice(&sigign_out.stdout).unwrap();
+        assert_eq!(sigign_parsed["platform"]["linux"]["ydotool"]["cli_compatible"], serde_json::json!(true));
+        let _ = std::fs::remove_file(&ydotool_env_log);
+    }
+
     let wayland_human_out = isolated_doctor_cmd(temp.path())
         .args(["doctor"])
         .env("XDG_SESSION_TYPE", "wayland")

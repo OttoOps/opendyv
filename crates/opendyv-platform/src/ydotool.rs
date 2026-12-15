@@ -224,58 +224,151 @@ fn drain_nonblocking_pipe(pipe: &mut Option<impl Read>, buf: &mut Vec<u8>, cap: 
     }
 }
 
-/// Returns `true` when the process-wide `SIGCHLD` disposition causes Linux to auto-reap exiting
-/// children (`SIG_IGN` or `SA_NOCLDWAIT`), meaning numeric child PIDs/PGIDs cannot be guaranteed
-/// against reuse after exit.
+/// Spawns `cmd` and atomically receives a Linux `pidfd` (`OwnedFd`) bound to the child's exact
+/// kernel task struct via `pidfd_open(getpid(), 0)` + `SCM_RIGHTS` in `pre_exec`, before `exec`
+/// runs. This has zero PID-reuse race and works even under `SIGCHLD=SIG_IGN` or concurrent reapers.
 #[cfg(target_os = "linux")]
-fn sigchld_auto_reaps() -> bool {
-    // SAFETY: `sigaction` is a plain C struct safe to zero-initialize; querying with NULL new
-    // action is purely read-only.
-    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &raw mut old) };
-    if rc != 0 {
-        // Conservatively treat inability to inspect SIGCHLD as unsafe for numeric PGID signaling.
-        return true;
+fn spawn_with_pidfd(cmd: &mut Command) -> Option<(std::process::Child, std::os::fd::OwnedFd)> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+
+    let mut sv = [0 as libc::c_int; 2];
+    // SAFETY: `sv` is a valid 2-element `c_int` array; `socketpair` initializes both fds with `SOCK_CLOEXEC`.
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) } != 0 {
+        return None;
     }
-    old.sa_sigaction == libc::SIG_IGN || (old.sa_flags & libc::SA_NOCLDWAIT) != 0
+    // SAFETY: `socketpair` succeeded and returned two fresh, exclusively owned fds.
+    let parent_sock = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+    // SAFETY: same as above.
+    let child_sock = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+    let child_sock_fd = child_sock.as_raw_fd();
+
+    // SAFETY: closure invokes only async-signal-safe syscalls (`getpid`, `pidfd_open`, `sendmsg`, `close`)
+    // with stack-allocated buffers and no heap allocations or locks.
+    unsafe {
+        cmd.pre_exec(move || {
+            let pid = libc::getpid();
+            let raw_pidfd = libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint);
+            if raw_pidfd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let pidfd = raw_pidfd as libc::c_int;
+
+            let mut byte = [0u8; 1];
+            let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast::<libc::c_void>(), iov_len: 1 };
+            #[repr(C)]
+            union CmsgBuf {
+                buf: [u8; 64],
+                _align: libc::cmsghdr,
+            }
+            let cmsg_space = libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as libc::c_uint) as usize;
+            let mut cmsg_buf = CmsgBuf { buf: [0u8; 64] };
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.buf.as_mut_ptr().cast::<libc::c_void>();
+            msg.msg_controllen = cmsg_space;
+
+            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as libc::c_uint) as _;
+            std::ptr::copy_nonoverlapping(
+                (&raw const pidfd).cast::<u8>(),
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<libc::c_int>(),
+            );
+
+            let sent = libc::sendmsg(child_sock_fd, &raw const msg, libc::MSG_NOSIGNAL);
+            let err = if sent < 0 { Some(std::io::Error::last_os_error()) } else { None };
+            libc::close(pidfd);
+            if let Some(err) = err {
+                return Err(err);
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    drop(child_sock);
+
+    // Receive the `pidfd` buffered by the child before `exec` ran.
+    let mut byte = [0u8; 1];
+    let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast::<libc::c_void>(), iov_len: 1 };
+    #[repr(C)]
+    struct RecvCmsgBuf {
+        _align: [libc::cmsghdr; 0],
+        buf: [u8; 64],
+    }
+    let mut cmsg_buf = RecvCmsgBuf { _align: [], buf: [0u8; 64] };
+    // SAFETY: `msghdr` is a plain C struct safe to zero-initialize; `cmsg_buf` is aligned for `cmsghdr`.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = std::mem::size_of_val(&cmsg_buf.buf);
+
+    // SAFETY: `parent_sock` is a valid AF_UNIX socket and `msg` points to valid stack buffers.
+    let recvd =
+        unsafe { libc::recvmsg(parent_sock.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC | libc::MSG_DONTWAIT) };
+    if recvd <= 0 || (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        let _ = child.try_wait();
+        return None;
+    }
+
+    // SAFETY: `msg` was populated by a successful `recvmsg` call.
+    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+    if cmsg.is_null() {
+        let _ = child.try_wait();
+        return None;
+    }
+    // SAFETY: `cmsg` is non-null and within `msg.msg_control`.
+    let (level, ty, len) = unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, (*cmsg).cmsg_len) };
+    let expected_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as libc::c_uint) } as _;
+    if level != libc::SOL_SOCKET || ty != libc::SCM_RIGHTS || len < expected_len {
+        let _ = child.try_wait();
+        return None;
+    }
+    let mut received_fd: libc::c_int = -1;
+    // SAFETY: `cmsg` carries at least one `c_int` fd in `CMSG_DATA(cmsg)`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            libc::CMSG_DATA(cmsg),
+            (&raw mut received_fd).cast::<u8>(),
+            std::mem::size_of::<libc::c_int>(),
+        );
+    }
+    if received_fd < 0 {
+        let _ = child.try_wait();
+        return None;
+    }
+    // SAFETY: `received_fd` was just delivered to this process with `MSG_CMSG_CLOEXEC` and is uniquely owned here.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(received_fd) };
+    Some((child, pidfd))
 }
 
-/// Checks whether `child` has exited without reaping it (`WNOWAIT`), keeping its PID and
-/// process-group ID reserved until `kill_probe_process_group` or final `child.wait()` completes.
+/// Signals the exact child task bound to `pidfd` via Linux `pidfd_send_signal(2)`, which is
+/// immune to PID reuse, process-group changes (`setpgid`), concurrent reapers, and `SIGCHLD=SIG_IGN`.
 #[cfg(target_os = "linux")]
-fn child_has_exited_without_reaping(child: &std::process::Child) -> Result<bool, std::io::Error> {
-    let pid = libc::id_t::from(child.id());
-    // SAFETY: `siginfo_t` is a plain C struct safe to zero-initialize; `waitid` writes to it
-    // with `WEXITED | WNOHANG | WNOWAIT`, leaving the zombie unreaped so PID/PGID cannot be reused.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::waitid(libc::P_PID, pid, &raw mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
+fn pidfd_kill_and_try_reap(child: &mut std::process::Child, pidfd: std::os::fd::RawFd) {
+    // SAFETY: `pidfd` is an open Linux pidfd bound to this child before `exec`.
+    // Passing NULL `info` and `flags = 0` sends `SIGKILL` solely to that task (or returns `ESRCH`
+    // if it has already exited/been reaped).
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd as libc::c_int,
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0 as libc::c_uint,
+        );
     }
-    // POSIX / Linux: when WNOHANG returns 0 and the child has not changed state, `si_pid` stays 0.
-    // SAFETY: `si_pid()` is valid for a zeroed or populated `siginfo_t` after `waitid`.
-    Ok(unsafe { info.si_pid() != 0 })
-}
-
-#[cfg(target_os = "linux")]
-fn kill_probe_process_group(child: &mut std::process::Child) {
-    // Only signal the numeric process group when we can prove `SIGCHLD` does not auto-reap
-    // children AND `waitid(WNOWAIT)` confirms this child PID is still our unreaped direct child.
-    // Otherwise Linux could already have reused the PID/PGID and signaling could hit another group.
-    if sigchld_auto_reaps() || child_has_exited_without_reaping(child).is_err() {
-        return;
-    }
-    if let Ok(pgid) = libc::pid_t::try_from(child.id())
-        && pgid > 0
-    {
-        // SAFETY: `child` was spawned with `.process_group(0)`, `SIGCHLD` is not auto-reaping,
-        // and `waitid(WNOWAIT)` verified the leader is still unreaped, so `-pgid` exclusively
-        // identifies this probe's process group with zero PID-reuse window.
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
-    let _ = child.wait();
+    // Bound cleanup wait: wait briefly on `pidfd` readiness then reap non-blockingly so cleanup
+    // never hangs even if the child is in uninterruptible sleep or was auto-reaped (`ECHILD`).
+    let mut pfd = libc::pollfd { fd: pidfd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: `pfd` points to one initialized `pollfd` for the duration of `poll`.
+    let _ = unsafe { libc::poll(&raw mut pfd, 1, 50) };
+    let _ = child.try_wait();
 }
 
 /// Verifies that `ydotool` is executable on `PATH` and implements the 1.x `mousemove` flags
@@ -292,7 +385,6 @@ pub(crate) fn is_supported_ydotool_cli_available(socket_path: &Path) -> bool {
 #[cfg(target_os = "linux")]
 pub(crate) fn is_supported_ydotool_cli_at(bin: &Path, socket_path: &Path, timeout: Duration) -> bool {
     use std::os::fd::AsRawFd;
-    use std::os::unix::process::CommandExt;
 
     const MAX_PIPE_BYTES: usize = 4096;
 
@@ -314,15 +406,15 @@ pub(crate) fn is_supported_ydotool_cli_at(bin: &Path, socket_path: &Path, timeou
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
     if let Some(xdg_runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         cmd.env("XDG_RUNTIME_DIR", xdg_runtime_dir);
     }
 
-    let Ok(mut child) = cmd.spawn() else {
+    let Some((mut child, pidfd_owned)) = spawn_with_pidfd(&mut cmd) else {
         return false;
     };
+    let pidfd = pidfd_owned.as_raw_fd();
 
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
@@ -331,7 +423,7 @@ pub(crate) fn is_supported_ydotool_cli_at(bin: &Path, socket_path: &Path, timeou
     {
         drop(stdout);
         drop(stderr);
-        kill_probe_process_group(&mut child);
+        pidfd_kill_and_try_reap(&mut child, pidfd);
         return false;
     }
 
@@ -345,20 +437,17 @@ pub(crate) fn is_supported_ydotool_cli_at(bin: &Path, socket_path: &Path, timeou
         drain_nonblocking_pipe(&mut stderr, &mut err_bytes, MAX_PIPE_BYTES);
 
         if !exited {
-            match child_has_exited_without_reaping(&child) {
-                Ok(true) => exited = true,
-                Ok(false) => {}
-                Err(_) => {
-                    drop(stdout);
-                    drop(stderr);
-                    kill_probe_process_group(&mut child);
-                    return false;
-                }
+            let mut pid_pfd = libc::pollfd { fd: pidfd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: `pid_pfd` points to one initialized `pollfd`; timeout 0 is non-blocking.
+            let rc = unsafe { libc::poll(&raw mut pid_pfd, 1, 0) };
+            if rc > 0 && (pid_pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                exited = true;
             }
         }
 
         if exited && stdout.is_none() && stderr.is_none() {
-            let _ = child.wait();
+            // Reap non-blockingly (harmlessly ignores ECHILD when SIGCHLD=SIG_IGN auto-reaped it).
+            let _ = child.try_wait();
             break;
         }
 
@@ -366,16 +455,19 @@ pub(crate) fn is_supported_ydotool_cli_at(bin: &Path, socket_path: &Path, timeou
         if remaining.is_zero() {
             drop(stdout);
             drop(stderr);
-            kill_probe_process_group(&mut child);
+            pidfd_kill_and_try_reap(&mut child, pidfd);
             return false;
         }
 
-        let mut pfds = Vec::with_capacity(2);
+        let mut pfds = Vec::with_capacity(3);
         if let Some(ref p) = stdout {
             pfds.push(libc::pollfd { fd: p.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         }
         if let Some(ref p) = stderr {
             pfds.push(libc::pollfd { fd: p.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
+        if !exited {
+            pfds.push(libc::pollfd { fd: pidfd, events: libc::POLLIN, revents: 0 });
         }
 
         let wait_ms = remaining.min(YDOTOOL_POLL_INTERVAL).as_millis().clamp(1, i32::MAX as u128) as i32;
@@ -1355,6 +1447,25 @@ mod tests {
                 .expect("empty PATH entry should resolve against cwd");
         assert!(empty_path_found.is_absolute(), "expected absolute path, got: {empty_path_found:?}");
         assert_eq!(empty_path_found, env_script);
+
+        // 4. Verify a helper that changes its own process group (`setsid`/`setpgid`) is still killed
+        // via pidfd within the deadline without blocking on `wait()`.
+        let pgrp_marker = dir.join("pgrp-marker");
+        let pgrp_script = dir.join("fake-ydotool-pgrp");
+        std::fs::write(
+            &pgrp_script,
+            format!(
+                "#!/bin/sh\nPATH=/usr/bin:/bin exec setsid /bin/sh -c 'sleep 1; touch {}'\n",
+                pgrp_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pgrp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started_pgrp = Instant::now();
+        let pgrp_ok = is_supported_ydotool_cli_at(&pgrp_script, &sock, Duration::from_millis(150));
+        let elapsed_pgrp = started_pgrp.elapsed();
+        assert!(!pgrp_ok, "hanging helper changing process group must time out");
+        assert!(elapsed_pgrp < Duration::from_millis(600), "pidfd cleanup outlived deadline: {elapsed_pgrp:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
