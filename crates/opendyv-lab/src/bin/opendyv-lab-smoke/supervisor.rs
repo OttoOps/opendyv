@@ -555,12 +555,11 @@ pub fn tail(path: &Path, lines: usize) -> String {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_PROCESSES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
-
-    static PROCESSES: Mutex<()> = Mutex::new(());
 
     #[test]
     fn scratch_directories_are_private_and_logs_cannot_be_reused() {
@@ -590,7 +589,7 @@ mod tests {
 
     #[test]
     fn shutdown_stops_children_and_the_grandchildren_they_orphan() {
-        let _serial = PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _serial = TEST_PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // SAFETY: PR_SET_CHILD_SUBREAPER takes an integer flag and touches no memory.
         assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) }, 0);
         let dir = crate::TestDir::new();
@@ -614,7 +613,7 @@ mod tests {
 
     #[test]
     fn a_daemon_that_dies_is_reported_with_its_log() {
-        let _serial = PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _serial = TEST_PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = crate::TestDir::new();
         let env = BTreeMap::from([("PATH".into(), std::env::var_os("PATH").unwrap_or_default())]);
         let mut supervisor = Supervisor::new(&dir, env).unwrap();
@@ -628,7 +627,7 @@ mod tests {
 
     #[test]
     fn tools_see_only_the_given_environment() {
-        let _serial = PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _serial = TEST_PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = crate::TestDir::new();
         let env = BTreeMap::from([
             ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
@@ -646,7 +645,7 @@ mod tests {
 
     #[test]
     fn finish_expected_daemon_handles_early_clean_exit_and_reports_failures() {
-        let _serial = PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _serial = TEST_PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = crate::TestDir::new();
         let env = BTreeMap::from([("PATH".into(), std::env::var_os("PATH").unwrap_or_default())]);
         let mut supervisor = Supervisor::new(&dir, env).unwrap();

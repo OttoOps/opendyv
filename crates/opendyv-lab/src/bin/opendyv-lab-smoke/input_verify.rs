@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Write as _};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -1789,6 +1790,85 @@ fn read_ydotool_calls(path: &Path, expected_socket: &str) -> Result<Vec<Vec<Stri
         .collect()
 }
 
+fn resolve_python3_path(path_env: &OsStr) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().context("cannot determine current directory for python3 lookup")?;
+    for dir in std::env::split_paths(path_env) {
+        let candidate = if dir.as_os_str().is_empty() { cwd.join("python3") } else { dir.join("python3") };
+        let abs = if candidate.is_absolute() { candidate } else { cwd.join(candidate) };
+        if let Ok(meta) = fs::metadata(&abs)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111 != 0)
+        {
+            return Ok(abs);
+        }
+    }
+    for fallback in ["/usr/bin/python3", "/bin/python3"] {
+        let path = PathBuf::from(fallback);
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111 != 0)
+        {
+            return Ok(path);
+        }
+    }
+    bail!("python3 executable not found in PATH or standard locations (/usr/bin/python3, /bin/python3)")
+}
+
+fn sh_single_quote_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 2);
+    out.push(b'\'');
+    for &b in raw {
+        if b == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
+/// Writes an executable `ydotool` stub into `bin_dir` backed by a Python script in `stub_dir`.
+///
+/// The wrapper uses `/bin/sh` with an absolute `python3` path and embeds `invocations_log` as the
+/// default log path so `opendyv_platform::ydotool`'s env-cleared `mousemove --help` probe still
+/// executes and records invocations (preserving `--dry-run` zero-invocation checks).
+fn write_ydotool_stub(bin_dir: &Path, stub_dir: &Path, invocations_log: &Path, path_env: &OsStr) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().context("cannot determine current directory for ydotool stub")?;
+    let abs_stub_dir = if stub_dir.is_absolute() { stub_dir.to_path_buf() } else { cwd.join(stub_dir) };
+    let abs_log = if invocations_log.is_absolute() { invocations_log.to_path_buf() } else { cwd.join(invocations_log) };
+    let python3 = resolve_python3_path(path_env)?;
+
+    fs::create_dir_all(bin_dir)?;
+    fs::create_dir_all(&abs_stub_dir)?;
+
+    let stub_py = abs_stub_dir.join("ydotool-stub.py");
+    let log_bytes = format!("{:?}", abs_log.as_os_str().as_bytes());
+    let python_script = format!(
+        r#"import json, os, sys
+args = sys.argv[1:]
+default_log_path = os.fsdecode(bytes({log_bytes}))
+log_path = os.environ.get("OPENDYV_YDOTOOL_LOG") or default_log_path
+with open(log_path, "a", encoding="utf-8") as f:
+    f.write(json.dumps({{"args": args, "socket": os.environ.get("YDOTOOL_SOCKET")}}) + "\n")
+if len(args) >= 2 and args[0] == "mousemove" and args[1] == "--help":
+    print("Usage: mousemove [--absolute] [--wheel] [-x X] [-y Y] [-- DX DY]")
+"#
+    );
+    fs::write(&stub_py, python_script)?;
+
+    let stub_path = bin_dir.join("ydotool");
+    let mut wrapper = Vec::new();
+    wrapper.extend_from_slice(b"#!/bin/sh\nexec ");
+    wrapper.extend_from_slice(&sh_single_quote_bytes(python3.as_os_str().as_bytes()));
+    wrapper.push(b' ');
+    wrapper.extend_from_slice(&sh_single_quote_bytes(stub_py.as_os_str().as_bytes()));
+    wrapper.extend_from_slice(b" \"$@\"\n");
+    fs::write(&stub_path, wrapper)?;
+    fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o755))?;
+    Ok(stub_path)
+}
+
 /// Verifies hardened `ydotool` 1.x fallback auto-detection (`AF_UNIX/SOCK_DGRAM` socket + `--help`
 /// probe), `--` CLI option termination, full command coverage (including explicit `release`),
 /// rejection of unsupported inputs with 0 CLI calls, LIFO Drop teardown, and `--dry-run`
@@ -1808,22 +1888,11 @@ pub fn verify_wayland_ydotool_fallback(
         .with_context(|| format!("cannot bind mock ydotoold SOCK_DGRAM socket {}", sock_path.display()))?;
 
     let bin_dir = supervisor.dir().join("fake-ydotool-bin");
-    fs::create_dir_all(&bin_dir)?;
     let invocations_log = supervisor.dir().join("ydotool-invocations.jsonl");
-    let stub_path = bin_dir.join("ydotool");
-    let stub_script = r#"#!/usr/bin/env python3
-import json, os, sys
-args = sys.argv[1:]
-log_path = os.environ["OPENDYV_YDOTOOL_LOG"]
-with open(log_path, "a", encoding="utf-8") as f:
-    f.write(json.dumps({"args": args, "socket": os.environ.get("YDOTOOL_SOCKET")}) + "\n")
-if len(args) >= 2 and args[0] == "mousemove" and args[1] == "--help":
-    print("Usage: mousemove [--absolute] [--wheel] [-x X] [-y Y] [-- DX DY]")
-"#;
-    fs::write(&stub_path, stub_script)?;
-    fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o755))?;
+    let existing_path_os = supervisor.env("PATH").unwrap_or_default();
+    write_ydotool_stub(&bin_dir, supervisor.dir(), &invocations_log, existing_path_os)?;
 
-    let existing_path = supervisor.env("PATH").unwrap_or_default().to_string_lossy().into_owned();
+    let existing_path = existing_path_os.to_string_lossy().into_owned();
     let test_path = format!("{}:{existing_path}", bin_dir.display());
     let sock_str = sock_path.to_string_lossy().into_owned();
     let log_str = invocations_log.to_string_lossy().into_owned();
@@ -2239,5 +2308,62 @@ mod tests {
         )
         .unwrap_err();
         assert!(click_err.to_string().contains("Button"), "unexpected error: {click_err:#}");
+    }
+
+    #[test]
+    fn ydotool_stub_works_and_logs_under_cleared_env() {
+        let _serial = crate::supervisor::TEST_PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = crate::TestDir::new();
+        let root = dir.join("ydo'stub dir");
+        let bin_dir = root.join("fake-ydotool-bin");
+        let invocations_log = root.join("ydotool-invocations.jsonl");
+        let sock_str = root.join("lab-ydotoold.sock").to_string_lossy().into_owned();
+        let path_env = std::env::var_os("PATH").unwrap_or_default();
+
+        let stub_path = write_ydotool_stub(&bin_dir, &root, &invocations_log, path_env.as_os_str()).unwrap();
+        assert!(!invocations_log.exists(), "creating stub must not create log");
+
+        // Mirror `opendyv_platform::ydotool::is_supported_ydotool_cli_at`'s env-cleared probe
+        // (no `PATH`, no `OPENDYV_YDOTOOL_LOG`, only `YDOTOOL_SOCKET` and `LC_ALL=C`).
+        let help_out = std::process::Command::new(&stub_path)
+            .args(["mousemove", "--help"])
+            .env_clear()
+            .env("YDOTOOL_SOCKET", &sock_str)
+            .env("LC_ALL", "C")
+            .output()
+            .expect("run ydotool stub with cleared env");
+        assert!(
+            help_out.status.success(),
+            "env-cleared help probe failed: status={:?} stdout={:?} stderr={:?}",
+            help_out.status,
+            String::from_utf8_lossy(&help_out.stdout),
+            String::from_utf8_lossy(&help_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&help_out.stdout);
+        assert!(stdout.contains("--absolute") && stdout.contains("--wheel"), "unexpected help output: {stdout:?}");
+
+        // Live command invocation with `OPENDYV_YDOTOOL_LOG` set also records cleanly.
+        let move_out = std::process::Command::new(&stub_path)
+            .args(["mousemove", "--absolute", "--", "320", "240"])
+            .env("YDOTOOL_SOCKET", &sock_str)
+            .env("OPENDYV_YDOTOOL_LOG", &invocations_log)
+            .output()
+            .expect("run ydotool stub for live move");
+        assert!(move_out.status.success());
+
+        let calls = read_ydotool_calls(&invocations_log, &sock_str).unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                vec!["mousemove".to_string(), "--help".to_string()],
+                vec![
+                    "mousemove".to_string(),
+                    "--absolute".to_string(),
+                    "--".to_string(),
+                    "320".to_string(),
+                    "240".to_string(),
+                ],
+            ]
+        );
     }
 }
