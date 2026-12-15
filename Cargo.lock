@@ -3230,6 +3230,7 @@ dependencies = [
  "opendyv-protocol",
  "opendyv-transceiver",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

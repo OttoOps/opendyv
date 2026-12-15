@@ -31,3 +31,4 @@ libc.workspace = true
 
 [dev-dependencies]
 opendyv-lab = { path = "../opendyv-lab" }
+tempfile.workspace = true

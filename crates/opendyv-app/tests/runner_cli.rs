@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use opendyv_lab::mock::{MockConfig, MockPeer, MockServer, PeerAction};
 use opendyv_protocol::{ClientEvent, CommandBody, CommandKind, CommandUpdate, CommandUpdateOp, parse_dsl_line};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
+#[cfg(target_os = "linux")]
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -293,20 +295,22 @@ async fn cli_run_exits_cleanly_on_stop_disconnect_and_quit_against_mock_peer() {
     }
 }
 
-#[tokio::test]
-async fn cli_run_no_audio_negotiates_headless_without_audio_track() {
-    let bin = env!("CARGO_BIN_EXE_opendyv");
-    let peer = MockPeer::new();
-    let server =
-        MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+fn empty_runtime_dir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("opendyv-audio-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().expect("create an isolated audio runtime directory")
+}
 
-    let empty_runtime = std::env::temp_dir().join(format!("opendyv-no-audio-rt-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&empty_runtime);
-
-    let mut cmd = tokio::process::Command::new(bin);
+fn headless_audio_command(server: &MockServer, runtime: &tempfile::TempDir) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_opendyv"));
     cmd.args([
         "run",
-        "--no-audio",
+        "--no-video",
         "--no-ice-servers",
         "--dry-run",
         "--telemetry-report",
@@ -315,8 +319,8 @@ async fn cli_run_no_audio_negotiates_headless_without_audio_track() {
     ])
     .env("OPENDYV_ACCESS_TOKEN", "synthetic-cli-token")
     .env("OPENDYV_ACCOUNT_ID", "acct-synthetic")
-    .env("XDG_RUNTIME_DIR", &empty_runtime)
-    .env("ALSA_CONFIG_PATH", empty_runtime.join("nonexistent-alsa.conf"))
+    .env("XDG_RUNTIME_DIR", runtime.path())
+    .env("ALSA_CONFIG_PATH", runtime.path().join("nonexistent-alsa.conf"))
     .env_remove("DISPLAY")
     .env_remove("WAYLAND_DISPLAY")
     .env_remove("WAYLAND_SOCKET")
@@ -325,12 +329,19 @@ async fn cli_run_no_audio_negotiates_headless_without_audio_track() {
     .env_remove("PIPEWIRE_RUNTIME_DIR")
     .env_remove("PULSE_SERVER")
     .env_remove("PULSE_RUNTIME_PATH")
-    .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .kill_on_drop(true);
+    cmd
+}
 
-    let child = cmd.spawn().unwrap();
+#[tokio::test]
+async fn cli_run_no_audio_negotiates_headless_without_audio_track() {
+    let peer = MockPeer::new();
+    let server =
+        MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+    let runtime = empty_runtime_dir();
+    let child = headless_audio_command(&server, &runtime).arg("--no-audio").stdin(Stdio::null()).spawn().unwrap();
     peer.wait_until(WAIT, |o| o.received.iter().any(|e| matches!(e, ClientEvent::TelemetryReport(_)))).await.unwrap();
 
     let seen = peer.observation();
@@ -345,8 +356,6 @@ async fn cli_run_no_audio_negotiates_headless_without_audio_track() {
         .await
         .expect("opendyv run --no-audio did not exit on Stop")
         .unwrap();
-    let _ = std::fs::remove_dir_all(&empty_runtime);
-
     assert!(output.status.success(), "opendyv run --no-audio exited with {:?}", output.status);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Audio disabled (--no-audio)"), "expected --no-audio log in stderr: {stderr}");
@@ -354,48 +363,18 @@ async fn cli_run_no_audio_negotiates_headless_without_audio_track() {
     assert!(!stderr.contains("Started audio playback output"), "must not open playback under --no-audio: {stderr}");
 
     peer.shutdown().await;
+    assert!(peer.observation().video.is_empty(), "the audio test must not send screen frames");
     server.shutdown().await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cli_run_degrades_gracefully_without_audio_devices_and_handles_audio_clear() {
-    let bin = env!("CARGO_BIN_EXE_opendyv");
     let peer = MockPeer::new();
     let server =
         MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
-
-    let empty_runtime = std::env::temp_dir().join(format!("opendyv-headless-audio-rt-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&empty_runtime);
-
-    let mut child = tokio::process::Command::new(bin)
-        .args([
-            "run",
-            "--no-video",
-            "--no-ice-servers",
-            "--dry-run",
-            "--telemetry-report",
-            "--signaling-url",
-            &server.signaling_url(),
-        ])
-        .env("OPENDYV_ACCESS_TOKEN", "synthetic-cli-token")
-        .env("OPENDYV_ACCOUNT_ID", "acct-synthetic")
-        .env("XDG_RUNTIME_DIR", &empty_runtime)
-        .env("ALSA_CONFIG_PATH", empty_runtime.join("nonexistent-alsa.conf"))
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("WAYLAND_SOCKET")
-        .env_remove("XDG_SESSION_TYPE")
-        .env_remove("PIPEWIRE_REMOTE")
-        .env_remove("PIPEWIRE_RUNTIME_DIR")
-        .env_remove("PULSE_SERVER")
-        .env_remove("PULSE_RUNTIME_PATH")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let runtime = empty_runtime_dir();
+    let mut child = headless_audio_command(&server, &runtime).stdin(Stdio::piped()).spawn().unwrap();
 
     let mut stdin = child.stdin.take().unwrap();
     let stderr_pipe = child.stderr.take().unwrap();
@@ -447,8 +426,6 @@ async fn cli_run_degrades_gracefully_without_audio_devices_and_handles_audio_cle
         .expect("opendyv run did not exit on /quit after headless audio degradation")
         .unwrap();
     let stderr = tokio::time::timeout(WAIT, stderr_task).await.unwrap().unwrap();
-    let _ = std::fs::remove_dir_all(&empty_runtime);
-
     assert!(status.success(), "opendyv run exited with {status:?}, stderr:\n{stderr}");
     assert!(
         stderr.contains("continuing without microphone input"),
@@ -460,5 +437,6 @@ async fn cli_run_degrades_gracefully_without_audio_devices_and_handles_audio_cle
     );
 
     peer.shutdown().await;
+    assert!(peer.observation().video.is_empty(), "the audio test must not send screen frames");
     server.shutdown().await;
 }
