@@ -967,7 +967,14 @@ pub(crate) mod x11 {
     pub(crate) fn connect_x11_with_deadline(
         deadline: Instant,
     ) -> Result<(RustConnection<DeadlineStream>, usize, SharedDeadline), PlatformError> {
-        let parsed = parse_display(None)
+        connect_x11_to(None, deadline)
+    }
+
+    fn connect_x11_to(
+        display: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(RustConnection<DeadlineStream>, usize, SharedDeadline), PlatformError> {
+        let parsed = parse_display(display)
             .map_err(|e| PlatformError::Capture(format!("failed to parse $DISPLAY for X11 discovery: {e}")))?;
         let screen = usize::from(parsed.screen);
 
@@ -998,6 +1005,11 @@ pub(crate) mod x11 {
 
     pub(super) fn list_x11_displays(deadline: Instant) -> Result<DisplayDiscovery, PlatformError> {
         let (conn, screen_num, _) = connect_x11_with_deadline(deadline)?;
+        list_x11_displays_on_connection(&conn, screen_num)
+    }
+
+    pub(crate) fn list_x11_displays_on(display: &str, deadline: Instant) -> Result<DisplayDiscovery, PlatformError> {
+        let (conn, screen_num, _) = connect_x11_to(Some(display), deadline)?;
         list_x11_displays_on_connection(&conn, screen_num)
     }
 

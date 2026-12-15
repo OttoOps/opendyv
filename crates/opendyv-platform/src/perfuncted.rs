@@ -1,9 +1,10 @@
 //! Linux input through the published Perfuncted CLI.
-use std::ffi::OsString;
+use std::ffi::{CStr, OsString};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use opendyv_protocol::{CommandBody, CommandKind};
 use serde::Deserialize;
@@ -12,7 +13,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::input::{CommandCancellation, wait_for_command_cancellation};
-use crate::{DisplayInfo, DisplayServer, PlatformError};
+use crate::{DisplayDiscovery, DisplayInfo, DisplayServer, PlatformError};
 
 mod script;
 use script::Script;
@@ -22,6 +23,9 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024;
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_SCROLL_CLICKS: u32 = 120;
+const X11_LAYOUT_TIMEOUT: Duration = Duration::from_secs(2);
+
+type X11Layout = Arc<dyn Fn(String) -> Result<DisplayDiscovery, PlatformError> + Send + Sync>;
 
 pub(crate) struct Perfuncted {
     executable: PathBuf,
@@ -30,6 +34,8 @@ pub(crate) struct Perfuncted {
     modern: OnceCell<bool>,
     selected_output: std::sync::OnceLock<Output>,
     script: Mutex<Option<Script>>,
+    x11_layout: X11Layout,
+    uinput: &'static CStr,
 }
 
 enum Target {
@@ -84,6 +90,10 @@ impl Perfuncted {
             modern: OnceCell::new(),
             selected_output: std::sync::OnceLock::new(),
             script: Mutex::new(None),
+            x11_layout: Arc::new(|display| {
+                crate::display::x11::list_x11_displays_on(&display, Instant::now() + X11_LAYOUT_TIMEOUT)
+            }),
+            uinput: c"/dev/uinput",
         })
     }
 
@@ -94,7 +104,7 @@ impl Perfuncted {
         // The published CLI can fall back to system-wide uinput if the
         // selected display disappears. This integration is display-scoped.
         // SAFETY: access checks a fixed, NUL-terminated path.
-        if unsafe { libc::faccessat(libc::AT_FDCWD, c"/dev/uinput".as_ptr(), libc::W_OK, libc::AT_EACCESS) } == 0 {
+        if unsafe { libc::faccessat(libc::AT_FDCWD, self.uinput.as_ptr(), libc::W_OK, libc::AT_EACCESS) } == 0 {
             return Err(input_error("Perfuncted requires a session without writable /dev/uinput"));
         }
         let mut process = Command::new(&self.executable);
@@ -283,13 +293,19 @@ impl Perfuncted {
                 call.coordinates("--dx", "--dy", dx, dy);
                 self.run(call, false, cancellation).await?;
             } else {
+                self.verify_x11_output(display, cancellation).await?;
                 self.move_relative(display, cmd, cancellation).await?;
             }
         } else {
             let invocations = plan(display, cmd, modern)?;
+            let pointer =
+                matches!(cmd.kind, CommandKind::Move | CommandKind::Click | CommandKind::Drag | CommandKind::Scroll);
             let uses_current_pointer = matches!(cmd.kind, CommandKind::Scroll)
                 || (cmd.kind == CommandKind::Click && cmd.x.is_none() && cmd.y.is_none());
             for invocation in invocations {
+                if !wayland && pointer {
+                    self.verify_x11_output(display, cancellation).await?;
+                }
                 if !wayland && uses_current_pointer {
                     let scoped = self.scoped_display(display, "x11", cancellation).await?;
                     let cursor = self.run(Invocation::new(&["cursor", "--json"]), true, cancellation).await?;
@@ -354,6 +370,27 @@ impl Perfuncted {
         display.width = output.geometry.w;
         display.height = output.geometry.h;
         Ok(display)
+    }
+
+    async fn verify_x11_output(
+        &self,
+        selected: &DisplayInfo,
+        cancellation: CommandCancellation<'_>,
+    ) -> Result<(), PlatformError> {
+        let Target::X11(display) = &self.target else {
+            return Err(input_error("X11 output verification requires an X11 session"));
+        };
+        let display = display.to_str().ok_or_else(|| input_error("X11 DISPLAY is not valid UTF-8"))?.to_owned();
+        let layout = Arc::clone(&self.x11_layout);
+        let query = tokio::task::spawn_blocking(move || layout(display));
+        let discovery = tokio::select! {
+            biased;
+            _ = wait_for_command_cancellation(cancellation) => return Err(input_error("pf command cancelled")),
+            result = query => result.map_err(|_| input_error("X11 output check did not complete"))?,
+        };
+        let discovery =
+            discovery.map_err(|err| input_error(format!("could not verify the selected X11 output: {err}")))?;
+        live_x11_output(&discovery, selected)
     }
 
     async fn move_relative(
@@ -482,6 +519,22 @@ fn scoped_output(reply: &[u8], selected: &DisplayInfo, backend: &str) -> Result<
         return Err(input_error("pf output does not match the selected OpenDyv display"));
     }
     Ok(output)
+}
+
+fn live_x11_output(layout: &DisplayDiscovery, selected: &DisplayInfo) -> Result<(), PlatformError> {
+    if !layout.geometry_authoritative {
+        return Err(input_error("the current X11 output layout is not authoritative for pointer input"));
+    }
+    let mut matches = layout.displays.iter().filter(|live| live.id == selected.id && live.name == selected.name);
+    let (Some(live), None) = (matches.next(), matches.next()) else {
+        return Err(input_error("the selected X11 output is no longer present"));
+    };
+    if (live.x, live.y, live.width, live.height) != (selected.x, selected.y, selected.width, selected.height)
+        || live.scale_factor != selected.scale_factor
+    {
+        return Err(input_error("the selected X11 output moved or changed since the session started"));
+    }
+    Ok(())
 }
 
 async fn exchange(child: &mut Child, text: Option<&str>) -> Result<Vec<u8>, PlatformError> {
@@ -774,7 +827,6 @@ mod tests {
     use super::*;
     use crate::{DesktopCommandExecutor, ExecutorConfig, InputBackendKind, OverlayState, detect_display_server};
     use opendyv_protocol::CommandPoint;
-    use std::sync::Arc;
 
     fn display() -> DisplayInfo {
         DisplayInfo {
@@ -898,6 +950,159 @@ mod tests {
         for kind in [CommandKind::Hold, CommandKind::Release] {
             assert!(plan(&display(), &CommandBody::empty(kind), false).is_err());
         }
+    }
+
+    fn monitor(id: u32, name: &str, x: i32, width: u32, height: u32) -> DisplayInfo {
+        DisplayInfo { id, name: name.into(), x, y: 0, width, height, scale_factor: 1.0, is_primary: x == 0 }
+    }
+
+    fn layout(displays: Vec<DisplayInfo>) -> DisplayDiscovery {
+        DisplayDiscovery {
+            physical_sizes: displays.iter().map(|d| (d.id, (d.width, d.height))).collect(),
+            displays,
+            coordinate_space: crate::DisplayCoordinateSpace::Physical,
+            geometry_authoritative: true,
+        }
+    }
+
+    fn dual_head() -> DisplayDiscovery {
+        layout(vec![monitor(10, "DP-1", 0, 800, 600), monitor(11, "HDMI-1", 800, 1024, 768)])
+    }
+
+    struct FakePf {
+        dir: PathBuf,
+        layout: Arc<std::sync::Mutex<DisplayDiscovery>>,
+        backend: Perfuncted,
+    }
+
+    impl FakePf {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("opendyv-pf-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let cursor = r#"{"x":%s,"y":%s,"coordinateSpace":{"kind":"x11-root-pixels","scaleX":1,"scaleY":1},"provider":"x11-root"}"#;
+            let outputs = serde_json::json!([
+                {"available": true, "backend": "x11", "name": "DP-1",
+                 "geometry": {"x": 0, "y": 0, "w": 800, "h": 600}, "resolution_w": 800, "resolution_h": 600,
+                 "scale": 1, "scale_numerator": 1, "scale_denominator": 1},
+                {"available": true, "backend": "x11", "name": "HDMI-1",
+                 "geometry": {"x": 800, "y": 0, "w": 1024, "h": 768}, "resolution_w": 1024, "resolution_h": 768,
+                 "scale": 1, "scale_numerator": 1, "scale_denominator": 1},
+            ]);
+            let script = format!(
+                "#!/bin/sh\nset -eu\ncd '{dir}'\ncase \"$1\" in\n\
+                 version) echo 'pf 2.3.1'; exit 0 ;;\n\
+                 cursor) read -r x y < pos; printf '{cursor}\\n' \"$x\" \"$y\"; exit 0 ;;\n\
+                 output) echo '{outputs}'; exit 0 ;;\n\
+                 esac\nprintf '%s\\n' \"$*\" >> input\n\
+                 if [ \"$1\" = move ]; then echo \"$3 $5\" > pos; fi\n",
+                dir = dir.display(),
+            );
+            let staged = dir.join("pf.tmp");
+            std::fs::write(&staged, script).unwrap();
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let executable = dir.join("pf");
+            std::fs::rename(&staged, &executable).unwrap();
+            std::fs::write(dir.join("pos"), "810 10\n").unwrap();
+            let layout = Arc::new(std::sync::Mutex::new(dual_head()));
+            let live = Arc::clone(&layout);
+            let backend = Perfuncted {
+                executable_id: FileIdentity::read(&executable).unwrap(),
+                executable,
+                target: Target::X11(":fake".into()),
+                modern: OnceCell::new(),
+                selected_output: std::sync::OnceLock::new(),
+                script: Mutex::new(None),
+                x11_layout: Arc::new(move |display| {
+                    assert_eq!(display, ":fake");
+                    Ok(live.lock().unwrap().clone())
+                }),
+                uinput: c"/nonexistent/opendyv-test-uinput",
+            };
+            Self { dir, layout, backend }
+        }
+
+        fn input(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("input")).unwrap_or_default().lines().map(str::to_owned).collect()
+        }
+
+        async fn run(&self, selected: &DisplayInfo, json: &str) -> Result<Option<String>, PlatformError> {
+            self.backend.execute(selected, &serde_json::from_str(json).unwrap(), None).await
+        }
+    }
+
+    impl Drop for FakePf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const POINTER_GESTURES: [&str; 4] = [
+        r#"{"type":"move","x":5,"y":5}"#,
+        r#"{"type":"move","x":5,"y":5,"relative":true}"#,
+        r#"{"type":"click","x":10,"y":20,"button":"right"}"#,
+        r#"{"type":"drag","from":{"x":10,"y":10},"to":{"x":20,"y":30}}"#,
+    ];
+
+    #[tokio::test]
+    async fn x11_gestures_keep_targeting_an_unchanged_secondary_output() {
+        let pf = FakePf::new("unchanged");
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        for json in POINTER_GESTURES {
+            pf.run(&selected, json).await.unwrap_or_else(|err| panic!("{json}: {err}"));
+        }
+        assert_eq!(
+            pf.input(),
+            [
+                "move --x 805 --y 5",
+                "move --x 810 --y 10",
+                "click --button 3 --repeat 1 --x 810 --y 20",
+                "drag --x1 810 --y1 10 --x2 820 --y2 30",
+            ]
+        );
+        for json in [r#"{"type":"click"}"#, r#"{"type":"scroll","dy":1}"#] {
+            assert!(pf.run(&selected, json).await.is_err(), "{json} used an unscoped pointer");
+        }
+        assert_eq!(pf.input().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn x11_gestures_reject_a_moved_missing_or_replaced_output() {
+        let pf = FakePf::new("changed");
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let unverifiable = DisplayDiscovery { geometry_authoritative: false, ..dual_head() };
+        let renamed = layout(vec![monitor(10, "DP-1", 0, 800, 600), monitor(11, "HDMI-2", 800, 1024, 768)]);
+        let scaled = layout(vec![
+            monitor(10, "DP-1", 0, 800, 600),
+            DisplayInfo { scale_factor: 2.0, ..monitor(11, "HDMI-1", 800, 1024, 768) },
+        ]);
+        let changes = [
+            ("moved", layout(vec![monitor(10, "DP-1", 0, 800, 600), monitor(11, "HDMI-1", 1920, 1024, 768)]), "moved"),
+            (
+                "resized",
+                layout(vec![monitor(10, "DP-1", 0, 800, 600), monitor(11, "HDMI-1", 800, 1280, 1024)]),
+                "moved",
+            ),
+            ("missing", layout(vec![monitor(10, "DP-1", 0, 800, 600)]), "no longer present"),
+            (
+                "replaced",
+                layout(vec![monitor(10, "DP-1", 0, 800, 600), monitor(12, "DP-2", 800, 1024, 768)]),
+                "no longer present",
+            ),
+            ("renamed", renamed, "no longer present"),
+            ("rescaled", scaled, "moved"),
+            ("unverifiable", unverifiable, "not authoritative"),
+        ];
+        for (change, live, reason) in changes {
+            *pf.layout.lock().unwrap() = live;
+            for json in POINTER_GESTURES {
+                let Err(err) = pf.run(&selected, json).await else {
+                    panic!("{json} reached a {change} output");
+                };
+                assert!(err.to_string().contains(reason), "{change} {json}: {err}");
+            }
+        }
+        assert!(pf.input().is_empty(), "{:?}", pf.input());
     }
 
     #[tokio::test]

@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use opendyv_lab::mock::{MockConfig, MockPeer, MockServer, PeerAction};
-use opendyv_platform::{DesktopCommandExecutor, DisplayInfo, ExecutorConfig, InputBackendKind, OverlayState};
+use opendyv_platform::{
+    DesktopCommandExecutor, DisplayInfo, ExecutorConfig, InputBackendKind, OverlayState, list_displays_detailed,
+};
 use opendyv_protocol::{ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, parse_dsl_line};
 
 struct Desktop {
@@ -355,25 +357,22 @@ async fn check_results(peer: &MockPeer, index: usize, seq: u64, expected: &[(&st
 }
 
 fn executor(dry_run: bool, wayland: bool) -> DesktopCommandExecutor {
-    executor_with_extent(dry_run, if wayland { (0, 0) } else { (960, 720) })
+    executor_on(dry_run, if wayland { wayland_fixture() } else { x11_output() })
 }
 
-fn executor_with_extent(dry_run: bool, (width, height): (u32, u32)) -> DesktopCommandExecutor {
+fn wayland_fixture() -> DisplayInfo {
+    DisplayInfo { id: 1, name: "fixture".into(), x: 0, y: 0, width: 0, height: 0, scale_factor: 1.0, is_primary: true }
+}
+
+fn x11_output() -> DisplayInfo {
+    let output = list_displays_detailed().unwrap().primary_for_input().unwrap();
+    assert_eq!((output.x, output.y, output.width, output.height), (0, 0, 960, 720));
+    output
+}
+
+fn executor_on(dry_run: bool, display: DisplayInfo) -> DesktopCommandExecutor {
     DesktopCommandExecutor::new(
-        ExecutorConfig {
-            dry_run,
-            display: DisplayInfo {
-                id: 1,
-                name: "fixture".into(),
-                x: 0,
-                y: 0,
-                width,
-                height,
-                scale_factor: 1.0,
-                is_primary: true,
-            },
-            force_backend: Some(InputBackendKind::LinuxPerfuncted),
-        },
+        ExecutorConfig { dry_run, display, force_backend: Some(InputBackendKind::LinuxPerfuncted) },
         Arc::new(OverlayState::new()),
     )
     .unwrap()
@@ -561,9 +560,44 @@ async fn native_child() {
         let start = offset();
         // The pointer is beyond this selected capture rectangle. A scroll
         // must not reach even the focused event window in that situation.
-        let restricted = executor_with_extent(false, (300, 300));
+        let restricted = executor_on(false, DisplayInfo { width: 300, height: 300, ..x11_output() });
         let result = restricted.execute("wrong-output-scroll", &scroll).await;
-        assert!(!result.ok && result.error.unwrap().contains("selected OpenDyv display"));
+        assert!(!result.ok && result.error.unwrap().contains("selected X11 output moved"));
+        check_events(&path, start, &[]);
+
+        let live_output = x11_output();
+        let stale = [
+            ("moved", DisplayInfo { x: 40, ..live_output.clone() }, "moved"),
+            (
+                "missing",
+                DisplayInfo { id: live_output.id.wrapping_add(1), name: "missing".into(), ..live_output.clone() },
+                "no longer present",
+            ),
+            (
+                "replaced",
+                DisplayInfo { id: live_output.id.wrapping_add(1), ..live_output.clone() },
+                "no longer present",
+            ),
+        ];
+        let gestures = [
+            "move 200,200",
+            r#"{"type":"move","x":-20,"y":30,"relative":true}"#,
+            r#"{"type":"click","x":300,"y":300}"#,
+            r#"{"type":"drag","from":{"x":290,"y":300},"to":{"x":320,"y":340}}"#,
+        ];
+        let start = offset();
+        for (change, selected, reason) in stale {
+            let stale_executor = executor_on(false, selected);
+            for gesture in gestures {
+                let cmd = match gesture.strip_prefix('{') {
+                    Some(_) => serde_json::from_str(gesture).unwrap(),
+                    None => parse_dsl_line(gesture).unwrap(),
+                };
+                let result = stale_executor.execute("stale-output", &cmd).await;
+                let error = result.error.unwrap_or_default();
+                assert!(!result.ok && error.contains(reason), "{change} {gesture}: {error}");
+            }
+        }
         check_events(&path, start, &[]);
     }
     let start = offset();
