@@ -3,6 +3,9 @@ set -euo pipefail
 
 binary=$(realpath "${BIN:?}")
 version=${VERSION:?}
+native_version=${version%%+*}
+native_version=${native_version/-/\~}
+native_version=${native_version//-/.}
 mkdir -p dist
 dist=$(realpath dist)
 work=$(mktemp -d)
@@ -24,7 +27,7 @@ CONTROL
 depends=$(dpkg-shlibdeps -O root/usr/bin/opendyv)
 cat > root/DEBIAN/control <<CONTROL
 Package: opendyv
-Version: $version-1
+Version: $native_version-1
 Architecture: amd64
 Maintainer: OttoOps <OttoOps@users.noreply.github.com>
 Homepage: https://github.com/OttoOps/opendyv
@@ -41,7 +44,7 @@ cat > opendyv.spec <<SPEC
 %global __os_install_post %{nil}
 %global _build_id_links none
 Name: opendyv
-Version: $version
+Version: $native_version
 Release: 1
 Summary: Native desktop client for OpenAI Skydive
 License: Apache-2.0
@@ -61,7 +64,7 @@ cp -a "$work/root/usr" "%{buildroot}/"
 SPEC
 rpmbuild --define "_topdir $work" -bb opendyv.spec
 rpm="$dist/opendyv-$version-1.x86_64.rpm"
-cp "RPMS/x86_64/${rpm##*/}" "$rpm"
+cp "RPMS/x86_64/opendyv-$native_version-1.x86_64.rpm" "$rpm"
 mkdir rpm-check
 cd rpm-check
 rpm2cpio "$rpm" | cpio -id

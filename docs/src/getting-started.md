@@ -4,7 +4,8 @@
 
 On Linux x86_64, download `SHA256SUMS` and **one** asset from the
 [latest release](https://github.com/OttoOps/opendyv/releases/latest) into
-an empty directory. Choose `.deb` for Debian or Ubuntu, `.rpm` for Fedora,
+an empty directory. Choose `.deb` for Debian 13+ or Ubuntu 24.04+,
+`.rpm` for Fedora with `libxdo.so.3`,
 or the Linux `.tar.gz` archive for a manual install. Older releases only
 provide the archive. On Windows and macOS, [build from source](#build-from-source)
 while release builds are [paused](https://github.com/OttoOps/opendyv/issues/15).
@@ -23,8 +24,12 @@ from your configured repositories.
 
 | Distribution | Command |
 |---|---|
-| Debian or Ubuntu | `sudo apt install ./opendyv_*_amd64.deb` |
-| Fedora | `sudo dnf install ./opendyv-*.x86_64.rpm` |
+| Debian 13+ or Ubuntu 24.04+ | `sudo apt install ./opendyv_*_amd64.deb` |
+| Fedora with `libxdo.so.3` | `sudo dnf install ./opendyv-*.x86_64.rpm` |
+
+On older Debian or Ubuntu releases, or if your repositories lack
+`libxdo.so.3`, [build from source](#build-from-source).
+The archive uses the same binary and requires the same libraries.
 
 ### Manual install
 
@@ -35,6 +40,17 @@ needs `libxdo.so.3` before `opendyv doctor` can run. On Debian 13 or Ubuntu
 ```sh
 sudo apt install libxdo3 libxkbcommon0 libdbus-1-3 libstdc++6 libgcc-s1 \
   libpipewire-0.3-0t64 libasound2t64 libc6
+```
+
+On Fedora, query the exact library version and install the runtime
+dependencies. If DNF cannot find a provider for `libxdo.so.3`, [build from
+source](#build-from-source). A package providing only `libxdo.so.4` cannot
+load this binary.
+
+```sh
+dnf provides '*/libxdo.so.3'
+sudo dnf install 'libxdo.so.3()(64bit)' libxkbcommon dbus-libs libstdc++ \
+  libgcc pipewire-libs alsa-lib glibc
 ```
 
 Check `ldd --version` for your glibc version. The v0.13.0 archive requires

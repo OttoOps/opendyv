@@ -28,8 +28,12 @@ then run the matching command in the download directory.
 
 | Distribution | Install |
 |---|---|
-| Debian or Ubuntu | `sudo apt install ./opendyv_*_amd64.deb` |
-| Fedora | `sudo dnf install ./opendyv-*.x86_64.rpm` |
+| Debian 13+ or Ubuntu 24.04+ | `sudo apt install ./opendyv_*_amd64.deb` |
+| Fedora with `libxdo.so.3` | `sudo dnf install ./opendyv-*.x86_64.rpm` |
+
+On older Debian or Ubuntu releases, or if your repositories lack
+`libxdo.so.3`, [build from source](https://ottoops.com/opendyv/getting-started.html#build-from-source).
+The archive uses the same binary and requires the same libraries.
 
 For a `.tar.gz` archive, [install the runtime libraries](https://ottoops.com/opendyv/getting-started.html#manual-install)
 first. Even on Wayland, the binary needs `libxdo.so.3` to start. Extract the
