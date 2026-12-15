@@ -56,16 +56,17 @@ opendyv does with your token, screen and input is in the
 
 ## Roadmap
 
-The plan, in order. Epic [#15](https://github.com/OttoOps/opendyv/issues/15)
-tracks the detail.
+[Epic #15](https://github.com/OttoOps/opendyv/issues/15) tracks Linux bring-up.
+Implemented features are available on `main`.
+[Issue #24](https://github.com/OttoOps/opendyv/issues/24) tracks the remaining checks.
 
 | # | Step | Status |
 |:-:|---|:-:|
 | 1 | Offline test lab: a mock Skydive server and isolated X11 and Wayland desktops | Done |
-| 2 | Live sessions on Linux: screen streaming, input and sign-in on X11 and Wayland | In progress |
-| 3 | Audio in sessions | In progress |
-| 4 | A launcher that runs sessions and draws Skydive's annotations | In progress |
-| 5 | Verified end to end on Linux, in CI and on real desktops | Not started |
+| 2 | Live sessions on Linux: screen streaming, input and sign-in on X11 and Wayland | Implemented, hardening underway |
+| 3 | Audio in sessions | Implemented |
+| 4 | A launcher that runs sessions and draws Skydive's annotations | Implemented |
+| 5 | End-to-end verification on Linux in CI and on real desktops | In progress |
 | 6 | Windows and macOS builds and releases | Paused during Linux bring-up |
 
 ## Contributing
