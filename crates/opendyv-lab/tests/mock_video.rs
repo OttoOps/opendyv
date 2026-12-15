@@ -1,3 +1,4 @@
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,6 +10,8 @@ use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession};
 use openh264::OpenH264API;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, FrameType};
 use openh264::formats::YUVBuffer;
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::process::{ChildStdout, Command};
 
 const WAIT: Duration = Duration::from_secs(15);
 const WIDTH: usize = 320;
@@ -145,4 +148,61 @@ async fn each_connection_reports_its_own_video() {
     second.close().await.unwrap();
     peer.shutdown().await;
     server.shutdown().await;
+}
+
+async fn wait_for_line(lines: &mut Lines<BufReader<ChildStdout>>, matches: impl Fn(&str) -> bool) -> String {
+    let mut seen = Vec::new();
+    let found = tokio::time::timeout(WAIT, async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if matches(&line) {
+                return Some(line);
+            }
+            seen.push(line);
+        }
+        None
+    })
+    .await;
+    match found {
+        Ok(Some(line)) => line,
+        Ok(None) => panic!("opendyv-mock exited first; it printed {seen:#?}"),
+        Err(_) => panic!("timed out; opendyv-mock printed {seen:#?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_standalone_mock_serves_the_real_peer_on_loopback() {
+    let frames = synthetic_frames();
+    let mut mock = Command::new(env!("CARGO_BIN_EXE_opendyv-mock"))
+        .arg("--peer")
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(mock.stdout.take().unwrap()).lines();
+    let signaling = wait_for_line(&mut lines, |line| line.starts_with("signaling:")).await;
+    let signaling_url = signaling.trim_start_matches("signaling:").trim().to_string();
+    assert!(signaling_url.starts_with("http://127.0.0.1:"), "{signaling_url}");
+
+    let session = SkydiveSession::connect(&creds(), session_config(signaling_url)).await.unwrap();
+    session.send_text("synthetic prompt").await.unwrap();
+    for frame in &frames {
+        session.push_video_frame(frame.annex_b.clone(), FRAME_DURATION).await.unwrap();
+        tokio::time::sleep(FRAME_DURATION).await;
+    }
+
+    let decoded = format!("frames={FRAMES} keyframes=2 size={WIDTH}x{HEIGHT} errors=0");
+    wait_for_line(&mut lines, |line| line.starts_with("video: connection=0 track=screen") && line.ends_with(&decoded))
+        .await;
+    session.close().await.unwrap();
+
+    #[cfg(target_os = "linux")]
+    {
+        let pid = i32::try_from(mock.id().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        let summary = wait_for_line(&mut lines, |line| line.starts_with("peer: ")).await;
+        assert!(summary.contains("answered=1 channel_opened=true events=1"), "{summary}");
+        wait_for_line(&mut lines, |line| line == "opendyv-mock stopped").await;
+        let status = tokio::time::timeout(WAIT, mock.wait()).await.unwrap().unwrap();
+        assert!(status.success(), "{status}");
+    }
 }

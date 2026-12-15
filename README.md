@@ -18,7 +18,7 @@ Built by reverse-engineering the macOS-exclusive `Skydive.app` (`com.openai.sky.
 | `opendyv-transceiver` | Pure-Rust `webrtc-rs` peer connection (`video/H264` track `"screen"`, `audio/opus` 48 kHz stereo, pre-negotiated DataChannel `id=0` `label=""`) + HTTP SDP signaling client (`https://chatgpt.com/realtime/sd`) |
 | `opendyv-platform` | Cross-platform screen capture (`xcap`: PipeWire/XDG Portal & X11 on Linux, DXGI on Windows, CoreGraphics on macOS), OpenH264 Annex-B encoder, input injection (`enigo` + Linux Wayland `ydotool` auto-detection), audio device probe (`cpal`), and overlay state machine |
 | `opendyv-app` | `opendyv` CLI, interactive live session runner, diagnostics (`doctor`, `probe`, `auth`, `exec`), and cross-platform floating `egui` launcher (`gui`) |
-| `opendyv-lab` | Validation-lab target window (`opendyv-lab`): fills an X11 or Wayland display with a fixed color grid for pixel assertions and logs every pointer, scroll and keyboard event it receives as JSONL (`--log` or `$OPENDYV_LAB_LOG`); mock Skydive backend and signaling server on `127.0.0.1` (`opendyv-mock`), and the same server in-process for tests with scriptable HTTP faults and a loopback WebRTC peer that answers offers, sends scripted server events and records client events (`opendyv_lab::mock`) |
+| `opendyv-lab` | Validation-lab target window (`opendyv-lab`): fills an X11 or Wayland display with a fixed color grid for pixel assertions and logs every pointer, scroll and keyboard event it receives as JSONL (`--log` or `$OPENDYV_LAB_LOG`); mock Skydive backend and signaling server on `127.0.0.1` (`opendyv-mock`), and the same server in-process for tests with scriptable HTTP faults and a loopback WebRTC peer that answers offers, sends scripted server events, records client events and decodes the client's H.264 screen video (`opendyv_lab::mock`) |
 
 ## Quick Start
 
@@ -56,6 +56,7 @@ cargo run -- gui
   - **X11**: Uses XTest directly via `enigo`.
   - **Wayland**: Auto-detects `ydotool` (backed by `/dev/uinput`). Start `ydotoold` with access to `/dev/uinput` for synthetic pointer/keyboard events on compositors that restrict Wayland input protocols.
 - **Validation lab**: `lab/container x11` and `lab/container wayland` check capture and input against the `opendyv-lab` target in a private Xvfb or headless sway session. See [docs/validation-lab.md](docs/validation-lab.md).
+- **Mock Skydive server**: `cargo run -p opendyv-lab --bin opendyv-mock -- --peer` serves the mock backend and signaling endpoints on `127.0.0.1` with a real loopback WebRTC peer behind them, so a session runs end to end with no account and no external network. The peer sends `session.created`, records client events, and decodes the client's H.264 `"screen"` track with OpenH264. It prints the frame, keyframe and size counts as they change, and a summary on Ctrl-C. Point a client at the signaling URL it prints: `OPENDYV_ACCESS_TOKEN=synthetic cargo run -- run --signaling-url <URL> --no-ice-servers --dry-run`. Without `--peer`, the mock answers every offer with a canned SDP (`--answer-sdp <file>` replaces it) for signaling-only tests.
 
 ### Windows
 - Screen capture uses DXGI (`xcap`), input uses Win32 `SendInput` (`enigo`), audio uses WASAPI (`cpal`).
