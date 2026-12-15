@@ -13,7 +13,7 @@ use tracing::{error, info, warn};
 use opendyv_auth::{Credentials, resolve_credentials};
 use opendyv_platform::{
     DesktopCommandExecutor, DisplayInfo, EncodedVideoFrame, ExecutorConfig, H264ScreenCapturer, InputBackendKind,
-    OverlayState, PlatformError, list_displays_detailed, primary_display,
+    OverlayState, PlatformError, detect_display_server, detect_input_backend, list_displays_detailed, primary_display,
 };
 use opendyv_protocol::{
     ClientEvent, CloseReason, CommandBody, CommandExecutionResult, CommandKind, CommandUpdate, CommandUpdateOp,
@@ -91,6 +91,7 @@ impl SessionTransport for SkydiveSession {
 trait CommandRunner {
     fn execute(&self, command_id: &str, cmd: &CommandBody) -> impl Future<Output = CommandExecutionResult>;
     fn release_all(&self) -> impl Future<Output = Result<(), PlatformError>>;
+    fn shutdown(&self) -> impl Future<Output = Result<(), PlatformError>>;
 }
 
 impl CommandRunner for DesktopCommandExecutor {
@@ -100,6 +101,10 @@ impl CommandRunner for DesktopCommandExecutor {
 
     async fn release_all(&self) -> Result<(), PlatformError> {
         DesktopCommandExecutor::release_all(self).await
+    }
+
+    async fn shutdown(&self) -> Result<(), PlatformError> {
+        DesktopCommandExecutor::shutdown(self).await
     }
 }
 
@@ -246,7 +251,7 @@ where
 }
 
 struct PendingEvents {
-    queue: VecDeque<(ServerEvent, usize)>,
+    queue: VecDeque<(ServerEvent, bool, usize)>,
     bytes: usize,
 }
 
@@ -256,6 +261,10 @@ impl PendingEvents {
     }
 
     fn push(&mut self, ev: ServerEvent) -> bool {
+        self.push_with_skip(ev, false)
+    }
+
+    fn push_with_skip(&mut self, ev: ServerEvent, skip_commands: bool) -> bool {
         let size = serde_json::to_vec(&ev).map(|v| v.len()).unwrap_or(0);
         if self.queue.len() >= MAX_PENDING_EVENTS || self.bytes.saturating_add(size) > MAX_PENDING_EVENT_BYTES {
             warn!(
@@ -266,24 +275,105 @@ impl PendingEvents {
             return false;
         }
         self.bytes = self.bytes.saturating_add(size);
-        self.queue.push_back((ev, size));
+        self.queue.push_back((ev, skip_commands, size));
         true
     }
 
-    fn pop_front(&mut self) -> Option<ServerEvent> {
-        let (ev, size) = self.queue.pop_front()?;
+    fn mark_all_cancelled(&mut self) {
+        for (_, skip_commands, _) in &mut self.queue {
+            *skip_commands = true;
+        }
+    }
+
+    fn drain_cancelled_command_results(&mut self) -> Vec<(Option<u64>, Vec<CommandExecutionResult>)> {
+        let mut drained = Vec::new();
+        let mut kept = VecDeque::new();
+        let mut kept_bytes = 0usize;
+        while let Some((ev, skip_commands, size)) = self.queue.pop_front() {
+            match ev {
+                ServerEvent::ComputerCommands { batch_seq, updates } => {
+                    let skipped: Vec<CommandExecutionResult> = updates
+                        .into_iter()
+                        .filter(|u| u.op == CommandUpdateOp::Ready && u.command.is_some())
+                        .map(|u| skipped_command(u.id, "input batch cancelled"))
+                        .collect();
+                    if !skipped.is_empty() {
+                        drained.push((batch_seq, skipped));
+                    }
+                }
+                other => {
+                    kept_bytes = kept_bytes.saturating_add(size);
+                    kept.push_back((other, skip_commands, size));
+                }
+            }
+        }
+        self.queue = kept;
+        self.bytes = kept_bytes;
+        drained
+    }
+
+    fn pop_front(&mut self) -> Option<(ServerEvent, bool)> {
+        let (ev, skip_commands, size) = self.queue.pop_front()?;
         self.bytes = self.bytes.saturating_sub(size);
-        Some(ev)
+        Some((ev, skip_commands))
     }
 
     fn drain_all(&mut self) -> impl Iterator<Item = ServerEvent> + '_ {
         self.bytes = 0;
-        self.queue.drain(..).map(|(ev, _)| ev)
+        self.queue.drain(..).map(|(ev, _, _)| ev)
     }
 }
 
 fn has_executable_command(updates: &[opendyv_protocol::CommandUpdate]) -> bool {
     updates.iter().any(|u| u.op == CommandUpdateOp::Ready && u.command.is_some())
+}
+
+/// Splits a batch's `CommandExecutionResult` list into chunks guaranteed to fit within
+/// `opendyv_protocol::MAX_EVENT_BYTES` so large cancelled/terminal batches never fail `EventTooLarge`.
+fn chunk_command_results(
+    batch_seq: Option<u64>,
+    results: Vec<CommandExecutionResult>,
+) -> Vec<Vec<CommandExecutionResult>> {
+    if results.is_empty() {
+        return Vec::new();
+    }
+    if (ClientEvent::ComputerCommandResults { batch_seq, results: results.clone() }).to_wire_bytes().is_ok() {
+        return vec![results];
+    }
+    let envelope_bytes = ClientEvent::ComputerCommandResults { batch_seq, results: Vec::new() }
+        .to_wire_bytes()
+        .map(|b| b.len())
+        .unwrap_or(64);
+    let max_payload = opendyv_protocol::MAX_EVENT_BYTES.saturating_sub(envelope_bytes);
+
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+    for item in results {
+        let item_bytes = serde_json::to_vec(&item).map(|b| b.len()).unwrap_or(0);
+        let sep = usize::from(!current.is_empty());
+        if !current.is_empty() && current_bytes.saturating_add(sep).saturating_add(item_bytes) > max_payload {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(usize::from(!current.is_empty())).saturating_add(item_bytes);
+        current.push(item);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+async fn send_command_results_chunked<S: SessionTransport>(
+    session: &S,
+    batch_seq: Option<u64>,
+    results: Vec<CommandExecutionResult>,
+) -> Result<()> {
+    for chunk in chunk_command_results(batch_seq, results) {
+        session.send_command_results(batch_seq, chunk).await?;
+    }
+    Ok(())
 }
 
 async fn handle_stdin_line<S: SessionTransport>(session: &S, overlay: &OverlayState, line: String) -> bool {
@@ -409,7 +499,7 @@ async fn run_event_loop_with_stop_and_output<S, E, F, O>(
             continue;
         }
 
-        let event = if let Some(ev) = pending_events.pop_front() {
+        let (event, skip_commands) = if let Some(ev) = pending_events.pop_front() {
             ev
         } else {
             tokio::select! {
@@ -441,7 +531,7 @@ async fn run_event_loop_with_stop_and_output<S, E, F, O>(
                     if *transport_closed.borrow() {
                         break DefaultLoopExit::TransportClosedWithEvent(Box::new(event));
                     }
-                    event
+                    (event, false)
                 }
                 Some(frame) = frame_rx.recv() => {
                     if let Err(err) = session.push_video_frame(frame).await {
@@ -461,8 +551,16 @@ async fn run_event_loop_with_stop_and_output<S, E, F, O>(
             }
             ServerEvent::ComputerCommands { batch_seq, updates } => {
                 let mut results = Vec::new();
+                let mut extra_results: Vec<(Option<u64>, Vec<CommandExecutionResult>)> = Vec::new();
                 let mut exit_reason: Option<DefaultLoopExit> = None;
                 let mut skip_send_results = false;
+                let mut batch_cancelled = skip_commands || updates.iter().any(|u| u.op == CommandUpdateOp::Cancelled);
+                if batch_cancelled {
+                    pending_events.mark_all_cancelled();
+                    if let Err(err) = executor.release_all().await {
+                        warn!("Failed to release held inputs on cancelled command batch: {err}");
+                    }
+                }
 
                 for u in updates {
                     if *transport_closed.borrow() {
@@ -474,118 +572,182 @@ async fn run_event_loop_with_stop_and_output<S, E, F, O>(
                         && let Some(cmd) = u.command
                     {
                         let is_terminal = matches!(cmd.kind, CommandKind::Stop | CommandKind::Hangup);
-                        let exec_fut = executor.execute(&u.id, &cmd);
-                        tokio::pin!(exec_fut);
+                        if (batch_cancelled && !is_terminal) || exit_reason.is_some() {
+                            results.push(skipped_command(u.id, "input batch cancelled"));
+                            continue;
+                        }
+                        let res = {
+                            let exec_fut = executor.execute(&u.id, &cmd);
+                            tokio::pin!(exec_fut);
 
-                        let res = loop {
-                            tokio::select! {
-                                biased;
-                                _ = &mut shutdown => {
-                                    info!("Shutting down Skydive session during command execution");
-                                    exit_reason = Some(DefaultLoopExit::Shutdown);
-                                    skip_send_results = true;
-                                    break None;
-                                }
-                                _ = wait_for_closed(&mut transport_closed) => {
-                                    exit_reason = Some(DefaultLoopExit::TransportClosed);
-                                    skip_send_results = true;
-                                    break None;
-                                }
-                                maybe_line = stdin_rx.recv(), if stdin_open => {
-                                    match maybe_line {
-                                        Some(line) if line == "/quit" || line == "/exit" => {
-                                            info!("Exiting Skydive session on {line} during command execution");
-                                            exit_reason = Some(DefaultLoopExit::Quit);
-                                            skip_send_results = true;
-                                            break None;
-                                        }
-                                        Some(line) => {
-                                            if pending_stdin.len() < MAX_PENDING_STDIN {
-                                                pending_stdin.push_back(line);
-                                            } else {
-                                                warn!("Dropping deferred stdin line while command batch is busy");
-                                            }
-                                        }
-                                        None => {
-                                            stdin_open = false;
-                                        }
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    _ = &mut shutdown => {
+                                        info!("Shutting down Skydive session during command execution");
+                                        exit_reason = Some(DefaultLoopExit::Shutdown);
+                                        skip_send_results = true;
+                                        break None;
                                     }
-                                }
-                                next_ev = session.next_event() => {
-                                    match next_ev {
-                                        None => {
-                                            exit_reason = Some(DefaultLoopExit::StreamClosed);
-                                            skip_send_results = true;
-                                            break None;
-                                        }
-                                        Some(ev) if *transport_closed.borrow() => {
-                                            exit_reason = Some(DefaultLoopExit::TransportClosedWithEvent(Box::new(ev)));
-                                            skip_send_results = true;
-                                            break None;
-                                        }
-                                        Some(ev @ ServerEvent::SessionClosed { .. }) => {
-                                            exit_reason = Some(DefaultLoopExit::SessionClosed(Box::new(ev)));
-                                            skip_send_results = true;
-                                            break None;
-                                        }
-                                        Some(ev @ ServerEvent::Error { .. }) => {
-                                            if pending_diagnostics.len() < MAX_PENDING_DIAGNOSTICS {
-                                                pending_diagnostics.push_back(ev);
-                                            } else {
-                                                warn!(
-                                                    "Deferred diagnostic queue overflowed during active command; tearing down session"
-                                                );
-                                                exit_reason = Some(DefaultLoopExit::DeferredOverflowWithEvent(Box::new(ev)));
+                                    _ = wait_for_closed(&mut transport_closed) => {
+                                        exit_reason = Some(DefaultLoopExit::TransportClosed);
+                                        skip_send_results = true;
+                                        break None;
+                                    }
+                                    maybe_line = stdin_rx.recv(), if stdin_open => {
+                                        match maybe_line {
+                                            Some(line) if line == "/quit" || line == "/exit" => {
+                                                info!("Exiting Skydive session on {line} during command execution");
+                                                exit_reason = Some(DefaultLoopExit::Quit);
                                                 skip_send_results = true;
                                                 break None;
                                             }
+                                            Some(line) => {
+                                                if pending_stdin.len() < MAX_PENDING_STDIN {
+                                                    pending_stdin.push_back(line);
+                                                } else {
+                                                    warn!("Dropping deferred stdin line while command batch is busy");
+                                                }
+                                            }
+                                            None => {
+                                                stdin_open = false;
+                                            }
                                         }
-                                        Some(ServerEvent::ComputerCommands { updates, .. })
-                                            if updates.iter().any(|u| {
-                                                u.op == CommandUpdateOp::Ready
-                                                    && u.command.as_ref().is_some_and(|c| {
-                                                        matches!(c.kind, CommandKind::Stop | CommandKind::Hangup)
+                                    }
+                                    next_ev = session.next_event() => {
+                                        match next_ev {
+                                            None => {
+                                                exit_reason = Some(DefaultLoopExit::StreamClosed);
+                                                skip_send_results = true;
+                                                break None;
+                                            }
+                                            Some(ev) if *transport_closed.borrow() => {
+                                                exit_reason = Some(DefaultLoopExit::TransportClosedWithEvent(Box::new(ev)));
+                                                skip_send_results = true;
+                                                break None;
+                                            }
+                                            Some(ev @ ServerEvent::SessionClosed { .. }) => {
+                                                exit_reason = Some(DefaultLoopExit::SessionClosed(Box::new(ev)));
+                                                skip_send_results = true;
+                                                break None;
+                                            }
+                                            Some(ev @ ServerEvent::Error { .. }) => {
+                                                if pending_diagnostics.len() < MAX_PENDING_DIAGNOSTICS {
+                                                    pending_diagnostics.push_back(ev);
+                                                } else {
+                                                    warn!(
+                                                        "Deferred diagnostic queue overflowed during active command; tearing down session"
+                                                    );
+                                                    exit_reason = Some(DefaultLoopExit::DeferredOverflowWithEvent(Box::new(ev)));
+                                                    skip_send_results = true;
+                                                    break None;
+                                                }
+                                            }
+                                            Some(ServerEvent::ComputerCommands { batch_seq: term_seq, updates })
+                                                if updates.iter().any(|u| {
+                                                    u.op == CommandUpdateOp::Ready
+                                                        && u.command.as_ref().is_some_and(|c| {
+                                                            matches!(c.kind, CommandKind::Stop | CommandKind::Hangup)
+                                                        })
+                                                }) =>
+                                            {
+                                                info!("Exiting Skydive session on Stop/Hangup batch during active command");
+                                                exit_reason = Some(DefaultLoopExit::TerminalCommand);
+                                                batch_cancelled = true;
+                                                extra_results.extend(pending_events.drain_cancelled_command_results());
+                                                let term_results: Vec<CommandExecutionResult> = updates
+                                                    .into_iter()
+                                                    .filter_map(|tu| {
+                                                        if tu.op != CommandUpdateOp::Ready {
+                                                            return None;
+                                                        }
+                                                        let tcmd = tu.command?;
+                                                        if matches!(tcmd.kind, CommandKind::Stop | CommandKind::Hangup) {
+                                                            Some(CommandExecutionResult {
+                                                                command_id: tu.id,
+                                                                ok: true,
+                                                                error: None,
+                                                                output: None,
+                                                                timing: None,
+                                                            })
+                                                        } else {
+                                                            Some(skipped_command(tu.id, "input batch cancelled"))
+                                                        }
                                                     })
-                                            }) =>
-                                        {
-                                            info!("Exiting Skydive session on Stop/Hangup batch during active command");
-                                            exit_reason = Some(DefaultLoopExit::TerminalCommand);
-                                            skip_send_results = true;
-                                            break None;
-                                        }
-                                        Some(ServerEvent::ComputerCommands { batch_seq, updates }) => {
-                                            if !has_executable_command(&updates) {
-                                                // Streaming Begin/Delta/Cancelled-only updates carry no
-                                                // executable work; ignore them rather than filling the queue.
-                                                continue;
+                                                    .collect();
+                                                if !term_results.is_empty() {
+                                                    extra_results.push((term_seq, term_results));
+                                                }
+                                                break Some(skipped_command(u.id.clone(), "input batch cancelled"));
                                             }
-                                            let ready_updates = updates
-                                                .into_iter()
-                                                .filter(|u| u.op == CommandUpdateOp::Ready && u.command.is_some())
-                                                .collect();
-                                            let filtered = ServerEvent::ComputerCommands {
-                                                batch_seq,
-                                                updates: ready_updates,
-                                            };
-                                            if !pending_events.push(filtered) {
-                                                warn!(
-                                                    "Deferred command queue overflowed during active command; tearing down session"
-                                                );
-                                                exit_reason = Some(DefaultLoopExit::DeferredOverflow);
-                                                skip_send_results = true;
-                                                break None;
+                                            Some(ServerEvent::ComputerCommands { batch_seq, updates }) => {
+                                                let has_cancel =
+                                                    updates.iter().any(|u| u.op == CommandUpdateOp::Cancelled);
+                                                if has_cancel {
+                                                    info!("Cancelling active and deferred command batches on server Cancelled update");
+                                                    batch_cancelled = true;
+                                                    pending_events.mark_all_cancelled();
+                                                    if has_executable_command(&updates) {
+                                                        let ready_updates = updates
+                                                            .into_iter()
+                                                            .filter(|u| {
+                                                                u.op == CommandUpdateOp::Ready && u.command.is_some()
+                                                            })
+                                                            .collect();
+                                                        let filtered = ServerEvent::ComputerCommands {
+                                                            batch_seq,
+                                                            updates: ready_updates,
+                                                        };
+                                                        if !pending_events.push_with_skip(filtered, true) {
+                                                            warn!(
+                                                                "Deferred command queue overflowed during cancellation; tearing down session"
+                                                            );
+                                                            exit_reason = Some(DefaultLoopExit::DeferredOverflow);
+                                                            skip_send_results = true;
+                                                            break None;
+                                                        }
+                                                    }
+                                                    break Some(skipped_command(u.id.clone(), "input batch cancelled"));
+                                                }
+                                                if !has_executable_command(&updates) {
+                                                    // Streaming Begin/Delta-only updates carry no
+                                                    // executable work; ignore them rather than filling the queue.
+                                                    continue;
+                                                }
+                                                let ready_updates = updates
+                                                    .into_iter()
+                                                    .filter(|u| u.op == CommandUpdateOp::Ready && u.command.is_some())
+                                                    .collect();
+                                                let filtered = ServerEvent::ComputerCommands {
+                                                    batch_seq,
+                                                    updates: ready_updates,
+                                                };
+                                                if !pending_events.push(filtered) {
+                                                    warn!(
+                                                        "Deferred command queue overflowed during active command; tearing down session"
+                                                    );
+                                                    exit_reason = Some(DefaultLoopExit::DeferredOverflow);
+                                                    skip_send_results = true;
+                                                    break None;
+                                                }
                                             }
-                                        }
-                                        Some(other_ev) => {
-                                            pending_events.push(other_ev);
+                                            Some(other_ev) => {
+                                                pending_events.push(other_ev);
+                                            }
                                         }
                                     }
-                                }
-                                res = &mut exec_fut => {
-                                    break Some(res);
+                                    res = &mut exec_fut => {
+                                        break Some(res);
+                                    }
                                 }
                             }
                         };
+                        if batch_cancelled
+                            && exit_reason.is_none()
+                            && let Err(err) = executor.release_all().await
+                        {
+                            warn!("Failed to release held inputs after remote cancellation: {err}");
+                        }
 
                         let Some(res) = res else {
                             break;
@@ -599,11 +761,19 @@ async fn run_event_loop_with_stop_and_output<S, E, F, O>(
                         }
                     }
                 }
-                if !results.is_empty()
-                    && !skip_send_results
-                    && let Err(err) = session.send_command_results(batch_seq, results).await
-                {
-                    warn!("Failed to send command results: {err}");
+                if !skip_send_results {
+                    if !results.is_empty()
+                        && let Err(err) = send_command_results_chunked(session, batch_seq, results).await
+                    {
+                        warn!("Failed to send command results: {err}");
+                    }
+                    for (extra_seq, extra_res) in extra_results {
+                        if !extra_res.is_empty()
+                            && let Err(err) = send_command_results_chunked(session, extra_seq, extra_res).await
+                        {
+                            warn!("Failed to send cancelled batch results: {err}");
+                        }
+                    }
                 }
                 if let Some(reason) = exit_reason {
                     break reason;
@@ -624,7 +794,7 @@ async fn run_event_loop_with_stop_and_output<S, E, F, O>(
         }
     };
 
-    if let Err(err) = executor.release_all().await {
+    if let Err(err) = executor.shutdown().await {
         warn!("Failed to release held inputs during session teardown: {err}");
     }
     // Stop screen capture and close the session BEFORE draining teardown diagnostics so capture
@@ -703,6 +873,7 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
     let creds = resolve_credentials().await?;
     info!("Authenticated via {:?} (account_id={:?})", creds.source, creds.account_id);
 
+    let detected_backend = (!opts.dry_run).then(|| detect_input_backend(detect_display_server()));
     let primary = if opts.dry_run {
         primary_display().unwrap_or(DisplayInfo {
             id: 0,
@@ -715,11 +886,11 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
             is_primary: true,
         })
     } else {
-        list_displays_detailed()?.primary_for_input()?
+        list_displays_detailed()?.primary_for_input_backend(detected_backend.expect("checked non-dry-run"))?
     };
     let overlay = Arc::new(OverlayState::new());
     let executor = DesktopCommandExecutor::new(
-        ExecutorConfig { dry_run: opts.dry_run, display: primary.clone(), force_backend: None },
+        ExecutorConfig { dry_run: opts.dry_run, display: primary.clone(), force_backend: detected_backend },
         Arc::clone(&overlay),
     )?;
     let perfuncted = executor.backend() == InputBackendKind::LinuxPerfuncted;
@@ -1612,6 +1783,10 @@ mod tests {
             self.timeline.lock().unwrap().push("release_all");
             self.release_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+
+        async fn shutdown(&self) -> Result<(), PlatformError> {
+            self.release_all().await
         }
     }
 
@@ -4896,5 +5071,249 @@ mod tests {
         .expect("teardown drain must remain bounded even if transport_closed flips mid-drain");
         assert!(started.elapsed() < Duration::from_millis(200));
         assert_eq!(output.diagnostics, vec![RecordedDiagnostic::Error(Some("first".into()), Some("m".into()))]);
+    }
+
+    #[tokio::test]
+    async fn remote_cancelled_command_batch_releases_held_inputs_and_skips_remaining_commands() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(30),
+                updates: vec![
+                    ready_update("h1", parse_dsl_line("hold ctrl").unwrap()),
+                    ready_update("s1", parse_dsl_line("sleep 200").unwrap()),
+                    ready_update("c2", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        let producer_tx = ev_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = producer_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(31),
+                    updates: vec![CommandUpdate {
+                        id: "c1".into(),
+                        op: CommandUpdateOp::Cancelled,
+                        input_video_capture_ntp_ms: None,
+                        command: None,
+                        preview: None,
+                        append: None,
+                        field: None,
+                        command_type: None,
+                    }],
+                })
+                .await;
+            let _ = producer_tx
+                .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                .await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()),
+        )
+        .await
+        .expect("session should exit on SessionClosed");
+
+        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Hold, CommandKind::Sleep]);
+        assert!(runner.release_calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn remote_cancellation_cancels_deferred_batches_and_preserves_mixed_batch_results() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(40),
+                updates: vec![
+                    ready_update("s1", parse_dsl_line("sleep 200").unwrap()),
+                    ready_update("c1", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        let producer_tx = ev_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = producer_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(41),
+                    updates: vec![ready_update("deferred-move", parse_dsl_line("move 10,10").unwrap())],
+                })
+                .await;
+            let _ = producer_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(42),
+                    updates: vec![
+                        CommandUpdate {
+                            id: "deferred-move".into(),
+                            op: CommandUpdateOp::Cancelled,
+                            input_video_capture_ntp_ms: None,
+                            command: None,
+                            preview: None,
+                            append: None,
+                            field: None,
+                            command_type: None,
+                        },
+                        ready_update("mixed-ready", parse_dsl_line("press a").unwrap()),
+                    ],
+                })
+                .await;
+            let _ = producer_tx
+                .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                .await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()),
+        )
+        .await
+        .expect("session should exit on SessionClosed");
+
+        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
+
+        type BatchResultSummary = (Option<u64>, Vec<(String, bool)>);
+        let sent = session.sent_results.lock().unwrap().clone();
+        let summary: Vec<BatchResultSummary> =
+            sent.into_iter().map(|(seq, res)| (seq, res.into_iter().map(|r| (r.command_id, r.ok)).collect())).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Some(40), vec![("s1".into(), false), ("c1".into(), false)]),
+                (Some(41), vec![("deferred-move".into(), false)]),
+                (Some(42), vec![("mixed-ready".into(), false)]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_cancelled_hangup_and_ready_batch_reports_all_batch_results_before_exiting() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(50),
+                updates: vec![
+                    ready_update("s1", parse_dsl_line("sleep 200").unwrap()),
+                    ready_update("c1", parse_dsl_line("click").unwrap()),
+                ],
+            })
+            .await
+            .unwrap();
+
+        let producer_tx = ev_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = producer_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(51),
+                    updates: vec![ready_update("def-1", parse_dsl_line("move 10,10").unwrap())],
+                })
+                .await;
+            let _ = producer_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(52),
+                    updates: vec![
+                        CommandUpdate {
+                            id: "def-1".into(),
+                            op: CommandUpdateOp::Cancelled,
+                            input_video_capture_ntp_ms: None,
+                            command: None,
+                            preview: None,
+                            append: None,
+                            field: None,
+                            command_type: None,
+                        },
+                        ready_update("mixed-click", parse_dsl_line("click").unwrap()),
+                        ready_update("hup-1", CommandBody::empty(CommandKind::Hangup)),
+                    ],
+                })
+                .await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending()),
+        )
+        .await
+        .expect("session should exit promptly on mixed Hangup batch");
+
+        assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep]);
+        type BatchResultSummary = (Option<u64>, Vec<(String, bool)>);
+        let summary: Vec<BatchResultSummary> = session
+            .sent_results
+            .lock()
+            .unwrap()
+            .clone()
+            .into_iter()
+            .map(|(seq, res)| (seq, res.into_iter().map(|r| (r.command_id, r.ok)).collect()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Some(50), vec![("s1".into(), false), ("c1".into(), false)]),
+                (Some(51), vec![("def-1".into(), false)]),
+                (Some(52), vec![("mixed-click".into(), false), ("hup-1".into(), true)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn oversized_cancelled_terminal_results_chunk_within_wire_limit() {
+        let mut results: Vec<CommandExecutionResult> =
+            (0..1050).map(|i| skipped_command(format!("c{i}"), "input batch cancelled")).collect();
+        results.push(CommandExecutionResult {
+            command_id: "hup-1".into(),
+            ok: true,
+            error: None,
+            output: None,
+            timing: None,
+        });
+        assert!(
+            ClientEvent::ComputerCommandResults { batch_seq: Some(99), results: results.clone() }
+                .to_wire_bytes()
+                .is_err()
+        );
+
+        let chunks = chunk_command_results(Some(99), results);
+        assert!(chunks.len() >= 2);
+        let mut total = 0usize;
+        let mut saw_hangup = false;
+        for chunk in chunks {
+            total += chunk.len();
+            if chunk.iter().any(|r| r.command_id == "hup-1" && r.ok) {
+                saw_hangup = true;
+            }
+            assert!(
+                ClientEvent::ComputerCommandResults { batch_seq: Some(99), results: chunk }.to_wire_bytes().is_ok()
+            );
+        }
+        assert_eq!(total, 1051);
+        assert!(saw_hangup);
     }
 }

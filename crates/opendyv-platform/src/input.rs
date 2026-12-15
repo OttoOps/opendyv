@@ -1,4 +1,3 @@
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -28,8 +27,10 @@ const SCROLL_CHUNK_TICKS: i32 = 4;
 #[serde(rename_all = "snake_case")]
 pub enum InputBackendKind {
     Enigo,
+    LinuxWaylandPortal,
     LinuxYdotool,
     LinuxPerfuncted,
+    Unavailable,
     DryRun,
 }
 
@@ -48,33 +49,55 @@ pub(crate) async fn wait_for_command_cancellation(cancellation: CommandCancellat
     }
 }
 
-pub fn detect_input_backend(server: DisplayServer) -> InputBackendKind {
-    if cfg!(target_os = "linux") && std::env::var("OPENDYV_INPUT_BACKEND").as_deref() == Ok("perfuncted") {
+pub(crate) fn select_input_backend(
+    server: DisplayServer,
+    perfuncted_opt_in: bool,
+    portal_eis_available: bool,
+    ydotool_bin_available: bool,
+    ydotoold_socket_reachable: bool,
+) -> InputBackendKind {
+    if perfuncted_opt_in {
         return InputBackendKind::LinuxPerfuncted;
     }
     match server {
         DisplayServer::Wayland => {
-            if command_exists("ydotool") {
+            if portal_eis_available {
+                InputBackendKind::LinuxWaylandPortal
+            } else if ydotool_bin_available && ydotoold_socket_reachable {
                 InputBackendKind::LinuxYdotool
             } else {
-                InputBackendKind::Enigo
+                InputBackendKind::Unavailable
             }
         }
-        DisplayServer::X11 => InputBackendKind::Enigo,
-        DisplayServer::Windows | DisplayServer::MacOS => InputBackendKind::Enigo,
+        DisplayServer::X11 | DisplayServer::Windows | DisplayServer::MacOS => InputBackendKind::Enigo,
         DisplayServer::Headless => InputBackendKind::DryRun,
     }
 }
 
-fn command_exists(name: &str) -> bool {
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path) {
-            if dir.join(name).is_file() {
-                return true;
-            }
-        }
+pub fn detect_input_backend(server: DisplayServer) -> InputBackendKind {
+    let perfuncted_opt_in =
+        cfg!(target_os = "linux") && std::env::var("OPENDYV_INPUT_BACKEND").as_deref() == Ok("perfuncted");
+    if perfuncted_opt_in {
+        return InputBackendKind::LinuxPerfuncted;
     }
-    false
+    if server != DisplayServer::Wayland {
+        return select_input_backend(server, false, false, false, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if crate::wayland_portal::is_portal_eis_available() {
+            return select_input_backend(server, false, true, false, false);
+        }
+        let ydotoold_sock = crate::ydotool::find_reachable_ydotoold_socket();
+        let ydotool_bin = ydotoold_sock.as_deref().is_some_and(crate::ydotool::is_supported_ydotool_cli_available);
+        select_input_backend(server, false, false, ydotool_bin, ydotoold_sock.is_some())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        select_input_backend(server, false, false, false, false)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -84,18 +107,63 @@ pub struct ExecutorConfig {
     pub force_backend: Option<InputBackendKind>,
 }
 
-trait InputDriver {
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct InvalidatedHolds {
+    pub(crate) all: bool,
+    pub(crate) keys: Vec<Key>,
+    pub(crate) buttons: Vec<Button>,
+}
+
+pub(crate) trait InputDriver {
     fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> Result<(), PlatformError>;
     fn location(&self) -> Result<(i32, i32), PlatformError>;
     fn button(&mut self, button: Button, direction: Direction) -> Result<(), PlatformError>;
     fn scroll(&mut self, length: i32, axis: Axis) -> Result<(), PlatformError>;
+    fn validate_text(&self, text: &str) -> Result<(), PlatformError> {
+        if text.contains('\0') {
+            return Err(PlatformError::Input("text command cannot contain NUL bytes".into()));
+        }
+        Ok(())
+    }
     fn text(&mut self, text: &str) -> Result<(), PlatformError>;
     fn key(&mut self, key: Key, direction: Direction) -> Result<(), PlatformError>;
 
     /// Returns true if `key` maps to a native press/release key on this backend, or false if the
-    /// backend falls back to a direction-agnostic Unicode injection (Windows unmapped `Key::Unicode`).
+    /// backend requires an atomic `Direction::Click` (e.g. Windows unmapped `Key::Unicode` or
+    /// shifted evdev/EIS keys).
     fn supports_split_key_click(&self, _key: Key) -> bool {
         true
+    }
+
+    /// Returns true if `move_mouse(_, _, Coordinate::Rel)` is natively supported without querying
+    /// global cursor position via `location()`.
+    fn supports_native_relative_move(&self) -> bool {
+        false
+    }
+
+    /// Returns true on Linux X11 `libxdo` where releasing a shifted Unicode keysym implicitly
+    /// drops held Shift and requires re-asserting `Key::Shift`.
+    fn needs_shift_reassert_after_unicode_click(&self) -> bool {
+        false
+    }
+
+    /// Returns true if the held-button segment of an absolute drag must be emitted as a relative
+    /// delta from `from` to `to` (e.g. `ydotool 1.0.4`, whose `--absolute` resets via the corner).
+    fn drag_uses_relative_segment(&self) -> bool {
+        false
+    }
+
+    /// Reports the exact held keys and buttons neutralized by the compositor (e.g. an EIS device
+    /// pause/destroy or transport teardown) so `HeldState` drops only the affected device's holds
+    /// without clearing holds owned by other active devices.
+    fn take_invalidated_holds(&mut self) -> InvalidatedHolds {
+        InvalidatedHolds::default()
+    }
+
+    /// Retries releasing any driver-side uncertain holds (e.g. a timed-out `ydotool` Press whose
+    /// immediate compensating release also failed) during `release_all` and teardown.
+    fn release_pending_cleanup(&mut self) -> Result<(), PlatformError> {
+        Ok(())
     }
 }
 
@@ -158,9 +226,32 @@ impl InputDriver for Enigo {
             _ => true,
         }
     }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn supports_native_relative_move(&self) -> bool {
+        true
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn needs_shift_reassert_after_unicode_click(&self) -> bool {
+        true
+    }
 }
 
-type DriverFactory = Box<dyn FnOnce() -> Result<Box<dyn InputDriver>, PlatformError> + Send + 'static>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CoordMode {
+    /// Linux X11 XTest: physical root coordinates, signed 16-bit motion bounds, native relative move.
+    X11I16,
+    /// Windows / macOS Enigo: native display coordinates, relative move computed via `location()`.
+    CursorAbsoluteFallback,
+    /// Wayland Portal/EIS: logical `xdg-output` coordinates, native relative move.
+    WaylandLogical,
+    /// Wayland `ydotool` (`/dev/uinput`): physical coordinates scaled by HiDPI `scale_factor`, native relative move.
+    WaylandYdotoolPhysical,
+}
+
+pub(crate) type DriverFactory =
+    Box<dyn FnOnce(Arc<AtomicBool>) -> Result<(Box<dyn InputDriver>, CoordMode), PlatformError> + Send + 'static>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeldInput {
@@ -176,6 +267,10 @@ struct HeldState {
 impl HeldState {
     fn is_key_held(&self, key: Key) -> bool {
         self.items.contains(&HeldInput::Key(key))
+    }
+
+    fn has_any_button_held(&self) -> bool {
+        self.items.iter().any(|item| matches!(item, HeldInput::Button(_)))
     }
 
     fn record_button_down(&mut self, button: Button) {
@@ -204,6 +299,20 @@ impl HeldState {
         self.items.is_empty()
     }
 
+    fn apply_invalidation(&mut self, invalidated: InvalidatedHolds) {
+        if invalidated.all {
+            self.items.clear();
+            return;
+        }
+        if invalidated.keys.is_empty() && invalidated.buttons.is_empty() {
+            return;
+        }
+        self.items.retain(|item| match item {
+            HeldInput::Key(k) => !invalidated.keys.contains(k),
+            HeldInput::Button(b) => !invalidated.buttons.contains(b),
+        });
+    }
+
     fn snapshot_reverse(&self) -> Vec<HeldInput> {
         self.items.iter().copied().rev().collect()
     }
@@ -222,10 +331,18 @@ enum WorkerRequest {
     Shutdown,
 }
 
+struct WorkerSignals {
+    teardown_epoch: Arc<AtomicU64>,
+    shutdown_flag: Arc<AtomicBool>,
+    driver_initialized: Arc<AtomicBool>,
+}
+
 struct InputWorker {
     tx: Mutex<Option<mpsc::Sender<WorkerRequest>>>,
     join: Mutex<Option<JoinHandle<()>>>,
     teardown_epoch: Arc<AtomicU64>,
+    shutdown_flag: Arc<AtomicBool>,
+    driver_initialized: Arc<AtomicBool>,
 }
 
 impl InputWorker {
@@ -233,17 +350,29 @@ impl InputWorker {
         backend: InputBackendKind,
         display: DisplayInfo,
         driver_factory: DriverFactory,
-        x11_i16_bounds: bool,
+        coord_mode: CoordMode,
     ) -> Result<Self, PlatformError> {
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
         let teardown_epoch = Arc::new(AtomicU64::new(0));
-        let worker_epoch = Arc::clone(&teardown_epoch);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let driver_initialized = Arc::new(AtomicBool::new(false));
+        let signals = WorkerSignals {
+            teardown_epoch: Arc::clone(&teardown_epoch),
+            shutdown_flag: Arc::clone(&shutdown_flag),
+            driver_initialized: Arc::clone(&driver_initialized),
+        };
         let handle = thread::Builder::new()
             .name("opendyv-input".into())
-            .spawn(move || run_input_worker(backend, display, driver_factory, x11_i16_bounds, rx, worker_epoch))
+            .spawn(move || run_input_worker(backend, display, driver_factory, coord_mode, rx, signals))
             .map_err(|e| PlatformError::Input(format!("failed to spawn input worker thread: {e}")))?;
 
-        Ok(Self { tx: Mutex::new(Some(tx)), join: Mutex::new(Some(handle)), teardown_epoch })
+        Ok(Self {
+            tx: Mutex::new(Some(tx)),
+            join: Mutex::new(Some(handle)),
+            teardown_epoch,
+            shutdown_flag,
+            driver_initialized,
+        })
     }
 
     fn current_epoch(&self) -> u64 {
@@ -251,7 +380,15 @@ impl InputWorker {
     }
 
     fn cancel_all_for_teardown(&self) {
-        self.teardown_epoch.fetch_add(1, Ordering::AcqRel);
+        self.teardown_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn signal_shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+    }
+
+    fn is_driver_initialized(&self) -> bool {
+        self.driver_initialized.load(Ordering::SeqCst)
     }
 
     fn send(&self, req: WorkerRequest) -> Result<(), PlatformError> {
@@ -266,6 +403,7 @@ impl InputWorker {
     }
 
     fn shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::Release);
         self.cancel_all_for_teardown();
         if let Ok(mut guard) = self.tx.lock()
             && let Some(tx) = guard.take()
@@ -317,7 +455,7 @@ impl Drop for RequestCancelGuard {
 struct WorkerState {
     backend: InputBackendKind,
     display: DisplayInfo,
-    x11_i16_bounds: bool,
+    coord_mode: CoordMode,
     driver: Option<Box<dyn InputDriver>>,
     init_error: Option<String>,
     held: HeldState,
@@ -328,21 +466,18 @@ impl WorkerState {
         backend: InputBackendKind,
         display: DisplayInfo,
         driver_factory: DriverFactory,
-        x11_i16_bounds: bool,
+        default_coord_mode: CoordMode,
+        shutdown_flag: Arc<AtomicBool>,
     ) -> Self {
-        let (driver, init_error) = if backend == InputBackendKind::Enigo {
-            match driver_factory() {
-                Ok(driver) => (Some(driver), None),
-                Err(err) => {
-                    warn!("Could not initialize Enigo ({err}); input backend unavailable");
-                    (None, Some(err.to_string()))
-                }
+        let (driver, coord_mode, init_error) = match driver_factory(shutdown_flag) {
+            Ok((driver, coord_mode)) => (Some(driver), coord_mode, None),
+            Err(err) => {
+                warn!("Could not initialize {backend:?} input backend ({err}); input backend unavailable");
+                (None, default_coord_mode, Some(err.to_string()))
             }
-        } else {
-            (None, None)
         };
 
-        Self { backend, display, x11_i16_bounds, driver, init_error, held: HeldState::default() }
+        Self { backend, display, coord_mode, driver, init_error, held: HeldState::default() }
     }
 
     fn driver_mut(&mut self) -> Result<&mut dyn InputDriver, PlatformError> {
@@ -350,8 +485,8 @@ impl WorkerState {
             Some(driver) => Ok(driver),
             None => {
                 let msg = match &self.init_error {
-                    Some(reason) => format!("input backend unavailable: {reason}"),
-                    None => "input backend unavailable".into(),
+                    Some(reason) => format!("{:?} input backend unavailable: {reason}", self.backend),
+                    None => format!("{:?} input backend unavailable", self.backend),
                 };
                 Err(PlatformError::Input(msg))
             }
@@ -362,37 +497,47 @@ impl WorkerState {
         if is_cancelled() {
             return Err(PlatformError::Input("input command cancelled".into()));
         }
-        if self.backend == InputBackendKind::LinuxYdotool {
-            return execute_ydotool(&self.display, cmd);
-        }
 
         if !is_input_command(&cmd.kind) {
-            debug!("Ignoring unhandled non-input command: {:?}", cmd.kind);
-            return Ok(None);
+            return Err(PlatformError::Input(format!("unsupported desktop command: {:?}", cmd.kind)));
         }
 
         let display = self.display.clone();
-        let x11_i16_bounds = self.x11_i16_bounds;
+        let coord_mode = self.coord_mode;
         if self.driver.is_none() {
             return Err(self.driver_mut().err().unwrap());
         }
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
-        execute_on_driver(driver, &display, x11_i16_bounds, &mut self.held, cmd, is_cancelled)
+        let invalidated = driver.take_invalidated_holds();
+        self.held.apply_invalidation(invalidated);
+        execute_on_driver(driver, &display, coord_mode, &mut self.held, cmd, is_cancelled)
     }
 
     fn release_all(&mut self) -> Result<(), PlatformError> {
-        if self.held.is_empty() {
-            return Ok(());
-        }
-        if self.backend == InputBackendKind::LinuxYdotool {
-            // Wayland ydotool held-state release is handled in a subsequent PR.
-            return Ok(());
-        }
         if self.driver.is_none() {
+            if self.held.is_empty() {
+                return Ok(());
+            }
             return Err(self.driver_mut().err().unwrap());
         }
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
-        release_all_on_driver(driver, &mut self.held)
+        let invalidated = driver.take_invalidated_holds();
+        self.held.apply_invalidation(invalidated);
+        let mut first_err: Option<PlatformError> = None;
+        if !self.held.is_empty()
+            && let Err(err) = release_all_on_driver(driver, &mut self.held)
+        {
+            first_err = Some(err);
+        }
+        if let Err(err) = driver.release_pending_cleanup()
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -400,17 +545,18 @@ fn run_input_worker(
     backend: InputBackendKind,
     display: DisplayInfo,
     driver_factory: DriverFactory,
-    x11_i16_bounds: bool,
+    coord_mode: CoordMode,
     rx: mpsc::Receiver<WorkerRequest>,
-    teardown_epoch: Arc<AtomicU64>,
+    signals: WorkerSignals,
 ) {
-    let mut state = WorkerState::new(backend, display, driver_factory, x11_i16_bounds);
+    let mut state = WorkerState::new(backend, display, driver_factory, coord_mode, signals.shutdown_flag);
+    signals.driver_initialized.store(true, Ordering::SeqCst);
 
     while let Ok(req) = rx.recv() {
         match req {
             WorkerRequest::Execute { teardown_epoch: epoch, cancelled, cmd, reply } => {
                 let is_cancelled =
-                    || cancelled.load(Ordering::Acquire) || teardown_epoch.load(Ordering::Acquire) != epoch;
+                    || cancelled.load(Ordering::Acquire) || signals.teardown_epoch.load(Ordering::Acquire) != epoch;
                 let res = state.execute(&cmd, &is_cancelled);
                 let _ = reply.send(res);
             }
@@ -463,24 +609,6 @@ pub struct DesktopCommandExecutor {
 
 impl DesktopCommandExecutor {
     pub fn new(config: ExecutorConfig, overlay: Arc<OverlayState>) -> Result<Self, PlatformError> {
-        let factory: DriverFactory = Box::new(|| {
-            // Keep `HeldState` as the single authoritative held-input tracker so dropping `Enigo`
-            // never releases keys another client owns due to internal state drift.
-            let settings = Settings { release_keys_when_dropped: false, ..Settings::default() };
-            Enigo::new(&settings)
-                .map(|enigo| Box::new(enigo) as Box<dyn InputDriver>)
-                .map_err(|e| PlatformError::Input(e.to_string()))
-        });
-        let x11_i16_bounds = cfg!(all(unix, not(target_os = "macos")));
-        Self::new_with_driver_factory(config, overlay, factory, x11_i16_bounds)
-    }
-
-    fn new_with_driver_factory(
-        config: ExecutorConfig,
-        overlay: Arc<OverlayState>,
-        driver_factory: DriverFactory,
-        x11_i16_bounds: bool,
-    ) -> Result<Self, PlatformError> {
         let server = detect_display_server();
         let backend = if config.dry_run {
             InputBackendKind::DryRun
@@ -488,27 +616,59 @@ impl DesktopCommandExecutor {
             config.force_backend.unwrap_or_else(|| detect_input_backend(server))
         };
 
+        let (factory, coord_mode) = build_backend_factory(backend, config.display.clone())?;
+        Self::new_with_resolved_backend(config, server, backend, overlay, factory, coord_mode)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_driver_factory(
+        config: ExecutorConfig,
+        overlay: Arc<OverlayState>,
+        driver_factory: DriverFactory,
+        coord_mode: CoordMode,
+    ) -> Result<Self, PlatformError> {
+        let server = detect_display_server();
+        let backend = if config.dry_run {
+            InputBackendKind::DryRun
+        } else {
+            config.force_backend.unwrap_or_else(|| detect_input_backend(server))
+        };
+        Self::new_with_resolved_backend(config, server, backend, overlay, driver_factory, coord_mode)
+    }
+
+    fn new_with_resolved_backend(
+        config: ExecutorConfig,
+        server: DisplayServer,
+        backend: InputBackendKind,
+        overlay: Arc<OverlayState>,
+        driver_factory: DriverFactory,
+        coord_mode: CoordMode,
+    ) -> Result<Self, PlatformError> {
         #[cfg(target_os = "linux")]
         let perfuncted = (backend == InputBackendKind::LinuxPerfuncted)
             .then(|| crate::perfuncted::Perfuncted::new(server))
             .transpose()?;
         #[cfg(not(target_os = "linux"))]
-        if backend == InputBackendKind::LinuxPerfuncted {
-            return Err(PlatformError::Input("Perfuncted requires Linux".into()));
+        let _ = server;
+        #[cfg(not(target_os = "linux"))]
+        if matches!(
+            backend,
+            InputBackendKind::LinuxPerfuncted | InputBackendKind::LinuxWaylandPortal | InputBackendKind::LinuxYdotool
+        ) {
+            return Err(PlatformError::Input(format!("{backend:?} requires Linux")));
         }
 
         // Strict --dry-run isolation: never spawn an input worker or initialize OS input handles.
-        let worker =
-            if config.dry_run || matches!(backend, InputBackendKind::DryRun | InputBackendKind::LinuxPerfuncted) {
-                None
-            } else {
-                Some(InputWorker::spawn(
-                    backend,
-                    config.display.clone(),
-                    driver_factory,
-                    x11_i16_bounds && backend == InputBackendKind::Enigo,
-                )?)
-            };
+        // Unavailable and Perfuncted backends also do not use the worker thread.
+        let worker = if config.dry_run
+            || matches!(
+                backend,
+                InputBackendKind::DryRun | InputBackendKind::LinuxPerfuncted | InputBackendKind::Unavailable
+            ) {
+            None
+        } else {
+            Some(InputWorker::spawn(backend, config.display.clone(), driver_factory, coord_mode)?)
+        };
 
         Ok(Self {
             config,
@@ -529,6 +689,30 @@ impl DesktopCommandExecutor {
         if let Some(perfuncted) = &self.perfuncted {
             perfuncted.cancel().await;
         }
+        let _ = self.release_worker_held(false).await;
+    }
+
+    async fn release_worker_held(&self, for_shutdown: bool) -> Result<(), PlatformError> {
+        if self.config.dry_run || self.backend == InputBackendKind::DryRun {
+            return Ok(());
+        }
+        let Some(worker) = &self.worker else {
+            return Ok(());
+        };
+        if for_shutdown {
+            worker.signal_shutdown();
+        }
+        worker.cancel_all_for_teardown();
+        // If this is a mid-session remote cancellation while the backend is still initializing
+        // (e.g. waiting on XDG Desktop Portal consent), zero commands have executed and every
+        // queued request already has a stale epoch, so return immediately without aborting or
+        // blocking on initialization.
+        if !for_shutdown && !worker.is_driver_initialized() {
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        worker.send(WorkerRequest::ReleaseAll { reply: reply_tx })?;
+        reply_rx.await.map_err(|_| PlatformError::Input("input worker terminated during release_all".into()))?
     }
 
     pub async fn execute(&self, command_id: &str, cmd: &CommandBody) -> CommandExecutionResult {
@@ -576,19 +760,23 @@ impl DesktopCommandExecutor {
     }
 
     /// Cancels any in-flight or queued input work and deterministically releases every key and
-    /// mouse button currently held by this executor.
+    /// mouse button currently held by this executor without terminating backend initialization.
     pub async fn release_all(&self) -> Result<(), PlatformError> {
-        self.cancel_owned_input().await;
-        if self.config.dry_run || self.backend == InputBackendKind::DryRun {
-            return Ok(());
+        #[cfg(target_os = "linux")]
+        if let Some(perfuncted) = &self.perfuncted {
+            perfuncted.cancel().await;
         }
-        let Some(worker) = &self.worker else {
-            return Ok(());
-        };
-        worker.cancel_all_for_teardown();
-        let (reply_tx, reply_rx) = oneshot::channel();
-        worker.send(WorkerRequest::ReleaseAll { reply: reply_tx })?;
-        reply_rx.await.map_err(|_| PlatformError::Input("input worker terminated during release_all".into()))?
+        self.release_worker_held(false).await
+    }
+
+    /// Cancels any pending initialization (such as a Wayland portal consent prompt) and
+    /// deterministically releases every held key and mouse button for session teardown.
+    pub async fn shutdown(&self) -> Result<(), PlatformError> {
+        #[cfg(target_os = "linux")]
+        if let Some(perfuncted) = &self.perfuncted {
+            perfuncted.cancel().await;
+        }
+        self.release_worker_held(true).await
     }
 
     async fn execute_inner(
@@ -638,6 +826,15 @@ impl DesktopCommandExecutor {
                         }
                         _ = sleep => {}
                     }
+                } else if cancellation.is_some() {
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_command_cancellation(cancellation) => {
+                            self.cancel_owned_input().await;
+                            return Err(PlatformError::Input("input command cancelled".into()));
+                        }
+                        _ = sleep => {}
+                    }
                 } else {
                     sleep.await;
                 }
@@ -666,9 +863,22 @@ impl DesktopCommandExecutor {
             _ => {}
         }
 
+        if !is_input_command(&cmd.kind) {
+            return Err(PlatformError::Input(format!("unsupported desktop command: {:?}", cmd.kind)));
+        }
+
         if self.config.dry_run || self.backend == InputBackendKind::DryRun {
             info!("[dry-run] would execute {:?}", cmd.kind);
             return Ok(Some("dry-run".into()));
+        }
+
+        if self.backend == InputBackendKind::Unavailable {
+            return Err(PlatformError::Input(
+                "no Wayland input backend available: XDG Desktop Portal RemoteDesktop (EIS) was not detected and \
+                 ydotool/ydotoold socket is unavailable; enable xdg-desktop-portal RemoteDesktop, start ydotoold, \
+                 or set OPENDYV_INPUT_BACKEND=perfuncted on wlroots"
+                    .into(),
+            ));
         }
 
         #[cfg(target_os = "linux")]
@@ -690,9 +900,25 @@ impl DesktopCommandExecutor {
             cmd: Box::new(cmd.clone()),
             reply: reply_tx,
         })?;
-        let res = reply_rx.await.map_err(|_| PlatformError::Input("input worker terminated unexpectedly".into()))?;
-        cancel_guard.armed = false;
-        res
+        if cancellation.is_some() {
+            tokio::select! {
+                biased;
+                _ = wait_for_command_cancellation(cancellation) => {
+                    drop(cancel_guard);
+                    let _ = self.release_worker_held(false).await;
+                    Err(PlatformError::Input("input command cancelled".into()))
+                }
+                res = reply_rx => {
+                    cancel_guard.armed = false;
+                    res.map_err(|_| PlatformError::Input("input worker terminated unexpectedly".into()))?
+                }
+            }
+        } else {
+            let res =
+                reply_rx.await.map_err(|_| PlatformError::Input("input worker terminated unexpectedly".into()))?;
+            cancel_guard.armed = false;
+            res
+        }
     }
 }
 
@@ -700,6 +926,86 @@ impl Drop for DesktopCommandExecutor {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
             worker.shutdown();
+        }
+    }
+}
+
+fn build_backend_factory(
+    backend: InputBackendKind,
+    display: DisplayInfo,
+) -> Result<(DriverFactory, CoordMode), PlatformError> {
+    match backend {
+        InputBackendKind::Enigo => {
+            let mode = if cfg!(all(unix, not(target_os = "macos"))) {
+                CoordMode::X11I16
+            } else {
+                CoordMode::CursorAbsoluteFallback
+            };
+            let factory: DriverFactory = Box::new(move |_| {
+                // Keep `HeldState` as the single authoritative held-input tracker so dropping
+                // `Enigo` never releases keys another client owns due to internal state drift.
+                let settings = Settings { release_keys_when_dropped: false, ..Settings::default() };
+                Enigo::new(&settings)
+                    .map(|enigo| (Box::new(enigo) as Box<dyn InputDriver>, mode))
+                    .map_err(|e| PlatformError::Input(e.to_string()))
+            });
+            Ok((factory, mode))
+        }
+        InputBackendKind::LinuxWaylandPortal => {
+            #[cfg(target_os = "linux")]
+            {
+                let factory: DriverFactory = Box::new(move |shutdown_flag| {
+                    match crate::wayland_portal::PortalEisDriver::connect(display, shutdown_flag) {
+                        Ok(drv) => Ok((Box::new(drv) as Box<dyn InputDriver>, CoordMode::WaylandLogical)),
+                        Err(err) => {
+                            // Only fall back to ydotool when the portal backend definitively lacks
+                            // EIS support (e.g. UnknownMethod/RequiresVersion) and a reachable
+                            // ydotoold daemon exists; never bypass explicit user consent denial.
+                            if err.unsupported_eis
+                                && let Ok(ydotool) = crate::ydotool::YdotoolDriver::connect()
+                            {
+                                warn!(
+                                    "Wayland Portal backend does not implement ConnectToEIS ({}); falling back to ydotool",
+                                    err.error
+                                );
+                                return Ok((
+                                    Box::new(ydotool) as Box<dyn InputDriver>,
+                                    CoordMode::WaylandYdotoolPhysical,
+                                ));
+                            }
+                            Err(err.error)
+                        }
+                    }
+                });
+                Ok((factory, CoordMode::WaylandLogical))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = display;
+                Err(PlatformError::Input("LinuxWaylandPortal requires Linux".into()))
+            }
+        }
+        InputBackendKind::LinuxYdotool => {
+            #[cfg(target_os = "linux")]
+            {
+                let _ = display;
+                let factory: DriverFactory = Box::new(|_| {
+                    crate::ydotool::YdotoolDriver::connect()
+                        .map(|drv| (Box::new(drv) as Box<dyn InputDriver>, CoordMode::WaylandYdotoolPhysical))
+                });
+                Ok((factory, CoordMode::WaylandYdotoolPhysical))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = display;
+                Err(PlatformError::Input("LinuxYdotool requires Linux".into()))
+            }
+        }
+        InputBackendKind::LinuxPerfuncted | InputBackendKind::Unavailable | InputBackendKind::DryRun => {
+            let _ = display;
+            let factory: DriverFactory =
+                Box::new(|_| Err(PlatformError::Input("input worker not used for this backend".into())));
+            Ok((factory, CoordMode::WaylandLogical))
         }
     }
 }
@@ -736,10 +1042,10 @@ fn click_key(driver: &mut dyn InputDriver, held: &mut HeldState, key: Key) -> Re
     };
 
     // On Linux X11, libxdo's keysequence release for shifted Unicode keysyms (e.g. `+`, `!`)
-    // implicitly releases Shift (enigo 0.3's xdo backend has no raw keycode API). Re-assert
-    // Shift so HeldState and the X11 server keymap stay synchronized.
-    #[cfg(all(unix, not(target_os = "macos")))]
-    if matches!(key, Key::Unicode(_))
+    // implicitly releases Shift (enigo's xdo backend has no raw keycode API). Re-assert Shift so
+    // HeldState and the X11 server keymap stay synchronized without affecting Wayland drivers.
+    if driver.needs_shift_reassert_after_unicode_click()
+        && matches!(key, Key::Unicode(_))
         && held.is_key_held(Key::Shift)
         && let Err(err) = driver.key(Key::Shift, Direction::Press)
     {
@@ -773,9 +1079,7 @@ fn emit_text_chunked(
     text: &str,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(), PlatformError> {
-    if text.contains('\0') {
-        return Err(PlatformError::Input("text command cannot contain NUL bytes".into()));
-    }
+    driver.validate_text(text)?;
     let mut start = 0;
     let mut chars_in_chunk = 0;
     for (idx, _) in text.char_indices() {
@@ -803,9 +1107,12 @@ fn checked_move_target_for_driver(
     x: i32,
     y: i32,
     coord: Coordinate,
-    x11_i16_bounds: bool,
+    coord_mode: CoordMode,
 ) -> Result<(i32, i32, Coordinate), PlatformError> {
-    if coord == Coordinate::Rel && !x11_i16_bounds {
+    if coord == Coordinate::Rel
+        && coord_mode == CoordMode::CursorAbsoluteFallback
+        && !driver.supports_native_relative_move()
+    {
         // Compute the absolute destination from a single cursor sample in wider i64 arithmetic so
         // native Windows/macOS Enigo backends never perform unchecked `i32` addition.
         let (cx, cy) = driver.location()?;
@@ -823,23 +1130,23 @@ fn checked_move_target_for_driver(
 fn execute_on_driver(
     driver: &mut dyn InputDriver,
     display: &DisplayInfo,
-    x11_i16_bounds: bool,
+    coord_mode: CoordMode,
     held: &mut HeldState,
     cmd: &CommandBody,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<String>, PlatformError> {
     match &cmd.kind {
         CommandKind::Move => {
-            let (x, y, coord) = resolve_move_target(display, cmd, x11_i16_bounds)?;
-            let (tx, ty, target_coord) = checked_move_target_for_driver(driver, x, y, coord, x11_i16_bounds)?;
+            let (x, y, coord) = resolve_move_target(display, cmd, coord_mode)?;
+            let (tx, ty, target_coord) = checked_move_target_for_driver(driver, x, y, coord, coord_mode)?;
             driver.move_mouse(tx, ty, target_coord)?;
         }
         CommandKind::Click => {
             let btn = parse_mouse_button(cmd.button.as_deref())?;
             let count = parse_click_count(cmd.action.as_deref());
             if cmd.x.is_some() || cmd.y.is_some() {
-                let (x, y, coord) = resolve_move_target(display, cmd, x11_i16_bounds)?;
-                let (tx, ty, target_coord) = checked_move_target_for_driver(driver, x, y, coord, x11_i16_bounds)?;
+                let (x, y, coord) = resolve_move_target(display, cmd, coord_mode)?;
+                let (tx, ty, target_coord) = checked_move_target_for_driver(driver, x, y, coord, coord_mode)?;
                 driver.move_mouse(tx, ty, target_coord)?;
             }
             for _ in 0..count {
@@ -852,28 +1159,50 @@ fn execute_on_driver(
         CommandKind::Drag => {
             let btn = parse_mouse_button(cmd.button.as_deref())?;
             let from_pt =
-                cmd.from.map(|from| resolve_point_checked(display, from.x, from.y, x11_i16_bounds)).transpose()?;
+                cmd.from.map(|from| resolve_point_checked(display, from.x, from.y, coord_mode)).transpose()?;
             let to_target = if let Some(to) = cmd.to {
-                let (tx, ty) = resolve_point_checked(display, to.x, to.y, x11_i16_bounds)?;
+                let (tx, ty) = resolve_point_checked(display, to.x, to.y, coord_mode)?;
                 (tx, ty, Coordinate::Abs)
             } else if cmd.x.is_some() || cmd.y.is_some() {
-                resolve_move_target(display, cmd, x11_i16_bounds)?
+                resolve_move_target(display, cmd, coord_mode)?
             } else {
                 return Err(PlatformError::Input("missing drag destination coordinates".into()));
             };
 
+            if driver.drag_uses_relative_segment() {
+                if to_target.2 == Coordinate::Abs && from_pt.is_none() {
+                    return Err(PlatformError::Input(
+                        "absolute drag without an explicit start point is unsupported on ydotool; specify both 'from' and 'to' or use relative drag".into(),
+                    ));
+                }
+                if from_pt.is_some() && held.has_any_button_held() {
+                    return Err(PlatformError::Input(
+                        "cannot start an absolute ydotool drag while a mouse button is already held; release held buttons first".into(),
+                    ));
+                }
+            }
             if let Some((fx, fy)) = from_pt {
                 driver.move_mouse(fx, fy, Coordinate::Abs)?;
             }
             let (tx, ty, target_coord) =
-                checked_move_target_for_driver(driver, to_target.0, to_target.1, to_target.2, x11_i16_bounds)?;
+                checked_move_target_for_driver(driver, to_target.0, to_target.1, to_target.2, coord_mode)?;
+            let (drag_tx, drag_ty, drag_coord) = if target_coord == Coordinate::Abs
+                && driver.drag_uses_relative_segment()
+            {
+                let (fx, fy) = from_pt.expect("validated above for ydotool absolute drag");
+                let dx = tx.checked_sub(fx).ok_or_else(|| PlatformError::Input("drag delta X overflows i32".into()))?;
+                let dy = ty.checked_sub(fy).ok_or_else(|| PlatformError::Input("drag delta Y overflows i32".into()))?;
+                (dx, dy, Coordinate::Rel)
+            } else {
+                (tx, ty, target_coord)
+            };
             if is_cancelled() {
                 return Err(PlatformError::Input("input command cancelled".into()));
             }
             driver.button(btn, Direction::Press)?;
             held.record_button_down(btn);
 
-            let move_res = driver.move_mouse(tx, ty, target_coord);
+            let move_res = driver.move_mouse(drag_tx, drag_ty, drag_coord);
 
             let release_res = driver.button(btn, Direction::Release);
             match &release_res {
@@ -997,7 +1326,7 @@ fn execute_on_driver(
             }
         }
         other => {
-            debug!("Ignoring unhandled non-input command: {other:?}");
+            return Err(PlatformError::Input(format!("unsupported desktop command: {other:?}")));
         }
     }
     Ok(None)
@@ -1029,45 +1358,6 @@ fn release_all_on_driver(driver: &mut dyn InputDriver, held: &mut HeldState) -> 
     if let Some(err) = first_err { Err(err) } else { Ok(()) }
 }
 
-/// Wayland input injection via `ydotool` (backed by `/dev/uinput`).
-fn execute_ydotool(display: &DisplayInfo, cmd: &CommandBody) -> Result<Option<String>, PlatformError> {
-    let mut args: Vec<String> = Vec::new();
-    match &cmd.kind {
-        CommandKind::Move => {
-            let (x, y) = resolve_xy(display, cmd, false)?;
-            args.extend(["mousemove".into(), "--absolute".into(), x.to_string(), y.to_string()]);
-        }
-        CommandKind::Click => {
-            if cmd.x.is_some() && cmd.y.is_some() {
-                let (x, y) = resolve_xy(display, cmd, false)?;
-                run_ydotool(&["mousemove", "--absolute", &x.to_string(), &y.to_string()])?;
-            }
-            let code = match cmd.button.as_deref() {
-                Some("right") => "0xC1",
-                Some("middle") => "0xC2",
-                _ => "0xC0",
-            };
-            args.extend(["click".into(), code.into()]);
-        }
-        CommandKind::Text => {
-            let text = cmd.text.as_deref().unwrap_or("");
-            args.extend(["type".into(), "--".into(), text.into()]);
-        }
-        CommandKind::Scroll => {
-            let dy = scroll_pixels_to_ticks(cmd.dy)?;
-            let dx = scroll_pixels_to_ticks(cmd.dx)?;
-            args.extend(["mousemove".into(), "--wheel".into(), dx.to_string(), dy.to_string()]);
-        }
-        _ => {
-            warn!("ydotool fallback does not yet map {:?}", cmd.kind);
-            return Ok(None);
-        }
-    }
-    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    run_ydotool(&arg_refs)?;
-    Ok(None)
-}
-
 fn check_x11_i16_coord(x: i32, y: i32, x11_i16_bounds: bool) -> Result<(i32, i32), PlatformError> {
     if x11_i16_bounds && (i16::try_from(x).is_err() || i16::try_from(y).is_err()) {
         return Err(PlatformError::Input(format!("coordinate ({x}, {y}) out of X11 i16 range")));
@@ -1079,37 +1369,50 @@ fn resolve_point_checked(
     display: &DisplayInfo,
     x: f64,
     y: f64,
-    x11_i16_bounds: bool,
+    coord_mode: CoordMode,
 ) -> Result<(i32, i32), PlatformError> {
     if !x.is_finite() || !y.is_finite() {
         return Err(PlatformError::Input("non-finite coordinate".into()));
     }
+    if coord_mode == CoordMode::WaylandYdotoolPhysical {
+        #[cfg(any(target_os = "linux", test))]
+        {
+            return crate::ydotool::resolve_ydotool_point(display, x, y);
+        }
+    }
     let (px, py) = display.resolve_point(x, y, None);
-    check_x11_i16_coord(px, py, x11_i16_bounds)
+    check_x11_i16_coord(px, py, coord_mode == CoordMode::X11I16)
 }
 
 fn resolve_move_target(
     display: &DisplayInfo,
     cmd: &CommandBody,
-    x11_i16_bounds: bool,
+    coord_mode: CoordMode,
 ) -> Result<(i32, i32, Coordinate), PlatformError> {
     if cmd.relative == Some(true) && cmd.absolute == Some(true) {
         return Err(PlatformError::Input("command cannot set both absolute and relative coordinates".into()));
     }
-    let (x, y) = resolve_xy(display, cmd, x11_i16_bounds)?;
+    let (x, y) = resolve_xy(display, cmd, coord_mode)?;
     let coord = if cmd.relative == Some(true) { Coordinate::Rel } else { Coordinate::Abs };
     Ok((x, y, coord))
 }
 
-fn resolve_xy(display: &DisplayInfo, cmd: &CommandBody, x11_i16_bounds: bool) -> Result<(i32, i32), PlatformError> {
+fn resolve_xy(display: &DisplayInfo, cmd: &CommandBody, coord_mode: CoordMode) -> Result<(i32, i32), PlatformError> {
     let x = cmd.x.ok_or_else(|| PlatformError::Input("missing x coordinate".into()))?;
     let y = cmd.y.ok_or_else(|| PlatformError::Input("missing y coordinate".into()))?;
     if !x.is_finite() || !y.is_finite() {
         return Err(PlatformError::Input("non-finite coordinate".into()));
     }
     if cmd.relative == Some(true) {
+        if coord_mode == CoordMode::WaylandYdotoolPhysical {
+            #[cfg(any(target_os = "linux", test))]
+            {
+                return crate::ydotool::resolve_ydotool_relative(display, x, y);
+            }
+        }
         let rx = x.round();
         let ry = y.round();
+        let x11_i16_bounds = coord_mode == CoordMode::X11I16;
         let (min_bound, max_bound) = if x11_i16_bounds {
             // XTest motion events carry signed 16-bit offsets; reject larger values rather than
             // allowing silent wraparound in libxdo/XTest.
@@ -1123,8 +1426,7 @@ fn resolve_xy(display: &DisplayInfo, cmd: &CommandBody, x11_i16_bounds: bool) ->
         }
         return Ok((rx as i32, ry as i32));
     }
-    let (px, py) = display.resolve_point(x, y, None);
-    check_x11_i16_coord(px, py, x11_i16_bounds)
+    resolve_point_checked(display, x, y, coord_mode)
 }
 
 /// Converts Skydive pixel scroll deltas into discrete mouse wheel ticks (`120 px` per detent,
@@ -1168,17 +1470,6 @@ fn parse_hotkey_sequence(seq: &str) -> Result<Vec<Key>, PlatformError> {
         parts.push(parse_key(part)?);
     }
     Ok(parts)
-}
-
-fn run_ydotool(args: &[&str]) -> Result<(), PlatformError> {
-    let status = Command::new("ydotool")
-        .args(args)
-        .status()
-        .map_err(|e| PlatformError::Input(format!("failed to invoke ydotool: {e}")))?;
-    if !status.success() {
-        return Err(PlatformError::Input(format!("ydotool exited with status {status}")));
-    }
-    Ok(())
 }
 
 fn parse_mouse_button(name: Option<&str>) -> Result<Button, PlatformError> {
@@ -1275,6 +1566,7 @@ mod tests {
     struct MockDriverState {
         events: Vec<DriverEvent>,
         cursor: (i32, i32),
+        track_cursor_on_abs: bool,
         unmapped_unicode_keys: Vec<char>,
         thread_ids: Vec<ThreadId>,
         in_tokio_runtime: Vec<bool>,
@@ -1287,6 +1579,7 @@ mod tests {
 
     struct MockDriver {
         state: Arc<Mutex<MockDriverState>>,
+        x11_mode: bool,
     }
 
     impl MockDriver {
@@ -1303,6 +1596,9 @@ mod tests {
             let mut st = self.state.lock().unwrap();
             if let Some(err) = st.fail_on_move.take() {
                 return Err(PlatformError::Input(err));
+            }
+            if st.track_cursor_on_abs && coordinate == Coordinate::Abs {
+                st.cursor = (x, y);
             }
             st.events.push(DriverEvent::Move { x, y, coord: coordinate });
             Ok(())
@@ -1374,6 +1670,14 @@ mod tests {
                 _ => true,
             }
         }
+
+        fn supports_native_relative_move(&self) -> bool {
+            self.x11_mode
+        }
+
+        fn needs_shift_reassert_after_unicode_click(&self) -> bool {
+            self.x11_mode && cfg!(all(unix, not(target_os = "macos")))
+        }
     }
 
     fn test_display() -> DisplayInfo {
@@ -1397,15 +1701,19 @@ mod tests {
         let factory_called = Arc::new(AtomicBool::new(false));
         let state_clone = Arc::clone(&state);
         let called_clone = Arc::clone(&factory_called);
-        let factory: DriverFactory = Box::new(move || {
+        let coord_mode = if x11_i16_bounds { CoordMode::X11I16 } else { CoordMode::CursorAbsoluteFallback };
+        let factory: DriverFactory = Box::new(move |_| {
             called_clone.store(true, Ordering::SeqCst);
-            Ok(Box::new(MockDriver { state: state_clone }))
+            Ok((
+                Box::new(MockDriver { state: state_clone, x11_mode: x11_i16_bounds }) as Box<dyn InputDriver>,
+                coord_mode,
+            ))
         });
         let exec = DesktopCommandExecutor::new_with_driver_factory(
             ExecutorConfig { dry_run, display: test_display(), force_backend: Some(InputBackendKind::Enigo) },
             Arc::new(OverlayState::new()),
             factory,
-            x11_i16_bounds,
+            coord_mode,
         )
         .unwrap();
         (exec, state, factory_called)
@@ -1698,7 +2006,7 @@ mod tests {
             let res = exec.execute("hk2", &parse_dsl_line("hotkey ctrl+shift+delete").unwrap()).await;
             assert!(!res.ok);
             assert!(res.error.as_deref().unwrap().contains("key press failed"));
-            tokio::task::spawn_blocking(move || drop(exec)).await.unwrap();
+            std::thread::spawn(move || drop(exec)).join().unwrap();
 
             assert_eq!(
                 state.lock().unwrap().events,
@@ -1785,7 +2093,7 @@ mod tests {
         assert!(!press_res.ok);
 
         exec.release_all().await.unwrap();
-        tokio::task::spawn_blocking(move || drop(exec)).await.unwrap();
+        std::thread::spawn(move || drop(exec)).join().unwrap();
 
         assert_eq!(
             state.lock().unwrap().events,
@@ -1868,7 +2176,7 @@ mod tests {
             let (exec, state, _) = mock_executor(false);
             assert!(exec.execute("h1", &parse_dsl_line("hold middle").unwrap()).await.ok);
             assert!(exec.execute("h2", &parse_dsl_line("hold delete").unwrap()).await.ok);
-            tokio::task::spawn_blocking(move || drop(exec)).await.unwrap();
+            std::thread::spawn(move || drop(exec)).join().unwrap();
 
             assert_eq!(
                 state.lock().unwrap().events,
@@ -1925,7 +2233,7 @@ mod tests {
         assert!(err.to_string().contains("button release failed"));
 
         // Shift was still released even though Left failed; Left remains tracked for Drop retry.
-        tokio::task::spawn_blocking(move || drop(exec)).await.unwrap();
+        std::thread::spawn(move || drop(exec)).join().unwrap();
 
         assert_eq!(
             state.lock().unwrap().events,
@@ -2007,7 +2315,7 @@ mod tests {
         rel_large.y = Some(-40_000.0);
         rel_large.relative = Some(true);
         assert!(exec.execute("r1", &rel_large).await.ok);
-        tokio::task::spawn_blocking(move || drop(exec)).await.unwrap();
+        std::thread::spawn(move || drop(exec)).join().unwrap();
 
         assert_eq!(
             state.lock().unwrap().events,
@@ -2025,7 +2333,7 @@ mod tests {
         assert!(exec.execute("p2", &parse_dsl_line("press é").unwrap()).await.ok);
         // Holding `a` then pressing `a` cleared `Key::Unicode('a')`, so release_all emits nothing.
         exec.release_all().await.unwrap();
-        tokio::task::spawn_blocking(move || drop(exec)).await.unwrap();
+        std::thread::spawn(move || drop(exec)).join().unwrap();
 
         assert_eq!(
             state.lock().unwrap().events,
@@ -2092,5 +2400,213 @@ mod tests {
         let clear_ok = exec.execute_cancellable("clear-ok", &clear_cmd, Some(&active)).await;
         assert!(clear_ok.ok);
         assert!(overlay.snapshot().is_empty());
+    }
+
+    #[test]
+    fn backend_selection_order_prefers_perfuncted_opt_in_then_portal_then_ydotool_then_unavailable() {
+        // Explicit opt-in Perfuncted always wins on Linux Wayland and X11.
+        assert_eq!(
+            select_input_backend(DisplayServer::Wayland, true, true, true, true),
+            InputBackendKind::LinuxPerfuncted
+        );
+        assert_eq!(
+            select_input_backend(DisplayServer::X11, true, false, false, false),
+            InputBackendKind::LinuxPerfuncted
+        );
+
+        // Wayland prefers Portal/EIS over ydotool when both are available.
+        assert_eq!(
+            select_input_backend(DisplayServer::Wayland, false, true, true, true),
+            InputBackendKind::LinuxWaylandPortal
+        );
+        assert_eq!(
+            select_input_backend(DisplayServer::Wayland, false, true, false, false),
+            InputBackendKind::LinuxWaylandPortal
+        );
+
+        // Wayland falls back to ydotool only when BOTH binary and reachable ydotoold socket exist.
+        assert_eq!(
+            select_input_backend(DisplayServer::Wayland, false, false, true, true),
+            InputBackendKind::LinuxYdotool
+        );
+        assert_eq!(
+            select_input_backend(DisplayServer::Wayland, false, false, true, false),
+            InputBackendKind::Unavailable
+        );
+        assert_eq!(
+            select_input_backend(DisplayServer::Wayland, false, false, false, true),
+            InputBackendKind::Unavailable
+        );
+        assert_eq!(
+            select_input_backend(DisplayServer::Wayland, false, false, false, false),
+            InputBackendKind::Unavailable
+        );
+
+        // Non-Wayland backends remain unchanged.
+        assert_eq!(select_input_backend(DisplayServer::X11, false, true, true, true), InputBackendKind::Enigo);
+        assert_eq!(select_input_backend(DisplayServer::Windows, false, false, false, false), InputBackendKind::Enigo);
+        assert_eq!(select_input_backend(DisplayServer::MacOS, false, false, false, false), InputBackendKind::Enigo);
+        assert_eq!(select_input_backend(DisplayServer::Headless, false, true, true, true), InputBackendKind::DryRun);
+    }
+
+    #[tokio::test]
+    async fn unavailable_backend_returns_errors_for_input_commands_never_ok() {
+        let exec = DesktopCommandExecutor::new(
+            ExecutorConfig {
+                dry_run: false,
+                display: test_display(),
+                force_backend: Some(InputBackendKind::Unavailable),
+            },
+            Arc::new(OverlayState::new()),
+        )
+        .unwrap();
+        assert_eq!(exec.backend(), InputBackendKind::Unavailable);
+
+        for line in ["move 10,20", "click", "scroll -120,0", "type hi", "press enter", "hold shift", "release"] {
+            let res = exec.execute("u1", &parse_dsl_line(line).unwrap()).await;
+            assert!(!res.ok, "Unavailable backend must fail `{line}`");
+            let err = res.error.as_deref().unwrap_or("");
+            assert!(err.contains("no Wayland input backend available"), "unexpected error for `{line}`: {err}");
+        }
+
+        // In-process control/overlay commands still work, and release_all is a clean no-op.
+        let inspect = exec.execute("i1", &CommandBody::empty(CommandKind::Inspect)).await;
+        assert!(inspect.ok);
+        exec.release_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsupported_commands_return_descriptive_error_never_ok() {
+        let (exec, state, _) = mock_executor(false);
+        for kind in [
+            CommandKind::Wait,
+            CommandKind::Canvas,
+            CommandKind::CanvasList,
+            CommandKind::TaskActivate,
+            CommandKind::TaskDismiss,
+            CommandKind::TaskFinish,
+            CommandKind::Other("custom.unsupported".into()),
+        ] {
+            let res = exec.execute("unsup", &CommandBody::empty(kind.clone())).await;
+            assert!(!res.ok, "unsupported command {kind:?} must never return ok: true");
+            let err = res.error.as_deref().unwrap_or("");
+            assert!(err.contains("unsupported desktop command"), "unexpected error for {kind:?}: {err}");
+        }
+        assert!(state.lock().unwrap().events.is_empty());
+
+        // Also rejected when backend is Unavailable or DryRun.
+        let unavail = DesktopCommandExecutor::new(
+            ExecutorConfig {
+                dry_run: false,
+                display: test_display(),
+                force_backend: Some(InputBackendKind::Unavailable),
+            },
+            Arc::new(OverlayState::new()),
+        )
+        .unwrap();
+        let res = unavail.execute("unsup-u", &CommandBody::empty(CommandKind::Other("nope".into()))).await;
+        assert!(!res.ok);
+        assert!(res.error.as_deref().unwrap().contains("unsupported desktop command"));
+    }
+
+    #[tokio::test]
+    async fn dry_run_isolates_wayland_portal_and_ydotool_backends() {
+        for forced in [InputBackendKind::LinuxWaylandPortal, InputBackendKind::LinuxYdotool] {
+            let called = Arc::new(AtomicBool::new(false));
+            let called_clone = Arc::clone(&called);
+            let factory: DriverFactory = Box::new(move |_| {
+                called_clone.store(true, Ordering::SeqCst);
+                Err(PlatformError::Input("must not be called in dry-run".into()))
+            });
+            let exec = DesktopCommandExecutor::new_with_driver_factory(
+                ExecutorConfig { dry_run: true, display: test_display(), force_backend: Some(forced) },
+                Arc::new(OverlayState::new()),
+                factory,
+                CoordMode::WaylandLogical,
+            )
+            .unwrap();
+            assert_eq!(exec.backend(), InputBackendKind::DryRun);
+            let res = exec.execute("d1", &parse_dsl_line("click 100,100").unwrap()).await;
+            assert!(res.ok);
+            assert_eq!(res.output.as_deref(), Some("dry-run"));
+            exec.release_all().await.unwrap();
+            assert!(!called.load(Ordering::SeqCst), "dry-run must never initialize {forced:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_cancellable_stops_worker_command_and_releases_held_inputs() {
+        let (exec, state, _) = mock_executor(false);
+        state.lock().unwrap().text_chunk_delay = Some(Duration::from_millis(25));
+        assert!(exec.execute("h1", &parse_dsl_line("hold ctrl").unwrap()).await.ok);
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut long_text = CommandBody::empty(CommandKind::Text);
+        long_text.text = Some("a".repeat(TEXT_CHUNK_CHARS * 10));
+
+        let cancel_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let res = exec.execute_cancellable("t1", &long_text, Some(&cancel_rx)).await;
+        cancel_handle.await.unwrap();
+        assert!(!res.ok);
+        assert!(res.error.as_deref().unwrap().contains("cancelled"));
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+
+        let events = state.lock().unwrap().events.clone();
+        assert_eq!(events.last(), Some(&DriverEvent::Key { key: Key::Control, direction: Direction::Release }));
+    }
+
+    #[tokio::test]
+    async fn cursor_fallback_relative_drag_with_explicit_from_measures_after_moving_to_from() {
+        let state = Arc::new(Mutex::new(MockDriverState {
+            cursor: (100, 100),
+            track_cursor_on_abs: true,
+            ..Default::default()
+        }));
+        let state_clone = Arc::clone(&state);
+        let factory: DriverFactory = Box::new(move |_| {
+            Ok((
+                Box::new(MockDriver { state: state_clone, x11_mode: false }) as Box<dyn InputDriver>,
+                CoordMode::CursorAbsoluteFallback,
+            ))
+        });
+        let display = DisplayInfo {
+            id: 1,
+            name: "Main".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let exec = DesktopCommandExecutor::new_with_driver_factory(
+            ExecutorConfig { dry_run: false, display, force_backend: Some(InputBackendKind::Enigo) },
+            Arc::new(OverlayState::new()),
+            factory,
+            CoordMode::CursorAbsoluteFallback,
+        )
+        .unwrap();
+
+        let mut drag = CommandBody::empty(CommandKind::Drag);
+        drag.from = Some(CommandPoint { x: 400.0, y: 400.0 });
+        drag.x = Some(20.0);
+        drag.y = Some(0.0);
+        drag.relative = Some(true);
+        assert!(exec.execute("d1", &drag).await.ok);
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+
+        assert_eq!(
+            state.lock().unwrap().events,
+            vec![
+                DriverEvent::Move { x: 400, y: 400, coord: Coordinate::Abs },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                DriverEvent::Move { x: 420, y: 400, coord: Coordinate::Abs },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+            ]
+        );
     }
 }

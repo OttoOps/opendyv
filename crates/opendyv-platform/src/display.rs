@@ -63,12 +63,35 @@ pub struct DisplayDiscovery {
     /// `true` when the discovered layout is complete, verified against the active capture
     /// coordinate space, and authoritative for absolute input targeting.
     pub geometry_authoritative: bool,
+    /// `true` when Wayland output geometry itself (`xdg-output` + current mode) is authoritative
+    /// and matched the active XWayland primary, differing only by XWayland's physical-vs-logical
+    /// HiDPI scaling (safe for native Wayland Portal/EIS or origin-anchored HiDPI `ydotool`).
+    pub(crate) wayland_hidpi_geometry_authoritative: bool,
 }
 
 impl DisplayDiscovery {
     /// Returns `true` when the discovered layout is safe for absolute input targeting.
     pub fn has_authoritative_layout(&self) -> bool {
         self.geometry_authoritative
+    }
+
+    /// Returns the primary display only when the discovered layout is complete and authoritative
+    /// for the given `backend`.
+    ///
+    /// Native Wayland backends (`LinuxWaylandPortal` and origin-anchored `LinuxYdotool`) operate
+    /// directly on Wayland outputs rather than XWayland, so a matched HiDPI XWayland
+    /// physical-vs-logical rectangle difference does not disqualify an otherwise authoritative
+    /// Wayland layout.
+    pub fn primary_for_input_backend(&self, backend: crate::InputBackendKind) -> Result<DisplayInfo, PlatformError> {
+        if self.has_authoritative_layout() {
+            return self.primary_display();
+        }
+        if self.wayland_hidpi_geometry_authoritative
+            && matches!(backend, crate::InputBackendKind::LinuxWaylandPortal | crate::InputBackendKind::LinuxYdotool)
+        {
+            return self.primary_display();
+        }
+        self.primary_for_input()
     }
 
     /// Returns logical `(width, height)` for a display discovered in this snapshot.
@@ -357,9 +380,23 @@ fn reconcile_xwayland_alignment(discovery: &mut DisplayDiscovery, x11_result: Re
     let rect_matches_xwayland =
         (matched.x, matched.y, matched.width, matched.height) == (hint.x, hint.y, hint.width, hint.height);
     if !rect_matches_xwayland {
+        // Verify that the XWayland rectangle actually corresponds to this Wayland output's
+        // physical pixel dimensions (with either matching logical origin or scaled origin).
+        // Reject same-connector-name matches with unrelated rectangles (e.g. a separate X server).
+        let (pw, ph) = discovery
+            .physical_sizes
+            .get(&matched.id)
+            .copied()
+            .unwrap_or_else(|| matched.physical_size_in(DisplayCoordinateSpace::Logical));
+        let scale = matched.effective_scale_factor();
+        let sx = (f64::from(matched.x) * scale).round() as i32;
+        let sy = (f64::from(matched.y) * scale).round() as i32;
+        let rect_explained_by_hidpi = (pw, ph) == (hint.width, hint.height)
+            && ((matched.x, matched.y) == (hint.x, hint.y) || (sx, sy) == (hint.x, hint.y));
+
         tracing::warn!(
-            "Matched Wayland output {:?} logical rect ({},{} {}x{}) differs from XWayland rect ({},{} {}x{}); \
-             marking layout non-authoritative",
+            "Matched Wayland output {:?} logical rect ({},{} {}x{}) differs from XWayland rect ({},{} {}x{}) \
+             (hidpi_match={rect_explained_by_hidpi}); marking XWayland layout non-authoritative",
             matched.name,
             matched.x,
             matched.y,
@@ -370,7 +407,9 @@ fn reconcile_xwayland_alignment(discovery: &mut DisplayDiscovery, x11_result: Re
             hint.width,
             hint.height,
         );
+        let was_authoritative = discovery.geometry_authoritative;
         discovery.geometry_authoritative = false;
+        discovery.wayland_hidpi_geometry_authoritative = was_authoritative && rect_explained_by_hidpi;
     }
 }
 
@@ -419,6 +458,7 @@ pub fn list_displays_detailed() -> Result<DisplayDiscovery, PlatformError> {
             coordinate_space: DisplayCoordinateSpace::current_platform(),
             physical_sizes: BTreeMap::new(),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         })
     }
 }
@@ -511,6 +551,7 @@ fn list_linux_displays() -> Result<DisplayDiscovery, PlatformError> {
             coordinate_space: DisplayCoordinateSpace::Logical,
             physical_sizes: BTreeMap::new(),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         }),
     }
 }
@@ -646,6 +687,7 @@ fn assemble_wayland_displays(
         coordinate_space: DisplayCoordinateSpace::Logical,
         physical_sizes,
         geometry_authoritative,
+        wayland_hidpi_geometry_authoritative: false,
     }
 }
 
@@ -1106,6 +1148,7 @@ pub(crate) mod x11 {
             coordinate_space: DisplayCoordinateSpace::Physical,
             physical_sizes,
             geometry_authoritative,
+            wayland_hidpi_geometry_authoritative: false,
         }
     }
 
@@ -1694,6 +1737,7 @@ mod tests {
             coordinate_space: DisplayCoordinateSpace::Physical,
             physical_sizes: BTreeMap::from([(0, (3840, 2160))]),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         };
         assert_eq!(x11_discovery.physical_size(&x11_hidpi), (3840, 2160));
         assert_eq!(x11_discovery.logical_size(&x11_hidpi), (1920, 1080));
@@ -1874,6 +1918,7 @@ mod tests {
             coordinate_space: DisplayCoordinateSpace::Physical,
             physical_sizes: BTreeMap::from([(10, (1280, 720))]),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         };
         reconcile_xwayland_alignment(&mut disc, Ok(x11_same_rect));
         assert!(disc.geometry_authoritative);
@@ -1896,17 +1941,48 @@ mod tests {
             coordinate_space: DisplayCoordinateSpace::Physical,
             physical_sizes: BTreeMap::from([(10, (2560, 1440))]),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         };
         reconcile_xwayland_alignment(&mut disc_scaled, Ok(x11_phys_rect));
         assert_eq!(disc_scaled.primary_display().unwrap().name, "DP-2");
         assert!(!disc_scaled.geometry_authoritative);
         assert!(disc_scaled.primary_for_input().is_err());
+        assert!(disc_scaled.primary_for_input_backend(crate::InputBackendKind::Enigo).is_err());
+        assert!(disc_scaled.primary_for_input_backend(crate::InputBackendKind::LinuxPerfuncted).is_err());
+        assert_eq!(
+            disc_scaled.primary_for_input_backend(crate::InputBackendKind::LinuxWaylandPortal).unwrap().name,
+            "DP-2"
+        );
+        assert_eq!(disc_scaled.primary_for_input_backend(crate::InputBackendKind::LinuxYdotool).unwrap().name, "DP-2");
 
         // Failed XWayland discovery must clear authority rather than leaving an unverified guess.
         let mut disc_err = assemble_wayland_displays([origin.clone(), right.clone()], None, false);
         reconcile_xwayland_alignment(&mut disc_err, Err(PlatformError::Capture("XWayland timed out".into())));
         assert!(!disc_err.geometry_authoritative);
         assert!(disc_err.primary_for_input().is_err());
+
+        // Same connector name (`DP-2`) on an unrelated X server rectangle (800x600 != physical 2560x1440)
+        // must NOT receive native Wayland HiDPI authority.
+        let mut disc_fake_name = assemble_wayland_displays([origin.clone(), right.clone()], None, false);
+        let x11_same_name_wrong_rect = DisplayDiscovery {
+            displays: vec![DisplayInfo {
+                id: 10,
+                name: "DP-2".into(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                scale_factor: 1.0,
+                is_primary: true,
+            }],
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            physical_sizes: BTreeMap::from([(10, (800, 600))]),
+            geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
+        };
+        reconcile_xwayland_alignment(&mut disc_fake_name, Ok(x11_same_name_wrong_rect));
+        assert!(!disc_fake_name.geometry_authoritative);
+        assert!(disc_fake_name.primary_for_input_backend(crate::InputBackendKind::LinuxWaylandPortal).is_err());
 
         // Unmatched synthetic XWayland hint also clears authority.
         let mut disc_unmatched = assemble_wayland_displays([origin, right], None, false);
@@ -1924,9 +2000,11 @@ mod tests {
             coordinate_space: DisplayCoordinateSpace::Physical,
             physical_sizes: BTreeMap::from([(10, (800, 600))]),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         };
         reconcile_xwayland_alignment(&mut disc_unmatched, Ok(x11_unmatched));
         assert!(!disc_unmatched.geometry_authoritative);
+        assert!(disc_unmatched.primary_for_input_backend(crate::InputBackendKind::LinuxWaylandPortal).is_err());
     }
 
     #[cfg(target_os = "linux")]

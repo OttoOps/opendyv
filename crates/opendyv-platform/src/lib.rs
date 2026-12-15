@@ -2,9 +2,15 @@ pub mod audio;
 pub mod capture;
 pub mod display;
 pub mod input;
+#[cfg(any(target_os = "linux", test))]
+mod linux_evdev;
 pub mod overlay;
 #[cfg(target_os = "linux")]
 mod perfuncted;
+#[cfg(target_os = "linux")]
+mod wayland_portal;
+#[cfg(any(target_os = "linux", test))]
+mod ydotool;
 
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +22,7 @@ pub use capture::{
 pub use display::{
     DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, list_displays, list_displays_detailed, primary_display,
 };
-pub use input::{DesktopCommandExecutor, ExecutorConfig, InputBackendKind};
+pub use input::{DesktopCommandExecutor, ExecutorConfig, InputBackendKind, detect_input_backend};
 pub use overlay::{OverlayDrawable, OverlayState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,11 +89,29 @@ fn diagnostics_notes(display_server: DisplayServer, input_backend: InputBackendK
                     .into(),
             );
             match input_backend {
+                InputBackendKind::LinuxWaylandPortal => {
+                    notes.push(
+                        "Input injection uses XDG Desktop Portal RemoteDesktop + EIS (libei) for unprivileged Wayland control."
+                            .into(),
+                    );
+                }
                 InputBackendKind::LinuxYdotool => {
-                    notes.push("Input injection will use `ydotool` (ensure `ydotoold` daemon is running with /dev/uinput access).".into());
+                    notes.push(
+                        "Input injection uses `ydotool` fallback via a reachable `ydotoold` socket (requires /dev/uinput access)."
+                            .into(),
+                    );
+                }
+                InputBackendKind::Unavailable => {
+                    notes.push(
+                        "No Wayland input backend available: enable XDG Desktop Portal RemoteDesktop (EIS), start `ydotoold` with `ydotool`, or set OPENDYV_INPUT_BACKEND=perfuncted on wlroots."
+                            .into(),
+                    );
                 }
                 InputBackendKind::Enigo => {
-                    notes.push("Input injection uses enigo; if Wayland compositor blocks synthetic input, install `ydotool` + `ydotoold`.".into());
+                    notes.push(
+                        "Input injection forced to enigo (XTest); native Wayland windows may ignore XWayland input."
+                            .into(),
+                    );
                 }
                 InputBackendKind::LinuxPerfuncted | InputBackendKind::DryRun => {}
             }
@@ -167,5 +191,22 @@ mod tests {
     fn wayland_diagnostics_notes_reflect_portal_pipewire_capture() {
         let notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::LinuxYdotool);
         assert!(notes.iter().any(|n| n.contains("XDG Desktop Portal ScreenCast + PipeWire")));
+    }
+
+    #[test]
+    fn wayland_diagnostics_notes_reflect_portal_ydotool_and_unavailable() {
+        let portal_notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::LinuxWaylandPortal);
+        assert!(portal_notes.iter().any(|n| n.contains("RemoteDesktop") && n.contains("EIS")));
+
+        let ydotool_notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::LinuxYdotool);
+        assert!(ydotool_notes.iter().any(|n| n.contains("ydotool") && n.contains("ydotoold")));
+
+        let unavail_notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::Unavailable);
+        assert!(unavail_notes.iter().any(|n| n.contains("No Wayland input backend available")));
+        assert!(unavail_notes.iter().any(|n| n.contains("RemoteDesktop")));
+        assert!(unavail_notes.iter().any(|n| n.contains("ydotoold")));
+
+        let pf_notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::LinuxPerfuncted);
+        assert!(pf_notes.iter().any(|n| n.contains("Perfuncted input selected")));
     }
 }

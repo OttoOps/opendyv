@@ -2387,6 +2387,7 @@ mod tests {
             coordinate_space: DisplayCoordinateSpace::Logical,
             physical_sizes: BTreeMap::from([(1, (1920, 1080)), (2, (2560, 1440))]),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         }
     }
 
@@ -2567,6 +2568,7 @@ mod tests {
             coordinate_space: DisplayCoordinateSpace::Logical,
             physical_sizes: BTreeMap::from([(11, (1920, 1080)), (12, (1920, 1080))]),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         };
         let mixed_stream = PortalStreamInfo {
             node_id: 55,
@@ -2617,6 +2619,7 @@ mod tests {
             coordinate_space: DisplayCoordinateSpace::Logical,
             physical_sizes: BTreeMap::from([(2, (1920, 1080)), (1, (1920, 1080))]),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         };
         // Portal returns stream at (0,0 1920x1080) -> matches HDMI-1 in fresh discovery -> rejected
         // against requested DP-1 AND verify_wayland_display_unchanged rejects moved DP-1.
@@ -2672,6 +2675,7 @@ mod tests {
             coordinate_space: DisplayCoordinateSpace::Logical,
             physical_sizes: BTreeMap::from([(1, (1920, 1080))]),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         };
         let (matched_single, _) =
             reconcile_portal_stream_display(&single, &CaptureTarget::Primary, &bare_stream).unwrap();

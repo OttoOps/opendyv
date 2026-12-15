@@ -1954,6 +1954,7 @@ mod tests {
             coordinate_space: DisplayCoordinateSpace::Logical,
             physical_sizes,
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         }
     }
 
@@ -2149,6 +2150,7 @@ mod tests {
             coordinate_space: DisplayCoordinateSpace::Physical,
             physical_sizes: BTreeMap::new(),
             geometry_authoritative: false,
+            wayland_hidpi_geometry_authoritative: false,
         };
         assert!(matches!(resolve_capture_target(&empty, &CaptureTarget::Primary, true), Err(PlatformError::NoDisplay)));
     }
@@ -2438,6 +2440,7 @@ mod tests {
             coordinate_space: DisplayCoordinateSpace::Physical,
             physical_sizes: BTreeMap::from([(10, (1280, 720))]),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         };
         let (rect, verified) = verify_x11_layout_unchanged(&stable_discovery, &original_dp1, 1280, 720).unwrap();
         assert_eq!(rect, CaptureRect { x: 0, y: 0, width: 1280, height: 720 });
@@ -2477,6 +2480,7 @@ mod tests {
             coordinate_space: DisplayCoordinateSpace::Physical,
             physical_sizes: BTreeMap::from([(20, (1280, 720)), (10, (1280, 720))]),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         };
         assert!(verify_x11_layout_unchanged(&swapped_discovery, &original_dp1, 2560, 720).is_err());
 
@@ -2495,6 +2499,7 @@ mod tests {
             coordinate_space: DisplayCoordinateSpace::Physical,
             physical_sizes: BTreeMap::from([(20, (1280, 720))]),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         };
         assert!(verify_x11_layout_unchanged(&unplugged_discovery, &original_dp1, 1280, 720).is_err());
 

@@ -9,7 +9,8 @@ use tracing_subscriber::EnvFilter;
 
 use opendyv_auth::{AuthError, BackendClient, resolve_credentials, start_codex_login};
 use opendyv_platform::{
-    DesktopCommandExecutor, ExecutorConfig, OverlayState, collect_diagnostics, list_displays_detailed, primary_display,
+    DesktopCommandExecutor, ExecutorConfig, OverlayState, collect_diagnostics, detect_display_server,
+    detect_input_backend, list_displays_detailed, primary_display,
 };
 use opendyv_protocol::{ReasoningEffort, parse_dsl_line};
 
@@ -144,6 +145,7 @@ async fn main() -> Result<()> {
         }
         Commands::Exec { command, dry_run } => {
             let parsed = parse_dsl_line(&command)?;
+            let detected_backend = (!dry_run).then(|| detect_input_backend(detect_display_server()));
             let display = if dry_run {
                 primary_display().unwrap_or(opendyv_platform::DisplayInfo {
                     id: 0,
@@ -156,10 +158,13 @@ async fn main() -> Result<()> {
                     is_primary: true,
                 })
             } else {
-                list_displays_detailed()?.primary_for_input()?
+                list_displays_detailed()?.primary_for_input_backend(detected_backend.expect("checked non-dry-run"))?
             };
             let overlay = Arc::new(OverlayState::new());
-            let exec = DesktopCommandExecutor::new(ExecutorConfig { dry_run, display, force_backend: None }, overlay)?;
+            let exec = DesktopCommandExecutor::new(
+                ExecutorConfig { dry_run, display, force_backend: detected_backend },
+                overlay,
+            )?;
             let result = exec.execute("local-exec", &parsed).await;
             if let Err(err) = exec.release_all().await {
                 tracing::warn!("Failed to release held inputs after exec: {err}");

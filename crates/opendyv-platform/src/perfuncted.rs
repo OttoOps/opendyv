@@ -981,6 +981,7 @@ mod tests {
             displays,
             coordinate_space: crate::DisplayCoordinateSpace::Physical,
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         }
     }
 
