@@ -3,7 +3,12 @@ use std::sync::Arc;
 use anyhow::Result;
 use eframe::egui;
 
-use opendyv_platform::{OverlayDrawable, OverlayState, collect_diagnostics};
+use opendyv_platform::{
+    DisplayServer, OverlayDrawable, OverlayState, collect_diagnostics, detect_display_server, overlay::OverlayStyle,
+};
+use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
+
+const MAX_PREVIEW_LABEL_BYTES: usize = 1024;
 
 struct OpenDyvGui {
     icon: egui::TextureHandle,
@@ -12,12 +17,23 @@ struct OpenDyvGui {
     signaling_url: Option<String>,
     dry_run: bool,
     overlay: Arc<OverlayState>,
+    display: egui::Vec2,
+    revision: u64,
+    drawables: Vec<OverlayDrawable>,
     log: Vec<String>,
 }
 
 impl OpenDyvGui {
     fn new(icon: egui::TextureHandle, signaling_url: Option<String>, dry_run: bool) -> Self {
         let diag = collect_diagnostics();
+        let display = diag
+            .displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or(diag.displays.first())
+            .filter(|d| d.width > 0 && d.height > 0)
+            .map(|d| egui::vec2(d.width as f32, d.height as f32))
+            .unwrap_or(egui::vec2(1920.0, 1080.0));
         let status =
             format!("Ready • {}/{} • {:?} • {:?}", diag.os, diag.arch, diag.display_server, diag.input_backend);
         Self {
@@ -27,11 +43,122 @@ impl OpenDyvGui {
             signaling_url,
             dry_run,
             overlay: Arc::new(OverlayState::new()),
+            display,
+            revision: 0,
+            drawables: Vec::new(),
             log: vec![
                 "opendyv floating launcher initialized.".into(),
-                "Use `opendyv run \"<prompt>\"` for full live WebRTC streaming or submit a prompt below.".into(),
+                "Preview only. Use `opendyv run` for live sessions.".into(),
             ],
         }
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Annotations");
+            if self.drawables.is_empty() {
+                if ui.small_button("Show example").clicked() {
+                    let mut outline = CommandBody::empty(CommandKind::Box);
+                    outline.from = Some(CommandPoint { x: 0.2, y: 0.3 });
+                    outline.to = Some(CommandPoint { x: 0.8, y: 0.7 });
+                    self.overlay.apply_command(&outline);
+                    let mut label = CommandBody::empty(CommandKind::Label);
+                    label.at = Some(CommandPoint { x: 0.24, y: 0.4 });
+                    label.text = Some("Example".into());
+                    self.overlay.apply_command(&label);
+                }
+            } else if ui.small_button("Clear").clicked() {
+                self.overlay.clear();
+            }
+        });
+        if let Some((revision, items)) = self.overlay.snapshot_since(self.revision) {
+            self.revision = revision;
+            self.drawables = items;
+            ui.ctx().request_repaint();
+        }
+        let (area, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::hover());
+        painter.rect_filled(area.rect, 6, egui::Color32::from_rgb(10, 13, 19));
+        paint_annotations(&painter, area.rect.shrink(6.0), self.display, &self.drawables);
+    }
+}
+
+fn color(value: &str) -> egui::Color32 {
+    match value.trim() {
+        "none" | "transparent" => egui::Color32::TRANSPARENT,
+        hex => egui::Color32::from_hex(hex).unwrap_or(egui::Color32::from_rgb(56, 189, 248)),
+    }
+}
+
+fn normalized(point: &CommandPoint) -> bool {
+    (0.0..=1.0).contains(&point.x) && (0.0..=1.0).contains(&point.y)
+}
+
+fn paint_annotations(painter: &egui::Painter, bounds: egui::Rect, display: egui::Vec2, items: &[OverlayDrawable]) {
+    if !bounds.is_positive() || display.min_elem() <= 0.0 {
+        return;
+    }
+    let scale = (bounds.size() / display).min_elem();
+    let canvas = egui::Rect::from_center_size(bounds.center(), display * scale);
+    let painter = painter.with_clip_rect(canvas);
+    let point = |p: &CommandPoint, unit: bool| {
+        let pos = egui::vec2(p.x as f32, p.y as f32);
+        canvas.min + if unit { pos * canvas.size() } else { pos * scale }
+    };
+    let stroke = |width: f64, value: &str| {
+        egui::Stroke::new((width as f32 * scale).clamp(1.0, canvas.size().max_elem().max(1.0)), color(value))
+    };
+    let paints = |style: &OverlayStyle| {
+        let fill = style.fill.as_deref().map(color).unwrap_or(egui::Color32::TRANSPARENT);
+        let edge = style.stroke.as_deref().map(|s| stroke(style.width, s)).unwrap_or(egui::Stroke::NONE);
+        (fill, edge)
+    };
+    for item in items {
+        match item {
+            OverlayDrawable::Rect { origin, width, height, style, .. } => {
+                let unit = normalized(origin) && *width <= 1.0 && *height <= 1.0;
+                let size = egui::vec2(*width as f32, *height as f32);
+                let size = if unit { size * canvas.size() } else { size * scale };
+                let rect = egui::Rect::from_min_size(point(origin, unit), size);
+                let (fill, edge) = paints(style);
+                painter.rect(rect, 0, fill, edge, egui::StrokeKind::Middle);
+            }
+            OverlayDrawable::Circle { center, radius, style, .. } => {
+                let unit = normalized(center);
+                let radius_scale = if unit && *radius <= 1.0 { canvas.size().min_elem() } else { scale };
+                let (fill, edge) = paints(style);
+                painter.circle(point(center, unit), *radius as f32 * radius_scale, fill, edge);
+            }
+            OverlayDrawable::Polyline { points, color, width, .. } => {
+                let unit = points.iter().all(normalized);
+                let pen = stroke(*width, color);
+                if let [p] = points.as_slice() {
+                    painter.circle_filled(point(p, unit), pen.width / 2.0, pen.color);
+                } else {
+                    painter.add(egui::Shape::line(points.iter().map(|p| point(p, unit)).collect(), pen));
+                }
+            }
+            OverlayDrawable::Label { at, text, color: value, .. } => {
+                painter.text(
+                    point(at, normalized(at)),
+                    egui::Align2::LEFT_TOP,
+                    &text[..text.floor_char_boundary(MAX_PREVIEW_LABEL_BYTES)],
+                    egui::FontId::proportional(13.0),
+                    color(value),
+                );
+            }
+        }
+    }
+}
+
+fn launcher_viewport(server: DisplayServer) -> egui::ViewportBuilder {
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([560.0, 400.0])
+        .with_min_inner_size([500.0, 320.0])
+        .with_title("opendyv - Skydive Launcher");
+    match server {
+        DisplayServer::Wayland | DisplayServer::Headless => viewport,
+        DisplayServer::X11 => viewport.with_always_on_top(),
+        _ => viewport.with_transparent(true).with_always_on_top(),
     }
 }
 
@@ -75,28 +202,14 @@ impl eframe::App for OpenDyvGui {
                 });
 
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(72.0).show(ui, |ui| {
                     for line in &self.log {
                         ui.label(egui::RichText::new(line).monospace().size(11.5));
                     }
                 });
 
-                // Render any active overlay drawables in preview mode
-                let drawables = self.overlay.snapshot();
-                if !drawables.is_empty() {
-                    let painter = ui.painter();
-                    for item in drawables {
-                        if let OverlayDrawable::Label { text, .. } = item {
-                            painter.text(
-                                ui.min_rect().left_bottom() + egui::vec2(8.0, -8.0),
-                                egui::Align2::LEFT_BOTTOM,
-                                text,
-                                egui::FontId::proportional(12.0),
-                                egui::Color32::from_rgb(56, 189, 248),
-                            );
-                        }
-                    }
-                }
+                ui.add_space(6.0);
+                self.preview(ui);
             });
     }
 }
@@ -105,12 +218,7 @@ pub fn launch_gui(signaling_url: Option<String>, dry_run: bool) -> Result<()> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png"))?;
     let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_icon(icon)
-            .with_inner_size([560.0, 260.0])
-            .with_transparent(true)
-            .with_always_on_top()
-            .with_title("opendyv - Skydive Launcher"),
+        viewport: launcher_viewport(detect_display_server()).with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
@@ -123,4 +231,129 @@ pub fn launch_gui(signaling_url: Option<String>, dry_run: bool) -> Result<()> {
         }),
     )
     .map_err(|e| anyhow::anyhow!("failed to start GUI: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Color32, Rect, Shape, Stroke, epaint::color::ColorMode, pos2, vec2};
+    use serde_json::json;
+
+    fn render(state: &OverlayState) -> Vec<Shape> {
+        let bounds = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 200.0));
+        let canvas = Rect::from_min_size(pos2(10.0, 70.0), vec2(200.0, 100.0));
+        let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+            paint_annotations(ui.painter(), bounds, vec2(400.0, 200.0), &state.snapshot());
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .into_iter()
+            .map(|item| {
+                assert_eq!(item.clip_rect, canvas);
+                item.shape
+            })
+            .collect()
+    }
+
+    #[test]
+    fn projects_wire_commands_in_order_and_clears_the_preview() {
+        let state = OverlayState::new();
+        for command in [
+            json!({"type":"box","from":{"x":0.75,"y":0.5},"to":{"x":0.25,"y":0.25}}),
+            json!({"type":"rect","origin":{"x":30,"y":40},"size":{"width":80,"height":50},
+                   "style":{"fill":"#00ff0080","stroke":"#f00","width":6}}),
+            json!({"type":"fill","x":20,"y":30,"size":[80,40],"style":{"color":"#00f"}}),
+            json!({"type":"circle","center":{"x":0.5,"y":0.5},"radius":0.25,
+                   "style":{"fill":"#fff","stroke":"#000","width":4}}),
+            json!({"type":"line","from":{"x":1,"y":1},"to":{"x":80,"y":40}}),
+            json!({"type":"polyline","points":[{"x":0,"y":0},{"x":0.5,"y":0.25},{"x":1,"y":1}],
+                   "style":{"stroke":"#0f0","width":8}}),
+            json!({"type":"ink","ink":{"tool":"pen","gesture":"stroke","points":[{"x":20,"y":40},{"x":50,"y":60}],
+                   "color":"#f00","size":10},"style":{"color":"#fff","width":1}}),
+            json!({"type":"label","at":{"x":0.25,"y":0.75},"text":"Example","style":{"color":"#fff"}}),
+        ] {
+            state.apply_command(&serde_json::from_value(command).unwrap());
+        }
+        let shapes = render(&state);
+        assert_eq!(shapes, render(&state));
+        let [
+            Shape::Rect(outline),
+            Shape::Rect(rect),
+            Shape::Rect(fill),
+            Shape::Circle(circle),
+            Shape::Path(line),
+            Shape::Path(path),
+            Shape::Path(ink),
+            Shape::Text(label),
+        ] = shapes.as_slice()
+        else {
+            panic!("unexpected shapes: {shapes:?}")
+        };
+        assert_eq!(outline.rect, Rect::from_min_max(pos2(60.0, 95.0), pos2(160.0, 120.0)));
+        assert_eq!(outline.fill, Color32::TRANSPARENT);
+        assert_eq!(rect.rect, Rect::from_min_size(pos2(25.0, 90.0), vec2(40.0, 25.0)));
+        assert_eq!(rect.fill, Color32::from_rgba_unmultiplied(0, 255, 0, 128));
+        assert_eq!(rect.stroke, Stroke::new(3.0, Color32::RED));
+        assert_eq!(fill.rect, Rect::from_min_size(pos2(20.0, 85.0), vec2(40.0, 20.0)));
+        assert_eq!(fill.fill, Color32::BLUE);
+        assert_eq!(fill.stroke, Stroke::NONE);
+        assert_eq!(circle.center, pos2(110.0, 120.0));
+        assert_eq!(circle.radius, 25.0);
+        assert_eq!(circle.fill, Color32::WHITE);
+        assert_eq!(circle.stroke, Stroke::new(2.0, Color32::BLACK));
+        assert_eq!(line.points, [pos2(10.5, 70.5), pos2(50.0, 90.0)]);
+        assert_eq!(path.points, [pos2(10.0, 70.0), pos2(110.0, 95.0), pos2(210.0, 170.0)]);
+        assert_eq!(path.stroke.color, ColorMode::Solid(Color32::GREEN));
+        assert_eq!(path.stroke.width, 4.0);
+        assert_eq!(ink.points, [pos2(20.0, 90.0), pos2(35.0, 100.0)]);
+        assert_eq!(ink.stroke.color, ColorMode::Solid(Color32::RED));
+        assert_eq!(ink.stroke.width, 5.0);
+        assert_eq!(label.pos, pos2(60.0, 145.0));
+        assert_eq!(label.galley.text(), "Example");
+        assert_eq!(label.fallback_color, Color32::WHITE);
+        state.apply_command(&serde_json::from_value(json!({"type":"annotations.clear"})).unwrap());
+        assert!(render(&state).is_empty());
+    }
+
+    #[test]
+    fn rejects_malformed_geometry_and_paints_single_ink_points() {
+        let state = OverlayState::new();
+        for command in [
+            json!({"type":"rect","size":[3]}),
+            json!({"type":"fill","size":{"w":-3,"h":1}}),
+            json!({"type":"circle","x":10,"y":10,"radius":1e100}),
+            json!({"type":"polyline","points":[]}),
+            json!({"type":"ink","ink":{"tool":"pen","gesture":"down","points":[{"x":100,"y":50}],
+                   "color":"invalid","size":8}}),
+        ] {
+            state.apply_command(&serde_json::from_value(command).unwrap());
+        }
+        let shapes = render(&state);
+        let [Shape::Circle(dot)] = shapes.as_slice() else { panic!("expected one dot") };
+        assert_eq!(dot.center, pos2(60.0, 95.0));
+        assert_eq!(dot.radius, 2.0);
+        assert_eq!(dot.fill, Color32::from_rgb(56, 189, 248));
+    }
+
+    #[test]
+    fn limits_label_layout_on_a_character_boundary() {
+        let state = OverlayState::new();
+        let mut label = CommandBody::empty(CommandKind::Label);
+        label.text = Some("abc".repeat(MAX_PREVIEW_LABEL_BYTES / 3) + "é");
+        state.apply_command(&label);
+        let shapes = render(&state);
+        let [Shape::Text(label)] = shapes.as_slice() else { panic!("expected a label") };
+        assert_eq!(label.galley.text(), "abc".repeat(MAX_PREVIEW_LABEL_BYTES / 3));
+    }
+
+    #[test]
+    fn linux_preview_stays_interactive_without_transparency() {
+        for server in [DisplayServer::X11, DisplayServer::Wayland] {
+            let viewport = launcher_viewport(server);
+            assert_ne!(viewport.mouse_passthrough, Some(true));
+            assert_ne!(viewport.transparent, Some(true));
+            assert_eq!(viewport.window_level == Some(egui::WindowLevel::AlwaysOnTop), server == DisplayServer::X11);
+        }
+    }
 }
