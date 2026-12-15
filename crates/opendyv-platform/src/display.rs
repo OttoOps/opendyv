@@ -451,10 +451,10 @@ fn list_xcap_displays() -> Result<Vec<DisplayInfo>, PlatformError> {
 }
 
 #[cfg(target_os = "linux")]
-const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+pub(crate) const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[cfg(target_os = "linux")]
-fn has_nonempty_env(name: &str) -> bool {
+pub(crate) fn has_nonempty_env(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 
@@ -827,13 +827,14 @@ mod net_deadline {
 }
 
 #[cfg(target_os = "linux")]
-mod x11 {
+pub(crate) mod x11 {
     use std::collections::BTreeMap;
     use std::io::{self, IoSlice};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
     use std::os::fd::AsRawFd;
     #[cfg(test)]
     use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use x11rb::connection::Connection;
@@ -853,9 +854,28 @@ mod x11 {
     };
     use crate::PlatformError;
 
-    struct DeadlineStream {
+    #[derive(Clone)]
+    pub(crate) struct SharedDeadline {
+        deadline: Arc<Mutex<Instant>>,
+    }
+
+    impl SharedDeadline {
+        pub(crate) fn new(deadline: Instant) -> Self {
+            Self { deadline: Arc::new(Mutex::new(deadline)) }
+        }
+
+        pub(crate) fn set(&self, deadline: Instant) {
+            *self.deadline.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = deadline;
+        }
+
+        pub(crate) fn get(&self) -> Instant {
+            *self.deadline.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+    }
+
+    pub(crate) struct DeadlineStream {
         inner: DefaultStream,
-        deadline: Instant,
+        deadline: SharedDeadline,
     }
 
     impl Stream for DeadlineStream {
@@ -867,7 +887,7 @@ mod x11 {
             if mode.writable() {
                 events |= libc::POLLOUT;
             }
-            poll_fd_io(self.inner.as_raw_fd(), events, self.deadline)
+            poll_fd_io(self.inner.as_raw_fd(), events, self.deadline.get())
         }
 
         fn read(&self, buf: &mut [u8], fd_storage: &mut Vec<RawFdContainer>) -> io::Result<usize> {
@@ -944,7 +964,9 @@ mod x11 {
         }
     }
 
-    fn connect_x11_with_deadline(deadline: Instant) -> Result<(RustConnection<DeadlineStream>, usize), PlatformError> {
+    pub(crate) fn connect_x11_with_deadline(
+        deadline: Instant,
+    ) -> Result<(RustConnection<DeadlineStream>, usize, SharedDeadline), PlatformError> {
         let parsed = parse_display(None)
             .map_err(|e| PlatformError::Capture(format!("failed to parse $DISPLAY for X11 discovery: {e}")))?;
         let screen = usize::from(parsed.screen);
@@ -955,10 +977,11 @@ mod x11 {
                 Ok((inner, (family, address))) => {
                     let (auth_name, auth_data) = get_auth_with_deadline(family, address, parsed.display, deadline)
                         .map_err(|e| PlatformError::Capture(format!("X11 Xauthority lookup failed: {e}")))?;
-                    let stream = DeadlineStream { inner, deadline };
+                    let shared_deadline = SharedDeadline::new(deadline);
+                    let stream = DeadlineStream { inner, deadline: shared_deadline.clone() };
                     let conn = RustConnection::connect_to_stream_with_auth_info(stream, screen, auth_name, auth_data)
                         .map_err(|e| PlatformError::Capture(format!("X11 connection handshake failed: {e}")))?;
-                    return Ok((conn, screen));
+                    return Ok((conn, screen, shared_deadline));
                 }
                 Err(err) if err.kind() == io::ErrorKind::TimedOut => {
                     return Err(PlatformError::Capture(format!("timed out connecting to X11 server: {err}")));
@@ -974,7 +997,7 @@ mod x11 {
     }
 
     pub(super) fn list_x11_displays(deadline: Instant) -> Result<DisplayDiscovery, PlatformError> {
-        let (conn, screen_num) = connect_x11_with_deadline(deadline)?;
+        let (conn, screen_num, _) = connect_x11_with_deadline(deadline)?;
         list_x11_displays_on_connection(&conn, screen_num)
     }
 
@@ -987,7 +1010,7 @@ mod x11 {
         let (inner, _) = DefaultStream::from_unix_stream(stream)
             .map_err(|e| PlatformError::Capture(format!("X11 stream setup failed: {e}")))?;
         let conn = RustConnection::connect_to_stream_with_auth_info(
-            DeadlineStream { inner, deadline },
+            DeadlineStream { inner, deadline: SharedDeadline::new(deadline) },
             screen_num,
             Vec::new(),
             Vec::new(),
@@ -1079,7 +1102,7 @@ mod x11 {
         }
     }
 
-    fn list_x11_displays_on_connection<C: Connection>(
+    pub(crate) fn list_x11_displays_on_connection<C: Connection>(
         conn: &C,
         screen_num: usize,
     ) -> Result<DisplayDiscovery, PlatformError> {

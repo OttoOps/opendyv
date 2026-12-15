@@ -11,7 +11,10 @@ use opendyv_platform::{DisplayCoordinateSpace, DisplayServer};
 use crate::capture::parse_xwd;
 use crate::expect::{Injector, LogTail};
 use crate::supervisor::{Supervisor, check_interrupt, deadline};
-use crate::{Context, DisplayProbe, HEIGHT, WIDTH, check_capture, expect, probe_displays};
+use crate::{
+    CaptureProbe, Context, DisplayProbe, HEIGHT, WIDTH, check_capture, expect, probe_capture, probe_capture_error,
+    probe_capture_without_shm, probe_displays,
+};
 
 pub const TOOLS: &[&str] = &["Xvfb", "openbox", "xprop", "xdpyinfo", "xwininfo", "xwd", "xdotool"];
 
@@ -84,9 +87,128 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     })?;
     (context.say)(&format!("capture (xwd -root): {comparison}"));
 
+    verify_x11_h264_capture(supervisor, context)?;
+
     expect::input_round(supervisor, &mut log, &mut Xdotool(context.timeout), context.timeout, context.say)?;
 
     verify_x11_hidpi_discovery(supervisor, context)
+}
+
+fn verify_x11_h264_capture(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
+    // Capture 5 frames at 2 fps (keyframe_interval = 4 -> exact IDR frames at indices 0 and 4)
+    // over MIT-SHM at native 1280x720, plus GetImage fallback and bilinear-downscaled 640x360.
+    let full = probe_capture(supervisor, WIDTH, 2, 5, deadline(context.timeout)?)?;
+    supervisor.check_daemons()?;
+    validate_x11_capture_probe(&full, "x11-shm", (WIDTH, HEIGHT), 5, &[0, 4])?;
+    (context.say)(&format!(
+        "capture (H264ScreenCapturer {} {}x{}): {} frames ({} IDR independently decoded, SPS profile={} flags={:#04x} level={}), {}",
+        full.backend,
+        full.decoded_width,
+        full.decoded_height,
+        full.frames_decoded,
+        full.independent_keyframe_decodes,
+        full.sps_profile_idc,
+        full.sps_constraint_flags,
+        full.sps_level_idc,
+        full.comparison_summary,
+    ));
+
+    let getimage = probe_capture_without_shm(supervisor, WIDTH, 2, 5, deadline(context.timeout)?)?;
+    supervisor.check_daemons()?;
+    validate_x11_capture_probe(&getimage, "x11-getimage", (WIDTH, HEIGHT), 5, &[0, 4])?;
+    (context.say)(&format!(
+        "capture (H264ScreenCapturer {} {}x{}): {} frames ({} IDR independently decoded, SPS profile={} flags={:#04x} level={}), {}",
+        getimage.backend,
+        getimage.decoded_width,
+        getimage.decoded_height,
+        getimage.frames_decoded,
+        getimage.independent_keyframe_decodes,
+        getimage.sps_profile_idc,
+        getimage.sps_constraint_flags,
+        getimage.sps_level_idc,
+        getimage.comparison_summary,
+    ));
+
+    let scaled = probe_capture(supervisor, WIDTH / 2, 4, 2, deadline(context.timeout)?)?;
+    supervisor.check_daemons()?;
+    validate_x11_capture_probe(&scaled, "x11-shm", (WIDTH / 2, HEIGHT / 2), 2, &[0])?;
+    (context.say)(&format!(
+        "capture (H264ScreenCapturer {} downscaled {}x{}): {} frames (SPS profile={} flags={:#04x} level={}), {}",
+        scaled.backend,
+        scaled.decoded_width,
+        scaled.decoded_height,
+        scaled.frames_decoded,
+        scaled.sps_profile_idc,
+        scaled.sps_constraint_flags,
+        scaled.sps_level_idc,
+        scaled.comparison_summary,
+    ));
+    Ok(())
+}
+
+fn validate_x11_capture_probe(
+    probe: &CaptureProbe,
+    expected_backend: &str,
+    expected_dims: (u32, u32),
+    expected_frames: usize,
+    expected_keyframes: &[usize],
+) -> Result<()> {
+    if probe.backend != expected_backend {
+        bail!("expected capture backend {expected_backend:?}, got {:?}", probe.backend);
+    }
+    if (probe.encoded_width, probe.encoded_height) != expected_dims {
+        bail!(
+            "unexpected H.264 encoded dimensions {}x{}, expected {}x{}",
+            probe.encoded_width,
+            probe.encoded_height,
+            expected_dims.0,
+            expected_dims.1
+        );
+    }
+    if (probe.decoded_width, probe.decoded_height) != expected_dims {
+        bail!(
+            "unexpected H.264 decoded dimensions {}x{}, expected {}x{}",
+            probe.decoded_width,
+            probe.decoded_height,
+            expected_dims.0,
+            expected_dims.1
+        );
+    }
+    if probe.frames_captured != expected_frames
+        || probe.frames_decoded != expected_frames
+        || probe.frames_compared != expected_frames
+    {
+        bail!(
+            "expected {expected_frames} captured, decoded & compared frames, got captured={} decoded={} compared={}",
+            probe.frames_captured,
+            probe.frames_decoded,
+            probe.frames_compared
+        );
+    }
+    if probe.keyframe_indices != expected_keyframes {
+        bail!("expected exact IDR keyframes {:?}, got {:?}", expected_keyframes, probe.keyframe_indices);
+    }
+    if probe.independent_keyframe_decodes != expected_keyframes.len() {
+        bail!(
+            "expected {} independent IDR keyframe decodes, got {}",
+            expected_keyframes.len(),
+            probe.independent_keyframe_decodes
+        );
+    }
+    if probe.sps_profile_idc != 66 || (probe.sps_constraint_flags & 0x40) == 0 || probe.sps_level_idc > 31 {
+        bail!(
+            "H.264 SPS incompatible with SDP profile-level-id=42e01f: profile_idc={} constraint_flags={:#04x} level_idc={}",
+            probe.sps_profile_idc,
+            probe.sps_constraint_flags,
+            probe.sps_level_idc
+        );
+    }
+    if probe.cells_checked != opendyv_lab::fiducial::COLUMNS * opendyv_lab::fiducial::ROWS
+        || probe.cells_mismatched != 0
+    {
+        bail!("decoded H.264 fiducial mismatch: {}", probe.comparison_summary);
+    }
+    Ok(())
 }
 
 fn verify_x11_hidpi_discovery(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
@@ -130,8 +252,25 @@ fn verify_x11_hidpi_discovery(supervisor: &mut Supervisor, context: &Context) ->
         primary.name, primary.width, primary.height, primary.x, primary.y, primary.scale_factor, logical_w, logical_h,
     ));
 
+    // Verify X11 H.264 capture at 2x Xft.dpi still captures full physical 1280x720 pixels and
+    // matches every fiducial cell.
+    let hidpi_capture = probe_capture(supervisor, WIDTH, 4, 2, deadline(context.timeout)?)?;
+    supervisor.check_daemons()?;
+    validate_x11_capture_probe(&hidpi_capture, "x11-shm", (WIDTH, HEIGHT), 2, &[0])?;
+    if (hidpi_capture.display.scale_factor - 2.0).abs() > 1e-4 {
+        bail!("expected scale_factor=2.0 on X11 HiDPI capture, got {:?}", hidpi_capture.display);
+    }
+    (context.say)(&format!(
+        "capture (H264ScreenCapturer {} HiDPI scale=2): {}x{}, {}",
+        hidpi_capture.backend,
+        hidpi_capture.decoded_width,
+        hidpi_capture.decoded_height,
+        hidpi_capture.comparison_summary,
+    ));
+
     // Verify Wayland -> X11 fallback against the live Xvfb server reports Physical coordinate
-    // space and marks layout non-authoritative for live Wayland input.
+    // space and marks layout non-authoritative for live Wayland input, while screen capture
+    // refuses rootless XWayland capture instead of silently streaming an unverified X server.
     supervisor.set_env("XDG_SESSION_TYPE", "wayland");
     supervisor.set_env("WAYLAND_DISPLAY", "nonexistent-wayland-socket");
     let fallback = probe_displays(supervisor, deadline(context.timeout)?)?;
@@ -144,7 +283,14 @@ fn verify_x11_hidpi_discovery(supervisor: &mut Supervisor, context: &Context) ->
     {
         bail!("unexpected Wayland -> X11 fallback probe: {fallback:?}");
     }
-    (context.say)("display discovery (wayland->x11 fallback): physical 1280x720 non-authoritative");
+    let xwayland_capture_err = probe_capture_error(supervisor, deadline(context.timeout)?)?;
+    supervisor.check_daemons()?;
+    if !xwayland_capture_err.to_lowercase().contains("wayland") || !xwayland_capture_err.contains("$DISPLAY") {
+        bail!("unexpected Wayland+DISPLAY capture error message: {xwayland_capture_err}");
+    }
+    (context.say)(
+        "display discovery (wayland->x11 fallback): physical 1280x720 non-authoritative; capture refused XWayland",
+    );
     Ok(())
 }
 

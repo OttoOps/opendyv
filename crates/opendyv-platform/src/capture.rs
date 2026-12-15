@@ -1,11 +1,26 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use openh264::encoder::{Encoder, EncoderConfig, FrameRate};
+use openh264::encoder::{
+    BitRate, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Level, Profile, RateControlMode,
+    SpsPpsStrategy, UsageType, VuiConfig,
+};
 use openh264::formats::{RgbaSliceU8, YUVBuffer};
-use xcap::Monitor;
 
 use crate::PlatformError;
+use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo};
+
+const MIN_ENCODED_DIM: u32 = 16;
+const OPENH264_MAX_LONG_EDGE: u32 = 3840;
+const OPENH264_MAX_SHORT_EDGE: u32 = 2160;
+/// ITU-T H.264 Table A-1 / Annex A.3.1 Level 3.1 limits, matching Skydive's SDP `profile-level-id=42e01f`.
+const H264_LEVEL_3_1_MAX_MACROBLOCKS: u64 = 3_600;
+const H264_LEVEL_3_1_MAX_MBPS: u64 = 108_000;
+/// `PicWidthInMbs^2 <= MaxFS * 8` and `PicHeightInMbs^2 <= MaxFS * 8` (`floor(sqrt(3600 * 8)) = 169` MBs = 2704 px).
+const H264_LEVEL_3_1_MAX_AXIS_PX: u32 = 169 * 16;
+const MIN_TARGET_BITRATE_BPS: u32 = 250_000;
+const MAX_TARGET_BITRATE_BPS: u32 = 8_000_000;
+const FIXED_WEIGHT_SCALE: u32 = 1 << 16;
 
 #[derive(Debug, Clone)]
 pub struct EncodedVideoFrame {
@@ -17,101 +32,305 @@ pub struct EncodedVideoFrame {
     pub duration: Duration,
 }
 
+/// Selects which display `H264ScreenCapturer` captures.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum CaptureTarget {
+    /// Capture the primary display reported by display discovery.
+    #[default]
+    Primary,
+    /// Capture the 0-based index in `list_displays_detailed().displays`.
+    Index(usize),
+    /// Capture the display with the given backend `DisplayInfo::id`.
+    Id(u32),
+    /// Capture the display matching a previously discovered `DisplayInfo` by stable identity.
+    Display(DisplayInfo),
+}
+
+/// Source and encoded pixel dimensions for an active `H264ScreenCapturer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureGeometry {
+    pub source_width: u32,
+    pub source_height: u32,
+    pub encoded_width: u32,
+    pub encoded_height: u32,
+}
+
+/// Basic profile and level header fields parsed from an H.264 SPS NAL unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H264SpsInfo {
+    pub profile_idc: u8,
+    pub constraint_flags: u8,
+    pub level_idc: u8,
+}
+
+impl H264SpsInfo {
+    /// Returns `true` when this SPS matches Constrained Baseline profile (`profile_idc == 66`,
+    /// `constraint_set1_flag == 1`) at or below Level 3.1 (`level_idc <= 31`), compatible with
+    /// Skydive's advertised SDP `profile-level-id=42e01f`.
+    pub const fn is_compatible_with_42e01f(&self) -> bool {
+        self.profile_idc == 66 && (self.constraint_flags & 0x40) != 0 && self.level_idc <= 31
+    }
+}
+
+/// Summary of NAL unit types observed in one Annex-B H.264 access unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnnexBFrameInfo {
+    pub has_sps: bool,
+    pub has_pps: bool,
+    pub has_idr: bool,
+    pub sps: Option<H264SpsInfo>,
+}
+
+struct CapturedFrame {
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+    updated_display: Option<DisplayInfo>,
+}
+
+#[cfg(not(target_os = "windows"))]
+trait CaptureBackend: Send {
+    fn backend_name(&self) -> &'static str;
+    fn capture_rgba(&mut self) -> Result<CapturedFrame, PlatformError>;
+    fn stop(&mut self);
+}
+
+#[cfg(target_os = "windows")]
+trait CaptureBackend {
+    fn backend_name(&self) -> &'static str;
+    fn capture_rgba(&mut self) -> Result<CapturedFrame, PlatformError>;
+    fn stop(&mut self);
+}
+
+struct OpenedBackend {
+    backend: Box<dyn CaptureBackend>,
+    display: DisplayInfo,
+    coordinate_space: DisplayCoordinateSpace,
+    initial_source_size: (u32, u32),
+}
+
 /// Cross-platform screen capturer + OpenH264 Annex-B encoder.
-/// Uses `xcap` (PipeWire/XDG Portal & X11 on Linux, DXGI on Windows, CoreGraphics on macOS)
-/// and encodes frames to H.264 Annex-B suitable for Skydive's `"screen"` WebRTC track.
+///
+/// Captures frames through a platform-specific backend (direct bounded X11 XShm/GetImage on Linux
+/// X11, `xcap` on Windows/macOS, with Linux Wayland Portal/PipeWire ready to plug in next),
+/// resamples RGBA with a separable bilinear/triangle filter, converts to I420 YUV, and encodes
+/// Constrained-Baseline-compatible Level 3.1 H.264 Annex-B for Skydive's `"screen"` WebRTC track.
 pub struct H264ScreenCapturer {
-    monitor: Monitor,
+    backend: Option<Box<dyn CaptureBackend>>,
+    backend_name: &'static str,
+    display: DisplayInfo,
+    coordinate_space: DisplayCoordinateSpace,
     encoder: Encoder,
+    yuv_buf: YUVBuffer,
+    max_width: u32,
+    source_width: u32,
+    source_height: u32,
     target_width: usize,
     target_height: usize,
     fps: u32,
     frame_index: u64,
+    frames_since_reinit: u64,
     keyframe_interval: u64,
 }
 
 impl H264ScreenCapturer {
+    /// Opens capture on the primary display with the given maximum encoded width and frame rate.
     pub fn open_primary(max_width: u32, fps: u32) -> Result<Self, PlatformError> {
-        let monitors = Monitor::all().map_err(|e| PlatformError::Capture(e.to_string()))?;
-        let origins: Vec<(i32, i32)> = monitors.iter().map(|m| (m.x().unwrap_or(-1), m.y().unwrap_or(-1))).collect();
-        let distinct_origins = origins.iter().enumerate().all(|(i, left)| !origins[i + 1..].contains(left));
-        let primary_idx = monitors
-            .iter()
-            .position(|m| m.is_primary().unwrap_or(false))
-            .or_else(|| distinct_origins.then(|| origins.iter().position(|&pos| pos == (0, 0))).flatten())
-            .unwrap_or(0);
-        let monitor = monitors.into_iter().nth(primary_idx).ok_or(PlatformError::NoDisplay)?;
-        Self::open_monitor(monitor, max_width, fps)
+        Self::open_monitor(CaptureTarget::Primary, max_width, fps)
     }
 
-    pub fn open_display(display: &crate::DisplayInfo, max_width: u32, fps: u32) -> Result<Self, PlatformError> {
-        let monitor = Monitor::all()
-            .map_err(|e| PlatformError::Capture(e.to_string()))?
-            .into_iter()
-            .find(|m| {
-                m.id().ok() == Some(display.id)
-                    && m.x().ok() == Some(display.x)
-                    && m.y().ok() == Some(display.y)
-                    && m.width().ok() == Some(display.width)
-                    && m.height().ok() == Some(display.height)
-            })
-            .ok_or(PlatformError::NoDisplay)?;
-        Self::open_monitor(monitor, max_width, fps)
+    /// Opens capture on the display selected by `target`.
+    pub fn open_monitor(target: CaptureTarget, max_width: u32, fps: u32) -> Result<Self, PlatformError> {
+        let opened = open_platform_backend(&target)?;
+        Self::from_opened(opened, max_width, fps)
     }
 
-    fn open_monitor(monitor: Monitor, max_width: u32, fps: u32) -> Result<Self, PlatformError> {
-        let src_w = monitor.width().unwrap_or(1280).max(16);
-        let src_h = monitor.height().unwrap_or(720).max(16);
+    /// Opens capture bound strictly to a previously discovered `DisplayInfo`, requiring both
+    /// stable identity and exact `(x, y, width, height)` agreement so capture stays 1:1 aligned
+    /// with an already-initialized input executor.
+    pub fn open_display(display: &DisplayInfo, max_width: u32, fps: u32) -> Result<Self, PlatformError> {
+        let opened = open_platform_backend(&CaptureTarget::Display(display.clone()))?;
+        if (opened.display.x, opened.display.y, opened.display.width, opened.display.height)
+            != (display.x, display.y, display.width, display.height)
+        {
+            let mut backend = opened.backend;
+            backend.stop();
+            return Err(PlatformError::Capture(format!(
+                "display {:?} (id={}) geometry changed before capture opened: expected ({},{} {}x{}), got ({},{} {}x{})",
+                display.name,
+                display.id,
+                display.x,
+                display.y,
+                display.width,
+                display.height,
+                opened.display.x,
+                opened.display.y,
+                opened.display.width,
+                opened.display.height,
+            )));
+        }
+        Self::from_opened(opened, max_width, fps)
+    }
 
-        let scale = if src_w > max_width && max_width >= 64 { max_width as f64 / src_w as f64 } else { 1.0 };
-        // H.264 YUV420 requires even dimensions.
-        let target_width = (((src_w as f64 * scale).round() as usize) & !1).max(16);
-        let target_height = (((src_h as f64 * scale).round() as usize) & !1).max(16);
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn open_primary_without_shm(max_width: u32, fps: u32) -> Result<Self, PlatformError> {
+        let opened = linux::open_linux_backend_with_shm(&CaptureTarget::Primary, false)?;
+        Self::from_opened(opened, max_width, fps)
+    }
 
-        let cfg = EncoderConfig::new().max_frame_rate(FrameRate::from_hz(fps.max(1) as f32)).skip_frames(false);
-        let encoder = Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg)
-            .map_err(|e| PlatformError::Encode(e.to_string()))?;
+    fn from_opened(opened: OpenedBackend, max_width: u32, fps: u32) -> Result<Self, PlatformError> {
+        let fps = fps.max(1);
+        let keyframe_interval = u64::from(fps) * 2;
+        let (src_w, src_h) = opened.initial_source_size;
+        let (target_width, target_height) = compute_encoded_dimensions(src_w, src_h, max_width, fps)?;
+        let encoder = build_encoder(target_width as u32, target_height as u32, fps, keyframe_interval)?;
+        let yuv_buf = YUVBuffer::new(target_width, target_height);
+        let backend_name = opened.backend.backend_name();
 
         Ok(Self {
-            monitor,
+            backend: Some(opened.backend),
+            backend_name,
+            display: opened.display,
+            coordinate_space: opened.coordinate_space,
             encoder,
+            yuv_buf,
+            max_width,
+            source_width: src_w,
+            source_height: src_h,
             target_width,
             target_height,
-            fps: fps.max(1),
+            fps,
             frame_index: 0,
-            keyframe_interval: (fps.max(1) * 2) as u64,
+            frames_since_reinit: 0,
+            keyframe_interval,
         })
     }
 
+    /// Returns the name of the active capture backend (e.g. `"x11-shm"`, `"x11-getimage"`, `"xcap"`).
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.as_deref().map_or(self.backend_name, CaptureBackend::backend_name)
+    }
+
+    /// Returns the currently configured encoded H.264 `(width, height)`.
     pub fn dimensions(&self) -> (u32, u32) {
         (self.target_width as u32, self.target_height as u32)
     }
 
+    /// Returns metadata for the effective display rectangle being captured.
+    pub fn display(&self) -> &DisplayInfo {
+        &self.display
+    }
+
+    /// Returns the coordinate space of `self.display()`.
+    pub fn coordinate_space(&self) -> DisplayCoordinateSpace {
+        self.coordinate_space
+    }
+
+    /// Returns the latest source pixel geometry alongside the encoded H.264 dimensions.
+    pub fn geometry(&self) -> CaptureGeometry {
+        CaptureGeometry {
+            source_width: self.source_width,
+            source_height: self.source_height,
+            encoded_width: self.target_width as u32,
+            encoded_height: self.target_height as u32,
+        }
+    }
+
+    /// Maps pixel coordinates from an encoded frame produced by this capturer into absolute
+    /// desktop coordinates matching `self.display()`'s native coordinate space.
+    pub fn resolve_encoded_point(&self, frame_x: f64, frame_y: f64) -> (i32, i32) {
+        self.display.resolve_frame_point(frame_x, frame_y, self.target_width as u32, self.target_height as u32)
+    }
+
+    /// Returns `true` after `stop()` has released the underlying capture backend.
+    pub fn is_stopped(&self) -> bool {
+        self.backend.is_none()
+    }
+
+    /// Deterministically stops and releases the underlying capture backend. Safe to call repeatedly.
+    pub fn stop(&mut self) {
+        if let Some(mut backend) = self.backend.take() {
+            self.backend_name = backend.backend_name();
+            backend.stop();
+        }
+    }
+
+    /// Captures one frame from the active backend, reconciles geometry/scaling, and encodes it to
+    /// H.264 Annex-B.
     pub fn capture_and_encode(&mut self) -> Result<EncodedVideoFrame, PlatformError> {
         let captured_at = Instant::now();
-        let img = self.monitor.capture_image().map_err(|e| PlatformError::Capture(e.to_string()))?;
-        let src_w = img.width() as usize;
-        let src_h = img.height() as usize;
-        let raw = img.into_raw();
-
-        let rgba = if src_w == self.target_width && src_h == self.target_height {
-            raw
-        } else {
-            downscale_rgba_nearest(&raw, src_w, src_h, self.target_width, self.target_height)
+        let frame = {
+            let backend = self
+                .backend
+                .as_mut()
+                .ok_or_else(|| PlatformError::Capture("screen capture has been stopped".into()))?;
+            let frame = backend.capture_rgba()?;
+            self.backend_name = backend.backend_name();
+            frame
         };
 
-        let yuv = YUVBuffer::from_rgb_source(RgbaSliceU8::new(&rgba, (self.target_width, self.target_height)));
+        validate_rgba_frame(frame.width, frame.height, &frame.rgba)?;
+        let src_w = u32::try_from(frame.width)
+            .map_err(|_| PlatformError::Capture(format!("frame width {} exceeds u32::MAX", frame.width)))?;
+        let src_h = u32::try_from(frame.height)
+            .map_err(|_| PlatformError::Capture(format!("frame height {} exceeds u32::MAX", frame.height)))?;
 
-        let force_keyframe = self.frame_index.is_multiple_of(self.keyframe_interval);
-        if force_keyframe {
+        if let Some(updated_display) = frame.updated_display {
+            self.display = updated_display;
+        }
+
+        let (new_target_w, new_target_h) = compute_encoded_dimensions(src_w, src_h, self.max_width, self.fps)?;
+        self.source_width = src_w;
+        self.source_height = src_h;
+
+        if (new_target_w, new_target_h) != (self.target_width, self.target_height) {
+            tracing::info!(
+                "Capture target dimensions changed from {}x{} to {}x{} (source {}x{}); reconfiguring H.264 encoder",
+                self.target_width,
+                self.target_height,
+                new_target_w,
+                new_target_h,
+                src_w,
+                src_h,
+            );
+            self.encoder = build_encoder(new_target_w as u32, new_target_h as u32, self.fps, self.keyframe_interval)?;
+            self.yuv_buf = YUVBuffer::new(new_target_w, new_target_h);
+            self.target_width = new_target_w;
+            self.target_height = new_target_h;
+            self.frames_since_reinit = 0;
+        }
+
+        let scaled;
+        let rgba_slice: &[u8] = if frame.width == self.target_width && frame.height == self.target_height {
+            &frame.rgba
+        } else {
+            scaled =
+                resample_rgba_triangle(&frame.rgba, frame.width, frame.height, self.target_width, self.target_height)?;
+            &scaled
+        };
+
+        self.yuv_buf.read_rgba8(RgbaSliceU8::new(rgba_slice, (self.target_width, self.target_height)));
+
+        // Frame 0 after encoder creation/reinit naturally initializes the encoder as an IDR with
+        // SPS/PPS. Force subsequent IDR keyframes on the exact keyframe_interval cadence.
+        if self.frames_since_reinit > 0 && self.frames_since_reinit.is_multiple_of(self.keyframe_interval) {
             self.encoder.force_intra_frame();
         }
-        let bitstream = self.encoder.encode(&yuv).map_err(|e| PlatformError::Encode(e.to_string()))?;
 
+        let bitstream = self.encoder.encode(&self.yuv_buf).map_err(|e| PlatformError::Encode(e.to_string()))?;
+        let frame_type = bitstream.frame_type();
         let bytes = bitstream.to_vec();
-        let is_keyframe =
-            matches!(bitstream.frame_type(), openh264::encoder::FrameType::IDR | openh264::encoder::FrameType::I);
+        if bytes.is_empty() || matches!(frame_type, FrameType::Invalid | FrameType::Skip) {
+            return Err(PlatformError::Encode(format!(
+                "OpenH264 produced no decodable frame (type={frame_type:?}, bytes={})",
+                bytes.len()
+            )));
+        }
+
+        let is_keyframe = matches!(frame_type, FrameType::IDR | FrameType::I);
         self.frame_index += 1;
+        self.frames_since_reinit += 1;
 
         Ok(EncodedVideoFrame {
             annex_b: Bytes::from(bytes),
@@ -119,23 +338,2087 @@ impl H264ScreenCapturer {
             height: self.target_height as u32,
             is_keyframe,
             captured_at,
-            duration: Duration::from_secs_f64(1.0 / self.fps as f64),
+            duration: Duration::from_secs_f64(1.0 / f64::from(self.fps)),
         })
     }
 }
 
-fn downscale_rgba_nearest(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
-    let mut dst = vec![0u8; dst_w * dst_h * 4];
-    for y in 0..dst_h {
-        let sy = (y * src_h) / dst_h;
-        let src_row = sy * src_w * 4;
-        let dst_row = y * dst_w * 4;
-        for x in 0..dst_w {
-            let sx = (x * src_w) / dst_w;
-            let si = src_row + sx * 4;
-            let di = dst_row + x * 4;
-            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+impl Drop for H264ScreenCapturer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Parses the first SPS NAL unit from an Annex-B H.264 bitstream.
+pub fn parse_annex_b_sps(annex_b: &[u8]) -> Option<H264SpsInfo> {
+    inspect_annex_b_frame(annex_b).sps
+}
+
+/// Inspects an Annex-B H.264 access unit for SPS, PPS, and IDR NAL units.
+pub fn inspect_annex_b_frame(annex_b: &[u8]) -> AnnexBFrameInfo {
+    let mut info = AnnexBFrameInfo { has_sps: false, has_pps: false, has_idr: false, sps: None };
+    for nal in iter_annex_b_nalus(annex_b) {
+        match nal[0] & 0x1f {
+            5 => info.has_idr = true,
+            7 => {
+                info.has_sps = true;
+                if info.sps.is_none() && nal.len() >= 4 {
+                    info.sps = Some(H264SpsInfo { profile_idc: nal[1], constraint_flags: nal[2], level_idc: nal[3] });
+                }
+            }
+            8 => info.has_pps = true,
+            _ => {}
         }
     }
-    dst
+    info
+}
+
+fn iter_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 2 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                starts.push((i, i + 3));
+                i += 3;
+                continue;
+            }
+            if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                starts.push((i, i + 4));
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    let mut nalus = Vec::with_capacity(starts.len());
+    for idx in 0..starts.len() {
+        let payload_start = starts[idx].1;
+        let payload_end = starts.get(idx + 1).map_or(data.len(), |&(next_start, _)| next_start);
+        if payload_start < payload_end {
+            nalus.push(&data[payload_start..payload_end]);
+        }
+    }
+    nalus
+}
+
+fn resolve_capture_target(
+    discovery: &DisplayDiscovery,
+    target: &CaptureTarget,
+    require_name_match: bool,
+) -> Result<DisplayInfo, PlatformError> {
+    if discovery.displays.is_empty() {
+        return Err(PlatformError::NoDisplay);
+    }
+    match target {
+        CaptureTarget::Primary => discovery.primary_display(),
+        CaptureTarget::Index(idx) => discovery.displays.get(*idx).cloned().ok_or_else(|| {
+            PlatformError::Capture(format!(
+                "monitor index {idx} out of range ({} display(s) available)",
+                discovery.displays.len()
+            ))
+        }),
+        CaptureTarget::Id(id) => {
+            let matches: Vec<&DisplayInfo> = discovery.displays.iter().filter(|d| d.id == *id).collect();
+            match matches.as_slice() {
+                [only] => Ok((*only).clone()),
+                [] => Err(PlatformError::Capture(format!("monitor id {id} not found"))),
+                _ => Err(PlatformError::Capture(format!(
+                    "ambiguous monitor id {id}: matched {} active displays",
+                    matches.len()
+                ))),
+            }
+        }
+        CaptureTarget::Display(wanted) => {
+            if require_name_match && wanted.name.trim().is_empty() {
+                return Err(PlatformError::Capture(format!(
+                    "CaptureTarget::Display (id={}) requires a non-empty display name for verified identity",
+                    wanted.id
+                )));
+            }
+            let id_matches: Vec<&DisplayInfo> = discovery.displays.iter().filter(|d| d.id == wanted.id).collect();
+            match id_matches.as_slice() {
+                [] => Err(PlatformError::Capture(format!(
+                    "requested display {:?} (id={}) not found among {} active display(s)",
+                    wanted.name,
+                    wanted.id,
+                    discovery.displays.len()
+                ))),
+                [only] => {
+                    if require_name_match && only.name != wanted.name {
+                        return Err(PlatformError::Capture(format!(
+                            "conflicting display identity for id {}: active display is {:?}, expected {:?}",
+                            wanted.id, only.name, wanted.name
+                        )));
+                    }
+                    Ok((*only).clone())
+                }
+                _ => {
+                    if require_name_match {
+                        let exact: Vec<&DisplayInfo> =
+                            id_matches.into_iter().filter(|d| d.name == wanted.name).collect();
+                        if let [only] = exact.as_slice() {
+                            return Ok((*only).clone());
+                        }
+                    }
+                    Err(PlatformError::Capture(format!(
+                        "ambiguous display identity for {:?} (id={})",
+                        wanted.name, wanted.id
+                    )))
+                }
+            }
+        }
+    }
+}
+
+/// Computes even H.264 YUV420 target dimensions (`>= 16`) preserving source aspect ratio while
+/// respecting `max_width` (0 disables width capping) and staying within H.264 Level 3.1
+/// (`profile-level-id=42e01f`: MaxFS <= 3,600 macroblocks, MaxMBPS <= 108,000 macroblocks/s)
+/// and OpenH264's encoder bounds.
+fn compute_encoded_dimensions(
+    src_w: u32,
+    src_h: u32,
+    max_width: u32,
+    fps: u32,
+) -> Result<(usize, usize), PlatformError> {
+    if src_w == 0 || src_h == 0 {
+        return Err(PlatformError::Capture(format!("invalid zero source frame dimensions {src_w}x{src_h}")));
+    }
+
+    let mut scale = 1.0_f64;
+    let width_cap = if max_width > 0 {
+        let cap = (max_width.max(MIN_ENCODED_DIM)) & !1;
+        if src_w > cap {
+            scale = scale.min(f64::from(cap) / f64::from(src_w));
+        }
+        Some(cap)
+    } else {
+        None
+    };
+
+    let (limit_w, limit_h) = if src_w >= src_h {
+        (
+            OPENH264_MAX_LONG_EDGE.min(H264_LEVEL_3_1_MAX_AXIS_PX),
+            OPENH264_MAX_SHORT_EDGE.min(H264_LEVEL_3_1_MAX_AXIS_PX),
+        )
+    } else {
+        (
+            OPENH264_MAX_SHORT_EDGE.min(H264_LEVEL_3_1_MAX_AXIS_PX),
+            OPENH264_MAX_LONG_EDGE.min(H264_LEVEL_3_1_MAX_AXIS_PX),
+        )
+    };
+    if f64::from(src_w) * scale > f64::from(limit_w) {
+        scale = scale.min(f64::from(limit_w) / f64::from(src_w));
+    }
+    if f64::from(src_h) * scale > f64::from(limit_h) {
+        scale = scale.min(f64::from(limit_h) / f64::from(src_h));
+    }
+
+    let max_even_w = width_cap.map_or(limit_w, |cap| cap.min(limit_w));
+    let mut target_w = round_even_clamped(f64::from(src_w) * scale, MIN_ENCODED_DIM, max_even_w);
+    let mut target_h = round_even_clamped(f64::from(src_h) * scale, MIN_ENCODED_DIM, limit_h);
+
+    // Enforce H.264 Level 3.1 macroblock and macroblocks-per-second budgets so the encoded stream
+    // never exceeds Skydive's negotiated SDP `profile-level-id=42e01f`.
+    let max_mbs = H264_LEVEL_3_1_MAX_MACROBLOCKS.min(H264_LEVEL_3_1_MAX_MBPS / u64::from(fps.max(1))).max(1);
+    let macroblocks = |w: u32, h: u32| u64::from(w.div_ceil(16)).saturating_mul(u64::from(h.div_ceil(16)));
+
+    if macroblocks(target_w, target_h) > max_mbs {
+        let max_pixels = (max_mbs as f64) * 256.0;
+        let cur_pixels = f64::from(target_w) * f64::from(target_h);
+        let ratio = (max_pixels / cur_pixels).sqrt().min(1.0);
+        scale *= ratio;
+        target_w = round_even_clamped(f64::from(src_w) * scale, MIN_ENCODED_DIM, max_even_w);
+        target_h = round_even_clamped(f64::from(src_h) * scale, MIN_ENCODED_DIM, limit_h);
+
+        // Step down cleanly if macroblock ceiling rounding still exceeds the Level 3.1 budget.
+        while macroblocks(target_w, target_h) > max_mbs && (target_w > MIN_ENCODED_DIM || target_h > MIN_ENCODED_DIM) {
+            if target_w >= target_h && target_w > MIN_ENCODED_DIM {
+                target_w = (target_w - 2).max(MIN_ENCODED_DIM);
+                let proportional_h = f64::from(target_w) * f64::from(src_h) / f64::from(src_w);
+                target_h = round_even_clamped(proportional_h, MIN_ENCODED_DIM, target_h);
+            } else if target_h > MIN_ENCODED_DIM {
+                target_h = (target_h - 2).max(MIN_ENCODED_DIM);
+                let proportional_w = f64::from(target_h) * f64::from(src_w) / f64::from(src_h);
+                target_w = round_even_clamped(proportional_w, MIN_ENCODED_DIM, target_w);
+            } else {
+                break;
+            }
+        }
+    }
+
+    Ok((target_w as usize, target_h as usize))
+}
+
+fn round_even_clamped(value: f64, min_even: u32, max_even: u32) -> u32 {
+    let rounded_even = ((value / 2.0).round().max(0.0) as u64).saturating_mul(2);
+    rounded_even.clamp(u64::from(min_even), u64::from(max_even & !1)) as u32
+}
+
+fn target_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
+    let pixels = f64::from(width) * f64::from(height);
+    let fps_factor = f64::from(fps.max(1)).powf(0.6);
+    let raw = (pixels * fps_factor * 0.85).round();
+    if !raw.is_finite() {
+        return MAX_TARGET_BITRATE_BPS;
+    }
+    raw.clamp(f64::from(MIN_TARGET_BITRATE_BPS), f64::from(MAX_TARGET_BITRATE_BPS)) as u32
+}
+
+fn build_encoder(width: u32, height: u32, fps: u32, keyframe_interval: u64) -> Result<Encoder, PlatformError> {
+    let bitrate = target_bitrate_bps(width, height, fps);
+    let intra_period = u32::try_from(keyframe_interval).unwrap_or(u32::MAX);
+
+    // CameraVideoRealTime permits `scene_change_detect(false)` (OpenH264 forces scene-change IDRs
+    // on in ScreenContentRealTime), giving a strictly deterministic IDR cadence (0, N, 2N, ...)
+    // alongside Baseline profile + Level 3.1 compatible with Skydive's SDP `profile-level-id=42e01f`.
+    let cfg = EncoderConfig::new()
+        .bitrate(BitRate::from_bps(bitrate))
+        .max_frame_rate(FrameRate::from_hz(fps.max(1) as f32))
+        .skip_frames(false)
+        .usage_type(UsageType::CameraVideoRealTime)
+        .rate_control_mode(RateControlMode::Quality)
+        .profile(Profile::Baseline)
+        .level(Level::Level_3_1)
+        .sps_pps_strategy(SpsPpsStrategy::ConstantId)
+        .adaptive_quantization(false)
+        .background_detection(false)
+        .scene_change_detect(false)
+        .intra_frame_period(IntraFramePeriod::from_num_frames(intra_period))
+        .vui(VuiConfig::bt601());
+
+    Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg)
+        .map_err(|e| PlatformError::Encode(e.to_string()))
+}
+
+fn validate_rgba_frame(width: usize, height: usize, rgba: &[u8]) -> Result<(), PlatformError> {
+    if width == 0 || height == 0 {
+        return Err(PlatformError::Capture(format!("captured frame has zero dimensions ({width}x{height})")));
+    }
+    let expected = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| PlatformError::Capture(format!("captured frame dimensions overflow ({width}x{height})")))?;
+    if rgba.len() != expected {
+        return Err(PlatformError::Capture(format!(
+            "captured RGBA buffer size mismatch for {width}x{height}: expected {expected} bytes, got {}",
+            rgba.len()
+        )));
+    }
+    Ok(())
+}
+
+struct AxisTaps {
+    start: usize,
+    weights: Vec<u32>,
+}
+
+fn build_triangle_taps(src_len: usize, dst_len: usize) -> Vec<AxisTaps> {
+    let scale = src_len as f64 / dst_len as f64;
+    // Triangle (bilinear) filter: radius 1.0 for 1:1/upscaling, widened to `scale` for downscaling
+    // so >2x HiDPI reductions sample every contributing pixel without aliasing thin UI text.
+    let support = scale.max(1.0);
+    let inv_support = 1.0 / support;
+    let mut taps = Vec::with_capacity(dst_len);
+
+    for dst in 0..dst_len {
+        let center = (dst as f64 + 0.5) * scale - 0.5;
+        let left = (center - support).floor() as isize;
+        let right = (center + support).ceil() as isize;
+
+        let clamped_start = left.clamp(0, src_len as isize - 1) as usize;
+        let clamped_end = right.clamp(0, src_len as isize - 1) as usize;
+        let span = clamped_end - clamped_start + 1;
+        let mut raw = vec![0.0_f64; span];
+        let mut sum = 0.0_f64;
+
+        for idx in left..=right {
+            let dist = ((idx as f64) - center).abs() * inv_support;
+            let weight = (1.0 - dist).max(0.0);
+            if weight > 0.0 {
+                let clamped = idx.clamp(0, src_len as isize - 1) as usize;
+                raw[clamped - clamped_start] += weight;
+                sum += weight;
+            }
+        }
+
+        if sum <= 0.0 {
+            let nearest = center.round().clamp(0.0, (src_len - 1) as f64) as usize;
+            taps.push(AxisTaps { start: nearest, weights: vec![FIXED_WEIGHT_SCALE] });
+            continue;
+        }
+
+        let first_nz = raw.iter().position(|&w| w > 0.0).unwrap_or(0);
+        let last_nz = raw.iter().rposition(|&w| w > 0.0).unwrap_or(raw.len() - 1);
+        let trimmed = &raw[first_nz..=last_nz];
+        let start = clamped_start + first_nz;
+
+        // Quantize to fixed-point weights summing to exactly FIXED_WEIGHT_SCALE so uniform colors
+        // round-trip bit-exactly.
+        let mut weights = Vec::with_capacity(trimmed.len());
+        let mut weight_sum: u32 = 0;
+        let mut max_idx = 0usize;
+        let mut max_val = 0.0_f64;
+        for (i, &w) in trimmed.iter().enumerate() {
+            if w > max_val {
+                max_val = w;
+                max_idx = i;
+            }
+            let q = ((w / sum) * f64::from(FIXED_WEIGHT_SCALE)).floor() as u32;
+            weight_sum += q;
+            weights.push(q);
+        }
+        let remainder = FIXED_WEIGHT_SCALE.saturating_sub(weight_sum);
+        weights[max_idx] += remainder;
+
+        taps.push(AxisTaps { start, weights });
+    }
+    taps
+}
+
+/// Resamples an RGBA8 buffer from `src_w x src_h` to `dst_w x dst_h` using a separable
+/// bilinear/triangle filter. Returns `PlatformError::Capture` on invalid dimensions or buffer size.
+fn resample_rgba_triangle(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Result<Vec<u8>, PlatformError> {
+    validate_rgba_frame(src_w, src_h, src)?;
+    if dst_w == 0 || dst_h == 0 {
+        return Err(PlatformError::Capture(format!("invalid zero target dimensions ({dst_w}x{dst_h})")));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.to_vec());
+    }
+
+    let x_taps = build_triangle_taps(src_w, dst_w);
+    let y_taps = build_triangle_taps(src_h, dst_h);
+
+    let tmp_len = src_h
+        .checked_mul(dst_w)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| PlatformError::Capture("resampler intermediate buffer overflow".into()))?;
+    let dst_len = dst_h
+        .checked_mul(dst_w)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| PlatformError::Capture("resampler output buffer overflow".into()))?;
+
+    let mut tmp = vec![0u8; tmp_len];
+    let half = FIXED_WEIGHT_SCALE / 2;
+
+    // Horizontal pass: src_w x src_h -> dst_w x src_h
+    for y in 0..src_h {
+        let src_row = &src[y * src_w * 4..(y + 1) * src_w * 4];
+        let tmp_row = &mut tmp[y * dst_w * 4..(y + 1) * dst_w * 4];
+        for (dx, tap) in x_taps.iter().enumerate() {
+            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+            let base = tap.start * 4;
+            for (k, &w) in tap.weights.iter().enumerate() {
+                if w == 0 {
+                    continue;
+                }
+                let idx = base + k * 4;
+                r += u32::from(src_row[idx]) * w;
+                g += u32::from(src_row[idx + 1]) * w;
+                b += u32::from(src_row[idx + 2]) * w;
+                a += u32::from(src_row[idx + 3]) * w;
+            }
+            let di = dx * 4;
+            tmp_row[di] = ((r + half) >> 16) as u8;
+            tmp_row[di + 1] = ((g + half) >> 16) as u8;
+            tmp_row[di + 2] = ((b + half) >> 16) as u8;
+            tmp_row[di + 3] = ((a + half) >> 16) as u8;
+        }
+    }
+
+    // Vertical pass: dst_w x src_h -> dst_w x dst_h
+    let mut dst = vec![0u8; dst_len];
+    let row_bytes = dst_w * 4;
+    for (dy, tap) in y_taps.iter().enumerate() {
+        let dst_row = &mut dst[dy * row_bytes..(dy + 1) * row_bytes];
+        for dx in 0..dst_w {
+            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+            let col_off = dx * 4;
+            for (k, &w) in tap.weights.iter().enumerate() {
+                if w == 0 {
+                    continue;
+                }
+                let idx = (tap.start + k) * row_bytes + col_off;
+                r += u32::from(tmp[idx]) * w;
+                g += u32::from(tmp[idx + 1]) * w;
+                b += u32::from(tmp[idx + 2]) * w;
+                a += u32::from(tmp[idx + 3]) * w;
+            }
+            dst_row[col_off] = ((r + half) >> 16) as u8;
+            dst_row[col_off + 1] = ((g + half) >> 16) as u8;
+            dst_row[col_off + 2] = ((b + half) >> 16) as u8;
+            dst_row[col_off + 3] = ((a + half) >> 16) as u8;
+        }
+    }
+
+    Ok(dst)
+}
+
+fn open_platform_backend(target: &CaptureTarget) -> Result<OpenedBackend, PlatformError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::open_linux_backend_with_shm(target, true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        xcap_backend::open_xcap_backend(target)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod xcap_backend {
+    use std::collections::BTreeMap;
+
+    use xcap::Monitor;
+
+    use super::{CaptureBackend, CaptureTarget, CapturedFrame, OpenedBackend, resolve_capture_target};
+    use crate::PlatformError;
+    use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo};
+
+    struct XcapMonitorBackend {
+        monitor: Option<Monitor>,
+        display: DisplayInfo,
+    }
+
+    impl XcapMonitorBackend {
+        fn read_live_display(&self, monitor: &Monitor) -> Result<DisplayInfo, PlatformError> {
+            let x = monitor.x().map_err(|e| PlatformError::Capture(format!("failed to read monitor x: {e}")))?;
+            let y = monitor.y().map_err(|e| PlatformError::Capture(format!("failed to read monitor y: {e}")))?;
+            let width =
+                monitor.width().map_err(|e| PlatformError::Capture(format!("failed to read monitor width: {e}")))?;
+            let height =
+                monitor.height().map_err(|e| PlatformError::Capture(format!("failed to read monitor height: {e}")))?;
+            if width == 0 || height == 0 {
+                return Err(PlatformError::Capture(format!("monitor reported zero dimensions ({width}x{height})")));
+            }
+            let raw_scale = monitor
+                .scale_factor()
+                .map_err(|e| PlatformError::Capture(format!("failed to read monitor scale factor: {e}")))?;
+            if !raw_scale.is_finite() || raw_scale <= 0.0 {
+                return Err(PlatformError::Capture(format!("monitor reported invalid scale factor: {raw_scale}")));
+            }
+            let is_primary = monitor
+                .is_primary()
+                .map_err(|e| PlatformError::Capture(format!("failed to read monitor primary state: {e}")))?;
+            Ok(DisplayInfo {
+                id: self.display.id,
+                name: self.display.name.clone(),
+                x,
+                y,
+                width,
+                height,
+                scale_factor: raw_scale,
+                is_primary,
+            })
+        }
+    }
+
+    impl CaptureBackend for XcapMonitorBackend {
+        fn backend_name(&self) -> &'static str {
+            "xcap"
+        }
+
+        fn capture_rgba(&mut self) -> Result<CapturedFrame, PlatformError> {
+            let monitor = self
+                .monitor
+                .as_ref()
+                .ok_or_else(|| PlatformError::Capture("xcap capture backend has been stopped".into()))?;
+            let before = self.read_live_display(monitor)?;
+            let img = monitor.capture_image().map_err(|e| PlatformError::Capture(e.to_string()))?;
+            let after = self.read_live_display(monitor)?;
+            if before != after {
+                return Err(PlatformError::Capture(
+                    "display geometry changed during capture; discarding uncertain frame".into(),
+                ));
+            }
+            self.display = after.clone();
+            let width = img.width() as usize;
+            let height = img.height() as usize;
+            Ok(CapturedFrame { width, height, rgba: img.into_raw(), updated_display: Some(after) })
+        }
+
+        fn stop(&mut self) {
+            self.monitor = None;
+        }
+    }
+
+    pub(super) fn open_xcap_backend(target: &CaptureTarget) -> Result<OpenedBackend, PlatformError> {
+        let monitors = Monitor::all().map_err(|e| PlatformError::Capture(e.to_string()))?;
+        if monitors.is_empty() {
+            return Err(PlatformError::NoDisplay);
+        }
+
+        let mut displays = Vec::with_capacity(monitors.len());
+        let mut pairs = Vec::with_capacity(monitors.len());
+        for (idx, m) in monitors.into_iter().enumerate() {
+            let id = m.id().unwrap_or(idx as u32);
+            // On macOS, xcap 0.4.1's `Monitor::name()` calls `NSScreen::screens` (main-thread-only
+            // AppKit) with an unchecked MainThreadMarker. Avoid calling it on capture worker threads
+            // and rely on CoreGraphics's unique CGDirectDisplayID (`id`) instead.
+            #[cfg(target_os = "macos")]
+            let name = format!("Display {id}");
+            #[cfg(not(target_os = "macos"))]
+            let name = m.name().unwrap_or_else(|_| format!("Display {idx}"));
+            let x = m.x().unwrap_or(0);
+            let y = m.y().unwrap_or(0);
+            let width = m.width().unwrap_or(0);
+            let height = m.height().unwrap_or(0);
+            let raw_scale = m.scale_factor().unwrap_or(1.0);
+            let scale_factor = if raw_scale.is_finite() && raw_scale > 0.0 { raw_scale } else { 1.0 };
+            let is_primary = m.is_primary().unwrap_or(false);
+            let info = DisplayInfo { id, name, x, y, width, height, scale_factor, is_primary };
+            displays.push(info.clone());
+            pairs.push((info, m));
+        }
+
+        let primary_idx = displays
+            .iter()
+            .position(|d| d.is_primary)
+            .or_else(|| {
+                let distinct = displays
+                    .iter()
+                    .enumerate()
+                    .all(|(i, left)| !displays[i + 1..].iter().any(|right| (left.x, left.y) == (right.x, right.y)));
+                distinct.then(|| displays.iter().position(|d| d.x == 0 && d.y == 0)).flatten()
+            })
+            .unwrap_or(0);
+        for (idx, display) in displays.iter_mut().enumerate() {
+            display.is_primary = idx == primary_idx;
+            pairs[idx].0.is_primary = idx == primary_idx;
+        }
+
+        let coordinate_space = DisplayCoordinateSpace::current_platform();
+        let discovery = DisplayDiscovery {
+            displays,
+            coordinate_space,
+            physical_sizes: BTreeMap::new(),
+            geometry_authoritative: true,
+        };
+        let require_name_match = !cfg!(target_os = "macos");
+        let selected = resolve_capture_target(&discovery, target, require_name_match)?;
+        let selected_idx = pairs
+            .iter()
+            .position(|(info, _)| info.id == selected.id && (!require_name_match || info.name == selected.name))
+            .ok_or_else(|| PlatformError::Capture(format!("failed to bind xcap monitor {:?}", selected.name)))?;
+        let (_, monitor) = pairs.swap_remove(selected_idx);
+
+        let (phys_w, phys_h) = discovery.physical_size(&selected);
+        let initial_source_size = (phys_w.max(16), phys_h.max(16));
+
+        Ok(OpenedBackend {
+            backend: Box::new(XcapMonitorBackend { monitor: Some(monitor), display: selected.clone() }),
+            display: selected,
+            coordinate_space,
+            initial_source_size,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::time::{Duration, Instant};
+
+    use x11rb::connection::Connection;
+    use x11rb::errors::{ConnectionError, ReplyError};
+    use x11rb::protocol::Event;
+    use x11rb::protocol::randr;
+    use x11rb::protocol::render;
+    use x11rb::protocol::shm;
+    use x11rb::protocol::xproto::{
+        self, ChangeWindowAttributesAux, EventMask, ImageFormat, ImageOrder, VisualClass, Window,
+    };
+    use x11rb::rust_connection::RustConnection;
+
+    use super::{CaptureBackend, CaptureTarget, CapturedFrame, OpenedBackend, resolve_capture_target};
+    use crate::display::x11::{
+        DeadlineStream, SharedDeadline, connect_x11_with_deadline, list_x11_displays_on_connection,
+    };
+    use crate::display::{DISCOVERY_TIMEOUT, DisplayDiscovery, DisplayInfo, has_nonempty_env};
+    use crate::{DisplayServer, PlatformError};
+
+    const X11_CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
+    const X11_DETACH_TIMEOUT: Duration = Duration::from_millis(250);
+
+    pub(super) fn open_linux_backend_with_shm(
+        target: &CaptureTarget,
+        allow_shm: bool,
+    ) -> Result<OpenedBackend, PlatformError> {
+        match crate::detect_display_server() {
+            DisplayServer::X11 => {
+                if !has_nonempty_env("DISPLAY") {
+                    return Err(PlatformError::Capture("X11 session detected but $DISPLAY is not set".into()));
+                }
+                open_x11_backend(target, allow_shm)
+            }
+            DisplayServer::Wayland => {
+                if has_nonempty_env("DISPLAY") {
+                    Err(PlatformError::Capture(
+                        "Wayland screen capture requires the XDG Desktop Portal / PipeWire backend \
+                         (not yet implemented); refusing to capture rootless XWayland via $DISPLAY \
+                         because native Wayland windows are not visible there. Run in an X11 session \
+                         or pass --no-video."
+                            .into(),
+                    ))
+                } else {
+                    Err(PlatformError::Capture(
+                        "Wayland screen capture requires the XDG Desktop Portal / PipeWire backend \
+                         (not yet implemented); $DISPLAY is unset so X11 capture is unavailable. \
+                         Run in an X11 session or pass --no-video."
+                            .into(),
+                    ))
+                }
+            }
+            DisplayServer::Headless | DisplayServer::Windows | DisplayServer::MacOS => Err(PlatformError::Capture(
+                "no active graphical session detected ($WAYLAND_DISPLAY and $DISPLAY are unset)".into(),
+            )),
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct ChannelMask {
+        shift: u32,
+        max: u32,
+    }
+
+    impl ChannelMask {
+        pub(super) fn new(mask: u32) -> Result<Self, PlatformError> {
+            if mask == 0 {
+                return Err(PlatformError::Capture("X11 visual color mask is empty".into()));
+            }
+            let shift = mask.trailing_zeros();
+            let max = mask >> shift;
+            if max & (max + 1) != 0 {
+                return Err(PlatformError::Capture(format!("X11 visual color mask {mask:#x} is not contiguous")));
+            }
+            Ok(Self { shift, max })
+        }
+
+        #[inline]
+        fn extract(self, pixel: u32) -> u8 {
+            let value = (pixel >> self.shift) & self.max;
+            if self.max == 0xff { value as u8 } else { ((value * 255 + self.max / 2) / self.max) as u8 }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct X11PixelLayout {
+        pub(super) bits_per_pixel: u8,
+        pub(super) scanline_pad: u8,
+        pub(super) msb_first: bool,
+        pub(super) red: ChannelMask,
+        pub(super) green: ChannelMask,
+        pub(super) blue: ChannelMask,
+    }
+
+    impl X11PixelLayout {
+        pub(super) fn row_stride(&self, width: usize) -> Result<usize, PlatformError> {
+            let bpp = usize::from(self.bits_per_pixel);
+            if !matches!(bpp, 16 | 24 | 32) {
+                return Err(PlatformError::Capture(format!("unsupported X11 bits_per_pixel: {bpp}")));
+            }
+            let pad_bits = usize::from(self.scanline_pad).max(8);
+            let row_bits = width
+                .checked_mul(bpp)
+                .ok_or_else(|| PlatformError::Capture(format!("X11 row width overflow for {width}")))?;
+            let padded_units = row_bits.div_ceil(pad_bits);
+            padded_units
+                .checked_mul(pad_bits / 8)
+                .ok_or_else(|| PlatformError::Capture(format!("X11 scanline stride overflow for {width}")))
+        }
+
+        fn is_bgrx32_lsb(&self) -> bool {
+            !self.msb_first
+                && self.bits_per_pixel == 32
+                && self.red == ChannelMask { shift: 16, max: 0xff }
+                && self.green == ChannelMask { shift: 8, max: 0xff }
+                && self.blue == ChannelMask { shift: 0, max: 0xff }
+        }
+    }
+
+    pub(super) fn decode_x11_zpixmap_to_rgba(
+        data: &[u8],
+        width: usize,
+        height: usize,
+        layout: &X11PixelLayout,
+    ) -> Result<Vec<u8>, PlatformError> {
+        if width == 0 || height == 0 {
+            return Err(PlatformError::Capture(format!("X11 image has zero dimensions ({width}x{height})")));
+        }
+        let stride = layout.row_stride(width)?;
+        let needed = stride
+            .checked_mul(height)
+            .ok_or_else(|| PlatformError::Capture(format!("X11 image buffer size overflow ({width}x{height})")))?;
+        if data.len() < needed {
+            return Err(PlatformError::Capture(format!(
+                "X11 image buffer truncated for {width}x{height}: need {needed} bytes, got {}",
+                data.len()
+            )));
+        }
+
+        let rgba_len = width
+            .checked_mul(height)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| PlatformError::Capture(format!("RGBA buffer size overflow ({width}x{height})")))?;
+        let mut rgba = vec![0u8; rgba_len];
+
+        if layout.is_bgrx32_lsb() {
+            for (y, row) in data[..needed].chunks_exact(stride).enumerate() {
+                let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
+                let (src_pixels, _) = row[..width * 4].as_chunks::<4>();
+                let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
+                for (src_px, dst_px) in src_pixels.iter().zip(dst_pixels.iter_mut()) {
+                    dst_px[0] = src_px[2];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[0];
+                    dst_px[3] = 0xff;
+                }
+            }
+            return Ok(rgba);
+        }
+
+        let bytes_per_pixel = usize::from(layout.bits_per_pixel) / 8;
+        for (y, row) in data[..needed].chunks_exact(stride).enumerate() {
+            let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
+            let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
+            for (src_px, dst_px) in
+                row[..width * bytes_per_pixel].chunks_exact(bytes_per_pixel).zip(dst_pixels.iter_mut())
+            {
+                let pixel = if layout.msb_first {
+                    src_px.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b))
+                } else {
+                    src_px.iter().rev().fold(0u32, |acc, &b| (acc << 8) | u32::from(b))
+                };
+                dst_px[0] = layout.red.extract(pixel);
+                dst_px[1] = layout.green.extract(pixel);
+                dst_px[2] = layout.blue.extract(pixel);
+                dst_px[3] = 0xff;
+            }
+        }
+        Ok(rgba)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct CaptureRect {
+        pub(super) x: i16,
+        pub(super) y: i16,
+        pub(super) width: u16,
+        pub(super) height: u16,
+    }
+
+    /// Validates that a display rectangle lies completely inside the X11 root window without
+    /// clipping, so captured frames remain 1:1 aligned with desktop input coordinates.
+    pub(super) fn verify_unclipped_capture_rect(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        root_width: u32,
+        root_height: u32,
+    ) -> Result<CaptureRect, PlatformError> {
+        if width == 0 || height == 0 {
+            return Err(PlatformError::Capture(format!("display rect ({x},{y} {width}x{height}) has zero extent")));
+        }
+        let x0 = i64::from(x);
+        let y0 = i64::from(y);
+        let x1 = x0 + i64::from(width);
+        let y1 = y0 + i64::from(height);
+        if x0 < 0 || y0 < 0 || x1 > i64::from(root_width) || y1 > i64::from(root_height) {
+            return Err(PlatformError::Capture(format!(
+                "display rect ({x},{y} {width}x{height}) extends outside X11 root window ({root_width}x{root_height}); \
+                 refusing clipped capture to preserve coordinate alignment"
+            )));
+        }
+        let cx =
+            i16::try_from(x0).map_err(|_| PlatformError::Capture(format!("X11 capture origin x={x0} exceeds i16")))?;
+        let cy =
+            i16::try_from(y0).map_err(|_| PlatformError::Capture(format!("X11 capture origin y={y0} exceeds i16")))?;
+        let cw = u16::try_from(width)
+            .map_err(|_| PlatformError::Capture(format!("X11 capture width {width} exceeds u16")))?;
+        let ch = u16::try_from(height)
+            .map_err(|_| PlatformError::Capture(format!("X11 capture height {height} exceeds u16")))?;
+        Ok(CaptureRect { x: cx, y: cy, width: cw, height: ch })
+    }
+
+    /// Validates that an X11 discovery snapshot is authoritative (single-output RandR monitors,
+    /// screen 0, distinct origins - never a merged multi-output group or synthetic full-root
+    /// fallback), contains the bound display with identical `(id, name, x, y, width, height)`, and
+    /// fits unclipped inside the live root window.
+    pub(super) fn verify_x11_layout_unchanged(
+        discovery: &DisplayDiscovery,
+        bound_display: &DisplayInfo,
+        root_width: u32,
+        root_height: u32,
+    ) -> Result<(CaptureRect, DisplayInfo), PlatformError> {
+        if !discovery.geometry_authoritative {
+            return Err(PlatformError::Capture(
+                "X11 display layout is not authoritative (missing single-output RandR geometry, \
+                 multi-output monitor group, overlapping origins, or nonzero screen); refusing \
+                 ambiguous X11 capture"
+                    .into(),
+            ));
+        }
+        let matched = resolve_capture_target(discovery, &CaptureTarget::Display(bound_display.clone()), true)?;
+        if (matched.x, matched.y, matched.width, matched.height)
+            != (bound_display.x, bound_display.y, bound_display.width, bound_display.height)
+        {
+            return Err(PlatformError::Capture(format!(
+                "X11 display {:?} (id={}) geometry changed from ({},{} {}x{}) to ({},{} {}x{}); \
+                 reopen capture to stay aligned with input coordinates",
+                matched.name,
+                matched.id,
+                bound_display.x,
+                bound_display.y,
+                bound_display.width,
+                bound_display.height,
+                matched.x,
+                matched.y,
+                matched.width,
+                matched.height,
+            )));
+        }
+        let rect = verify_unclipped_capture_rect(
+            matched.x,
+            matched.y,
+            matched.width,
+            matched.height,
+            root_width,
+            root_height,
+        )?;
+        Ok((rect, matched))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct RandrTimestamps {
+        pub(super) timestamp: u32,
+        pub(super) config_timestamp: u32,
+    }
+
+    fn query_randr_timestamps(
+        conn: &RustConnection<DeadlineStream>,
+        root: Window,
+    ) -> Result<RandrTimestamps, PlatformError> {
+        let reply = randr::get_screen_resources_current(conn, root)
+            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetScreenResourcesCurrent send failed: {e}")))?
+            .reply()
+            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetScreenResourcesCurrent reply failed: {e}")))?;
+        Ok(RandrTimestamps { timestamp: reply.timestamp, config_timestamp: reply.config_timestamp })
+    }
+
+    /// Validates that a RandR monitor's rectangle matches its bound output's active CRTC scanout
+    /// bounds so a manually defined monitor (`xrandr --setmonitor`) cannot silently expose pixels
+    /// from an adjacent output.
+    pub(super) fn verify_output_crtc_bounds(
+        display: &DisplayInfo,
+        crtc_rect: Option<(i32, i32, u32, u32)>,
+    ) -> Result<(), PlatformError> {
+        let Some((cx, cy, cw, ch)) = crtc_rect else {
+            return Err(PlatformError::Capture(format!(
+                "X11 RandR output {:?} (id={}) has no active CRTC scanout",
+                display.name, display.id
+            )));
+        };
+        if (display.x, display.y, display.width, display.height) != (cx, cy, cw, ch) {
+            return Err(PlatformError::Capture(format!(
+                "X11 RandR monitor {:?} rect ({},{} {}x{}) does not match output CRTC scanout ({},{} {}x{}); \
+                 refusing capture that may span another output",
+                display.name, display.x, display.y, display.width, display.height, cx, cy, cw, ch
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_identity_transform(t: &render::Transform) -> bool {
+        t.matrix11 > 0
+            && t.matrix11 == t.matrix22
+            && t.matrix22 == t.matrix33
+            && t.matrix12 == 0
+            && t.matrix13 == 0
+            && t.matrix21 == 0
+            && t.matrix23 == 0
+            && t.matrix31 == 0
+            && t.matrix32 == 0
+    }
+
+    fn query_output_crtc_rect(
+        conn: &RustConnection<DeadlineStream>,
+        output: u32,
+        config_timestamp: u32,
+    ) -> Result<Option<(i32, i32, u32, u32)>, PlatformError> {
+        let out_info = randr::get_output_info(conn, output, config_timestamp)
+            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetOutputInfo send failed: {e}")))?
+            .reply()
+            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetOutputInfo reply failed: {e}")))?;
+        if out_info.crtc == 0 {
+            return Ok(None);
+        }
+        let crtc_info = randr::get_crtc_info(conn, out_info.crtc, config_timestamp)
+            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetCrtcInfo send failed: {e}")))?
+            .reply()
+            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetCrtcInfo reply failed: {e}")))?;
+        if !crtc_info.outputs.contains(&output) || crtc_info.width == 0 || crtc_info.height == 0 {
+            return Ok(None);
+        }
+        let panning = randr::get_panning(conn, out_info.crtc)
+            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetPanning send failed: {e}")))?
+            .reply()
+            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetPanning reply failed: {e}")))?;
+        if panning.width != 0 || panning.height != 0 {
+            return Err(PlatformError::Capture(format!(
+                "X11 RandR CRTC {} has active panning ({}x{}); refusing capture outside verified viewport",
+                out_info.crtc, panning.width, panning.height
+            )));
+        }
+        let transform = randr::get_crtc_transform(conn, out_info.crtc)
+            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetCrtcTransform send failed: {e}")))?
+            .reply()
+            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetCrtcTransform reply failed: {e}")))?;
+        if transform.has_transforms && !is_identity_transform(&transform.current_transform) {
+            return Err(PlatformError::Capture(format!(
+                "X11 RandR CRTC {} has a non-identity transform; refusing capture with unverified framebuffer footprint",
+                out_info.crtc
+            )));
+        }
+        Ok(Some((
+            i32::from(crtc_info.x),
+            i32::from(crtc_info.y),
+            u32::from(crtc_info.width),
+            u32::from(crtc_info.height),
+        )))
+    }
+
+    fn drain_topology_change_events(
+        conn: &RustConnection<DeadlineStream>,
+        root: Window,
+    ) -> Result<bool, PlatformError> {
+        let mut saw_change = false;
+        while let Some(event) =
+            conn.poll_for_event().map_err(|e| PlatformError::Capture(format!("X11 event poll failed: {e}")))?
+        {
+            match event {
+                Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => saw_change = true,
+                Event::ConfigureNotify(ev) if ev.window == root => saw_change = true,
+                _ => {}
+            }
+        }
+        Ok(saw_change)
+    }
+
+    struct XShmSegment {
+        seg: shm::Seg,
+        ptr: *mut libc::c_void,
+        len: usize,
+        attached: bool,
+    }
+
+    // SAFETY: XShmSegment exclusively owns its SysV shared memory mapping and is only read or
+    // detached through `&self`/`&mut self`.
+    unsafe impl Send for XShmSegment {}
+
+    impl XShmSegment {
+        fn try_create(conn: &RustConnection<DeadlineStream>, byte_len: usize) -> Option<Self> {
+            let version = match shm::query_version(conn) {
+                Ok(cookie) => cookie.reply().ok()?,
+                Err(_) => return None,
+            };
+            if version.major_version == 0 || byte_len == 0 {
+                return None;
+            }
+
+            // SAFETY: shmget allocates a private SysV shared-memory segment owned by this user.
+            let shm_id = unsafe { libc::shmget(libc::IPC_PRIVATE, byte_len, libc::IPC_CREAT | 0o600) };
+            if shm_id < 0 {
+                tracing::debug!(
+                    "XShm shmget({byte_len}) failed: {}; falling back to GetImage",
+                    std::io::Error::last_os_error()
+                );
+                return None;
+            }
+
+            // SAFETY: shmat attaches the segment we just created with read/write permissions.
+            let ptr = unsafe { libc::shmat(shm_id, std::ptr::null(), 0) };
+            if ptr == (-1isize as *mut libc::c_void) {
+                tracing::debug!("XShm shmat failed: {}; falling back to GetImage", std::io::Error::last_os_error());
+                // SAFETY: shm_id was allocated above and is unused after shmat failure.
+                unsafe {
+                    libc::shmctl(shm_id, libc::IPC_RMID, std::ptr::null_mut());
+                }
+                return None;
+            }
+
+            // On Linux, marking IPC_RMID immediately after local `shmat` (before the X server
+            // round-trip) lets the X server attach while our process holds the mapping and
+            // guarantees kernel cleanup even if SIGKILL arrives during `shm::attach`.
+            // SAFETY: shm_id is valid and mapped locally above.
+            let rmid_rc = unsafe { libc::shmctl(shm_id, libc::IPC_RMID, std::ptr::null_mut()) };
+            if rmid_rc != 0 {
+                tracing::debug!(
+                    "XShm shmctl(IPC_RMID) failed: {}; falling back to GetImage",
+                    std::io::Error::last_os_error()
+                );
+                // SAFETY: ptr was returned by shmat above.
+                unsafe {
+                    libc::shmdt(ptr);
+                }
+                return None;
+            }
+
+            let seg = match conn.generate_id() {
+                Ok(id) => id,
+                Err(_) => {
+                    // SAFETY: ptr was returned by shmat above.
+                    unsafe {
+                        libc::shmdt(ptr);
+                    }
+                    return None;
+                }
+            };
+
+            let Ok(shmid_u32) = u32::try_from(shm_id) else {
+                // SAFETY: ptr was returned by shmat above.
+                unsafe {
+                    libc::shmdt(ptr);
+                }
+                return None;
+            };
+
+            let attach_ok = shm::attach(conn, seg, shmid_u32, false).is_ok_and(|cookie| cookie.check().is_ok());
+            if !attach_ok {
+                tracing::debug!("XShm attach rejected by X server; falling back to GetImage");
+                // SAFETY: ptr was returned by shmat above.
+                unsafe {
+                    libc::shmdt(ptr);
+                }
+                return None;
+            }
+
+            Some(Self { seg, ptr, len: byte_len, attached: true })
+        }
+
+        fn detach(&mut self, conn: &RustConnection<DeadlineStream>, deadline: &SharedDeadline) {
+            if self.attached {
+                deadline.set(Instant::now() + X11_DETACH_TIMEOUT);
+                let _ = shm::detach(conn, self.seg);
+                let _ = conn.flush();
+                self.attached = false;
+            }
+        }
+
+        fn as_slice(&self) -> &[u8] {
+            // SAFETY: ptr points to a valid attached shared memory mapping of self.len bytes
+            // that remains mapped until Drop.
+            unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+        }
+    }
+
+    impl Drop for XShmSegment {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: ptr was returned by shmat and is detached exactly once here.
+                unsafe {
+                    libc::shmdt(self.ptr);
+                }
+                self.ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
+    struct X11CaptureBackend {
+        conn: Option<RustConnection<DeadlineStream>>,
+        deadline: SharedDeadline,
+        screen_num: usize,
+        root: Window,
+        bound_display: DisplayInfo,
+        rect: CaptureRect,
+        layout: X11PixelLayout,
+        shm: Option<XShmSegment>,
+    }
+
+    impl X11CaptureBackend {
+        fn verify_live_topology(
+            &self,
+            conn: &RustConnection<DeadlineStream>,
+        ) -> Result<(RandrTimestamps, DisplayInfo), PlatformError> {
+            let timestamps = query_randr_timestamps(conn, self.root)?;
+            let root_geom = xproto::get_geometry(conn, self.root)
+                .map_err(|e| PlatformError::Capture(format!("X11 GetGeometry send failed: {e}")))?
+                .reply()
+                .map_err(|e| PlatformError::Capture(format!("X11 GetGeometry reply failed: {e}")))?;
+            let discovery = list_x11_displays_on_connection(conn, self.screen_num)?;
+            let (_, verified_display) = verify_x11_layout_unchanged(
+                &discovery,
+                &self.bound_display,
+                u32::from(root_geom.width),
+                u32::from(root_geom.height),
+            )?;
+            let crtc_rect = query_output_crtc_rect(conn, verified_display.id, timestamps.config_timestamp)?;
+            verify_output_crtc_bounds(&verified_display, crtc_rect)?;
+            Ok((timestamps, verified_display))
+        }
+
+        fn capture_via_get_image(
+            conn: &RustConnection<DeadlineStream>,
+            root: Window,
+            rect: CaptureRect,
+            layout: &X11PixelLayout,
+        ) -> Result<Vec<u8>, PlatformError> {
+            let reply =
+                xproto::get_image(conn, ImageFormat::Z_PIXMAP, root, rect.x, rect.y, rect.width, rect.height, u32::MAX)
+                    .map_err(|e| PlatformError::Capture(format!("X11 GetImage send failed: {e}")))?
+                    .reply()
+                    .map_err(|e| PlatformError::Capture(format!("X11 GetImage reply failed: {e}")))?;
+            decode_x11_zpixmap_to_rgba(&reply.data, usize::from(rect.width), usize::from(rect.height), layout)
+        }
+    }
+
+    impl CaptureBackend for X11CaptureBackend {
+        fn backend_name(&self) -> &'static str {
+            if self.shm.is_some() { "x11-shm" } else { "x11-getimage" }
+        }
+
+        fn capture_rgba(&mut self) -> Result<CapturedFrame, PlatformError> {
+            self.deadline.set(Instant::now() + X11_CAPTURE_TIMEOUT);
+
+            let (ts_before, _) = {
+                let conn = self
+                    .conn
+                    .as_ref()
+                    .ok_or_else(|| PlatformError::Capture("X11 capture backend has been stopped".into()))?;
+                // Clear notifications from earlier idle intervals before bracketing this capture;
+                // `verify_live_topology` below checks whether our bound display still matches.
+                let _ = drain_topology_change_events(conn, self.root)?;
+                let snapshot = self.verify_live_topology(conn)?;
+                if drain_topology_change_events(conn, self.root)? {
+                    return Err(PlatformError::Capture(
+                        "X11 display topology changed during pre-capture verification; discarding frame".into(),
+                    ));
+                }
+                snapshot
+            };
+
+            let rgba = {
+                let conn = self
+                    .conn
+                    .as_ref()
+                    .ok_or_else(|| PlatformError::Capture("X11 capture backend has been stopped".into()))?;
+                let mut captured = None;
+                if let Some(shm_seg) = self.shm.as_mut() {
+                    match shm::get_image(
+                        conn,
+                        self.root,
+                        self.rect.x,
+                        self.rect.y,
+                        self.rect.width,
+                        self.rect.height,
+                        u32::MAX,
+                        u8::from(ImageFormat::Z_PIXMAP),
+                        shm_seg.seg,
+                        0,
+                    ) {
+                        Ok(cookie) => match cookie.reply() {
+                            Ok(_) => {
+                                captured = Some(decode_x11_zpixmap_to_rgba(
+                                    shm_seg.as_slice(),
+                                    usize::from(self.rect.width),
+                                    usize::from(self.rect.height),
+                                    &self.layout,
+                                )?);
+                            }
+                            Err(ReplyError::ConnectionError(err)) => {
+                                return Err(PlatformError::Capture(format!(
+                                    "X11 ShmGetImage connection failed: {err}"
+                                )));
+                            }
+                            Err(ReplyError::X11Error(err)) => {
+                                tracing::warn!(
+                                    "X11 ShmGetImage returned X11 error ({err:?}); detaching SHM and falling back to GetImage"
+                                );
+                                shm_seg.detach(conn, &self.deadline);
+                                self.shm = None;
+                            }
+                        },
+                        Err(ConnectionError::UnsupportedExtension) => {
+                            shm_seg.detach(conn, &self.deadline);
+                            self.shm = None;
+                        }
+                        Err(err) => {
+                            return Err(PlatformError::Capture(format!("X11 ShmGetImage request failed: {err}")));
+                        }
+                    }
+                }
+                match captured {
+                    Some(rgba) => rgba,
+                    None => Self::capture_via_get_image(conn, self.root, self.rect, &self.layout)?,
+                }
+            };
+
+            // Re-verify topology AFTER pixel acquisition so a concurrent monitor swap/reconfigure
+            // during GetImage/ShmGetImage discards the uncertain frame instead of forwarding pixels
+            // from the wrong monitor.
+            let (ts_after, verified_display) = {
+                let conn = self
+                    .conn
+                    .as_ref()
+                    .ok_or_else(|| PlatformError::Capture("X11 capture backend has been stopped".into()))?;
+                let snapshot = self.verify_live_topology(conn)?;
+                if drain_topology_change_events(conn, self.root)? {
+                    return Err(PlatformError::Capture(
+                        "X11 display topology notification observed during pixel acquisition; discarding uncertain frame"
+                            .into(),
+                    ));
+                }
+                snapshot
+            };
+            if ts_after != ts_before {
+                return Err(PlatformError::Capture(
+                    "X11 RandR topology changed during pixel acquisition; discarding uncertain frame".into(),
+                ));
+            }
+
+            Ok(CapturedFrame {
+                width: usize::from(self.rect.width),
+                height: usize::from(self.rect.height),
+                rgba,
+                updated_display: Some(verified_display),
+            })
+        }
+
+        fn stop(&mut self) {
+            if let Some(conn) = self.conn.take() {
+                if let Some(mut shm_seg) = self.shm.take() {
+                    shm_seg.detach(&conn, &self.deadline);
+                }
+                drop(conn);
+            } else {
+                self.shm = None;
+            }
+        }
+    }
+
+    impl Drop for X11CaptureBackend {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    fn resolve_x11_pixel_layout(
+        conn: &RustConnection<DeadlineStream>,
+        screen_num: usize,
+    ) -> Result<(Window, u32, u32, X11PixelLayout), PlatformError> {
+        let setup = conn.setup();
+        let screen = setup.roots.get(screen_num).or_else(|| setup.roots.first()).ok_or(PlatformError::NoDisplay)?;
+        let root = screen.root;
+        let root_geom = xproto::get_geometry(conn, root)
+            .map_err(|e| PlatformError::Capture(format!("X11 GetGeometry send failed: {e}")))?
+            .reply()
+            .map_err(|e| PlatformError::Capture(format!("X11 GetGeometry reply failed: {e}")))?;
+        let root_w = u32::from(root_geom.width);
+        let root_h = u32::from(root_geom.height);
+        let depth = screen.root_depth;
+        let root_visual_id = screen.root_visual;
+
+        let visual = screen
+            .allowed_depths
+            .iter()
+            .filter(|d| d.depth == depth)
+            .flat_map(|d| d.visuals.iter())
+            .find(|v| v.visual_id == root_visual_id)
+            .ok_or_else(|| PlatformError::Capture(format!("X11 root visual {root_visual_id:#x} not found")))?;
+
+        if visual.class != VisualClass::TRUE_COLOR {
+            return Err(PlatformError::Capture(format!(
+                "unsupported X11 visual class: {:?} (only TrueColor is supported)",
+                visual.class
+            )));
+        }
+
+        let format = setup
+            .pixmap_formats
+            .iter()
+            .find(|f| f.depth == depth)
+            .ok_or_else(|| PlatformError::Capture(format!("X11 pixmap format for depth {depth} not found")))?;
+
+        let layout = X11PixelLayout {
+            bits_per_pixel: format.bits_per_pixel,
+            scanline_pad: format.scanline_pad,
+            msb_first: setup.image_byte_order == ImageOrder::MSB_FIRST,
+            red: ChannelMask::new(visual.red_mask)?,
+            green: ChannelMask::new(visual.green_mask)?,
+            blue: ChannelMask::new(visual.blue_mask)?,
+        };
+        Ok((root, root_w, root_h, layout))
+    }
+
+    fn open_x11_backend(target: &CaptureTarget, allow_shm: bool) -> Result<OpenedBackend, PlatformError> {
+        let deadline_instant = Instant::now() + DISCOVERY_TIMEOUT;
+        let (conn, screen_num, shared_deadline) = connect_x11_with_deadline(deadline_instant)?;
+        let (root, root_w, root_h, layout) = resolve_x11_pixel_layout(&conn, screen_num)?;
+        // Subscribe to RandR topology notifications and root StructureNotify (ConfigureNotify,
+        // emitted by RandR SetMonitor/DeleteMonitor even when resource timestamps do not advance)
+        // so transient A->B->A layout changes during pixel acquisition discard the frame.
+        randr::select_input(
+            &conn,
+            root,
+            randr::NotifyMask::SCREEN_CHANGE | randr::NotifyMask::CRTC_CHANGE | randr::NotifyMask::OUTPUT_CHANGE,
+        )
+        .map_err(|e| PlatformError::Capture(format!("X11 RandR SelectInput send failed: {e}")))?
+        .check()
+        .map_err(|e| PlatformError::Capture(format!("X11 RandR SelectInput failed: {e}")))?;
+        xproto::change_window_attributes(
+            &conn,
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+        )
+        .map_err(|e| PlatformError::Capture(format!("X11 root StructureNotify subscribe send failed: {e}")))?
+        .check()
+        .map_err(|e| PlatformError::Capture(format!("X11 root StructureNotify subscribe failed: {e}")))?;
+        let bound_timestamps = query_randr_timestamps(&conn, root)?;
+        let discovery = list_x11_displays_on_connection(&conn, screen_num)?;
+        if !discovery.geometry_authoritative {
+            return Err(PlatformError::Capture(
+                "X11 display layout is not authoritative (missing single-output RandR geometry, \
+                 multi-output monitor group, overlapping origins, or nonzero screen); refusing \
+                 ambiguous X11 capture"
+                    .into(),
+            ));
+        }
+        let selected = resolve_capture_target(&discovery, target, true)?;
+        let (rect, verified_display) = verify_x11_layout_unchanged(&discovery, &selected, root_w, root_h)?;
+        let crtc_rect = query_output_crtc_rect(&conn, verified_display.id, bound_timestamps.config_timestamp)?;
+        verify_output_crtc_bounds(&verified_display, crtc_rect)?;
+        // Drain any initial notifications queued before our baseline snapshot.
+        let _ = drain_topology_change_events(&conn, root)?;
+
+        let shm = if allow_shm {
+            let stride = layout.row_stride(usize::from(rect.width))?;
+            let shm_bytes = stride
+                .checked_mul(usize::from(rect.height))
+                .ok_or_else(|| PlatformError::Capture("X11 SHM buffer size overflow".into()))?;
+            XShmSegment::try_create(&conn, shm_bytes)
+        } else {
+            None
+        };
+        if shm.is_some() {
+            tracing::debug!(
+                "Opened X11 MIT-SHM capture for {} ({}x{} @ {},{})",
+                verified_display.name,
+                rect.width,
+                rect.height,
+                rect.x,
+                rect.y
+            );
+        } else {
+            tracing::debug!(
+                "Opened X11 GetImage capture for {} ({}x{} @ {},{})",
+                verified_display.name,
+                rect.width,
+                rect.height,
+                rect.x,
+                rect.y
+            );
+        }
+
+        let coordinate_space = discovery.coordinate_space;
+        let initial_source_size = (u32::from(rect.width), u32::from(rect.height));
+        let backend = X11CaptureBackend {
+            conn: Some(conn),
+            deadline: shared_deadline,
+            screen_num,
+            root,
+            bound_display: verified_display.clone(),
+            rect,
+            layout,
+            shm,
+        };
+
+        Ok(OpenedBackend {
+            backend: Box::new(backend),
+            display: verified_display,
+            coordinate_space,
+            initial_source_size,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use openh264::decoder::Decoder;
+    use openh264::formats::YUVSource;
+
+    use super::*;
+
+    struct MockBackend {
+        frames: VecDeque<Result<CapturedFrame, PlatformError>>,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl MockBackend {
+        fn new(frames: Vec<Result<CapturedFrame, PlatformError>>, stopped: Arc<AtomicBool>) -> Self {
+            Self { frames: frames.into(), stopped }
+        }
+    }
+
+    impl CaptureBackend for MockBackend {
+        fn backend_name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn capture_rgba(&mut self) -> Result<CapturedFrame, PlatformError> {
+            self.frames.pop_front().unwrap_or_else(|| Err(PlatformError::Capture("mock backend exhausted".into())))
+        }
+
+        fn stop(&mut self) {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn capturer_is_send_on_unix() {
+        fn assert_send<T: Send>() {}
+        assert_send::<H264ScreenCapturer>();
+    }
+
+    fn make_solid_rgba(width: usize, height: usize, r: u8, g: u8, b: u8) -> Vec<u8> {
+        let mut buf = vec![0u8; width * height * 4];
+        for px in buf.as_chunks_mut::<4>().0 {
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+            px[3] = 255;
+        }
+        buf
+    }
+
+    fn make_test_pattern_rgba(width: usize, height: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = (y * width + x) * 4;
+                let left = x < width / 2;
+                let top = y < height / 2;
+                let (r, g, b) = match (left, top) {
+                    (true, true) => (240, 20, 20),
+                    (false, true) => (20, 230, 20),
+                    (true, false) => (20, 30, 240),
+                    (false, false) => (240, 240, 20),
+                };
+                buf[idx] = r;
+                buf[idx + 1] = g;
+                buf[idx + 2] = b;
+                buf[idx + 3] = 255;
+            }
+        }
+        buf
+    }
+
+    fn sample_discovery() -> DisplayDiscovery {
+        let mut physical_sizes = BTreeMap::new();
+        physical_sizes.insert(10, (1920, 1080));
+        physical_sizes.insert(20, (2560, 1440));
+        DisplayDiscovery {
+            displays: vec![
+                DisplayInfo {
+                    id: 10,
+                    name: "DP-1".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_factor: 1.0,
+                    is_primary: false,
+                },
+                DisplayInfo {
+                    id: 20,
+                    name: "HDMI-1".into(),
+                    x: 1920,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                    scale_factor: 2.0,
+                    is_primary: true,
+                },
+            ],
+            coordinate_space: DisplayCoordinateSpace::Logical,
+            physical_sizes,
+            geometry_authoritative: true,
+        }
+    }
+
+    #[test]
+    fn encoded_dimensions_enforce_even_bounds_aspect_ratio_and_level_3_1() {
+        assert_eq!(compute_encoded_dimensions(1280, 720, 1280, 4).unwrap(), (1280, 720));
+        assert_eq!(compute_encoded_dimensions(1920, 1080, 1280, 4).unwrap(), (1280, 720));
+        assert_eq!(compute_encoded_dimensions(2560, 1440, 1280, 4).unwrap(), (1280, 720));
+        assert_eq!(compute_encoded_dimensions(1366, 768, 1280, 4).unwrap(), (1280, 720));
+
+        // 16:10 1280x800 @ 4fps exceeds Level 3.1's 3,600 MB limit (80x50=4,000), so it scales
+        // down cleanly to fit within 3,600 MBs while preserving aspect ratio.
+        let (w1610, h1610) = compute_encoded_dimensions(1280, 800, 1280, 4).unwrap();
+        assert_eq!(w1610 % 2, 0);
+        assert_eq!(h1610 % 2, 0);
+        assert!(w1610.div_ceil(16) * h1610.div_ceil(16) <= H264_LEVEL_3_1_MAX_MACROBLOCKS as usize);
+        assert!(((w1610 as f64 / h1610 as f64) - (1280.0 / 800.0)).abs() < 0.02);
+
+        // High fps (60 fps) respects Level 3.1's 108,000 MB/s budget (<= 1,800 MB/frame).
+        let (w60, h60) = compute_encoded_dimensions(1280, 720, 1280, 60).unwrap();
+        assert!(w60.div_ceil(16) * h60.div_ceil(16) * 60 <= H264_LEVEL_3_1_MAX_MBPS as usize);
+
+        // Extreme aspect ratios respect Level 3.1's per-axis limit (<= 169 MBs = 2704 px).
+        let (w_ultra, h_ultra) = compute_encoded_dimensions(3840, 240, 3840, 4).unwrap();
+        assert!(w_ultra <= H264_LEVEL_3_1_MAX_AXIS_PX as usize);
+        assert!(w_ultra.div_ceil(16) <= 169);
+        assert!(w_ultra.div_ceil(16) * h_ultra.div_ceil(16) <= H264_LEVEL_3_1_MAX_MACROBLOCKS as usize);
+        let (w_tall, h_tall) = compute_encoded_dimensions(240, 3840, 3840, 4).unwrap();
+        assert!(h_tall <= H264_LEVEL_3_1_MAX_AXIS_PX as usize);
+        assert!(h_tall.div_ceil(16) <= 169);
+        assert!(w_tall.div_ceil(16) * h_tall.div_ceil(16) <= H264_LEVEL_3_1_MAX_MACROBLOCKS as usize);
+
+        // Odd source smaller than max_width still yields even dimensions >= 16.
+        let (w, h) = compute_encoded_dimensions(101, 57, 1280, 4).unwrap();
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+        assert!(w >= 16 && h >= 16);
+
+        // Very small max_width clamps cleanly to >= 16 even dimensions.
+        assert_eq!(compute_encoded_dimensions(1280, 720, 32, 4).unwrap(), (32, 18));
+        assert_eq!(compute_encoded_dimensions(1280, 720, 12, 4).unwrap(), (16, 16));
+        assert_eq!(compute_encoded_dimensions(10, 10, 1280, 4).unwrap(), (16, 16));
+
+        // Large 5K HiDPI source with large or 0 max_width is still capped to Level 3.1 (3,600 MBs).
+        let (w5k, h5k) = compute_encoded_dimensions(5120, 2880, 5120, 4).unwrap();
+        assert_eq!((w5k, h5k), (1280, 720));
+        let (wp, hp) = compute_encoded_dimensions(2880, 5120, 5000, 4).unwrap();
+        assert!(wp.div_ceil(16) * hp.div_ceil(16) <= H264_LEVEL_3_1_MAX_MACROBLOCKS as usize);
+        let (w0, h0) = compute_encoded_dimensions(1920, 1080, 0, 4).unwrap();
+        assert_eq!((w0, h0), (1280, 720));
+
+        // Zero source dimensions error instead of panicking.
+        assert!(compute_encoded_dimensions(0, 720, 1280, 4).is_err());
+        assert!(compute_encoded_dimensions(1280, 0, 1280, 4).is_err());
+    }
+
+    #[test]
+    fn triangle_resampler_preserves_uniform_gradients_edges_and_rejects_bad_buffers() {
+        let solid = make_solid_rgba(101, 57, 173, 42, 219);
+        let out = resample_rgba_triangle(&solid, 101, 57, 64, 36).unwrap();
+        assert_eq!(out.len(), 64 * 36 * 4);
+        for px in out.as_chunks::<4>().0 {
+            assert_eq!(px, &[173, 42, 219, 255]);
+        }
+
+        let (sw, sh) = (256, 32);
+        let mut grad = vec![0u8; sw * sh * 4];
+        for y in 0..sh {
+            for x in 0..sw {
+                let idx = (y * sw + x) * 4;
+                grad[idx] = x as u8;
+                grad[idx + 1] = 255 - x as u8;
+                grad[idx + 2] = 128;
+                grad[idx + 3] = 255;
+            }
+        }
+        let down = resample_rgba_triangle(&grad, sw, sh, 64, 16).unwrap();
+        for x in 1..64 {
+            let prev = down[(8 * 64 + (x - 1)) * 4];
+            let curr = down[(8 * 64 + x) * 4];
+            assert!(curr >= prev, "gradient not monotonic at x={x}: {prev} -> {curr}");
+        }
+        assert!((i32::from(down[(8 * 64 + 32) * 4]) - 128).abs() <= 4);
+
+        let mut split = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let v = if x < 2 { 255 } else { 0 };
+                let idx = (y * 4 + x) * 4;
+                split[idx..idx + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let half = resample_rgba_triangle(&split, 4, 4, 2, 2).unwrap();
+        assert!(half[0] >= 200, "left pixel should stay bright, got {}", half[0]);
+        assert!(half[4] <= 55, "right pixel should stay dark, got {}", half[4]);
+
+        // 4x HiDPI downscaling of a 1px vertical text stroke must remain visible.
+        let (tw, th) = (64, 16);
+        let mut stroke = make_solid_rgba(tw, th, 0, 0, 0);
+        for y in 0..th {
+            let idx = (y * tw + 17) * 4;
+            stroke[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let down_4x = resample_rgba_triangle(&stroke, tw, th, 16, 16).unwrap();
+        let max_luma = (0..16).map(|x| down_4x[(8 * 16 + x) * 4]).max().unwrap();
+        assert!(max_luma >= 30, "1px stroke vanished during 4x downscale: max_luma={max_luma}");
+
+        assert!(resample_rgba_triangle(&[0u8; 10], 4, 4, 2, 2).is_err());
+        assert!(resample_rgba_triangle(&[], 0, 4, 2, 2).is_err());
+        assert!(resample_rgba_triangle(&solid, 101, 57, 0, 36).is_err());
+    }
+
+    #[test]
+    fn monitor_target_selection_enforces_stable_identity_without_silent_fallback() {
+        let discovery = sample_discovery();
+
+        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Primary, true).unwrap().id, 20);
+        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Index(0), true).unwrap().id, 10);
+        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Index(1), true).unwrap().id, 20);
+        assert!(resolve_capture_target(&discovery, &CaptureTarget::Index(2), true).is_err());
+
+        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Id(10), true).unwrap().name, "DP-1");
+        assert!(resolve_capture_target(&discovery, &CaptureTarget::Id(999), true).is_err());
+
+        // Exact (id, name) match succeeds even if geometry moved since discovery.
+        let moved_dp1 = DisplayInfo {
+            id: 10,
+            name: "DP-1".into(),
+            x: 500,
+            y: 500,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Display(moved_dp1), true).unwrap().id, 10);
+
+        // Reused id with conflicting name is rejected instead of silently binding another monitor.
+        let conflicting_name = DisplayInfo {
+            id: 10,
+            name: "eDP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        assert!(resolve_capture_target(&discovery, &CaptureTarget::Display(conflicting_name), true).is_err());
+
+        // Same rectangle with different id and name is rejected (no silent rectangle fallback).
+        let stale_rect_only = DisplayInfo {
+            id: 99,
+            name: "OLD-MON".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        assert!(resolve_capture_target(&discovery, &CaptureTarget::Display(stale_rect_only), true).is_err());
+
+        // Blank name is rejected when strict verified identity matching is required.
+        let blank_name = DisplayInfo {
+            id: 10,
+            name: "   ".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        assert!(resolve_capture_target(&discovery, &CaptureTarget::Display(blank_name), true).is_err());
+
+        // macOS mode (`require_name_match = false`) binds by unique CGDirectDisplayID even when
+        // synthetic worker names differ from main-thread AppKit friendly names.
+        let macos_friendly = DisplayInfo {
+            id: 20,
+            name: "Built-in Retina Display".into(),
+            x: 1920,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_factor: 2.0,
+            is_primary: true,
+        };
+        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Display(macos_friendly), false).unwrap().id, 20);
+
+        let empty = DisplayDiscovery {
+            displays: vec![],
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            physical_sizes: BTreeMap::new(),
+            geometry_authoritative: false,
+        };
+        assert!(matches!(resolve_capture_target(&empty, &CaptureTarget::Primary, true), Err(PlatformError::NoDisplay)));
+    }
+
+    #[test]
+    fn h264_round_trip_matches_42e01f_sps_and_exact_idr_cadence_across_scene_cuts() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let fps = 2; // keyframe_interval = 4 -> strictly frames 0 and 4 are IDR, even across abrupt cuts.
+        let scenes = [
+            make_solid_rgba(320, 180, 0, 0, 0),
+            make_solid_rgba(320, 180, 255, 255, 255),
+            make_solid_rgba(320, 180, 255, 0, 0),
+            make_test_pattern_rgba(320, 180),
+            make_solid_rgba(320, 180, 0, 255, 0),
+            make_solid_rgba(320, 180, 0, 0, 255),
+        ];
+        let frames: Vec<_> = scenes
+            .into_iter()
+            .map(|rgba| Ok(CapturedFrame { width: 320, height: 180, rgba, updated_display: None }))
+            .collect();
+
+        let display = DisplayInfo {
+            id: 1,
+            name: "Test-1".into(),
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 180,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let mut capturer = H264ScreenCapturer::from_opened(
+            OpenedBackend {
+                backend: Box::new(MockBackend::new(frames, Arc::clone(&stopped))),
+                display,
+                coordinate_space: DisplayCoordinateSpace::Physical,
+                initial_source_size: (320, 180),
+            },
+            320,
+            fps,
+        )
+        .unwrap();
+
+        let mut stream_decoder = Decoder::new().unwrap();
+        for idx in 0..6 {
+            let encoded = capturer.capture_and_encode().unwrap();
+            assert_eq!((encoded.width, encoded.height), (320, 180));
+            let expected_keyframe = idx % 4 == 0;
+            assert_eq!(encoded.is_keyframe, expected_keyframe, "frame {idx} keyframe mismatch");
+
+            let nal_info = inspect_annex_b_frame(&encoded.annex_b);
+            assert_eq!(nal_info.has_idr, expected_keyframe, "frame {idx} IDR NAL mismatch");
+
+            if expected_keyframe {
+                let sps = nal_info.sps.expect("IDR keyframe must carry SPS");
+                assert!(
+                    sps.is_compatible_with_42e01f(),
+                    "SPS must match 42e01f (Constrained Baseline <= 3.1), got {sps:?}"
+                );
+                assert!(nal_info.has_pps, "IDR keyframe must carry PPS");
+                // Prove every scheduled keyframe is independently decodable on a fresh decoder.
+                let mut fresh_decoder = Decoder::new().unwrap();
+                let fresh = fresh_decoder.decode(&encoded.annex_b).unwrap().expect("IDR must decode independently");
+                assert_eq!(fresh.dimensions(), (320, 180));
+            }
+
+            let decoded = stream_decoder.decode(&encoded.annex_b).unwrap().expect("every frame must decode");
+            assert_eq!(decoded.dimensions(), (320, 180));
+        }
+
+        capturer.stop();
+        assert!(capturer.is_stopped());
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(capturer.capture_and_encode().is_err());
+
+        // Verify 1280x800 @ 4fps (16:10) scales cleanly to Level 3.1 (42e01f) instead of Level 3.2.
+        let widescreen_display = DisplayInfo {
+            id: 2,
+            name: "Widescreen-1".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let mut ws_capturer = H264ScreenCapturer::from_opened(
+            OpenedBackend {
+                backend: Box::new(MockBackend::new(
+                    vec![Ok(CapturedFrame {
+                        width: 1280,
+                        height: 800,
+                        rgba: make_test_pattern_rgba(1280, 800),
+                        updated_display: None,
+                    })],
+                    Arc::new(AtomicBool::new(false)),
+                )),
+                display: widescreen_display,
+                coordinate_space: DisplayCoordinateSpace::Physical,
+                initial_source_size: (1280, 800),
+            },
+            1280,
+            4,
+        )
+        .unwrap();
+        let ws_frame = ws_capturer.capture_and_encode().unwrap();
+        assert!(ws_frame.is_keyframe);
+        let ws_sps = parse_annex_b_sps(&ws_frame.annex_b).expect("16:10 IDR must carry SPS");
+        assert!(ws_sps.is_compatible_with_42e01f(), "16:10 SPS must stay within 42e01f, got {ws_sps:?}");
+        let mut ws_decoder = Decoder::new().unwrap();
+        let ws_decoded = ws_decoder.decode(&ws_frame.annex_b).unwrap().expect("16:10 IDR must decode");
+        assert_eq!(ws_decoded.dimensions(), (ws_frame.width as usize, ws_frame.height as usize));
+
+        // Verify extreme aspect ratio (3840x240 @ 4fps) stays within Level 3.1 per-axis limit (<= 169 MBs).
+        let ultrawide_display = DisplayInfo {
+            id: 3,
+            name: "Ultra-1".into(),
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 240,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let mut uw_capturer = H264ScreenCapturer::from_opened(
+            OpenedBackend {
+                backend: Box::new(MockBackend::new(
+                    vec![Ok(CapturedFrame {
+                        width: 3840,
+                        height: 240,
+                        rgba: make_test_pattern_rgba(3840, 240),
+                        updated_display: None,
+                    })],
+                    Arc::new(AtomicBool::new(false)),
+                )),
+                display: ultrawide_display,
+                coordinate_space: DisplayCoordinateSpace::Physical,
+                initial_source_size: (3840, 240),
+            },
+            3840,
+            4,
+        )
+        .unwrap();
+        let uw_frame = uw_capturer.capture_and_encode().unwrap();
+        let uw_sps = parse_annex_b_sps(&uw_frame.annex_b).expect("ultrawide IDR must carry SPS");
+        assert!(uw_sps.is_compatible_with_42e01f(), "ultrawide SPS must stay within 42e01f, got {uw_sps:?}");
+    }
+
+    #[test]
+    fn hidpi_and_dynamic_frame_resizes_reconcile_cleanly_without_panicking() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let display = DisplayInfo {
+            id: 2,
+            name: "Retina-1".into(),
+            x: 100,
+            y: 50,
+            width: 640,
+            height: 360,
+            scale_factor: 2.0,
+            is_primary: true,
+        };
+        let resized_display = DisplayInfo {
+            id: 2,
+            name: "Retina-1".into(),
+            x: 200,
+            y: 100,
+            width: 400,
+            height: 300,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let frames = vec![
+            Ok(CapturedFrame {
+                width: 1280,
+                height: 720,
+                rgba: make_test_pattern_rgba(1280, 720),
+                updated_display: None,
+            }),
+            Ok(CapturedFrame { width: 1280, height: 720, rgba: vec![0u8; 16], updated_display: None }),
+            Ok(CapturedFrame {
+                width: 400,
+                height: 300,
+                rgba: make_test_pattern_rgba(400, 300),
+                updated_display: Some(resized_display.clone()),
+            }),
+        ];
+
+        let mut capturer = H264ScreenCapturer::from_opened(
+            OpenedBackend {
+                backend: Box::new(MockBackend::new(frames, Arc::clone(&stopped))),
+                display,
+                coordinate_space: DisplayCoordinateSpace::Logical,
+                initial_source_size: (1280, 720),
+            },
+            640,
+            4,
+        )
+        .unwrap();
+
+        let f0 = capturer.capture_and_encode().unwrap();
+        assert_eq!((f0.width, f0.height), (640, 360));
+        assert!(f0.is_keyframe);
+        assert_eq!(
+            capturer.geometry(),
+            CaptureGeometry { source_width: 1280, source_height: 720, encoded_width: 640, encoded_height: 360 }
+        );
+        assert_eq!(capturer.resolve_encoded_point(320.0, 180.0), (420, 230));
+
+        assert!(capturer.capture_and_encode().is_err());
+
+        let f2 = capturer.capture_and_encode().unwrap();
+        assert_eq!((f2.width, f2.height), (400, 300));
+        assert!(f2.is_keyframe, "resolution change must emit a fresh IDR keyframe");
+        assert!(parse_annex_b_sps(&f2.annex_b).is_some_and(|s| s.is_compatible_with_42e01f()));
+        assert_eq!(capturer.dimensions(), (400, 300));
+        assert_eq!(capturer.display(), &resized_display);
+        assert_eq!(capturer.resolve_encoded_point(0.0, 0.0), (200, 100));
+
+        let mut decoder = Decoder::new().unwrap();
+        let decoded = decoder.decode(&f2.annex_b).unwrap().expect("resized IDR must decode");
+        assert_eq!(decoded.dimensions(), (400, 300));
+
+        drop(capturer);
+        assert!(stopped.load(Ordering::SeqCst), "Drop must stop capture backend");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_zpixmap_decoder_and_layout_verification_reject_clipping_moves_unplugs_and_non_authoritative() {
+        use linux::{
+            CaptureRect, ChannelMask, X11PixelLayout, decode_x11_zpixmap_to_rgba, is_identity_transform,
+            verify_output_crtc_bounds, verify_unclipped_capture_rect, verify_x11_layout_unchanged,
+        };
+        use x11rb::protocol::render;
+
+        let bgrx = X11PixelLayout {
+            bits_per_pixel: 32,
+            scanline_pad: 32,
+            msb_first: false,
+            red: ChannelMask::new(0x00ff_0000).unwrap(),
+            green: ChannelMask::new(0x0000_ff00).unwrap(),
+            blue: ChannelMask::new(0x0000_00ff).unwrap(),
+        };
+        let raw = [0x33, 0x22, 0x11, 0x00, 0xcc, 0xbb, 0xaa, 0x00];
+        let rgba = decode_x11_zpixmap_to_rgba(&raw, 2, 1, &bgrx).unwrap();
+        assert_eq!(rgba, vec![0x11, 0x22, 0x33, 0xff, 0xaa, 0xbb, 0xcc, 0xff]);
+
+        let xrgb_msb = X11PixelLayout { msb_first: true, ..bgrx };
+        let rgba_msb = decode_x11_zpixmap_to_rgba(&[0x00, 0x11, 0x22, 0x33], 1, 1, &xrgb_msb).unwrap();
+        assert_eq!(rgba_msb, vec![0x11, 0x22, 0x33, 0xff]);
+
+        let rgb565 = X11PixelLayout {
+            bits_per_pixel: 16,
+            scanline_pad: 32,
+            msb_first: false,
+            red: ChannelMask::new(0xf800).unwrap(),
+            green: ChannelMask::new(0x07e0).unwrap(),
+            blue: ChannelMask::new(0x001f).unwrap(),
+        };
+        assert_eq!(rgb565.row_stride(1).unwrap(), 4);
+        let rgba_565 = decode_x11_zpixmap_to_rgba(&[0x00, 0xf8, 0xaa, 0xbb], 1, 1, &rgb565).unwrap();
+        assert_eq!(rgba_565, vec![255, 0, 0, 255]);
+        assert!(decode_x11_zpixmap_to_rgba(&[0u8; 3], 1, 1, &bgrx).is_err());
+
+        // Unclipped rect succeeds; clipped or out-of-bounds rect is rejected so capture and input
+        // coordinates never diverge.
+        assert_eq!(
+            verify_unclipped_capture_rect(0, 0, 1280, 720, 1280, 720).unwrap(),
+            CaptureRect { x: 0, y: 0, width: 1280, height: 720 }
+        );
+        assert!(verify_unclipped_capture_rect(-200, 0, 1000, 500, 1280, 720).is_err());
+        assert!(verify_unclipped_capture_rect(1000, 0, 500, 500, 1280, 720).is_err());
+        assert!(verify_unclipped_capture_rect(2000, 0, 100, 100, 1280, 720).is_err());
+
+        let original_dp1 = DisplayInfo {
+            id: 10,
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let stable_discovery = DisplayDiscovery {
+            displays: vec![original_dp1.clone()],
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            physical_sizes: BTreeMap::from([(10, (1280, 720))]),
+            geometry_authoritative: true,
+        };
+        let (rect, verified) = verify_x11_layout_unchanged(&stable_discovery, &original_dp1, 1280, 720).unwrap();
+        assert_eq!(rect, CaptureRect { x: 0, y: 0, width: 1280, height: 720 });
+        assert_eq!(verified, original_dp1);
+
+        // Non-authoritative layout (e.g. merged multi-output RandR group or synthetic full-root
+        // fallback) is rejected instead of silently broadening capture.
+        let mut non_auth = stable_discovery.clone();
+        non_auth.geometry_authoritative = false;
+        assert!(verify_x11_layout_unchanged(&non_auth, &original_dp1, 1280, 720).is_err());
+
+        // Monitor swap moves DP-1 from x=0 to x=1280; rejected so capture does not diverge from
+        // the session's startup input mapping.
+        let swapped_discovery = DisplayDiscovery {
+            displays: vec![
+                DisplayInfo {
+                    id: 20,
+                    name: "HDMI-1".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                    scale_factor: 1.0,
+                    is_primary: true,
+                },
+                DisplayInfo {
+                    id: 10,
+                    name: "DP-1".into(),
+                    x: 1280,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                    scale_factor: 1.0,
+                    is_primary: false,
+                },
+            ],
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            physical_sizes: BTreeMap::from([(20, (1280, 720)), (10, (1280, 720))]),
+            geometry_authoritative: true,
+        };
+        assert!(verify_x11_layout_unchanged(&swapped_discovery, &original_dp1, 2560, 720).is_err());
+
+        // Unplugging DP-1 fails verification even when HDMI-1 now occupies (0,0 1280x720).
+        let unplugged_discovery = DisplayDiscovery {
+            displays: vec![DisplayInfo {
+                id: 20,
+                name: "HDMI-1".into(),
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                scale_factor: 1.0,
+                is_primary: true,
+            }],
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            physical_sizes: BTreeMap::from([(20, (1280, 720))]),
+            geometry_authoritative: true,
+        };
+        assert!(verify_x11_layout_unchanged(&unplugged_discovery, &original_dp1, 1280, 720).is_err());
+
+        // CRTC scanout bounds must match the monitor rectangle exactly; a custom monitor extending
+        // beyond its output's CRTC into an adjacent output is rejected.
+        assert!(verify_output_crtc_bounds(&original_dp1, Some((0, 0, 1280, 720))).is_ok());
+        assert!(verify_output_crtc_bounds(&original_dp1, Some((0, 0, 640, 720))).is_err());
+        assert!(verify_output_crtc_bounds(&original_dp1, None).is_err());
+
+        // Identity CRTC transform passes; translated or scaled CRTC transform is rejected.
+        let identity = render::Transform {
+            matrix11: 0x1_0000,
+            matrix12: 0,
+            matrix13: 0,
+            matrix21: 0,
+            matrix22: 0x1_0000,
+            matrix23: 0,
+            matrix31: 0,
+            matrix32: 0,
+            matrix33: 0x1_0000,
+        };
+        assert!(is_identity_transform(&identity));
+        let translated = render::Transform { matrix13: 0x64_0000, ..identity };
+        assert!(!is_identity_transform(&translated));
+        let scaled = render::Transform { matrix11: 0x2_0000, ..identity };
+        assert!(!is_identity_transform(&scaled));
+    }
 }

@@ -9,7 +9,10 @@ mod perfuncted;
 use serde::{Deserialize, Serialize};
 
 pub use audio::{AudioDeviceSummary, probe_audio_devices};
-pub use capture::{EncodedVideoFrame, H264ScreenCapturer};
+pub use capture::{
+    AnnexBFrameInfo, CaptureGeometry, CaptureTarget, EncodedVideoFrame, H264ScreenCapturer, H264SpsInfo,
+    inspect_annex_b_frame, parse_annex_b_sps,
+};
 pub use display::{
     DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, list_displays, list_displays_detailed, primary_display,
 };
@@ -74,7 +77,11 @@ fn diagnostics_notes(display_server: DisplayServer, input_backend: InputBackendK
 
     match display_server {
         DisplayServer::Wayland => {
-            notes.push("Wayland detected: screen capture uses XDG Desktop Portal / PipeWire (via xcap).".into());
+            notes.push(
+                "Wayland detected: native XDG Desktop Portal / PipeWire screen capture is not yet implemented; \
+                 run in an X11 session or pass --no-video until PipeWire capture lands."
+                    .into(),
+            );
             match input_backend {
                 InputBackendKind::LinuxYdotool => {
                     notes.push("Input injection will use `ydotool` (ensure `ydotoold` daemon is running with /dev/uinput access).".into());
@@ -86,7 +93,7 @@ fn diagnostics_notes(display_server: DisplayServer, input_backend: InputBackendK
             }
         }
         DisplayServer::X11 => {
-            notes.push("X11 detected: screen capture uses XCB/XShm (xcap).".into());
+            notes.push("X11 detected: screen capture uses X11 XShm/GetImage (x11rb).".into());
             if input_backend != InputBackendKind::LinuxPerfuncted {
                 notes.push("Input uses XTest (enigo).".into());
             }

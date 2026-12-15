@@ -14,7 +14,7 @@ Built by reverse-engineering the macOS-exclusive `Skydive.app` (`com.openai.sky.
 | `opendyv-protocol` | Strongly-typed Skydive v1 wire protocol: `SkydiveAppBootstrap`, SDP offer/answer, all DataChannel `ServerEvent` / `ClientEvent` JSON schemas, desktop & ink command AST + DSL parser, memory & telemetry types |
 | `opendyv-auth` | ChatGPT/Codex OAuth resolver (`$OPENDYV_ACCESS_TOKEN`, `~/.codex/auth.json`, and `codex app-server` JSON-RPC) + `/backend-api/tbo/primary` & `/backend-api/wham/usage` client |
 | `opendyv-transceiver` | Pure-Rust `webrtc-rs` peer connection (`video/H264` track `"screen"`, `audio/opus` 48 kHz stereo, pre-negotiated DataChannel `id=0` `label=""`) + HTTP SDP signaling client (`https://chatgpt.com/realtime/sd`) |
-| `opendyv-platform` | Cross-platform screen capture (`xcap`: PipeWire/XDG Portal & X11 on Linux, DXGI on Windows, CoreGraphics on macOS), OpenH264 Annex-B encoder, input injection (`enigo` + Linux Wayland `ydotool` auto-detection), audio device probe (`cpal`), and overlay state machine |
+| `opendyv-platform` | Cross-platform screen capture (direct bounded X11 MIT-SHM/`GetImage` via `x11rb` on Linux X11; `xcap` DXGI on Windows and CoreGraphics on macOS; native Wayland Portal/PipeWire capture pending), OpenH264 Annex-B encoder, input injection (`enigo` + Linux Wayland `ydotool` auto-detection), audio device probe (`cpal`), and overlay state machine |
 | `opendyv-app` | `opendyv` CLI, interactive live session runner, diagnostics (`doctor`, `probe`, `auth`, `exec`), and cross-platform floating `egui` launcher (`gui`) |
 | `opendyv-lab` | Validation-lab target window (`opendyv-lab`): fills an X11 or Wayland display with a fixed color grid for pixel assertions and logs every pointer, scroll and keyboard event it receives as JSONL (`--log` or `$OPENDYV_LAB_LOG`); mock Skydive backend and signaling server on `127.0.0.1` (`opendyv-mock`), and the same server in-process for tests with scriptable HTTP faults and a loopback WebRTC peer that answers offers, sends scripted server events, records client events and decodes the client's H.264 screen video (`opendyv_lab::mock`) |
 
@@ -48,7 +48,7 @@ cargo run -- gui
 
 ### Linux (Wayland & X11)
 - **Display server auto-detection**: Detects `$XDG_SESSION_TYPE` / `$WAYLAND_DISPLAY` / `$DISPLAY`.
-- **Screen capture**: Uses `xcap` (XDG Desktop Portal + PipeWire on Wayland; XCB/XShm on X11).
+- **Screen capture**: Uses direct bounded X11 MIT-SHM / `GetImage` (`x11rb`) on X11. Native Wayland XDG Desktop Portal + PipeWire capture is pending (attempting capture on Wayland returns an actionable error; use an X11 session or `--no-video` until it lands).
   - Build deps on Debian/Ubuntu: `sudo apt install pkg-config libdbus-1-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libxrandr-dev libpipewire-0.3-dev libclang-dev libasound2-dev libxdo-dev libegl1-mesa-dev libxkbcommon-dev libwayland-dev`
 - **Input injection**:
   - **X11**: Uses XTest directly via `enigo`.

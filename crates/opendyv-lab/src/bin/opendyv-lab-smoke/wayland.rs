@@ -23,7 +23,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1:
 use crate::capture::parse_ppm;
 use crate::expect::{Injector, LogTail};
 use crate::supervisor::{Supervisor, deadline};
-use crate::{Context, DisplayProbe, HEIGHT, WIDTH, check_capture, expect, probe_displays};
+use crate::{Context, DisplayProbe, HEIGHT, WIDTH, check_capture, expect, probe_capture_error, probe_displays};
 
 const PORTAL_TOOL: Duration = Duration::from_secs(30);
 const OUTPUT: &str = "HEADLESS-1";
@@ -135,6 +135,13 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     expect::input_round(supervisor, &mut log, &mut input, context.timeout, context.say)?;
 
     verify_multi_output_hidpi_discovery(supervisor, context)?;
+
+    let capture_err = probe_capture_error(supervisor, deadline(context.timeout)?)?;
+    supervisor.check_daemons()?;
+    if !capture_err.to_lowercase().contains("wayland") || !capture_err.contains("$DISPLAY") {
+        bail!("unexpected pure-Wayland capture error message: {capture_err}");
+    }
+    (context.say)("capture (H264ScreenCapturer pure Wayland): returned actionable error (Portal/PipeWire pending)");
 
     (context.gap)(
         "pixels are read through wlr-screencopy (grim); frames from the portal's PipeWire ScreenCast stream are not compared",

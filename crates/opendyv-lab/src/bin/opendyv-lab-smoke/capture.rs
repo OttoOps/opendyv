@@ -1,7 +1,7 @@
 use std::fmt;
 
 use anyhow::{Result, bail, ensure};
-use opendyv_lab::fiducial::{Pattern, Rgb};
+use opendyv_lab::fiducial::{COLUMNS, Cell, Pattern, ROWS, Rgb, cell_color};
 
 const XWD_HEADER_FIELDS: usize = 25;
 const XWD_COLOR_SIZE: usize = 12;
@@ -75,6 +75,94 @@ pub fn compare(frame: &Frame, pattern: &Pattern) -> Result<Comparison> {
                 comparison.mismatched += 1;
                 if comparison.examples.len() < MISMATCH_EXAMPLES {
                     comparison.examples.push((x, y, expected, found));
+                }
+            }
+        }
+    }
+    Ok(comparison)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellComparison {
+    pub checked: u32,
+    pub mismatched: u32,
+    pub max_delta: u8,
+    pub examples: Vec<(u32, u32, Rgb, Rgb, u8)>,
+}
+
+#[cfg(test)]
+impl CellComparison {
+    pub fn matches(&self) -> bool {
+        self.mismatched == 0
+    }
+}
+
+impl fmt::Display for CellComparison {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}/{} fiducial cells match (max delta {})",
+            self.checked - self.mismatched,
+            self.checked,
+            self.max_delta
+        )?;
+        for (col, row, expected, found, delta) in &self.examples {
+            write!(f, "; cell ({col},{row}) expected {} found {} (delta {delta})", hex(*expected), hex(*found))?;
+        }
+        Ok(())
+    }
+}
+
+/// Compares the interior mean color of every cell in a lossy (e.g. H.264 YUV420) frame against the
+/// fiducial pattern. Insets each cell by 1/6 of its extent to avoid chroma-subsampling and
+/// deblocking transitions along cell borders.
+pub fn compare_cells_tolerant(frame: &Frame, pattern: &Pattern, max_channel_delta: u8) -> Result<CellComparison> {
+    ensure!(
+        (frame.width, frame.height) == (pattern.width(), pattern.height()),
+        "capture is {}x{}, the fiducial is {}x{}",
+        frame.width,
+        frame.height,
+        pattern.width(),
+        pattern.height()
+    );
+    let mut comparison = CellComparison { checked: 0, mismatched: 0, max_delta: 0, examples: Vec::new() };
+    for row in 0..ROWS {
+        for column in 0..COLUMNS {
+            let cell = Cell { column, row };
+            let bounds = pattern.cell_bounds(cell).expect("cell lies within COLUMNS x ROWS");
+            let expected = cell_color(cell);
+            let cell_w = bounds.right - bounds.left;
+            let cell_h = bounds.bottom - bounds.top;
+            let inset_x = if cell_w >= 4 { (cell_w / 6).max(1) } else { 0 };
+            let inset_y = if cell_h >= 4 { (cell_h / 6).max(1) } else { 0 };
+            let x0 = bounds.left + inset_x;
+            let x1 = bounds.right.saturating_sub(inset_x).max(x0 + 1);
+            let y0 = bounds.top + inset_y;
+            let y1 = bounds.bottom.saturating_sub(inset_y).max(y0 + 1);
+
+            let (mut r_sum, mut g_sum, mut b_sum, mut count) = (0u64, 0u64, 0u64, 0u64);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let px = frame.pixel(x, y);
+                    r_sum += u64::from(px.r);
+                    g_sum += u64::from(px.g);
+                    b_sum += u64::from(px.b);
+                    count += 1;
+                }
+            }
+            let found = Rgb::new(
+                ((r_sum + count / 2) / count) as u8,
+                ((g_sum + count / 2) / count) as u8,
+                ((b_sum + count / 2) / count) as u8,
+            );
+            let delta =
+                found.r.abs_diff(expected.r).max(found.g.abs_diff(expected.g)).max(found.b.abs_diff(expected.b));
+            comparison.checked += 1;
+            comparison.max_delta = comparison.max_delta.max(delta);
+            if delta > max_channel_delta {
+                comparison.mismatched += 1;
+                if comparison.examples.len() < MISMATCH_EXAMPLES {
+                    comparison.examples.push((column, row, expected, found, delta));
                 }
             }
         }
@@ -280,5 +368,33 @@ mod tests {
         bytes.truncate(bytes.len() - 1);
         assert!(parse_xwd(&bytes).is_err());
         assert!(parse_xwd(&bytes[..20]).is_err());
+    }
+
+    #[test]
+    fn tolerant_cell_comparison_accepts_small_lossy_drift_and_rejects_wrong_cells() {
+        let pattern = Pattern::new(160, 100).unwrap();
+        let mut pixels = pattern_pixels(&pattern);
+        for px in &mut pixels {
+            px.r = if px.r > 128 { px.r - 10 } else { px.r + 10 };
+            px.g = if px.g > 128 { px.g - 8 } else { px.g + 8 };
+        }
+        let drifted = Frame::new(160, 100, pixels.clone()).unwrap();
+        let ok = compare_cells_tolerant(&drifted, &pattern, 24).unwrap();
+        assert!(ok.matches(), "{ok}");
+        assert_eq!(ok.checked, COLUMNS * ROWS);
+        assert_eq!(ok.max_delta, 10);
+
+        // Corrupt the interior of cell (2, 0) (normally RED -> make it BLUE).
+        let bounds = pattern.cell_bounds(Cell { column: 2, row: 0 }).unwrap();
+        for y in bounds.top..bounds.bottom {
+            for x in bounds.left..bounds.right {
+                pixels[(y * 160 + x) as usize] = Rgb::BLUE;
+            }
+        }
+        let broken = Frame::new(160, 100, pixels).unwrap();
+        let fail = compare_cells_tolerant(&broken, &pattern, 24).unwrap();
+        assert_eq!(fail.mismatched, 1);
+        assert_eq!(fail.examples[0].0, 2);
+        assert_eq!(fail.examples[0].1, 0);
     }
 }

@@ -51,7 +51,10 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{Context, DisplayProbe, HEIGHT, WIDTH, check_capture, probe_displays};
+pub use linux::{
+    CaptureProbe, Context, DisplayProbe, HEIGHT, WIDTH, check_capture, probe_capture, probe_capture_error,
+    probe_capture_without_shm, probe_displays,
+};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -67,19 +70,23 @@ mod linux {
 
     use anyhow::{Context as _, Result, bail};
     use clap::{Parser, ValueEnum};
-    use opendyv_lab::fiducial::Pattern;
+    use opendyv_lab::fiducial::{Pattern, Rgb};
     use opendyv_platform::{
-        DisplayCoordinateSpace, DisplayInfo, DisplayServer, detect_display_server, list_displays_detailed,
+        DisplayCoordinateSpace, DisplayInfo, DisplayServer, H264ScreenCapturer, detect_display_server,
+        inspect_annex_b_frame, list_displays_detailed,
     };
+    use openh264::decoder::Decoder;
+    use openh264::formats::YUVSource;
     use serde::{Deserialize, Serialize};
 
-    use crate::capture::{Comparison, Frame, compare};
+    use crate::capture::{Comparison, Frame, compare, compare_cells_tolerant};
     use crate::supervisor::{self, Interrupted, Supervisor, pause};
     use crate::{wayland, x11};
 
     pub const WIDTH: u32 = 1280;
     pub const HEIGHT: u32 = 720;
     const CAPTURE_RETRY: Duration = Duration::from_millis(250);
+    const H264_CELL_TOLERANCE: u8 = 32;
     const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
     #[derive(Debug, Parser)]
@@ -99,6 +106,21 @@ mod linux {
 
         #[arg(long, default_value_t = 20, help = "Seconds to wait for each step")]
         timeout: u64,
+
+        #[arg(long, hide = true, default_value_t = WIDTH)]
+        max_width: u32,
+
+        #[arg(long, hide = true, default_value_t = 2)]
+        fps: u32,
+
+        #[arg(long, hide = true, default_value_t = 5)]
+        frames: usize,
+
+        #[arg(long, hide = true)]
+        expect_error: bool,
+
+        #[arg(long, hide = true)]
+        no_shm: bool,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -107,6 +129,8 @@ mod linux {
         Wayland,
         #[value(name = "probe-displays", hide = true)]
         ProbeDisplays,
+        #[value(name = "probe-capture", hide = true)]
+        ProbeCapture,
     }
 
     impl Session {
@@ -115,6 +139,7 @@ mod linux {
                 Session::X11 => "x11",
                 Session::Wayland => "wayland",
                 Session::ProbeDisplays => "probe-displays",
+                Session::ProbeCapture => "probe-capture",
             }
         }
 
@@ -122,7 +147,7 @@ mod linux {
             match self {
                 Session::X11 => x11::TOOLS,
                 Session::Wayland => wayland::TOOLS,
-                Session::ProbeDisplays => &[],
+                Session::ProbeDisplays | Session::ProbeCapture => &[],
             }
         }
     }
@@ -167,6 +192,308 @@ mod linux {
         };
         if let Err(err) = serde_json::to_writer(io::stdout(), &probe) {
             eprintln!("cannot serialize display probe: {err}");
+            return ExitCode::FAILURE;
+        }
+        ExitCode::SUCCESS
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct CaptureProbe {
+        pub backend: String,
+        pub display: DisplayInfo,
+        pub coordinate_space: DisplayCoordinateSpace,
+        pub encoded_width: u32,
+        pub encoded_height: u32,
+        pub decoded_width: u32,
+        pub decoded_height: u32,
+        pub frames_captured: usize,
+        pub frames_decoded: usize,
+        pub frames_compared: usize,
+        pub keyframe_indices: Vec<usize>,
+        pub independent_keyframe_decodes: usize,
+        pub sps_profile_idc: u8,
+        pub sps_constraint_flags: u8,
+        pub sps_level_idc: u8,
+        pub cells_checked: u32,
+        pub cells_mismatched: u32,
+        pub max_channel_delta: u8,
+        pub comparison_summary: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct CaptureErrorProbe {
+        error: String,
+    }
+
+    pub fn probe_capture(
+        supervisor: &mut Supervisor,
+        max_width: u32,
+        fps: u32,
+        frames: usize,
+        until: Instant,
+    ) -> Result<CaptureProbe> {
+        probe_capture_inner(supervisor, max_width, fps, frames, false, until)
+    }
+
+    pub fn probe_capture_without_shm(
+        supervisor: &mut Supervisor,
+        max_width: u32,
+        fps: u32,
+        frames: usize,
+        until: Instant,
+    ) -> Result<CaptureProbe> {
+        probe_capture_inner(supervisor, max_width, fps, frames, true, until)
+    }
+
+    fn probe_capture_inner(
+        supervisor: &mut Supervisor,
+        max_width: u32,
+        fps: u32,
+        frames: usize,
+        no_shm: bool,
+        until: Instant,
+    ) -> Result<CaptureProbe> {
+        let exe = std::env::current_exe().context("cannot locate opendyv-lab-smoke for capture probe")?;
+        let mw = max_width.to_string();
+        let fps_s = fps.to_string();
+        let frames_s = frames.to_string();
+        let mut args = vec!["probe-capture", "--max-width", &mw, "--fps", &fps_s, "--frames", &frames_s];
+        if no_shm {
+            args.push("--no-shm");
+        }
+        let output = supervisor.run_named("probe-capture", exe, args, until)?;
+        serde_json::from_slice(&output.stdout).context("cannot parse capture probe JSON")
+    }
+
+    pub fn probe_capture_error(supervisor: &mut Supervisor, until: Instant) -> Result<String> {
+        let exe = std::env::current_exe().context("cannot locate opendyv-lab-smoke for capture error probe")?;
+        let output = supervisor.run_named("probe-capture", exe, ["probe-capture", "--expect-error"], until)?;
+        let parsed: CaptureErrorProbe =
+            serde_json::from_slice(&output.stdout).context("cannot parse capture error probe JSON")?;
+        Ok(parsed.error)
+    }
+
+    fn run_probe_capture(args: &Args) -> ExitCode {
+        if args.expect_error {
+            match H264ScreenCapturer::open_primary(args.max_width, args.fps) {
+                Ok(_) => {
+                    eprintln!("expected H264ScreenCapturer::open_primary to fail, but it succeeded");
+                    return ExitCode::FAILURE;
+                }
+                Err(err) => {
+                    let payload = CaptureErrorProbe { error: err.to_string() };
+                    if let Err(ser) = serde_json::to_writer(io::stdout(), &payload) {
+                        eprintln!("cannot serialize capture error probe: {ser}");
+                        return ExitCode::FAILURE;
+                    }
+                    return ExitCode::SUCCESS;
+                }
+            }
+        }
+
+        let open_result = if args.no_shm {
+            H264ScreenCapturer::open_primary_without_shm(args.max_width, args.fps)
+        } else {
+            H264ScreenCapturer::open_primary(args.max_width, args.fps)
+        };
+        let mut capturer = match open_result {
+            Ok(capturer) => capturer,
+            Err(err) => {
+                eprintln!("H264ScreenCapturer open failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let initial_backend = capturer.backend_name().to_owned();
+        let display = capturer.display().clone();
+        let coordinate_space = capturer.coordinate_space();
+        let (encoded_width, encoded_height) = capturer.dimensions();
+
+        let mut decoder = match Decoder::new() {
+            Ok(decoder) => decoder,
+            Err(err) => {
+                eprintln!("OpenH264 Decoder::new failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let frame_count = args.frames.max(1);
+        let mut keyframe_indices = Vec::new();
+        let mut independent_keyframe_decodes = 0usize;
+        let mut sps_info = None;
+        let mut frames_decoded = 0usize;
+        let mut frames_compared = 0usize;
+        let mut decoded_dims = (0u32, 0u32);
+        let mut worst_comparison = None;
+
+        for idx in 0..frame_count {
+            let encoded = match capturer.capture_and_encode() {
+                Ok(frame) => frame,
+                Err(err) => {
+                    eprintln!("capture_and_encode failed on frame {idx}: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if capturer.backend_name() != initial_backend {
+                eprintln!(
+                    "capture backend changed on frame {idx} from {initial_backend:?} to {:?}",
+                    capturer.backend_name()
+                );
+                return ExitCode::FAILURE;
+            }
+            if (encoded.width, encoded.height) != (encoded_width, encoded_height) {
+                eprintln!(
+                    "frame {idx} encoded dimensions {}x{} differed from expected {}x{}",
+                    encoded.width, encoded.height, encoded_width, encoded_height
+                );
+                return ExitCode::FAILURE;
+            }
+
+            let nal_info = inspect_annex_b_frame(&encoded.annex_b);
+            if encoded.is_keyframe != nal_info.has_idr {
+                eprintln!(
+                    "frame {idx} keyframe flag ({}) disagreed with Annex-B IDR NAL ({})",
+                    encoded.is_keyframe, nal_info.has_idr
+                );
+                return ExitCode::FAILURE;
+            }
+
+            if encoded.is_keyframe {
+                let Some(sps) = nal_info.sps else {
+                    eprintln!("keyframe {idx} is missing an SPS NAL unit");
+                    return ExitCode::FAILURE;
+                };
+                if !nal_info.has_pps {
+                    eprintln!("keyframe {idx} is missing a PPS NAL unit");
+                    return ExitCode::FAILURE;
+                }
+                if !sps.is_compatible_with_42e01f() {
+                    eprintln!("keyframe {idx} SPS {sps:?} is incompatible with SDP profile-level-id=42e01f");
+                    return ExitCode::FAILURE;
+                }
+                let mut fresh_decoder = match Decoder::new() {
+                    Ok(d) => d,
+                    Err(err) => {
+                        eprintln!("OpenH264 fresh Decoder::new failed on keyframe {idx}: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match fresh_decoder.decode(&encoded.annex_b) {
+                    Ok(Some(yuv)) if yuv.dimensions() == (encoded.width as usize, encoded.height as usize) => {
+                        independent_keyframe_decodes += 1;
+                    }
+                    Ok(Some(yuv)) => {
+                        eprintln!(
+                            "fresh decode of keyframe {idx} returned dimensions {:?}, expected ({}, {})",
+                            yuv.dimensions(),
+                            encoded.width,
+                            encoded.height
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    Ok(None) => {
+                        eprintln!("fresh decode of keyframe {idx} returned no picture");
+                        return ExitCode::FAILURE;
+                    }
+                    Err(err) => {
+                        eprintln!("fresh decode of keyframe {idx} failed: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                keyframe_indices.push(idx);
+                sps_info = Some(sps);
+            }
+
+            let decoded = match decoder.decode(&encoded.annex_b) {
+                Ok(Some(yuv)) => yuv,
+                Ok(None) => {
+                    eprintln!("OpenH264 decoder returned no picture for frame {idx}");
+                    return ExitCode::FAILURE;
+                }
+                Err(err) => {
+                    eprintln!("OpenH264 decode failed on frame {idx}: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (dw, dh) = decoded.dimensions();
+            if (dw as u32, dh as u32) != (encoded.width, encoded.height) {
+                eprintln!(
+                    "decoded frame {idx} dimensions {dw}x{dh} did not match encoded {}x{}",
+                    encoded.width, encoded.height
+                );
+                return ExitCode::FAILURE;
+            }
+            decoded_dims = (dw as u32, dh as u32);
+            frames_decoded += 1;
+
+            let mut rgb_bytes = vec![0u8; dw * dh * 3];
+            decoded.write_rgb8(&mut rgb_bytes);
+            let pixels: Vec<Rgb> = rgb_bytes.as_chunks::<3>().0.iter().map(|&[r, g, b]| Rgb::new(r, g, b)).collect();
+            let frame = match Frame::new(dw as u32, dh as u32, pixels) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    eprintln!("decoded RGB frame construction failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Some(pattern) = Pattern::new(dw as u32, dh as u32) else {
+                eprintln!("decoded frame {dw}x{dh} is smaller than the fiducial grid");
+                return ExitCode::FAILURE;
+            };
+            let comparison = match compare_cells_tolerant(&frame, &pattern, H264_CELL_TOLERANCE) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("fiducial cell comparison failed on frame {idx}: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            frames_compared += 1;
+            let replace = worst_comparison.as_ref().is_none_or(|prev: &crate::capture::CellComparison| {
+                comparison.mismatched > prev.mismatched
+                    || (comparison.mismatched == prev.mismatched && comparison.max_delta > prev.max_delta)
+            });
+            if replace {
+                worst_comparison = Some(comparison);
+            }
+        }
+
+        capturer.stop();
+        if !capturer.is_stopped() || capturer.capture_and_encode().is_ok() {
+            eprintln!("capturer did not stop deterministically");
+            return ExitCode::FAILURE;
+        }
+
+        let Some(sps) = sps_info else {
+            eprintln!("missing SPS NAL unit in H.264 stream");
+            return ExitCode::FAILURE;
+        };
+        let Some(comparison) = worst_comparison else {
+            eprintln!("no decoded frames were compared against the fiducial");
+            return ExitCode::FAILURE;
+        };
+
+        let probe = CaptureProbe {
+            backend: initial_backend,
+            display,
+            coordinate_space,
+            encoded_width,
+            encoded_height,
+            decoded_width: decoded_dims.0,
+            decoded_height: decoded_dims.1,
+            frames_captured: frame_count,
+            frames_decoded,
+            frames_compared,
+            keyframe_indices,
+            independent_keyframe_decodes,
+            sps_profile_idc: sps.profile_idc,
+            sps_constraint_flags: sps.constraint_flags,
+            sps_level_idc: sps.level_idc,
+            cells_checked: comparison.checked,
+            cells_mismatched: comparison.mismatched,
+            max_channel_delta: comparison.max_delta,
+            comparison_summary: comparison.to_string(),
+        };
+        if let Err(err) = serde_json::to_writer(io::stdout(), &probe) {
+            eprintln!("cannot serialize capture probe: {err}");
             return ExitCode::FAILURE;
         }
         ExitCode::SUCCESS
@@ -250,6 +577,9 @@ mod linux {
         if args.session == Session::ProbeDisplays {
             return run_probe_displays();
         }
+        if args.session == Session::ProbeCapture {
+            return run_probe_capture(&args);
+        }
         if let Err(error) = supervisor::take_over_signals_and_orphans() {
             let _ = writeln!(std::io::stderr(), "FAIL {}: {error:#}", args.session.name());
             return ExitCode::FAILURE;
@@ -281,7 +611,7 @@ mod linux {
             match args.session {
                 Session::X11 => x11::run(supervisor, &context),
                 Session::Wayland => wayland::run(supervisor, &context),
-                Session::ProbeDisplays => unreachable!("handled before supervisor setup"),
+                Session::ProbeDisplays | Session::ProbeCapture => unreachable!("handled before supervisor setup"),
             }
         });
         let cleanup = supervisor.as_mut().map(Supervisor::shutdown).unwrap_or_default();

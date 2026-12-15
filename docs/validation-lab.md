@@ -109,6 +109,17 @@ events.
    `opendyv_lab::fiducial::Pattern::color_at`. The runner captures again
    until the frame matches or the step times out. A failure names the count
    of wrong pixels and the first five, with expected and found colors.
+   On X11, the runner also captures H.264 Annex-B frames through
+   `H264ScreenCapturer` over both MIT-SHM (`x11-shm`, native `1280x720` across
+   5 frames verifying exact IDR cadence and independent fresh-decoder decoding
+   of every keyframe, plus bilinear-downscaled `640x360`) and the `GetImage`
+   fallback (`x11-getimage`), verifies SPS compatibility with
+   `profile-level-id=42e01f` (including `constraint_set1_flag`), and checks
+   all 160 fiducial cells on every decoded frame within lossy YUV420
+   tolerance. On Wayland (both pure Wayland with `$DISPLAY` unset and
+   Wayland sessions with `$DISPLAY` set), it verifies that attempting
+   `H264ScreenCapturer` returns an actionable error until the PipeWire/Portal
+   backend lands.
 6. Inject input and read each log line with
    `opendyv_lab::record::Record::parse_line`. A line that does not parse fails
    the run. The runner expects:
@@ -118,9 +129,11 @@ events.
    - `a` pressed and released, with code `KeyA` and text `a`,
    - Shift+a logged as Shift held, `A` with text `A`, then both `KeyA` and
      Shift released in either order.
-7. On X11, set `Xft.dpi: 192` in `RESOURCE_MANAGER` and re-run display
-   discovery to verify `scale_factor = 2.0` while root-window coordinates stay
-   in physical pixels for XTest/XShm. On Wayland, dynamically add a second
+7. On X11, set `Xft.dpi: 192` in `RESOURCE_MANAGER`, re-run display discovery
+   to verify `scale_factor = 2.0` while root-window coordinates stay in
+   physical pixels for XTest/XShm, and verify `H264ScreenCapturer` still
+   captures full physical `1280x720` H.264 frames matching all 160 fiducial
+   cells. On Wayland, dynamically add a second
    headless output `HEADLESS-2` at 2560x1440 scale 2 (logical 1280x720 at
    offset 1280,0) and re-run display discovery to verify multi-monitor offsets,
    HiDPI `scale_factor`, primary selection, authoritative `xdg-output`
