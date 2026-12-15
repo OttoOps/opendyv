@@ -2,27 +2,19 @@
 
 ## Install a release
 
-This site documents the `main` branch. Releases up to v0.7.0 predate engine
-discovery in `opendyv run` (`--backend-url`, `--no-discovery`), the Wayland
-portal/EIS input backend and the hardened `ydotool` backend, confirmation
-codes, and `--telemetry-report`. Build from source to test the same revision as the
-[validation lab](validation-lab.md).
+Download the Linux x86_64 build from the
+[latest release](https://github.com/OttoOps/opendyv/releases/latest).
+Save `opendyv-<version>-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS` in
+a new directory. On Windows and macOS, [build from source](#build-from-source)
+while release builds are [paused](https://github.com/OttoOps/opendyv/issues/15).
 
-Each [release](https://github.com/OttoOps/opendyv/releases) carries a Linux
-x86_64 archive, `opendyv-<version>-x86_64-unknown-linux-gnu.tar.gz`, a
-`SHA256SUMS` file, and a build provenance attestation for the archive. Windows
-and macOS archives return when their builds come back after Linux bring-up
-([#15](https://github.com/OttoOps/opendyv/issues/15)); until then, build from
-source on those platforms.
-
-Download the archive and `SHA256SUMS` from the release into one directory, set
-`archive` to the archive's file name, and unpack it only if both checks pass:
+In the download directory, use the GitHub CLI (`gh`) to verify the build
+attestation after checking the checksum. Extract only if both checks pass.
 
 ```sh
-archive=opendyv-0.7.0-x86_64-unknown-linux-gnu.tar.gz
 sha256sum --check --ignore-missing SHA256SUMS &&
-  gh attestation verify "$archive" --repo OttoOps/opendyv &&
-  tar -xzf "$archive"
+  gh attestation verify opendyv-*-x86_64-unknown-linux-gnu.tar.gz --repo OttoOps/opendyv &&
+  tar -xzf opendyv-*-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 The archive holds the `opendyv` binary, `README.md`, `LICENSE`, `NOTICE`, the

@@ -21,19 +21,14 @@ Documentation: https://ottoops.com/opendyv/
 
 ## Install
 
-Each [release](https://github.com/OttoOps/opendyv/releases) has a Linux x86_64
-archive, a `SHA256SUMS` file and a build attestation. The documentation follows
-`main`, which is ahead of the latest release. To build from source, use stable
-Rust 1.95 or later:
+On Linux x86_64, download the `opendyv-<version>-x86_64-unknown-linux-gnu.tar.gz`
+archive and `SHA256SUMS` from the [latest release](https://github.com/OttoOps/opendyv/releases/latest).
+[Verify the checksum and build attestation](https://ottoops.com/opendyv/getting-started.html#install-a-release),
+then extract the archive and copy the `opendyv` binary to a directory on your
+`PATH`.
 
-```bash
-cargo build --release              # writes target/release/opendyv
-target/release/opendyv doctor      # display server, input backend, monitors, audio, auth
-```
-
-On Debian and Ubuntu, install `build-essential` and the
-[Linux build dependencies](docs/src/getting-started.md#debian-and-ubuntu)
-before building. Run the client in the desktop session you want to share.
+Run `opendyv doctor` in the desktop session you want to share to check your
+display server, input backend, monitors, audio and sign-in.
 
 - **X11** uses MIT-SHM for capture with a `GetImage` fallback. Input uses
   XTEST through `enigo`. You can opt into
@@ -46,8 +41,9 @@ before building. Run the client in the desktop session you want to share.
 `--dry-run` prevents pointer and keyboard input. It still shares your screen
 and can use your microphone. `--no-audio` omits audio negotiation, which
 [can prevent a live connection](docs/src/troubleshooting.md#live-session-rejected-before-sessioncreated).
-[Getting started](https://ottoops.com/opendyv/getting-started.html) covers
-archive verification and your first session.
+[Getting started](https://ottoops.com/opendyv/getting-started.html) walks
+you through your first session. For Windows, macOS or a local Linux build,
+see [Build from source](https://ottoops.com/opendyv/getting-started.html#build-from-source).
 
 ## Commands
 
