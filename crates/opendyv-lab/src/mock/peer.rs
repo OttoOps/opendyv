@@ -90,6 +90,7 @@ pub struct PeerObservation {
     pub channel_opened: bool,
     pub channel_closed: bool,
     pub connection_state: Option<RTCPeerConnectionState>,
+    pub connection_failed: bool,
     pub received: Vec<ClientEvent>,
     pub command_result_messages: Vec<Bytes>,
     /// Data channel messages that did not parse as a client event.
@@ -254,6 +255,11 @@ impl PeerConnectionEventHandler for MockPeerEvents {
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if state == RTCPeerConnectionState::Failed
+            && let Some(shared) = self.shared.upgrade()
+        {
+            shared.observed.send_modify(|o| o.connection_failed = true);
+        }
         self.state.send_replace(state);
         let _ = self.inputs.send(Input::State(state));
     }
@@ -739,6 +745,21 @@ impl ConnectionPeer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closing_a_failed_connection_keeps_the_failure_observable() {
+        let peer = MockPeer::new();
+        let events = MockPeerEvents {
+            inputs: mpsc::unbounded_channel().0,
+            gathering: Arc::new(watch::Sender::new(RTCIceGatheringState::New)),
+            state: Arc::new(watch::Sender::new(RTCPeerConnectionState::Connected)),
+            connection: 0,
+            shared: Arc::downgrade(&peer.shared),
+        };
+        events.on_connection_state_change(RTCPeerConnectionState::Failed).await;
+        events.on_connection_state_change(RTCPeerConnectionState::Closed).await;
+        assert!(peer.observation().connection_failed);
+    }
 
     #[test]
     fn a_pending_peer_dropped_outside_its_runtime_still_closes() {

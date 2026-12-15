@@ -332,6 +332,7 @@ fn expect_closed(supervisor: &mut Supervisor, peer: &MockPeer, pid: i32, until: 
         "workers to exit and WebRTC to close",
         |_, _| {
             let seen = peer.observation();
+            ensure!(!seen.connection_failed, "WebRTC connection failed before peer cleanup");
             ensure!(seen.video.iter().all(|v| v.error_count == 0), "video decode failed during shutdown");
             Ok((process_group_empty(pid)?
                 && seen.channel_closed

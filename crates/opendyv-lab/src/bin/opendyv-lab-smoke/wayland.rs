@@ -182,7 +182,11 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
 
     let baseline = supervisor.wait_for(context.timeout, "initial PipeWire video snapshot", video_nodes)?;
     let mut live_sessions = 0;
-    crate::e2e::verify_live(supervisor, context, &mut log, &mut wl_barrier, |sup, until| {
+    let mut live_barrier = |sup: &mut Supervisor, marker_id: u64| {
+        eis_bridge.drain_input(sup, context.timeout)?;
+        wl_barrier(sup, marker_id)
+    };
+    crate::e2e::verify_live(supervisor, context, &mut log, &mut live_barrier, |sup, until| {
         let remaining = || until.saturating_duration_since(Instant::now());
         let (_, traces) = eis_bridge.sync_snapshot(sup, remaining())?;
         sup.wait_for(remaining(), "live PipeWire video nodes to disappear", |sup, end| {
@@ -1530,6 +1534,7 @@ enum DeviceLifecycleEvent {
 struct EisSessionTrace {
     devices: HashMap<String, Vec<DeviceLifecycleEvent>>,
     disconnects: usize,
+    drain_requested: Arc<AtomicBool>,
 }
 
 impl EisSessionTrace {
@@ -1667,6 +1672,24 @@ impl EisBridge {
         Ok(Self { socket_path, stop, stats, sync_tx, accept_thread: Some(accept_thread) })
     }
 
+    fn drain_input(&self, supervisor: &mut Supervisor, timeout: Duration) -> Result<()> {
+        let pending: Vec<_> = self
+            .stats
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|trace| !trace.is_settled())
+            .map(|trace| Arc::clone(&trace.drain_requested))
+            .collect();
+        for request in &pending {
+            request.store(true, Ordering::Release);
+        }
+        supervisor.wait_for(timeout, "pending EIS input to reach the compositor", |_, _| {
+            Ok(pending.iter().all(|request| !request.load(Ordering::Acquire)).then_some(()))
+        })
+    }
+
     /// Forces the listener thread to drain all queued `accept()` calls, waits until every accepted
     /// connection handler has finished forwarding and exited, and returns `(connections, traces)`.
     fn sync_snapshot(&self, supervisor: &mut Supervisor, timeout: Duration) -> Result<(usize, Vec<EisSessionTrace>)> {
@@ -1699,6 +1722,21 @@ impl Drop for EisBridge {
         }
         let _ = fs::remove_file(&self.socket_path);
     }
+}
+
+fn poll_eis_input(pfd: &mut libc::pollfd, drain_requested: &AtomicBool) -> io::Result<bool> {
+    // Only an empty poll started after the request can acknowledge a drain.
+    let draining = drain_requested.load(Ordering::Acquire);
+    // SAFETY: pfd points to one initialized pollfd.
+    let rc = unsafe { libc::poll(pfd, 1, if draining { 0 } else { 25 }) };
+    if rc < 0 {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::Interrupted { Ok(false) } else { Err(error) };
+    }
+    if draining && rc == 0 {
+        drain_requested.store(false, Ordering::Release);
+    }
+    Ok(rc > 0)
 }
 
 fn serve_eis_client(
@@ -1772,6 +1810,7 @@ fn serve_eis_client(
     let mut keyboard_device: Option<reis::request::Device> = None;
     let mut last_echoed_mods = (0u32, 0u32, 0u32, 0u32);
     let mut session_idx: Option<usize> = None;
+    let drain_requested = Arc::new(AtomicBool::new(false));
 
     let record_device = |idx: Option<usize>, dev: &reis::request::Device, ev: DeviceLifecycleEvent| {
         if let Some(i) = idx {
@@ -1784,16 +1823,10 @@ fn serve_eis_client(
 
     'outer: while !stop.load(Ordering::Acquire) {
         let mut pfd = libc::pollfd { fd: context.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: `pfd` points to one initialized `pollfd`.
-        let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
-        if rc < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if rc == 0 {
-            continue;
+        match poll_eis_input(&mut pfd, &drain_requested) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => break,
         }
         if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
             break;
@@ -1823,7 +1856,10 @@ fn serve_eis_client(
                         if active_devices.is_empty() {
                             let idx = {
                                 let mut sessions = stats.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                                sessions.push(EisSessionTrace::default());
+                                sessions.push(EisSessionTrace {
+                                    drain_requested: Arc::clone(&drain_requested),
+                                    ..Default::default()
+                                });
                                 sessions.len() - 1
                             };
                             session_idx = Some(idx);
@@ -2136,13 +2172,13 @@ mod tests {
             DeviceLifecycleEvent::StopEmulating,
             DeviceLifecycleEvent::Closed,
         ];
-        let mut good = EisSessionTrace { devices: HashMap::new(), disconnects: 1 };
+        let mut good = EisSessionTrace { disconnects: 1, ..Default::default() };
         good.devices.insert("lab-virtual-pointer".into(), complete_seq.clone());
         good.devices.insert("lab-virtual-keyboard".into(), complete_seq.clone());
         verify_eis_lifecycle_traces(std::slice::from_ref(&good), 1).unwrap();
 
         // Duplicated StopEmulating on pointer must not mask a missing StopEmulating on keyboard.
-        let mut skewed = EisSessionTrace { devices: HashMap::new(), disconnects: 1 };
+        let mut skewed = EisSessionTrace { disconnects: 1, ..Default::default() };
         skewed.devices.insert(
             "lab-virtual-pointer".into(),
             vec![
@@ -2164,6 +2200,20 @@ mod tests {
             ],
         );
         assert!(verify_eis_lifecycle_traces(std::slice::from_ref(&skewed), 1).is_err());
+    }
+
+    #[test]
+    fn eis_drain_waits_for_input_queued_before_the_marker() {
+        use std::io::Read as _;
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let mut pfd = libc::pollfd { fd: server.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        client.write_all(b"release").unwrap();
+        let drain = AtomicBool::new(true);
+        assert!(poll_eis_input(&mut pfd, &drain).unwrap());
+        assert!(drain.load(Ordering::Acquire));
+        server.read_exact(&mut [0; 7]).unwrap();
+        assert!(!poll_eis_input(&mut pfd, &drain).unwrap());
+        assert!(!drain.load(Ordering::Acquire));
     }
 
     #[test]
