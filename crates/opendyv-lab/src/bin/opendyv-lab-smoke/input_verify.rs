@@ -1804,22 +1804,60 @@ fn is_executable_by_current_process(path: &Path) -> bool {
     unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
 }
 
+fn can_run_python3_under_cleared_env(path: &Path) -> bool {
+    if !is_executable_by_current_process(path) {
+        return false;
+    }
+    let Ok(mut child) = std::process::Command::new(path)
+        .args(["-c", "import json, os, sys"])
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 fn resolve_python3_path(path_env: &OsStr) -> Result<PathBuf> {
     let cwd = std::env::current_dir().context("cannot determine current directory for python3 lookup")?;
     for dir in std::env::split_paths(path_env) {
         let candidate = if dir.as_os_str().is_empty() { cwd.join("python3") } else { dir.join("python3") };
         let abs = if candidate.is_absolute() { candidate } else { cwd.join(candidate) };
-        if is_executable_by_current_process(&abs) {
+        if can_run_python3_under_cleared_env(&abs) {
             return Ok(abs);
         }
     }
     for fallback in ["/usr/bin/python3", "/bin/python3"] {
         let path = PathBuf::from(fallback);
-        if is_executable_by_current_process(&path) {
+        if can_run_python3_under_cleared_env(&path) {
             return Ok(path);
         }
     }
-    bail!("python3 executable not found in PATH or standard locations (/usr/bin/python3, /bin/python3)")
+    bail!(
+        "usable python3 executable (running with cleared env) not found in PATH or standard locations (/usr/bin/python3, /bin/python3)"
+    )
 }
 
 fn sh_single_quote_bytes(raw: &[u8]) -> Vec<u8> {
@@ -2376,29 +2414,48 @@ mod tests {
     }
 
     #[test]
-    fn resolve_python3_skips_candidates_not_executable_by_current_process() {
+    fn resolve_python3_skips_inaccessible_and_env_dependent_candidates() {
+        let _serial = crate::supervisor::TEST_PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = crate::TestDir::new();
-        let bad_dir = dir.join("bad-bin");
+        let bad_perm_dir = dir.join("bad-perm-bin");
+        let bad_env_dir = dir.join("bad-env-bin");
         let good_dir = dir.join("good-bin");
-        fs::create_dir_all(&bad_dir).unwrap();
+        fs::create_dir_all(&bad_perm_dir).unwrap();
+        fs::create_dir_all(&bad_env_dir).unwrap();
         fs::create_dir_all(&good_dir).unwrap();
 
-        let bad_py = bad_dir.join("python3");
-        fs::write(&bad_py, "#!/bin/sh\nexit 0\n").unwrap();
+        let bad_perm_py = bad_perm_dir.join("python3");
+        fs::write(&bad_perm_py, "#!/bin/sh\nexit 0\n").unwrap();
         // Mode 0o010 sets an execute bit (`mode & 0o111 != 0`) while denying execute to the owner.
-        fs::set_permissions(&bad_py, fs::Permissions::from_mode(0o010)).unwrap();
+        fs::set_permissions(&bad_perm_py, fs::Permissions::from_mode(0o010)).unwrap();
+
+        // Simulates a PATH-dependent launcher (e.g. pyenv/mise) that finds its interpreter via
+        // a custom directory on caller PATH, so it works with caller PATH but fails once
+        // `env_clear()` resets PATH.
+        let custom_interp = bad_env_dir.join("custom-py-interp");
+        fs::write(&custom_interp, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&custom_interp, fs::Permissions::from_mode(0o700)).unwrap();
+        let bad_env_py = bad_env_dir.join("python3");
+        fs::write(&bad_env_py, "#!/bin/sh\nexec custom-py-interp \"$@\"\n").unwrap();
+        fs::set_permissions(&bad_env_py, fs::Permissions::from_mode(0o700)).unwrap();
 
         let good_py = good_dir.join("python3");
         fs::write(&good_py, "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&good_py, fs::Permissions::from_mode(0o700)).unwrap();
 
-        let joined = std::env::join_paths([&bad_dir, &good_dir]).unwrap();
+        let joined = std::env::join_paths([&bad_perm_dir, &bad_env_dir, &good_dir]).unwrap();
         let resolved = resolve_python3_path(joined.as_os_str()).unwrap();
-        // Running as root bypasses owner execute bits; only assert skip for non-root UIDs.
+        // Running as root bypasses owner execute bits; non-root must skip both bad candidates.
         if unsafe { libc::geteuid() } != 0 {
             assert_eq!(resolved, good_py);
         } else {
-            assert!(resolved == bad_py || resolved == good_py);
+            assert!(resolved == bad_perm_py || resolved == good_py);
         }
+
+        // Also verify falling back to system python3 when every PATH candidate requires PATH.
+        let shim_only = std::env::join_paths([&bad_env_dir]).unwrap();
+        let fallback_resolved = resolve_python3_path(shim_only.as_os_str()).unwrap();
+        assert_ne!(fallback_resolved, bad_env_py);
+        assert!(fallback_resolved == Path::new("/usr/bin/python3") || fallback_resolved == Path::new("/bin/python3"));
     }
 }
