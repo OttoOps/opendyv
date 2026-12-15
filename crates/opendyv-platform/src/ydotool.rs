@@ -22,10 +22,12 @@ use tracing::warn;
 
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayInfo};
-use crate::input::{HeldInput, InputDriver, MAX_HELD_RELEASE_ATTEMPTS, ReleaseOutcome, ReleasePassKind};
+use crate::input::{
+    HeldInput, InputDriver, MAX_HELD_RELEASE_ATTEMPTS, ReleaseOutcome, ReleasePassKind, check_cancelled,
+};
 use crate::linux_evdev::{
     KEY_BACKSLASH, KEY_CAPSLOCK, KEY_ENTER, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_TAB,
-    evdev_for_key,
+    evdev_for_char, evdev_for_key,
 };
 
 #[cfg(target_os = "linux")]
@@ -243,7 +245,7 @@ fn drain_nonblocking_pipe(pipe: &mut Option<impl Read>, buf: &mut Vec<u8>, cap: 
 /// kernel task struct via `pidfd_open(getpid(), 0)` + `SCM_RIGHTS` in `pre_exec`, before `exec`
 /// runs. This has zero PID-reuse race and works even under `SIGCHLD=SIG_IGN` or concurrent reapers.
 #[cfg(target_os = "linux")]
-fn spawn_with_pidfd(cmd: &mut Command) -> Option<(std::process::Child, std::os::fd::OwnedFd)> {
+fn spawn_with_pidfd(cmd: &mut Command) -> Option<(std::process::Child, Option<std::os::fd::OwnedFd>)> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
 
@@ -304,7 +306,7 @@ fn spawn_with_pidfd(cmd: &mut Command) -> Option<(std::process::Child, std::os::
         });
     }
 
-    let mut child = cmd.spawn().ok()?;
+    let child = cmd.spawn().ok()?;
     drop(child_sock);
 
     // Receive the `pidfd` buffered by the child before `exec` ran.
@@ -327,22 +329,19 @@ fn spawn_with_pidfd(cmd: &mut Command) -> Option<(std::process::Child, std::os::
     let recvd =
         unsafe { libc::recvmsg(parent_sock.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC | libc::MSG_DONTWAIT) };
     if recvd <= 0 || (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
-        let _ = child.try_wait();
-        return None;
+        return Some((child, None));
     }
 
     // SAFETY: `msg` was populated by a successful `recvmsg` call.
     let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
     if cmsg.is_null() {
-        let _ = child.try_wait();
-        return None;
+        return Some((child, None));
     }
     // SAFETY: `cmsg` is non-null and within `msg.msg_control`.
     let (level, ty, len) = unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, (*cmsg).cmsg_len) };
     let expected_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as libc::c_uint) } as _;
     if level != libc::SOL_SOCKET || ty != libc::SCM_RIGHTS || len < expected_len {
-        let _ = child.try_wait();
-        return None;
+        return Some((child, None));
     }
     let mut received_fd: libc::c_int = -1;
     // SAFETY: `cmsg` carries at least one `c_int` fd in `CMSG_DATA(cmsg)`.
@@ -354,12 +353,11 @@ fn spawn_with_pidfd(cmd: &mut Command) -> Option<(std::process::Child, std::os::
         );
     }
     if received_fd < 0 {
-        let _ = child.try_wait();
-        return None;
+        return Some((child, None));
     }
     // SAFETY: `received_fd` was just delivered to this process with `MSG_CMSG_CLOEXEC` and is uniquely owned here.
     let pidfd = unsafe { OwnedFd::from_raw_fd(received_fd) };
-    Some((child, pidfd))
+    Some((child, Some(pidfd)))
 }
 
 #[cfg(target_os = "linux")]
@@ -443,6 +441,19 @@ fn pidfd_kill_and_try_reap(child: std::process::Child, pidfd: std::os::fd::RawFd
     pidfd_kill_and_try_reap_within(child, pidfd, Duration::from_millis(50));
 }
 
+#[cfg(target_os = "linux")]
+fn kill_and_reap(mut child: std::process::Child, pidfd: Option<std::os::fd::OwnedFd>, remaining: Duration) {
+    use std::os::fd::AsRawFd;
+    if let Some(fd) = pidfd {
+        pidfd_kill_and_try_reap_within(child, fd.as_raw_fd(), remaining);
+    } else {
+        let _ = child.kill();
+        if matches!(child.try_wait(), Ok(None)) {
+            hand_to_background_reaper(child);
+        }
+    }
+}
+
 /// Verifies that `ydotool` is executable on `PATH` and implements the 1.x `mousemove` flags
 /// (`--absolute` and `--wheel`) within a bounded timeout, passing `socket_path` via
 /// `$YDOTOOL_SOCKET` because `ydotool 1.0.4` connects to `ydotoold` before printing `--help`.
@@ -484,6 +495,10 @@ pub(crate) fn is_supported_ydotool_cli_at(bin: &Path, socket_path: &Path, timeou
     }
 
     let Some((mut child, pidfd_owned)) = spawn_with_pidfd(&mut cmd) else {
+        return false;
+    };
+    let Some(pidfd_owned) = pidfd_owned else {
+        kill_and_reap(child, None, Duration::ZERO);
         return false;
     };
     let pidfd = pidfd_owned.as_raw_fd();
@@ -695,6 +710,27 @@ pub(crate) fn argv_key_events(events: &[(u32, bool)]) -> Vec<String> {
     args
 }
 
+struct YdotoolTextStep {
+    args: Vec<String>,
+    pressed: Vec<u32>,
+}
+
+impl YdotoolTextStep {
+    fn plain(text: &str) -> Result<Self, PlatformError> {
+        let mut pressed = Vec::new();
+        for ch in text.chars() {
+            let key = evdev_for_char(ch).ok_or_else(|| PlatformError::Input("unmapped ydotool character".into()))?;
+            if key.needs_shift && !pressed.contains(&KEY_LEFTSHIFT) {
+                pressed.insert(0, KEY_LEFTSHIFT);
+            }
+            if !pressed.contains(&key.code) {
+                pressed.push(key.code);
+            }
+        }
+        Ok(Self { args: argv_text(text)?, pressed })
+    }
+}
+
 /// Validates and plans literal text typing for `ydotool`.
 ///
 /// Rejects NUL bytes, non-ASCII characters (which `ydotool type` silently corrupts while exiting
@@ -702,7 +738,7 @@ pub(crate) fn argv_key_events(events: &[(u32, bool)]) -> Vec<String> {
 /// `\t`, and `\n` so plain ASCII runs use `type -- <run>` while backslashes and tab/newline are
 /// emitted via explicit `key -- <code>:1 <code>:0` events, preventing `ydotool` 1.x backslash
 /// escape processing (e.g. turning literal `A\tB` into a focus-changing Tab).
-pub(crate) fn plan_ydotool_text(text: &str) -> Result<Vec<Vec<String>>, PlatformError> {
+fn plan_ydotool_text(text: &str) -> Result<Vec<YdotoolTextStep>, PlatformError> {
     validate_ydotool_text(text)?;
     let mut invocations = Vec::new();
     let mut plain_start: Option<usize> = None;
@@ -716,16 +752,17 @@ pub(crate) fn plan_ydotool_text(text: &str) -> Result<Vec<Vec<String>>, Platform
         };
         if let Some(code) = special_code {
             if let Some(start) = plain_start.take() {
-                invocations.push(argv_text(&text[start..idx])?);
+                invocations.push(YdotoolTextStep::plain(&text[start..idx])?);
             }
-            invocations.push(argv_key_events(&[(code, true), (code, false)]));
+            invocations
+                .push(YdotoolTextStep { args: argv_key_events(&[(code, true), (code, false)]), pressed: vec![code] });
         } else if plain_start.is_none() {
             plain_start = Some(idx);
         }
     }
 
     if let Some(start) = plain_start {
-        invocations.push(argv_text(&text[start..])?);
+        invocations.push(YdotoolTextStep::plain(&text[start..])?);
     }
 
     Ok(invocations)
@@ -811,8 +848,30 @@ impl Default for YdotoolTimeouts {
     }
 }
 
+pub(crate) enum RunFailure {
+    NotStarted(PlatformError),
+    Dispatched(PlatformError),
+}
+
+impl RunFailure {
+    fn into_error(self) -> PlatformError {
+        match self {
+            Self::NotStarted(err) | Self::Dispatched(err) => err,
+        }
+    }
+}
+
 pub(crate) trait YdotoolRunner: Send {
-    fn run_with_timeout(&mut self, args: &[String], timeout: Duration) -> Result<(), PlatformError>;
+    fn run_cancellable(
+        &mut self,
+        args: &[String],
+        timeout: Duration,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), RunFailure>;
+
+    fn run_with_timeout(&mut self, args: &[String], timeout: Duration) -> Result<(), PlatformError> {
+        self.run_cancellable(args, timeout, &|| false).map_err(RunFailure::into_error)
+    }
 }
 
 pub(crate) struct ProcessYdotoolRunner {
@@ -853,32 +912,58 @@ fn format_ydotool_failure(status: std::process::ExitStatus, stdout: &str, stderr
     }
 }
 
-#[cfg(target_os = "linux")]
 impl YdotoolRunner for ProcessYdotoolRunner {
-    fn run_with_timeout(&mut self, args: &[String], timeout: Duration) -> Result<(), PlatformError> {
-        use std::os::fd::AsRawFd;
-
-        const MAX_DIAG_BYTES: usize = 512;
-
+    fn run_cancellable(
+        &mut self,
+        args: &[String],
+        timeout: Duration,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), RunFailure> {
+        check_cancelled(is_cancelled).map_err(RunFailure::NotStarted)?;
         if timeout.is_zero() {
-            return Err(PlatformError::Input(format!(
+            return Err(RunFailure::NotStarted(PlatformError::Input(format!(
                 "ydotool timed out after 0ms (check ydotoold on {})",
                 self.socket_path.display()
-            )));
+            ))));
         }
 
         let deadline = Instant::now() + timeout;
-        let mut pidfd_cmd = build_ydotool_command(&self.bin_path, &self.socket_path, args);
-        let (mut child, pidfd_owned) = match spawn_with_pidfd(&mut pidfd_cmd) {
-            Some((child, pidfd)) => (child, Some(pidfd)),
-            None => {
-                // Build a fresh Command on fallback so no stale `pre_exec` closure runs.
-                let child = build_ydotool_command(&self.bin_path, &self.socket_path, args)
-                    .spawn()
-                    .map_err(|e| PlatformError::Input(format!("failed to invoke ydotool: {e}")))?;
-                (child, None)
-            }
-        };
+        #[cfg(target_os = "linux")]
+        if let Some((child, pidfd)) =
+            spawn_with_pidfd(&mut build_ydotool_command(&self.bin_path, &self.socket_path, args))
+        {
+            return self.wait(child, pidfd, deadline, timeout, is_cancelled).map_err(RunFailure::Dispatched);
+        }
+
+        check_cancelled(is_cancelled).map_err(RunFailure::NotStarted)?;
+        let child = build_ydotool_command(&self.bin_path, &self.socket_path, args)
+            .spawn()
+            .map_err(|e| RunFailure::NotStarted(PlatformError::Input(format!("failed to invoke ydotool: {e}"))))?;
+        self.wait(
+            child,
+            #[cfg(target_os = "linux")]
+            None,
+            deadline,
+            timeout,
+            is_cancelled,
+        )
+        .map_err(RunFailure::Dispatched)
+    }
+}
+
+impl ProcessYdotoolRunner {
+    #[cfg(target_os = "linux")]
+    fn wait(
+        &self,
+        mut child: std::process::Child,
+        pidfd_owned: Option<std::os::fd::OwnedFd>,
+        deadline: Instant,
+        timeout: Duration,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        use std::os::fd::AsRawFd;
+
+        const MAX_DIAG_BYTES: usize = 512;
 
         let mut stdout = child.stdout.take();
         let mut stderr = child.stderr.take();
@@ -900,17 +985,12 @@ impl YdotoolRunner for ProcessYdotoolRunner {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
+                    let cancelled = check_cancelled(is_cancelled);
+                    if cancelled.is_err() || remaining.is_zero() {
                         drop(stdout);
                         drop(stderr);
-                        if let Some(ref pidfd) = pidfd_owned {
-                            pidfd_kill_and_try_reap_within(child, pidfd.as_raw_fd(), Duration::ZERO);
-                        } else {
-                            let _ = child.kill();
-                            if matches!(child.try_wait(), Ok(None)) {
-                                hand_to_background_reaper(child);
-                            }
-                        }
+                        kill_and_reap(child, pidfd_owned, remaining);
+                        cancelled?;
                         return Err(PlatformError::Input(format!(
                             "ydotool timed out after {}ms (check ydotoold on {})",
                             timeout.as_millis(),
@@ -940,15 +1020,7 @@ impl YdotoolRunner for ProcessYdotoolRunner {
                 Err(err) => {
                     drop(stdout);
                     drop(stderr);
-                    if let Some(ref pidfd) = pidfd_owned {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        pidfd_kill_and_try_reap_within(child, pidfd.as_raw_fd(), remaining);
-                    } else {
-                        let _ = child.kill();
-                        if matches!(child.try_wait(), Ok(None)) {
-                            hand_to_background_reaper(child);
-                        }
-                    }
+                    kill_and_reap(child, pidfd_owned, deadline.saturating_duration_since(Instant::now()));
                     return Err(PlatformError::Input(format!("failed waiting on ydotool: {err}")));
                 }
             }
@@ -986,31 +1058,25 @@ impl YdotoolRunner for ProcessYdotoolRunner {
 
         Ok(())
     }
-}
 
-#[cfg(not(target_os = "linux"))]
-impl YdotoolRunner for ProcessYdotoolRunner {
-    fn run_with_timeout(&mut self, args: &[String], timeout: Duration) -> Result<(), PlatformError> {
-        if timeout.is_zero() {
-            return Err(PlatformError::Input(format!(
-                "ydotool timed out after 0ms (check ydotoold on {})",
-                self.socket_path.display()
-            )));
-        }
-
-        let deadline = Instant::now() + timeout;
-        let mut child = build_ydotool_command(&self.bin_path, &self.socket_path, args)
-            .spawn()
-            .map_err(|e| PlatformError::Input(format!("failed to invoke ydotool: {e}")))?;
-
+    #[cfg(not(target_os = "linux"))]
+    fn wait(
+        &self,
+        mut child: std::process::Child,
+        deadline: Instant,
+        timeout: Duration,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
+                    let cancelled = check_cancelled(is_cancelled);
+                    if cancelled.is_err() || remaining.is_zero() {
                         let _ = child.kill();
                         let _ = child.wait();
+                        cancelled?;
                         return Err(PlatformError::Input(format!(
                             "ydotool timed out after {}ms (check ydotoold on {})",
                             timeout.as_millis(),
@@ -1138,9 +1204,39 @@ impl<R: YdotoolRunner> YdotoolDriver<R> {
         self.acquired_order.iter().find_map(|&(existing, seq)| (existing == item).then_some(seq))
     }
 
-    fn run_command(&mut self, args: &[String]) -> Result<(), PlatformError> {
+    fn run_command(&mut self, args: &[String], is_cancelled: &dyn Fn() -> bool) -> Result<(), RunFailure> {
+        check_cancelled(is_cancelled).map_err(RunFailure::NotStarted)?;
         let timeout = ydotool_timeout_for_args(self.timeouts.command_timeout, args);
-        self.runner.run_with_timeout(args, timeout)
+        self.runner.run_cancellable(args, timeout, is_cancelled)
+    }
+
+    fn run_key_command(
+        &mut self,
+        args: &[String],
+        pressed: &[u32],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        match self.run_command(args, is_cancelled) {
+            Ok(()) => Ok(()),
+            Err(RunFailure::NotStarted(err)) => Err(err),
+            Err(RunFailure::Dispatched(err)) => {
+                // The executor owns confirmed holds and will release them in its own unwind.
+                let releases: Vec<_> = pressed
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&code| self.acquire_seq_for(PendingYdotoolRelease::Key(code)).is_none())
+                    .map(|code| (code, false))
+                    .collect();
+                if !releases.is_empty() {
+                    let released = self.run_immediate_cleanup(&argv_key_events(&releases)).is_ok();
+                    for &(code, _) in releases.iter().rev() {
+                        self.record_compensation(PendingYdotoolRelease::Key(code), released);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     fn run_immediate_cleanup(&mut self, args: &[String]) -> Result<(), PlatformError> {
@@ -1149,7 +1245,13 @@ impl<R: YdotoolRunner> YdotoolDriver<R> {
         self.runner.run_with_timeout(args, timeout)
     }
 
-    fn record_pending_cleanup(&mut self, item: PendingYdotoolRelease, failed_attempts: u8, acquire_seq: u64) {
+    fn record_compensation(&mut self, item: PendingYdotoolRelease, released: bool) {
+        if released {
+            self.clear_pending_cleanup(item);
+            return;
+        }
+        let failed_attempts = 1;
+        let acquire_seq = self.alloc_acquire_seq();
         if let Some(existing) = self.pending_cleanup.iter_mut().find(|entry| entry.item == item) {
             existing.failed_attempts = failed_attempts;
             existing.acquire_seq = acquire_seq;
@@ -1213,11 +1315,21 @@ impl<R: YdotoolRunner> Drop for YdotoolDriver<R> {
 
 impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
     fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> Result<(), PlatformError> {
+        self.move_mouse_cancellable(x, y, coordinate, &|| false)
+    }
+
+    fn move_mouse_cancellable(
+        &mut self,
+        x: i32,
+        y: i32,
+        coordinate: Coordinate,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
         let args = match coordinate {
             Coordinate::Abs => argv_move_abs(x, y),
             Coordinate::Rel => argv_move_rel(x, y),
         };
-        self.run_command(&args)
+        self.run_command(&args, is_cancelled).map_err(RunFailure::into_error)
     }
 
     fn location(&self) -> Result<(i32, i32), PlatformError> {
@@ -1225,56 +1337,67 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
     }
 
     fn button(&mut self, button: Button, direction: Direction) -> Result<(), PlatformError> {
+        self.button_cancellable(button, direction, &|| false)
+    }
+
+    fn button_cancellable(
+        &mut self,
+        button: Button,
+        direction: Direction,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
         let args = argv_button(button, direction)?;
-        let acquire_seq = (direction == Direction::Press).then(|| self.alloc_acquire_seq());
-        let res = self.run_command(&args);
-        if res.is_err() && direction == Direction::Press {
-            // A timed-out or failing `ydotool` press child may still have delivered button-down
-            // to `ydotoold`; attempt immediate cleanup and retain for retry if cleanup fails.
-            let cleanup_ok =
-                argv_button(button, Direction::Release).is_ok_and(|rel| self.run_immediate_cleanup(&rel).is_ok());
-            if !cleanup_ok {
-                self.record_pending_cleanup(
-                    PendingYdotoolRelease::Button(button),
-                    1,
-                    acquire_seq.expect("allocated on press"),
-                );
-            }
-        } else if res.is_ok() {
-            match direction {
-                Direction::Press => {
-                    self.clear_pending_cleanup(PendingYdotoolRelease::Button(button));
-                    self.record_acquired_order(
-                        PendingYdotoolRelease::Button(button),
-                        acquire_seq.expect("allocated on press"),
-                    );
-                }
-                Direction::Release | Direction::Click => {
-                    self.clear_acquired_order(PendingYdotoolRelease::Button(button));
-                    self.clear_pending_cleanup(PendingYdotoolRelease::Button(button));
+        let target = PendingYdotoolRelease::Button(button);
+        if direction == Direction::Release {
+            self.run_immediate_cleanup(&args)?;
+        } else {
+            match self.run_command(&args, is_cancelled) {
+                Ok(()) => {}
+                Err(RunFailure::NotStarted(err)) => return Err(err),
+                Err(RunFailure::Dispatched(err)) => {
+                    if self.acquire_seq_for(target).is_none() {
+                        let released = self.run_immediate_cleanup(&argv_button(button, Direction::Release)?).is_ok();
+                        self.record_compensation(target, released);
+                    }
+                    return Err(err);
                 }
             }
         }
-        res
+        self.clear_pending_cleanup(target);
+        if direction == Direction::Press {
+            let seq = self.alloc_acquire_seq();
+            self.record_acquired_order(target, seq);
+        } else {
+            self.clear_acquired_order(target);
+        }
+        Ok(())
     }
 
     fn scroll(&mut self, length: i32, axis: Axis) -> Result<(), PlatformError> {
-        if length == 0 {
-            return Ok(());
-        }
-        // Linux evdev REL_WHEEL is positive for scroll-up and negative for scroll-down,
-        // opposite to Skydive/enigo where positive dy scrolls down. REL_HWHEEL matches (+ = right).
-        let (dx, dy) = match axis {
-            Axis::Vertical => (0, length.saturating_neg()),
-            Axis::Horizontal => (length, 0),
+        self.scroll_cancellable(length, axis, &|| false)
+    }
+
+    fn scroll_cancellable(
+        &mut self,
+        length: i32,
+        axis: Axis,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        let tick = length.signum();
+        // Linux REL_WHEEL is positive for scroll-up, opposite to Skydive. REL_HWHEEL matches.
+        let args = match axis {
+            Axis::Vertical => argv_scroll(0, -tick),
+            Axis::Horizontal => argv_scroll(tick, 0),
         };
-        let args = argv_scroll(dx, dy);
-        self.run_command(&args)
+        for _ in 0..length.unsigned_abs() {
+            self.run_command(&args, is_cancelled).map_err(RunFailure::into_error)?;
+        }
+        Ok(())
     }
 
     fn validate_text(&self, text: &str) -> Result<(), PlatformError> {
         validate_ydotool_text(text)?;
-        if self.shift_held {
+        if self.shift_held || self.has_uncertain_key_hold(Key::Shift) {
             return Err(PlatformError::Input(
                 "cannot run ydotool text while Shift is held (ydotool type releases Shift and cannot verify active Shift/CapsLock case); release Shift first".into(),
             ));
@@ -1283,20 +1406,33 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
     }
 
     fn text(&mut self, text: &str) -> Result<(), PlatformError> {
+        self.text_cancellable(text, &|| false)
+    }
+
+    fn text_cancellable(&mut self, text: &str, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+        check_cancelled(is_cancelled)?;
         if text.is_empty() {
             return Ok(());
         }
         self.validate_text(text)?;
-        for args in plan_ydotool_text(text)? {
-            self.run_command(&args)?;
+        for step in plan_ydotool_text(text)? {
+            self.run_key_command(&step.args, &step.pressed, is_cancelled)?;
         }
         Ok(())
     }
 
     fn key(&mut self, key: Key, direction: Direction) -> Result<(), PlatformError> {
-        let mapped = evdev_for_key(key)?;
-        let is_shift_key = matches!(key, Key::Shift | Key::LShift | Key::RShift);
+        self.key_cancellable(key, direction, &|| false)
+    }
 
+    fn key_cancellable(
+        &mut self,
+        key: Key,
+        direction: Direction,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        let mapped = evdev_for_key(key)?;
+        let target = PendingYdotoolRelease::Key(mapped.code);
         match direction {
             Direction::Press => {
                 if mapped.needs_shift && !self.shift_held {
@@ -1304,54 +1440,31 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
                         "cannot hold shifted key {key:?} directly on ydotool; hold 'shift' separately"
                     )));
                 }
+                self.run_key_command(&argv_key_events(&[(mapped.code, true)]), &[mapped.code], is_cancelled)?;
                 let seq = self.alloc_acquire_seq();
-                let args = argv_key_events(&[(mapped.code, true)]);
-                if let Err(err) = self.run_command(&args) {
-                    // Best-effort release in case the child delivered key-down before timing out;
-                    // retain for retry if immediate cleanup also fails.
-                    let rel = argv_key_events(&[(mapped.code, false)]);
-                    if self.run_immediate_cleanup(&rel).is_err() {
-                        self.record_pending_cleanup(PendingYdotoolRelease::Key(mapped.code), 1, seq);
-                    }
-                    return Err(err);
-                }
-                self.clear_pending_cleanup(PendingYdotoolRelease::Key(mapped.code));
-                self.record_acquired_order(PendingYdotoolRelease::Key(mapped.code), seq);
-                if is_shift_key {
-                    self.shift_held = true;
-                }
-                Ok(())
+                self.record_acquired_order(target, seq);
             }
             Direction::Release => {
-                let args = argv_key_events(&[(mapped.code, false)]);
-                self.run_command(&args)?;
-                self.clear_acquired_order(PendingYdotoolRelease::Key(mapped.code));
-                self.clear_pending_cleanup(PendingYdotoolRelease::Key(mapped.code));
-                if is_shift_key {
-                    self.shift_held = false;
-                }
-                Ok(())
+                self.run_immediate_cleanup(&argv_key_events(&[(mapped.code, false)]))?;
+                self.clear_acquired_order(target);
             }
             Direction::Click => {
-                let args = if mapped.needs_shift && !self.shift_held {
-                    argv_key_events(&[
-                        (KEY_LEFTSHIFT, true),
-                        (mapped.code, true),
-                        (mapped.code, false),
-                        (KEY_LEFTSHIFT, false),
-                    ])
-                } else {
-                    argv_key_events(&[(mapped.code, true), (mapped.code, false)])
-                };
-                self.run_command(&args)?;
-                self.clear_acquired_order(PendingYdotoolRelease::Key(mapped.code));
-                self.clear_pending_cleanup(PendingYdotoolRelease::Key(mapped.code));
-                if is_shift_key {
-                    self.shift_held = false;
-                }
-                Ok(())
+                let pressed: &[u32] =
+                    if mapped.needs_shift && !self.shift_held { &[KEY_LEFTSHIFT, mapped.code] } else { &[mapped.code] };
+                let events: Vec<_> = pressed
+                    .iter()
+                    .map(|&code| (code, true))
+                    .chain(pressed.iter().rev().map(|&code| (code, false)))
+                    .collect();
+                self.run_key_command(&argv_key_events(&events), pressed, is_cancelled)?;
+                self.clear_acquired_order(target);
             }
         }
+        self.clear_pending_cleanup(target);
+        if mapped.code == KEY_LEFTSHIFT {
+            self.shift_held = direction == Direction::Press;
+        }
+        Ok(())
     }
 
     fn supports_split_key_click(&self, key: Key) -> bool {
@@ -1691,6 +1804,8 @@ mod tests {
         fail_all: Option<String>,
         call_delay: Duration,
         release_delay: Option<Duration>,
+        cancel_during: Option<(usize, tokio::sync::watch::Sender<bool>)>,
+        cancel_after: Option<(usize, tokio::sync::watch::Sender<bool>)>,
     }
 
     impl MockYdotoolState {
@@ -1718,7 +1833,24 @@ mod tests {
     }
 
     impl YdotoolRunner for MockYdotoolRunner {
-        fn run_with_timeout(&mut self, args: &[String], timeout: Duration) -> Result<(), PlatformError> {
+        fn run_cancellable(
+            &mut self,
+            args: &[String],
+            timeout: Duration,
+            is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<(), RunFailure> {
+            check_cancelled(is_cancelled).map_err(RunFailure::NotStarted)?;
+            self.run_mock(args, timeout, is_cancelled).map_err(RunFailure::Dispatched)
+        }
+    }
+
+    impl MockYdotoolRunner {
+        fn run_mock(
+            &mut self,
+            args: &[String],
+            timeout: Duration,
+            is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<(), PlatformError> {
             let delay = {
                 let st = self.state.lock().unwrap();
                 if MockYdotoolState::is_release_args(args) {
@@ -1731,6 +1863,15 @@ mod tests {
                 std::thread::sleep(delay.min(timeout));
             }
             let mut st = self.state.lock().unwrap();
+            if let Some((at, sender)) = &st.cancel_during
+                && *at == st.attempts.len() + 1
+            {
+                sender.send_replace(true);
+            }
+            if let Err(err) = check_cancelled(is_cancelled) {
+                st.attempts.push(RecordedAttempt { args: args.to_vec(), timeout, succeeded: false });
+                return Err(err);
+            }
             if delay > timeout {
                 st.attempts.push(RecordedAttempt { args: args.to_vec(), timeout, succeeded: false });
                 return Err(PlatformError::Input(format!("ydotool timed out after {}ms", timeout.as_millis())));
@@ -1750,6 +1891,11 @@ mod tests {
             }
             st.attempts.push(RecordedAttempt { args: args.to_vec(), timeout, succeeded: true });
             st.invocations.push(args.to_vec());
+            if let Some((at, sender)) = &st.cancel_after
+                && *at == st.attempts.len()
+            {
+                sender.send_replace(true);
+            }
             Ok(())
         }
     }
@@ -1805,11 +1951,11 @@ mod tests {
 
         // Literal `A\tB` emits backslash via evdev keycode 43 instead of letting ydotool unescape `\t` to Tab.
         assert_eq!(
-            plan_ydotool_text("A\\tB").unwrap(),
+            plan_ydotool_text("A\\tB").unwrap().into_iter().map(|step| step.args).collect::<Vec<_>>(),
             vec![vec!["type", "--", "A"], vec!["key", "--", "43:1", "43:0"], vec!["type", "--", "tB"],]
         );
         assert_eq!(
-            plan_ydotool_text("a\tb\nc").unwrap(),
+            plan_ydotool_text("a\tb\nc").unwrap().into_iter().map(|step| step.args).collect::<Vec<_>>(),
             vec![
                 vec!["type", "--", "a"],
                 vec!["key", "--", "15:1", "15:0"],
@@ -1924,7 +2070,12 @@ mod tests {
         // Stale datagram socket file (bound socket dropped without unlinking) is rejected.
         drop(dgram);
         assert!(dgram_sock.exists(), "socket file remains on disk as stale entry");
-        assert!(!probe_unix_socket_reachable(&dgram_sock, Duration::from_millis(200)));
+        // A concurrent fork can keep the descriptor open until exec closes it.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while probe_unix_socket_reachable(&dgram_sock, Duration::from_millis(200)) {
+            assert!(Instant::now() < deadline, "stale datagram socket stayed reachable");
+            std::thread::sleep(YDOTOOL_POLL_INTERVAL);
+        }
 
         // 2. Legacy ydotoold 0.1.x binds AF_UNIX / SOCK_STREAM; reject it at non-default paths
         // because legacy ydotool 0.1.8 hard-codes `/tmp/.ydotool_socket` and ignores `$YDOTOOL_SOCKET`.
@@ -1934,6 +2085,248 @@ mod tests {
         drop(listener);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn assert_interrupted(cmd: CommandBody, step: usize, in_flight: bool, mut expected: Vec<Vec<String>>) {
+        let (exec, state) = ydotool_executor(hidpi_origin_display());
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        if in_flight {
+            state.lock().unwrap().cancel_during = Some((step, sender));
+        } else {
+            state.lock().unwrap().cancel_after = Some((step, sender));
+        }
+        let result = exec.execute_cancellable("cancel", &cmd, Some(&receiver)).await;
+        assert!(!result.ok);
+        assert!(result.error.unwrap().contains("cancelled"));
+        assert!(exec.execute("next", &parse_dsl_line("type ok").unwrap()).await.ok);
+        exec.release_all().await.unwrap();
+        drop(exec);
+        expected.push(argv_text("ok").unwrap());
+        let attempts = state.lock().unwrap().attempts.clone();
+        assert_eq!(attempts.iter().map(|a| a.args.clone()).collect::<Vec<_>>(), expected);
+        for (idx, attempt) in attempts.iter().enumerate() {
+            assert_eq!(attempt.succeeded, !(in_flight && idx + 1 == step), "{attempt:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_drag_releases_once_after_press_or_during_motion() {
+        let mut cmd = CommandBody::empty(CommandKind::Drag);
+        cmd.from = Some(CommandPoint { x: 10.0, y: 20.0 });
+        cmd.to = Some(CommandPoint { x: 40.0, y: 60.0 });
+        let down = argv_button(Button::Left, Direction::Press).unwrap();
+        let up = argv_button(Button::Left, Direction::Release).unwrap();
+        let prefix = vec![argv_move_abs(20, 40), down, up];
+        assert_interrupted(cmd.clone(), 2, false, prefix.clone()).await;
+        assert_interrupted(cmd.clone(), 2, true, prefix.clone()).await;
+        let mut moving = prefix;
+        moving.insert(2, argv_move_rel(60, 80));
+        assert_interrupted(cmd, 3, true, moving).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_multi_click_stops_after_first_release() {
+        let mut cmd = CommandBody::empty(CommandKind::Click);
+        cmd.action = Some("triple".into());
+        assert_interrupted(
+            cmd,
+            1,
+            false,
+            vec![
+                argv_button(Button::Left, Direction::Press).unwrap(),
+                argv_button(Button::Left, Direction::Release).unwrap(),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_scroll_stops_inside_chunk_and_skips_second_axis() {
+        assert_interrupted(parse_dsl_line("scroll -1200,240").unwrap(), 2, false, vec![argv_scroll(0, 1); 2]).await;
+        assert_interrupted(parse_dsl_line("scroll 0,-360").unwrap(), 2, true, vec![argv_scroll(-1, 0); 2]).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_text_stops_between_controls_and_releases_only_the_interrupted_step() {
+        let mut cmd = CommandBody::empty(CommandKind::Text);
+        cmd.text = Some("ab\tC\\d\nextralong".into());
+        let prefix = vec![argv_text("ab").unwrap(), argv_key_events(&[(KEY_TAB, true), (KEY_TAB, false)])];
+        assert_interrupted(cmd.clone(), 2, false, prefix.clone()).await;
+        let mut interrupted = prefix.clone();
+        interrupted.push(argv_key_events(&[(KEY_TAB, false)]));
+        assert_interrupted(cmd.clone(), 2, true, interrupted).await;
+        let mut through_slash = prefix;
+        through_slash
+            .extend([argv_text("C").unwrap(), argv_key_events(&[(KEY_BACKSLASH, true), (KEY_BACKSLASH, false)])]);
+        assert_interrupted(cmd, 4, false, through_slash).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_typing_releases_distinct_keys_and_temporary_shift() {
+        let mut cmd = CommandBody::empty(CommandKind::Text);
+        cmd.text = Some("Aa+\nmore".into());
+        assert_interrupted(
+            cmd,
+            1,
+            true,
+            vec![argv_text("Aa+").unwrap(), argv_key_events(&[(13, false), (30, false), (KEY_LEFTSHIFT, false)])],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_hotkey_releases_the_interrupted_key_then_modifiers() {
+        assert_interrupted(
+            parse_dsl_line("hotkey ctrl+plus").unwrap(),
+            2,
+            true,
+            vec![
+                argv_key_events(&[(29, true)]),
+                argv_key_events(&[(42, true), (13, true), (13, false), (42, false)]),
+                argv_key_events(&[(13, false), (42, false)]),
+                argv_key_events(&[(29, false)]),
+            ],
+        )
+        .await;
+        assert_interrupted(
+            parse_dsl_line("hotkey shift+a").unwrap(),
+            2,
+            true,
+            vec![
+                argv_key_events(&[(42, true)]),
+                argv_key_events(&[(30, true)]),
+                argv_key_events(&[(30, false)]),
+                argv_key_events(&[(42, false)]),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_repeat_press_leaves_confirmed_hold_for_executor_cleanup() {
+        for (line, down, up) in [
+            (
+                "hold left",
+                argv_button(Button::Left, Direction::Press).unwrap(),
+                argv_button(Button::Left, Direction::Release).unwrap(),
+            ),
+            ("hold shift", argv_key_events(&[(42, true)]), argv_key_events(&[(42, false)])),
+        ] {
+            let (exec, state) = ydotool_executor(hidpi_origin_display());
+            let cmd = parse_dsl_line(line).unwrap();
+            assert!(exec.execute("hold", &cmd).await.ok);
+            let (sender, receiver) = tokio::sync::watch::channel(false);
+            state.lock().unwrap().cancel_during = Some((2, sender));
+            let result = exec.execute_cancellable("repeat", &cmd, Some(&receiver)).await;
+            assert!(result.error.unwrap().contains("cancelled"));
+            assert!(exec.execute("next", &parse_dsl_line("type ok").unwrap()).await.ok);
+            drop(exec);
+            let attempts = state.lock().unwrap().attempts.clone();
+            assert_eq!(
+                attempts.into_iter().map(|a| a.args).collect::<Vec<_>>(),
+                [down.clone(), down, up, argv_text("ok").unwrap()]
+            );
+        }
+    }
+
+    #[test]
+    fn cancellation_before_dispatch_sends_no_compensation_and_releases_are_unconditional() {
+        let state = Arc::new(Mutex::new(MockYdotoolState::default()));
+        let mut driver = YdotoolDriver::with_runner(MockYdotoolRunner { state: state.clone() });
+        assert!(driver.button_cancellable(Button::Right, Direction::Press, &|| true).is_err());
+        assert!(driver.key_cancellable(Key::Shift, Direction::Press, &|| true).is_err());
+        assert!(driver.text_cancellable("A", &|| true).is_err());
+        assert!(state.lock().unwrap().attempts.is_empty());
+        driver.key(Key::Shift, Direction::Press).unwrap();
+        driver.button(Button::Right, Direction::Press).unwrap();
+        driver.button_cancellable(Button::Right, Direction::Release, &|| true).unwrap();
+        driver.key_cancellable(Key::Shift, Direction::Release, &|| true).unwrap();
+        assert!(driver.acquired_order.is_empty());
+        assert!(!driver.shift_held);
+        assert_eq!(
+            state.lock().unwrap().invocations,
+            [
+                argv_key_events(&[(42, true)]),
+                argv_button(Button::Right, Direction::Press).unwrap(),
+                argv_button(Button::Right, Direction::Release).unwrap(),
+                argv_key_events(&[(42, false)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn interrupted_shifted_click_retries_failed_compensation_in_order_within_budget() {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        let releases = argv_key_events(&[(13, false), (42, false)]);
+        let state = Arc::new(Mutex::new(MockYdotoolState {
+            cancel_during: Some((2, sender)),
+            fail_on_prefix: Some((releases.clone(), "transient".into())),
+            ..Default::default()
+        }));
+        let budget = Duration::from_millis(90);
+        let mut driver = YdotoolDriver::with_runner_and_timeouts(
+            MockYdotoolRunner { state: state.clone() },
+            YdotoolTimeouts { release_budget: budget, ..Default::default() },
+        );
+        driver.button(Button::Left, Direction::Press).unwrap();
+        let err = driver.key_cancellable(Key::Unicode('+'), Direction::Click, &|| *receiver.borrow()).unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert!(driver.has_uncertain_key_hold(Key::Unicode('=')));
+        assert!(driver.has_any_uncertain_modifier_hold());
+        assert!(driver.text("blocked").is_err());
+        assert_eq!(driver.pending_cleanup.len(), 2);
+        assert!(driver.pending_cleanup.iter().all(|entry| entry.failed_attempts == 1));
+        let held = HeldInput::Button(Button::Left);
+        let outcome = driver.release_held(&[(held, Some(2))], ReleasePassKind::Standard);
+        assert!(outcome.first_error.is_none());
+        assert_eq!(outcome.released, [held]);
+        assert!(driver.pending_cleanup.is_empty());
+        assert!(driver.acquired_order.is_empty());
+        driver.text("ok").unwrap();
+        drop(driver);
+        let attempts = state.lock().unwrap().release_attempts();
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0], RecordedAttempt { args: releases.clone(), timeout: budget, succeeded: false });
+        assert_eq!(attempts[1].args, releases);
+        assert_eq!(attempts[2].args, argv_button(Button::Left, Direction::Release).unwrap());
+        assert!(attempts[1..].iter().all(|a| a.succeeded && a.timeout <= budget));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_runner_cancels_and_reaps_a_live_child_then_runs_again() {
+        use std::os::unix::net::UnixDatagram;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ydotool-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let socket = dir.join("socket");
+        let _daemon = UnixDatagram::bind(&socket).unwrap();
+        let pid_file = dir.join("pid");
+        let mut runner = ProcessYdotoolRunner::with_bin("sh".into(), socket);
+        let args =
+            vec!["-c".into(), r#"echo $$ > "$1"; exec sleep 10"#.into(), "stub".into(), pid_file.display().to_string()];
+        let timeout = Duration::from_secs(5);
+        assert!(matches!(runner.run_cancellable(&args, timeout, &|| true), Err(RunFailure::NotStarted(_))));
+        let start = Instant::now();
+        let Err(RunFailure::Dispatched(err)) = runner
+            .run_cancellable(&args, timeout, &|| std::fs::read_to_string(&pid_file).is_ok_and(|s| s.ends_with('\n')))
+        else {
+            panic!("expected in-flight cancellation")
+        };
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let proc_path = PathBuf::from(format!("/proc/{pid}"));
+        while proc_path.exists() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(YDOTOOL_POLL_INTERVAL);
+        }
+        assert!(!proc_path.exists(), "cancelled child {pid} still present");
+        runner.run_with_timeout(&["-c".into(), "exit 0".into()], timeout).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -2010,7 +2403,8 @@ mod tests {
             vec!["click", "--", "0x40"],
             vec!["mousemove", "--", "60", "80"],
             vec!["click", "--", "0x80"],
-            vec!["mousemove", "--wheel", "--", "0", "-2"],
+            vec!["mousemove", "--wheel", "--", "0", "-1"],
+            vec!["mousemove", "--wheel", "--", "0", "-1"],
             vec!["mousemove", "--wheel", "--", "-1", "0"],
             vec!["type", "--", "--help"],
             vec!["type", "--", "A"],
