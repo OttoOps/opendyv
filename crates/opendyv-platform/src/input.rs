@@ -22,6 +22,10 @@ const MAX_SCROLL_TICKS: i32 = 100;
 const TEXT_CHUNK_CHARS: usize = 8;
 /// Maximum scroll ticks emitted per driver call so large scrolls stay interruptible on cancel.
 const SCROLL_CHUNK_TICKS: i32 = 4;
+/// Maximum cleanup attempts per held input before retiring it from retry tracking.
+/// Allows an initial release attempt plus one retry so transient errors recover while repeated
+/// cancel -> shutdown -> drop cleanup stays bounded against a stalled backend.
+pub(crate) const MAX_HELD_RELEASE_ATTEMPTS: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,6 +118,25 @@ pub(crate) struct InvalidatedHolds {
     pub(crate) buttons: Vec<Button>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReleasePassKind {
+    /// Standard release pass (`release` command, `release_all`, cancel, `shutdown`).
+    /// Runs at most one cleanup pass so later lifecycle steps can retry after recovery.
+    Standard,
+    /// Final worker teardown on `Drop`. May spend remaining cleanup budget retrying transiently
+    /// failed eligible holds before the worker thread exits.
+    FinalTeardown,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ReleaseOutcome {
+    pub(crate) released: Vec<HeldInput>,
+    /// Held inputs that were actually dispatched to the driver and failed, paired with how many
+    /// failed attempts occurred during this call. Budget-skipped inputs are not included.
+    pub(crate) failed_attempts: Vec<(HeldInput, u8)>,
+    pub(crate) first_error: Option<PlatformError>,
+}
+
 pub(crate) trait InputDriver {
     fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> Result<(), PlatformError>;
     fn location(&self) -> Result<(i32, i32), PlatformError>;
@@ -160,10 +183,72 @@ pub(crate) trait InputDriver {
         InvalidatedHolds::default()
     }
 
-    /// Retries releasing any driver-side uncertain holds (e.g. a timed-out `ydotool` Press whose
-    /// immediate compensating release also failed) during `release_all` and teardown.
-    fn release_pending_cleanup(&mut self) -> Result<(), PlatformError> {
-        Ok(())
+    /// Optional maximum cleanup attempts per held input before stopping retries (keeping the
+    /// unresolved hold recorded so subsequent `release_all` calls fail closed and guards such as
+    /// `has_any_button_held` remain accurate). `None` preserves unlimited retries.
+    fn max_release_attempts(&self) -> Option<u8> {
+        None
+    }
+
+    /// Returns true if the driver still tracks an uncertain mouse button hold (e.g. a failed
+    /// `ydotool` press whose cleanup has not yet succeeded).
+    fn has_uncertain_button_hold(&self) -> bool {
+        false
+    }
+
+    /// Returns true if the driver still tracks an uncertain hold for `key` (or its physical key
+    /// alias) from a failed press whose cleanup has not yet succeeded.
+    fn has_uncertain_key_hold(&self, _key: Key) -> bool {
+        false
+    }
+
+    /// Returns true if the driver still tracks any uncertain modifier hold (Shift, Control, Alt,
+    /// Meta, CapsLock) that could combine into a subsequent hotkey chord.
+    fn has_any_uncertain_modifier_hold(&self) -> bool {
+        false
+    }
+
+    /// Returns true when releasing `released` physically releases `tracked` as well
+    /// (for example `=` and `+` both share Linux evdev `KEY_EQUAL` under `ydotool`).
+    fn release_clears_hold(&self, released: HeldInput, tracked: HeldInput) -> bool {
+        released == tracked
+    }
+
+    /// Returns true when `key` can reuse an already-confirmed physical-key hold without
+    /// violating backend modifier preconditions (for example shifted `+` under `ydotool`
+    /// requires Shift to be held).
+    fn can_reuse_physical_key_hold(&self, _key: Key) -> bool {
+        true
+    }
+
+    /// Releases eligible held `items` (each paired with its remaining retry attempts when capped,
+    /// where `Some(0)` marks an already-exhausted hold passed only for physical-key alias
+    /// reconciliation) in the given LIFO order along with any driver-side uncertain holds.
+    ///
+    /// Subprocess-backed drivers (such as `ydotool`) override this to batch contiguous compatible
+    /// releases under a bounded total cleanup time budget.
+    fn release_held(&mut self, items: &[(HeldInput, Option<u8>)], _pass_kind: ReleasePassKind) -> ReleaseOutcome {
+        let mut outcome = ReleaseOutcome::default();
+        for &(item, remaining) in items {
+            if remaining == Some(0) {
+                continue;
+            }
+            let res = match item {
+                HeldInput::Button(btn) => self.button(btn, Direction::Release),
+                HeldInput::Key(key) => self.key(key, Direction::Release),
+            };
+            match res {
+                Ok(()) => outcome.released.push(item),
+                Err(err) => {
+                    warn!("Failed to release held input {item:?}: {err}");
+                    outcome.failed_attempts.push((item, 1));
+                    if outcome.first_error.is_none() {
+                        outcome.first_error = Some(err);
+                    }
+                }
+            }
+        }
+        outcome
     }
 }
 
@@ -254,45 +339,111 @@ pub(crate) type DriverFactory =
     Box<dyn FnOnce(Arc<AtomicBool>) -> Result<(Box<dyn InputDriver>, CoordMode), PlatformError> + Send + 'static>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeldInput {
+pub(crate) enum HeldInput {
     Button(Button),
     Key(Key),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackedHeldInput {
+    input: HeldInput,
+    failed_release_attempts: u8,
+    release_uncertain: bool,
+}
+
+fn is_modifier_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Shift
+            | Key::LShift
+            | Key::RShift
+            | Key::Control
+            | Key::LControl
+            | Key::RControl
+            | Key::Alt
+            | Key::Option
+            | Key::Meta
+            | Key::CapsLock
+    )
+}
+
 #[derive(Debug, Default)]
 struct HeldState {
-    items: Vec<HeldInput>,
+    items: Vec<TrackedHeldInput>,
 }
 
 impl HeldState {
-    fn is_key_held(&self, key: Key) -> bool {
-        self.items.contains(&HeldInput::Key(key))
+    fn is_key_confirmed_held(&self, key: Key) -> bool {
+        self.items.iter().any(|entry| entry.input == HeldInput::Key(key) && !entry.release_uncertain)
+    }
+
+    fn is_key_confirmed_held_on_driver(&self, driver: &dyn InputDriver, key: Key) -> bool {
+        driver.can_reuse_physical_key_hold(key)
+            && self.items.iter().any(|entry| {
+                !entry.release_uncertain
+                    && entry.failed_release_attempts == 0
+                    && driver.release_clears_hold(HeldInput::Key(key), entry.input)
+            })
+    }
+
+    fn is_key_release_uncertain(&self, driver: &dyn InputDriver, key: Key) -> bool {
+        self.items
+            .iter()
+            .any(|entry| entry.release_uncertain && driver.release_clears_hold(HeldInput::Key(key), entry.input))
+    }
+
+    fn has_any_uncertain_modifier(&self) -> bool {
+        self.items
+            .iter()
+            .any(|entry| entry.release_uncertain && matches!(entry.input, HeldInput::Key(k) if is_modifier_key(k)))
     }
 
     fn has_any_button_held(&self) -> bool {
-        self.items.iter().any(|item| matches!(item, HeldInput::Button(_)))
+        self.items.iter().any(|entry| matches!(entry.input, HeldInput::Button(_)))
+    }
+
+    fn record_down(&mut self, item: HeldInput) {
+        if let Some(existing) = self.items.iter_mut().find(|entry| entry.input == item) {
+            existing.failed_release_attempts = 0;
+            existing.release_uncertain = false;
+        } else {
+            self.items.push(TrackedHeldInput { input: item, failed_release_attempts: 0, release_uncertain: false });
+        }
     }
 
     fn record_button_down(&mut self, button: Button) {
-        let item = HeldInput::Button(button);
-        if !self.items.contains(&item) {
-            self.items.push(item);
-        }
+        self.record_down(HeldInput::Button(button));
     }
 
     fn record_button_up(&mut self, button: Button) {
-        self.items.retain(|&i| i != HeldInput::Button(button));
+        self.items.retain(|entry| entry.input != HeldInput::Button(button));
     }
 
-    fn record_key_down(&mut self, key: Key) {
+    fn record_key_down_on_driver(&mut self, driver: &dyn InputDriver, key: Key) {
         let item = HeldInput::Key(key);
-        if !self.items.contains(&item) {
-            self.items.push(item);
+        // Retire only stale uncertain/failed logical aliases sharing the same physical key
+        // (preserving already-confirmed holds so hotkey unwind never drops an explicit hold).
+        self.items.retain(|entry| {
+            entry.input == item
+                || !driver.release_clears_hold(item, entry.input)
+                || (!entry.release_uncertain && entry.failed_release_attempts == 0)
+        });
+        if let Some(existing) = self.items.iter_mut().find(|entry| entry.input == item) {
+            existing.failed_release_attempts = 0;
+            existing.release_uncertain = false;
+        } else {
+            self.items.push(TrackedHeldInput { input: item, failed_release_attempts: 0, release_uncertain: false });
         }
     }
 
-    fn record_key_up(&mut self, key: Key) {
-        self.items.retain(|&i| i != HeldInput::Key(key));
+    fn record_key_up_on_driver(&mut self, driver: &dyn InputDriver, key: Key) {
+        self.items.retain(|entry| !driver.release_clears_hold(HeldInput::Key(key), entry.input));
+    }
+
+    fn record_release_uncertain(&mut self, item: HeldInput) {
+        if let Some(existing) = self.items.iter_mut().find(|entry| entry.input == item) {
+            existing.release_uncertain = true;
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -307,14 +458,39 @@ impl HeldState {
         if invalidated.keys.is_empty() && invalidated.buttons.is_empty() {
             return;
         }
-        self.items.retain(|item| match item {
-            HeldInput::Key(k) => !invalidated.keys.contains(k),
-            HeldInput::Button(b) => !invalidated.buttons.contains(b),
+        self.items.retain(|entry| match entry.input {
+            HeldInput::Key(k) => !invalidated.keys.contains(&k),
+            HeldInput::Button(b) => !invalidated.buttons.contains(&b),
         });
     }
 
-    fn snapshot_reverse(&self) -> Vec<HeldInput> {
-        self.items.iter().copied().rev().collect()
+    fn snapshot_reverse_with_remaining(&self, max_attempts: Option<u8>) -> Vec<(HeldInput, Option<u8>)> {
+        self.items
+            .iter()
+            .rev()
+            .map(|entry| {
+                let remaining = max_attempts.map(|limit| limit.max(1).saturating_sub(entry.failed_release_attempts));
+                (entry.input, remaining)
+            })
+            .collect()
+    }
+
+    fn has_exhausted_holds(&self, max_attempts: Option<u8>) -> bool {
+        let Some(limit) = max_attempts else {
+            return false;
+        };
+        let limit = limit.max(1);
+        self.items.iter().any(|entry| entry.failed_release_attempts >= limit)
+    }
+
+    fn record_release_pass(&mut self, outcome: &ReleaseOutcome) {
+        self.items.retain(|entry| !outcome.released.contains(&entry.input));
+        for &(input, attempts) in &outcome.failed_attempts {
+            if let Some(entry) = self.items.iter_mut().find(|entry| entry.input == input) {
+                entry.failed_release_attempts = entry.failed_release_attempts.saturating_add(attempts);
+                entry.release_uncertain = true;
+            }
+        }
     }
 }
 
@@ -516,7 +692,7 @@ impl WorkerState {
         execute_on_driver(driver, &display, coord_mode, &mut self.held, cmd, is_cancelled)
     }
 
-    fn release_all(&mut self) -> Result<(), PlatformError> {
+    fn release_all(&mut self, pass_kind: ReleasePassKind) -> Result<(), PlatformError> {
         if self.driver.is_none() {
             if self.held.is_empty() {
                 return Ok(());
@@ -526,21 +702,7 @@ impl WorkerState {
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
         let invalidated = driver.take_invalidated_holds();
         self.held.apply_invalidation(invalidated);
-        let mut first_err: Option<PlatformError> = None;
-        if !self.held.is_empty()
-            && let Err(err) = release_all_on_driver(driver, &mut self.held)
-        {
-            first_err = Some(err);
-        }
-        if let Err(err) = driver.release_pending_cleanup()
-            && first_err.is_none()
-        {
-            first_err = Some(err);
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        release_all_on_driver(driver, &mut self.held, pass_kind)
     }
 }
 
@@ -564,7 +726,7 @@ fn run_input_worker(
                 let _ = reply.send(res);
             }
             WorkerRequest::ReleaseAll { reply } => {
-                let res = state.release_all();
+                let res = state.release_all(ReleasePassKind::Standard);
                 let _ = reply.send(res);
             }
             WorkerRequest::Shutdown => {
@@ -574,7 +736,7 @@ fn run_input_worker(
     }
 
     // Always release any remaining held inputs before dropping the backend handle.
-    if let Err(err) = state.release_all() {
+    if let Err(err) = state.release_all(ReleasePassKind::FinalTeardown) {
         warn!("Failed to release held inputs during input worker shutdown: {err}");
     }
 }
@@ -1069,7 +1231,10 @@ fn click_button(driver: &mut dyn InputDriver, held: &mut HeldState, btn: Button)
             held.record_button_up(btn);
             Ok(())
         }
-        Err(err) => Err(err),
+        Err(err) => {
+            held.record_release_uncertain(HeldInput::Button(btn));
+            Err(err)
+        }
     }
 }
 
@@ -1078,18 +1243,21 @@ fn click_key(driver: &mut dyn InputDriver, held: &mut HeldState, key: Key) -> Re
         // Unmapped Unicode characters on Windows fall back to a direction-agnostic Unicode
         // injection in Enigo (`queue_char`), so emit once instead of double-typing.
         driver.key(key, Direction::Click)?;
-        held.record_key_up(key);
+        held.record_key_up_on_driver(driver, key);
         return Ok(());
     }
 
     driver.key(key, Direction::Press)?;
-    held.record_key_down(key);
+    held.record_key_down_on_driver(driver, key);
     let release_res = match driver.key(key, Direction::Release) {
         Ok(()) => {
-            held.record_key_up(key);
+            held.record_key_up_on_driver(driver, key);
             Ok(())
         }
-        Err(err) => Err(err),
+        Err(err) => {
+            held.record_release_uncertain(HeldInput::Key(key));
+            Err(err)
+        }
     };
 
     // On Linux X11, libxdo's keysequence release for shifted Unicode keysyms (e.g. `+`, `!`)
@@ -1097,7 +1265,7 @@ fn click_key(driver: &mut dyn InputDriver, held: &mut HeldState, key: Key) -> Re
     // HeldState and the X11 server keymap stay synchronized without affecting Wayland drivers.
     if driver.needs_shift_reassert_after_unicode_click()
         && matches!(key, Key::Unicode(_))
-        && held.is_key_held(Key::Shift)
+        && held.is_key_confirmed_held(Key::Shift)
         && let Err(err) = driver.key(Key::Shift, Direction::Press)
     {
         warn!("Failed to re-assert held Shift after Unicode key click: {err}");
@@ -1226,7 +1394,7 @@ fn execute_on_driver(
                         "absolute drag without an explicit start point is unsupported on ydotool; specify both 'from' and 'to' or use relative drag".into(),
                     ));
                 }
-                if from_pt.is_some() && held.has_any_button_held() {
+                if from_pt.is_some() && (held.has_any_button_held() || driver.has_uncertain_button_hold()) {
                     return Err(PlatformError::Input(
                         "cannot start an absolute ydotool drag while a mouse button is already held; release held buttons first".into(),
                     ));
@@ -1258,7 +1426,10 @@ fn execute_on_driver(
             let release_res = driver.button(btn, Direction::Release);
             match &release_res {
                 Ok(()) => held.record_button_up(btn),
-                Err(err) => warn!("Failed to release drag button {btn:?}: {err}"),
+                Err(err) => {
+                    held.record_release_uncertain(HeldInput::Button(btn));
+                    warn!("Failed to release drag button {btn:?}: {err}");
+                }
             }
 
             move_res?;
@@ -1303,7 +1474,7 @@ fn execute_on_driver(
                 (None, Some(key_name)) => {
                     let key = parse_key(key_name)?;
                     driver.key(key, Direction::Press)?;
-                    held.record_key_down(key);
+                    held.record_key_down_on_driver(driver, key);
                 }
                 (None, None) => {
                     return Err(PlatformError::Input("missing button or key in hold command".into()));
@@ -1311,7 +1482,7 @@ fn execute_on_driver(
             }
         }
         CommandKind::Release => {
-            release_all_on_driver(driver, held)?;
+            release_all_on_driver(driver, held, ReleasePassKind::Standard)?;
         }
         CommandKind::Hotkey => {
             let seq = cmd
@@ -1323,8 +1494,25 @@ fn execute_on_driver(
             let (&final_key, modifiers) =
                 parts.split_last().ok_or_else(|| PlatformError::Input("empty hotkey".into()))?;
 
-            // Reuse modifiers already held by an explicit `hold` command; acquire and unwind only
-            // modifiers newly pressed for this hotkey.
+            // Reject hotkeys when any standard modifier (which could combine into the chord, e.g.
+            // uncertain Ctrl turning `alt+c` into `ctrl+alt+c`) or any modifier named in the chord
+            // has an uncertain release/press state.
+            if held.has_any_uncertain_modifier() || driver.has_any_uncertain_modifier_hold() {
+                return Err(PlatformError::Input(
+                    "cannot run hotkey while a modifier has an uncertain release state; release or re-hold it first"
+                        .into(),
+                ));
+            }
+            for &modifier in modifiers {
+                if held.is_key_release_uncertain(driver, modifier) || driver.has_uncertain_key_hold(modifier) {
+                    return Err(PlatformError::Input(format!(
+                        "cannot run hotkey while modifier {modifier:?} has an uncertain release state; release or re-hold it first"
+                    )));
+                }
+            }
+
+            // Reuse modifiers confirmed held by an explicit `hold` command; acquire and unwind
+            // only modifiers newly pressed for this hotkey.
             let mut acquired_modifiers: Vec<Key> = Vec::with_capacity(modifiers.len());
             let mut action_err: Option<PlatformError> = None;
 
@@ -1333,12 +1521,17 @@ fn execute_on_driver(
                     action_err = Some(PlatformError::Input("input command cancelled".into()));
                     break;
                 }
-                if held.is_key_held(modifier) || acquired_modifiers.contains(&modifier) {
+                if held.is_key_confirmed_held_on_driver(driver, modifier)
+                    || (driver.can_reuse_physical_key_hold(modifier)
+                        && acquired_modifiers
+                            .iter()
+                            .any(|&acq| driver.release_clears_hold(HeldInput::Key(modifier), HeldInput::Key(acq))))
+                {
                     continue;
                 }
                 match driver.key(modifier, Direction::Press) {
                     Ok(()) => {
-                        held.record_key_down(modifier);
+                        held.record_key_down_on_driver(driver, modifier);
                         acquired_modifiers.push(modifier);
                     }
                     Err(err) => {
@@ -1359,8 +1552,9 @@ fn execute_on_driver(
             let mut release_err: Option<PlatformError> = None;
             for &modifier in acquired_modifiers.iter().rev() {
                 match driver.key(modifier, Direction::Release) {
-                    Ok(()) => held.record_key_up(modifier),
+                    Ok(()) => held.record_key_up_on_driver(driver, modifier),
                     Err(err) => {
+                        held.record_release_uncertain(HeldInput::Key(modifier));
                         warn!("Failed to release hotkey modifier {modifier:?}: {err}");
                         if release_err.is_none() {
                             release_err = Some(err);
@@ -1383,30 +1577,22 @@ fn execute_on_driver(
     Ok(None)
 }
 
-fn release_all_on_driver(driver: &mut dyn InputDriver, held: &mut HeldState) -> Result<(), PlatformError> {
-    let to_release = held.snapshot_reverse();
-    let mut first_err: Option<PlatformError> = None;
-
-    for item in to_release {
-        let res = match item {
-            HeldInput::Button(btn) => driver.button(btn, Direction::Release),
-            HeldInput::Key(key) => driver.key(key, Direction::Release),
-        };
-        match res {
-            Ok(()) => match item {
-                HeldInput::Button(btn) => held.record_button_up(btn),
-                HeldInput::Key(key) => held.record_key_up(key),
-            },
-            Err(err) => {
-                warn!("Failed to release held input {item:?}: {err}");
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
-        }
+fn release_all_on_driver(
+    driver: &mut dyn InputDriver,
+    held: &mut HeldState,
+    pass_kind: ReleasePassKind,
+) -> Result<(), PlatformError> {
+    let max_attempts = driver.max_release_attempts();
+    let tracked = held.snapshot_reverse_with_remaining(max_attempts);
+    let outcome = driver.release_held(&tracked, pass_kind);
+    held.record_release_pass(&outcome);
+    if let Some(err) = outcome.first_error {
+        return Err(err);
     }
-
-    if let Some(err) = first_err { Err(err) } else { Ok(()) }
+    if held.has_exhausted_holds(max_attempts) {
+        return Err(PlatformError::Input("held input(s) remain unreleased after retry limit".into()));
+    }
+    Ok(())
 }
 
 fn check_x11_i16_coord(x: i32, y: i32, x11_i16_bounds: bool) -> Result<(i32, i32), PlatformError> {
@@ -2657,6 +2843,32 @@ mod tests {
                 DriverEvent::Button { button: Button::Left, direction: Direction::Press },
                 DriverEvent::Move { x: 420, y: 400, coord: Coordinate::Abs },
                 DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn default_driver_keeps_retrying_held_releases_without_ydotool_cap() {
+        let (exec, state, _) = mock_executor(false);
+        assert!(exec.execute("h1", &parse_dsl_line("hold ctrl").unwrap()).await.ok);
+
+        // Two consecutive failures on a default driver (Enigo/Portal/EIS) still keep the hold
+        // eligible for final cleanup once the backend recovers.
+        state.lock().unwrap().fail_on_key = Some((Key::Control, Direction::Release, "fail-1".into()));
+        assert!(exec.release_all().await.is_err());
+
+        state.lock().unwrap().fail_on_key = Some((Key::Control, Direction::Release, "fail-2".into()));
+        assert!(exec.release_all().await.is_err());
+
+        // Recovery succeeds on the third attempt.
+        assert!(exec.shutdown().await.is_ok());
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+
+        assert_eq!(
+            state.lock().unwrap().events,
+            vec![
+                DriverEvent::Key { key: Key::Control, direction: Direction::Press },
+                DriverEvent::Key { key: Key::Control, direction: Direction::Release },
             ]
         );
     }

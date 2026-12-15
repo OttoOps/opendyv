@@ -18,15 +18,27 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use enigo::{Axis, Button, Coordinate, Direction, Key};
+use tracing::warn;
 
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayInfo};
-use crate::input::InputDriver;
-use crate::linux_evdev::{KEY_BACKSLASH, KEY_ENTER, KEY_LEFTSHIFT, KEY_TAB, evdev_for_key};
+use crate::input::{HeldInput, InputDriver, MAX_HELD_RELEASE_ATTEMPTS, ReleaseOutcome, ReleasePassKind};
+use crate::linux_evdev::{
+    KEY_BACKSLASH, KEY_CAPSLOCK, KEY_ENTER, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_TAB,
+    evdev_for_key,
+};
 
 #[cfg(target_os = "linux")]
 const YDOTOOL_SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 const YDOTOOL_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const YDOTOOL_RELEASE_STEP_TIMEOUT: Duration = Duration::from_secs(1);
+const YDOTOOL_RELEASE_BUDGET: Duration = Duration::from_secs(3);
+/// Default per-key delay (`--key-delay=12` ms) that `ydotool key` applies.
+pub(crate) const YDOTOOL_KEY_DELAY: Duration = Duration::from_millis(12);
+/// Default per-edge delay (`--next-delay=25` ms) that `ydotool click` applies per press/release edge.
+pub(crate) const YDOTOOL_CLICK_DELAY: Duration = Duration::from_millis(25);
+/// Default per-character delay (`--key-hold=20` ms + `--key-delay=20` ms) that `ydotool type` applies.
+pub(crate) const YDOTOOL_TYPE_CHAR_DELAY: Duration = Duration::from_millis(40);
 const YDOTOOL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Returns the ordered list of `ydotoold` Unix socket paths to probe.
@@ -198,22 +210,25 @@ fn set_fd_nonblocking(fd: std::os::fd::RawFd) -> bool {
 
 #[cfg(target_os = "linux")]
 fn drain_nonblocking_pipe(pipe: &mut Option<impl Read>, buf: &mut Vec<u8>, cap: usize) {
+    const MAX_DRAIN_PER_CALL: usize = 8192;
     let Some(reader) = pipe.as_mut() else {
         return;
     };
     let mut tmp = [0u8; 512];
-    loop {
-        if buf.len() >= cap {
-            *pipe = None;
-            return;
-        }
-        let max_read = (cap - buf.len()).min(tmp.len());
-        match reader.read(&mut tmp[..max_read]) {
+    let mut drained = 0usize;
+    while drained < MAX_DRAIN_PER_CALL {
+        match reader.read(&mut tmp) {
             Ok(0) => {
                 *pipe = None;
                 return;
             }
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Ok(n) => {
+                drained += n;
+                if buf.len() < cap {
+                    let keep = (cap - buf.len()).min(n);
+                    buf.extend_from_slice(&tmp[..keep]);
+                }
+            }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => {
@@ -347,10 +362,57 @@ fn spawn_with_pidfd(cmd: &mut Command) -> Option<(std::process::Child, std::os::
     Some((child, pidfd))
 }
 
+#[cfg(target_os = "linux")]
+fn run_reaper_loop(rx: std::sync::mpsc::Receiver<std::process::Child>) {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let mut pending: Vec<std::process::Child> = Vec::new();
+    loop {
+        if pending.is_empty() {
+            match rx.recv() {
+                Ok(child) => pending.push(child),
+                Err(_) => break,
+            }
+        } else {
+            match rx.recv_timeout(YDOTOOL_POLL_INTERVAL) {
+                Ok(child) => pending.push(child),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {}
+            }
+        }
+        while let Ok(child) = rx.try_recv() {
+            pending.push(child);
+        }
+        // Check each pending child independently with non-blocking `try_wait()` so a child that is
+        // slow to exit never delays collecting later children.
+        pending.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn hand_to_background_reaper(child: std::process::Child) {
+    use std::sync::{OnceLock, mpsc};
+
+    static REAPER_TX: OnceLock<Option<mpsc::Sender<std::process::Child>>> = OnceLock::new();
+    let tx = REAPER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<std::process::Child>();
+        std::thread::Builder::new()
+            .name("opendyv-ydotool-reaper".into())
+            .spawn(move || run_reaper_loop(rx))
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(tx) = tx {
+        let _ = tx.send(child);
+    }
+}
+
 /// Signals the exact child task bound to `pidfd` via Linux `pidfd_send_signal(2)`, which is
 /// immune to PID reuse, process-group changes (`setpgid`), concurrent reapers, and `SIGCHLD=SIG_IGN`.
+/// Any child not yet reaped when `wait_timeout` elapses is handed to a background reaper thread so
+/// callers never overrun their deadline or leak zombie processes.
 #[cfg(target_os = "linux")]
-fn pidfd_kill_and_try_reap(child: &mut std::process::Child, pidfd: std::os::fd::RawFd) {
+fn pidfd_kill_and_try_reap_within(mut child: std::process::Child, pidfd: std::os::fd::RawFd, wait_timeout: Duration) {
     // SAFETY: `pidfd` is an open Linux pidfd bound to this child before `exec`.
     // Passing NULL `info` and `flags = 0` sends `SIGKILL` solely to that task (or returns `ESRCH`
     // if it has already exited/been reaped).
@@ -363,12 +425,22 @@ fn pidfd_kill_and_try_reap(child: &mut std::process::Child, pidfd: std::os::fd::
             0 as libc::c_uint,
         );
     }
-    // Bound cleanup wait: wait briefly on `pidfd` readiness then reap non-blockingly so cleanup
-    // never hangs even if the child is in uninterruptible sleep or was auto-reaped (`ECHILD`).
-    let mut pfd = libc::pollfd { fd: pidfd, events: libc::POLLIN, revents: 0 };
-    // SAFETY: `pfd` points to one initialized `pollfd` for the duration of `poll`.
-    let _ = unsafe { libc::poll(&raw mut pfd, 1, 50) };
-    let _ = child.try_wait();
+    // Bound cleanup wait to `wait_timeout` (0 ms when the caller's deadline has already expired)
+    // then reap non-blockingly so cleanup never hangs or overruns its deadline.
+    if !wait_timeout.is_zero() {
+        let wait_ms = wait_timeout.min(Duration::from_millis(50)).as_millis().clamp(1, 50) as i32;
+        let mut pfd = libc::pollfd { fd: pidfd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: `pfd` points to one initialized `pollfd` for the duration of `poll`.
+        let _ = unsafe { libc::poll(&raw mut pfd, 1, wait_ms) };
+    }
+    if matches!(child.try_wait(), Ok(None)) {
+        hand_to_background_reaper(child);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_kill_and_try_reap(child: std::process::Child, pidfd: std::os::fd::RawFd) {
+    pidfd_kill_and_try_reap_within(child, pidfd, Duration::from_millis(50));
 }
 
 /// Verifies that `ydotool` is executable on `PATH` and implements the 1.x `mousemove` flags
@@ -423,7 +495,7 @@ pub(crate) fn is_supported_ydotool_cli_at(bin: &Path, socket_path: &Path, timeou
     {
         drop(stdout);
         drop(stderr);
-        pidfd_kill_and_try_reap(&mut child, pidfd);
+        pidfd_kill_and_try_reap(child, pidfd);
         return false;
     }
 
@@ -455,7 +527,7 @@ pub(crate) fn is_supported_ydotool_cli_at(bin: &Path, socket_path: &Path, timeou
         if remaining.is_zero() {
             drop(stdout);
             drop(stderr);
-            pidfd_kill_and_try_reap(&mut child, pidfd);
+            pidfd_kill_and_try_reap(child, pidfd);
             return false;
         }
 
@@ -582,19 +654,28 @@ pub(crate) fn argv_scroll(dx: i32, dy: i32) -> Vec<String> {
 }
 
 pub(crate) fn argv_button(button: Button, direction: Direction) -> Result<Vec<String>, PlatformError> {
-    let button_bits: u8 = match button {
-        Button::Left => 0x00,
-        Button::Right => 0x01,
-        Button::Middle => 0x02,
-        other => return Err(PlatformError::Input(format!("unsupported mouse button for ydotool: {other:?}"))),
-    };
-    let action_bits: u8 = match direction {
-        Direction::Press => 0x40,
-        Direction::Release => 0x80,
-        Direction::Click => 0xC0,
-    };
-    let code = format!("0x{:02X}", action_bits | button_bits);
-    Ok(vec!["click".into(), "--".into(), code])
+    argv_button_events(&[(button, direction)])
+}
+
+pub(crate) fn argv_button_events(events: &[(Button, Direction)]) -> Result<Vec<String>, PlatformError> {
+    let mut args = Vec::with_capacity(events.len() + 2);
+    args.push("click".into());
+    args.push("--".into());
+    for &(button, direction) in events {
+        let button_bits: u8 = match button {
+            Button::Left => 0x00,
+            Button::Right => 0x01,
+            Button::Middle => 0x02,
+            other => return Err(PlatformError::Input(format!("unsupported mouse button for ydotool: {other:?}"))),
+        };
+        let action_bits: u8 = match direction {
+            Direction::Press => 0x40,
+            Direction::Release => 0x80,
+            Direction::Click => 0xC0,
+        };
+        args.push(format!("0x{:02X}", action_bits | button_bits));
+    }
+    Ok(args)
 }
 
 pub(crate) fn argv_text(text: &str) -> Result<Vec<String>, PlatformError> {
@@ -664,19 +745,101 @@ pub(crate) fn validate_ydotool_text(text: &str) -> Result<(), PlatformError> {
     Ok(())
 }
 
+fn positional_args_after_double_dash(args: &[String]) -> &[String] {
+    match args.iter().position(|arg| arg == "--") {
+        Some(idx) => &args[idx + 1..],
+        None if !args.is_empty() => &args[1..],
+        None => &[],
+    }
+}
+
+fn click_code_edges(arg: &str) -> u32 {
+    let parsed = arg
+        .strip_prefix("0x")
+        .or_else(|| arg.strip_prefix("0X"))
+        .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        .or_else(|| arg.parse::<u8>().ok());
+    match parsed {
+        Some(code) => (u32::from((code & 0x40) != 0) + u32::from((code & 0x80) != 0)).max(1),
+        None => 2,
+    }
+}
+
+/// Estimates the built-in inter-event delay `ydotool` 1.x adds when executing `args`.
+pub(crate) fn ydotool_expected_delay(args: &[String]) -> Duration {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Duration::ZERO;
+    };
+    let positional = positional_args_after_double_dash(args);
+    match subcommand {
+        "key" => YDOTOOL_KEY_DELAY.saturating_mul(u32::try_from(positional.len()).unwrap_or(u32::MAX)),
+        "click" => {
+            let edges: u32 = positional.iter().fold(0u32, |acc, arg| acc.saturating_add(click_code_edges(arg)));
+            YDOTOOL_CLICK_DELAY.saturating_mul(edges)
+        }
+        "type" => {
+            let chars: usize = positional.iter().map(|s| s.chars().count()).sum();
+            // `ydotool 1.0.4` `tool_type.c` uses 20 ms `--key-hold` + 20 ms `--key-delay` per char.
+            YDOTOOL_TYPE_CHAR_DELAY.saturating_mul(u32::try_from(chars).unwrap_or(u32::MAX))
+        }
+        _ => Duration::ZERO,
+    }
+}
+
+/// Sizes a `ydotool` subprocess timeout from `base_timeout` plus the delay `ydotool` itself adds
+/// for the events in `args`.
+pub(crate) fn ydotool_timeout_for_args(base_timeout: Duration, args: &[String]) -> Duration {
+    base_timeout.saturating_add(ydotool_expected_delay(args))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct YdotoolTimeouts {
+    pub(crate) command_timeout: Duration,
+    pub(crate) release_step_timeout: Duration,
+    pub(crate) release_budget: Duration,
+    pub(crate) max_release_attempts: u8,
+}
+
+impl Default for YdotoolTimeouts {
+    fn default() -> Self {
+        Self {
+            command_timeout: YDOTOOL_CMD_TIMEOUT,
+            release_step_timeout: YDOTOOL_RELEASE_STEP_TIMEOUT,
+            release_budget: YDOTOOL_RELEASE_BUDGET,
+            max_release_attempts: MAX_HELD_RELEASE_ATTEMPTS,
+        }
+    }
+}
+
 pub(crate) trait YdotoolRunner: Send {
-    fn run(&mut self, args: &[String]) -> Result<(), PlatformError>;
+    fn run_with_timeout(&mut self, args: &[String], timeout: Duration) -> Result<(), PlatformError>;
 }
 
 pub(crate) struct ProcessYdotoolRunner {
+    bin_path: PathBuf,
     socket_path: PathBuf,
 }
 
 impl ProcessYdotoolRunner {
     #[cfg(target_os = "linux")]
     pub(crate) fn new(socket_path: PathBuf) -> Self {
-        Self { socket_path }
+        Self { bin_path: PathBuf::from("ydotool"), socket_path }
     }
+
+    #[cfg(all(target_os = "linux", test))]
+    pub(crate) fn with_bin(bin_path: PathBuf, socket_path: PathBuf) -> Self {
+        Self { bin_path, socket_path }
+    }
+}
+
+fn build_ydotool_command(bin_path: &Path, socket_path: &Path, args: &[String]) -> Command {
+    let mut cmd = Command::new(bin_path);
+    cmd.args(args)
+        .env("YDOTOOL_SOCKET", socket_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
 }
 
 fn format_ydotool_failure(status: std::process::ExitStatus, stdout: &str, stderr: &str) -> String {
@@ -690,32 +853,171 @@ fn format_ydotool_failure(status: std::process::ExitStatus, stdout: &str, stderr
     }
 }
 
+#[cfg(target_os = "linux")]
 impl YdotoolRunner for ProcessYdotoolRunner {
-    fn run(&mut self, args: &[String]) -> Result<(), PlatformError> {
-        let mut child = Command::new("ydotool")
-            .args(args)
-            .env("YDOTOOL_SOCKET", &self.socket_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+    fn run_with_timeout(&mut self, args: &[String], timeout: Duration) -> Result<(), PlatformError> {
+        use std::os::fd::AsRawFd;
+
+        const MAX_DIAG_BYTES: usize = 512;
+
+        if timeout.is_zero() {
+            return Err(PlatformError::Input(format!(
+                "ydotool timed out after 0ms (check ydotoold on {})",
+                self.socket_path.display()
+            )));
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut pidfd_cmd = build_ydotool_command(&self.bin_path, &self.socket_path, args);
+        let (mut child, pidfd_owned) = match spawn_with_pidfd(&mut pidfd_cmd) {
+            Some((child, pidfd)) => (child, Some(pidfd)),
+            None => {
+                // Build a fresh Command on fallback so no stale `pre_exec` closure runs.
+                let child = build_ydotool_command(&self.bin_path, &self.socket_path, args)
+                    .spawn()
+                    .map_err(|e| PlatformError::Input(format!("failed to invoke ydotool: {e}")))?;
+                (child, None)
+            }
+        };
+
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        if stdout.as_ref().is_some_and(|p| !set_fd_nonblocking(p.as_raw_fd())) {
+            stdout = None;
+        }
+        if stderr.as_ref().is_some_and(|p| !set_fd_nonblocking(p.as_raw_fd())) {
+            stderr = None;
+        }
+
+        let mut out_bytes = Vec::new();
+        let mut err_bytes = Vec::new();
+
+        let status = loop {
+            drain_nonblocking_pipe(&mut stdout, &mut out_bytes, MAX_DIAG_BYTES);
+            drain_nonblocking_pipe(&mut stderr, &mut err_bytes, MAX_DIAG_BYTES);
+
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        drop(stdout);
+                        drop(stderr);
+                        if let Some(ref pidfd) = pidfd_owned {
+                            pidfd_kill_and_try_reap_within(child, pidfd.as_raw_fd(), Duration::ZERO);
+                        } else {
+                            let _ = child.kill();
+                            if matches!(child.try_wait(), Ok(None)) {
+                                hand_to_background_reaper(child);
+                            }
+                        }
+                        return Err(PlatformError::Input(format!(
+                            "ydotool timed out after {}ms (check ydotoold on {})",
+                            timeout.as_millis(),
+                            self.socket_path.display()
+                        )));
+                    }
+
+                    let mut pfds = Vec::with_capacity(3);
+                    if let Some(ref p) = stdout {
+                        pfds.push(libc::pollfd { fd: p.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                    }
+                    if let Some(ref p) = stderr {
+                        pfds.push(libc::pollfd { fd: p.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                    }
+                    if let Some(ref pidfd) = pidfd_owned {
+                        pfds.push(libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                    }
+
+                    let wait_ms = remaining.min(YDOTOOL_POLL_INTERVAL).as_millis().clamp(1, i32::MAX as u128) as i32;
+                    if !pfds.is_empty() {
+                        // SAFETY: `pfds` points to a valid slice of initialized `pollfd` entries.
+                        let _ = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, wait_ms) };
+                    } else {
+                        std::thread::sleep(YDOTOOL_POLL_INTERVAL.min(remaining));
+                    }
+                }
+                Err(err) => {
+                    drop(stdout);
+                    drop(stderr);
+                    if let Some(ref pidfd) = pidfd_owned {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        pidfd_kill_and_try_reap_within(child, pidfd.as_raw_fd(), remaining);
+                    } else {
+                        let _ = child.kill();
+                        if matches!(child.try_wait(), Ok(None)) {
+                            hand_to_background_reaper(child);
+                        }
+                    }
+                    return Err(PlatformError::Input(format!("failed waiting on ydotool: {err}")));
+                }
+            }
+        };
+
+        // Final non-blocking drain after child exit: captures buffered child diagnostics without
+        // blocking if a descendant still holds stdout or stderr open.
+        drain_nonblocking_pipe(&mut stdout, &mut out_bytes, MAX_DIAG_BYTES);
+        drain_nonblocking_pipe(&mut stderr, &mut err_bytes, MAX_DIAG_BYTES);
+        drop(stdout);
+        drop(stderr);
+
+        if !status.success() {
+            let stdout_str = String::from_utf8_lossy(&out_bytes);
+            let stderr_str = String::from_utf8_lossy(&err_bytes);
+            return Err(PlatformError::Input(format_ydotool_failure(status, &stdout_str, &stderr_str)));
+        }
+
+        // `ydotool` 1.0.4 can exit 0 after ignoring a write error if `ydotoold` exits mid-command;
+        // verify the daemon socket is still reachable within the remaining deadline.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(PlatformError::Input(format!(
+                "ydotool timed out after {}ms (check ydotoold on {})",
+                timeout.as_millis(),
+                self.socket_path.display()
+            )));
+        }
+        if !probe_unix_socket_reachable(&self.socket_path, remaining.min(Duration::from_millis(50))) {
+            return Err(PlatformError::Input(format!(
+                "ydotoold socket {} became unreachable during ydotool invocation",
+                self.socket_path.display()
+            )));
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl YdotoolRunner for ProcessYdotoolRunner {
+    fn run_with_timeout(&mut self, args: &[String], timeout: Duration) -> Result<(), PlatformError> {
+        if timeout.is_zero() {
+            return Err(PlatformError::Input(format!(
+                "ydotool timed out after 0ms (check ydotoold on {})",
+                self.socket_path.display()
+            )));
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut child = build_ydotool_command(&self.bin_path, &self.socket_path, args)
             .spawn()
             .map_err(|e| PlatformError::Input(format!("failed to invoke ydotool: {e}")))?;
 
-        let deadline = Instant::now() + YDOTOOL_CMD_TIMEOUT;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Err(PlatformError::Input(format!(
-                            "ydotool timed out after {}s (check ydotoold on {})",
-                            YDOTOOL_CMD_TIMEOUT.as_secs(),
+                            "ydotool timed out after {}ms (check ydotoold on {})",
+                            timeout.as_millis(),
                             self.socket_path.display()
                         )));
                     }
-                    std::thread::sleep(YDOTOOL_POLL_INTERVAL);
+                    std::thread::sleep(YDOTOOL_POLL_INTERVAL.min(remaining));
                 }
                 Err(err) => {
                     let _ = child.kill();
@@ -737,27 +1039,48 @@ impl YdotoolRunner for ProcessYdotoolRunner {
             return Err(PlatformError::Input(format_ydotool_failure(status, &stdout_buf, &stderr_buf)));
         }
 
-        // `ydotool` 1.0.4 can exit 0 after ignoring a write error if `ydotoold` exits mid-command;
-        // verify the daemon socket is still reachable before reporting success.
-        #[cfg(target_os = "linux")]
-        if !probe_unix_socket_reachable(&self.socket_path, Duration::from_millis(50)) {
-            return Err(PlatformError::Input(format!(
-                "ydotoold socket {} became unreachable during ydotool invocation",
-                self.socket_path.display()
-            )));
-        }
-
         Ok(())
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingYdotoolRelease {
+    Key(u32),
+    Button(Button),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackedPendingRelease {
+    item: PendingYdotoolRelease,
+    failed_attempts: u8,
+    acquire_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlannedReleaseItem {
+    held_input: Option<HeldInput>,
+    target: PendingYdotoolRelease,
+    remaining_attempts: Option<u8>,
+    acquire_seq: u64,
+}
+
+enum ReleaseBatch {
+    Keys { items: Vec<PlannedReleaseItem>, codes: Vec<u32> },
+    Buttons { items: Vec<PlannedReleaseItem>, buttons: Vec<Button> },
+}
+
 pub(crate) struct YdotoolDriver<R: YdotoolRunner = ProcessYdotoolRunner> {
     runner: R,
+    timeouts: YdotoolTimeouts,
     shift_held: bool,
+    final_teardown_completed: bool,
+    next_acquire_seq: u64,
+    /// Acquisition order for confirmed holds so combined cleanup with uncertain holds preserves LIFO.
+    acquired_order: Vec<(PendingYdotoolRelease, u64)>,
     /// Keys/buttons whose `Press` failed (e.g. timeout) and whose immediate compensating
-    /// `Release` also failed; retried by `release_pending_cleanup()` on `release_all` and `Drop`.
-    unreleased_keys: Vec<u32>,
-    unreleased_buttons: Vec<Button>,
+    /// `Release` also failed; retried alongside `HeldState` during `release_held` and `Drop`.
+    /// Exhausted items remain recorded so cleanup fails closed until confirmed released.
+    pending_cleanup: Vec<TrackedPendingRelease>,
 }
 
 #[cfg(target_os = "linux")]
@@ -780,13 +1103,111 @@ impl YdotoolDriver<ProcessYdotoolRunner> {
 
 impl<R: YdotoolRunner> YdotoolDriver<R> {
     pub(crate) fn with_runner(runner: R) -> Self {
-        Self { runner, shift_held: false, unreleased_keys: Vec::new(), unreleased_buttons: Vec::new() }
+        Self::with_runner_and_timeouts(runner, YdotoolTimeouts::default())
+    }
+
+    pub(crate) fn with_runner_and_timeouts(runner: R, timeouts: YdotoolTimeouts) -> Self {
+        Self {
+            runner,
+            timeouts,
+            shift_held: false,
+            final_teardown_completed: false,
+            next_acquire_seq: 1,
+            acquired_order: Vec::new(),
+            pending_cleanup: Vec::new(),
+        }
+    }
+
+    fn alloc_acquire_seq(&mut self) -> u64 {
+        let seq = self.next_acquire_seq;
+        self.next_acquire_seq = self.next_acquire_seq.saturating_add(1);
+        seq
+    }
+
+    fn record_acquired_order(&mut self, item: PendingYdotoolRelease, seq: u64) {
+        if !self.acquired_order.iter().any(|(existing, _)| *existing == item) {
+            self.acquired_order.push((item, seq));
+        }
+    }
+
+    fn clear_acquired_order(&mut self, item: PendingYdotoolRelease) {
+        self.acquired_order.retain(|(existing, _)| *existing != item);
+    }
+
+    fn acquire_seq_for(&self, item: PendingYdotoolRelease) -> Option<u64> {
+        self.acquired_order.iter().find_map(|&(existing, seq)| (existing == item).then_some(seq))
+    }
+
+    fn run_command(&mut self, args: &[String]) -> Result<(), PlatformError> {
+        let timeout = ydotool_timeout_for_args(self.timeouts.command_timeout, args);
+        self.runner.run_with_timeout(args, timeout)
+    }
+
+    fn run_immediate_cleanup(&mut self, args: &[String]) -> Result<(), PlatformError> {
+        let timeout =
+            ydotool_timeout_for_args(self.timeouts.release_step_timeout, args).min(self.timeouts.release_budget);
+        self.runner.run_with_timeout(args, timeout)
+    }
+
+    fn record_pending_cleanup(&mut self, item: PendingYdotoolRelease, failed_attempts: u8, acquire_seq: u64) {
+        if let Some(existing) = self.pending_cleanup.iter_mut().find(|entry| entry.item == item) {
+            existing.failed_attempts = failed_attempts;
+            existing.acquire_seq = acquire_seq;
+        } else {
+            self.pending_cleanup.push(TrackedPendingRelease { item, failed_attempts, acquire_seq });
+        }
+    }
+
+    fn clear_pending_cleanup(&mut self, item: PendingYdotoolRelease) {
+        self.pending_cleanup.retain(|entry| entry.item != item);
+    }
+
+    fn note_pending_cleanup_failure(&mut self, item: PendingYdotoolRelease) {
+        if let Some(entry) = self.pending_cleanup.iter_mut().find(|entry| entry.item == item) {
+            entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+        }
+    }
+
+    fn has_exhausted_pending_cleanup(&self) -> bool {
+        let limit = self.timeouts.max_release_attempts.max(1);
+        self.pending_cleanup.iter().any(|entry| entry.failed_attempts >= limit)
+    }
+
+    fn build_batches(planned: Vec<PlannedReleaseItem>) -> Vec<ReleaseBatch> {
+        let mut batches: Vec<ReleaseBatch> = Vec::new();
+        for item in planned {
+            match item.target {
+                PendingYdotoolRelease::Key(code) => {
+                    if let Some(ReleaseBatch::Keys { items, codes }) = batches.last_mut() {
+                        items.push(item);
+                        if !codes.contains(&code) {
+                            codes.push(code);
+                        }
+                    } else {
+                        batches.push(ReleaseBatch::Keys { items: vec![item], codes: vec![code] });
+                    }
+                }
+                PendingYdotoolRelease::Button(button) => {
+                    if let Some(ReleaseBatch::Buttons { items, buttons }) = batches.last_mut() {
+                        items.push(item);
+                        if !buttons.contains(&button) {
+                            buttons.push(button);
+                        }
+                    } else {
+                        batches.push(ReleaseBatch::Buttons { items: vec![item], buttons: vec![button] });
+                    }
+                }
+            }
+        }
+        batches
     }
 }
 
 impl<R: YdotoolRunner> Drop for YdotoolDriver<R> {
     fn drop(&mut self) {
-        let _ = self.release_pending_cleanup();
+        if !self.final_teardown_completed {
+            let _ = self.release_held(&[], ReleasePassKind::FinalTeardown);
+        }
     }
 }
 
@@ -796,7 +1217,7 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
             Coordinate::Abs => argv_move_abs(x, y),
             Coordinate::Rel => argv_move_rel(x, y),
         };
-        self.runner.run(&args)
+        self.run_command(&args)
     }
 
     fn location(&self) -> Result<(i32, i32), PlatformError> {
@@ -805,16 +1226,34 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
 
     fn button(&mut self, button: Button, direction: Direction) -> Result<(), PlatformError> {
         let args = argv_button(button, direction)?;
-        let res = self.runner.run(&args);
+        let acquire_seq = (direction == Direction::Press).then(|| self.alloc_acquire_seq());
+        let res = self.run_command(&args);
         if res.is_err() && direction == Direction::Press {
             // A timed-out or failing `ydotool` press child may still have delivered button-down
-            // to `ydotoold`; attempt immediate cleanup and retain for `release_all` if cleanup fails.
-            let cleanup_ok = argv_button(button, Direction::Release).is_ok_and(|rel| self.runner.run(&rel).is_ok());
-            if !cleanup_ok && !self.unreleased_buttons.contains(&button) {
-                self.unreleased_buttons.push(button);
+            // to `ydotoold`; attempt immediate cleanup and retain for retry if cleanup fails.
+            let cleanup_ok =
+                argv_button(button, Direction::Release).is_ok_and(|rel| self.run_immediate_cleanup(&rel).is_ok());
+            if !cleanup_ok {
+                self.record_pending_cleanup(
+                    PendingYdotoolRelease::Button(button),
+                    1,
+                    acquire_seq.expect("allocated on press"),
+                );
             }
-        } else if res.is_ok() && direction == Direction::Release {
-            self.unreleased_buttons.retain(|&b| b != button);
+        } else if res.is_ok() {
+            match direction {
+                Direction::Press => {
+                    self.clear_pending_cleanup(PendingYdotoolRelease::Button(button));
+                    self.record_acquired_order(
+                        PendingYdotoolRelease::Button(button),
+                        acquire_seq.expect("allocated on press"),
+                    );
+                }
+                Direction::Release | Direction::Click => {
+                    self.clear_acquired_order(PendingYdotoolRelease::Button(button));
+                    self.clear_pending_cleanup(PendingYdotoolRelease::Button(button));
+                }
+            }
         }
         res
     }
@@ -830,7 +1269,7 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
             Axis::Horizontal => (length, 0),
         };
         let args = argv_scroll(dx, dy);
-        self.runner.run(&args)
+        self.run_command(&args)
     }
 
     fn validate_text(&self, text: &str) -> Result<(), PlatformError> {
@@ -849,7 +1288,7 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
         }
         self.validate_text(text)?;
         for args in plan_ydotool_text(text)? {
-            self.runner.run(&args)?;
+            self.run_command(&args)?;
         }
         Ok(())
     }
@@ -865,17 +1304,19 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
                         "cannot hold shifted key {key:?} directly on ydotool; hold 'shift' separately"
                     )));
                 }
+                let seq = self.alloc_acquire_seq();
                 let args = argv_key_events(&[(mapped.code, true)]);
-                if let Err(err) = self.runner.run(&args) {
+                if let Err(err) = self.run_command(&args) {
                     // Best-effort release in case the child delivered key-down before timing out;
-                    // retain for `release_all` / `Drop` retry if cleanup also fails.
-                    if self.runner.run(&argv_key_events(&[(mapped.code, false)])).is_err()
-                        && !self.unreleased_keys.contains(&mapped.code)
-                    {
-                        self.unreleased_keys.push(mapped.code);
+                    // retain for retry if immediate cleanup also fails.
+                    let rel = argv_key_events(&[(mapped.code, false)]);
+                    if self.run_immediate_cleanup(&rel).is_err() {
+                        self.record_pending_cleanup(PendingYdotoolRelease::Key(mapped.code), 1, seq);
                     }
                     return Err(err);
                 }
+                self.clear_pending_cleanup(PendingYdotoolRelease::Key(mapped.code));
+                self.record_acquired_order(PendingYdotoolRelease::Key(mapped.code), seq);
                 if is_shift_key {
                     self.shift_held = true;
                 }
@@ -883,8 +1324,9 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
             }
             Direction::Release => {
                 let args = argv_key_events(&[(mapped.code, false)]);
-                self.runner.run(&args)?;
-                self.unreleased_keys.retain(|&c| c != mapped.code);
+                self.run_command(&args)?;
+                self.clear_acquired_order(PendingYdotoolRelease::Key(mapped.code));
+                self.clear_pending_cleanup(PendingYdotoolRelease::Key(mapped.code));
                 if is_shift_key {
                     self.shift_held = false;
                 }
@@ -901,7 +1343,9 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
                 } else {
                     argv_key_events(&[(mapped.code, true), (mapped.code, false)])
                 };
-                self.runner.run(&args)?;
+                self.run_command(&args)?;
+                self.clear_acquired_order(PendingYdotoolRelease::Key(mapped.code));
+                self.clear_pending_cleanup(PendingYdotoolRelease::Key(mapped.code));
                 if is_shift_key {
                     self.shift_held = false;
                 }
@@ -925,34 +1369,300 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
         true
     }
 
-    fn release_pending_cleanup(&mut self) -> Result<(), PlatformError> {
-        let mut first_err: Option<PlatformError> = None;
+    fn max_release_attempts(&self) -> Option<u8> {
+        Some(self.timeouts.max_release_attempts)
+    }
 
-        let keys = std::mem::take(&mut self.unreleased_keys);
-        for code in keys.into_iter().rev() {
-            if let Err(err) = self.runner.run(&argv_key_events(&[(code, false)])) {
-                self.unreleased_keys.push(code);
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+    fn has_uncertain_button_hold(&self) -> bool {
+        self.pending_cleanup.iter().any(|entry| matches!(entry.item, PendingYdotoolRelease::Button(_)))
+    }
+
+    fn has_uncertain_key_hold(&self, key: Key) -> bool {
+        let Ok(mapped) = evdev_for_key(key) else {
+            return false;
+        };
+        self.pending_cleanup.iter().any(|entry| entry.item == PendingYdotoolRelease::Key(mapped.code))
+    }
+
+    fn has_any_uncertain_modifier_hold(&self) -> bool {
+        self.pending_cleanup.iter().any(|entry| {
+            matches!(
+                entry.item,
+                PendingYdotoolRelease::Key(KEY_LEFTSHIFT | KEY_LEFTCTRL | KEY_LEFTALT | KEY_LEFTMETA | KEY_CAPSLOCK)
+            )
+        })
+    }
+
+    fn release_clears_hold(&self, released: HeldInput, tracked: HeldInput) -> bool {
+        match (released, tracked) {
+            (HeldInput::Button(a), HeldInput::Button(b)) => a == b,
+            (HeldInput::Key(a), HeldInput::Key(b)) => {
+                a == b
+                    || matches!(
+                        (evdev_for_key(a), evdev_for_key(b)),
+                        (Ok(ma), Ok(mb)) if ma.code == mb.code
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    fn can_reuse_physical_key_hold(&self, key: Key) -> bool {
+        match evdev_for_key(key) {
+            Ok(mapped) => !mapped.needs_shift || self.shift_held,
+            Err(_) => false,
+        }
+    }
+
+    fn release_held(&mut self, items: &[(HeldInput, Option<u8>)], pass_kind: ReleasePassKind) -> ReleaseOutcome {
+        if pass_kind == ReleasePassKind::FinalTeardown {
+            self.final_teardown_completed = true;
+        }
+        let mut outcome = ReleaseOutcome::default();
+        let mut planned: Vec<PlannedReleaseItem> = Vec::with_capacity(items.len() + self.pending_cleanup.len());
+        let limit = self.timeouts.max_release_attempts.max(1);
+
+        // Preserve caller-supplied LIFO order as fallback when an item has no recorded acquire_seq.
+        // Exhausted items (`remaining_attempts == Some(0)`) are skipped for dispatch and retained
+        // in `items` solely so confirmed physical key/button releases clear matching aliases.
+        for (idx, &(item, remaining_attempts)) in items.iter().enumerate() {
+            if remaining_attempts == Some(0) {
+                continue;
+            }
+            let fallback_seq = (items.len().saturating_sub(idx)) as u64;
+            match item {
+                HeldInput::Key(key) => match evdev_for_key(key) {
+                    Ok(mapped) => {
+                        let target = PendingYdotoolRelease::Key(mapped.code);
+                        let mut seq = self.acquire_seq_for(target).unwrap_or(fallback_seq);
+                        if let Some(pending) = self.pending_cleanup.iter().find(|entry| entry.item == target) {
+                            seq = seq.max(pending.acquire_seq);
+                        }
+                        planned.push(PlannedReleaseItem {
+                            held_input: Some(item),
+                            target,
+                            remaining_attempts,
+                            acquire_seq: seq,
+                        });
+                    }
+                    Err(err) => {
+                        outcome.failed_attempts.push((item, 1));
+                        if outcome.first_error.is_none() {
+                            outcome.first_error = Some(err);
+                        }
+                    }
+                },
+                HeldInput::Button(button) => match argv_button(button, Direction::Release) {
+                    Ok(_) => {
+                        let target = PendingYdotoolRelease::Button(button);
+                        let mut seq = self.acquire_seq_for(target).unwrap_or(fallback_seq);
+                        if let Some(pending) = self.pending_cleanup.iter().find(|entry| entry.item == target) {
+                            seq = seq.max(pending.acquire_seq);
+                        }
+                        planned.push(PlannedReleaseItem {
+                            held_input: Some(item),
+                            target,
+                            remaining_attempts,
+                            acquire_seq: seq,
+                        });
+                    }
+                    Err(err) => {
+                        outcome.failed_attempts.push((item, 1));
+                        if outcome.first_error.is_none() {
+                            outcome.first_error = Some(err);
+                        }
+                    }
+                },
             }
         }
 
-        let buttons = std::mem::take(&mut self.unreleased_buttons);
-        for button in buttons.into_iter().rev() {
-            let res = argv_button(button, Direction::Release).and_then(|args| self.runner.run(&args));
-            if let Err(err) = res {
-                self.unreleased_buttons.push(button);
-                if first_err.is_none() {
-                    first_err = Some(err);
+        // Merge eligible driver-side uncertain holds that are not already covered by `planned`,
+        // preserving combined LIFO acquisition order across both sources.
+        let pending_snapshot = self.pending_cleanup.clone();
+        for entry in pending_snapshot {
+            if entry.failed_attempts >= limit {
+                continue;
+            }
+            if planned.iter().any(|p| p.target == entry.item) {
+                continue;
+            }
+            if let PendingYdotoolRelease::Button(button) = entry.item
+                && let Err(err) = argv_button(button, Direction::Release)
+            {
+                self.clear_pending_cleanup(entry.item);
+                if outcome.first_error.is_none() {
+                    outcome.first_error = Some(err);
                 }
+                continue;
+            }
+            planned.push(PlannedReleaseItem {
+                held_input: None,
+                target: entry.item,
+                remaining_attempts: Some(limit.saturating_sub(entry.failed_attempts)),
+                acquire_seq: entry.acquire_seq,
+            });
+        }
+
+        if planned.is_empty() {
+            if outcome.first_error.is_none() && self.has_exhausted_pending_cleanup() {
+                outcome.first_error =
+                    Some(PlatformError::Input("pending ydotool release(s) remain unreleased after retry limit".into()));
+            }
+            return outcome;
+        }
+
+        // Sort descending by acquisition sequence so the most recently pressed confirmed or
+        // uncertain hold releases first (LIFO).
+        planned.sort_by_key(|item| std::cmp::Reverse(item.acquire_seq));
+
+        let deadline = Instant::now() + self.timeouts.release_budget;
+        let mut failed_counts: Vec<(HeldInput, u8)> = Vec::new();
+        let mut confirmed_targets: Vec<PendingYdotoolRelease> = Vec::new();
+
+        loop {
+            let batches = Self::build_batches(std::mem::take(&mut planned));
+            if batches.is_empty() {
+                break;
+            }
+
+            let mut any_dispatched = false;
+            let mut budget_exhausted = false;
+            let mut still_pending: Vec<PlannedReleaseItem> = Vec::new();
+
+            for batch in batches {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    budget_exhausted = true;
+                    if outcome.first_error.is_none() {
+                        outcome.first_error = Some(PlatformError::Input(format!(
+                            "ydotool release cleanup exceeded {}ms budget",
+                            self.timeouts.release_budget.as_millis()
+                        )));
+                    }
+                    // Budget-skipped items were never dispatched; do not charge them a failure.
+                    break;
+                }
+
+                let args = match &batch {
+                    ReleaseBatch::Keys { codes, .. } => {
+                        let events: Vec<(u32, bool)> = codes.iter().map(|&c| (c, false)).collect();
+                        argv_key_events(&events)
+                    }
+                    ReleaseBatch::Buttons { buttons, .. } => {
+                        let events: Vec<(Button, Direction)> =
+                            buttons.iter().map(|&b| (b, Direction::Release)).collect();
+                        match argv_button_events(&events) {
+                            Ok(args) => args,
+                            Err(err) => {
+                                if outcome.first_error.is_none() {
+                                    outcome.first_error = Some(err);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                };
+
+                let step_timeout = ydotool_timeout_for_args(self.timeouts.release_step_timeout, &args).min(remaining);
+                any_dispatched = true;
+                match self.runner.run_with_timeout(&args, step_timeout) {
+                    Ok(()) => {
+                        let batch_items = match batch {
+                            ReleaseBatch::Keys { items, .. } | ReleaseBatch::Buttons { items, .. } => items,
+                        };
+                        for item in batch_items {
+                            if let Some(hi) = item.held_input {
+                                if !outcome.released.contains(&hi) {
+                                    outcome.released.push(hi);
+                                }
+                                failed_counts.retain(|(recorded, _)| *recorded != hi);
+                            }
+                            if !confirmed_targets.contains(&item.target) {
+                                confirmed_targets.push(item.target);
+                            }
+                            self.clear_acquired_order(item.target);
+                            self.clear_pending_cleanup(item.target);
+                            if item.target == PendingYdotoolRelease::Key(KEY_LEFTSHIFT) {
+                                self.shift_held = false;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!("Failed to release ydotool input batch {:?}: {err}", args);
+                        if outcome.first_error.is_none() {
+                            outcome.first_error = Some(err);
+                        }
+                        let batch_items = match batch {
+                            ReleaseBatch::Keys { items, .. } | ReleaseBatch::Buttons { items, .. } => items,
+                        };
+                        for mut item in batch_items {
+                            if let Some(hi) = item.held_input {
+                                if let Some((_, count)) = failed_counts.iter_mut().find(|(recorded, _)| *recorded == hi)
+                                {
+                                    *count = count.saturating_add(1);
+                                } else {
+                                    failed_counts.push((hi, 1));
+                                }
+                            }
+                            self.note_pending_cleanup_failure(item.target);
+                            if let Some(rem) = item.remaining_attempts.as_mut() {
+                                *rem = rem.saturating_sub(1);
+                            }
+                            if item.remaining_attempts != Some(0) {
+                                still_pending.push(item);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let can_retry_in_teardown = pass_kind == ReleasePassKind::FinalTeardown
+                && !budget_exhausted
+                && any_dispatched
+                && !still_pending.is_empty()
+                && !deadline.saturating_duration_since(Instant::now()).is_zero();
+            if can_retry_in_teardown {
+                planned = still_pending;
+                continue;
+            }
+
+            if pass_kind == ReleasePassKind::FinalTeardown
+                && !budget_exhausted
+                && still_pending.is_empty()
+                && failed_counts.is_empty()
+                && !self.has_exhausted_pending_cleanup()
+            {
+                outcome.first_error = None;
+            }
+            break;
+        }
+
+        // Reconcile confirmed physical releases against every tracked hold (including exhausted
+        // aliases that share an evdev keycode, such as `=` and `+` on `KEY_EQUAL`).
+        for &(held_input, _) in items {
+            let target = match held_input {
+                HeldInput::Key(key) => evdev_for_key(key).ok().map(|mapped| PendingYdotoolRelease::Key(mapped.code)),
+                HeldInput::Button(button) => Some(PendingYdotoolRelease::Button(button)),
+            };
+            if let Some(target) = target
+                && confirmed_targets.contains(&target)
+                && !outcome.released.contains(&held_input)
+            {
+                outcome.released.push(held_input);
             }
         }
 
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
+        for (hi, count) in failed_counts {
+            if !outcome.released.contains(&hi) {
+                outcome.failed_attempts.push((hi, count));
+            }
         }
+        if outcome.first_error.is_none() && self.has_exhausted_pending_cleanup() {
+            outcome.first_error =
+                Some(PlatformError::Input("pending ydotool release(s) remain unreleased after retry limit".into()));
+        }
+
+        outcome
     }
 }
 
@@ -966,11 +1676,41 @@ mod tests {
     use crate::input::{CoordMode, DesktopCommandExecutor, DriverFactory, ExecutorConfig, InputBackendKind};
     use crate::overlay::OverlayState;
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecordedAttempt {
+        args: Vec<String>,
+        timeout: Duration,
+        succeeded: bool,
+    }
+
     #[derive(Default)]
     struct MockYdotoolState {
         invocations: Vec<Vec<String>>,
+        attempts: Vec<RecordedAttempt>,
         fail_on_prefix: Option<(Vec<String>, String)>,
         fail_all: Option<String>,
+        call_delay: Duration,
+        release_delay: Option<Duration>,
+    }
+
+    impl MockYdotoolState {
+        fn is_release_args(args: &[String]) -> bool {
+            match args.first().map(String::as_str) {
+                Some("key") => {
+                    let pos = positional_args_after_double_dash(args);
+                    !pos.is_empty() && pos.iter().all(|tok| tok.ends_with(":0"))
+                }
+                Some("click") => {
+                    let pos = positional_args_after_double_dash(args);
+                    !pos.is_empty() && pos.iter().all(|tok| tok.starts_with("0x8"))
+                }
+                _ => false,
+            }
+        }
+
+        fn release_attempts(&self) -> Vec<RecordedAttempt> {
+            self.attempts.iter().filter(|a| Self::is_release_args(&a.args)).cloned().collect()
+        }
     }
 
     struct MockYdotoolRunner {
@@ -978,29 +1718,52 @@ mod tests {
     }
 
     impl YdotoolRunner for MockYdotoolRunner {
-        fn run(&mut self, args: &[String]) -> Result<(), PlatformError> {
+        fn run_with_timeout(&mut self, args: &[String], timeout: Duration) -> Result<(), PlatformError> {
+            let delay = {
+                let st = self.state.lock().unwrap();
+                if MockYdotoolState::is_release_args(args) {
+                    st.release_delay.unwrap_or(st.call_delay)
+                } else {
+                    st.call_delay
+                }
+            };
+            if !delay.is_zero() {
+                std::thread::sleep(delay.min(timeout));
+            }
             let mut st = self.state.lock().unwrap();
+            if delay > timeout {
+                st.attempts.push(RecordedAttempt { args: args.to_vec(), timeout, succeeded: false });
+                return Err(PlatformError::Input(format!("ydotool timed out after {}ms", timeout.as_millis())));
+            }
             if let Some(msg) = &st.fail_all {
-                return Err(PlatformError::Input(msg.clone()));
+                let msg = msg.clone();
+                st.attempts.push(RecordedAttempt { args: args.to_vec(), timeout, succeeded: false });
+                return Err(PlatformError::Input(msg));
             }
             if let Some((prefix, msg)) = &st.fail_on_prefix
                 && args.starts_with(prefix)
             {
                 let msg = msg.clone();
                 st.fail_on_prefix = None;
+                st.attempts.push(RecordedAttempt { args: args.to_vec(), timeout, succeeded: false });
                 return Err(PlatformError::Input(msg));
             }
+            st.attempts.push(RecordedAttempt { args: args.to_vec(), timeout, succeeded: true });
             st.invocations.push(args.to_vec());
             Ok(())
         }
     }
 
-    fn ydotool_executor(display: DisplayInfo) -> (DesktopCommandExecutor, Arc<Mutex<MockYdotoolState>>) {
+    fn ydotool_executor_with_timeouts(
+        display: DisplayInfo,
+        timeouts: YdotoolTimeouts,
+    ) -> (DesktopCommandExecutor, Arc<Mutex<MockYdotoolState>>) {
         let state = Arc::new(Mutex::new(MockYdotoolState::default()));
         let state_clone = Arc::clone(&state);
         let factory: DriverFactory = Box::new(move |_| {
             Ok((
-                Box::new(YdotoolDriver::with_runner(MockYdotoolRunner { state: state_clone })) as Box<dyn InputDriver>,
+                Box::new(YdotoolDriver::with_runner_and_timeouts(MockYdotoolRunner { state: state_clone }, timeouts))
+                    as Box<dyn InputDriver>,
                 CoordMode::WaylandYdotoolPhysical,
             ))
         });
@@ -1012,6 +1775,10 @@ mod tests {
         )
         .unwrap();
         (exec, state)
+    }
+
+    fn ydotool_executor(display: DisplayInfo) -> (DesktopCommandExecutor, Arc<Mutex<MockYdotoolState>>) {
+        ydotool_executor_with_timeouts(display, YdotoolTimeouts::default())
     }
 
     fn hidpi_origin_display() -> DisplayInfo {
@@ -1468,5 +2235,849 @@ mod tests {
         assert!(elapsed_pgrp < Duration::from_millis(600), "pidfd cleanup outlived deadline: {elapsed_pgrp:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ydotool_timeout_sizing_accounts_for_per_key_and_button_delays() {
+        let base = Duration::from_millis(100);
+        let one_key = argv_key_events(&[(42, false)]);
+        let ten_keys = argv_key_events(&[
+            (30, false),
+            (48, false),
+            (46, false),
+            (32, false),
+            (18, false),
+            (33, false),
+            (34, false),
+            (35, false),
+            (23, false),
+            (36, false),
+        ]);
+        let full_click = argv_button(Button::Left, Direction::Click).unwrap();
+        let two_button_releases =
+            argv_button_events(&[(Button::Right, Direction::Release), (Button::Left, Direction::Release)]).unwrap();
+        let text_cmd = argv_text("abcd").unwrap();
+        let move_cmd = argv_move_abs(10, 20);
+
+        assert_eq!(ydotool_expected_delay(&one_key), YDOTOOL_KEY_DELAY);
+        assert_eq!(ydotool_expected_delay(&ten_keys), YDOTOOL_KEY_DELAY * 10);
+        assert_eq!(ydotool_expected_delay(&full_click), YDOTOOL_CLICK_DELAY * 2);
+        assert_eq!(ydotool_expected_delay(&two_button_releases), YDOTOOL_CLICK_DELAY * 2);
+        assert_eq!(ydotool_expected_delay(&text_cmd), YDOTOOL_TYPE_CHAR_DELAY * 4);
+        assert_eq!(ydotool_expected_delay(&move_cmd), Duration::ZERO);
+
+        assert_eq!(ydotool_timeout_for_args(base, &one_key), base + YDOTOOL_KEY_DELAY);
+        assert_eq!(ydotool_timeout_for_args(base, &ten_keys), base + YDOTOOL_KEY_DELAY * 10);
+        assert_eq!(ydotool_timeout_for_args(base, &full_click), base + YDOTOOL_CLICK_DELAY * 2);
+        assert_eq!(ydotool_timeout_for_args(base, &two_button_releases), base + YDOTOOL_CLICK_DELAY * 2);
+        assert_eq!(ydotool_timeout_for_args(base, &text_cmd), base + YDOTOOL_TYPE_CHAR_DELAY * 4);
+        assert_eq!(ydotool_timeout_for_args(base, &move_cmd), base);
+    }
+
+    #[tokio::test]
+    async fn ydotool_batches_compatible_releases_in_lifo_order_and_clears_shift() {
+        let (exec, state) = ydotool_executor(hidpi_origin_display());
+
+        for line in ["hold left", "hold right", "hold ctrl", "hold shift", "hold middle", "hold a", "hold b"] {
+            assert!(exec.execute(line, &parse_dsl_line(line).unwrap()).await.ok);
+        }
+
+        // Batched release preserves exact LIFO order while grouping contiguous keys and buttons.
+        assert!(exec.release_all().await.is_ok());
+
+        // Shift was cleared by the batched key release, so typing works immediately afterward.
+        assert!(exec.execute("t1", &parse_dsl_line("type ok").unwrap()).await.ok);
+
+        // Shutdown and drop emit no further release attempts.
+        assert!(exec.shutdown().await.is_ok());
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+
+        let releases = state.lock().unwrap().release_attempts();
+        let release_args: Vec<Vec<String>> = releases.iter().map(|a| a.args.clone()).collect();
+        assert_eq!(
+            release_args,
+            vec![
+                vec!["key", "--", "48:0", "30:0"],
+                vec!["click", "--", "0x82"],
+                vec!["key", "--", "42:0", "29:0"],
+                vec!["click", "--", "0x81", "0x80"],
+            ]
+        );
+        assert!(releases.iter().all(|a| a.succeeded));
+    }
+
+    #[tokio::test]
+    async fn ydotool_key_batch_timeout_covers_per_key_delay_for_slow_key_release() {
+        let timeouts = YdotoolTimeouts {
+            command_timeout: Duration::from_secs(2),
+            release_step_timeout: Duration::from_millis(40),
+            release_budget: Duration::from_millis(400),
+            max_release_attempts: 2,
+        };
+        let (exec, state) = ydotool_executor_with_timeouts(hidpi_origin_display(), timeouts);
+
+        for line in ["hold a", "hold b", "hold c", "hold d", "hold e", "hold f"] {
+            assert!(exec.execute(line, &parse_dsl_line(line).unwrap()).await.ok);
+        }
+
+        // 6 keys add 6 * 12ms = 72ms on top of the 40ms step timeout -> 112ms timeout.
+        // A 75ms release takes longer than the 40ms base step timeout, so it only succeeds
+        // because per-key delay was included when sizing the subprocess timeout.
+        state.lock().unwrap().release_delay = Some(Duration::from_millis(75));
+        assert!(exec.release_all().await.is_ok());
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+
+        let releases = state.lock().unwrap().release_attempts();
+        assert_eq!(releases.len(), 1);
+        assert!(releases[0].succeeded);
+        assert_eq!(releases[0].args, vec!["key", "--", "33:0", "18:0", "32:0", "46:0", "48:0", "30:0"]);
+        assert_eq!(releases[0].timeout, Duration::from_millis(40) + YDOTOOL_KEY_DELAY * 6);
+    }
+
+    #[tokio::test]
+    async fn ydotool_transient_key_error_releases_remaining_buttons_and_recovers_through_cancel_shutdown_drop() {
+        let (exec, state) = ydotool_executor(hidpi_origin_display());
+
+        for line in ["hold left", "hold right", "hold ctrl", "hold shift"] {
+            assert!(exec.execute(line, &parse_dsl_line(line).unwrap()).await.ok);
+        }
+
+        // Fail the first batched key release transiently while cancelling an active scroll command.
+        {
+            let mut st = state.lock().unwrap();
+            st.call_delay = Duration::from_millis(25);
+            st.release_delay = Some(Duration::ZERO);
+            st.fail_on_prefix =
+                Some((vec!["key".into(), "--".into(), "42:0".into()], "transient key release error".into()));
+        }
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut long_scroll = CommandBody::empty(CommandKind::Scroll);
+        long_scroll.dy = Some(120.0 * 24.0);
+        let cancel_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let cancel_res = exec.execute_cancellable("s-cancel", &long_scroll, Some(&cancel_rx)).await;
+        cancel_handle.await.unwrap();
+        assert!(!cancel_res.ok);
+        assert!(
+            cancel_res.error.as_deref().unwrap_or("").contains("cancelled"),
+            "expected cancellation error, got: {:?}",
+            cancel_res.error
+        );
+
+        // Cancellation attempted the batched key release (failed transiently) and STILL released
+        // the remaining batched buttons in order.
+        let after_cancel = state.lock().unwrap().release_attempts();
+        assert_eq!(after_cancel.len(), 2, "expected key batch + button batch on cancel: {after_cancel:?}");
+        assert_eq!(after_cancel[0].args, vec!["key", "--", "42:0", "29:0"]);
+        assert!(!after_cancel[0].succeeded);
+        assert_eq!(after_cancel[1].args, vec!["click", "--", "0x81", "0x80"]);
+        assert!(after_cancel[1].succeeded);
+
+        // Daemon has recovered: shutdown retries only the failed key batch and succeeds.
+        assert!(exec.shutdown().await.is_ok());
+        let after_shutdown = state.lock().unwrap().release_attempts();
+        assert_eq!(after_shutdown.len(), 3, "expected exactly one key retry on shutdown: {after_shutdown:?}");
+        assert_eq!(after_shutdown[2].args, vec!["key", "--", "42:0", "29:0"]);
+        assert!(after_shutdown[2].succeeded);
+
+        // Drop makes zero additional release attempts because everything is released.
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+        let after_drop = state.lock().unwrap().release_attempts();
+        assert_eq!(after_drop.len(), 3, "drop must emit zero release attempts after recovery: {after_drop:?}");
+    }
+
+    #[tokio::test]
+    async fn ydotool_slow_daemon_bounds_cleanup_time_and_caps_retries_through_cancel_shutdown_drop() {
+        let timeouts = YdotoolTimeouts {
+            command_timeout: Duration::from_secs(2),
+            release_step_timeout: Duration::from_millis(35),
+            release_budget: Duration::from_millis(120),
+            max_release_attempts: 2,
+        };
+        let (exec, state) = ydotool_executor_with_timeouts(hidpi_origin_display(), timeouts);
+
+        // Two batches (`[shift, ctrl]` and `[left]`) both fit inside one cleanup pass so cancel
+        // and shutdown exhaust both batches while drop emits zero release attempts.
+        for line in ["hold left", "hold ctrl", "hold shift"] {
+            assert!(exec.execute(line, &parse_dsl_line(line).unwrap()).await.ok);
+        }
+
+        // Keep scroll fast enough to cancel promptly while stalling every release call well past budget.
+        {
+            let mut st = state.lock().unwrap();
+            st.call_delay = Duration::from_millis(20);
+            st.release_delay = Some(Duration::from_millis(500));
+        }
+
+        // 1. Command cancellation runs one bounded cleanup pass.
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut long_scroll = CommandBody::empty(CommandKind::Scroll);
+        long_scroll.dy = Some(120.0 * 24.0);
+        let cancel_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let cancel_started = Instant::now();
+        let cancel_res = exec.execute_cancellable("s-slow-cancel", &long_scroll, Some(&cancel_rx)).await;
+        let cancel_elapsed = cancel_started.elapsed();
+        cancel_handle.await.unwrap();
+        assert!(!cancel_res.ok);
+        assert!(
+            cancel_res.error.as_deref().unwrap_or("").contains("cancelled"),
+            "expected cancellation error, got: {:?}",
+            cancel_res.error
+        );
+
+        let after_cancel = state.lock().unwrap().release_attempts();
+        assert_eq!(after_cancel.len(), 2, "cancel should attempt key batch and button batch: {after_cancel:?}");
+        assert!(
+            after_cancel.iter().all(|a| !a.succeeded && a.timeout <= timeouts.release_budget),
+            "every cleanup timeout must respect release_budget: {after_cancel:?}"
+        );
+        assert!(
+            cancel_elapsed < Duration::from_millis(450),
+            "cancel cleanup exceeded bounded budget: {cancel_elapsed:?}"
+        );
+
+        // 2. Shutdown runs the one permitted retry pass, still bounded by release_budget.
+        let shutdown_started = Instant::now();
+        assert!(exec.shutdown().await.is_err());
+        let shutdown_elapsed = shutdown_started.elapsed();
+
+        let after_shutdown = state.lock().unwrap().release_attempts();
+        assert_eq!(after_shutdown.len(), 4, "shutdown should retry each batch once: {after_shutdown:?}");
+        assert!(
+            shutdown_elapsed < Duration::from_millis(400),
+            "shutdown cleanup exceeded bounded budget: {shutdown_elapsed:?}"
+        );
+
+        // 3. Exhausted holds remain recorded as unresolved: a follow-up `release_all` fails closed
+        //    with zero runner calls, and absolute drag is still rejected while the button is unresolved.
+        let post_exhaust_err = exec.release_all().await.unwrap_err();
+        assert!(
+            post_exhaust_err.to_string().contains("remain unreleased"),
+            "expected unresolved-hold error, got: {post_exhaust_err}"
+        );
+        assert_eq!(state.lock().unwrap().release_attempts().len(), after_shutdown.len());
+
+        let mut drag = CommandBody::empty(CommandKind::Drag);
+        drag.from = Some(CommandPoint { x: 10.0, y: 20.0 });
+        drag.to = Some(CommandPoint { x: 40.0, y: 60.0 });
+        let drag_res = exec.execute("drag-unresolved", &drag).await;
+        assert!(!drag_res.ok);
+        assert!(drag_res.error.as_deref().unwrap().contains("mouse button is already held"));
+
+        // 4. Drop makes ZERO further release attempts because retry budget is exhausted.
+        let drop_started = Instant::now();
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+        let drop_elapsed = drop_started.elapsed();
+
+        let after_drop = state.lock().unwrap().release_attempts();
+        assert_eq!(
+            after_drop.len(),
+            after_shutdown.len(),
+            "drop must not retry after retry limit is exhausted: {after_drop:?}"
+        );
+        assert!(drop_elapsed < Duration::from_millis(100), "drop stalled unexpectedly: {drop_elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn ydotool_budget_skipped_holds_stay_eligible_across_exhausted_passes_and_recover() {
+        let timeouts = YdotoolTimeouts {
+            command_timeout: Duration::from_secs(2),
+            release_step_timeout: Duration::from_millis(80),
+            release_budget: Duration::from_millis(80),
+            max_release_attempts: 2,
+        };
+        let (exec, state) = ydotool_executor_with_timeouts(hidpi_origin_display(), timeouts);
+
+        for line in ["hold left", "hold ctrl", "hold shift"] {
+            assert!(exec.execute(line, &parse_dsl_line(line).unwrap()).await.ok);
+        }
+
+        // Two consecutive budget-exhausted passes stall on batch 1 (`key -- 42:0 29:0`) and never
+        // dispatch batch 2 (`click -- 0x80`).
+        state.lock().unwrap().release_delay = Some(Duration::from_millis(300));
+        assert!(exec.release_all().await.is_err());
+        assert!(exec.release_all().await.is_err());
+
+        let after_two_passes = state.lock().unwrap().release_attempts();
+        assert_eq!(after_two_passes.len(), 2, "only key batch should have been dispatched twice: {after_two_passes:?}");
+        assert!(after_two_passes.iter().all(|a| a.args == vec!["key", "--", "42:0", "29:0"] && !a.succeeded));
+
+        // Now daemon recovers: the budget-skipped button was never charged an attempt, so shutdown
+        // still dispatches `click -- 0x80` and releases it, while still failing closed because the
+        // exhausted keys were never confirmed released.
+        state.lock().unwrap().release_delay = Some(Duration::ZERO);
+        let err = exec.shutdown().await.unwrap_err();
+        assert!(err.to_string().contains("remain unreleased"), "unexpected error: {err}");
+
+        let after_shutdown = state.lock().unwrap().release_attempts();
+        assert_eq!(after_shutdown.len(), 3, "recovered shutdown must release skipped button: {after_shutdown:?}");
+        assert_eq!(after_shutdown[2].args, vec!["click", "--", "0x80"]);
+        assert!(after_shutdown[2].succeeded);
+
+        // Drop emits zero further attempts.
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+        assert_eq!(state.lock().unwrap().release_attempts().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn ydotool_drop_only_teardown_retries_transient_failure_within_remaining_budget() {
+        let (exec, state) = ydotool_executor(hidpi_origin_display());
+        assert!(exec.execute("h1", &parse_dsl_line("hold left").unwrap()).await.ok);
+        assert!(exec.execute("h2", &parse_dsl_line("hold ctrl").unwrap()).await.ok);
+
+        state.lock().unwrap().fail_on_prefix =
+            Some((vec!["key".into(), "--".into(), "29:0".into()], "transient drop key error".into()));
+
+        // Go straight to Drop without prior cancel or shutdown.
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+
+        let releases = state.lock().unwrap().release_attempts();
+        assert_eq!(releases.len(), 3, "drop-only teardown must retry transient key error: {releases:?}");
+        assert_eq!(releases[0].args, vec!["key", "--", "29:0"]);
+        assert!(!releases[0].succeeded);
+        assert_eq!(releases[1].args, vec!["click", "--", "0x80"]);
+        assert!(releases[1].succeeded);
+        assert_eq!(releases[2].args, vec!["key", "--", "29:0"]);
+        assert!(releases[2].succeeded);
+    }
+
+    #[tokio::test]
+    async fn ydotool_combined_confirmed_and_uncertain_holds_preserve_lifo_order() {
+        let (exec, state) = ydotool_executor(hidpi_origin_display());
+
+        // 1. Confirmed hold: Left button (acquired first).
+        assert!(exec.execute("h1", &parse_dsl_line("hold left").unwrap()).await.ok);
+
+        // 2. Uncertain hold: Ctrl press + compensating release both fail (acquired second).
+        state.lock().unwrap().fail_all = Some("transient daemon outage".into());
+        assert!(!exec.execute("h2", &parse_dsl_line("hold ctrl").unwrap()).await.ok);
+        state.lock().unwrap().fail_all = None;
+
+        // Recovery must release Ctrl BEFORE Left (LIFO across confirmed and uncertain holds).
+        assert!(exec.release_all().await.is_ok());
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+
+        let releases = state.lock().unwrap().release_attempts();
+        assert_eq!(
+            releases.len(),
+            3,
+            "expected 1 failed compensating release + 2 LIFO recovery releases: {releases:?}"
+        );
+        assert_eq!(releases[1].args, vec!["key", "--", "29:0"]);
+        assert!(releases[1].succeeded);
+        assert_eq!(releases[2].args, vec!["click", "--", "0x80"]);
+        assert!(releases[2].succeeded);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_runner_enforces_deadline_when_failing_child_leaves_pipe_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "opendyv-ydotool-runner-pipe-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let script = dir.join("fake-ydotool-pipe-leak");
+        std::fs::write(&script, "#!/bin/sh\nPATH=/usr/bin:/bin sleep 5 &\necho 'daemon error' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sock = dir.join(".ydotool_socket");
+        let mut runner = ProcessYdotoolRunner::with_bin(script, sock);
+        let started = Instant::now();
+        let err = runner
+            .run_with_timeout(&["key".into(), "--".into(), "29:0".into()], Duration::from_millis(80))
+            .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "failing wrapper with descendant holding pipe open blocked past deadline: {elapsed:?}"
+        );
+        assert!(err.to_string().contains("exited with status"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ydotool_slow_daemon_recovers_between_cancel_and_shutdown() {
+        let timeouts = YdotoolTimeouts {
+            command_timeout: Duration::from_secs(2),
+            release_step_timeout: Duration::from_millis(80),
+            release_budget: Duration::from_millis(80),
+            max_release_attempts: 2,
+        };
+        let (exec, state) = ydotool_executor_with_timeouts(hidpi_origin_display(), timeouts);
+
+        for line in ["hold left", "hold ctrl", "hold shift"] {
+            assert!(exec.execute(line, &parse_dsl_line(line).unwrap()).await.ok);
+        }
+
+        // Stall release during cancel so batch 1 times out and batch 2 is skipped by the budget.
+        {
+            let mut st = state.lock().unwrap();
+            st.call_delay = Duration::from_millis(20);
+            st.release_delay = Some(Duration::from_millis(300));
+        }
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut long_scroll = CommandBody::empty(CommandKind::Scroll);
+        long_scroll.dy = Some(120.0 * 24.0);
+        let cancel_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let cancel_res = exec.execute_cancellable("s-recover", &long_scroll, Some(&cancel_rx)).await;
+        cancel_handle.await.unwrap();
+        assert!(!cancel_res.ok);
+        assert!(
+            cancel_res.error.as_deref().unwrap_or("").contains("cancelled"),
+            "expected cancellation error, got: {:?}",
+            cancel_res.error
+        );
+
+        let after_cancel = state.lock().unwrap().release_attempts();
+        assert_eq!(after_cancel.len(), 1, "budget exhaustion after batch 1 must skip batch 2: {after_cancel:?}");
+        assert_eq!(after_cancel[0].args, vec!["key", "--", "42:0", "29:0"]);
+        assert!(!after_cancel[0].succeeded);
+
+        // Daemon recovers before shutdown: both failed keys and skipped button are retried in order.
+        state.lock().unwrap().release_delay = Some(Duration::ZERO);
+        assert!(exec.shutdown().await.is_ok());
+
+        let after_shutdown = state.lock().unwrap().release_attempts();
+        assert_eq!(after_shutdown.len(), 3);
+        assert_eq!(after_shutdown[1].args, vec!["key", "--", "42:0", "29:0"]);
+        assert!(after_shutdown[1].succeeded);
+        assert_eq!(after_shutdown[2].args, vec!["click", "--", "0x80"]);
+        assert!(after_shutdown[2].succeeded);
+
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+        assert_eq!(state.lock().unwrap().release_attempts().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn ydotool_failed_press_pending_cleanup_batches_and_caps_retries() {
+        // Case 1: Multiple failed holds batch their pending cleanup on recovery.
+        {
+            let (exec, state) = ydotool_executor(hidpi_origin_display());
+            state.lock().unwrap().fail_all = Some("daemon down".into());
+            for line in ["hold left", "hold ctrl", "hold shift"] {
+                assert!(!exec.execute(line, &parse_dsl_line(line).unwrap()).await.ok);
+            }
+            // Each failed press attempted one immediate compensating release (3 failed release attempts).
+            assert_eq!(state.lock().unwrap().release_attempts().len(), 3);
+
+            state.lock().unwrap().fail_all = None;
+            assert!(exec.release_all().await.is_ok());
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+
+            let releases = state.lock().unwrap().release_attempts();
+            assert_eq!(releases.len(), 5, "expected 3 immediate + 2 batched retries: {releases:?}");
+            assert_eq!(releases[3].args, vec!["key", "--", "42:0", "29:0"]);
+            assert!(releases[3].succeeded);
+            assert_eq!(releases[4].args, vec!["click", "--", "0x80"]);
+            assert!(releases[4].succeeded);
+        }
+
+        // Case 2: Persistent failure exhausts pending cleanup retries on shutdown so drop does 0 calls.
+        {
+            let (exec, state) = ydotool_executor(hidpi_origin_display());
+            state.lock().unwrap().fail_all = Some("daemon permanently down".into());
+            assert!(!exec.execute("h1", &parse_dsl_line("hold ctrl").unwrap()).await.ok);
+            assert_eq!(state.lock().unwrap().release_attempts().len(), 1);
+
+            assert!(exec.shutdown().await.is_err());
+            let after_shutdown = state.lock().unwrap().release_attempts().len();
+            assert_eq!(after_shutdown, 2, "shutdown should run the single allowed retry");
+
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+            assert_eq!(
+                state.lock().unwrap().release_attempts().len(),
+                after_shutdown,
+                "drop must not retry after pending cleanup retries are exhausted"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_runner_drains_output_past_diagnostic_cap_without_sigpipe() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixDatagram;
+
+        let dir = std::env::temp_dir().join(format!(
+            "opendyv-ydotool-runner-sigpipe-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sock = dir.join(".ydotool_socket");
+        let _dgram = UnixDatagram::bind(&sock).unwrap();
+
+        let script = dir.join("fake-ydotool-verbose");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             i=0\n\
+             while [ $i -lt 32 ]; do\n\
+               printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n'\n\
+               i=$((i + 1))\n\
+             done\n\
+             exit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut runner = ProcessYdotoolRunner::with_bin(script, sock);
+        runner
+            .run_with_timeout(&["key".into(), "--".into(), "29:0".into()], Duration::from_secs(2))
+            .expect("wrapper emitting >512 bytes must not fail with SIGPIPE");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ydotool_uncertain_button_blocks_absolute_drag_and_uncertain_modifier_blocks_hotkey() {
+        // 1. Uncertain driver-side button (failed press + failed compensating release) blocks
+        //    absolute drag even after retries are exhausted.
+        {
+            let (exec, state) = ydotool_executor(hidpi_origin_display());
+            state.lock().unwrap().fail_all = Some("daemon down".into());
+            assert!(!exec.execute("h1", &parse_dsl_line("hold left").unwrap()).await.ok);
+            assert!(exec.release_all().await.is_err());
+            state.lock().unwrap().fail_all = None;
+
+            let attempts_before = state.lock().unwrap().attempts.len();
+            let mut drag = CommandBody::empty(CommandKind::Drag);
+            drag.from = Some(CommandPoint { x: 10.0, y: 20.0 });
+            drag.to = Some(CommandPoint { x: 40.0, y: 60.0 });
+            let drag_res = exec.execute("d1", &drag).await;
+            assert!(!drag_res.ok);
+            assert!(drag_res.error.as_deref().unwrap().contains("mouse button is already held"));
+            assert_eq!(state.lock().unwrap().attempts.len(), attempts_before, "blocked drag must emit zero calls");
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+        }
+
+        // 2. Uncertain modifier release rejects hotkey instead of skipping modifier and emitting plain `c`.
+        {
+            let (exec, state) = ydotool_executor(hidpi_origin_display());
+            assert!(exec.execute("h1", &parse_dsl_line("hold ctrl").unwrap()).await.ok);
+            state.lock().unwrap().fail_all = Some("release failed".into());
+            assert!(exec.release_all().await.is_err());
+            assert!(exec.release_all().await.is_err());
+            state.lock().unwrap().fail_all = None;
+
+            let invocations_before = state.lock().unwrap().invocations.len();
+            let hk = exec.execute("hk1", &parse_dsl_line("hotkey ctrl+c").unwrap()).await;
+            assert!(!hk.ok);
+            assert!(hk.error.as_deref().unwrap().contains("uncertain release state"));
+            assert_eq!(
+                state.lock().unwrap().invocations.len(),
+                invocations_before,
+                "rejected hotkey must not emit plain 'c'"
+            );
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ydotool_drop_shares_one_cleanup_budget_across_worker_and_driver_drop() {
+        let timeouts = YdotoolTimeouts {
+            command_timeout: Duration::from_secs(2),
+            release_step_timeout: Duration::from_millis(60),
+            release_budget: Duration::from_millis(120),
+            max_release_attempts: 2,
+        };
+        let (exec, state) = ydotool_executor_with_timeouts(hidpi_origin_display(), timeouts);
+
+        // Older uncertain button (failed press + failed compensating release).
+        state.lock().unwrap().fail_all = Some("transient outage".into());
+        assert!(!exec.execute("h0", &parse_dsl_line("hold left").unwrap()).await.ok);
+        state.lock().unwrap().fail_all = None;
+
+        // Three newer interleaved holds so worker FinalTeardown exhausts its 120ms budget before
+        // reaching the older uncertain Left button.
+        for line in ["hold ctrl", "hold right", "hold a"] {
+            assert!(exec.execute(line, &parse_dsl_line(line).unwrap()).await.ok);
+        }
+
+        state.lock().unwrap().release_delay = Some(Duration::from_millis(300));
+        let attempts_before_drop = state.lock().unwrap().release_attempts().len();
+        let started = Instant::now();
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+        let elapsed = started.elapsed();
+
+        let drop_attempts = state.lock().unwrap().release_attempts().len() - attempts_before_drop;
+        assert!(
+            drop_attempts <= 2,
+            "driver Drop must not start a second cleanup budget after worker FinalTeardown (got {drop_attempts} attempts)"
+        );
+        assert!(elapsed < Duration::from_millis(300), "drop spent more than one cleanup budget: {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn ydotool_confirmed_release_reconciles_exhausted_physical_key_aliases() {
+        let (exec, state) = ydotool_executor(hidpi_origin_display());
+
+        // `=` and `+` both map to evdev KEY_EQUAL (13).
+        for line in ["hold shift", "hold =", "hold plus"] {
+            assert!(exec.execute(line, &parse_dsl_line(line).unwrap()).await.ok);
+        }
+
+        // Exhaust cleanup attempts for Shift, `=`, and `+`.
+        state.lock().unwrap().fail_all = Some("daemon outage".into());
+        assert!(exec.release_all().await.is_err());
+        assert!(exec.release_all().await.is_err());
+        state.lock().unwrap().fail_all = None;
+
+        // Re-hold Shift and `=` after recovery; releasing them confirms `42:0` and `13:0`,
+        // which must also clear the exhausted `+` alias sharing `KEY_EQUAL` (13).
+        assert!(exec.execute("rh1", &parse_dsl_line("hold shift").unwrap()).await.ok);
+        assert!(exec.execute("rh2", &parse_dsl_line("hold =").unwrap()).await.ok);
+        assert!(exec.release_all().await.is_ok(), "confirmed KEY_EQUAL release must reconcile exhausted `+` alias");
+
+        // Direct `press =` must also clear an exhausted `+` alias sharing `KEY_EQUAL` (13).
+        for line in ["hold shift", "hold plus"] {
+            assert!(exec.execute(line, &parse_dsl_line(line).unwrap()).await.ok);
+        }
+        state.lock().unwrap().fail_all = Some("daemon outage".into());
+        assert!(exec.release_all().await.is_err());
+        assert!(exec.release_all().await.is_err());
+        state.lock().unwrap().fail_all = None;
+
+        assert!(exec.execute("rh3", &parse_dsl_line("hold shift").unwrap()).await.ok);
+        assert!(exec.execute("p_eq", &parse_dsl_line("press =").unwrap()).await.ok);
+        assert!(exec.release_all().await.is_ok(), "direct `press =` must clear exhausted `+` alias");
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ydotool_hotkey_unwind_failure_blocks_next_hotkey_and_rehold_clears_uncertain_press() {
+        // 1. Failed modifier release during hotkey unwind marks modifier uncertain so the next
+        //    `hotkey ctrl+c` is rejected instead of emitting plain `c`.
+        {
+            let (exec, state) = ydotool_executor(hidpi_origin_display());
+            state.lock().unwrap().fail_on_prefix =
+                Some((vec!["key".into(), "--".into(), "29:0".into()], "unwind failed".into()));
+            let first = exec.execute("hk1", &parse_dsl_line("hotkey ctrl+a").unwrap()).await;
+            assert!(!first.ok);
+
+            let invocations_before = state.lock().unwrap().invocations.len();
+            let second = exec.execute("hk2", &parse_dsl_line("hotkey ctrl+c").unwrap()).await;
+            assert!(!second.ok);
+            assert!(second.error.as_deref().unwrap().contains("uncertain release state"));
+            // A chord naming a DIFFERENT modifier (`alt+c`) must also be rejected while Ctrl is
+            // uncertain so a stuck Ctrl cannot silently turn `alt+c` into `ctrl+alt+c`.
+            let unrelated_chord = exec.execute("hk3", &parse_dsl_line("hotkey alt+c").unwrap()).await;
+            assert!(!unrelated_chord.ok);
+            assert!(unrelated_chord.error.as_deref().unwrap().contains("uncertain release state"));
+            assert_eq!(
+                state.lock().unwrap().invocations.len(),
+                invocations_before,
+                "rejected hotkeys must not emit any input"
+            );
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+        }
+
+        // 2. Successful re-hold after a failed press clears the stale uncertain pending entry so
+        //    subsequent `hotkey ctrl+c` succeeds using the confirmed hold.
+        {
+            let (exec, state) = ydotool_executor(hidpi_origin_display());
+            state.lock().unwrap().fail_all = Some("transient failure".into());
+            assert!(!exec.execute("h_fail", &parse_dsl_line("hold ctrl").unwrap()).await.ok);
+            state.lock().unwrap().fail_all = None;
+
+            assert!(exec.execute("h_ok", &parse_dsl_line("hold ctrl").unwrap()).await.ok);
+            let hk = exec.execute("hk_ok", &parse_dsl_line("hotkey ctrl+c").unwrap()).await;
+            assert!(hk.ok, "hotkey after successful re-hold must succeed: {:?}", hk.error);
+            assert!(exec.release_all().await.is_ok());
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+        }
+
+        // 3. Successful re-hold of a physical-key alias (`=` for `+` on `KEY_EQUAL`) clears the
+        //    failed-release uncertainty on that physical key so `hotkey =+c` succeeds.
+        {
+            let (exec, state) = ydotool_executor(hidpi_origin_display());
+            assert!(exec.execute("hs", &parse_dsl_line("hold shift").unwrap()).await.ok);
+            assert!(exec.execute("hl", &parse_dsl_line("hold left").unwrap()).await.ok);
+            assert!(exec.execute("hp", &parse_dsl_line("hold plus").unwrap()).await.ok);
+            state.lock().unwrap().fail_on_prefix =
+                Some((vec!["key".into(), "--".into(), "13:0".into()], "transient key release error".into()));
+            // `13:0` (`+`) fails transiently while `left` and `shift` release cleanly in later batches.
+            assert!(exec.release_all().await.is_err());
+
+            // While `+` is uncertain, `hotkey =+c` is rejected; re-holding `=` retires the stale
+            // shifted `+` alias and confirms `=`, so `hotkey =+c` succeeds while `hotkey plus+c`
+            // does NOT falsely treat shifted `+` as already held (still requires Shift).
+            assert!(!exec.execute("hk_blocked", &parse_dsl_line("hotkey =+c").unwrap()).await.ok);
+            assert!(exec.execute("h_eq", &parse_dsl_line("hold =").unwrap()).await.ok);
+            let hk_eq = exec.execute("hk_eq", &parse_dsl_line("hotkey =+c").unwrap()).await;
+            assert!(hk_eq.ok, "re-holding physical alias `=` must unblock `hotkey =+c`: {:?}", hk_eq.error);
+            let hk_plus = exec.execute("hk_plus", &parse_dsl_line("hotkey plus+c").unwrap()).await;
+            assert!(!hk_plus.ok, "re-holding unshifted `=` must not confirm shifted `+` without Shift");
+            assert!(
+                hk_plus.error.as_deref().unwrap_or("").contains("cannot hold shifted key"),
+                "expected shifted-key rejection, got: {:?}",
+                hk_plus.error
+            );
+            assert!(exec.release_all().await.is_ok());
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+        }
+
+        // 4. Holding `=` while `shift` and `+` are already confirmed preserves the existing
+        //    physical `KEY_EQUAL` hold through `hotkey plus+c` without unwinding `13:0`.
+        {
+            let (exec, state) = ydotool_executor(hidpi_origin_display());
+            for line in ["hold shift", "hold plus", "hold ="] {
+                assert!(exec.execute(line, &parse_dsl_line(line).unwrap()).await.ok);
+            }
+            let before_hk = state.lock().unwrap().invocations.len();
+            assert!(exec.execute("hk_keep", &parse_dsl_line("hotkey plus+c").unwrap()).await.ok);
+            let during_hk = state.lock().unwrap().invocations[before_hk..].to_vec();
+            assert_eq!(
+                during_hk,
+                vec![vec!["key", "--", "46:1"], vec!["key", "--", "46:0"]],
+                "hotkey plus+c must reuse the confirmed KEY_EQUAL hold instead of pressing/releasing 13"
+            );
+            let before_release = state.lock().unwrap().release_attempts().len();
+            assert!(exec.release_all().await.is_ok());
+            let releases = state.lock().unwrap().release_attempts()[before_release..].to_vec();
+            assert_eq!(releases.len(), 1);
+            assert_eq!(releases[0].args, vec!["key", "--", "13:0", "42:0"]);
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_runner_reaps_timed_out_children_without_leaving_zombies() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "opendyv-ydotool-runner-reap-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pid_log = dir.join("pids.txt");
+        let script = dir.join("fake-ydotool-stall");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho $$ >> '{}'\nPATH=/usr/bin:/bin exec sleep 10\n", pid_log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sock = dir.join(".ydotool_socket");
+        let mut runner = ProcessYdotoolRunner::with_bin(script, sock);
+        for _ in 0..8 {
+            let err = runner
+                .run_with_timeout(&["key".into(), "--".into(), "29:0".into()], Duration::from_millis(20))
+                .unwrap_err();
+            assert!(err.to_string().contains("timed out"), "unexpected error: {err}");
+        }
+
+        let pids: Vec<u32> = std::fs::read_to_string(&pid_log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse::<u32>().ok())
+            .collect();
+
+        // Give the background reaper a brief moment to collect all SIGKILLed children.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let zombies: Vec<u32> = pids
+                .iter()
+                .copied()
+                .filter(|pid| {
+                    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                        .ok()
+                        .and_then(|stat| stat.rsplit_once(") ").map(|(_, rest)| rest.starts_with('Z')))
+                        .unwrap_or(false)
+                })
+                .collect();
+            if zombies.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!("timed-out ydotool children left as zombies: {zombies:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn background_reaper_collects_later_exited_child_while_earlier_child_is_still_running() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reaper = std::thread::spawn(move || run_reaper_loop(rx));
+
+        // Child 1 stays alive for a bit while child 2 exits immediately.
+        let slow_child = Command::new("/bin/sh")
+            .args(["-c", "PATH=/usr/bin:/bin exec sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let slow_pid = slow_child.id();
+
+        let fast_child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let fast_pid = fast_child.id();
+
+        tx.send(slow_child).unwrap();
+        tx.send(fast_child).unwrap();
+
+        // Child 2 must be reaped (its `/proc/<pid>` entry disappears) promptly while child 1 is
+        // still alive (not blocked behind child 1).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if std::fs::metadata(format!("/proc/{fast_pid}")).is_err() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                // SAFETY: sending SIGKILL to our own test child PID on cleanup.
+                unsafe {
+                    libc::kill(slow_pid as libc::pid_t, libc::SIGKILL);
+                }
+                drop(tx);
+                let _ = reaper.join();
+                panic!("later exited child {fast_pid} was not reaped while slow child {slow_pid} remained alive");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Confirm child 1 was still running when child 2 was collected, then clean up child 1.
+        assert!(
+            std::fs::metadata(format!("/proc/{slow_pid}")).is_ok(),
+            "slow child {slow_pid} exited unexpectedly before assertion"
+        );
+        // SAFETY: sending SIGKILL to our own live test child PID.
+        unsafe {
+            libc::kill(slow_pid as libc::pid_t, libc::SIGKILL);
+        }
+        drop(tx);
+        reaper.join().unwrap();
     }
 }

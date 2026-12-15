@@ -88,8 +88,13 @@ rather than guessing:
   are rejected, because they would land on the wrong monitor. Use the portal
   backend on mixed-DPI layouts.
 - The cursor position cannot be read back.
-- Each `ydotool` call has a 5-second timeout, and `opendyv` reports its output
-  when it fails.
+- Normal `ydotool` commands have a 5-second base timeout plus `ydotool`'s
+  built-in per-event delay (12 ms per key event, 25 ms per button edge, 40 ms
+  per typed character), and `opendyv` reports its output when a call fails.
+- Releasing held keys and buttons batches contiguous compatible events in LIFO
+  order under a 3-second cleanup budget (1-second base step timeout plus
+  per-event delay) and retries failed releases at most once while keeping
+  unresolved holds tracked until confirmed released.
 
 ## Windows
 
