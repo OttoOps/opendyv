@@ -3,9 +3,13 @@ pub mod codex;
 pub mod target;
 
 use std::fmt;
+use std::time::Duration;
 
 pub use backend::{BackendClient, EngineDiscovery, UsageSummary};
-pub use codex::{AuthSource, resolve_credentials, resolve_from_auth_file, start_codex_login};
+pub use codex::{
+    AuthSource, DEFAULT_EXPIRY_LEEWAY, TokenFreshness, inspect_token_freshness, inspect_token_freshness_at,
+    resolve_credentials, resolve_from_auth_file, start_codex_login,
+};
 pub use target::{TargetError, check_credential_target, credential_http_client, is_loopback_host};
 
 pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -69,15 +73,36 @@ impl Credentials {
             Err(_) => format!("<non-JSON body withheld, {} bytes>", body.len()),
         }
     }
+    /// Inspects the access token's JWT `exp` claim against the current clock using `DEFAULT_EXPIRY_LEEWAY`.
+    pub fn freshness(&self) -> TokenFreshness {
+        inspect_token_freshness(&self.access_token)
+    }
+
+    /// Inspects the access token's JWT `exp` claim against `now_unix` and `leeway`.
+    pub fn freshness_at(&self, now_unix: i64, leeway: Duration) -> TokenFreshness {
+        inspect_token_freshness_at(&self.access_token, now_unix, leeway)
+    }
 }
 
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Credentials")
             .field("access_token", &"<redacted>")
-            .field("account_id", &self.account_id)
+            .field("account_id", &self.account_id.as_ref().map(|_| "<redacted>"))
             .field("source", &self.source)
             .finish()
+    }
+}
+
+impl fmt::Display for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "source={:?}, account_id={}, freshness={}",
+            self.source,
+            if self.account_id.is_some() { "<redacted>" } else { "(none)" },
+            self.freshness(),
+        )
     }
 }
 
@@ -89,6 +114,8 @@ pub enum AuthError {
     LegacyOverride(&'static str),
     #[error("not signed in to ChatGPT/Codex: {0}")]
     NotSignedIn(String),
+    #[error("{0} Run `opendyv auth login` or `codex login` to sign in again.")]
+    TokenExpired(String),
     #[error("codex CLI not found (set CODEX_CLI_PATH or install `codex`)")]
     CodexNotFound,
     #[error("codex app-server error: {0}")]
@@ -135,5 +162,49 @@ mod tests {
         let creds = Credentials { access_token: r#"tok"en\x"#.into(), ..creds() };
         let body = br#"{"tok\"en\\x":["Bearer tok\"en\\x"]}"#;
         assert_eq!(creds.redact_body(body), r#"{"<redacted>":["Bearer <redacted>"]}"#);
+    }
+
+    #[test]
+    fn credentials_debug_and_display_never_disclose_token_or_claims() {
+        use base64::Engine;
+
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"exp":4102444800,"secret":"synthetic-secret-claim-value"}"#);
+        let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("synthetic_sig_value");
+        let jwt = format!("{header}.{payload}.{sig}");
+        let creds = Credentials {
+            access_token: jwt.clone(),
+            account_id: Some("acct_synthetic".into()),
+            source: AuthSource::EnvVar,
+        };
+
+        let debug = format!("{creds:?}");
+        let display = format!("{creds}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(display.contains("valid (expires in "), "{display}");
+        for output in [&debug, &display] {
+            assert!(!output.contains(&jwt), "leaked JWT: {output}");
+            assert!(!output.contains(&payload), "leaked payload b64: {output}");
+            assert!(!output.contains(&sig), "leaked sig: {output}");
+            assert!(!output.contains("synthetic-secret-claim-value"), "leaked claim: {output}");
+        }
+
+        let opaque = Credentials { access_token: "synthetic-opaque-secret".into(), ..creds };
+        let opaque_debug = format!("{opaque:?}");
+        let opaque_display = format!("{opaque}");
+        assert!(!opaque_debug.contains("synthetic-opaque-secret"));
+        assert!(!opaque_display.contains("synthetic-opaque-secret"));
+        assert!(!opaque_debug.contains("acct_synthetic"));
+        assert!(!opaque_display.contains("acct_synthetic"));
+        assert!(opaque_display.contains("non-JWT token"), "{opaque_display}");
+
+        // Even if an access token is accidentally placed in `account_id`, neither formatter leaks it.
+        let mispopulated =
+            Credentials { access_token: jwt.clone(), account_id: Some(jwt.clone()), source: AuthSource::EnvVar };
+        let mis_debug = format!("{mispopulated:?}");
+        let mis_display = format!("{mispopulated}");
+        assert!(!mis_debug.contains(&jwt), "Debug leaked mispopulated account_id: {mis_debug}");
+        assert!(!mis_display.contains(&jwt), "Display leaked mispopulated account_id: {mis_display}");
     }
 }
