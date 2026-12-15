@@ -1,35 +1,40 @@
 use std::io::Cursor;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::sync::{Notify, mpsc};
+use rtc::ice::mdns::MulticastDnsMode;
+use rtc::media::Sample;
+use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS};
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+};
+use rtc::sdp::SessionDescription;
+use rtc::sdp::description::common::Attribute;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use webrtc::api::APIBuilder;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine};
-use webrtc::api::setting_engine::SettingEngine;
-use webrtc::data_channel::RTCDataChannel;
-use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
-use webrtc::data_channel::data_channel_message::DataChannelMessage;
-use webrtc::ice::mdns::MulticastDnsMode;
-use webrtc::ice_transport::ice_server::RTCIceServer;
-use webrtc::interceptor::registry::Registry;
-use webrtc::media::Sample;
-use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::peer_connection::configuration::RTCConfiguration;
-use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType};
-use webrtc::sdp::SessionDescription;
-use webrtc::sdp::description::common::Attribute;
-use webrtc::track::track_local::TrackLocal;
-use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+use uuid::Uuid;
+use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit, RTCDataChannelState};
+use webrtc::media_stream::MediaStreamTrack;
+use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::peer_connection::{
+    MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
+    RTCIceConnectionState, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState, RTCSessionDescription, Registry,
+    SettingEngineBuilder, register_default_interceptors,
+};
+use webrtc::rtp_transceiver::RtpSender;
 
 use opendyv_protocol::{ClientEvent, DATACHANNEL_ID, DATACHANNEL_LABEL, ServerEvent, VIDEO_TRACK_ID};
 
 use crate::TransceiverError;
+
+const VIDEO_PAYLOAD_TYPE: u8 = 102;
+const AUDIO_PAYLOAD_TYPE: u8 = 111;
 
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
@@ -54,159 +59,226 @@ impl Default for PeerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelLifecycle {
+    Pending,
+    Open,
+    Closed,
+}
+
+struct PeerEvents {
+    gathering: Arc<watch::Sender<RTCIceGatheringState>>,
+}
+
+#[async_trait]
+impl PeerConnectionEventHandler for PeerEvents {
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        info!("WebRTC peer connection state: {state}");
+    }
+
+    async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
+        debug!("WebRTC ICE connection state: {state}");
+    }
+
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        self.gathering.send_replace(state);
+    }
+}
+
+struct MediaSender {
+    track: Arc<TrackLocalStaticSample>,
+    sender: Arc<dyn RtpSender>,
+    ssrc: u32,
+    payload_type: AtomicU8,
+}
+
 pub struct TransceiverPeer {
-    pc: Arc<RTCPeerConnection>,
-    dc: Arc<RTCDataChannel>,
-    video_track: Arc<TrackLocalStaticSample>,
-    audio_track: Option<Arc<TrackLocalStaticSample>>,
-    dc_open: Arc<Notify>,
+    pc: Arc<dyn PeerConnection>,
+    dc: Arc<dyn DataChannel>,
+    video: MediaSender,
+    audio: Option<MediaSender>,
+    dc_lifecycle: Arc<watch::Sender<ChannelLifecycle>>,
+    gathering: Arc<watch::Sender<RTCIceGatheringState>>,
+    dc_task: JoinHandle<()>,
     inbound_events: Option<mpsc::Receiver<ServerEvent>>,
     loopback_only: bool,
+}
+
+impl Drop for TransceiverPeer {
+    fn drop(&mut self) {
+        self.dc_task.abort();
+    }
 }
 
 impl TransceiverPeer {
     /// Creates the WebRTC peer connection matching `SkydiveTransceiver.LocalPeer`:
     /// - Video track `"screen"` with H.264 (`packetization-mode=1;level-asymmetry-allowed=1;profile-level-id=42e01f`)
     /// - Audio track with Opus 48 kHz stereo
-    /// - Pre-negotiated DataChannel (`negotiated: Some(0)`, `ordered: Some(true)`, `label: ""`)
+    /// - Pre-negotiated DataChannel (`negotiated: Some(0)`, `ordered: true`, `label: ""`)
     pub async fn create(config: PeerConfig) -> Result<Self, TransceiverError> {
+        let opus_codec = RTCRtpCodec {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48_000,
+            channels: 2,
+            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+            rtcp_feedback: vec![],
+        };
+        let h264_codec = RTCRtpCodec {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
+            rtcp_feedback: vec![],
+        };
+
         let mut m = MediaEngine::default();
         m.register_codec(
-            RTCRtpCodecParameters {
-                capability: RTCRtpCodecCapability {
-                    mime_type: MIME_TYPE_OPUS.to_owned(),
-                    clock_rate: 48_000,
-                    channels: 2,
-                    sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-                    rtcp_feedback: vec![],
-                },
-                payload_type: 111,
-                ..Default::default()
-            },
-            RTPCodecType::Audio,
+            RTCRtpCodecParameters { rtp_codec: opus_codec.clone(), payload_type: AUDIO_PAYLOAD_TYPE },
+            RtpCodecKind::Audio,
         )?;
         m.register_codec(
-            RTCRtpCodecParameters {
-                capability: RTCRtpCodecCapability {
-                    mime_type: MIME_TYPE_H264.to_owned(),
-                    clock_rate: 90_000,
-                    channels: 0,
-                    sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
-                    rtcp_feedback: vec![],
-                },
-                payload_type: 102,
-                ..Default::default()
-            },
-            RTPCodecType::Video,
+            RTCRtpCodecParameters { rtp_codec: h264_codec.clone(), payload_type: VIDEO_PAYLOAD_TYPE },
+            RtpCodecKind::Video,
         )?;
 
         let mut registry = Registry::new();
         registry = register_default_interceptors(registry, &mut m)?;
 
         let ice_servers = if config.loopback_only { vec![] } else { config.ice_servers.clone() };
-        let mut settings = SettingEngine::default();
-        settings.set_include_loopback_candidate(ice_servers.is_empty());
+        let mut settings_builder =
+            SettingEngineBuilder::default().with_include_loopback_candidate(ice_servers.is_empty());
         if config.loopback_only {
-            settings.set_ip_filter(Box::new(|ip: IpAddr| ip.is_loopback()));
-            settings.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+            settings_builder = settings_builder.with_multicast_dns_mode(MulticastDnsMode::Disabled);
         }
+        let settings = settings_builder.build();
 
-        let api = APIBuilder::new()
-            .with_media_engine(m)
-            .with_interceptor_registry(registry)
-            .with_setting_engine(settings)
-            .build();
-
-        let rtc_config = RTCConfiguration {
-            ice_servers: if ice_servers.is_empty() {
-                vec![]
-            } else {
-                vec![RTCIceServer { urls: ice_servers, ..Default::default() }]
-            },
-            ..Default::default()
+        let rtc_config = if ice_servers.is_empty() {
+            RTCConfigurationBuilder::new().build()
+        } else {
+            RTCConfigurationBuilder::new()
+                .with_ice_servers(vec![RTCIceServer { urls: ice_servers.clone(), ..Default::default() }])
+                .build()
         };
 
-        let pc = Arc::new(api.new_peer_connection(rtc_config).await?);
+        let udp_addrs = if config.loopback_only {
+            vec!["127.0.0.1:0"]
+        } else if ice_servers.is_empty() {
+            vec!["0.0.0.0:0", "127.0.0.1:0"]
+        } else {
+            vec!["0.0.0.0:0"]
+        };
 
+        let gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
+        let handler = Arc::new(PeerEvents { gathering: Arc::clone(&gathering) });
+
+        let pc: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_configuration(rtc_config)
+                .with_media_engine(m)
+                .with_interceptor_registry(registry)
+                .with_setting_engine(settings)
+                .with_handler(handler)
+                .with_udp_addrs(udp_addrs)
+                .build()
+                .await?,
+        );
+
+        let now = Instant::now();
+        let video_ssrc = random_ssrc();
         // Local H.264 screen video track (track ID = "screen")
         let video_track = Arc::new(TrackLocalStaticSample::new(
-            RTCRtpCodecCapability {
-                mime_type: MIME_TYPE_H264.to_owned(),
-                clock_rate: 90_000,
-                channels: 0,
-                sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            VIDEO_TRACK_ID.to_owned(),
-            "skydive".to_owned(),
-        ));
-        pc.add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>).await?;
+            now,
+            MediaStreamTrack::new(
+                "skydive".to_owned(),
+                VIDEO_TRACK_ID.to_owned(),
+                VIDEO_TRACK_ID.to_owned(),
+                RtpCodecKind::Video,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(video_ssrc), ..Default::default() },
+                    codec: h264_codec,
+                    ..Default::default()
+                }],
+            ),
+        )?);
+        let video_sender = pc.add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal>).await?;
+        let video = MediaSender {
+            track: video_track,
+            sender: video_sender,
+            ssrc: video_ssrc,
+            payload_type: AtomicU8::new(VIDEO_PAYLOAD_TYPE),
+        };
 
         // Local Opus 48 kHz stereo audio track (optional)
-        let audio_track = if config.enable_audio {
+        let audio = if config.enable_audio {
+            let mut audio_ssrc = random_ssrc();
+            while audio_ssrc == video_ssrc {
+                audio_ssrc = random_ssrc();
+            }
             let track = Arc::new(TrackLocalStaticSample::new(
-                RTCRtpCodecCapability {
-                    mime_type: MIME_TYPE_OPUS.to_owned(),
-                    clock_rate: 48_000,
-                    channels: 2,
-                    sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-                    rtcp_feedback: vec![],
-                },
-                "audio".to_owned(),
-                "skydive".to_owned(),
-            ));
-            pc.add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>).await?;
-            Some(track)
+                now,
+                MediaStreamTrack::new(
+                    "skydive".to_owned(),
+                    "audio".to_owned(),
+                    "audio".to_owned(),
+                    RtpCodecKind::Audio,
+                    vec![RTCRtpEncodingParameters {
+                        rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(audio_ssrc), ..Default::default() },
+                        codec: opus_codec,
+                        ..Default::default()
+                    }],
+                ),
+            )?);
+            let sender = pc.add_track(Arc::clone(&track) as Arc<dyn TrackLocal>).await?;
+            Some(MediaSender { track, sender, ssrc: audio_ssrc, payload_type: AtomicU8::new(AUDIO_PAYLOAD_TYPE) })
         } else {
             None
         };
 
         // Pre-negotiated DataChannel matching `SkydiveTransceiver.LocalPeer`:
         // setIsNegotiated: true, setChannelId: 0, label: ""
-        let dc_init =
-            RTCDataChannelInit { ordered: Some(true), negotiated: Some(DATACHANNEL_ID), ..Default::default() };
+        let dc_init = RTCDataChannelInit { ordered: true, negotiated: Some(DATACHANNEL_ID), ..Default::default() };
         let dc = pc.create_data_channel(DATACHANNEL_LABEL, Some(dc_init)).await?;
 
-        let dc_open = Arc::new(Notify::new());
-        let dc_open_clone = Arc::clone(&dc_open);
-        dc.on_open(Box::new(move || {
-            info!("Skydive WebRTC DataChannel (id=0) opened");
-            dc_open_clone.notify_waiters();
-            Box::pin(async {})
-        }));
-
+        let dc_lifecycle = Arc::new(watch::Sender::new(ChannelLifecycle::Pending));
         let (tx, rx) = mpsc::channel(256);
-        dc.on_message(Box::new(move |msg: DataChannelMessage| {
-            let tx = tx.clone();
-            Box::pin(async move {
-                match ServerEvent::parse_wire(&msg.data) {
-                    Ok(ev) => {
-                        if tx.send(ev).await.is_err() {
-                            debug!("Inbound event receiver dropped");
-                        }
-                    }
-                    Err(err) => {
-                        warn!("Rejected inbound Skydive event: {err}");
-                    }
-                }
-            })
-        }));
 
-        pc.on_peer_connection_state_change(Box::new(|state: RTCPeerConnectionState| {
-            info!("WebRTC peer connection state: {state}");
-            Box::pin(async {})
-        }));
-        pc.on_ice_connection_state_change(Box::new(|state| {
-            debug!("WebRTC ICE connection state: {state}");
-            Box::pin(async {})
-        }));
+        let dc_poll = Arc::clone(&dc);
+        let dc_lifecycle_clone = Arc::clone(&dc_lifecycle);
+        let dc_task = tokio::spawn(async move {
+            while let Some(event) = dc_poll.poll().await {
+                match event {
+                    DataChannelEvent::OnOpen => {
+                        info!("Skydive WebRTC DataChannel (id=0) opened");
+                        dc_lifecycle_clone.send_replace(ChannelLifecycle::Open);
+                    }
+                    DataChannelEvent::OnMessage(msg) => match ServerEvent::parse_wire(&msg.data) {
+                        Ok(ev) => {
+                            if tx.send(ev).await.is_err() {
+                                debug!("Inbound event receiver dropped");
+                            }
+                        }
+                        Err(err) => {
+                            warn!("Rejected inbound Skydive event: {err}");
+                        }
+                    },
+                    DataChannelEvent::OnClose => {
+                        dc_lifecycle_clone.send_replace(ChannelLifecycle::Closed);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            dc_lifecycle_clone.send_replace(ChannelLifecycle::Closed);
+        });
 
         Ok(Self {
             pc,
             dc,
-            video_track,
-            audio_track,
-            dc_open,
+            video,
+            audio,
+            dc_lifecycle,
+            gathering,
+            dc_task,
             inbound_events: Some(rx),
             loopback_only: config.loopback_only,
         })
@@ -215,10 +287,11 @@ impl TransceiverPeer {
     /// Creates a local SDP offer and waits for ICE gathering (up to `gather_timeout`).
     pub async fn create_offer_sdp(&self, gather_timeout: Duration) -> Result<String, TransceiverError> {
         let offer = self.pc.create_offer(None).await?;
-        let mut gather_complete = self.pc.gathering_complete_promise().await;
+        let mut gathering = self.gathering.subscribe();
         self.pc.set_local_description(offer).await?;
 
-        let _ = tokio::time::timeout(gather_timeout, gather_complete.recv()).await;
+        let _ =
+            tokio::time::timeout(gather_timeout, gathering.wait_for(|s| *s == RTCIceGatheringState::Complete)).await;
 
         let local_desc = self
             .pc
@@ -232,16 +305,30 @@ impl TransceiverPeer {
         let sdp = if self.loopback_only { loopback_candidates_only(&sdp)? } else { sdp };
         let answer = RTCSessionDescription::answer(sdp)?;
         self.pc.set_remote_description(answer).await?;
+        if let Some(pt) = negotiated_payload_type(&self.video.sender, MIME_TYPE_H264).await {
+            self.video.payload_type.store(pt, Ordering::Relaxed);
+        }
+        if let Some(audio) = &self.audio
+            && let Some(pt) = negotiated_payload_type(&audio.sender, MIME_TYPE_OPUS).await
+        {
+            audio.payload_type.store(pt, Ordering::Relaxed);
+        }
         Ok(())
     }
 
     pub async fn wait_for_data_channel_open(&self, timeout: Duration) -> Result<(), TransceiverError> {
-        if self.dc.ready_state() == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
+        if self.dc.ready_state().await.is_ok_and(|s| s == RTCDataChannelState::Open) {
             return Ok(());
         }
-        tokio::time::timeout(timeout, self.dc_open.notified())
+        let mut lifecycle = self.dc_lifecycle.subscribe();
+        let state = tokio::time::timeout(timeout, lifecycle.wait_for(|s| *s != ChannelLifecycle::Pending))
             .await
-            .map_err(|_| TransceiverError::Timeout("Transceiver data channel open"))
+            .map_err(|_| TransceiverError::Timeout("Transceiver data channel open"))?
+            .map_err(|_| TransceiverError::DataChannelClosed)?;
+        match *state {
+            ChannelLifecycle::Open => Ok(()),
+            ChannelLifecycle::Closed | ChannelLifecycle::Pending => Err(TransceiverError::DataChannelClosed),
+        }
     }
 
     pub fn take_event_receiver(&mut self) -> Option<mpsc::Receiver<ServerEvent>> {
@@ -252,20 +339,30 @@ impl TransceiverPeer {
         let bytes = event.to_wire_bytes()?;
         let text =
             String::from_utf8(bytes).map_err(|e| TransceiverError::InvalidAnswer(format!("non-UTF-8 JSON: {e}")))?;
-        self.dc.send_text(text).await?;
+        self.dc.send_text(&text).await?;
         Ok(())
     }
 
     /// Pushes one H.264 Annex-B encoded desktop frame onto the `"screen"` WebRTC video track.
     pub async fn write_h264_frame(&self, annex_b: Bytes, duration: Duration) -> Result<(), TransceiverError> {
-        self.video_track.write_sample(&Sample { data: annex_b, duration, ..Default::default() }).await?;
+        let payload_type = self.video.payload_type.load(Ordering::Relaxed);
+        self.video
+            .track
+            .sample_writer(self.video.ssrc, payload_type)
+            .write_sample(&Sample { data: annex_b, duration, ..Sample::new(Instant::now()) })
+            .await?;
         Ok(())
     }
 
     /// Pushes one Opus-encoded audio packet onto the outbound audio track.
     pub async fn write_opus_frame(&self, opus_packet: Bytes, duration: Duration) -> Result<(), TransceiverError> {
-        if let Some(track) = &self.audio_track {
-            track.write_sample(&Sample { data: opus_packet, duration, ..Default::default() }).await?;
+        if let Some(audio) = &self.audio {
+            let payload_type = audio.payload_type.load(Ordering::Relaxed);
+            audio
+                .track
+                .sample_writer(audio.ssrc, payload_type)
+                .write_sample(&Sample { data: opus_packet, duration, ..Sample::new(Instant::now()) })
+                .await?;
         }
         Ok(())
     }
@@ -277,9 +374,29 @@ impl TransceiverPeer {
     }
 }
 
+async fn negotiated_payload_type(sender: &Arc<dyn RtpSender>, mime_type: &str) -> Option<u8> {
+    let params = sender.get_parameters().await.ok()?;
+    params
+        .rtp_parameters
+        .codecs
+        .iter()
+        .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case(mime_type))
+        .or_else(|| params.rtp_parameters.codecs.first())
+        .map(|codec| codec.payload_type)
+}
+
+fn random_ssrc() -> u32 {
+    loop {
+        let value = (Uuid::new_v4().as_u128() & 0xffff_ffff) as u32;
+        if value != 0 {
+            return value;
+        }
+    }
+}
+
 /// Parses `sdp` and drops every ICE candidate whose address is not a loopback IP, judging each by the
 /// same field ICE reads, so a peer limited to loopback never checks a pair that leaves the host.
-pub fn loopback_candidates_only(sdp: &str) -> Result<String, webrtc::Error> {
+pub fn loopback_candidates_only(sdp: &str) -> Result<String, webrtc::error::Error> {
     let mut parsed = SessionDescription::unmarshal(&mut Cursor::new(sdp.as_bytes()))?;
     let keep = |attribute: &Attribute| {
         !attribute.is_ice_candidate()

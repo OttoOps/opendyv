@@ -1,31 +1,25 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::Context;
+use async_trait::async_trait;
 use opendyv_protocol::{
     ClientEvent, CloseReason, CommandUpdate, DATACHANNEL_ID, DATACHANNEL_LABEL, OfferRequest, ServerEvent,
 };
+use rtc::ice::mdns::MulticastDnsMode;
 use serde_json::json;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use webrtc::api::APIBuilder;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::MediaEngine;
-use webrtc::api::setting_engine::SettingEngine;
-use webrtc::data_channel::RTCDataChannel;
-use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
-use webrtc::data_channel::data_channel_message::DataChannelMessage;
-use webrtc::data_channel::data_channel_state::RTCDataChannelState;
-use webrtc::ice::mdns::MulticastDnsMode;
-use webrtc::interceptor::registry::Registry;
-use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::peer_connection::configuration::RTCConfiguration;
-use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit, RTCDataChannelMessage};
+use webrtc::media_stream::track_remote::TrackRemote;
+use webrtc::peer_connection::{
+    MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
+    RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription, Registry, SettingEngineBuilder,
+    register_default_interceptors,
+};
 
 use opendyv_transceiver::loopback_candidates_only;
 
@@ -170,14 +164,12 @@ struct Connection {
     inputs: mpsc::UnboundedSender<Input>,
     /// Set once the open script has run, and cleared when the connection closes.
     ready: Arc<AtomicBool>,
-    dc: Weak<RTCDataChannel>,
+    dc_open: Arc<AtomicBool>,
 }
 
 impl Connection {
     fn is_ready(&self) -> bool {
-        !self.inputs.is_closed()
-            && self.ready.load(Ordering::Acquire)
-            && self.dc.upgrade().is_some_and(|dc| dc.ready_state() == RTCDataChannelState::Open)
+        !self.inputs.is_closed() && self.ready.load(Ordering::Acquire) && self.dc_open.load(Ordering::Acquire)
     }
 }
 
@@ -189,11 +181,64 @@ impl Drop for PeerShared {
 
 enum Input {
     Open,
-    Message(DataChannelMessage),
+    Message(RTCDataChannelMessage),
     Closed,
     State(RTCPeerConnectionState),
     Act(Vec<PeerAction>, oneshot::Sender<Result<(), String>>),
     Shutdown,
+}
+
+struct MockPeerHandle {
+    pc: Arc<dyn PeerConnection>,
+    gathering: Arc<watch::Sender<RTCIceGatheringState>>,
+    state: Arc<watch::Sender<RTCPeerConnectionState>>,
+}
+
+impl MockPeerHandle {
+    fn connection_state(&self) -> RTCPeerConnectionState {
+        *self.state.borrow()
+    }
+
+    async fn close(&self) -> webrtc::error::Result<()> {
+        let result = self.pc.close().await;
+        self.state.send_replace(RTCPeerConnectionState::Closed);
+        result
+    }
+}
+
+struct MockPeerEvents {
+    inputs: mpsc::UnboundedSender<Input>,
+    gathering: Arc<watch::Sender<RTCIceGatheringState>>,
+    state: Arc<watch::Sender<RTCPeerConnectionState>>,
+    connection: u64,
+    shared: Weak<PeerShared>,
+}
+
+#[async_trait]
+impl PeerConnectionEventHandler for MockPeerEvents {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        self.gathering.send_replace(state);
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        self.state.send_replace(state);
+        let _ = self.inputs.send(Input::State(state));
+    }
+
+    /// Receives each inbound track until the connection closes. A track that arrives once `shutdown` has begun is
+    /// ignored, so `shutdown` never returns while a track it did not count is still starting.
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        if let Some(shared) = self.shared.upgrade() {
+            let active = {
+                let connections = lock(&shared.connections);
+                if connections.shut_down {
+                    return;
+                }
+                Active::new(&shared.active)
+            };
+            video::watch_track(track, self.connection, shared.observed.clone(), active).await;
+        }
+    }
 }
 
 /// A real WebRTC answerer for the mock's signaling endpoint. Each offer gets its own peer connection
@@ -297,31 +342,36 @@ impl MockPeer {
             Active::new(&self.shared.active)
         };
         let (inputs, rx) = mpsc::unbounded_channel();
-        let pc = PendingPeer { peer: Some((new_peer_connection(&inputs).await?, active)), runtime: Handle::current() };
-        watch_tracks(pc.get(), claim, Arc::downgrade(&self.shared));
-        let dc = pc.get().create_data_channel(DATACHANNEL_LABEL, Some(data_channel_init())).await?;
-        watch_data_channel(&dc, &inputs);
+        let pc = PendingPeer {
+            peer: Some((new_peer_connection(&inputs, claim, Arc::downgrade(&self.shared)).await?, active)),
+            runtime: Handle::current(),
+        };
+        let dc = pc.get().pc.create_data_channel(DATACHANNEL_LABEL, Some(data_channel_init())).await?;
+        let dc_open = Arc::new(AtomicBool::new(false));
+        let dc_task = AbortOnDrop(watch_data_channel(Arc::clone(&dc), inputs.clone(), Arc::clone(&dc_open)));
 
         let remote = RTCSessionDescription::offer(loopback_candidates_only(&offer.transport.sdp)?)?;
-        pc.get().set_remote_description(remote).await?;
-        let answer = pc.get().create_answer(None).await?;
-        let mut gathered = pc.get().gathering_complete_promise().await;
-        pc.get().set_local_description(answer).await?;
-        let _ = tokio::time::timeout(ICE_GATHER_TIMEOUT, gathered.recv()).await;
-        let sdp = pc.get().local_description().await.context("the mock peer has no local description")?.sdp;
+        pc.get().pc.set_remote_description(remote).await?;
+        let answer = pc.get().pc.create_answer(None).await?;
+        let mut gathered = pc.get().gathering.subscribe();
+        pc.get().pc.set_local_description(answer).await?;
+        let _ =
+            tokio::time::timeout(ICE_GATHER_TIMEOUT, gathered.wait_for(|s| *s == RTCIceGatheringState::Complete)).await;
+        let sdp = pc.get().pc.local_description().await.context("the mock peer has no local description")?.sdp;
 
         let mut connections = lock(&self.shared.connections);
         anyhow::ensure!(!connections.shut_down, "the mock peer has shut down");
         anyhow::ensure!(connections.claims.contains(&claim), "the caller abandoned the answer");
         let (pc, active) = pc.commit();
         let ready = Arc::new(AtomicBool::new(false));
-        let connection = Connection { inputs, ready: Arc::clone(&ready), dc: Arc::downgrade(&dc) };
+        let connection = Connection { inputs, ready: Arc::clone(&ready), dc_open };
         let peer = ConnectionPeer {
             session_id: session_id.to_string(),
             observed: self.shared.observed.clone(),
             pc,
             dc,
             ready,
+            dc_task,
         };
         tokio::spawn(run_connection(Arc::downgrade(&self.shared), peer, rx, active));
         connections.provisional.insert(claim, connection);
@@ -358,16 +408,16 @@ impl<T> Drop for AbortOnDrop<T> {
 /// timed out or the peer shut down first. The close runs on the runtime that started the answer, even
 /// when the answer future is dropped outside it.
 struct PendingPeer {
-    peer: Option<(Arc<RTCPeerConnection>, Active)>,
+    peer: Option<(Arc<MockPeerHandle>, Active)>,
     runtime: Handle,
 }
 
 impl PendingPeer {
-    fn get(&self) -> &RTCPeerConnection {
+    fn get(&self) -> &MockPeerHandle {
         &self.peer.as_ref().expect("pending peer already committed").0
     }
 
-    fn commit(mut self) -> (Arc<RTCPeerConnection>, Active) {
+    fn commit(mut self) -> (Arc<MockPeerHandle>, Active) {
         self.peer.take().expect("pending peer already committed")
     }
 }
@@ -384,66 +434,74 @@ impl Drop for PendingPeer {
 }
 
 fn data_channel_init() -> RTCDataChannelInit {
-    RTCDataChannelInit { ordered: Some(true), negotiated: Some(DATACHANNEL_ID), ..Default::default() }
+    RTCDataChannelInit { ordered: true, negotiated: Some(DATACHANNEL_ID), ..Default::default() }
 }
 
-async fn new_peer_connection(inputs: &mpsc::UnboundedSender<Input>) -> anyhow::Result<Arc<RTCPeerConnection>> {
+async fn new_peer_connection(
+    inputs: &mpsc::UnboundedSender<Input>,
+    connection: u64,
+    shared: Weak<PeerShared>,
+) -> anyhow::Result<Arc<MockPeerHandle>> {
     let mut media = MediaEngine::default();
     media.register_default_codecs()?;
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
 
-    let mut settings = SettingEngine::default();
-    settings.set_include_loopback_candidate(true);
-    settings.set_ip_filter(Box::new(|ip: IpAddr| ip.is_loopback()));
-    settings.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
-
-    let api = APIBuilder::new()
-        .with_media_engine(media)
-        .with_interceptor_registry(registry)
-        .with_setting_engine(settings)
+    let settings = SettingEngineBuilder::default()
+        .with_include_loopback_candidate(true)
+        .with_multicast_dns_mode(MulticastDnsMode::Disabled)
         .build();
-    let pc = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await?);
 
-    let states = inputs.clone();
-    pc.on_peer_connection_state_change(Box::new(move |state| {
-        let _ = states.send(Input::State(state));
-        Box::pin(async {})
-    }));
-    Ok(pc)
+    let gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
+    let state = Arc::new(watch::Sender::new(RTCPeerConnectionState::New));
+    let handler = Arc::new(MockPeerEvents {
+        inputs: inputs.clone(),
+        gathering: Arc::clone(&gathering),
+        state: Arc::clone(&state),
+        connection,
+        shared,
+    });
+
+    let pc: Arc<dyn PeerConnection> = Arc::new(
+        PeerConnectionBuilder::new()
+            .with_configuration(RTCConfigurationBuilder::new().build())
+            .with_media_engine(media)
+            .with_interceptor_registry(registry)
+            .with_setting_engine(settings)
+            .with_handler(handler)
+            .with_udp_addrs(vec!["127.0.0.1:0"])
+            .build()
+            .await?,
+    );
+
+    Ok(Arc::new(MockPeerHandle { pc, gathering, state }))
 }
 
-/// Receives each inbound track until the connection closes. A track that arrives once `shutdown` has begun is
-/// ignored, so `shutdown` never returns while a track it did not count is still starting.
-fn watch_tracks(pc: &RTCPeerConnection, connection: u64, shared: Weak<PeerShared>) {
-    pc.on_track(Box::new(move |track, _, _| {
-        if let Some(shared) = shared.upgrade() {
-            let connections = lock(&shared.connections);
-            if !connections.shut_down {
-                let active = Active::new(&shared.active);
-                drop(connections);
-                video::watch_track(track, connection, shared.observed.clone(), active);
+fn watch_data_channel(
+    dc: Arc<dyn DataChannel>,
+    inputs: mpsc::UnboundedSender<Input>,
+    dc_open: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(event) = dc.poll().await {
+            match event {
+                DataChannelEvent::OnOpen => {
+                    dc_open.store(true, Ordering::Release);
+                    let _ = inputs.send(Input::Open);
+                }
+                DataChannelEvent::OnMessage(message) => {
+                    let _ = inputs.send(Input::Message(message));
+                }
+                DataChannelEvent::OnClose => {
+                    dc_open.store(false, Ordering::Release);
+                    let _ = inputs.send(Input::Closed);
+                    return;
+                }
+                _ => {}
             }
         }
-        Box::pin(async {})
-    }));
-}
-
-fn watch_data_channel(dc: &RTCDataChannel, inputs: &mpsc::UnboundedSender<Input>) {
-    let opened = inputs.clone();
-    dc.on_open(Box::new(move || {
-        let _ = opened.send(Input::Open);
-        Box::pin(async {})
-    }));
-    let messages = inputs.clone();
-    dc.on_message(Box::new(move |message| {
-        let _ = messages.send(Input::Message(message));
-        Box::pin(async {})
-    }));
-    let closed = inputs.clone();
-    dc.on_close(Box::new(move || {
-        let _ = closed.send(Input::Closed);
-        Box::pin(async {})
-    }));
+        dc_open.store(false, Ordering::Release);
+        let _ = inputs.send(Input::Closed);
+    })
 }
 
 async fn run_connection(
@@ -499,15 +557,18 @@ async fn run_connection(
         o.channel_closed = true;
         o.connection_state = Some(state);
     });
+    drop(peer);
     drop(active);
 }
 
 struct ConnectionPeer {
     session_id: String,
     observed: watch::Sender<PeerObservation>,
-    pc: Arc<RTCPeerConnection>,
-    dc: Arc<RTCDataChannel>,
+    pc: Arc<MockPeerHandle>,
+    dc: Arc<dyn DataChannel>,
     ready: Arc<AtomicBool>,
+    #[allow(dead_code)]
+    dc_task: AbortOnDrop<()>,
 }
 
 impl ConnectionPeer {
@@ -528,9 +589,17 @@ impl ConnectionPeer {
             }
             PeerAction::Event(event) => serde_json::to_string(event).map_err(|err| err.to_string())?,
             PeerAction::Raw(text) => text.clone(),
-            PeerAction::Disconnect => return self.pc.close().await.map_err(|err| err.to_string()),
+            PeerAction::Disconnect => {
+                let _ = self.dc.close().await;
+                let res = self.pc.close().await.map_err(|err| err.to_string());
+                self.observed.send_modify(|o| {
+                    o.channel_closed = true;
+                    o.connection_state = Some(self.pc.connection_state());
+                });
+                return res;
+            }
         };
-        self.dc.send_text(text).await.map(drop).map_err(|err| err.to_string())
+        self.dc.send_text(&text).await.map_err(|err| err.to_string())
     }
 }
 
@@ -544,7 +613,7 @@ mod tests {
         let active = Arc::new(watch::Sender::new(0));
         let (inputs, _rx) = mpsc::unbounded_channel();
         let (pending, pc) = runtime.block_on(async {
-            let pc = new_peer_connection(&inputs).await.unwrap();
+            let pc = new_peer_connection(&inputs, 0, Weak::new()).await.unwrap();
             let pending =
                 PendingPeer { peer: Some((Arc::clone(&pc), Active::new(&active))), runtime: Handle::current() };
             (pending, pc)

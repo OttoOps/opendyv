@@ -3,13 +3,13 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
+use rtc::peer_connection::configuration::media_engine::MIME_TYPE_H264;
+use rtc::rtp::codec::h264::H264Packet;
+use rtc::rtp::packet::Packet;
+use rtc::rtp::packetizer::Depacketizer;
+use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use tokio::sync::{mpsc, watch};
-use webrtc::api::media_engine::MIME_TYPE_H264;
-use webrtc::rtp::codecs::h264::H264Packet;
-use webrtc::rtp::packet::Packet;
-use webrtc::rtp::packetizer::Depacketizer;
-use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
-use webrtc::track::track_remote::TrackRemote;
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 
 use super::peer::PeerObservation;
 
@@ -58,22 +58,29 @@ impl VideoObservation {
 
 /// Starts receiving `track` if it is video: RTP is rebuilt into Annex-B access units on a task and decoded with
 /// OpenH264 on a blocking thread, both reporting into `observed.video`. `hold` is kept until decoding ends.
-pub(super) fn watch_track(
-    track: Arc<TrackRemote>,
+pub(super) async fn watch_track(
+    track: Arc<dyn TrackRemote>,
     connection: u64,
     observed: watch::Sender<PeerObservation>,
     hold: impl Send + 'static,
 ) {
-    if track.kind() != RTPCodecType::Video {
+    if track.kind().await != RtpCodecKind::Video {
         return;
     }
-    let mime_type = track.codec().capability.mime_type;
+    let track_id = track.track_id().await;
+    let mime_type = track
+        .codings()
+        .await
+        .into_iter()
+        .map(|coding| coding.codec.mime_type)
+        .find(|mime| !mime.is_empty())
+        .unwrap_or_default();
     let mut index = 0;
     observed.send_modify(|o| {
         index = o.video.len();
         o.video.push(VideoObservation {
             connection,
-            track_id: track.id(),
+            track_id,
             mime_type: mime_type.clone(),
             ..VideoObservation::default()
         });
@@ -82,8 +89,12 @@ pub(super) fn watch_track(
     if !mime_type.eq_ignore_ascii_case(MIME_TYPE_H264) {
         report.error(format!("unsupported video codec {mime_type}"));
         tokio::spawn(async move {
-            while track.read_rtp().await.is_ok() {
-                report.update(|v| v.rtp_packets += 1);
+            while let Some(event) = track.poll().await {
+                match event {
+                    TrackRemoteEvent::OnRtpPacket(_) => report.update(|v| v.rtp_packets += 1),
+                    TrackRemoteEvent::OnEnded => break,
+                    _ => {}
+                }
             }
             report.update(|v| v.closed = true);
             drop(hold);
@@ -100,17 +111,23 @@ pub(super) fn watch_track(
     });
     tokio::spawn(async move {
         let mut assembler = AccessUnits::default();
-        while let Ok((packet, _)) = track.read_rtp().await {
-            report.update(|v| v.rtp_packets += 1);
-            for unit in assembler.push(&packet) {
-                match unit {
-                    Ok(unit) => {
-                        if units.send(unit).await.is_err() {
-                            return;
+        while let Some(event) = track.poll().await {
+            match event {
+                TrackRemoteEvent::OnRtpPacket(packet) => {
+                    report.update(|v| v.rtp_packets += 1);
+                    for unit in assembler.push(&packet) {
+                        match unit {
+                            Ok(unit) => {
+                                if units.send(unit).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(error) => report.error(error),
                         }
                     }
-                    Err(error) => report.error(error),
                 }
+                TrackRemoteEvent::OnEnded => break,
+                _ => {}
             }
         }
         if let Some(error) = assembler.finish() {
@@ -316,9 +333,9 @@ impl FrameDecoder {
 mod tests {
     use openh264::encoder::{Encoder, EncoderConfig};
     use openh264::formats::YUVBuffer;
-    use webrtc::rtp::codecs::h264::H264Payloader;
-    use webrtc::rtp::header::Header;
-    use webrtc::rtp::packetizer::Payloader;
+    use rtc::rtp::codec::h264::H264Payloader;
+    use rtc::rtp::header::Header;
+    use rtc::rtp::packetizer::Payloader;
 
     use super::*;
 
@@ -507,9 +524,22 @@ mod tests {
     fn fragments_count_toward_the_access_unit_cap() {
         let mut assembler = AccessUnits::default();
         let mut errors = Vec::new();
-        for sequence in 0..=(MAX_ACCESS_UNIT_BYTES / 1000) as u16 {
+        // Close earlier NAL units under rtc-rtp's 4 MiB per-NAL FU-A limit, then leave the final
+        // NAL unit fragmented so its buffered fragments are what push the access unit past 8 MiB.
+        const PACKETS_PER_NAL: u16 = 3000;
+        let total_packets = (MAX_ACCESS_UNIT_BYTES / 1000) as u16;
+        for sequence in 0..=total_packets {
             let mut payload = vec![0u8; 1000];
-            payload[..2].copy_from_slice(&[0x7c, if sequence == 0 { 0x85 } else { 0x05 }]);
+            let pos = sequence % PACKETS_PER_NAL;
+            let in_final_nal = sequence >= PACKETS_PER_NAL * 2;
+            let fu_header = if pos == 0 {
+                0x85
+            } else if !in_final_nal && pos == PACKETS_PER_NAL - 1 {
+                0x45
+            } else {
+                0x05
+            };
+            payload[..2].copy_from_slice(&[0x7c, fu_header]);
             let header = Header { sequence_number: sequence, timestamp: 0, ..Default::default() };
             errors.extend(assembler.push(&Packet { header, payload: payload.into() }));
         }

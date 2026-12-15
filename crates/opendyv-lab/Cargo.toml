@@ -23,6 +23,7 @@ path = "src/bin/opendyv-lab-smoke/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 bytes.workspace = true
 clap.workspace = true
 http-body-util.workspace = true
@@ -31,6 +32,7 @@ hyper-util.workspace = true
 openh264.workspace = true
 opendyv-protocol = { path = "../opendyv-protocol" }
 opendyv-transceiver = { path = "../opendyv-transceiver" }
+rtc.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 softbuffer.workspace = true

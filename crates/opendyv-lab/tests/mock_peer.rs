@@ -13,7 +13,7 @@ use opendyv_protocol::{
 };
 use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession, TransceiverError, TransceiverPeer};
 use serde_json::json;
-use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::RTCPeerConnectionState;
 
 const TOKEN: &str = "synthetic-test-token";
 const WAIT: Duration = Duration::from_secs(10);

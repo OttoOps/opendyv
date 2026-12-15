@@ -15,7 +15,7 @@ pub enum TransceiverError {
     #[error("invalid WebRTC answer: {0}")]
     InvalidAnswer(String),
     #[error("WebRTC error: {0}")]
-    WebRtc(#[from] webrtc::Error),
+    WebRtc(#[from] webrtc::error::Error),
     #[error("protocol error: {0}")]
     Protocol(#[from] opendyv_protocol::ProtocolError),
     #[error("network error: {0}")]
