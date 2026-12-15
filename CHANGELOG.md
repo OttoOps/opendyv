@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/OttoOps/opendyv/compare/v0.7.0...v0.8.0) - 2026-12-15
+
+### Added
+
+- *(app)* wire tbo/primary discovery and hints
+- *(platform)* add Wayland EIS and ydotool input
+
+### Fixed
+
+- *(app)* complete runner lifecycle and commands
+- *(auth,app)* harden discovery logs and redaction
+
 ## [0.7.0](https://github.com/OttoOps/opendyv/compare/v0.6.0...v0.7.0) - 2026-12-15
 
 ### Added
