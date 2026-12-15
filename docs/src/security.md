@@ -72,28 +72,47 @@ before anything is sent to it:
 
 ## Output and error redaction
 
-- `probe` output, the discovery messages `opendyv run` prints, the errors it
-  prints when it cannot connect to the signaling endpoint, the session ID
-  line, and debug answer logs replace the access token and the account ID with
-  `<redacted>`.
-- The summary lines `probe` prints (URLs, model, plan, warnings), and the
-  backend origin, discovered origin and default model `opendyv run` logs, also
-  have terminal escape sequences and control characters removed. Other
-  server-supplied text in those messages, including the raw `tbo/primary`
+- The backend origin, primary URL, default model, discovery warnings, raw
+  `tbo/primary` JSON, plan type, and backend request errors printed by
+  `opendyv probe`, the discovery logs and errors from `opendyv run`, the
+  connection errors `opendyv run` prints when it cannot connect to the
+  signaling endpoint, the session ID lines, and debug answer logs replace the
+  access token and the account ID with `<redacted>`. Numeric rate-limit fields
+  printed by `probe` do not pass through credential redaction.
+- The summary lines `probe` prints for the backend origin, primary URL, default
+  model, plan, and discovery warnings, along with the backend origin,
+  discovered origin, and default model that `opendyv run` logs, also strip
+  `ESC [` CSI sequences and remove or collapse control characters into spaces.
+  Other server-supplied text in those messages, including the raw `tbo/primary`
   JSON that `probe` prints, carries no such promise.
-- Once a session runs, its status lines, error messages, and confirmation
-  prompts replace the access token with `<redacted>` and escape terminal
-  control characters. They do not promise to redact the account ID.
-- Other output, including `opendyv doctor` (which prints your account ID),
-  errors about URLs you pass on the command line, and logs at
-  `RUST_LOG=debug`, carries no such promise. Read it before you share it.
+- Once a session runs, its status, safety, close, and server error messages,
+  along with confirmation prompts, replace the access token with `<redacted>`
+  and escape terminal control characters. The echoed initial prompt replaces
+  the access token without escaping control characters. In-session outputs do
+  not promise to redact the account ID, and local session errors or warnings
+  carry no redaction promise.
+- The auth diagnostics in `opendyv doctor` omit your access token, account ID
+  value, and `auth.json` path, reporting authentication state, source type,
+  token expiry, readiness summary and hints, and whether an account ID is
+  present. Its local auth errors redact `OPENDYV_ACCESS_TOKEN` and
+  `OPENDYV_ACCOUNT_ID`, strip `ESC [` CSI sequences, and remove or collapse
+  control characters into spaces. Text-mode output applies that `ESC [` and
+  control-character cleanup, without credential redaction, to display names;
+  platform fields carry no credential redaction promise.
+- Other output carries no redaction promise, including `opendyv auth status`,
+  `opendyv auth login`, URL validation errors from command-line flags or
+  environment variables such as `OPENDYV_BACKEND_URL`, and other logs at
+  `RUST_LOG=debug`. `opendyv auth status` and `opendyv auth login` print your
+  account ID and credential source. Read that output before you share it.
 - Signaling logs name only the endpoint's origin, and transport errors from
   backend and signaling requests carry no request URL.
 - An HTTP error body is displayed only when it is valid JSON of at most 64 KiB,
   decoded and redacted. Non-JSON or oversized error bodies are withheld, and
   the HTTP status is still reported when the body cannot be read.
-- Malformed answers are reported by error position, and rejected SDP answers
-  are reported without dumping their content.
+- Answer JSON decoding errors report only the error kind, line, and column, and
+  an empty or whitespace-only SDP reports a fixed empty-SDP error. Rejected SDP
+  answers report an error without dumping their content, though the earlier
+  debug answer log at `RUST_LOG=debug` can still contain the redacted SDP.
 
 ## Reporting a vulnerability
 
