@@ -63,7 +63,7 @@ tracks the detail.
 |:-:|---|:-:|
 | 1 | Offline test lab: a mock Skydive server and isolated X11 and Wayland desktops | Done |
 | 2 | Live sessions on Linux: screen streaming, input and sign-in on X11 and Wayland | In progress |
-| 3 | Audio in sessions | Not started |
+| 3 | Audio in sessions | In progress |
 | 4 | A launcher that runs sessions and draws Skydive's annotations | Not started |
 | 5 | Verified end to end on Linux, in CI and on real desktops | Not started |
 | 6 | Windows and macOS builds and releases | Paused during Linux bring-up |

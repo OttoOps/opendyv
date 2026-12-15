@@ -265,5 +265,6 @@ Checklist:
    damage-driven compositor emits live frames) streams H.264 frames (`wayland-pipewire`),
    enforces live PipeWire source-frame progress across the paced loop, verifies `Session::Close()`
    and PipeWire producer/consumer/link cleanup on `H264ScreenCapturer::stop()`, and clears the
-   GNOME recording indicator (deterministic `opendyv run` Ctrl-C / `/quit` worker join is wired
-   in the follow-up runner lifecycle PR for `#18`).
+   GNOME recording indicator (`opendyv run` stops and joins the capture worker on Ctrl-C and
+   `/quit` since #67; fail-fast capture startup is still pending in the follow-up runner
+   lifecycle PR for `#18`).

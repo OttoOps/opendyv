@@ -24,8 +24,9 @@ Passing `--dry-run` to `opendyv run` or `opendyv exec` logs parsed commands
 without initializing live input backends or injecting pointer or keyboard
 events. Ink and annotation commands still update `opendyv`'s overlay state.
 
-`opendyv run --dry-run` still shares your screen with the session unless you
-also pass `--no-video`, and approves confirmation requests without a prompt,
+`--dry-run` does not turn off screen sharing: `opendyv run --dry-run` streams
+your screen whenever capture starts, unless you also pass `--no-video`. It
+approves confirmation requests without a prompt,
 because nothing is injected; a confirmation that Skydive cancels or a safety
 check denies stays refused. Start with `--dry-run` whenever testing a new
 prompt, backend, or display configuration.
@@ -72,13 +73,16 @@ before anything is sent to it:
 ## Output and error redaction
 
 - `probe` output and discovery logs replace the access token and the account
-  ID with `<redacted>`, and remove terminal escape sequences and control
-  characters from server-supplied text.
-- The session ID line and debug answer logs replace the access token and the
-  account ID with `<redacted>`.
-- The session's status lines, error messages, and confirmation prompts replace
-  the access token with `<redacted>` and escape terminal control characters.
-  They do not promise to redact the account ID.
+  ID with `<redacted>`. Discovery logs and the summary lines `probe` prints
+  (URLs, model, plan, warnings) also have terminal escape sequences and control
+  characters removed from server-supplied text; the raw `tbo/primary` JSON
+  that `probe` prints is not cleaned that way.
+- Errors that stop a session from starting, the session ID line, and debug
+  answer logs replace the access token and the account ID with `<redacted>`.
+  Startup errors carry no promise about control characters.
+- Once a session runs, its status lines, error messages, and confirmation
+  prompts replace the access token with `<redacted>` and escape terminal
+  control characters. They do not promise to redact the account ID.
 - Other output, including `opendyv doctor` (which prints your account ID) and
   logs at `RUST_LOG=debug`, carries no such promise. Read it before you share
   it.
