@@ -1,3 +1,5 @@
+use std::io::Cursor;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +13,7 @@ use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
@@ -19,6 +22,8 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType};
+use webrtc::sdp::SessionDescription;
+use webrtc::sdp::description::common::Attribute;
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
@@ -29,6 +34,9 @@ use crate::TransceiverError;
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
     pub ice_servers: Vec<String>,
+    /// Gathers only loopback host candidates, with no ICE servers and no mDNS, so ICE never leaves the
+    /// host's loopback interface. For tests against a local peer.
+    pub loopback_only: bool,
     pub enable_audio: bool,
     pub ice_gather_timeout: Duration,
     pub channel_open_timeout: Duration,
@@ -38,6 +46,7 @@ impl Default for PeerConfig {
     fn default() -> Self {
         Self {
             ice_servers: vec!["stun:stun.l.google.com:19302".to_string()],
+            loopback_only: false,
             enable_audio: true,
             ice_gather_timeout: Duration::from_secs(5),
             channel_open_timeout: Duration::from_secs(15),
@@ -52,6 +61,7 @@ pub struct TransceiverPeer {
     audio_track: Option<Arc<TrackLocalStaticSample>>,
     dc_open: Arc<Notify>,
     inbound_events: Option<mpsc::Receiver<ServerEvent>>,
+    loopback_only: bool,
 }
 
 impl TransceiverPeer {
@@ -93,8 +103,13 @@ impl TransceiverPeer {
         let mut registry = Registry::new();
         registry = register_default_interceptors(registry, &mut m)?;
 
+        let ice_servers = if config.loopback_only { vec![] } else { config.ice_servers.clone() };
         let mut settings = SettingEngine::default();
-        settings.set_include_loopback_candidate(config.ice_servers.is_empty());
+        settings.set_include_loopback_candidate(ice_servers.is_empty());
+        if config.loopback_only {
+            settings.set_ip_filter(Box::new(|ip: IpAddr| ip.is_loopback()));
+            settings.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+        }
 
         let api = APIBuilder::new()
             .with_media_engine(m)
@@ -103,10 +118,10 @@ impl TransceiverPeer {
             .build();
 
         let rtc_config = RTCConfiguration {
-            ice_servers: if config.ice_servers.is_empty() {
+            ice_servers: if ice_servers.is_empty() {
                 vec![]
             } else {
-                vec![RTCIceServer { urls: config.ice_servers.clone(), ..Default::default() }]
+                vec![RTCIceServer { urls: ice_servers, ..Default::default() }]
             },
             ..Default::default()
         };
@@ -186,7 +201,15 @@ impl TransceiverPeer {
             Box::pin(async {})
         }));
 
-        Ok(Self { pc, dc, video_track, audio_track, dc_open, inbound_events: Some(rx) })
+        Ok(Self {
+            pc,
+            dc,
+            video_track,
+            audio_track,
+            dc_open,
+            inbound_events: Some(rx),
+            loopback_only: config.loopback_only,
+        })
     }
 
     /// Creates a local SDP offer and waits for ICE gathering (up to `gather_timeout`).
@@ -206,6 +229,7 @@ impl TransceiverPeer {
     }
 
     pub async fn apply_answer_sdp(&self, sdp: String) -> Result<(), TransceiverError> {
+        let sdp = if self.loopback_only { loopback_candidates_only(&sdp)? } else { sdp };
         let answer = RTCSessionDescription::answer(sdp)?;
         self.pc.set_remote_description(answer).await?;
         Ok(())
@@ -253,6 +277,26 @@ impl TransceiverPeer {
     }
 }
 
+/// Parses `sdp` and drops every ICE candidate whose address is not a loopback IP, judging each by the
+/// same field ICE reads, so a peer limited to loopback never checks a pair that leaves the host.
+pub fn loopback_candidates_only(sdp: &str) -> Result<String, webrtc::Error> {
+    let mut parsed = SessionDescription::unmarshal(&mut Cursor::new(sdp.as_bytes()))?;
+    let keep = |attribute: &Attribute| {
+        !attribute.is_ice_candidate()
+            || attribute
+                .value
+                .as_deref()
+                .and_then(|value| value.split_whitespace().nth(4))
+                .and_then(|address| address.parse::<IpAddr>().ok())
+                .is_some_and(|ip| ip.is_loopback())
+    };
+    parsed.attributes.retain(keep);
+    for media in &mut parsed.media_descriptions {
+        media.attributes.retain(keep);
+    }
+    Ok(parsed.marshal())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +309,44 @@ mod tests {
         assert!(sdp.contains("m=video"), "{sdp}");
         assert!(sdp.lines().any(|l| l.contains(" 127.0.0.1 ") && l.contains("typ host")), "{sdp}");
         assert!(!sdp.contains("typ srflx"), "{sdp}");
+        peer.close().await.unwrap();
+    }
+
+    #[test]
+    fn keeps_only_loopback_candidates_as_ice_reads_them() {
+        let sdp = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=candidate:1 1 udp 2130706431 192.0.2.10 50000 typ host\r\n\
+a=candidate:2 1 udp 2130706431 127.0.0.1 50001 typ host\r\n\
+a=candidate:  3 1 udp 2130706431   198.51.100.4 50002 typ host  \r\n\
+a=candidate:4 1 udp 2130706431 ::1 50003 typ host\r\n\
+a=candidate:5 1 udp 2130706431 abcd.local 50004 typ host\r\n\
+a=candidate:6 1 udp 1694498815 203.0.113.7 50005 typ srflx raddr 127.0.0.1 rport 50005\r\n\
+a=end-of-candidates\r\n";
+        let filtered = loopback_candidates_only(sdp).unwrap();
+        let kept: Vec<&str> = filtered.lines().filter(|l| l.starts_with("a=candidate")).collect();
+        assert_eq!(
+            kept,
+            [
+                "a=candidate:2 1 udp 2130706431 127.0.0.1 50001 typ host",
+                "a=candidate:4 1 udp 2130706431 ::1 50003 typ host"
+            ]
+        );
+        assert!(filtered.contains("a=end-of-candidates"), "{filtered}");
+    }
+
+    #[tokio::test]
+    async fn loopback_only_offers_only_loopback_candidates() {
+        let config = PeerConfig { loopback_only: true, ..PeerConfig::default() };
+        let peer = TransceiverPeer::create(config).await.unwrap();
+        let sdp = peer.create_offer_sdp(Duration::from_secs(2)).await.unwrap();
+        let candidates: Vec<&str> = sdp.lines().filter(|l| l.starts_with("a=candidate:")).collect();
+        assert!(!candidates.is_empty(), "{sdp}");
+        for candidate in candidates {
+            let address: IpAddr = candidate.split_whitespace().nth(4).unwrap().parse().unwrap();
+            assert!(address.is_loopback(), "{candidate}");
+        }
         peer.close().await.unwrap();
     }
 }
