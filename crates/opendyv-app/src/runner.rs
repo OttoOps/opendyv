@@ -2409,8 +2409,8 @@ impl ReadyBatch {
 enum IngestedBatch {
     Rejected,
     CapacityExceeded,
-    StreamingOnly { cancelled_ids: Vec<String> },
-    Ready { batch: ReadyBatch, cancelled_ids: Vec<String> },
+    StreamingOnly,
+    Ready(ReadyBatch),
 }
 
 async fn ingest_command_batch<S: SessionTransport>(
@@ -2437,7 +2437,6 @@ async fn ingest_command_batch<S: SessionTransport>(
         return IngestedBatch::Rejected;
     }
 
-    let mut cancelled_ids = Vec::new();
     let mut ready_updates = Vec::new();
 
     // Apply Begin/Delta/Cancelled first so Cancelled in the same batch takes effect
@@ -2451,7 +2450,6 @@ async fn ingest_command_batch<S: SessionTransport>(
             ready_updates.push(u);
         } else if let Some(cancelled_id) = stream_tracker.apply_non_ready(&u) {
             pending_events.apply_cancellation(&cancelled_id);
-            cancelled_ids.push(cancelled_id);
         }
     }
 
@@ -2475,12 +2473,15 @@ async fn ingest_command_batch<S: SessionTransport>(
     }
 
     if prepared.is_empty() {
-        IngestedBatch::StreamingOnly { cancelled_ids }
+        IngestedBatch::StreamingOnly
     } else {
-        IngestedBatch::Ready {
-            batch: ReadyBatch { batch_seq, received_at, received_ntp_ms, updates: prepared, suppressed: false },
-            cancelled_ids,
-        }
+        IngestedBatch::Ready(ReadyBatch {
+            batch_seq,
+            received_at,
+            received_ntp_ms,
+            updates: prepared,
+            suppressed: false,
+        })
     }
 }
 
@@ -2578,128 +2579,247 @@ enum ConfirmDecision {
     Approved,
     Denied { reason: &'static str },
     Cancelled { safety_blocked: bool },
-    ExitSession { terminal_batch: Option<ReadyBatch>, fatal_error: Option<anyhow::Error> },
+    Exit,
 }
 
 fn bypasses_batch_suppression(kind: &CommandKind) -> bool {
     matches!(kind, CommandKind::Stop | CommandKind::Hangup | CommandKind::CancelConfirmation | CommandKind::Release)
 }
 
-enum DrainOutcome {
-    Continue { safety_blocked: bool },
-    Exit { terminal_batch: Option<ReadyBatch>, fatal_error: Option<anyhow::Error> },
+enum SessionExit {
+    Local,
+    Closed,
+    Fatal(anyhow::Error),
+    Terminal(ReadyBatch),
 }
 
 const MAX_DRAIN_EVENTS: usize = MAX_PENDING_EVENTS * 8;
 
-/// Non-blockingly drains any inbound transport events that are already ready in `session`'s
-/// queue so safety outcomes, cancellations, terminal closures, and simultaneously ready
-/// continuation batches are observed before dispatching the next command or finalizing a
-/// confirmation decision. Fails closed if the receive queue does not drain within budget.
-async fn drain_ready_transport_events<S: SessionTransport>(
-    session: &mut S,
-    config: &EventLoopConfig,
-    audio: &mut SessionAudio,
-    batch_seq_tracker: &mut BatchSeqTracker,
-    stream_tracker: &mut CommandStreamTracker,
-    pending_events: &mut PendingEvents,
-) -> DrainOutcome {
-    let mut safety_blocked = false;
-    let mut drained_empty = false;
-    for _ in 0..MAX_DRAIN_EVENTS {
-        let maybe_ev = tokio::select! {
-            biased;
-            ev = config.next_event(session) => Some(ev),
-            _ = std::future::ready(()) => None,
-        };
-        let Some(ev) = maybe_ev else {
-            drained_empty = true;
-            break;
-        };
-        match ev {
-            None => {
-                println!("Session stream closed.");
-                audio.signal_stop();
-                return DrainOutcome::Exit { terminal_batch: None, fatal_error: None };
-            }
-            Some(ServerEvent::SessionClosed { reason, message }) => {
-                println!("[closed {:?}] {:?}", reason, config.redactor.redact_opt(message.as_deref()));
-                audio.signal_stop();
-                return DrainOutcome::Exit { terminal_batch: None, fatal_error: None };
-            }
-            Some(ServerEvent::Error { code, message }) => {
-                let err = format_server_error(code.as_deref(), message.as_deref(), &config.redactor);
-                eprintln!(
-                    "[error {:?}] {:?}",
-                    config.redactor.redact_opt(code.as_deref()),
-                    config.redactor.redact_opt(message.as_deref())
+struct BusySession<'a, S, F> {
+    session: &'a mut S,
+    config: &'a EventLoopConfig,
+    audio: &'a mut SessionAudio,
+    batch_seq: &'a mut BatchSeqTracker,
+    stream: &'a mut CommandStreamTracker,
+    pending: &'a mut PendingEvents,
+    closed: &'a mut watch::Receiver<bool>,
+    stdin: &'a mut mpsc::Receiver<StdinLine>,
+    stdin_open: &'a mut bool,
+    deferred: &'a mut VecDeque<StdinLine>,
+    shutdown: Pin<&'a mut F>,
+    discard_stdin: bool,
+    exit: Option<SessionExit>,
+    safety_blocked: bool,
+}
+
+impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
+    async fn receive(&mut self, event: Option<ServerEvent>) {
+        match event {
+            None => self.exit = Some(SessionExit::Closed),
+            Some(ev @ (ServerEvent::SessionClosed { .. } | ServerEvent::Error { .. })) => {
+                self.exit = Some(
+                    emit_disconnect_diagnostic(&self.config.redactor, ev)
+                        .map_or(SessionExit::Closed, SessionExit::Fatal),
                 );
-                warn!(event = "server_error", "Received fatal server error; tearing down session");
-                audio.signal_stop();
-                return DrainOutcome::Exit { terminal_batch: None, fatal_error: Some(err) };
             }
             Some(ServerEvent::ComputerSafetyFinished { outcome, explanation, .. }) => {
-                println!("[safety] {:?}: {:?}", outcome, config.redactor.redact_opt(explanation.as_deref()));
-                if outcome != SafetyOutcome::Allowed {
-                    safety_blocked = true;
-                }
+                println!("[safety] {:?}: {:?}", outcome, self.config.redactor.redact_opt(explanation.as_deref()));
+                self.safety_blocked |= outcome != SafetyOutcome::Allowed;
             }
             Some(ServerEvent::ComputerCommands { batch_seq, updates }) => {
-                match ingest_command_batch(
-                    session,
-                    batch_seq_tracker,
-                    stream_tracker,
-                    pending_events,
-                    batch_seq,
-                    updates,
-                )
-                .await
+                match ingest_command_batch(self.session, self.batch_seq, self.stream, self.pending, batch_seq, updates)
+                    .await
                 {
-                    IngestedBatch::Rejected | IngestedBatch::StreamingOnly { .. } => {}
+                    IngestedBatch::Rejected | IngestedBatch::StreamingOnly => {}
                     IngestedBatch::CapacityExceeded => {
-                        audio.signal_stop();
-                        return DrainOutcome::Exit {
-                            terminal_batch: None,
-                            fatal_error: Some(anyhow!("cancellation tracker capacity exceeded")),
-                        };
+                        self.exit = Some(SessionExit::Fatal(anyhow!("cancellation tracker capacity exceeded")));
                     }
-                    IngestedBatch::Ready { batch, .. } => {
-                        if batch.first_terminal_index(stream_tracker).is_some() {
-                            audio.signal_stop();
-                            return DrainOutcome::Exit { terminal_batch: Some(batch), fatal_error: None };
-                        }
-                        if !pending_events.push_ready_batch(batch) {
-                            warn!("Deferred command queue overflowed while draining transport; tearing down session");
-                            audio.signal_stop();
-                            return DrainOutcome::Exit {
-                                terminal_batch: None,
-                                fatal_error: Some(anyhow!("deferred command queue overflowed")),
-                            };
+                    IngestedBatch::Ready(batch) => {
+                        if batch.first_terminal_index(self.stream).is_some() {
+                            self.exit = Some(SessionExit::Terminal(batch));
+                        } else if !self.pending.push_ready_batch(batch) {
+                            self.exit = Some(SessionExit::Fatal(anyhow!("deferred command queue overflowed")));
                         }
                     }
                 }
             }
-            Some(ServerEvent::AudioClear {}) => {
-                audio.notify_clear(session.audio_clear_epoch());
-                debug!("Cleared audio playback buffer on server audio_clear");
-            }
+            Some(ServerEvent::AudioClear {}) => self.audio.notify_clear(self.session.audio_clear_epoch()),
             Some(other) => {
-                pending_events.push_event(other);
+                self.pending.push_event(other);
             }
         }
+        if self.exit.is_some() {
+            self.audio.signal_stop();
+        }
     }
-    if !drained_empty {
-        warn!(
-            limit = MAX_DRAIN_EVENTS,
-            "Inbound transport drain budget exhausted under sustained traffic; tearing down session"
-        );
-        audio.signal_stop();
-        return DrainOutcome::Exit {
-            terminal_batch: None,
-            fatal_error: Some(anyhow!("inbound transport event flood exceeded drain budget")),
+
+    fn can_read_stdin(&self) -> bool {
+        *self.stdin_open && (self.config.observe.is_none() || self.deferred.len() < MAX_PENDING_STDIN)
+    }
+
+    async fn line(&mut self, line: Option<StdinLine>) {
+        match line {
+            None => *self.stdin_open = false,
+            Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => self.exit = Some(SessionExit::Local),
+            Some(line) if line.text.trim() == "/audio-clear" => {
+                if let Err(err) = self.session.clear_audio().await {
+                    warn!("Failed to send audio_clear during command execution: {err}");
+                }
+                self.audio.notify_clear(self.session.audio_clear_epoch());
+            }
+            Some(_) if self.discard_stdin => {}
+            Some(line) if self.deferred.len() < MAX_PENDING_STDIN => self.deferred.push_back(line),
+            Some(_) => warn!("Dropping deferred stdin line while command batch is busy"),
+        }
+    }
+
+    async fn drain(&mut self) {
+        for _ in 0..MAX_DRAIN_EVENTS {
+            if self.exit.is_some() && !matches!(self.exit, Some(SessionExit::Local)) {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut self.shutdown, if self.exit.is_none() => self.exit = Some(SessionExit::Local),
+                _ = wait_for_closed(self.closed) => self.exit = Some(SessionExit::Closed),
+                event = tokio::task::unconstrained(self.config.next_event(self.session)) => self.receive(event).await,
+                line = tokio::task::unconstrained(self.stdin.recv()), if self.can_read_stdin() && self.exit.is_none() => self.line(line).await,
+                _ = std::future::ready(()) => return,
+            }
+        }
+        if self.exit.is_none() {
+            self.exit = Some(SessionExit::Fatal(anyhow!("inbound transport event flood exceeded drain budget")));
+        }
+    }
+
+    fn revoked(&self, approved: &[String]) -> bool {
+        approved.iter().any(|id| self.stream.is_cancelled(id))
+            || self.pending.has_control_cancelling_confirm(self.stream)
+    }
+
+    async fn drive<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+        active: Option<(&str, Option<&[String]>)>,
+    ) -> Option<T> {
+        tokio::pin!(work);
+        while self.exit.is_none() {
+            tokio::select! {
+                biased;
+                _ = &mut self.shutdown => self.exit = Some(SessionExit::Local),
+                _ = wait_for_closed(self.closed) => self.exit = Some(SessionExit::Closed),
+                result = &mut work => return Some(result),
+                event = self.config.next_event(self.session) => self.receive(event).await,
+                line = self.stdin.recv(), if self.can_read_stdin() => self.line(line).await,
+                frame = self.audio.next_activity(), if self.audio.has_activity() => {
+                    if let Some(frame) = frame {
+                        self.audio.start_write(self.session, frame);
+                    }
+                }
+            }
+            if let Some((id, approved)) = active
+                && (self.safety_blocked
+                    || self.stream.is_cancelled(id)
+                    || approved.is_some_and(|ids| self.revoked(ids)))
+            {
+                return None;
+            }
+        }
+        self.audio.signal_stop();
+        None
+    }
+
+    async fn cleanup<T>(&mut self, work: impl Future<Output = T>) -> T {
+        tokio::pin!(work);
+        let result = match self.drive(&mut work, None).await {
+            Some(result) => result,
+            None => work.await,
         };
+        self.drain().await;
+        result
     }
-    DrainOutcome::Continue { safety_blocked }
+
+    async fn execute(
+        &mut self,
+        executor: &impl CommandRunner,
+        id: &str,
+        cmd: &CommandBody,
+        approved: Option<&[String]>,
+    ) -> (Option<CommandExecutionResult>, bool) {
+        let (cancel, signal) = watch::channel(false);
+        let work = executor.execute_cancellable(id, cmd, Some(&signal));
+        tokio::pin!(work);
+        if let Some(result) = self.drive(&mut work, Some((id, approved))).await {
+            self.drain().await;
+            let interrupted =
+                self.safety_blocked || self.stream.is_cancelled(id) || approved.is_some_and(|ids| self.revoked(ids));
+            if !result.ok || interrupted {
+                self.cleanup(executor.cancel_owned_input()).await;
+                self.release(executor).await;
+            }
+            return (Some(result), self.stream.is_cancelled(id));
+        }
+
+        cancel.send_replace(true);
+        let release = self.exit.is_none();
+        let settlement = async {
+            let cleanup = async {
+                if release {
+                    executor.cancel_owned_input().await;
+                    if let Err(err) = executor.release_all().await {
+                        warn!("Failed to release held inputs after command cancellation: {err}");
+                    }
+                }
+            };
+            tokio::pin!(cleanup);
+            tokio::select! {
+                biased;
+                result = &mut work => {
+                    cleanup.await;
+                    Some(result)
+                }
+                _ = &mut cleanup => tokio::time::timeout(Duration::from_millis(250), &mut work).await.ok(),
+            }
+        };
+        let settled = self.cleanup(settlement).await;
+        let result = match settled {
+            Some(result)
+                if result.ok
+                    || !matches!(
+                        result.error.as_deref(),
+                        Some(
+                            "cancelled"
+                                | "command cancelled"
+                                | "input execution error: input command cancelled"
+                                | "input execution error: pf command cancelled"
+                                | "input execution error: pf script cancelled"
+                        )
+                    ) =>
+            {
+                Some(result)
+            }
+            _ if self.exit.is_some() => None,
+            _ => Some(CommandExecutionResult {
+                command_id: id.to_owned(),
+                ok: false,
+                error: Some(
+                    if self.safety_blocked { "command cancelled by safety outcome" } else { "command cancelled" }
+                        .into(),
+                ),
+                output: None,
+                timing: None,
+            }),
+        };
+        (result, true)
+    }
+
+    async fn release(&mut self, executor: &impl CommandRunner) -> bool {
+        if let Err(err) = self.cleanup(executor.release_all()).await {
+            warn!("Failed to release held inputs: {err}");
+            return false;
+        }
+        true
+    }
 }
 
 fn new_confirm_challenge() -> String {
@@ -2871,14 +2991,6 @@ fn remaining_batch_cancels_confirm(remaining: &[ReadyUpdate], tracker: &CommandS
     })
 }
 
-fn confirm_cancelled_in_tracker(
-    command_id: &str,
-    approved_confirm_ids: &[String],
-    stream_tracker: &CommandStreamTracker,
-) -> bool {
-    stream_tracker.is_cancelled(command_id) || approved_confirm_ids.iter().any(|cid| stream_tracker.is_cancelled(cid))
-}
-
 enum MediaItem {
     Video(Option<EncodedVideoFrame>),
     Audio(Option<EncodedAudioFrame>),
@@ -2929,319 +3041,103 @@ async fn next_media_item(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn wait_for_confirmation<S, F>(
-    session: &mut S,
+    busy: &mut BusySession<'_, S, F>,
     command_id: &str,
     approved_confirm_ids: &[String],
     cmd: &CommandBody,
     remaining_in_batch: &[ReadyUpdate],
-    next_confirm_seq: &mut u64,
-    config: &EventLoopConfig,
-    audio: &mut SessionAudio,
-    transport_closed: &mut watch::Receiver<bool>,
-    batch_seq_tracker: &mut BatchSeqTracker,
-    stream_tracker: &mut CommandStreamTracker,
-    pending_events: &mut PendingEvents,
     frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
     video_open: &mut bool,
-    stdin_rx: &mut mpsc::Receiver<StdinLine>,
-    stdin_open: &mut bool,
-    mut shutdown: Pin<&mut F>,
 ) -> ConfirmDecision
 where
     S: SessionTransport,
     F: Future<Output = ()>,
 {
-    // Drain any transport events that arrived during pre-prompt input release or right
-    // before entering --dry-run approval so safety denials, terminal controls, and stream
-    // cancellations (for this confirm or an earlier approved confirm) take effect first.
-    match drain_ready_transport_events(session, config, audio, batch_seq_tracker, stream_tracker, pending_events).await
-    {
-        DrainOutcome::Exit { terminal_batch, fatal_error } => {
-            return ConfirmDecision::ExitSession { terminal_batch, fatal_error };
+    let config = busy.config;
+    let mut challenge = None;
+    let mut prefer_audio = false;
+    let mut approved = false;
+    busy.drain().await;
+    loop {
+        if busy.exit.is_some() {
+            return ConfirmDecision::Exit;
         }
-        DrainOutcome::Continue { safety_blocked: true } => {
-            info!("Cancelling confirmation prompt because a non-allowed safety outcome arrived");
+        if busy.safety_blocked || busy.pending.has_safety_denial() {
             return ConfirmDecision::Cancelled { safety_blocked: true };
         }
-        DrainOutcome::Continue { safety_blocked: false } => {}
-    }
-
-    // If a safety denial, stream cancellation/revocation, or control command cancelling
-    // this confirmation is already in memory (later in the same batch or in PendingEvents),
-    // honor it without blocking or committing a --dry-run approval.
-    if pending_events.has_safety_denial() {
-        info!("Cancelling confirmation prompt because a non-allowed safety outcome is already queued");
-        return ConfirmDecision::Cancelled { safety_blocked: true };
-    }
-    if confirm_cancelled_in_tracker(command_id, approved_confirm_ids, stream_tracker)
-        || remaining_batch_cancels_confirm(remaining_in_batch, stream_tracker)
-        || pending_events.has_control_cancelling_confirm(stream_tracker)
-    {
-        info!("Cancelling confirmation prompt because a cancellation or stop control is already active");
-        return ConfirmDecision::Cancelled { safety_blocked: false };
-    }
-
-    if config.dry_run {
-        config.emit(SessionEvent::Log("Confirmation simulated (dry run)".into()));
-        info!("[dry-run] skipping interactive confirmation");
-        return ConfirmDecision::Approved;
-    }
-    if !config.interactive_stdin {
-        config.emit(SessionEvent::Log("Confirmation denied (no interactive terminal)".into()));
-        warn!("Denying confirmation request in non-interactive mode");
-        return ConfirmDecision::Denied { reason: "confirmation denied: non-interactive stdin" };
-    }
-    if !*stdin_open {
-        warn!("Denying confirmation request: stdin closed");
-        return ConfirmDecision::Denied { reason: "confirmation denied: stdin closed" };
-    }
-    if pending_events.has_terminal_session_event() {
-        info!("Skipping interactive confirmation prompt because a terminal session event is already queued");
-        return ConfirmDecision::Cancelled { safety_blocked: false };
-    }
-
-    // Drain any buffered stdin lines typed before this prompt is shown so pre-existing
-    // input can never approve a confirmation the user has not seen yet.
-    loop {
-        match stdin_rx.try_recv() {
-            Ok(line) => {
-                let trimmed = line.text.trim();
-                if trimmed == "/quit" || trimmed == "/exit" {
-                    info!("Exiting Skydive session on queued {trimmed} before confirmation prompt");
-                    return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
-                }
-                if trimmed == "/audio-clear" {
-                    if let Err(err) = session.clear_audio().await {
-                        warn!("Failed to send audio_clear before confirmation prompt: {err}");
-                    }
-                    audio.notify_clear(session.audio_clear_epoch());
-                    continue;
-                }
-                debug!("Discarded buffered stdin line collected before confirmation prompt");
-            }
-            Err(mpsc::error::TryRecvError::Empty) => break,
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                *stdin_open = false;
-                warn!("Denying confirmation request: stdin closed");
-                return ConfirmDecision::Denied { reason: "confirmation denied: stdin closed" };
-            }
+        if busy.stream.is_cancelled(command_id)
+            || busy.revoked(approved_confirm_ids)
+            || remaining_batch_cancels_confirm(remaining_in_batch, busy.stream)
+            || busy.pending.has_terminal_session_event()
+        {
+            return ConfirmDecision::Cancelled { safety_blocked: false };
         }
-    }
-
-    *next_confirm_seq = next_confirm_seq.saturating_add(1);
-    let confirm_seq = *next_confirm_seq;
-    let challenge = new_confirm_challenge();
-    let prompt = sanitize_terminal_text(&config.redactor.redact(confirm_prompt_text(cmd)));
-    print!("[confirm #{challenge}] \"{prompt}\" -> reply [y {challenge} / n]: ");
-    let _ = std::io::stdout().flush();
-    let prompted_at = Instant::now();
-    #[cfg(test)]
-    if let Some(observer) = &config.confirm_observer {
-        let _ = observer.send(challenge.clone());
-    }
-
-    let mut prefer_audio = false;
-    loop {
-        if !*stdin_open {
-            warn!(confirm_seq, "Denying confirmation request: stdin closed");
+        if approved {
+            return ConfirmDecision::Approved;
+        }
+        if config.dry_run {
+            config.emit(SessionEvent::Log("Confirmation simulated (dry run)".into()));
+            return ConfirmDecision::Approved;
+        }
+        if !config.interactive_stdin {
+            config.emit(SessionEvent::Log("Confirmation denied (no interactive terminal)".into()));
+            return ConfirmDecision::Denied { reason: "confirmation denied: non-interactive stdin" };
+        }
+        if !*busy.stdin_open {
             return ConfirmDecision::Denied { reason: "confirmation denied: stdin closed" };
         }
+        let (code, prompted_at) = challenge.get_or_insert_with(|| {
+            let code = new_confirm_challenge();
+            let prompt = sanitize_terminal_text(&config.redactor.redact(confirm_prompt_text(cmd)));
+            print!("[confirm #{code}] \"{prompt}\" -> reply [y {code} / n]: ");
+            let _ = std::io::stdout().flush();
+            let prompted_at = Instant::now();
+            #[cfg(test)]
+            if let Some(observer) = &config.confirm_observer {
+                let _ = observer.send(code.clone());
+            }
+            (code, prompted_at)
+        });
         tokio::select! {
             biased;
-            _ = &mut shutdown => {
-                info!("Shutting down Skydive session during confirmation prompt");
-                return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
-            }
-            _ = wait_for_closed(transport_closed) => {
-                println!("Session transport closed.");
-                return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
-            }
-            maybe_line = stdin_rx.recv(), if *stdin_open => {
-                match maybe_line {
-                    Some(line) => {
-                        let trimmed = line.text.trim();
-                        if trimmed == "/quit" || trimmed == "/exit" {
-                            info!("Exiting Skydive session on {trimmed} during confirmation prompt");
-                            return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
-                        }
-                        if trimmed == "/audio-clear" {
-                            if let Err(err) = session.clear_audio().await {
-                                warn!("Failed to send audio_clear during confirmation prompt: {err}");
-                            }
-                            audio.notify_clear(session.audio_clear_epoch());
-                            continue;
-                        }
-                        if line.received_at < prompted_at {
-                            debug!(confirm_seq, "Ignored stale stdin line captured before confirmation prompt");
-                            continue;
-                        }
-                        match parse_confirm_answer(trimmed, &challenge) {
-                            Some(true) => {
-                                // Drain any already-ready transport events before committing approval
-                                // so a simultaneously ready server cancellation, safety block, Stop,
-                                // or SessionClosed always wins over stdin approval.
-                                match drain_ready_transport_events(
-                                    session,
-                                    config,
-                                    audio,
-                                    batch_seq_tracker,
-                                    stream_tracker,
-                                    pending_events,
-                                )
-                                .await
-                                {
-                                    DrainOutcome::Exit { terminal_batch, fatal_error } => {
-                                        return ConfirmDecision::ExitSession { terminal_batch, fatal_error };
-                                    }
-                                    DrainOutcome::Continue { safety_blocked: true } => {
-                                        info!(confirm_seq, "Safety outcome cancelled confirmation before approval");
-                                        return ConfirmDecision::Cancelled { safety_blocked: true };
-                                    }
-                                    DrainOutcome::Continue { safety_blocked: false } => {
-                                        if pending_events.has_safety_denial() {
-                                            info!(
-                                                confirm_seq,
-                                                "Queued safety denial cancelled confirmation before approval"
-                                            );
-                                            return ConfirmDecision::Cancelled { safety_blocked: true };
-                                        }
-                                        if pending_events.has_terminal_session_event() {
-                                            return ConfirmDecision::ExitSession {
-                                                terminal_batch: None,
-                                                fatal_error: None,
-                                            };
-                                        }
-                                        if confirm_cancelled_in_tracker(
-                                            command_id,
-                                            approved_confirm_ids,
-                                            stream_tracker,
-                                        ) || pending_events.has_control_cancelling_confirm(stream_tracker)
-                                        {
-                                            info!(confirm_seq, "Server cancellation arrived before approval committed");
-                                            return ConfirmDecision::Cancelled { safety_blocked: false };
-                                        }
-                                        return ConfirmDecision::Approved;
-                                    }
-                                }
-                            }
-                            Some(false) => {
-                                return ConfirmDecision::Denied { reason: "confirmation denied by user" };
-                            }
-                            None => {
-                                print!("Reply 'y {challenge}' (approve), 'n' (deny), or '/quit' to exit: ");
-                                let _ = std::io::stdout().flush();
-                            }
-                        }
+            _ = &mut busy.shutdown => busy.exit = Some(SessionExit::Local),
+            _ = wait_for_closed(busy.closed) => busy.exit = Some(SessionExit::Closed),
+            maybe_line = busy.stdin.recv() => match maybe_line {
+                Some(line) if !matches!(line.text.trim(), "/quit" | "/exit" | "/audio-clear") => {
+                    if line.received_at < *prompted_at {
+                        continue;
                     }
-                    None => {
-                        *stdin_open = false;
-                        warn!(confirm_seq, "Denying confirmation request: stdin closed");
-                        return ConfirmDecision::Denied { reason: "confirmation denied: stdin closed" };
+                    match parse_confirm_answer(&line.text, code) {
+                        Some(true) => {
+                            approved = true;
+                            busy.drain().await;
+                        }
+                        Some(false) => return ConfirmDecision::Denied { reason: "confirmation denied by user" },
+                        None => {
+                            print!("Reply 'y {code}' (approve), 'n' (deny), or '/quit' to exit: ");
+                            let _ = std::io::stdout().flush();
+                        }
                     }
                 }
-            }
-            next_ev = config.next_event(session) => {
-                match next_ev {
-                    None => {
-                        println!("Session stream closed.");
-                        return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
-                    }
-                    Some(ServerEvent::SessionClosed { reason, message }) => {
-                        println!("[closed {:?}] {:?}", reason, config.redactor.redact_opt(message.as_deref()));
-                        return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
-                    }
-                    Some(ServerEvent::Error { code, message }) => {
-                        let err = format_server_error(code.as_deref(), message.as_deref(), &config.redactor);
-                        eprintln!("[error {:?}] {:?}", config.redactor.redact_opt(code.as_deref()), config.redactor.redact_opt(message.as_deref()));
-                        warn!(event = "server_error", "Received fatal server error during confirmation; tearing down session");
-                        return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: Some(err) };
-                    }
-                    Some(ServerEvent::ComputerSafetyFinished { outcome, explanation, .. }) => {
-                        println!("[safety] {:?}: {:?}", outcome, config.redactor.redact_opt(explanation.as_deref()));
-                        if outcome != SafetyOutcome::Allowed {
-                            warn!(confirm_seq, outcome = ?outcome, "Cancelling confirmation due to non-allowed safety outcome");
-                            return ConfirmDecision::Cancelled { safety_blocked: true };
-                        }
-                    }
-                    Some(ServerEvent::ComputerCommands { batch_seq, updates }) => {
-                        match ingest_command_batch(
-                            session,
-                            batch_seq_tracker,
-                            stream_tracker,
-                            pending_events,
-                            batch_seq,
-                            updates,
-                        )
-                        .await
-                        {
-                            IngestedBatch::Rejected => {}
-                            IngestedBatch::CapacityExceeded => {
-                                return ConfirmDecision::ExitSession {
-                                    terminal_batch: None,
-                                    fatal_error: Some(anyhow!("cancellation tracker capacity exceeded")),
-                                };
-                            }
-                            IngestedBatch::StreamingOnly { .. } => {
-                                if confirm_cancelled_in_tracker(command_id, approved_confirm_ids, stream_tracker) {
-                                    info!(confirm_seq, "Pending confirmation cancelled by stream update");
-                                    return ConfirmDecision::Cancelled { safety_blocked: false };
-                                }
-                            }
-                            IngestedBatch::Ready { batch, .. } => {
-                                if batch.first_terminal_index(stream_tracker).is_some() {
-                                    audio.signal_stop();
-                                    info!("Exiting Skydive session on Stop/Hangup during confirmation prompt");
-                                    return ConfirmDecision::ExitSession {
-                                        terminal_batch: Some(batch),
-                                        fatal_error: None,
-                                    };
-                                }
-                                let cancels_confirm = batch.has_cancel_confirmation(stream_tracker)
-                                    || confirm_cancelled_in_tracker(command_id, approved_confirm_ids, stream_tracker);
-                                if !pending_events.push_ready_batch(batch) {
-                                    warn!("Deferred command queue overflowed during confirmation; tearing down session");
-                                    return ConfirmDecision::ExitSession {
-                                        terminal_batch: None,
-                                        fatal_error: Some(anyhow!("deferred command queue overflowed")),
-                                    };
-                                }
-                                if cancels_confirm {
-                                    info!(confirm_seq, "Pending confirmation cancelled by server");
-                                    return ConfirmDecision::Cancelled { safety_blocked: false };
-                                }
-                            }
-                        }
-                    }
-                    Some(ServerEvent::AudioClear {}) => {
-                        audio.notify_clear(session.audio_clear_epoch());
-                        debug!("Cleared audio playback buffer on server audio_clear during confirmation");
-                    }
-                    Some(other_ev) => {
-                        pending_events.push_event(other_ev);
-                    }
-                }
-            }
-            media = next_media_item(frame_rx, *video_open, audio, &mut prefer_audio), if *video_open || audio.has_activity() => {
+                other => busy.line(other).await,
+            },
+            event = config.next_event(busy.session) => busy.receive(event).await,
+            media = next_media_item(frame_rx, *video_open, busy.audio, &mut prefer_audio), if *video_open || busy.audio.has_activity() => {
                 match media {
                     MediaItem::Video(Some(frame)) => {
-                        if let Err(err) = session.push_video_frame(frame).await {
+                        if let Err(err) = busy.session.push_video_frame(frame).await {
                             warn!("Failed to push H.264 frame: {err}");
                         }
                     }
-                    MediaItem::Video(None) => {
-                        *video_open = false;
-                    }
-                    MediaItem::Audio(Some(frame)) => audio.start_write(session, frame),
+                    MediaItem::Video(None) => *video_open = false,
+                    MediaItem::Audio(Some(frame)) => busy.audio.start_write(busy.session, frame),
                     MediaItem::Audio(None) => {}
                 }
             }
         }
     }
 }
-
-const TEARDOWN_DRAIN_MAX_WAIT: Duration = Duration::from_millis(75);
 
 fn emit_disconnect_diagnostic(redactor: &TokenRedactor, event: ServerEvent) -> Option<anyhow::Error> {
     match event {
@@ -3269,27 +3165,18 @@ fn emit_disconnect_diagnostic(redactor: &TokenRedactor, event: ServerEvent) -> O
 fn drain_teardown_diagnostics<S: SessionTransport>(
     session: &mut S,
     redactor: &TokenRedactor,
-    pending_events: Option<&mut PendingEvents>,
+    pending_events: &mut PendingEvents,
 ) -> Option<anyhow::Error> {
-    let deadline = Instant::now() + TEARDOWN_DRAIN_MAX_WAIT;
     let mut fatal_err: Option<anyhow::Error> = None;
-    if let Some(pending) = pending_events {
-        while Instant::now() < deadline {
-            let Some(item) = pending.pop_front() else {
-                break;
-            };
-            if let QueuedEvent::Other(ev) = item
-                && let Some(err) = emit_disconnect_diagnostic(redactor, ev)
-                && fatal_err.is_none()
-            {
-                fatal_err = Some(err);
-            }
+    while let Some(item) = pending_events.pop_front() {
+        if let QueuedEvent::Other(ev) = item
+            && let Some(err) = emit_disconnect_diagnostic(redactor, ev)
+            && fatal_err.is_none()
+        {
+            fatal_err = Some(err);
         }
     }
-    while Instant::now() < deadline {
-        let Some(ev) = session.try_next_disconnect_diagnostic() else {
-            break;
-        };
+    while let Some(ev) = session.try_next_disconnect_diagnostic() {
         if let Some(err) = emit_disconnect_diagnostic(redactor, ev)
             && fatal_err.is_none()
         {
@@ -3308,7 +3195,7 @@ async fn teardown_session<S, E>(
     stdin_rx: &mut mpsc::Receiver<StdinLine>,
     stdin_handle: Option<StdinHandle>,
     config: &EventLoopConfig,
-    pending_events: Option<&mut PendingEvents>,
+    pending_events: &mut PendingEvents,
 ) -> Option<anyhow::Error>
 where
     S: SessionTransport,
@@ -3477,12 +3364,11 @@ where
     let mut pending_stdin: VecDeque<StdinLine> = VecDeque::new();
     let mut batch_seq_tracker = BatchSeqTracker::default();
     let mut stream_tracker = CommandStreamTracker::default();
-    let mut next_confirm_seq: u64 = 0;
     let mut next_command_seq: u64 = 0;
     let mut stdin_open = true;
     let mut video_open = true;
     let mut prefer_audio = false;
-    let started = {
+    let mut started = {
         let startup = async {
             if capture.is_none() && initial_prompt.is_none() {
                 emit_startup_timing(session, &mut config).await;
@@ -3499,53 +3385,7 @@ where
                 emit_startup_timing(session, &mut config).await;
                 Ok(true)
             };
-            if !drive_startup_step(session, &mut audio, stdin_rx, &mut pending_stdin, prepare).await? {
-                return Ok(false);
-            }
-            if let Some(prompt) = initial_prompt {
-                if capture.is_some() {
-                    match drain_ready_transport_events(
-                        session,
-                        &config,
-                        &mut audio,
-                        &mut batch_seq_tracker,
-                        &mut stream_tracker,
-                        &mut pending_events,
-                    )
-                    .await
-                    {
-                        DrainOutcome::Continue { safety_blocked } => {
-                            if safety_blocked {
-                                pending_events.suppress_queued_commands();
-                            }
-                        }
-                        DrainOutcome::Exit { terminal_batch, fatal_error } => {
-                            if let Some(batch) = terminal_batch {
-                                acknowledge_terminal_batch(
-                                    session,
-                                    executor,
-                                    &mut stream_tracker,
-                                    &mut next_command_seq,
-                                    &config,
-                                    batch,
-                                )
-                                .await;
-                            }
-                            return fatal_error.map_or(Ok(false), Err);
-                        }
-                    }
-                }
-                let submit = async {
-                    if config.observe.is_none() {
-                        println!("> {}", config.redactor.redact(&prompt));
-                    }
-                    session.send_text(prompt).await?;
-                    config.emit(SessionEvent::Log("Prompt sent".into()));
-                    Ok(true)
-                };
-                return drive_startup_step(session, &mut audio, stdin_rx, &mut pending_stdin, submit).await;
-            }
-            Ok(true)
+            drive_startup_step(session, &mut audio, stdin_rx, &mut pending_stdin, prepare).await
         };
         tokio::select! {
             biased;
@@ -3555,65 +3395,94 @@ where
         }
     };
 
-    if !matches!(started, Ok(true)) {
-        let error = teardown_session(
-            session,
-            executor,
-            capture,
-            audio,
-            stdin_rx,
-            stdin_handle,
-            &config,
-            Some(&mut pending_events),
-        )
-        .await;
-        return started.and(error.map_or(Ok(()), Err));
+    let mut busy = BusySession {
+        session,
+        config: &config,
+        audio: &mut audio,
+        batch_seq: &mut batch_seq_tracker,
+        stream: &mut stream_tracker,
+        pending: &mut pending_events,
+        closed: &mut transport_closed,
+        stdin: stdin_rx,
+        stdin_open: &mut stdin_open,
+        deferred: &mut pending_stdin,
+        shutdown: shutdown.as_mut(),
+        discard_stdin: false,
+        exit: None,
+        safety_blocked: false,
+    };
+    if matches!(started, Ok(true))
+        && let Some(prompt) = initial_prompt
+    {
+        if capture.is_some() {
+            busy.drain().await;
+            if std::mem::take(&mut busy.safety_blocked) {
+                busy.pending.suppress_queued_commands();
+            }
+        }
+        if busy.exit.is_none() {
+            let submit = async {
+                if config.observe.is_none() {
+                    println!("> {}", config.redactor.redact(&prompt));
+                }
+                busy.session.send_text(prompt).await?;
+                config.emit(SessionEvent::Log("Prompt sent".into()));
+                Ok(true)
+            };
+            started = tokio::select! {
+                biased;
+                _ = &mut busy.shutdown => Ok(false),
+                _ = wait_for_closed(busy.closed) => Ok(false),
+                result = drive_startup_step(busy.session, busy.audio, busy.stdin, busy.deferred, submit) => result,
+            };
+        }
     }
-
-    config.emit(SessionEvent::Connected);
-    let mut exit_result: Result<()> = Ok(());
-    loop {
+    if matches!(started, Ok(true)) && busy.exit.is_none() {
+        config.emit(SessionEvent::Connected);
+    }
+    while matches!(started, Ok(true)) && busy.exit.is_none() {
         if capture.as_ref().is_some_and(|worker| worker.finished.has_changed().is_err()) {
             break;
         }
-        if *transport_closed.borrow() {
+        if *busy.closed.borrow() {
             println!("Session transport closed.");
             break;
         }
-        if let Some(line) = pending_stdin.pop_front() {
+        if let Some(line) = busy.deferred.pop_front() {
             if tokio::select! {
                 biased;
-                _ = &mut shutdown => true,
-                quit = handle_stdin_line(session, overlay, audio.playback(), line, &config) => quit,
+                _ = &mut busy.shutdown => true,
+                quit = handle_stdin_line(busy.session, overlay, busy.audio.playback(), line, &config) => quit,
             } {
+                busy.exit = Some(SessionExit::Local);
                 break;
             }
             continue;
         }
 
-        let queued = if let Some(ev) = pending_events.pop_front() {
+        let queued = if let Some(ev) = busy.pending.pop_front() {
             ev
         } else {
             tokio::select! {
                 biased;
-                _ = &mut shutdown => {
-                    info!("Shutting down Skydive session");
+                _ = &mut busy.shutdown => {
+                    busy.exit = Some(SessionExit::Local);
                     break;
                 }
-                _ = wait_for_closed(&mut transport_closed) => {
+                _ = wait_for_closed(busy.closed) => {
                     println!("Session transport closed.");
                     break;
                 }
-                maybe_line = stdin_rx.recv(), if stdin_open => {
+                maybe_line = busy.stdin.recv(), if *busy.stdin_open => {
                     match maybe_line {
-                        Some(line) => pending_stdin.push_back(line),
+                        Some(line) => busy.deferred.push_back(line),
                         None => {
-                            stdin_open = false;
+                            *busy.stdin_open = false;
                         }
                     }
                     continue;
                 }
-                ev = config.next_event(session) => {
+                ev = config.next_event(busy.session) => {
                     let Some(event) = ev else {
                         println!("Session stream closed.");
                         break;
@@ -3621,37 +3490,37 @@ where
                     match event {
                         ServerEvent::ComputerCommands { batch_seq, updates } => {
                             match ingest_command_batch(
-                                session,
-                                &mut batch_seq_tracker,
-                                &mut stream_tracker,
-                                &mut pending_events,
+                                busy.session,
+                                busy.batch_seq,
+                                busy.stream,
+                                busy.pending,
                                 batch_seq,
                                 updates,
                             )
                             .await
                             {
-                                IngestedBatch::Rejected | IngestedBatch::StreamingOnly { .. } => continue,
+                                IngestedBatch::Rejected | IngestedBatch::StreamingOnly => continue,
                                 IngestedBatch::CapacityExceeded => {
-                                    exit_result = Err(anyhow!("cancellation tracker capacity exceeded"));
+                                    busy.exit = Some(SessionExit::Fatal(anyhow!("cancellation tracker capacity exceeded")));
                                     break;
                                 }
-                                IngestedBatch::Ready { batch, .. } => QueuedEvent::ReadyBatch(batch),
+                                IngestedBatch::Ready(batch) => QueuedEvent::ReadyBatch(batch),
                             }
                         }
                         other => QueuedEvent::Other(other),
                     }
                 }
-                media = next_media_item(frame_rx, video_open, &mut audio, &mut prefer_audio), if video_open || audio.has_activity() => {
+                media = next_media_item(frame_rx, video_open, busy.audio, &mut prefer_audio), if video_open || busy.audio.has_activity() => {
                     match media {
                         MediaItem::Video(Some(frame)) => {
-                            if let Err(err) = session.push_video_frame(frame).await {
+                            if let Err(err) = busy.session.push_video_frame(frame).await {
                                 warn!("Failed to push H.264 frame: {err}");
                             }
                         }
                         MediaItem::Video(None) => {
                             video_open = false;
                         }
-                        MediaItem::Audio(Some(frame)) => audio.start_write(session, frame),
+                        MediaItem::Audio(Some(frame)) => busy.audio.start_write(busy.session, frame),
                         MediaItem::Audio(None) => {}
                     }
                     continue;
@@ -3666,703 +3535,145 @@ where
                 let received_ntp_ms = batch.received_ntp_ms;
                 let mut results = Vec::new();
                 let mut timing_records = Vec::new();
-                let mut should_exit = false;
-                let mut skip_send_results = false;
-                let mut pending_terminal_batch: Option<ReadyBatch> = None;
                 let mut confirm_aborted = batch.suppressed;
                 let mut has_approved_confirm = false;
-                let mut approved_confirm_ids: Vec<String> = Vec::new();
+                let mut approved_confirm_ids = Vec::new();
                 let mut batch_failed = false;
+                let mut terminal_executed = false;
 
-                let updates = batch.updates;
-                for (idx, item) in updates.iter().enumerate() {
-                    tokio::select! {
-                        biased;
-                        _ = &mut shutdown => {
-                            should_exit = true;
-                            skip_send_results = true;
-                            break;
-                        }
-                        _ = std::future::ready(()) => {}
-                    }
-                    if *transport_closed.borrow() {
-                        println!("Session transport closed.");
-                        should_exit = true;
-                        skip_send_results = true;
+                for (idx, item) in batch.updates.iter().enumerate() {
+                    let u = &item.update;
+                    let Some(cmd) = u.command.as_ref() else { continue };
+                    busy.discard_stdin =
+                        cmd.kind == CommandKind::Confirm && config.interactive_stdin && !config.dry_run;
+                    busy.drain().await;
+                    if busy.exit.is_some() {
                         break;
                     }
-                    match drain_ready_transport_events(
-                        session,
-                        &config,
-                        &mut audio,
-                        &mut batch_seq_tracker,
-                        &mut stream_tracker,
-                        &mut pending_events,
-                    )
-                    .await
-                    {
-                        DrainOutcome::Continue { safety_blocked: false } => {}
-                        DrainOutcome::Continue { safety_blocked: true } => {
-                            if let Err(err) = executor.release_all().await {
-                                warn!("Failed to release held inputs on ready safety outcome: {err}");
-                            }
-                            batch_failed = true;
-                            pending_events.suppress_queued_commands();
-                        }
-                        DrainOutcome::Exit { terminal_batch, fatal_error } => {
-                            should_exit = true;
-                            if let Some(err) = fatal_error {
-                                exit_result = Err(err);
-                            }
-                            if terminal_batch.is_none() {
-                                skip_send_results = true;
-                            }
-                            pending_terminal_batch = terminal_batch;
+                    if busy.safety_blocked || (has_approved_confirm && busy.revoked(&approved_confirm_ids)) {
+                        busy.release(executor).await;
+                        busy.pending.suppress_queued_commands();
+                        batch_failed |= std::mem::take(&mut busy.safety_blocked);
+                        confirm_aborted |= has_approved_confirm && busy.revoked(&approved_confirm_ids);
+                        has_approved_confirm = false;
+                        if busy.exit.is_some() {
                             break;
                         }
                     }
-
-                    if has_approved_confirm
-                        && (approved_confirm_ids.iter().any(|cid| stream_tracker.is_cancelled(cid))
-                            || pending_events.has_control_cancelling_confirm(&stream_tracker))
+                    let cancelled_confirm =
+                        item.cancelled_confirm || (cmd.kind == CommandKind::Confirm && busy.stream.is_cancelled(&u.id));
+                    let capture_ntp_ms = if cancelled_confirm {
+                        u.input_video_capture_ntp_ms
+                    } else if let Some(capture) =
+                        busy.stream.take_ready_capture_ntp_ms(&u.id, u.input_video_capture_ntp_ms)
                     {
-                        confirm_aborted = true;
-                        pending_events.suppress_queued_commands();
-                        if let Err(err) = executor.release_all().await {
-                            warn!("Failed to release held inputs after confirmation revocation: {err}");
-                        }
-                    }
-
-                    let u = &item.update;
-                    let Some(cmd) = u.command.as_ref() else {
-                        continue;
-                    };
-                    let remaining = &updates[(idx + 1)..];
-                    let is_terminal = matches!(cmd.kind, CommandKind::Stop | CommandKind::Hangup);
-
-                    if item.cancelled_confirm
-                        || (cmd.kind == CommandKind::Confirm && stream_tracker.is_cancelled(&u.id))
-                    {
-                        confirm_aborted = true;
-                        let initial_release_failed = match executor.release_all().await {
-                            Ok(()) => false,
-                            Err(err) => {
-                                warn!("Failed to release held inputs on cancelled confirmation: {err}");
-                                true
-                            }
-                        };
-                        let mut retry_release_on_safety = false;
-                        match drain_ready_transport_events(
-                            session,
-                            &config,
-                            &mut audio,
-                            &mut batch_seq_tracker,
-                            &mut stream_tracker,
-                            &mut pending_events,
-                        )
-                        .await
-                        {
-                            DrainOutcome::Continue { safety_blocked } => {
-                                if safety_blocked {
-                                    batch_failed = true;
-                                    retry_release_on_safety = initial_release_failed;
-                                }
-                            }
-                            DrainOutcome::Exit { terminal_batch, fatal_error } => {
-                                should_exit = true;
-                                if let Some(err) = fatal_error {
-                                    exit_result = Err(err);
-                                }
-                                if terminal_batch.is_none() {
-                                    skip_send_results = true;
-                                }
-                                pending_terminal_batch = terminal_batch;
-                            }
-                        }
-                        if retry_release_on_safety {
-                            if let Err(err) = executor.release_all().await {
-                                warn!("Failed to release held inputs on safety outcome: {err}");
-                            }
-                            match drain_ready_transport_events(
-                                session,
-                                &config,
-                                &mut audio,
-                                &mut batch_seq_tracker,
-                                &mut stream_tracker,
-                                &mut pending_events,
-                            )
-                            .await
-                            {
-                                DrainOutcome::Continue { safety_blocked } => {
-                                    if safety_blocked {
-                                        batch_failed = true;
-                                    }
-                                }
-                                DrainOutcome::Exit { terminal_batch, fatal_error } => {
-                                    should_exit = true;
-                                    if let Some(err) = fatal_error {
-                                        exit_result = Err(err);
-                                    }
-                                    if terminal_batch.is_none() {
-                                        skip_send_results = true;
-                                    }
-                                    pending_terminal_batch = terminal_batch;
-                                }
-                            }
-                        }
-                        pending_events.suppress_queued_commands();
-                        if pending_terminal_batch.is_some() {
-                            break;
-                        }
-                        next_command_seq = next_command_seq.saturating_add(1);
-                        let command_seq = next_command_seq;
-                        let start_at = Instant::now();
-                        let timing = build_command_timing(
-                            &u.id,
-                            u.input_video_capture_ntp_ms,
-                            received_ntp_ms,
-                            received_at,
-                            start_at,
-                            0,
-                        );
-                        log_command_timing(command_seq, &cmd.kind, false, &timing);
-                        if config.send_telemetry_reports
-                            && let Some(record) = command_timing_record(command_seq, &timing)
-                        {
-                            timing_records.push(record);
-                        }
-                        results.push(CommandExecutionResult {
-                            command_id: u.id.clone(),
-                            ok: false,
-                            error: Some("confirmation cancelled".into()),
-                            output: Some("confirmation_cancelled".into()),
-                            timing: Some(timing),
-                        });
-                        config.command(command_seq, &cmd.kind, false);
-                        if should_exit {
-                            break;
-                        }
-                        continue;
-                    }
-
-                    let Some(capture_ntp_ms) =
-                        stream_tracker.take_ready_capture_ntp_ms(&u.id, u.input_video_capture_ntp_ms)
-                    else {
-                        info!("Skipping cancelled command in batch");
+                        capture
+                    } else {
                         continue;
                     };
 
-                    if batch_failed && !bypasses_batch_suppression(&cmd.kind) {
-                        info!(
-                            command_kind = command_kind_label(&cmd.kind),
-                            "Skipping command after earlier failure in batch"
-                        );
-                        results.push(CommandExecutionResult {
-                            command_id: u.id.clone(),
-                            ok: false,
-                            error: Some("skipped after earlier command failure".into()),
-                            output: None,
-                            timing: None,
-                        });
-                        continue;
-                    }
-
-                    if confirm_aborted && !bypasses_batch_suppression(&cmd.kind) {
-                        info!(
-                            command_kind = command_kind_label(&cmd.kind),
-                            "Skipping command after denied or cancelled confirmation"
-                        );
-                        continue;
+                    if !cancelled_confirm && !bypasses_batch_suppression(&cmd.kind) {
+                        if batch_failed {
+                            results.push(CommandExecutionResult {
+                                command_id: u.id.clone(),
+                                ok: false,
+                                error: Some("skipped after earlier command failure".into()),
+                                output: None,
+                                timing: None,
+                            });
+                            continue;
+                        }
+                        if confirm_aborted {
+                            continue;
+                        }
                     }
 
                     next_command_seq = next_command_seq.saturating_add(1);
                     let command_seq = next_command_seq;
                     let start_at = Instant::now();
-                    let mut cancelled_active = false;
-                    let mut owned_input_cancelled = false;
-                    if is_terminal {
-                        // Halt microphone capture and playback immediately upon accepting a
-                        // terminal Stop/Hangup before awaiting input cleanup or acknowledgement.
-                        audio.signal_stop();
-                    }
-                    let res = if cmd.kind == CommandKind::Confirm {
-                        // Release any held keys/buttons before prompting so held modifiers cannot
-                        // interfere with entering the confirmation challenge or alter guarded input.
-                        // If release fails, fail closed and deny the confirmation instead of prompting.
-                        let pre_release_err = if !config.dry_run { executor.release_all().await.err() } else { None };
-                        if let Some(err) = pre_release_err {
-                            warn!("Denying confirmation because held inputs could not be released: {err}");
-                            confirm_aborted = true;
-                            batch_failed = true;
-                            match drain_ready_transport_events(
-                                session,
-                                &config,
-                                &mut audio,
-                                &mut batch_seq_tracker,
-                                &mut stream_tracker,
-                                &mut pending_events,
-                            )
-                            .await
-                            {
-                                DrainOutcome::Continue { .. } => {}
-                                DrainOutcome::Exit { terminal_batch, fatal_error } => {
-                                    should_exit = true;
-                                    if let Some(err) = fatal_error {
-                                        exit_result = Err(err);
-                                    }
-                                    if terminal_batch.is_none() {
-                                        skip_send_results = true;
-                                    }
-                                    pending_terminal_batch = terminal_batch;
-                                }
+                    let mut res = if matches!(cmd.kind, CommandKind::Stop | CommandKind::Hangup) {
+                        busy.audio.signal_stop();
+                        terminal_executed = true;
+                        executor.execute_cancellable(&u.id, cmd, None).await
+                    } else if cmd.kind == CommandKind::Confirm {
+                        let decision = if cancelled_confirm {
+                            if !busy.release(executor).await && busy.safety_blocked && busy.exit.is_none() {
+                                busy.release(executor).await;
                             }
-                            pending_events.suppress_queued_commands();
-                            Some(CommandExecutionResult {
-                                command_id: u.id.clone(),
-                                ok: false,
-                                error: Some("confirmation denied: failed to release held inputs".into()),
-                                output: Some("denied".into()),
-                                timing: None,
-                            })
+                            ConfirmDecision::Cancelled { safety_blocked: busy.safety_blocked }
+                        } else if !config.dry_run && !busy.release(executor).await {
+                            batch_failed = true;
+                            ConfirmDecision::Denied { reason: "confirmation denied: failed to release held inputs" }
                         } else {
-                            match wait_for_confirmation(
-                                session,
+                            wait_for_confirmation(
+                                &mut busy,
                                 &u.id,
                                 &approved_confirm_ids,
                                 cmd,
-                                remaining,
-                                &mut next_confirm_seq,
-                                &config,
-                                &mut audio,
-                                &mut transport_closed,
-                                &mut batch_seq_tracker,
-                                &mut stream_tracker,
-                                &mut pending_events,
+                                &batch.updates[idx + 1..],
                                 frame_rx,
                                 &mut video_open,
-                                stdin_rx,
-                                &mut stdin_open,
-                                shutdown.as_mut(),
                             )
                             .await
-                            {
-                                ConfirmDecision::Approved => {
-                                    has_approved_confirm = true;
-                                    if !u.id.is_empty() {
-                                        approved_confirm_ids.push(u.id.clone());
-                                    }
-                                    Some(CommandExecutionResult {
-                                        command_id: u.id.clone(),
-                                        ok: true,
-                                        error: None,
-                                        output: Some(if config.dry_run { "dry-run" } else { "confirmed" }.into()),
-                                        timing: None,
-                                    })
-                                }
-                                ConfirmDecision::Denied { reason } => {
-                                    confirm_aborted = true;
-                                    if let Err(err) = executor.release_all().await {
-                                        warn!("Failed to release held inputs on denied confirmation: {err}");
-                                    }
-                                    match drain_ready_transport_events(
-                                        session,
-                                        &config,
-                                        &mut audio,
-                                        &mut batch_seq_tracker,
-                                        &mut stream_tracker,
-                                        &mut pending_events,
-                                    )
-                                    .await
-                                    {
-                                        DrainOutcome::Continue { safety_blocked } => {
-                                            if safety_blocked {
-                                                if let Err(err) = executor.release_all().await {
-                                                    warn!("Failed to release held inputs on safety outcome: {err}");
-                                                }
-                                                batch_failed = true;
-                                            }
-                                        }
-                                        DrainOutcome::Exit { terminal_batch, fatal_error } => {
-                                            should_exit = true;
-                                            if let Some(err) = fatal_error {
-                                                exit_result = Err(err);
-                                            }
-                                            if terminal_batch.is_none() {
-                                                skip_send_results = true;
-                                            }
-                                            pending_terminal_batch = terminal_batch;
-                                        }
-                                    }
-                                    pending_events.suppress_queued_commands();
-                                    Some(CommandExecutionResult {
-                                        command_id: u.id.clone(),
-                                        ok: false,
-                                        error: Some(reason.into()),
-                                        output: Some("denied".into()),
-                                        timing: None,
-                                    })
-                                }
-                                ConfirmDecision::Cancelled { mut safety_blocked } => {
-                                    confirm_aborted = true;
-                                    executor.cancel_owned_input().await;
-                                    owned_input_cancelled = true;
-                                    if let Err(err) = executor.release_all().await {
-                                        warn!("Failed to release held inputs on cancelled confirmation: {err}");
-                                    }
-                                    match drain_ready_transport_events(
-                                        session,
-                                        &config,
-                                        &mut audio,
-                                        &mut batch_seq_tracker,
-                                        &mut stream_tracker,
-                                        &mut pending_events,
-                                    )
-                                    .await
-                                    {
-                                        DrainOutcome::Continue { safety_blocked: drained_safety } => {
-                                            safety_blocked |= drained_safety;
-                                        }
-                                        DrainOutcome::Exit { terminal_batch, fatal_error } => {
-                                            should_exit = true;
-                                            if let Some(err) = fatal_error {
-                                                exit_result = Err(err);
-                                            }
-                                            if terminal_batch.is_none() {
-                                                skip_send_results = true;
-                                            }
-                                            pending_terminal_batch = terminal_batch;
-                                        }
-                                    }
-                                    if safety_blocked {
-                                        batch_failed = true;
-                                    }
-                                    pending_events.suppress_queued_commands();
-                                    if pending_terminal_batch.is_some() {
-                                        None
-                                    } else {
-                                        Some(CommandExecutionResult {
-                                            command_id: u.id.clone(),
-                                            ok: false,
-                                            error: Some(
-                                                if safety_blocked {
-                                                    "confirmation cancelled by safety outcome"
-                                                } else {
-                                                    "confirmation cancelled"
-                                                }
-                                                .into(),
-                                            ),
-                                            output: Some("confirmation_cancelled".into()),
-                                            timing: None,
-                                        })
-                                    }
-                                }
-                                ConfirmDecision::ExitSession { terminal_batch, fatal_error } => {
-                                    should_exit = true;
-                                    if let Some(err) = fatal_error {
-                                        exit_result = Err(err);
-                                    }
-                                    if terminal_batch.is_none() {
-                                        skip_send_results = true;
-                                    }
-                                    pending_terminal_batch = terminal_batch;
-                                    None
-                                }
-                            }
-                        }
-                    } else {
-                        let mut safety_aborted = false;
-                        let mut settle_future = false;
-                        let exec_res = {
-                            let (cancel_tx, cancel_rx) = watch::channel(false);
-                            let exec_fut = executor.execute_cancellable(&u.id, cmd, Some(&cancel_rx));
-                            tokio::pin!(exec_fut);
-
-                            let res = loop {
-                                tokio::select! {
-                                    biased;
-                                    _ = &mut shutdown => {
-                                        info!("Shutting down Skydive session during command execution");
-                                        cancel_tx.send_replace(true);
-                                        settle_future = true;
-                                        should_exit = true;
-                                        skip_send_results = true;
-                                        break None;
-                                    }
-                                    _ = wait_for_closed(&mut transport_closed) => {
-                                        println!("Session transport closed.");
-                                        cancel_tx.send_replace(true);
-                                        settle_future = true;
-                                        should_exit = true;
-                                        skip_send_results = true;
-                                        break None;
-                                    }
-                                    res = &mut exec_fut => {
-                                        break Some(res);
-                                    }
-                                    maybe_line = stdin_rx.recv(), if stdin_open && (config.observe.is_none() || pending_stdin.len() < MAX_PENDING_STDIN) => {
-                                        match maybe_line {
-                                            Some(line) if line.text.trim() == "/quit" || line.text.trim() == "/exit" => {
-                                                info!("Exiting Skydive session on {} during command execution", line.text.trim());
-                                                cancel_tx.send_replace(true);
-                                                settle_future = true;
-                                                should_exit = true;
-                                                skip_send_results = true;
-                                                break None;
-                                            }
-                                            Some(line) if line.text.trim() == "/audio-clear" => {
-                                                if let Err(err) = session.clear_audio().await {
-                                                    warn!("Failed to send audio_clear during command execution: {err}");
-                                                }
-                                                audio.notify_clear(session.audio_clear_epoch());
-                                            }
-                                            Some(line) => {
-                                                if pending_stdin.len() < MAX_PENDING_STDIN {
-                                                    pending_stdin.push_back(line);
-                                                } else {
-                                                    warn!("Dropping deferred stdin line while command batch is busy");
-                                                }
-                                            }
-                                            None => {
-                                                stdin_open = false;
-                                            }
-                                        }
-                                    }
-                                    next_ev = config.next_event(session) => {
-                                        match next_ev {
-                                            None => {
-                                                println!("Session stream closed.");
-                                                cancel_tx.send_replace(true);
-                                                settle_future = true;
-                                                should_exit = true;
-                                                skip_send_results = true;
-                                                break None;
-                                            }
-                                            Some(ServerEvent::SessionClosed { reason, message }) => {
-                                                println!(
-                                                    "[closed {:?}] {:?}",
-                                                    reason,
-                                                    config.redactor.redact_opt(message.as_deref())
-                                                );
-                                                cancel_tx.send_replace(true);
-                                                settle_future = true;
-                                                should_exit = true;
-                                                skip_send_results = true;
-                                                break None;
-                                            }
-                                            Some(ServerEvent::Error { code, message }) => {
-                                                let err = format_server_error(
-                                                    code.as_deref(),
-                                                    message.as_deref(),
-                                                    &config.redactor,
-                                                );
-                                                eprintln!(
-                                                    "[error {:?}] {:?}",
-                                                    config.redactor.redact_opt(code.as_deref()),
-                                                    config.redactor.redact_opt(message.as_deref())
-                                                );
-                                                warn!(
-                                                    event = "server_error",
-                                                    "Received fatal server error during command execution; tearing down session"
-                                                );
-                                                cancel_tx.send_replace(true);
-                                                settle_future = true;
-                                                exit_result = Err(err);
-                                                should_exit = true;
-                                                skip_send_results = true;
-                                                break None;
-                                            }
-                                            Some(ServerEvent::ComputerSafetyFinished { outcome, explanation, .. }) => {
-                                                println!(
-                                                    "[safety] {:?}: {:?}",
-                                                    outcome,
-                                                    config.redactor.redact_opt(explanation.as_deref())
-                                                );
-                                                if outcome != SafetyOutcome::Allowed {
-                                                    warn!(
-                                                        command_seq,
-                                                        outcome = ?outcome,
-                                                        "Cancelling active command and suppressing queued batch on non-allowed safety outcome"
-                                                    );
-                                                    cancel_tx.send_replace(true);
-                                                    settle_future = true;
-                                                    cancelled_active = true;
-                                                    safety_aborted = true;
-                                                    break None;
-                                                }
-                                            }
-                                            Some(ServerEvent::ComputerCommands { batch_seq: in_seq, updates: in_updates }) => {
-                                                match ingest_command_batch(
-                                                    session,
-                                                    &mut batch_seq_tracker,
-                                                    &mut stream_tracker,
-                                                    &mut pending_events,
-                                                    in_seq,
-                                                    in_updates,
-                                                )
-                                                .await
-                                                {
-                                                    IngestedBatch::Rejected => {}
-                                                    IngestedBatch::CapacityExceeded => {
-                                                        cancel_tx.send_replace(true);
-                                                        settle_future = true;
-                                                        exit_result = Err(anyhow!("cancellation tracker capacity exceeded"));
-                                                        should_exit = true;
-                                                        skip_send_results = true;
-                                                        break None;
-                                                    }
-                                                    IngestedBatch::StreamingOnly { cancelled_ids } => {
-                                                        let cmd_cancelled = !u.id.is_empty()
-                                                            && cancelled_ids.iter().any(|id| id == &u.id);
-                                                        let confirm_revoked = approved_confirm_ids
-                                                            .iter()
-                                                            .any(|cid| cancelled_ids.iter().any(|id| id == cid));
-                                                        if cmd_cancelled || confirm_revoked {
-                                                            info!(command_seq, confirm_revoked, "Cancelling active command per server update");
-                                                            if confirm_revoked {
-                                                                confirm_aborted = true;
-                                                                pending_events.suppress_queued_commands();
-                                                            }
-                                                            cancel_tx.send_replace(true);
-                                                            settle_future = true;
-                                                            cancelled_active = true;
-                                                            break None;
-                                                        }
-                                                    }
-                                                    IngestedBatch::Ready { batch: in_batch, cancelled_ids } => {
-                                                        if in_batch.first_terminal_index(&stream_tracker).is_some() {
-                                                            audio.signal_stop();
-                                                            info!("Exiting Skydive session on Stop/Hangup batch during active command");
-                                                            cancel_tx.send_replace(true);
-                                                            settle_future = true;
-                                                            should_exit = true;
-                                                            // Preserve already-completed results in the current batch
-                                                            // before acknowledging the terminal Stop/Hangup batch.
-                                                            pending_terminal_batch = Some(in_batch);
-                                                            break None;
-                                                        }
-                                                        let confirm_revoked = (has_approved_confirm
-                                                            && in_batch.has_cancel_confirmation(&stream_tracker))
-                                                            || approved_confirm_ids
-                                                                .iter()
-                                                                .any(|cid| cancelled_ids.iter().any(|id| id == cid));
-                                                        if !pending_events.push_ready_batch(in_batch) {
-                                                            warn!(
-                                                                "Deferred command queue overflowed during active command; tearing down session"
-                                                            );
-                                                            cancel_tx.send_replace(true);
-                                                            settle_future = true;
-                                                            exit_result = Err(anyhow!("deferred command queue overflowed"));
-                                                            should_exit = true;
-                                                            skip_send_results = true;
-                                                            break None;
-                                                        }
-                                                        let cmd_cancelled = !u.id.is_empty()
-                                                            && cancelled_ids.iter().any(|id| id == &u.id);
-                                                        if cmd_cancelled || confirm_revoked {
-                                                            info!(command_seq, confirm_revoked, "Cancelling active command per server update");
-                                                            if confirm_revoked {
-                                                                confirm_aborted = true;
-                                                                pending_events.suppress_queued_commands();
-                                                            }
-                                                            cancel_tx.send_replace(true);
-                                                            settle_future = true;
-                                                            cancelled_active = true;
-                                                            break None;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            Some(ServerEvent::AudioClear {}) => {
-                                                audio.notify_clear(session.audio_clear_epoch());
-                                                debug!("Cleared audio playback buffer on server audio_clear during command execution");
-                                            }
-                                            Some(other_ev) => {
-                                                pending_events.push_event(other_ev);
-                                            }
-                                        }
-                                    }
-                                    maybe_audio = audio.next_activity(), if audio.has_activity() => {
-                                        if let Some(frame) = maybe_audio {
-                                            audio.start_write(session, frame);
-                                        }
-                                    }
-                                }
-                            };
-
-                            if should_exit {
-                                audio.signal_stop();
-                            }
-                            if settle_future {
-                                // Wait briefly for cooperative worker/Perfuncted cancellation and child
-                                // reaping before dropping the pinned future and releasing held inputs.
-                                let _ = tokio::time::timeout(Duration::from_millis(250), &mut exec_fut).await;
-                            }
-                            res
                         };
 
-                        if cancelled_active {
-                            if let Err(err) = executor.release_all().await {
-                                warn!("Failed to release held inputs after command cancellation: {err}");
-                            }
-                            if safety_aborted {
-                                batch_failed = true;
-                                match drain_ready_transport_events(
-                                    session,
-                                    &config,
-                                    &mut audio,
-                                    &mut batch_seq_tracker,
-                                    &mut stream_tracker,
-                                    &mut pending_events,
-                                )
-                                .await
-                                {
-                                    DrainOutcome::Continue { .. } => {}
-                                    DrainOutcome::Exit { terminal_batch, fatal_error } => {
-                                        should_exit = true;
-                                        if let Some(err) = fatal_error {
-                                            exit_result = Err(err);
-                                        }
-                                        if terminal_batch.is_none() {
-                                            skip_send_results = true;
-                                        }
-                                        pending_terminal_batch = terminal_batch;
-                                    }
+                        let (error, output) = match decision {
+                            ConfirmDecision::Approved => {
+                                has_approved_confirm = true;
+                                if !u.id.is_empty() {
+                                    approved_confirm_ids.push(u.id.clone());
                                 }
-                                pending_events.suppress_queued_commands();
+                                (None, if config.dry_run { "dry-run" } else { "confirmed" })
                             }
-                            Some(CommandExecutionResult {
-                                command_id: u.id.clone(),
-                                ok: false,
-                                error: Some(
-                                    if safety_aborted {
-                                        "command cancelled by safety outcome"
-                                    } else {
-                                        "command cancelled"
-                                    }
-                                    .into(),
-                                ),
-                                output: None,
-                                timing: None,
-                            })
-                        } else {
-                            exec_res
-                        }
-                    };
-
-                    let Some(mut res) = res else {
-                        break;
-                    };
-                    if !res.ok {
-                        if !owned_input_cancelled {
-                            executor.cancel_owned_input().await;
-                        }
-                        if cmd.kind != CommandKind::Confirm {
-                            batch_failed = true;
-                            if !cancelled_active && let Err(err) = executor.release_all().await {
-                                warn!("Failed to release held inputs after command failure: {err}");
+                            ConfirmDecision::Denied { reason } => {
+                                busy.cleanup(executor.cancel_owned_input()).await;
+                                busy.release(executor).await;
+                                (Some(reason), "denied")
+                            }
+                            ConfirmDecision::Cancelled { safety_blocked } => {
+                                if !cancelled_confirm {
+                                    busy.cleanup(executor.cancel_owned_input()).await;
+                                    busy.release(executor).await;
+                                }
+                                let reason = if safety_blocked || busy.safety_blocked {
+                                    "confirmation cancelled by safety outcome"
+                                } else {
+                                    "confirmation cancelled"
+                                };
+                                (Some(reason), "confirmation_cancelled")
+                            }
+                            ConfirmDecision::Exit => break,
+                        };
+                        if error.is_some() {
+                            confirm_aborted = true;
+                            has_approved_confirm = false;
+                            busy.pending.suppress_queued_commands();
+                            batch_failed |= std::mem::take(&mut busy.safety_blocked);
+                            if busy.exit.is_some() {
+                                break;
                             }
                         }
-                    }
+                        CommandExecutionResult {
+                            command_id: u.id.clone(),
+                            ok: error.is_none(),
+                            error: error.map(String::from),
+                            output: Some(output.into()),
+                            timing: None,
+                        }
+                    } else {
+                        let approved = has_approved_confirm.then_some(approved_confirm_ids.as_slice());
+                        let (result, interrupted) = busy.execute(executor, &u.id, cmd, approved).await;
+                        let Some(result) = result else { break };
+                        batch_failed |= interrupted || !result.ok;
+                        let safety_blocked = std::mem::take(&mut busy.safety_blocked);
+                        if safety_blocked || (has_approved_confirm && busy.revoked(&approved_confirm_ids)) {
+                            busy.pending.suppress_queued_commands();
+                            confirm_aborted = true;
+                            has_approved_confirm = false;
+                            batch_failed |= safety_blocked;
+                        }
+                        result
+                    };
                     let execution_ms =
                         res.timing.as_ref().map_or_else(|| start_at.elapsed().as_millis() as u64, |t| t.execution_ms);
                     let timing = build_command_timing(
@@ -4382,37 +3693,29 @@ where
                     res.timing = Some(timing);
                     config.command(command_seq, &cmd.kind, res.ok);
                     results.push(res);
-                    if should_exit {
-                        break;
-                    }
-                    if is_terminal {
-                        info!(
-                            command_kind = command_kind_label(&cmd.kind),
-                            "Exiting Skydive session on terminal command"
-                        );
-                        should_exit = true;
+                    if busy.exit.is_some() || terminal_executed {
                         break;
                     }
                 }
 
-                if !results.is_empty() && !skip_send_results {
-                    send_command_results_fitted(session, batch_seq, results).await;
+                busy.discard_stdin = false;
+                if matches!(busy.exit, Some(SessionExit::Local)) {
+                    busy.drain().await;
+                    if matches!(busy.exit, Some(SessionExit::Local))
+                        && batch.first_terminal_index(busy.stream).is_some()
+                    {
+                        busy.exit = Some(SessionExit::Terminal(batch));
+                    }
                 }
-                if config.send_telemetry_reports && !timing_records.is_empty() && !skip_send_results {
-                    send_telemetry_report(session, timing_records).await;
+                if matches!(busy.exit, None | Some(SessionExit::Terminal(_))) {
+                    if !results.is_empty() {
+                        send_command_results_fitted(busy.session, batch_seq, results).await;
+                    }
+                    if config.send_telemetry_reports && !timing_records.is_empty() {
+                        send_telemetry_report(busy.session, timing_records).await;
+                    }
                 }
-                if let Some(terminal_batch) = pending_terminal_batch {
-                    acknowledge_terminal_batch(
-                        session,
-                        executor,
-                        &mut stream_tracker,
-                        &mut next_command_seq,
-                        &config,
-                        terminal_batch,
-                    )
-                    .await;
-                }
-                if should_exit {
+                if terminal_executed {
                     break;
                 }
             }
@@ -4426,59 +3729,15 @@ where
             QueuedEvent::Other(ServerEvent::ComputerSafetyFinished { outcome, explanation, .. }) => {
                 println!("[safety] {:?}: {:?}", outcome, config.redactor.redact_opt(explanation.as_deref()));
                 if outcome != SafetyOutcome::Allowed {
-                    if let Err(err) = executor.release_all().await {
-                        warn!("Failed to release held inputs on non-allowed safety outcome: {err}");
-                    }
-                    match drain_ready_transport_events(
-                        session,
-                        &config,
-                        &mut audio,
-                        &mut batch_seq_tracker,
-                        &mut stream_tracker,
-                        &mut pending_events,
-                    )
-                    .await
-                    {
-                        DrainOutcome::Continue { .. } => {}
-                        DrainOutcome::Exit { terminal_batch, fatal_error } => {
-                            if let Some(err) = fatal_error {
-                                exit_result = Err(err);
-                            }
-                            if let Some(terminal_batch) = terminal_batch {
-                                acknowledge_terminal_batch(
-                                    session,
-                                    executor,
-                                    &mut stream_tracker,
-                                    &mut next_command_seq,
-                                    &config,
-                                    terminal_batch,
-                                )
-                                .await;
-                            }
-                            break;
-                        }
-                    }
-                    pending_events.suppress_queued_commands();
+                    busy.release(executor).await;
+                    busy.safety_blocked = false;
+                    busy.pending.suppress_queued_commands();
                 }
             }
-            QueuedEvent::Other(ServerEvent::Error { code, message }) => {
-                let err = format_server_error(code.as_deref(), message.as_deref(), &config.redactor);
-                eprintln!(
-                    "[error {:?}] {:?}",
-                    config.redactor.redact_opt(code.as_deref()),
-                    config.redactor.redact_opt(message.as_deref())
-                );
-                warn!(event = "server_error", "Received fatal server error; tearing down session");
-                exit_result = Err(err);
-                break;
-            }
-            QueuedEvent::Other(ServerEvent::AudioClear {}) => {
-                audio.notify_clear(session.audio_clear_epoch());
-                debug!("Cleared audio playback buffer on server audio_clear");
-            }
-            QueuedEvent::Other(ServerEvent::SessionClosed { reason, message }) => {
-                println!("[closed {:?}] {:?}", reason, config.redactor.redact_opt(message.as_deref()));
-                break;
+            QueuedEvent::Other(
+                ev @ (ServerEvent::Error { .. } | ServerEvent::SessionClosed { .. } | ServerEvent::AudioClear {}),
+            ) => {
+                busy.receive(Some(ev)).await;
             }
             QueuedEvent::Other(other) => {
                 debug!(event = server_event_kind(&other), "Received unhandled server event");
@@ -4486,15 +3745,21 @@ where
         }
     }
 
-    let teardown_err =
-        teardown_session(session, executor, capture, audio, stdin_rx, stdin_handle, &config, Some(&mut pending_events))
-            .await;
-    if exit_result.is_ok()
-        && let Some(err) = teardown_err
-    {
-        exit_result = Err(err);
+    if matches!(busy.exit, Some(SessionExit::Local)) {
+        busy.drain().await;
     }
-    exit_result
+    let exit_result = match busy.exit {
+        Some(SessionExit::Terminal(batch)) => {
+            acknowledge_terminal_batch(session, executor, &mut stream_tracker, &mut next_command_seq, &config, batch)
+                .await;
+            Ok(())
+        }
+        Some(SessionExit::Fatal(err)) => Err(err),
+        _ => started.map(|_| ()),
+    };
+    let teardown_err =
+        teardown_session(session, executor, capture, audio, stdin_rx, stdin_handle, &config, &mut pending_events).await;
+    exit_result.and(teardown_err.map_or(Ok(()), Err))
 }
 
 #[cfg(test)]
@@ -4838,6 +4103,11 @@ mod tests {
         }
 
         fn try_next_disconnect_diagnostic(&mut self) -> Option<ServerEvent> {
+            while let Ok(ev) = self.events.try_recv() {
+                if matches!(ev, ServerEvent::Error { .. } | ServerEvent::SessionClosed { .. }) {
+                    return Some(ev);
+                }
+            }
             self.disconnect_diagnostics.lock().unwrap().pop_front()
         }
 
@@ -7472,6 +6742,239 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct ControlledRunner {
+        inner: FakeRunner,
+        started: tokio::sync::Notify,
+        cancelled: tokio::sync::Notify,
+        finish: tokio::sync::Notify,
+        finished: tokio::sync::Notify,
+        releasing: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        released: tokio::sync::Notify,
+        block_release: usize,
+    }
+
+    impl CommandRunner for ControlledRunner {
+        async fn execute_cancellable(
+            &self,
+            id: &str,
+            cmd: &CommandBody,
+            cancellation: Option<&watch::Receiver<bool>>,
+        ) -> CommandExecutionResult {
+            let result = self.inner.execute_cancellable(id, cmd, cancellation).await;
+            if id == "work" {
+                self.started.notify_one();
+                cancellation.unwrap().clone().wait_for(|&cancelled| cancelled).await.unwrap();
+                self.cancelled.notify_one();
+                self.finish.notified().await;
+                self.finished.notify_one();
+            }
+            result
+        }
+
+        async fn cancel_owned_input(&self) {
+            self.inner.cancel_owned_input().await;
+        }
+
+        async fn release_all(&self) -> Result<(), PlatformError> {
+            self.inner.release_all().await?;
+            if self.inner.release_calls.load(Ordering::SeqCst) == self.block_release {
+                self.releasing.notify_one();
+                self.release.notified().await;
+                self.released.notify_one();
+            }
+            Ok(())
+        }
+    }
+
+    fn commands(seq: u64, updates: Vec<CommandUpdate>) -> ServerEvent {
+        ServerEvent::ComputerCommands { batch_seq: Some(seq), updates }
+    }
+
+    #[tokio::test]
+    async fn completed_command_survives_cancellation_in_both_release_orders() {
+        for release_first in [true, false] {
+            let (events, rx) = mpsc::channel(8);
+            let (mut session, _closed) = FakeSession::new(rx);
+            let runner = ControlledRunner { block_release: 1, ..Default::default() };
+            let (_frames, mut frames) = mpsc::channel(1);
+            let (_stdin, mut stdin) = mpsc::channel(1);
+            let mut sent = session.results_watcher();
+            events
+                .try_send(commands(
+                    1,
+                    vec![
+                        ready_update("work", CommandBody::empty(CommandKind::Inspect)),
+                        ready_update("guarded", CommandBody::empty(CommandKind::Click)),
+                    ],
+                ))
+                .unwrap();
+            let driver = async {
+                runner.started.notified().await;
+                events.send(commands(2, vec![stream_update(CommandUpdateOp::Cancelled, "work")])).await.unwrap();
+                runner.releasing.notified().await;
+                if release_first {
+                    runner.release.notify_one();
+                    runner.released.notified().await;
+                    assert_eq!(*sent.borrow(), 0);
+                    runner.finish.notify_one();
+                } else {
+                    runner.finish.notify_one();
+                    runner.finished.notified().await;
+                    assert_eq!(*sent.borrow(), 0);
+                    runner.release.notify_one();
+                }
+                sent.wait_for(|&n| n == 1).await.unwrap();
+                events.send(ServerEvent::SessionClosed { reason: None, message: None }).await.unwrap();
+            };
+            let overlay = OverlayState::new();
+            let run = run_event_loop(&mut session, &runner, &overlay, &mut frames, &mut stdin, std::future::pending());
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(run, driver) }).await.unwrap().0.unwrap();
+            assert_eq!(*runner.inner.executed_ids.lock().unwrap(), ["work"]);
+            let results = session.sent_results.lock().unwrap();
+            assert_eq!(results.len(), 1);
+            let [completed, skipped] = results[0].1.as_slice() else { panic!("{results:?}") };
+            assert_eq!(completed.command_id, "work");
+            assert!(completed.ok);
+            assert_eq!(completed.output.as_deref(), Some("display=1280x720 os=linux"));
+            assert_eq!(skipped.command_id, "guarded");
+            assert!(!skipped.ok);
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_batch_and_local_quit_preserve_settled_result_once() {
+        for terminal in [CommandKind::Stop, CommandKind::Hangup] {
+            let (events, rx) = mpsc::channel(8);
+            let (mut session, _closed) = FakeSession::new(rx);
+            let runner = ControlledRunner::default();
+            let (_frames, mut frames) = mpsc::channel(1);
+            let (stdin, mut lines) = mpsc::channel(1);
+            events.try_send(commands(1, vec![ready_update("work", CommandBody::empty(CommandKind::Inspect))])).unwrap();
+            let driver = async {
+                runner.started.notified().await;
+                events.try_send(commands(2, vec![ready_update("end", CommandBody::empty(terminal))])).unwrap();
+                stdin.try_send(StdinLine::now("/quit")).unwrap();
+                events.try_send(ServerEvent::Error { code: Some("first".into()), message: None }).unwrap();
+                events.try_send(ServerEvent::Error { code: Some("second".into()), message: None }).unwrap();
+                runner.cancelled.notified().await;
+                runner.finish.notify_one();
+            };
+            let overlay = OverlayState::new();
+            let run = run_event_loop(&mut session, &runner, &overlay, &mut frames, &mut lines, std::future::pending());
+            let err = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(run, driver) })
+                .await
+                .unwrap()
+                .0
+                .unwrap_err();
+            assert!(err.to_string().contains("first"), "{err}");
+            assert_eq!(*runner.inner.executed_ids.lock().unwrap(), ["work", "end"]);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            for (i, id) in ["work", "end"].iter().enumerate() {
+                assert_eq!(sent[i].0, Some(i as u64 + 1));
+                assert_eq!(sent[i].1.len(), 1);
+                assert_eq!(sent[i].1[0].command_id, *id);
+                assert!(sent[i].1[0].ok);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmation_cleanup_observes_terminal_and_local_exit_before_another_prompt() {
+        for mode in ["quit", "shutdown", "closed", "session_closed", "fatal", "terminal", "safety"] {
+            let (events, rx) = mpsc::channel(8);
+            let (mut session, closed) = FakeSession::new(rx);
+            let runner = ControlledRunner { block_release: 2, ..Default::default() };
+            let (_frames, mut frames) = mpsc::channel(1);
+            let (stdin, mut lines) = mpsc::channel(1);
+            let (prompts, mut prompted) = mpsc::unbounded_channel();
+            let (shutdown, stop) = oneshot::channel();
+            let mut sent = session.results_watcher();
+            events
+                .try_send(commands(1, vec![ready_update("confirm", CommandBody::empty(CommandKind::Confirm))]))
+                .unwrap();
+            let driver = async {
+                prompted.recv().await.unwrap();
+                events.send(commands(2, vec![stream_update(CommandUpdateOp::Cancelled, "confirm")])).await.unwrap();
+                runner.releasing.notified().await;
+                events
+                    .try_send(commands(3, vec![ready_update("next", CommandBody::empty(CommandKind::Confirm))]))
+                    .unwrap();
+                match mode {
+                    "quit" => stdin.try_send(StdinLine::now("/quit")).unwrap(),
+                    "shutdown" => shutdown.send(()).unwrap(),
+                    "closed" => closed.send(true).unwrap(),
+                    "session_closed" => {
+                        events.try_send(ServerEvent::SessionClosed { reason: None, message: None }).unwrap()
+                    }
+                    "fatal" => {
+                        for code in ["original", "later"] {
+                            events.try_send(ServerEvent::Error { code: Some(code.into()), message: None }).unwrap();
+                        }
+                    }
+                    "terminal" => {
+                        events
+                            .try_send(commands(4, vec![ready_update("end", CommandBody::empty(CommandKind::Hangup))]))
+                            .unwrap();
+                        stdin.try_send(StdinLine::now("/quit")).unwrap();
+                    }
+                    "safety" => events
+                        .try_send(ServerEvent::ComputerSafetyFinished {
+                            outcome: SafetyOutcome::Unavailable,
+                            check_id: None,
+                            explanation: None,
+                        })
+                        .unwrap(),
+                    _ => unreachable!(),
+                }
+                runner.release.notify_one();
+                if mode == "safety" {
+                    sent.wait_for(|&n| n > 0).await.unwrap();
+                    events.send(ServerEvent::SessionClosed { reason: None, message: None }).await.unwrap();
+                }
+            };
+            let overlay = OverlayState::new();
+            let run = run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                &mut frames,
+                &mut lines,
+                EventLoopConfig { interactive_stdin: true, confirm_observer: Some(prompts), ..Default::default() },
+                async {
+                    if stop.await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                },
+            );
+            let result =
+                tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(run, driver) }).await.unwrap().0;
+            if mode == "fatal" {
+                assert!(result.unwrap_err().to_string().contains("original"));
+            } else {
+                result.unwrap();
+            }
+            assert!(prompted.try_recv().is_err(), "{mode}");
+            let sent = session.sent_results.lock().unwrap();
+            match mode {
+                "terminal" => {
+                    assert_eq!(sent.len(), 1);
+                    assert_eq!(sent[0].1.len(), 1);
+                    assert_eq!(sent[0].1[0].command_id, "end");
+                }
+                "safety" => {
+                    assert_eq!(sent.len(), 1);
+                    assert_eq!(sent[0].1[0].error.as_deref(), Some("confirmation cancelled by safety outcome"));
+                }
+                _ => assert!(sent.is_empty(), "{mode}: {sent:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn active_command_cancellation_signals_worker_and_releases_inputs() {
         let (ev_tx, ev_rx) = mpsc::channel(8);
@@ -8423,7 +7926,6 @@ mod tests {
             let mut batch_seq_tracker = BatchSeqTracker::default();
             let mut stream_tracker = CommandStreamTracker::default();
             let mut pending_events = PendingEvents::new();
-            let mut next_confirm_seq = 0;
             let mut video_open = true;
             let mut stdin_open = false;
             let shutdown = std::future::pending::<()>();
@@ -8439,23 +7941,28 @@ mod tests {
 
             let cmd = parse_dsl_line("confirm Second?").unwrap();
             let decision = wait_for_confirmation(
-                &mut session,
+                &mut BusySession {
+                    session: &mut session,
+                    config: &EventLoopConfig { dry_run: true, ..Default::default() },
+                    audio: &mut SessionAudio::disabled(),
+                    batch_seq: &mut batch_seq_tracker,
+                    stream: &mut stream_tracker,
+                    pending: &mut pending_events,
+                    closed: &mut transport_closed,
+                    stdin: &mut stdin_rx,
+                    stdin_open: &mut stdin_open,
+                    deferred: &mut VecDeque::new(),
+                    shutdown,
+                    discard_stdin: false,
+                    exit: None,
+                    safety_blocked: false,
+                },
                 "cf2",
                 &[String::from("cf1")],
                 &cmd,
                 &[],
-                &mut next_confirm_seq,
-                &EventLoopConfig { dry_run: true, interactive_stdin: false, ..Default::default() },
-                &mut SessionAudio::disabled(),
-                &mut transport_closed,
-                &mut batch_seq_tracker,
-                &mut stream_tracker,
-                &mut pending_events,
                 &mut frame_rx,
                 &mut video_open,
-                &mut stdin_rx,
-                &mut stdin_open,
-                shutdown,
             )
             .await;
 
