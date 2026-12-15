@@ -127,12 +127,48 @@ confirmations when the executor returns an error releasing held inputs before
 prompting, when stdin is not a terminal, or when stdin reaches EOF without a
 valid reply.
 
-When Skydive cancels a command that has not started, `opendyv` drops it, except
-a cancelled `confirm`, which counts as a refused confirmation, so the commands
-it guards do not run. When Skydive cancels the running command, `opendyv`
-interrupts it where it can, tries to release the keys and buttons it holds, and
-logs any release error the executor returns. A `stop` or `hangup` that was not
-itself cancelled still runs.
+When Skydive cancels a command in the stream before it starts, `opendyv`
+produces no result and drops it unless a `ready` update identifies it as a
+`confirm`. If a `ready` `confirm` is cancelled in the stream before it starts,
+whether before or after its `ready` update arrives, `opendyv` keeps it so that
+reaching it reports a `confirmation cancelled` failure and suppresses the
+remaining commands in that batch and any already-queued batches. After
+pre-prompt input release succeeds, or in `--dry-run`, an uncancelled
+`confirm.cancel`, `stop`, or `hangup` already later in that batch or already
+queued prevents the prompt, reports a cancelled confirmation failure, and
+suppresses the remaining commands in that batch and any already-queued batches.
+That failure uses `confirmation cancelled by safety outcome` when a non-allowed
+safety outcome contributes to the cancellation decision, and `confirmation
+cancelled` otherwise. If pre-prompt input release fails outside `--dry-run`,
+`opendyv` denies the confirmation with a failed-release error before checking
+queued cancellations. While a `confirm` waits for your reply, stream
+cancellation for that `confirm` or an uncancelled `confirm.cancel` cancels it
+with that same cancellation failure and suppression. A standalone
+`confirm.cancel` that has already run does not cancel future `confirm`
+commands. While a non-`confirm` command in the same batch as an approved
+`confirm` is running, or before the next command in that batch starts,
+cancelling that approval or sending an uncancelled `confirm.cancel` interrupts
+any running command and suppresses the remaining commands in that batch and any
+already-queued batches. When Skydive cancels a running command, `opendyv`
+interrupts it where it can, reports it as failed, and suppresses the rest of
+that batch. If an accepted incoming batch carries an uncancelled `stop` or
+`hangup` while a confirmation prompt or command is active, that terminal
+command takes precedence; `opendyv` interrupts the active prompt or command,
+acknowledges `stop` or `hangup`, and ends the session without reporting a
+cancellation failure for the interrupted item.
+
+On cancellation, `sleep` stops on every backend. On the worker-backed input
+backends, namely `enigo`, Wayland portal/EIS, and `ydotool`, long typing and
+scrolling run in small chunks so `opendyv` can stop between chunks. On
+Perfuncted, `opendyv` does not chunk typing or scrolling; instead, it cancels
+the active `pf` command or script wait and closes any held-input script.
+Whenever `opendyv` handles a cancelled or revoked `confirm` or interrupts a
+running command, it tries to release held keys and buttons and logs a warning
+for any release error that reaches the session runner; internal backend
+cleanup, including Perfuncted script close and best-effort cleanup inside the
+executor, can discard errors without returning them to the runner. When a batch
+is suppressed, `stop`, `hangup`, `confirm.cancel`, and `release` bypass
+suppression unless Skydive cancelled them too.
 
 A server error ends the session, and `opendyv run` exits non-zero.
 
