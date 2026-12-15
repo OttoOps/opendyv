@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -36,20 +37,35 @@ struct CodexTokensJson {
     id_token: Option<String>,
 }
 
-/// Resolves Skydive/ChatGPT credentials in the same priority order as `Skydive.app`:
+/// Resolves Skydive/ChatGPT credentials, rejecting legacy MYDIVE overrides before Codex fallback.
 /// 1. `OPENDYV_ACCESS_TOKEN` (+ optional `OPENDYV_ACCOUNT_ID`)
 /// 2. `$CODEX_HOME/auth.json` or `~/.codex/auth.json`
 /// 3. `codex app-server` JSON-RPC (`account/read`)
 pub async fn resolve_credentials() -> Result<Credentials, AuthError> {
-    if let Ok(token) = std::env::var("OPENDYV_ACCESS_TOKEN") {
-        let token = token.trim().to_string();
-        if !token.is_empty() {
-            let account_id =
-                std::env::var("OPENDYV_ACCOUNT_ID").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-            return Ok(Credentials { access_token: token, account_id, source: AuthSource::EnvVar });
-        }
+    resolve_with(|key| std::env::var_os(key), resolve_from_codex()).await
+}
+
+async fn resolve_with(
+    get: impl Fn(&str) -> Option<OsString>,
+    codex: impl Future<Output = Result<Credentials, AuthError>>,
+) -> Result<Credentials, AuthError> {
+    let nonblank =
+        |key: &str| get(key).and_then(|v| v.into_string().ok()).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    if let Some(access_token) = nonblank("OPENDYV_ACCESS_TOKEN") {
+        let account_id = nonblank("OPENDYV_ACCOUNT_ID");
+        return Ok(Credentials { access_token, account_id, source: AuthSource::EnvVar });
     }
 
+    let rename = match (get("MYDIVE_ACCESS_TOKEN").is_some(), get("MYDIVE_ACCOUNT_ID").is_some()) {
+        (false, false) => return codex.await,
+        (true, false) => "MYDIVE_ACCESS_TOKEN to OPENDYV_ACCESS_TOKEN",
+        (false, true) => "MYDIVE_ACCOUNT_ID to OPENDYV_ACCOUNT_ID",
+        (true, true) => "MYDIVE_ACCESS_TOKEN to OPENDYV_ACCESS_TOKEN and MYDIVE_ACCOUNT_ID to OPENDYV_ACCOUNT_ID",
+    };
+    Err(AuthError::LegacyOverride(rename))
+}
+
+async fn resolve_from_codex() -> Result<Credentials, AuthError> {
     if let Some(auth_path) = codex_auth_json_path()
         && auth_path.exists()
     {
@@ -276,6 +292,71 @@ async fn read_response_for_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn resolve_fixture(env: &[(&str, &str)]) -> Result<Credentials, AuthError> {
+        let get = |key: &str| env.iter().find(|(name, _)| *name == key).map(|(_, value)| OsString::from(value));
+        resolve_with(get, async {
+            assert!(!env.iter().any(|(name, _)| name.starts_with("MYDIVE_")), "unexpected Codex lookup");
+            Ok(Credentials {
+                access_token: "synthetic-codex".into(),
+                account_id: None,
+                source: AuthSource::CodexAuthFile("auth.json".into()),
+            })
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn legacy_overrides_block_codex_without_a_nonblank_token() {
+        let token = ("MYDIVE_ACCESS_TOKEN", "synthetic-legacy-token");
+        let account = ("MYDIVE_ACCOUNT_ID", "synthetic-legacy-account");
+        for legacy in [vec![token], vec![account], vec![token, account]] {
+            for modern in [None, Some(""), Some(" \t ")] {
+                let mut env = legacy.clone();
+                env.extend(modern.map(|value| ("OPENDYV_ACCESS_TOKEN", value)));
+                let error = resolve_fixture(&env).await.unwrap_err().to_string();
+                for (name, value) in &legacy {
+                    assert!(error.contains(name));
+                    assert!(error.contains(&name.replace("MYDIVE_", "OPENDYV_")));
+                    assert!(!error.contains(value));
+                }
+                assert!(error.to_lowercase().contains("rename"));
+                assert!(error.contains("unset"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_legacy_override_still_blocks_codex() {
+        assert!(resolve_fixture(&[("MYDIVE_ACCESS_TOKEN", "")]).await.is_err());
+        assert!(resolve_fixture(&[("MYDIVE_ACCOUNT_ID", "")]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn modern_token_takes_precedence_and_never_uses_legacy_account() {
+        for (account, expected) in [(" modern-account ", Some("modern-account")), ("  ", None)] {
+            let creds = resolve_fixture(&[
+                ("OPENDYV_ACCESS_TOKEN", " modern-token "),
+                ("OPENDYV_ACCOUNT_ID", account),
+                ("MYDIVE_ACCESS_TOKEN", "legacy-token"),
+                ("MYDIVE_ACCOUNT_ID", "legacy-account"),
+            ])
+            .await
+            .unwrap();
+            assert_eq!(creds.source, AuthSource::EnvVar);
+            assert_eq!(creds.access_token, "modern-token");
+            assert_eq!(creds.account_id.as_deref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_legacy_overrides_preserves_codex_fallback() {
+        for env in [&[][..], &[("OPENDYV_ACCESS_TOKEN", " \t ")], &[("OPENDYV_ACCOUNT_ID", "modern-account")]] {
+            let creds = resolve_fixture(env).await.unwrap();
+            assert_eq!(creds.source, AuthSource::CodexAuthFile("auth.json".into()));
+            assert_eq!(creds.access_token, "synthetic-codex");
+        }
+    }
 
     #[test]
     fn extracts_account_id_from_jwt() {

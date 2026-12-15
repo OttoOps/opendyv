@@ -83,6 +83,10 @@ impl fmt::Debug for Credentials {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
+    #[error(
+        "Refusing to use Codex credentials. Rename {0} or unset the legacy variables. Account overrides require a nonblank OPENDYV_ACCESS_TOKEN."
+    )]
+    LegacyOverride(&'static str),
     #[error("not signed in to ChatGPT/Codex: {0}")]
     NotSignedIn(String),
     #[error("codex CLI not found (set CODEX_CLI_PATH or install `codex`)")]

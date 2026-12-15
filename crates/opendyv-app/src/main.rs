@@ -7,7 +7,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
-use opendyv_auth::{BackendClient, resolve_credentials, start_codex_login};
+use opendyv_auth::{AuthError, BackendClient, resolve_credentials, start_codex_login};
 use opendyv_platform::{DesktopCommandExecutor, ExecutorConfig, OverlayState, collect_diagnostics, primary_display};
 use opendyv_protocol::{ReasoningEffort, parse_dsl_line};
 
@@ -210,12 +210,16 @@ async fn cmd_auth_status() -> Result<()> {
             println!("  Source     : {:?}", creds.source);
             println!("  Account ID : {}", creds.account_id.as_deref().unwrap_or("(none)"));
         }
-        Err(err) => {
-            println!("Not signed in: {err}");
-            println!("Run `opendyv auth login` or `codex login` to authenticate.");
-        }
+        Err(err) => println!("{}", auth_status_error(&err)),
     }
     Ok(())
+}
+
+fn auth_status_error(err: &AuthError) -> String {
+    match err {
+        AuthError::LegacyOverride(_) => err.to_string(),
+        _ => format!("Not signed in: {err}\nRun `opendyv auth login` or `codex login` to authenticate."),
+    }
 }
 
 fn parse_stun_url(raw: &str) -> Result<String, String> {
@@ -302,6 +306,13 @@ fn parse_reasoning(s: &str) -> Option<ReasoningEffort> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_status_only_suggests_login_for_non_migration_errors() {
+        let migration = AuthError::LegacyOverride("MYDIVE_ACCOUNT_ID to OPENDYV_ACCOUNT_ID");
+        assert_eq!(auth_status_error(&migration), migration.to_string());
+        assert!(auth_status_error(&AuthError::NotSignedIn("no tokens".into())).contains("opendyv auth login"));
+    }
 
     fn run_ice(args: &[&str]) -> Option<Vec<String>> {
         let cli = Cli::try_parse_from([&["opendyv", "run"], args].concat()).unwrap();
