@@ -23,7 +23,9 @@ tracing.workspace = true
 xcap.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+dbus.workspace = true
 libc.workspace = true
+pipewire.workspace = true
 serde_json.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true

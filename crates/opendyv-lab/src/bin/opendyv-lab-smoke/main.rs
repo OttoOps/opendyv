@@ -53,7 +53,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(target_os = "linux")]
 pub use linux::{
     CaptureProbe, Context, DisplayProbe, HEIGHT, WIDTH, check_capture, probe_capture, probe_capture_error,
-    probe_capture_without_shm, probe_displays,
+    probe_capture_paced, probe_capture_without_shm, probe_displays,
 };
 
 #[cfg(target_os = "linux")]
@@ -61,16 +61,18 @@ mod linux {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::fs::{self, DirBuilder};
-    use std::io::{self, Write as _};
+    use std::io::{self, Read as _, Write as _};
     use std::os::fd::{AsFd, AsRawFd};
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
+    use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
-    use std::process::ExitCode;
+    use std::process::{ExitCode, Stdio};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::{Context as _, Result, bail};
     use clap::{Parser, ValueEnum};
     use opendyv_lab::fiducial::{Pattern, Rgb};
+    use opendyv_platform::capture::PipeWireStreamIdentity;
     use opendyv_platform::{
         DisplayCoordinateSpace, DisplayInfo, DisplayServer, H264ScreenCapturer, detect_display_server,
         inspect_annex_b_frame, list_displays_detailed,
@@ -121,6 +123,9 @@ mod linux {
 
         #[arg(long, hide = true)]
         no_shm: bool,
+
+        #[arg(long, hide = true, default_value_t = 0)]
+        pace_ms: u64,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -218,6 +223,13 @@ mod linux {
         pub cells_mismatched: u32,
         pub max_channel_delta: u8,
         pub comparison_summary: String,
+        pub source_frames_received: Option<u64>,
+        pub source_frames_delta: Option<u64>,
+        pub late_source_frames_delta: Option<u64>,
+        pub intervals_with_source_progress: Option<usize>,
+        pub active_pipewire_graph_observed: Option<bool>,
+        pub teardown_verified: Option<bool>,
+        pub remaining_pipewire_streams: Option<usize>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,7 +244,18 @@ mod linux {
         frames: usize,
         until: Instant,
     ) -> Result<CaptureProbe> {
-        probe_capture_inner(supervisor, max_width, fps, frames, false, until)
+        probe_capture_inner(supervisor, max_width, fps, frames, false, 0, until)
+    }
+
+    pub fn probe_capture_paced(
+        supervisor: &mut Supervisor,
+        max_width: u32,
+        fps: u32,
+        frames: usize,
+        pace_ms: u64,
+        until: Instant,
+    ) -> Result<CaptureProbe> {
+        probe_capture_inner(supervisor, max_width, fps, frames, false, pace_ms, until)
     }
 
     pub fn probe_capture_without_shm(
@@ -242,7 +265,7 @@ mod linux {
         frames: usize,
         until: Instant,
     ) -> Result<CaptureProbe> {
-        probe_capture_inner(supervisor, max_width, fps, frames, true, until)
+        probe_capture_inner(supervisor, max_width, fps, frames, true, 0, until)
     }
 
     fn probe_capture_inner(
@@ -251,13 +274,16 @@ mod linux {
         fps: u32,
         frames: usize,
         no_shm: bool,
+        pace_ms: u64,
         until: Instant,
     ) -> Result<CaptureProbe> {
         let exe = std::env::current_exe().context("cannot locate opendyv-lab-smoke for capture probe")?;
         let mw = max_width.to_string();
         let fps_s = fps.to_string();
         let frames_s = frames.to_string();
-        let mut args = vec!["probe-capture", "--max-width", &mw, "--fps", &fps_s, "--frames", &frames_s];
+        let pace_s = pace_ms.to_string();
+        let mut args =
+            vec!["probe-capture", "--max-width", &mw, "--fps", &fps_s, "--frames", &frames_s, "--pace-ms", &pace_s];
         if no_shm {
             args.push("--no-shm");
         }
@@ -304,6 +330,33 @@ mod linux {
             }
         };
         let initial_backend = capturer.backend_name().to_owned();
+        let observed_pipewire_graph = if initial_backend == "wayland-pipewire" {
+            let Some(identity) = capturer.pipewire_stream_identity() else {
+                eprintln!("wayland-pipewire capturer did not report a PipeWire stream identity");
+                capturer.stop();
+                return ExitCode::FAILURE;
+            };
+            match wait_for_active_pipewire_graph(&identity, Duration::from_secs(2)) {
+                Ok(Some(observed)) => Some(observed),
+                Ok(None) => {
+                    eprintln!(
+                        "pw-dump did not observe active portal producer, consumer, and link for {identity:?} \
+                         while Wayland capture was running"
+                    );
+                    capturer.stop();
+                    return ExitCode::FAILURE;
+                }
+                Err(err) => {
+                    eprintln!("pw-dump active graph check failed: {err}");
+                    capturer.stop();
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            None
+        };
+        let active_pipewire_graph_observed = observed_pipewire_graph.as_ref().map(|_| true);
+        let initial_source_frames = capturer.source_frames_received();
         let display = capturer.display().clone();
         let coordinate_space = capturer.coordinate_space();
         let (encoded_width, encoded_height) = capturer.dimensions();
@@ -324,6 +377,7 @@ mod linux {
         let mut frames_compared = 0usize;
         let mut decoded_dims = (0u32, 0u32);
         let mut worst_comparison = None;
+        let mut sample_source_frames = Vec::with_capacity(frame_count);
 
         for idx in 0..frame_count {
             let encoded = match capturer.capture_and_encode() {
@@ -333,6 +387,9 @@ mod linux {
                     return ExitCode::FAILURE;
                 }
             };
+            if let Some(seq) = capturer.source_frames_received() {
+                sample_source_frames.push(seq);
+            }
             if capturer.backend_name() != initial_backend {
                 eprintln!(
                     "capture backend changed on frame {idx} from {initial_backend:?} to {:?}",
@@ -454,12 +511,59 @@ mod linux {
             if replace {
                 worst_comparison = Some(comparison);
             }
+            if idx + 1 < frame_count && args.pace_ms > 0 {
+                std::thread::sleep(Duration::from_millis(args.pace_ms));
+            }
         }
 
         capturer.stop();
         if !capturer.is_stopped() || capturer.capture_and_encode().is_ok() {
             eprintln!("capturer did not stop deterministically");
             return ExitCode::FAILURE;
+        }
+        let source_frames_received = capturer.source_frames_received();
+        let source_frames_delta =
+            source_frames_received.zip(initial_source_frames).map(|(after, before)| after.saturating_sub(before));
+        let late_source_frames_delta = (sample_source_frames.len() >= 2).then(|| {
+            let len = sample_source_frames.len();
+            sample_source_frames[len - 1].saturating_sub(sample_source_frames[len - 2])
+        });
+        let intervals_with_source_progress = (!sample_source_frames.is_empty())
+            .then(|| sample_source_frames.windows(2).filter(|pair| pair[1] > pair[0]).count());
+        let teardown_verified = capturer.teardown_verified();
+        let remaining_pipewire_streams = if let Some(observed) = observed_pipewire_graph.as_ref() {
+            match wait_for_pipewire_nodes_gone(observed, Duration::from_secs(2)) {
+                Ok(count) => Some(count),
+                Err(err) => {
+                    eprintln!("pw-dump teardown check failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            None
+        };
+        if initial_backend == "wayland-pipewire" {
+            if args.pace_ms > 0
+                && frame_count >= 2
+                && (late_source_frames_delta.unwrap_or(0) < 1 || intervals_with_source_progress.unwrap_or(0) < 1)
+            {
+                eprintln!(
+                    "Wayland PipeWire source delivery did not advance during paced capture \
+                     (delta={source_frames_delta:?}, late_delta={late_source_frames_delta:?}, \
+                     intervals_with_progress={intervals_with_source_progress:?})"
+                );
+                return ExitCode::FAILURE;
+            }
+            if teardown_verified != Some(true) {
+                eprintln!(
+                    "Wayland portal Session::Close() teardown was not verified before process exit: {teardown_verified:?}"
+                );
+                return ExitCode::FAILURE;
+            }
+            if remaining_pipewire_streams != Some(0) {
+                eprintln!("PipeWire capture stream remained active after stop(): {remaining_pipewire_streams:?}");
+                return ExitCode::FAILURE;
+            }
         }
 
         let Some(sps) = sps_info else {
@@ -491,12 +595,279 @@ mod linux {
             cells_mismatched: comparison.mismatched,
             max_channel_delta: comparison.max_delta,
             comparison_summary: comparison.to_string(),
+            source_frames_received,
+            source_frames_delta,
+            late_source_frames_delta,
+            intervals_with_source_progress,
+            active_pipewire_graph_observed,
+            teardown_verified,
+            remaining_pipewire_streams,
         };
         if let Err(err) = serde_json::to_writer(io::stdout(), &probe) {
             eprintln!("cannot serialize capture probe: {err}");
             return ExitCode::FAILURE;
         }
         ExitCode::SUCCESS
+    }
+
+    #[derive(Debug, Clone)]
+    struct ObservedPipeWireGraph {
+        producer_node_id: u32,
+        producer_serial: Option<String>,
+        consumer_node_id: u32,
+        consumer_serial: Option<String>,
+        consumer_client_id: Option<u64>,
+        consumer_client_serial: Option<String>,
+        link_serial: Option<String>,
+    }
+
+    fn json_object_serial(obj: &serde_json::Value) -> Option<String> {
+        let serial = &obj["info"]["props"]["object.serial"];
+        serial
+            .as_u64()
+            .filter(|&v| v > 0)
+            .map(|v| v.to_string())
+            .or_else(|| serial.as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "0").map(str::to_owned))
+    }
+
+    fn run_pw_dump_bounded(timeout: Duration) -> Result<Vec<serde_json::Value>> {
+        let deadline = Instant::now() + timeout;
+        let mut cmd = std::process::Command::new("pw-dump");
+        cmd.arg("-N").stdout(Stdio::piped()).stderr(Stdio::piped());
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates `pw-dump` (plus any wrapper
+        // descendants) in its own process group so a timeout kills the whole group cleanly.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().context("cannot execute pw-dump")?;
+        let pgid = i32::try_from(child.id()).ok();
+
+        let mut stdout = child.stdout.take().context("pw-dump stdout pipe missing")?;
+        let mut stderr = child.stderr.take().context("pw-dump stderr pipe missing")?;
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1);
+        let (err_tx, err_rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            let _ = out_tx.send(buf);
+        });
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            let _ = err_tx.send(buf);
+        });
+
+        let status = loop {
+            if let Some(status) = child.try_wait().context("cannot poll pw-dump process")? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                if let Some(pgid) = pgid {
+                    // SAFETY: `pgid` is the positive process-group ID we created for `child`.
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("pw-dump timed out after {} ms", timeout.as_millis());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        };
+
+        let kill_pgid = || {
+            if let Some(pgid) = pgid {
+                // SAFETY: `pgid` is the positive process-group ID we created for `child`.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        };
+        let stdout_budget = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(200));
+        let stdout_bytes = out_rx.recv_timeout(stdout_budget).map_err(|_| {
+            kill_pgid();
+            anyhow::anyhow!("timed out draining pw-dump stdout after process exit")
+        })?;
+        let stderr_budget = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(200));
+        let stderr_bytes = err_rx.recv_timeout(stderr_budget).map_err(|_| {
+            kill_pgid();
+            anyhow::anyhow!("timed out draining pw-dump stderr after process exit")
+        })?;
+        if !status.success() {
+            bail!("pw-dump exited with status {} ({})", status, String::from_utf8_lossy(&stderr_bytes).trim());
+        }
+        let objects: serde_json::Value = serde_json::from_slice(&stdout_bytes).map_err(|err| {
+            let preview = String::from_utf8_lossy(&stdout_bytes);
+            let snippet: String = preview.chars().take(240).collect();
+            anyhow::anyhow!("cannot parse pw-dump JSON output: {err} (stdout preview: {snippet:?})")
+        })?;
+        let Some(arr) = objects.as_array() else {
+            bail!("pw-dump output was not a JSON array");
+        };
+        Ok(arr.clone())
+    }
+
+    fn wait_for_active_pipewire_graph(
+        identity: &PipeWireStreamIdentity,
+        timeout: Duration,
+    ) -> Result<Option<ObservedPipeWireGraph>> {
+        let Some(consumer_node_id) = identity.consumer_node_id else {
+            bail!("wayland-pipewire backend did not report consumer stream node ID while active");
+        };
+        let self_pid = serde_json::json!(std::process::id());
+        let deadline = Instant::now() + timeout;
+        let mut last_summary = String::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if !last_summary.is_empty() {
+                    eprintln!("{last_summary}");
+                }
+                return Ok(None);
+            }
+            match run_pw_dump_bounded(remaining) {
+                Ok(arr) => {
+                    let own_clients: Vec<(u64, Option<String>)> = arr
+                        .iter()
+                        .filter(|obj| {
+                            obj["type"] == "PipeWire:Interface:Client"
+                                && obj["info"]["props"]["application.process.id"] == self_pid
+                        })
+                        .filter_map(|obj| obj["id"].as_u64().map(|id| (id, json_object_serial(obj))))
+                        .collect();
+                    let producer = arr.iter().find(|obj| {
+                        obj["type"] == "PipeWire:Interface:Node"
+                            && match identity.producer_serial.as_deref() {
+                                Some(serial) => json_object_serial(obj).as_deref() == Some(serial),
+                                None => obj["id"] == serde_json::json!(identity.producer_node_id),
+                            }
+                    });
+                    let consumer = arr.iter().find(|obj| {
+                        obj["type"] == "PipeWire:Interface:Node"
+                            && obj["id"] == serde_json::json!(consumer_node_id)
+                            && obj["info"]["props"]["client.id"].as_u64().is_some_and(|cid| {
+                                own_clients.iter().any(|(id, serial)| *id == cid && serial.is_some())
+                            })
+                    });
+                    let resolved_producer_id = producer
+                        .and_then(|p| p["id"].as_u64())
+                        .and_then(|id| u32::try_from(id).ok())
+                        .unwrap_or(identity.producer_node_id);
+                    let link = arr.iter().find(|obj| {
+                        obj["type"] == "PipeWire:Interface:Link"
+                            && obj["info"]["output-node-id"] == serde_json::json!(resolved_producer_id)
+                            && obj["info"]["input-node-id"] == serde_json::json!(consumer_node_id)
+                            && obj["info"]["state"] == "active"
+                    });
+                    if let (Some(prod), Some(cons), Some(lnk)) = (producer, consumer, link) {
+                        let consumer_client_id = cons["info"]["props"]["client.id"].as_u64();
+                        let consumer_client_serial = consumer_client_id.and_then(|cid| {
+                            own_clients.iter().find(|(id, _)| *id == cid).and_then(|(_, serial)| serial.clone())
+                        });
+                        if consumer_client_serial.is_some() {
+                            return Ok(Some(ObservedPipeWireGraph {
+                                producer_node_id: resolved_producer_id,
+                                producer_serial: json_object_serial(prod).or_else(|| identity.producer_serial.clone()),
+                                consumer_node_id,
+                                consumer_serial: json_object_serial(cons),
+                                consumer_client_id,
+                                consumer_client_serial,
+                                link_serial: json_object_serial(lnk),
+                            }));
+                        }
+                    }
+                    last_summary = format!(
+                        "active PipeWire graph incomplete for {identity:?}: \
+                         own_clients={own_clients:?} producer_present={} consumer_present={} active_link_present={}",
+                        producer.is_some(),
+                        consumer.is_some(),
+                        link.is_some()
+                    );
+                }
+                Err(err) => {
+                    if Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+    }
+
+    fn wait_for_pipewire_nodes_gone(observed: &ObservedPipeWireGraph, timeout: Duration) -> Result<usize> {
+        let self_pid = serde_json::json!(std::process::id());
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("timed out waiting for PipeWire objects {observed:?} to disappear");
+            }
+            match run_pw_dump_bounded(remaining) {
+                Ok(arr) => {
+                    let leftovers: Vec<&serde_json::Value> = arr
+                        .iter()
+                        .filter(|obj| {
+                            let is_producer = obj["type"] == "PipeWire:Interface:Node"
+                                && match observed.producer_serial.as_deref() {
+                                    Some(serial) => json_object_serial(obj).as_deref() == Some(serial),
+                                    None => obj["id"] == serde_json::json!(observed.producer_node_id),
+                                };
+                            let is_consumer = obj["type"] == "PipeWire:Interface:Node"
+                                && match observed.consumer_serial.as_deref() {
+                                    Some(serial) => json_object_serial(obj).as_deref() == Some(serial),
+                                    None => {
+                                        obj["id"] == serde_json::json!(observed.consumer_node_id)
+                                            && obj["info"]["props"]["application.process.id"] == self_pid
+                                    }
+                                };
+                            let is_link = obj["type"] == "PipeWire:Interface:Link"
+                                && match observed.link_serial.as_deref() {
+                                    Some(serial) => json_object_serial(obj).as_deref() == Some(serial),
+                                    None => {
+                                        obj["info"]["output-node-id"] == serde_json::json!(observed.producer_node_id)
+                                            && obj["info"]["input-node-id"]
+                                                == serde_json::json!(observed.consumer_node_id)
+                                    }
+                                };
+                            let is_consumer_client = obj["type"] == "PipeWire:Interface:Client"
+                                && match observed.consumer_client_serial.as_deref() {
+                                    Some(serial) => json_object_serial(obj).as_deref() == Some(serial),
+                                    None => {
+                                        observed
+                                            .consumer_client_id
+                                            .is_some_and(|cid| obj["id"] == serde_json::json!(cid))
+                                            && obj["info"]["props"]["application.process.id"] == self_pid
+                                    }
+                                };
+                            is_producer || is_consumer || is_link || is_consumer_client
+                        })
+                        .collect();
+                    if leftovers.is_empty() || Instant::now() >= deadline {
+                        if !leftovers.is_empty() {
+                            eprintln!("remaining PipeWire objects for {observed:?}: {leftovers:?}");
+                        }
+                        return Ok(leftovers.len());
+                    }
+                }
+                Err(err) => {
+                    // `pw-dump` in PipeWire 1.0.x can occasionally emit malformed JSON when a node
+                    // is destroyed mid-sync right after `stop()`; retry until the deadline so a
+                    // clean post-teardown JSON snapshot must still be parsed.
+                    if Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
     }
 
     pub struct Context<'a> {

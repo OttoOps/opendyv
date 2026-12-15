@@ -1,11 +1,15 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::Write as _;
-use std::os::fd::AsFd;
+use std::io::{self, Write as _};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
@@ -23,7 +27,9 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1:
 use crate::capture::parse_ppm;
 use crate::expect::{Injector, LogTail};
 use crate::supervisor::{Supervisor, deadline};
-use crate::{Context, DisplayProbe, HEIGHT, WIDTH, check_capture, expect, probe_capture_error, probe_displays};
+use crate::{
+    CaptureProbe, Context, DisplayProbe, HEIGHT, WIDTH, check_capture, expect, probe_capture_paced, probe_displays,
+};
 
 const PORTAL_TOOL: Duration = Duration::from_secs(30);
 const OUTPUT: &str = "HEADLESS-1";
@@ -42,7 +48,8 @@ const SHIFT_MASK: u32 = 1;
 const XKB_V1: u32 = 1;
 const WHEEL_STEP: f64 = 15.0;
 
-pub const TOOLS: &[&str] = &["sway", "swaymsg", "grim", "dbus-daemon", "dbus-send", "pipewire", "wireplumber"];
+pub const TOOLS: &[&str] =
+    &["sway", "swaymsg", "grim", "dbus-daemon", "dbus-send", "pipewire", "pw-dump", "wireplumber"];
 
 const KEYMAP: &str = r#"xkb_keymap {
     xkb_keycodes "opendyv-lab" {
@@ -107,7 +114,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let mut input = InputWorker::connect(supervisor, runtime.join(&display), context.timeout)?;
     (context.say)("session: virtual pointer and keyboard attached to seat0");
 
-    start_portal_stack(supervisor, context, &runtime, &config_home)?;
+    let _portal_relay = start_portal_stack(supervisor, context, &runtime, &config_home, &display)?;
 
     let log_path = supervisor.dir().join("lab-wayland.jsonl");
     let mut log = LogTail::new(&log_path);
@@ -132,23 +139,170 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     })?;
     (context.say)(&format!("capture (grim, wlr-screencopy): {comparison}"));
 
+    verify_wayland_h264_capture(supervisor, context)?;
+
     expect::input_round(supervisor, &mut log, &mut input, context.timeout, context.say)?;
 
     verify_multi_output_hidpi_discovery(supervisor, context)?;
 
-    let capture_err = probe_capture_error(supervisor, deadline(context.timeout)?)?;
-    supervisor.check_daemons()?;
-    if !capture_err.to_lowercase().contains("wayland") || !capture_err.contains("$DISPLAY") {
-        bail!("unexpected pure-Wayland capture error message: {capture_err}");
-    }
-    (context.say)("capture (H264ScreenCapturer pure Wayland): returned actionable error (Portal/PipeWire pending)");
-
-    (context.gap)(
-        "pixels are read through wlr-screencopy (grim); frames from the portal's PipeWire ScreenCast stream are not compared",
-    );
     (context.gap)(
         "input goes through the wlroots virtual pointer and keyboard; /dev/uinput (ydotool) injection is not exercised",
     );
+    Ok(())
+}
+
+fn verify_wayland_h264_capture(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
+    // Capture 5 paced frames at 2 fps (keyframe_interval = 4 -> exact IDR frames at indices 0 and 4)
+    // over XDG Desktop Portal ScreenCast + PipeWire at native 1280x720, proving sustained live
+    // PipeWire buffer delivery (>= 3 distinct source frames) and verified portal/PipeWire teardown
+    // before process exit, plus downscaled 640x360.
+    let full = probe_capture_paced(supervisor, WIDTH, 2, 5, 150, deadline(context.timeout)?)?;
+    supervisor.check_daemons()?;
+    validate_wayland_capture_probe(&full, (WIDTH, HEIGHT), 5, &[0, 4], 3, 3)?;
+    (context.say)(&format!(
+        "capture (H264ScreenCapturer {} {}x{}): {} frames (+{} live source frames, +{} in final interval, \
+         {} IDR independently decoded, SPS profile={} flags={:#04x} level={}, portal+PipeWire teardown verified), {}",
+        full.backend,
+        full.decoded_width,
+        full.decoded_height,
+        full.frames_decoded,
+        full.source_frames_delta.unwrap_or(0),
+        full.late_source_frames_delta.unwrap_or(0),
+        full.independent_keyframe_decodes,
+        full.sps_profile_idc,
+        full.sps_constraint_flags,
+        full.sps_level_idc,
+        full.comparison_summary,
+    ));
+
+    let scaled = probe_capture_paced(supervisor, WIDTH / 2, 4, 2, 150, deadline(context.timeout)?)?;
+    supervisor.check_daemons()?;
+    validate_wayland_capture_probe(&scaled, (WIDTH / 2, HEIGHT / 2), 2, &[0], 1, 1)?;
+    (context.say)(&format!(
+        "capture (H264ScreenCapturer {} downscaled {}x{}): {} frames (+{} live source frames, +{} in final interval, \
+         SPS profile={} flags={:#04x} level={}, portal+PipeWire teardown verified), {}",
+        scaled.backend,
+        scaled.decoded_width,
+        scaled.decoded_height,
+        scaled.frames_decoded,
+        scaled.source_frames_delta.unwrap_or(0),
+        scaled.late_source_frames_delta.unwrap_or(0),
+        scaled.sps_profile_idc,
+        scaled.sps_constraint_flags,
+        scaled.sps_level_idc,
+        scaled.comparison_summary,
+    ));
+    Ok(())
+}
+
+fn validate_wayland_capture_probe(
+    probe: &CaptureProbe,
+    expected_dims: (u32, u32),
+    expected_frames: usize,
+    expected_keyframes: &[usize],
+    min_source_frames: u64,
+    min_progress_intervals: usize,
+) -> Result<()> {
+    if probe.backend != "wayland-pipewire" {
+        bail!("expected capture backend \"wayland-pipewire\", got {:?}", probe.backend);
+    }
+    if probe.coordinate_space != DisplayCoordinateSpace::Logical {
+        bail!("expected DisplayCoordinateSpace::Logical on Wayland capture, got {:?}", probe.coordinate_space);
+    }
+    if probe.display.name != OUTPUT || probe.display.width != WIDTH || probe.display.height != HEIGHT {
+        bail!("unexpected Wayland capture display metadata: {:?}", probe.display);
+    }
+    if (probe.encoded_width, probe.encoded_height) != expected_dims {
+        bail!(
+            "unexpected H.264 encoded dimensions {}x{}, expected {}x{}",
+            probe.encoded_width,
+            probe.encoded_height,
+            expected_dims.0,
+            expected_dims.1
+        );
+    }
+    if (probe.decoded_width, probe.decoded_height) != expected_dims {
+        bail!(
+            "unexpected H.264 decoded dimensions {}x{}, expected {}x{}",
+            probe.decoded_width,
+            probe.decoded_height,
+            expected_dims.0,
+            expected_dims.1
+        );
+    }
+    if probe.frames_captured != expected_frames
+        || probe.frames_decoded != expected_frames
+        || probe.frames_compared != expected_frames
+    {
+        bail!(
+            "expected {expected_frames} captured, decoded & compared frames, got captured={} decoded={} compared={}",
+            probe.frames_captured,
+            probe.frames_decoded,
+            probe.frames_compared
+        );
+    }
+    if probe.keyframe_indices != expected_keyframes {
+        bail!("expected exact IDR keyframes {:?}, got {:?}", expected_keyframes, probe.keyframe_indices);
+    }
+    if probe.independent_keyframe_decodes != expected_keyframes.len() {
+        bail!(
+            "expected {} independent IDR keyframe decodes, got {}",
+            expected_keyframes.len(),
+            probe.independent_keyframe_decodes
+        );
+    }
+    if probe.sps_profile_idc != 66 || (probe.sps_constraint_flags & 0x40) == 0 || probe.sps_level_idc > 31 {
+        bail!(
+            "H.264 SPS incompatible with SDP profile-level-id=42e01f: profile_idc={} constraint_flags={:#04x} level_idc={}",
+            probe.sps_profile_idc,
+            probe.sps_constraint_flags,
+            probe.sps_level_idc
+        );
+    }
+    if probe.source_frames_delta.unwrap_or(0) < min_source_frames {
+        bail!(
+            "expected PipeWire source frame sequence to advance by at least {min_source_frames} during paced capture, \
+             got delta={:?} (total={:?})",
+            probe.source_frames_delta,
+            probe.source_frames_received
+        );
+    }
+    if probe.late_source_frames_delta.unwrap_or(0) < 1 {
+        bail!(
+            "expected PipeWire source frame sequence to keep advancing into the final paced interval, \
+             got late_delta={:?} (intervals_with_progress={:?})",
+            probe.late_source_frames_delta,
+            probe.intervals_with_source_progress
+        );
+    }
+    if probe.intervals_with_source_progress.unwrap_or(0) < min_progress_intervals {
+        bail!(
+            "expected PipeWire source frame sequence to advance across at least {min_progress_intervals} paced interval(s), \
+             got {:?} (late_delta={:?})",
+            probe.intervals_with_source_progress,
+            probe.late_source_frames_delta
+        );
+    }
+    if probe.active_pipewire_graph_observed != Some(true) {
+        bail!(
+            "expected active portal producer and consumer PipeWire objects to be observed before stop(), got {:?}",
+            probe.active_pipewire_graph_observed
+        );
+    }
+    if probe.teardown_verified != Some(true) {
+        bail!(
+            "expected verified XDG Desktop Portal Session::Close() teardown before process exit, got {:?}",
+            probe.teardown_verified
+        );
+    }
+    if probe.remaining_pipewire_streams != Some(0) {
+        bail!("PipeWire capture stream remained active after stop(): {:?}", probe.remaining_pipewire_streams);
+    }
+    if probe.cells_checked != opendyv_lab::fiducial::COLUMNS * opendyv_lab::fiducial::ROWS
+        || probe.cells_mismatched != 0
+    {
+        bail!("decoded H.264 fiducial mismatch: {}", probe.comparison_summary);
+    }
     Ok(())
 }
 
@@ -292,10 +446,11 @@ fn start_portal_stack(
     context: &Context,
     runtime: &Path,
     config_home: &Path,
-) -> Result<()> {
+    wayland_display: &str,
+) -> Result<PortalWaylandRelay> {
     let wlr = config_home.join("xdg-desktop-portal-wlr");
     fs::create_dir_all(&wlr)?;
-    fs::write(wlr.join("config"), format!("[screencast]\noutput_name={OUTPUT}\nchooser_type=none\n"))?;
+    fs::write(wlr.join("config"), format!("[screencast]\noutput_name={OUTPUT}\nchooser_type=none\nmax_fps=10\n"))?;
     let portals = config_home.join("xdg-desktop-portal");
     fs::create_dir_all(&portals)?;
     fs::write(
@@ -303,12 +458,23 @@ fn start_portal_stack(
         "[preferred]\ndefault=wlr\norg.freedesktop.impl.portal.ScreenCast=wlr\norg.freedesktop.impl.portal.Screenshot=wlr\n",
     )?;
 
+    // Ubuntu 24.04 ships xdg-desktop-portal-wlr 0.7.1, which rejects headless pixman wlroots
+    // outputs because it checks `screencopy_frame_info[DMABUF].format != 0` unconditionally even
+    // though its PipeWire stream subsequently runs over WL_SHM. Expose a private Wayland socket
+    // solely to `dbus-daemon` (which activates xdg-desktop-portal-wlr) that supplies the missing
+    // `linux_dmabuf` format hint during pixman screencopy negotiation; opendyv-lab and
+    // probe-capture still talk directly to sway's unmodified Wayland socket.
+    let portal_wayland = "wayland-portal";
+    let relay = PortalWaylandRelay::start(runtime.join(portal_wayland), runtime.join(wayland_display))?;
+
     let bus = runtime.join("bus");
     let address = format!("--address=unix:path={}", bus.display());
-    supervisor.start(
+    supervisor.start_with(
         "dbus-daemon",
         "dbus-daemon",
         ["--session", "--nofork", "--nopidfile", "--nosyslog", address.as_str()],
+        &[("WAYLAND_DISPLAY", portal_wayland)],
+        None,
     )?;
     supervisor.wait_for(context.timeout, "the session bus socket", |_, _| Ok(is_socket(&bus).then_some(())))?;
 
@@ -336,6 +502,512 @@ fn start_portal_stack(
     (context.say)(&format!(
         "session: private D-Bus, PipeWire with WirePlumber, portal ScreenCast v{version} (xdg-desktop-portal-wlr)"
     ));
+    Ok(relay)
+}
+
+#[derive(Default)]
+struct ScreencopyFrameProbe {
+    shm: Option<(u32, u32, u32)>,
+    saw_dmabuf: bool,
+}
+
+#[derive(Default)]
+struct ScreencopyShimState {
+    registry_oids: HashSet<u32>,
+    screencopy_globals: HashSet<u32>,
+    manager_oids: HashSet<u32>,
+    frames: HashMap<u32, ScreencopyFrameProbe>,
+}
+
+impl ScreencopyShimState {
+    fn drm_fourcc_from_wl_shm(wl_shm_fmt: u32) -> u32 {
+        match wl_shm_fmt {
+            0 => u32::from_le_bytes(*b"AR24"),
+            1 => u32::from_le_bytes(*b"XR24"),
+            other => other,
+        }
+    }
+
+    fn read_u32(msg: &[u8], off: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(msg.get(off..off + 4)?.try_into().ok()?))
+    }
+
+    fn read_wl_str(msg: &[u8], off: usize) -> Option<(&[u8], usize)> {
+        let len = Self::read_u32(msg, off)? as usize;
+        if len == 0 {
+            return None;
+        }
+        let start = off.checked_add(4)?;
+        let end = start.checked_add(len)?;
+        let bytes = msg.get(start..end - 1)?;
+        let padded = (len + 3) & !3;
+        Some((bytes, start.checked_add(padded)?))
+    }
+
+    fn process_client_message(&mut self, msg: &[u8], out: &mut Vec<u8>) {
+        let (Some(oid), Some(size_op)) = (Self::read_u32(msg, 0), Self::read_u32(msg, 4)) else {
+            out.extend_from_slice(msg);
+            return;
+        };
+        let op = size_op & 0xffff;
+        if oid == 1 && op == 1 {
+            // wl_display::get_registry(new_id)
+            if let Some(reg_id) = Self::read_u32(msg, 8) {
+                self.registry_oids.insert(reg_id);
+            }
+        } else if self.registry_oids.contains(&oid) && op == 0 {
+            // wl_registry::bind(name: u32, interface: string, version: u32, id: new_id)
+            if let Some(name) = Self::read_u32(msg, 8)
+                && let Some((iface, after_str)) = Self::read_wl_str(msg, 12)
+                && let Some(new_id) = Self::read_u32(msg, after_str + 4)
+                && (self.screencopy_globals.contains(&name) || iface == b"zwlr_screencopy_manager_v1")
+            {
+                self.manager_oids.insert(new_id);
+            }
+        } else if self.manager_oids.contains(&oid) && (op == 0 || op == 1) {
+            // zwlr_screencopy_manager_v1::capture_output / capture_output_region(frame: new_id, ...)
+            if let Some(frame_id) = Self::read_u32(msg, 8) {
+                self.frames.insert(frame_id, ScreencopyFrameProbe::default());
+            }
+        } else if self.frames.contains_key(&oid) && op == 2 && msg.len() == 12 {
+            // Headless sway does not generate synthetic damage on a static fiducial screen, so
+            // `copy_with_damage` (op 2) stalls on back-to-back portal sessions. Rewrite it to
+            // unconditional `copy` (op 0); `max_fps=10` in xdg-desktop-portal-wlr paces frames.
+            out.extend_from_slice(&oid.to_le_bytes());
+            out.extend_from_slice(&(12u32 << 16).to_le_bytes());
+            out.extend_from_slice(&msg[8..12]);
+            return;
+        }
+        out.extend_from_slice(msg);
+    }
+
+    fn process_server_message(&mut self, msg: &[u8], out: &mut Vec<u8>) {
+        let (Some(oid), Some(size_op)) = (Self::read_u32(msg, 0), Self::read_u32(msg, 4)) else {
+            out.extend_from_slice(msg);
+            return;
+        };
+        let op = size_op & 0xffff;
+        if oid == 1 && op == 1 {
+            // wl_display::delete_id(id)
+            if let Some(deleted) = Self::read_u32(msg, 8) {
+                self.registry_oids.remove(&deleted);
+                self.manager_oids.remove(&deleted);
+                self.frames.remove(&deleted);
+            }
+        } else if self.registry_oids.contains(&oid) && op == 0 {
+            // wl_registry::global(name, interface, version)
+            if let Some(name) = Self::read_u32(msg, 8)
+                && let Some((iface, _)) = Self::read_wl_str(msg, 12)
+                && iface == b"zwlr_screencopy_manager_v1"
+            {
+                self.screencopy_globals.insert(name);
+            }
+        } else if let Some(probe) = self.frames.get_mut(&oid) {
+            match op {
+                0 if msg.len() == 24 => {
+                    if let (Some(fmt), Some(w), Some(h)) =
+                        (Self::read_u32(msg, 8), Self::read_u32(msg, 12), Self::read_u32(msg, 16))
+                        && w > 0
+                        && h > 0
+                    {
+                        probe.shm = Some((Self::drm_fourcc_from_wl_shm(fmt), w, h));
+                    }
+                }
+                5 => {
+                    probe.saw_dmabuf = true;
+                }
+                6 if msg.len() == 8 => {
+                    if !probe.saw_dmabuf
+                        && let Some((drm_fmt, w, h)) = probe.shm
+                    {
+                        // zwlr_screencopy_frame_v1::linux_dmabuf(format, width, height)
+                        let header = (20u32 << 16) | 5;
+                        for word in [oid, header, drm_fmt, w, h] {
+                            out.extend_from_slice(&word.to_le_bytes());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.extend_from_slice(msg);
+    }
+}
+
+struct PortalWaylandRelay {
+    socket_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl PortalWaylandRelay {
+    fn start(socket_path: PathBuf, target_path: PathBuf) -> Result<Self> {
+        let _ = fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path)
+            .with_context(|| format!("cannot bind portal Wayland relay at {}", socket_path.display()))?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_accept = Arc::clone(&stop);
+        let accept_thread = std::thread::Builder::new()
+            .name("portal-wl-relay".into())
+            .spawn(move || {
+                let mut children = Vec::new();
+                while !stop_accept.load(Ordering::Acquire) {
+                    let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    // SAFETY: `pfd` points to a single initialized `pollfd`.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if rc <= 0 {
+                        continue;
+                    }
+                    match listener.accept() {
+                        Ok((client, _)) => {
+                            let target = target_path.clone();
+                            let stop_conn = Arc::clone(&stop_accept);
+                            if let Ok(handle) = std::thread::Builder::new()
+                                .name("portal-wl-conn".into())
+                                .spawn(move || relay_wayland_connection(client, &target, &stop_conn))
+                            {
+                                children.push(handle);
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(_) => break,
+                    }
+                }
+                for child in children {
+                    let _ = child.join();
+                }
+            })
+            .context("cannot spawn portal Wayland relay thread")?;
+        Ok(Self { socket_path, stop, accept_thread: Some(accept_thread) })
+    }
+}
+
+impl Drop for PortalWaylandRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+fn connect_unix_nonblocking(target_path: &Path, stop: &AtomicBool, timeout: Duration) -> io::Result<UnixStream> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = target_path.as_os_str().as_bytes();
+    // SAFETY: socket returns a new fd or -1 on error; wrapped immediately in OwnedFd.
+    let raw_fd =
+        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` was created above and is owned exclusively here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    // SAFETY: `sockaddr_un` is a plain C struct safe to zero-initialize.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid Wayland socket path"));
+    }
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "relay stopped during connect"));
+        }
+        // SAFETY: `addr` is initialized for `addr_len` bytes and `fd` is a valid AF_UNIX socket.
+        let rc = unsafe { libc::connect(fd.as_raw_fd(), (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        let raw = err.raw_os_error();
+        if raw == Some(libc::EAGAIN) {
+            // On Linux AF_UNIX, EAGAIN means the listener backlog is full and `connect()` must be
+            // retried rather than assuming `poll(POLLOUT)` completed the connection.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out connecting to Wayland socket"));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            continue;
+        }
+        if raw != Some(libc::EINPROGRESS) {
+            return Err(err);
+        }
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "relay stopped during connect"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out connecting to Wayland socket"));
+            }
+            let step_ms = remaining.min(Duration::from_millis(50)).as_millis().clamp(1, i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+            // SAFETY: `pfd` points to one initialized `pollfd`.
+            let prc = unsafe { libc::poll(&mut pfd, 1, step_ms) };
+            if prc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io::Error::last_os_error());
+            }
+            if prc == 0 {
+                continue;
+            }
+            let mut so_error: libc::c_int = 0;
+            let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `so_error` and `opt_len` are valid initialized stack pointers.
+            let grc = unsafe {
+                libc::getsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&raw mut so_error).cast::<libc::c_void>(),
+                    &raw mut opt_len,
+                )
+            };
+            if grc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if so_error != 0 {
+                return Err(io::Error::from_raw_os_error(so_error));
+            }
+            // Confirm the socket is actually connected before handing it back.
+            // SAFETY: `peer` is a plain C struct safe to zero-initialize.
+            let mut peer: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            let mut peer_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            // SAFETY: `peer` and `peer_len` point to valid initialized stack storage.
+            let peer_rc = unsafe {
+                libc::getpeername(fd.as_raw_fd(), (&raw mut peer).cast::<libc::sockaddr>(), &raw mut peer_len)
+            };
+            if peer_rc == 0 {
+                return Ok(UnixStream::from(fd));
+            }
+            let peer_err = io::Error::last_os_error();
+            if peer_err.raw_os_error() == Some(libc::ENOTCONN) {
+                break;
+            }
+            return Err(peer_err);
+        }
+    }
+    Ok(UnixStream::from(fd))
+}
+
+fn relay_wayland_connection(client: UnixStream, target_path: &Path, stop: &AtomicBool) {
+    let Ok(server) = connect_unix_nonblocking(target_path, stop, Duration::from_secs(2)) else {
+        return;
+    };
+    if client.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut state = ScreencopyShimState::default();
+    let mut c2s_buf = Vec::new();
+    let mut s2c_buf = Vec::new();
+    let mut pending_c2s_fds: Vec<OwnedFd> = Vec::new();
+    let mut pending_s2c_fds: Vec<OwnedFd> = Vec::new();
+    let mut scratch = [0u8; 16 * 1024];
+
+    while !stop.load(Ordering::Acquire) {
+        let mut pfds = [
+            libc::pollfd { fd: client.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: server.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: `pfds` points to two initialized `pollfd` structs.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 50) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            continue;
+        }
+
+        if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            match recv_with_fds(client.as_raw_fd(), &mut scratch) {
+                Ok((0, fds)) if fds.is_empty() => break,
+                Ok((n, fds)) => {
+                    c2s_buf.extend_from_slice(&scratch[..n]);
+                    pending_c2s_fds.extend(fds);
+                    let mut out = Vec::with_capacity(c2s_buf.len());
+                    drain_wayland_messages(&mut c2s_buf, |msg| {
+                        state.process_client_message(msg, &mut out);
+                    });
+                    // Queue SCM_RIGHTS fds until at least one complete Wayland message is ready so
+                    // fragmented FD-bearing messages never inject extra bytes into the stream.
+                    if !out.is_empty() {
+                        let fds_to_send = std::mem::take(&mut pending_c2s_fds);
+                        if send_all_with_fds(server.as_raw_fd(), &out, &fds_to_send, stop).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+
+        if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            match recv_with_fds(server.as_raw_fd(), &mut scratch) {
+                Ok((0, fds)) if fds.is_empty() => break,
+                Ok((n, fds)) => {
+                    s2c_buf.extend_from_slice(&scratch[..n]);
+                    pending_s2c_fds.extend(fds);
+                    let mut out = Vec::with_capacity(s2c_buf.len() + 32);
+                    drain_wayland_messages(&mut s2c_buf, |msg| {
+                        state.process_server_message(msg, &mut out);
+                    });
+                    if !out.is_empty() {
+                        let fds_to_send = std::mem::take(&mut pending_s2c_fds);
+                        if send_all_with_fds(client.as_raw_fd(), &out, &fds_to_send, stop).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn drain_wayland_messages(buf: &mut Vec<u8>, mut on_msg: impl FnMut(&[u8])) {
+    let mut consumed = 0usize;
+    while buf.len() - consumed >= 8 {
+        let size_op = u32::from_le_bytes(buf[consumed + 4..consumed + 8].try_into().unwrap());
+        let size = (size_op >> 16) as usize;
+        if size < 8 || buf.len() - consumed < size {
+            break;
+        }
+        on_msg(&buf[consumed..consumed + size]);
+        consumed += size;
+    }
+    if consumed > 0 {
+        buf.drain(..consumed);
+    }
+}
+
+fn recv_with_fds(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+    // Use `cmsghdr`-aligned storage so `CMSG_FIRSTHDR` / `CMSG_NXTHDR` dereferences are always aligned.
+    // SAFETY: `cmsghdr` is a plain C struct safe to zero-initialize.
+    let mut cmsg_space: [libc::cmsghdr; 32] = unsafe { std::mem::zeroed() };
+    let cmsg_bytes = std::mem::size_of_val(&cmsg_space);
+    // SAFETY: zero-initializing `msghdr` and setting valid pointers for the duration of `recvmsg`.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_space.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_bytes;
+
+    let n = loop {
+        // SAFETY: `msg` points to valid buffers owned by this stack frame.
+        let rc = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        break rc as usize;
+    };
+
+    let mut fds = Vec::new();
+    // SAFETY: `CMSG_FIRSTHDR` / `CMSG_NXTHDR` iterate valid control messages written by `recvmsg`.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let data_ptr = libc::CMSG_DATA(cmsg);
+                let header_len = libc::CMSG_LEN(0) as usize;
+                let data_len = ((*cmsg).cmsg_len).saturating_sub(header_len);
+                let count = data_len / std::mem::size_of::<RawFd>();
+                for idx in 0..count {
+                    let mut raw_fd: RawFd = 0;
+                    std::ptr::copy_nonoverlapping(
+                        data_ptr.add(idx * std::mem::size_of::<RawFd>()),
+                        (&raw mut raw_fd).cast::<u8>(),
+                        std::mem::size_of::<RawFd>(),
+                    );
+                    fds.push(OwnedFd::from_raw_fd(raw_fd));
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    Ok((n, fds))
+}
+
+fn send_all_with_fds(fd: RawFd, data: &[u8], fds: &[OwnedFd], stop: &AtomicBool) -> io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let mut sent = 0usize;
+    let mut fds_sent = fds.is_empty();
+    let raw_fds: Vec<RawFd> = fds.iter().map(AsRawFd::as_raw_fd).collect();
+
+    while sent < data.len() {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "relay stopped during write"));
+        }
+        let slice = &data[sent..];
+        let mut iov = libc::iovec { iov_base: slice.as_ptr() as *mut libc::c_void, iov_len: slice.len() };
+        // SAFETY: `msghdr` is zero-initialized and populated with valid stack pointers.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+
+        let mut cmsg_buf: Vec<libc::cmsghdr> = Vec::new();
+        if !fds_sent {
+            let fds_bytes = raw_fds.len() * std::mem::size_of::<RawFd>();
+            // SAFETY: `CMSG_SPACE` and `CMSG_LEN` compute standard alignment-padded sizes.
+            let space = unsafe { libc::CMSG_SPACE(fds_bytes as u32) } as usize;
+            let hdr_count = space.div_ceil(std::mem::size_of::<libc::cmsghdr>()).max(1);
+            // SAFETY: `cmsghdr` is a plain C struct safe to zero-initialize.
+            cmsg_buf.resize_with(hdr_count, || unsafe { std::mem::zeroed() });
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+            msg.msg_controllen = space;
+            // SAFETY: `cmsg_buf` is `cmsghdr`-aligned and has at least `CMSG_SPACE(fds_bytes)` bytes.
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes as u32) as usize;
+                std::ptr::copy_nonoverlapping(raw_fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(cmsg), fds_bytes);
+            }
+        }
+
+        // SAFETY: `msg` references stack-owned buffers valid for the duration of `sendmsg`.
+        let rc = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                // SAFETY: `pfd` points to one initialized `pollfd`.
+                let prc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                if prc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return Err(io::Error::last_os_error());
+                }
+                continue;
+            }
+            return Err(err);
+        }
+        sent += rc as usize;
+        fds_sent = true;
+    }
     Ok(())
 }
 
@@ -663,6 +1335,122 @@ mod tests {
         assert!(multi_output_ready(valid.as_bytes()));
         assert!(!multi_output_ready(valid.replace("2.0", "1.0").as_bytes()));
         assert!(!multi_output_ready(valid.replace(r#""x":1280"#, r#""x":0"#).as_bytes()));
+    }
+
+    #[test]
+    fn screencopy_shim_injects_dmabuf_hint_only_for_tracked_pixman_frames() {
+        let mut shim = ScreencopyShimState::default();
+        let wl_msg = |oid: u32, op: u16, words: &[u32]| -> Vec<u8> {
+            let size = (8 + words.len() * 4) as u32;
+            let mut buf = Vec::with_capacity(size as usize);
+            buf.extend_from_slice(&oid.to_le_bytes());
+            buf.extend_from_slice(&((size << 16) | u32::from(op)).to_le_bytes());
+            for w in words {
+                buf.extend_from_slice(&w.to_le_bytes());
+            }
+            buf
+        };
+        let wl_str_words = |s: &str| -> Vec<u32> {
+            let bytes = s.as_bytes();
+            let len = bytes.len() + 1;
+            let padded = (len + 3) & !3;
+            let mut raw = vec![0u8; padded];
+            raw[..bytes.len()].copy_from_slice(bytes);
+            let mut words = vec![len as u32];
+            for chunk in raw.as_chunks::<4>().0 {
+                words.push(u32::from_le_bytes(*chunk));
+            }
+            words
+        };
+
+        // Client gets registry id=2, server announces zwlr_screencopy_manager_v1 global name=24.
+        let mut out = Vec::new();
+        shim.process_client_message(&wl_msg(1, 1, &[2]), &mut out);
+        let mut global_words = vec![24];
+        global_words.extend(wl_str_words("zwlr_screencopy_manager_v1"));
+        global_words.push(3);
+        out.clear();
+        shim.process_server_message(&wl_msg(2, 0, &global_words), &mut out);
+
+        // Client binds global 24 to manager id=6, then captures output into frame id=10.
+        let mut bind_words = vec![24];
+        bind_words.extend(wl_str_words("zwlr_screencopy_manager_v1"));
+        bind_words.extend([3, 6]);
+        out.clear();
+        shim.process_client_message(&wl_msg(2, 0, &bind_words), &mut out);
+        shim.process_client_message(&wl_msg(6, 0, &[10, 1, 7]), &mut out);
+
+        // Tracked frame receives buffer(XRGB8888=1, 1280, 720, 5120) then buffer_done without linux_dmabuf.
+        out.clear();
+        shim.process_server_message(&wl_msg(10, 0, &[1, 1280, 720, 5120]), &mut out);
+        assert_eq!(out.len(), 24);
+        out.clear();
+        shim.process_server_message(&wl_msg(10, 6, &[]), &mut out);
+        // Must emit linux_dmabuf(XR24, 1280, 720) (20 bytes) + original buffer_done (8 bytes).
+        assert_eq!(out.len(), 28);
+        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 10);
+        assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), (20 << 16) | 5);
+        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), u32::from_le_bytes(*b"XR24"));
+
+        // copy_with_damage (op 2) on a tracked frame rewrites to unconditional copy (op 0).
+        out.clear();
+        shim.process_client_message(&wl_msg(10, 2, &[42]), &mut out);
+        assert_eq!(out, wl_msg(10, 0, &[42]));
+
+        // If compositor already emitted linux_dmabuf, buffer_done passes through unmodified.
+        out.clear();
+        shim.process_client_message(&wl_msg(6, 0, &[11, 1, 7]), &mut out);
+        out.clear();
+        shim.process_server_message(&wl_msg(11, 0, &[1, 1280, 720, 5120]), &mut out);
+        shim.process_server_message(&wl_msg(11, 5, &[u32::from_le_bytes(*b"XR24"), 1280, 720]), &mut out);
+        out.clear();
+        shim.process_server_message(&wl_msg(11, 6, &[]), &mut out);
+        assert_eq!(out.len(), 8);
+
+        // Unrelated object id=99 is untouched in both directions.
+        out.clear();
+        shim.process_client_message(&wl_msg(99, 2, &[42]), &mut out);
+        assert_eq!(out, wl_msg(99, 2, &[42]));
+        out.clear();
+        shim.process_server_message(&wl_msg(99, 0, &[1, 1280, 720, 5120]), &mut out);
+        shim.process_server_message(&wl_msg(99, 6, &[]), &mut out);
+        assert_eq!(out.len(), 32);
+    }
+
+    #[test]
+    fn relay_preserves_fragmented_fd_bearing_messages_without_injecting_bytes() {
+        let dir = crate::TestDir::new();
+        let server_path = dir.join("server.sock");
+        let proxy_path = dir.join("proxy.sock");
+        let server_listener = UnixListener::bind(&server_path).unwrap();
+        let relay = PortalWaylandRelay::start(proxy_path.clone(), server_path).unwrap();
+
+        let client = UnixStream::connect(&proxy_path).unwrap();
+        let (server, _) = server_listener.accept().unwrap();
+
+        // Build a 16-byte Wayland message and send its first 4 bytes together with an SCM_RIGHTS
+        // fd, followed by the remaining 12 bytes in a second send.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&5u32.to_le_bytes());
+        payload.extend_from_slice(&(16u32 << 16).to_le_bytes());
+        payload.extend_from_slice(&7u32.to_le_bytes());
+        payload.extend_from_slice(&4096u32.to_le_bytes());
+
+        let (pipe_r, _pipe_w) = io::pipe().unwrap();
+        let stop = AtomicBool::new(false);
+        let owned_r = OwnedFd::from(pipe_r);
+        send_all_with_fds(client.as_raw_fd(), &payload[..4], &[owned_r], &stop).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        send_all_with_fds(client.as_raw_fd(), &payload[4..], &[], &stop).unwrap();
+
+        let mut received = [0u8; 64];
+        let (n, fds) = recv_with_fds(server.as_raw_fd(), &mut received).unwrap();
+        assert_eq!(&received[..n], payload.as_slice(), "relay must not insert bytes before fragmented fd messages");
+        assert_eq!(fds.len(), 1, "relay must preserve the attached SCM_RIGHTS fd");
+
+        drop(client);
+        drop(server);
+        drop(relay);
     }
 
     #[test]

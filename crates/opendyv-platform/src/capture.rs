@@ -10,6 +10,9 @@ use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo};
 
+#[cfg(target_os = "linux")]
+mod wayland_pipewire;
+
 const MIN_ENCODED_DIM: u32 = 16;
 const OPENH264_MAX_LONG_EDGE: u32 = 3840;
 const OPENH264_MAX_SHORT_EDGE: u32 = 2160;
@@ -81,6 +84,16 @@ pub struct AnnexBFrameInfo {
     pub sps: Option<H264SpsInfo>,
 }
 
+/// PipeWire stream producer/consumer identifiers observed by the Wayland capture backend for
+/// integration verification (`opendyv-lab-smoke`).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipeWireStreamIdentity {
+    pub producer_node_id: u32,
+    pub producer_serial: Option<String>,
+    pub consumer_node_id: Option<u32>,
+}
+
 struct CapturedFrame {
     width: usize,
     height: usize,
@@ -93,6 +106,15 @@ trait CaptureBackend: Send {
     fn backend_name(&self) -> &'static str;
     fn capture_rgba(&mut self) -> Result<CapturedFrame, PlatformError>;
     fn stop(&mut self);
+    fn source_frames_received(&self) -> Option<u64> {
+        None
+    }
+    fn teardown_verified(&self) -> Option<bool> {
+        None
+    }
+    fn pipewire_stream_identity(&self) -> Option<PipeWireStreamIdentity> {
+        None
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -100,6 +122,15 @@ trait CaptureBackend {
     fn backend_name(&self) -> &'static str;
     fn capture_rgba(&mut self) -> Result<CapturedFrame, PlatformError>;
     fn stop(&mut self);
+    fn source_frames_received(&self) -> Option<u64> {
+        None
+    }
+    fn teardown_verified(&self) -> Option<bool> {
+        None
+    }
+    fn pipewire_stream_identity(&self) -> Option<PipeWireStreamIdentity> {
+        None
+    }
 }
 
 struct OpenedBackend {
@@ -111,8 +142,8 @@ struct OpenedBackend {
 
 /// Cross-platform screen capturer + OpenH264 Annex-B encoder.
 ///
-/// Captures frames through a platform-specific backend (direct bounded X11 XShm/GetImage on Linux
-/// X11, `xcap` on Windows/macOS, with Linux Wayland Portal/PipeWire ready to plug in next),
+/// Captures frames through a platform-specific backend (XDG Desktop Portal `ScreenCast` + PipeWire
+/// on Linux Wayland, direct bounded X11 XShm/GetImage on Linux X11, `xcap` on Windows/macOS),
 /// resamples RGBA with a separable bilinear/triangle filter, converts to I420 YUV, and encodes
 /// Constrained-Baseline-compatible Level 3.1 H.264 Annex-B for Skydive's `"screen"` WebRTC track.
 pub struct H264ScreenCapturer {
@@ -131,6 +162,9 @@ pub struct H264ScreenCapturer {
     frame_index: u64,
     frames_since_reinit: u64,
     keyframe_interval: u64,
+    last_source_frames_received: Option<u64>,
+    teardown_verified: Option<bool>,
+    pipewire_identity: Option<PipeWireStreamIdentity>,
 }
 
 impl H264ScreenCapturer {
@@ -187,6 +221,7 @@ impl H264ScreenCapturer {
         let encoder = build_encoder(target_width as u32, target_height as u32, fps, keyframe_interval)?;
         let yuv_buf = YUVBuffer::new(target_width, target_height);
         let backend_name = opened.backend.backend_name();
+        let pipewire_identity = opened.backend.pipewire_stream_identity();
 
         Ok(Self {
             backend: Some(opened.backend),
@@ -204,10 +239,14 @@ impl H264ScreenCapturer {
             frame_index: 0,
             frames_since_reinit: 0,
             keyframe_interval,
+            last_source_frames_received: None,
+            teardown_verified: None,
+            pipewire_identity,
         })
     }
 
-    /// Returns the name of the active capture backend (e.g. `"x11-shm"`, `"x11-getimage"`, `"xcap"`).
+    /// Returns the name of the active capture backend (e.g. `"wayland-pipewire"`, `"x11-shm"`,
+    /// `"x11-getimage"`, `"xcap"`).
     pub fn backend_name(&self) -> &'static str {
         self.backend.as_deref().map_or(self.backend_name, CaptureBackend::backend_name)
     }
@@ -252,8 +291,29 @@ impl H264ScreenCapturer {
     pub fn stop(&mut self) {
         if let Some(mut backend) = self.backend.take() {
             self.backend_name = backend.backend_name();
+            self.last_source_frames_received = backend.source_frames_received();
+            self.pipewire_identity = backend.pipewire_stream_identity().or_else(|| self.pipewire_identity.take());
             backend.stop();
+            self.teardown_verified = backend.teardown_verified();
         }
+    }
+
+    #[doc(hidden)]
+    pub fn source_frames_received(&self) -> Option<u64> {
+        self.backend.as_deref().and_then(CaptureBackend::source_frames_received).or(self.last_source_frames_received)
+    }
+
+    #[doc(hidden)]
+    pub fn teardown_verified(&self) -> Option<bool> {
+        self.backend.as_deref().and_then(CaptureBackend::teardown_verified).or(self.teardown_verified)
+    }
+
+    #[doc(hidden)]
+    pub fn pipewire_stream_identity(&self) -> Option<PipeWireStreamIdentity> {
+        self.backend
+            .as_deref()
+            .and_then(CaptureBackend::pipewire_stream_identity)
+            .or_else(|| self.pipewire_identity.clone())
     }
 
     /// Captures one frame from the active backend, reconciles geometry/scaling, and encodes it to
@@ -958,24 +1018,7 @@ mod linux {
                 }
                 open_x11_backend(target, allow_shm)
             }
-            DisplayServer::Wayland => {
-                if has_nonempty_env("DISPLAY") {
-                    Err(PlatformError::Capture(
-                        "Wayland screen capture requires the XDG Desktop Portal / PipeWire backend \
-                         (not yet implemented); refusing to capture rootless XWayland via $DISPLAY \
-                         because native Wayland windows are not visible there. Run in an X11 session \
-                         or pass --no-video."
-                            .into(),
-                    ))
-                } else {
-                    Err(PlatformError::Capture(
-                        "Wayland screen capture requires the XDG Desktop Portal / PipeWire backend \
-                         (not yet implemented); $DISPLAY is unset so X11 capture is unavailable. \
-                         Run in an X11 session or pass --no-video."
-                            .into(),
-                    ))
-                }
-            }
+            DisplayServer::Wayland => super::wayland_pipewire::open_wayland_backend(target),
             DisplayServer::Headless | DisplayServer::Windows | DisplayServer::MacOS => Err(PlatformError::Capture(
                 "no active graphical session detected ($WAYLAND_DISPLAY and $DISPLAY are unset)".into(),
             )),

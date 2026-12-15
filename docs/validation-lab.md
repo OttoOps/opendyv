@@ -79,7 +79,12 @@ ordinary runner user:
 The Wayland session uses sway because sway draws nothing above a fullscreen
 window when no bar is configured. Weston's desktop shell keeps its panel above
 fullscreen windows at scale 2, which breaks the pixel check. The runner
-configures the portal backend to share `HEADLESS-1` without a chooser dialog.
+configures the portal backend to share `HEADLESS-1` without a chooser dialog,
+and exposes a private Wayland relay socket only to `dbus-daemon` (which
+activates `xdg-desktop-portal-wlr` 0.7.1 on Ubuntu 24.04) so the portal can
+complete `wlr-screencopy` v3 negotiation under headless `pixman` while
+streaming real `WL_SHM` pixels over PipeWire. `opendyv-lab` and the capture
+probes talk directly to sway's unmodified Wayland socket.
 
 The runner keeps one virtual pointer and one virtual keyboard open for the
 whole Wayland session, because short-lived tools such as `wlrctl` add and
@@ -116,10 +121,15 @@ events.
    fallback (`x11-getimage`), verifies SPS compatibility with
    `profile-level-id=42e01f` (including `constraint_set1_flag`), and checks
    all 160 fiducial cells on every decoded frame within lossy YUV420
-   tolerance. On Wayland (both pure Wayland with `$DISPLAY` unset and
-   Wayland sessions with `$DISPLAY` set), it verifies that attempting
-   `H264ScreenCapturer` returns an actionable error until the PipeWire/Portal
-   backend lands.
+   tolerance. On Wayland (`$DISPLAY` unset), the runner captures H.264 Annex-B
+   frames through `H264ScreenCapturer` over XDG Desktop Portal `ScreenCast` +
+   PipeWire (`wayland-pipewire`) at native `1280x720` (5 frames, exact IDR
+   cadence, independent keyframe decoding) and bilinear-downscaled `640x360`,
+   verifies SPS `42e01f` compatibility and all 160 fiducial cells per frame,
+   and confirms deterministic PipeWire and portal session teardown. In the X11
+   session's Wayland-with-`$DISPLAY` fallback check, it verifies that broken
+   Wayland capture fails with an actionable error instead of falling back to
+   rootless XWayland.
 6. Inject input and read each log line with
    `opendyv_lab::record::Record::parse_line`. A line that does not parse fails
    the run. The runner expects:
@@ -213,9 +223,10 @@ handles Wayland input so a stalled compositor cannot block cleanup.
 
 - The Wayland session has no Xwayland. Native Wayland display discovery is
   exercised against sway (`wl_output` + `xdg-output-unstable-v1`), including a
-  second HiDPI output at scale 2. The lab still compares pixels from `grim` over
-  wlr-screencopy and queries the portal's ScreenCast version without opening a
-  PipeWire stream.
+  second HiDPI output at scale 2. Screen capture is exercised end-to-end over
+  both `grim` (wlr-screencopy) and `H264ScreenCapturer` (XDG Desktop Portal
+  `ScreenCast` + PipeWire `wayland-pipewire`) against `xdg-desktop-portal-wlr`
+  without an interactive chooser dialog.
 - Wayland input goes through the wlroots virtual pointer and virtual keyboard.
   The `ydotool` path through `/dev/uinput` that `opendyv` uses on compositors
   that block virtual input needs root or a `uinput` group, which neither the
@@ -223,9 +234,36 @@ handles Wayland input so a stalled compositor cannot block cleanup.
 - The fiducial capture and input checks run at scale 1 with one output;
   multi-output HiDPI (scale 2) is currently verified for display discovery on
   Wayland.
-- Only sway is covered on Wayland. GNOME, KDE and Weston are not.
+- Only sway is covered on Wayland in automated CI. GNOME, KDE and Weston are
+  not.
 - The runner's virtual keyboard keymap holds only `a` and Shift, so the
   Wayland run covers those two keys.
 - No test shows that the WirePlumber override keeps the host's devices
   closed. In the container, WirePlumber lists no ALSA device even with its
   defaults, so the two setups look the same there.
+
+## Manual verification on GNOME Wayland
+
+Because automated CI runs headless sway with `xdg-desktop-portal-wlr`, verify
+interactive portal consent, PipeWire streaming, and GNOME/Mutter teardown on a
+live GNOME Wayland desktop:
+
+```sh
+cargo run -- doctor
+cargo run -p opendyv-lab --bin opendyv-lab-smoke -- probe-capture --max-width 1280 --fps 2 --frames 5 --pace-ms 150
+```
+
+Checklist:
+
+1. `opendyv doctor` reports `display_server: wayland`, `display_coordinate_space: logical`,
+   accurate logical dimensions and HiDPI `scale_factor`, and the Portal/PipeWire capture note.
+2. `probe-capture` opens GNOME's screen-sharing portal dialog once (no per-frame prompts or
+   screenshot flashes).
+3. Cancelling the portal dialog returns a clear cancellation error and leaves no GNOME
+   recording indicator active.
+4. Accepting the primary monitor (while moving the pointer or showing a changing window so a
+   damage-driven compositor emits live frames) streams H.264 frames (`wayland-pipewire`),
+   enforces live PipeWire source-frame progress across the paced loop, verifies `Session::Close()`
+   and PipeWire producer/consumer/link cleanup on `H264ScreenCapturer::stop()`, and clears the
+   GNOME recording indicator (deterministic `opendyv run` Ctrl-C / `/quit` worker join is wired
+   in the follow-up runner lifecycle PR for `#18`).

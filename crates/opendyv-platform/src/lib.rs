@@ -78,8 +78,8 @@ fn diagnostics_notes(display_server: DisplayServer, input_backend: InputBackendK
     match display_server {
         DisplayServer::Wayland => {
             notes.push(
-                "Wayland detected: native XDG Desktop Portal / PipeWire screen capture is not yet implemented; \
-                 run in an X11 session or pass --no-video until PipeWire capture lands."
+                "Wayland detected: screen capture uses XDG Desktop Portal ScreenCast + PipeWire \
+                 (may prompt once for screen-sharing consent)."
                     .into(),
             );
             match input_backend {
@@ -161,5 +161,11 @@ mod tests {
         let notes = diagnostics_notes(DisplayServer::X11, InputBackendKind::Enigo);
         assert!(notes.iter().any(|n| n.contains("XTest (enigo)")));
         assert!(!notes.iter().any(|n| n.contains("xdotool")));
+    }
+
+    #[test]
+    fn wayland_diagnostics_notes_reflect_portal_pipewire_capture() {
+        let notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::LinuxYdotool);
+        assert!(notes.iter().any(|n| n.contains("XDG Desktop Portal ScreenCast + PipeWire")));
     }
 }
