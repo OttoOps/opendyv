@@ -107,7 +107,7 @@ Extracted directly from `SkydiveTransceiver.LocalPeer` (`0x100bd5478` and `0x100
 ### Client -> Server
 | `type` | Purpose |
 | --- | --- |
-| `input.text.append` | Send user prompt/message (`event_id`, `text`, optional `submission_id`) |
+| `input.text.append` | Send user prompt/message (`event_id`, `source: "typed"`, `text`, optional `submission_id`) |
 | `computer.command.results` | Report executed command outcomes (`batch_seq`, `results[]`, timings) |
 | `computer.input.nack` | Reject stale/conflicting command batch |
 | `tool.result.submit` | Submit tool execution result (`call_id`, output) |

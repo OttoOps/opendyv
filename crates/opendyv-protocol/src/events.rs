@@ -203,13 +203,20 @@ pub struct CommandExecutionResult {
     pub timing: Option<CommandTiming>,
 }
 
+fn default_text_source() -> String {
+    "typed".into()
+}
+
 /// Outbound JSON events sent from the client over the Skydive WebRTC DataChannel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClientEvent {
     #[serde(rename = "input.text.append")]
     InputTextAppend {
-        client_event_id: String,
+        #[serde(rename = "event_id", alias = "client_event_id")]
+        event_id: String,
+        #[serde(default = "default_text_source")]
+        source: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         submission_id: Option<String>,
         text: String,
@@ -239,7 +246,8 @@ pub enum ClientEvent {
 impl ClientEvent {
     pub fn text_prompt(text: impl Into<String>) -> Self {
         Self::InputTextAppend {
-            client_event_id: Uuid::new_v4().to_string(),
+            event_id: Uuid::new_v4().to_string(),
+            source: default_text_source(),
             submission_id: Some(Uuid::new_v4().to_string()),
             text: text.into(),
         }
@@ -257,6 +265,18 @@ impl ClientEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_prompt_serializes_skydive_event_id_and_typed_source() {
+        let bytes = ClientEvent::text_prompt("hello").to_wire_bytes().unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(wire["type"], "input.text.append");
+        assert_eq!(wire["source"], "typed");
+        assert_eq!(wire["text"], "hello");
+        assert!(wire["event_id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(wire["submission_id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(wire.get("client_event_id").is_none());
+    }
 
     #[test]
     fn roundtrips_audio_clear_exact_wire_string() {
