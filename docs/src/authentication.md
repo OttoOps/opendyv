@@ -14,7 +14,9 @@ Codex CLI.
    locked refresh through `codex app-server` when the token is expired or near
    expiry.
 3. **Codex app-server JSON-RPC**: spawns `codex app-server` and queries
-   `account/read`, then `getAuthStatus` when that gives no usable token. The
+   `account/read`. When that returns no token and does not say you are signed
+   out, `opendyv` uses a usable token from `auth.json` if there is one, and
+   otherwise asks `getAuthStatus`. The
    `codex` binary is the first that exists of: `CODEX_CLI_PATH`, `codex` on
    `PATH`, `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`,
    `/usr/local/bin`, and on macOS the copies bundled in `ChatGPT.app` and
@@ -57,7 +59,8 @@ By default `<base>` is `https://chatgpt.com/backend-api`. Override it with
 [opendyv-mock](mock-server.md)):
 
 ```sh
-opendyv probe --backend-url http://127.0.0.1:9000/backend-api
+env -u OPENDYV_ACCOUNT_ID OPENDYV_ACCESS_TOKEN=synthetic \
+  opendyv probe --backend-url http://127.0.0.1:9000/backend-api
 ```
 
 Plain `http://` is accepted only for loopback hosts (`127.0.0.0/8`, `::1`, and

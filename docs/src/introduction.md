@@ -15,8 +15,8 @@ Windows and macOS have native capture and input backends, but their CI jobs
 and release builds are paused during Linux bring-up
 ([#15](https://github.com/OttoOps/opendyv/issues/15)). These pages describe
 the `main` branch, which is ahead of the latest release; see
-[Getting started](getting-started.md#install-a-release) for what the release
-lacks.
+[Getting started](getting-started.md#install-a-release) for what releases up
+to v0.7.0 lack.
 
 ## Architecture
 

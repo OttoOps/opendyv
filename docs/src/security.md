@@ -22,9 +22,12 @@ cancel that prompt, `opendyv` does not fall back to `ydotool`. A direct
 
 Passing `--dry-run` to `opendyv run` or `opendyv exec` logs parsed commands
 without initializing live input backends or injecting pointer or keyboard
-events. Ink and annotation commands still update the local overlay, screen
-capture still runs, and confirmation requests are approved without a prompt
-because nothing is injected. Start with `--dry-run` whenever testing a new
+events. Ink and annotation commands still update `opendyv`'s overlay state.
+
+`opendyv run --dry-run` still shares your screen with the session unless you
+also pass `--no-video`, and approves confirmation requests without a prompt,
+because nothing is injected; a confirmation that Skydive cancels or a safety
+check denies stays refused. Start with `--dry-run` whenever testing a new
 prompt, backend, or display configuration.
 
 ## Credential-bearing targets
@@ -40,7 +43,9 @@ carries the OAuth bearer token:
   proxy, and `localhost` is pinned to `127.0.0.1` and `::1`.
 - **Subprocess scrubbing**: `pf` (Perfuncted) is launched with
   `OPENDYV_ACCESS_TOKEN` and `OPENDYV_ACCOUNT_ID` removed from its environment.
-  `ydotool` inherits `opendyv`'s environment unchanged.
+  `ydotool` is not scrubbed: it inherits `opendyv`'s environment, including
+  those two variables, plus `YDOTOOL_SOCKET` set to the socket `opendyv`
+  found.
 - **Bounded requests**: each backend request has a 15-second time budget, and
   a success body larger than 256 KiB after decoding is refused.
 
@@ -66,12 +71,15 @@ before anything is sent to it:
 
 ## Output and error redaction
 
-- `probe` output, discovery logs, session IDs, debug answer logs, and the
-  session's status lines, error messages and confirmation prompts replace the
-  access token and the account ID with `<redacted>`, while parsed in-memory
-  values stay intact. In `probe` output, discovery logs, and those session
-  lines, server-supplied text also has terminal escape sequences and control
-  characters removed.
+- `probe` output and discovery logs replace the access token and the account
+  ID with `<redacted>`, and remove terminal escape sequences and control
+  characters from server-supplied text.
+- The session ID line and debug answer logs replace the access token and the
+  account ID with `<redacted>`.
+- The session's status lines, error messages, and confirmation prompts replace
+  the access token with `<redacted>` and escape terminal control characters.
+  They do not promise to redact the account ID.
+- Parsed in-memory values stay intact.
 - Other output, including `opendyv doctor` (which prints your account ID) and
   logs at `RUST_LOG=debug`, carries no such promise. Read it before you share
   it.

@@ -84,7 +84,7 @@ DataChannel.
 - `--no-ice-servers`: use no ICE servers (host candidates only, including
   loopback) for offline local runs. Conflicts with `--ice-server`.
 
-Interactive stdin while a session is active:
+Interactive stdin while a session is active and no confirmation is waiting:
 
 - `/clear`: clear active overlay annotations.
 - `/quit` or `/exit`: end the session cleanly.
@@ -92,16 +92,17 @@ Interactive stdin while a session is active:
 
 When Skydive asks you to confirm an action, `opendyv` prints
 `[confirm #<code>] "<prompt>" -> reply [y <code> / n]`, with a new random code
-each time. Type `y` and that code to approve, or `n` to deny. Lines typed
-before the prompt appeared are discarded, so they cannot approve it. When stdin
-is not a terminal, or has closed, confirmations are denied. With `--dry-run`
-they are approved without a prompt, because no input is injected.
+each time, and reads your next lines as the reply. Type `y` and that code to
+approve, or `n` to deny; `/quit` or `/exit` ends the session. Lines `opendyv`
+had already read before the prompt appeared are discarded, except `/quit` and
+`/exit`, so they cannot approve it. When stdin is not a terminal, or has
+closed, confirmations are denied. With `--dry-run` they are approved without a
+prompt, because no input is injected.
 
-When Skydive cancels a command batch, `opendyv` interrupts the running command
-where it can (long typing and scrolling run in small chunks), skips the queued
-pointer and keyboard commands and reports them as cancelled, still runs `stop`
-and `hangup`, and tries to release the keys and buttons it holds. A failed
-release is logged.
+When Skydive cancels commands, `opendyv` interrupts the running command where
+it can (long typing and scrolling run in small chunks), drops the cancelled
+commands it has not started, still runs `stop` and `hangup`, and tries to
+release the keys and buttons it holds. A failed release is logged.
 
 A server error ends the session, and `opendyv run` exits non-zero.
 

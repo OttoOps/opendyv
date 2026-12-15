@@ -24,10 +24,12 @@ With `--peer`, the mock peer:
   on Ctrl-C.
 
 `opendyv-mock` prints its backend base URL and signaling URL when it starts.
-Point `opendyv run` at the signaling URL:
+Point `opendyv run` at the signaling URL. The examples use a synthetic token
+and clear `OPENDYV_ACCOUNT_ID`, so no real credential reaches the mock, which
+records request headers:
 
 ```sh
-OPENDYV_ACCESS_TOKEN=synthetic cargo run -- run \
+env -u OPENDYV_ACCOUNT_ID OPENDYV_ACCESS_TOKEN=synthetic cargo run -- run \
   --signaling-url http://127.0.0.1:9000/realtime/sd \
   --no-ice-servers \
   --dry-run
@@ -50,7 +52,7 @@ env -u OPENDYV_SIGNALING_URL -u OPENDYV_ACCOUNT_ID OPENDYV_ACCESS_TOKEN=syntheti
 You can also point `opendyv probe` at the mock's backend base URL:
 
 ```sh
-OPENDYV_ACCESS_TOKEN=synthetic cargo run -- probe \
+env -u OPENDYV_ACCOUNT_ID OPENDYV_ACCESS_TOKEN=synthetic cargo run -- probe \
   --backend-url http://127.0.0.1:9000/backend-api
 ```
 

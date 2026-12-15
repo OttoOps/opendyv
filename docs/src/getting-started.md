@@ -2,7 +2,7 @@
 
 ## Install a release
 
-This site documents the `main` branch. Release v0.7.0 predates engine
+This site documents the `main` branch. Releases up to v0.7.0 predate engine
 discovery in `opendyv run` (`--backend-url`, `--no-discovery`), the Wayland
 portal/EIS input backend and the hardened `ydotool` backend, confirmation
 codes, and `--telemetry-report`. Until the next release, build from source to
