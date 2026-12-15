@@ -21,11 +21,18 @@ Documentation: https://ottoops.com/opendyv/
 
 ## Install
 
-On Linux x86_64, download the `opendyv-<version>-x86_64-unknown-linux-gnu.tar.gz`
-archive and `SHA256SUMS` from the [latest release](https://github.com/OttoOps/opendyv/releases/latest).
-[Verify the checksum and build attestation](https://ottoops.com/opendyv/getting-started.html#install-a-release),
-then extract the archive and copy the `opendyv` binary to a directory on your
-`PATH`.
+On Linux x86_64, download the package for your distribution and `SHA256SUMS`
+from the [latest release](https://github.com/OttoOps/opendyv/releases/latest).
+[Verify the download](https://ottoops.com/opendyv/getting-started.html#install-a-release),
+then run the matching command in the download directory.
+
+| Distribution | Install |
+|---|---|
+| Debian or Ubuntu | `sudo apt install ./opendyv_*_amd64.deb` |
+| Fedora | `sudo dnf install ./opendyv-*.x86_64.rpm` |
+
+If your release only offers a `.tar.gz` archive, extract it and copy the
+`opendyv` binary to a directory on your `PATH`.
 
 Run `opendyv doctor` in the desktop session you want to share to check your
 display server, input backend, monitors, audio and sign-in.

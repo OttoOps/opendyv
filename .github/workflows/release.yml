@@ -21,6 +21,7 @@ on:
       - .github/CODE_OF_CONDUCT.md
       - .github/scripts/is_release_bump.py
       - .github/scripts/changelog_notes.py
+      - .github/scripts/package-linux.sh
   workflow_dispatch:
 
 permissions: {}
@@ -86,7 +87,7 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
           # Temporarily disabled during Linux bring-up (#15):
           # - target: x86_64-pc-windows-msvc
           #   os: windows-latest
@@ -136,7 +137,13 @@ jobs:
         if: matrix.target == 'x86_64-apple-darwin'
         run: test "$(lipo -archs "$BIN")" = x86_64
 
-      - name: Package
+      - name: Build and verify Debian and RPM packages
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          sudo apt-get install -y dpkg-dev rpm cpio
+          bash .github/scripts/package-linux.sh
+
+      - name: Package archives
         env:
           COPYFILE_DISABLE: "1"
         run: |
@@ -154,13 +161,16 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARCHIVE }}
-          path: dist/${{ env.ARCHIVE }}.*
+          path: |
+            dist/${{ env.ARCHIVE }}.*
+            dist/*.deb
+            dist/*.rpm
           if-no-files-found: error
 
   checksums:
     name: checksums
     if: ${{ !cancelled() && needs.build.result == 'success' }}
-    needs: [build]
+    needs: [version, build]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -171,10 +181,13 @@ jobs:
           merge-multiple: true
       - name: Write SHA256SUMS
         working-directory: dist
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           shopt -s nullglob
-          archives=(opendyv-*.tar.gz opendyv-*.zip)
-          sha256sum "${archives[@]}" > SHA256SUMS
+          test -f "opendyv-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          assets=(opendyv-*.tar.gz opendyv-*.zip "opendyv_${VERSION}-1_amd64.deb" "opendyv-$VERSION-1.x86_64.rpm")
+          sha256sum "${assets[@]}" > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:

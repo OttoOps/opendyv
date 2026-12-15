@@ -2,25 +2,34 @@
 
 ## Install a release
 
-Download the Linux x86_64 build from the
-[latest release](https://github.com/OttoOps/opendyv/releases/latest).
-Save `opendyv-<version>-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS` in
-a new directory. On Windows and macOS, [build from source](#build-from-source)
+On Linux x86_64, download `SHA256SUMS` and **one** asset from the
+[latest release](https://github.com/OttoOps/opendyv/releases/latest) into
+an empty directory. Choose `.deb` for Debian or Ubuntu, `.rpm` for Fedora,
+or the Linux `.tar.gz` archive for a manual install. Older releases only
+provide the archive. On Windows and macOS, [build from source](#build-from-source)
 while release builds are [paused](https://github.com/OttoOps/opendyv/issues/15).
 
-In the download directory, use the GitHub CLI (`gh`) to verify the build
-attestation after checking the checksum. Extract only if both checks pass.
+In that directory, check the checksum and verify the build attestation with
+the GitHub CLI (`gh`). Continue only if both checks pass.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS &&
-  gh attestation verify opendyv-*-x86_64-unknown-linux-gnu.tar.gz --repo OttoOps/opendyv &&
-  tar -xzf opendyv-*-x86_64-unknown-linux-gnu.tar.gz
+  gh attestation verify ./opendyv* --repo OttoOps/opendyv
 ```
 
-The archive holds the `opendyv` binary, `README.md`, `LICENSE`, `NOTICE`, the
-[wire protocol](protocol.md) specification, the project's banner and icons,
-and its security policy, contribution guide and Code of Conduct. Put the
-binary anywhere on your `PATH`.
+Install or upgrade using the command for your distribution. The package
+manager installs the binary in `/usr/bin` and resolves library dependencies
+from your configured repositories.
+
+| Distribution | Command |
+|---|---|
+| Debian or Ubuntu | `sudo apt install ./opendyv_*_amd64.deb` |
+| Fedora | `sudo dnf install ./opendyv-*.x86_64.rpm` |
+
+For a manual install, run `tar -xzf opendyv-*-x86_64-unknown-linux-gnu.tar.gz`
+and copy the extracted `opendyv` binary to a directory on your `PATH`.
+If switching to a package, check `command -v opendyv` for an older copy
+that takes precedence over `/usr/bin/opendyv`.
 
 ## Build from source
 
