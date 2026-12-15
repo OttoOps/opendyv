@@ -224,6 +224,22 @@ fn drain_nonblocking_pipe(pipe: &mut Option<impl Read>, buf: &mut Vec<u8>, cap: 
     }
 }
 
+/// Returns `true` when the process-wide `SIGCHLD` disposition causes Linux to auto-reap exiting
+/// children (`SIG_IGN` or `SA_NOCLDWAIT`), meaning numeric child PIDs/PGIDs cannot be guaranteed
+/// against reuse after exit.
+#[cfg(target_os = "linux")]
+fn sigchld_auto_reaps() -> bool {
+    // SAFETY: `sigaction` is a plain C struct safe to zero-initialize; querying with NULL new
+    // action is purely read-only.
+    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &raw mut old) };
+    if rc != 0 {
+        // Conservatively treat inability to inspect SIGCHLD as unsafe for numeric PGID signaling.
+        return true;
+    }
+    old.sa_sigaction == libc::SIG_IGN || (old.sa_flags & libc::SA_NOCLDWAIT) != 0
+}
+
 /// Checks whether `child` has exited without reaping it (`WNOWAIT`), keeping its PID and
 /// process-group ID reserved until `kill_probe_process_group` or final `child.wait()` completes.
 #[cfg(target_os = "linux")]
@@ -243,16 +259,22 @@ fn child_has_exited_without_reaping(child: &std::process::Child) -> Result<bool,
 
 #[cfg(target_os = "linux")]
 fn kill_probe_process_group(child: &mut std::process::Child) {
+    // Only signal the numeric process group when we can prove `SIGCHLD` does not auto-reap
+    // children AND `waitid(WNOWAIT)` confirms this child PID is still our unreaped direct child.
+    // Otherwise Linux could already have reused the PID/PGID and signaling could hit another group.
+    if sigchld_auto_reaps() || child_has_exited_without_reaping(child).is_err() {
+        return;
+    }
     if let Ok(pgid) = libc::pid_t::try_from(child.id())
         && pgid > 0
     {
-        // SAFETY: `child` was spawned with `.process_group(0)` and has not been reaped yet, so
-        // `-pgid` is guaranteed to target only this probe's process group (no PID reuse possible).
+        // SAFETY: `child` was spawned with `.process_group(0)`, `SIGCHLD` is not auto-reaping,
+        // and `waitid(WNOWAIT)` verified the leader is still unreaped, so `-pgid` exclusively
+        // identifies this probe's process group with zero PID-reuse window.
         unsafe {
             libc::kill(-pgid, libc::SIGKILL);
         }
     }
-    let _ = child.kill();
     let _ = child.wait();
 }
 

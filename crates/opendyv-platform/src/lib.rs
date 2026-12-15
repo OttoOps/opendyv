@@ -25,9 +25,9 @@ pub use display::{
 };
 pub use input::{DesktopCommandExecutor, ExecutorConfig, InputBackendKind, detect_input_backend};
 pub use linux_probe::{
-    LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe, LinuxSessionProbe, LinuxUinputProbe,
-    LinuxX11Probe, LinuxYdotoolProbe, PlatformReadiness, PortalRemoteDesktopProbe, PortalScreenCastProbe,
-    ReadinessCheck, ReadinessStatus, evaluate_platform_readiness,
+    LinuxAudioProbe, LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe, LinuxSessionProbe,
+    LinuxUinputProbe, LinuxX11Probe, LinuxYdotoolProbe, PlatformReadiness, PortalRemoteDesktopProbe,
+    PortalScreenCastProbe, ReadinessCheck, ReadinessStatus, evaluate_platform_readiness,
 };
 pub use overlay::{OverlayDrawable, OverlayState};
 
@@ -110,7 +110,7 @@ fn diagnostics_notes(
                 }
                 InputBackendKind::LinuxYdotool if portal_activatable_idle => {
                     notes.push(
-                        "Input injection fallback `ydotool` is ready, while XDG Desktop Portal is D-Bus-activatable and idle (live sessions may activate and prefer RemoteDesktop + EIS)."
+                        "Input injection fallback `ydotool` detected, while XDG Desktop Portal is D-Bus-activatable and idle (live sessions may activate and prefer RemoteDesktop + EIS; see readiness for layout usability)."
                             .into(),
                     );
                 }
@@ -168,8 +168,13 @@ fn diagnostics_notes(
 pub fn collect_diagnostics() -> PlatformDiagnostics {
     let display_server = detect_display_server();
     #[cfg(target_os = "linux")]
-    let (linux, input_backend) = {
-        let caps = linux_probe::probe_linux_capabilities(display_server);
+    let (linux, input_backend, audio_devices) = {
+        let passive_audio = audio::probe_audio_devices_passive();
+        let audio_probe = LinuxAudioProbe {
+            accessible_input_nodes: passive_audio.accessible_input_nodes,
+            accessible_output_nodes: passive_audio.accessible_output_nodes,
+        };
+        let caps = linux_probe::probe_linux_capabilities(display_server, audio_probe);
         let backend = input::select_input_backend(
             display_server,
             caps.perfuncted.selected,
@@ -177,17 +182,14 @@ pub fn collect_diagnostics() -> PlatformDiagnostics {
             caps.ydotool.cli_compatible == Some(true),
             caps.ydotool.socket_reachable,
         );
-        (Some(caps), backend)
+        (Some(caps), backend, passive_audio.devices)
     };
     #[cfg(not(target_os = "linux"))]
-    let (linux, input_backend) = (None, input::detect_input_backend(display_server));
+    let (linux, input_backend, audio_devices) =
+        (None, input::detect_input_backend(display_server), probe_audio_devices());
 
     let discovery = list_displays_detailed()
         .unwrap_or_else(|_| DisplayDiscovery::empty(DisplayCoordinateSpace::for_display_server(display_server)));
-    #[cfg(target_os = "linux")]
-    let audio_devices = audio::probe_audio_devices_passive();
-    #[cfg(not(target_os = "linux"))]
-    let audio_devices = probe_audio_devices();
     let readiness =
         evaluate_platform_readiness(display_server, input_backend, &discovery, &audio_devices, linux.as_ref());
     let portal_activatable_idle =

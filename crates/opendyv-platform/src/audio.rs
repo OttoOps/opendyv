@@ -1,7 +1,7 @@
 use cpal::traits::{DeviceTrait, HostTrait};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioDeviceSummary {
     pub name: String,
     pub is_input: bool,
@@ -36,11 +36,40 @@ pub fn probe_audio_devices() -> Vec<AudioDeviceSummary> {
     out
 }
 
+/// Passive Linux audio inventory parsed from `/proc/asound/pcm` paired with non-opening
+/// `/dev/snd/pcmC*D*<c|p>` node accessibility counts.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PassiveLinuxAudioInventory {
+    pub devices: Vec<AudioDeviceSummary>,
+    pub accessible_input_nodes: usize,
+    pub accessible_output_nodes: usize,
+}
+
+#[cfg(target_os = "linux")]
+fn snd_node_is_accessible(path: &std::path::Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    if std::fs::metadata(path).is_err() {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path; `faccessat` checks effective R/W permissions
+    // without opening the character device node.
+    unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::R_OK | libc::W_OK, libc::AT_EACCESS) == 0 }
+}
+
 /// Parses Linux `/proc/asound/pcm` lines (`CC-DD: id : name : playback N : capture M`) into
 /// passive audio inventory without opening any ALSA PCM or connecting to PipeWire/PulseAudio.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_proc_asound_pcm(contents: &str) -> Vec<AudioDeviceSummary> {
-    let mut out = Vec::new();
+pub(crate) fn parse_proc_asound_pcm_with_access(
+    contents: &str,
+    mut is_node_accessible: impl FnMut(&std::path::Path) -> bool,
+) -> PassiveLinuxAudioInventory {
+    let mut out = PassiveLinuxAudioInventory::default();
     for line in contents.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -49,12 +78,16 @@ pub(crate) fn parse_proc_asound_pcm(contents: &str) -> Vec<AudioDeviceSummary> {
         let Some((dev_id, rest)) = trimmed.split_once(':') else {
             continue;
         };
+        let dev_id = dev_id.trim();
+        let card_dev = dev_id
+            .split_once('-')
+            .and_then(|(c, d)| Some((c.trim().parse::<u32>().ok()?, d.trim().parse::<u32>().ok()?)));
         let parts: Vec<&str> = rest.split(':').map(str::trim).collect();
         if parts.is_empty() {
             continue;
         }
-        let label = parts.first().copied().filter(|s| !s.is_empty()).unwrap_or(dev_id.trim());
-        let name = format!("{} ({})", label, dev_id.trim());
+        let label = parts.first().copied().filter(|s| !s.is_empty()).unwrap_or(dev_id);
+        let name = format!("{label} ({dev_id})");
 
         let mut has_capture = false;
         let mut has_playback = false;
@@ -72,10 +105,20 @@ pub(crate) fn parse_proc_asound_pcm(contents: &str) -> Vec<AudioDeviceSummary> {
         }
 
         if has_capture {
-            out.push(AudioDeviceSummary { name: name.clone(), is_input: true, is_default: false });
+            out.devices.push(AudioDeviceSummary { name: name.clone(), is_input: true, is_default: false });
+            if let Some((card, dev)) = card_dev
+                && is_node_accessible(&std::path::PathBuf::from(format!("/dev/snd/pcmC{card}D{dev}c")))
+            {
+                out.accessible_input_nodes += 1;
+            }
         }
         if has_playback {
-            out.push(AudioDeviceSummary { name, is_input: false, is_default: false });
+            out.devices.push(AudioDeviceSummary { name, is_input: false, is_default: false });
+            if let Some((card, dev)) = card_dev
+                && is_node_accessible(&std::path::PathBuf::from(format!("/dev/snd/pcmC{card}D{dev}p")))
+            {
+                out.accessible_output_nodes += 1;
+            }
         }
     }
     out
@@ -83,13 +126,14 @@ pub(crate) fn parse_proc_asound_pcm(contents: &str) -> Vec<AudioDeviceSummary> {
 
 /// Passive, non-mutating audio device inventory for `opendyv doctor` on Linux.
 ///
-/// Reads `/proc/asound/pcm` directly instead of calling CPAL (`snd_pcm_open`), which avoids
-/// opening ALSA's `pipewire` plugin and triggering systemd `pipewire.socket` activation.
+/// Reads `/proc/asound/pcm` and checks `/dev/snd/pcmC*D*<c|p>` permissions via `faccessat`
+/// instead of calling CPAL (`snd_pcm_open`), avoiding ALSA's `pipewire` plugin and preventing
+/// systemd `pipewire.socket` activation.
 #[cfg(target_os = "linux")]
-pub(crate) fn probe_audio_devices_passive() -> Vec<AudioDeviceSummary> {
+pub(crate) fn probe_audio_devices_passive() -> PassiveLinuxAudioInventory {
     match std::fs::read_to_string("/proc/asound/pcm") {
-        Ok(contents) => parse_proc_asound_pcm(&contents),
-        Err(_) => Vec::new(),
+        Ok(contents) => parse_proc_asound_pcm_with_access(&contents, snd_node_is_accessible),
+        Err(_) => PassiveLinuxAudioInventory::default(),
     }
 }
 
@@ -98,19 +142,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_proc_asound_pcm_extracts_capture_and_playback_entries() {
+    fn parse_proc_asound_pcm_extracts_capture_and_playback_entries_and_node_access() {
         let sample = "\
 00-03: HDMI 0 : HDMI 0 : playback 1
 01-00: USB Audio : USB Audio : playback 1 : capture 1
 02-00: Mic Only : Mic Only : capture 1
 ";
-        let devices = parse_proc_asound_pcm(sample);
-        assert_eq!(devices.len(), 4);
-        assert_eq!(devices.iter().filter(|d| d.is_input).count(), 2);
-        assert_eq!(devices.iter().filter(|d| !d.is_input).count(), 2);
-        assert!(devices.iter().any(|d| d.name == "USB Audio (01-00)" && d.is_input));
-        assert!(devices.iter().any(|d| d.name == "USB Audio (01-00)" && !d.is_input));
-        assert!(devices.iter().any(|d| d.name == "HDMI 0 (00-03)" && !d.is_input));
-        assert!(devices.iter().any(|d| d.name == "Mic Only (02-00)" && d.is_input));
+        let inv = parse_proc_asound_pcm_with_access(sample, |p| {
+            p == std::path::Path::new("/dev/snd/pcmC1D0c") || p == std::path::Path::new("/dev/snd/pcmC1D0p")
+        });
+        assert_eq!(inv.devices.len(), 4);
+        assert_eq!(inv.devices.iter().filter(|d| d.is_input).count(), 2);
+        assert_eq!(inv.devices.iter().filter(|d| !d.is_input).count(), 2);
+        assert_eq!(inv.accessible_input_nodes, 1);
+        assert_eq!(inv.accessible_output_nodes, 1);
+        assert!(inv.devices.iter().any(|d| d.name == "USB Audio (01-00)" && d.is_input));
+        assert!(inv.devices.iter().any(|d| d.name == "USB Audio (01-00)" && !d.is_input));
+        assert!(inv.devices.iter().any(|d| d.name == "HDMI 0 (00-03)" && !d.is_input));
+        assert!(inv.devices.iter().any(|d| d.name == "Mic Only (02-00)" && d.is_input));
+
+        // Container case: /proc/asound/pcm visible, but /dev/snd nodes absent/inaccessible.
+        let container_inv = parse_proc_asound_pcm_with_access(sample, |_| false);
+        assert_eq!(container_inv.devices.len(), 4);
+        assert_eq!(container_inv.accessible_input_nodes, 0);
+        assert_eq!(container_inv.accessible_output_nodes, 0);
     }
 }

@@ -148,6 +148,12 @@ pub struct LinuxPerfunctedProbe {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxAudioProbe {
+    pub accessible_input_nodes: usize,
+    pub accessible_output_nodes: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinuxCapabilities {
     pub session: LinuxSessionProbe,
     pub portal: LinuxPortalProbe,
@@ -155,6 +161,8 @@ pub struct LinuxCapabilities {
     pub x11: LinuxX11Probe,
     pub ydotool: LinuxYdotoolProbe,
     pub perfuncted: LinuxPerfunctedProbe,
+    #[serde(default)]
+    pub audio: LinuxAudioProbe,
 }
 
 /// Sanitizes `$XDG_SESSION_TYPE` for diagnostic output, keeping only lowercase ASCII identifier
@@ -798,6 +806,20 @@ fn evaluate_audio_readiness(audio_devices: &[AudioDeviceSummary], linux: Option<
     let outputs = audio_devices.iter().filter(|d| !d.is_input).count();
 
     if inputs > 0 && outputs > 0 {
+        if let Some(linux) = linux
+            && (linux.audio.accessible_input_nodes == 0 || linux.audio.accessible_output_nodes == 0)
+        {
+            return ReadinessCheck {
+                status: ReadinessStatus::Degraded,
+                summary: format!(
+                    "{inputs} input, {outputs} output kernel PCM device(s) listed in /proc/asound/pcm, but /dev/snd device nodes are absent or inaccessible (audio usability unverified)"
+                ),
+                remediation: vec![
+                    "Verify /dev/snd permissions or PipeWire/PulseAudio audio access: ls -la /dev/snd && pactl info"
+                        .into(),
+                ],
+            };
+        }
         ReadinessCheck {
             status: ReadinessStatus::Ready,
             summary: format!("{inputs} input, {outputs} output audio device(s) detected"),
@@ -855,8 +877,8 @@ mod live {
     use x11rb::protocol::xproto;
 
     use super::{
-        LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe, LinuxSessionProbe,
-        LinuxUinputProbe, LinuxX11Probe, LinuxYdotoolProbe, parse_remote_desktop_properties,
+        LinuxAudioProbe, LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe,
+        LinuxSessionProbe, LinuxUinputProbe, LinuxX11Probe, LinuxYdotoolProbe, parse_remote_desktop_properties,
         parse_screencast_properties, pipewire_socket_candidates, sanitize_session_type,
     };
     use crate::DisplayServer;
@@ -942,7 +964,7 @@ mod live {
         }
     }
 
-    pub(crate) fn probe_linux_capabilities(display_server: DisplayServer) -> LinuxCapabilities {
+    pub(crate) fn probe_linux_capabilities(display_server: DisplayServer, audio: LinuxAudioProbe) -> LinuxCapabilities {
         let session = probe_session();
         let portal = probe_portal();
         let pipewire = probe_pipewire();
@@ -950,7 +972,7 @@ mod live {
         let ydotool = probe_ydotool(display_server);
         let perfuncted = probe_perfuncted();
 
-        LinuxCapabilities { session, portal, pipewire, x11, ydotool, perfuncted }
+        LinuxCapabilities { session, portal, pipewire, x11, ydotool, perfuncted, audio }
     }
 
     fn probe_session() -> LinuxSessionProbe {
@@ -1341,6 +1363,7 @@ mod tests {
             x11: LinuxX11Probe::default(),
             ydotool: LinuxYdotoolProbe::default(),
             perfuncted: LinuxPerfunctedProbe::default(),
+            audio: LinuxAudioProbe { accessible_input_nodes: 1, accessible_output_nodes: 1 },
         };
 
         assert!(linux.portal.is_eis_ready());
@@ -1358,6 +1381,19 @@ mod tests {
         assert!(readiness.input.remediation.is_empty());
         assert_eq!(readiness.audio.status, ReadinessStatus::Ready);
         assert!(readiness.audio.remediation.is_empty());
+
+        // Kernel PCM inventory without accessible /dev/snd nodes (e.g. container) must degrade audio.
+        let mut container_audio = linux.clone();
+        container_audio.audio = LinuxAudioProbe::default();
+        let container_readiness = evaluate_platform_readiness(
+            DisplayServer::Wayland,
+            InputBackendKind::LinuxWaylandPortal,
+            &discovery,
+            &sample_audio_both(),
+            Some(&container_audio),
+        );
+        assert_eq!(container_readiness.audio.status, ReadinessStatus::Degraded);
+        assert!(container_readiness.audio.summary.contains("/dev/snd"));
 
         // Missing public PipeWire socket degrades rather than hard-fails capture when ScreenCast portal is ready.
         let mut no_public_pw = linux.clone();
@@ -1413,6 +1449,7 @@ mod tests {
                 uinput: LinuxUinputProbe { exists: true, readable: true, writable: true },
             },
             perfuncted: LinuxPerfunctedProbe::default(),
+            audio: LinuxAudioProbe { accessible_input_nodes: 1, accessible_output_nodes: 1 },
         };
 
         assert!(linux.ydotool.is_ready());
@@ -1505,6 +1542,7 @@ mod tests {
                 uinput: LinuxUinputProbe { exists: true, readable: false, writable: false },
             },
             perfuncted: LinuxPerfunctedProbe::default(),
+            audio: LinuxAudioProbe::default(),
         };
 
         let discovery = authoritative_discovery(DisplayCoordinateSpace::Logical);

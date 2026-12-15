@@ -1384,6 +1384,7 @@ mod tests {
             x11: opendyv_platform::LinuxX11Probe::default(),
             ydotool: opendyv_platform::LinuxYdotoolProbe::default(),
             perfuncted: opendyv_platform::LinuxPerfunctedProbe::default(),
+            audio: opendyv_platform::LinuxAudioProbe { accessible_input_nodes: 1, accessible_output_nodes: 1 },
         };
         let diag = simulated_platform_diag(
             opendyv_platform::DisplayServer::Wayland,
