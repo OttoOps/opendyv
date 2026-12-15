@@ -29,13 +29,21 @@ use crate::supervisor::{Supervisor, check_interrupt, deadline, pause};
 use crate::{Context, HEIGHT, WIDTH};
 
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
-static NEXT_BARRIER_STEP: AtomicU64 = AtomicU64::new(0);
+static NEXT_BARRIER_ID: AtomicU64 = AtomicU64::new(1);
 
-fn next_barrier_point() -> (f64, f64) {
-    let step = NEXT_BARRIER_STEP.fetch_add(1, Ordering::Relaxed);
-    let x = 11.0 + ((step * 7) % 60) as f64;
-    let y = 13.0 + ((step * 11) % 60) as f64;
-    (x, y)
+/// Sends an ordered barrier marker request to `opendyv-lab`'s `--barrier-sock` and waits until the
+/// lab has queued the user event onto its main event loop.
+pub fn send_lab_marker(sock: &Path, marker_id: u64) -> Result<()> {
+    let mut stream = UnixStream::connect(sock)
+        .with_context(|| format!("cannot connect to opendyv-lab barrier socket {}", sock.display()))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    writeln!(stream, "{marker_id}").context("cannot write marker id to barrier socket")?;
+    stream.flush().context("cannot flush barrier socket")?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).context("cannot read barrier acknowledgment")?;
+    ensure!(reply.trim() == "ok", "unexpected opendyv-lab barrier acknowledgment: {:?}", reply.trim());
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -469,12 +477,12 @@ fn assert_no_trailing_events_via_barrier(
     log: &mut LogTail,
     timeout: Duration,
     context: &str,
-    inject_barrier: &mut dyn FnMut(&mut Supervisor, f64, f64) -> Result<()>,
+    request_marker: &mut dyn FnMut(&mut Supervisor, u64) -> Result<()>,
 ) -> Result<()> {
-    let (barrier_x, barrier_y) = next_barrier_point();
-    inject_barrier(supervisor, barrier_x, barrier_y)?;
+    let marker_id = NEXT_BARRIER_ID.fetch_add(1, Ordering::Relaxed);
+    request_marker(supervisor, marker_id)?;
     let until = deadline(timeout)?;
-    let what = format!("ordered barrier ({barrier_x}, {barrier_y}) for {context}");
+    let what = format!("ordered marker #{marker_id} for {context}");
     let mut before_barrier = Vec::new();
     loop {
         let remaining = until.saturating_duration_since(Instant::now());
@@ -482,10 +490,7 @@ fn assert_no_trailing_events_via_barrier(
             bail!("timed out after {timeout:?} waiting for {what} (observed {before_barrier:?})");
         }
         let rec = log.pop_next(supervisor, remaining, &what)?;
-        if matches!(
-            rec.event,
-            Event::Motion { x, y } | Event::Enter { x, y } if is_near(x, barrier_x) && is_near(y, barrier_y)
-        ) {
+        if matches!(rec.event, Event::Marker { id } if id == marker_id) {
             break;
         }
         before_barrier.push(rec);
@@ -1067,7 +1072,7 @@ pub fn verify_full_input_suite(
     expected_backend: InputBackendKind,
     timeout: Duration,
     say: &dyn Fn(&str),
-    inject_barrier: &mut dyn FnMut(&mut Supervisor, f64, f64) -> Result<()>,
+    request_marker: &mut dyn FnMut(&mut Supervisor, u64) -> Result<()>,
 ) -> Result<()> {
     let label = format!("{expected_backend:?}");
     let pending = log.drain(supervisor)?;
@@ -1337,7 +1342,7 @@ pub fn verify_full_input_suite(
         log,
         timeout,
         &format!("trailing events after {label} full suite"),
-        inject_barrier,
+        request_marker,
     )?;
     Ok(())
 }
@@ -1353,7 +1358,7 @@ pub fn verify_teardown_release(
     expected_backend: InputBackendKind,
     timeout: Duration,
     say: &dyn Fn(&str),
-    inject_barrier: &mut dyn FnMut(&mut Supervisor, f64, f64) -> Result<()>,
+    request_marker: &mut dyn FnMut(&mut Supervisor, u64) -> Result<()>,
 ) -> Result<()> {
     let label = format!("{expected_backend:?}");
     let pending = log.drain(supervisor)?;
@@ -1493,7 +1498,7 @@ pub fn verify_teardown_release(
         log,
         timeout,
         &format!("trailing events after {label} teardown"),
-        inject_barrier,
+        request_marker,
     )?;
 
     say(&format!(
@@ -1637,7 +1642,7 @@ pub fn verify_dry_run_isolation(
     context: &Context,
     label: &str,
     extra_env: &[(&str, &str)],
-    inject_barrier: &mut dyn FnMut(&mut Supervisor, f64, f64) -> Result<()>,
+    request_marker: &mut dyn FnMut(&mut Supervisor, u64) -> Result<()>,
 ) -> Result<()> {
     pause(Duration::from_millis(100))?;
     log.drain(supervisor)?;
@@ -1660,7 +1665,7 @@ pub fn verify_dry_run_isolation(
 
     let structured_count = run_app_dry_run_session(supervisor, context.app_bin, extra_env, context.timeout)?;
 
-    assert_no_trailing_events_via_barrier(supervisor, log, context.timeout, label, inject_barrier)?;
+    assert_no_trailing_events_via_barrier(supervisor, log, context.timeout, label, request_marker)?;
 
     (context.say)(&format!(
         "dry-run ({label}): opendyv run --dry-run ({structured_count} structured commands) + opendyv exec --dry-run ({} DSL lines) produced 0 synthetic events",
@@ -1677,7 +1682,7 @@ pub fn verify_wayland_unavailable(
     log: &mut LogTail,
     timeout: Duration,
     say: &dyn Fn(&str),
-    inject_barrier: &mut dyn FnMut(&mut Supervisor, f64, f64) -> Result<()>,
+    request_marker: &mut dyn FnMut(&mut Supervisor, u64) -> Result<()>,
 ) -> Result<()> {
     log.drain(supervisor)?;
 
@@ -1754,7 +1759,7 @@ pub fn verify_wayland_unavailable(
     );
     ydotool_session.shutdown_and_finish(supervisor)?;
 
-    assert_no_trailing_events_via_barrier(supervisor, log, timeout, "wayland unavailable", inject_barrier)?;
+    assert_no_trailing_events_via_barrier(supervisor, log, timeout, "wayland unavailable", request_marker)?;
 
     say(&format!(
         "input (wayland Unavailable): auto-detect reported Unavailable; all {count} commands + forced Portal/ydotool reported actionable errors with 0 events"
@@ -1794,7 +1799,7 @@ pub fn verify_wayland_ydotool_fallback(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
     context: &Context,
-    inject_barrier: &mut dyn FnMut(&mut Supervisor, f64, f64) -> Result<()>,
+    request_marker: &mut dyn FnMut(&mut Supervisor, u64) -> Result<()>,
 ) -> Result<()> {
     let timeout = context.timeout;
     let say = context.say;
@@ -1832,7 +1837,7 @@ if len(args) >= 2 and args[0] == "mousemove" and args[1] == "--help":
 
     // 1. Real `opendyv exec --dry-run` and `opendyv run --dry-run` must not invoke `ydotool` at all
     //    (not even `mousemove --help`).
-    verify_dry_run_isolation(supervisor, log, context, "wayland ydotool env", &extra_env, inject_barrier)?;
+    verify_dry_run_isolation(supervisor, log, context, "wayland ydotool env", &extra_env, request_marker)?;
     ensure!(
         !invocations_log.exists(),
         "ydotool stub was invoked during --dry-run: {:?}",
@@ -2149,11 +2154,11 @@ mod tests {
         let mut supervisor = Supervisor::new(&dir, Default::default()).unwrap();
         let mut log = LogTail::new(&log_path);
 
-        // Clean stream: only the barrier marker arrives.
+        // Clean stream: only the ordered recorder marker arrives.
         let p1 = log_path.clone();
-        let mut clean_barrier = move |_sup: &mut Supervisor, bx: f64, by: f64| -> Result<()> {
+        let mut clean_barrier = move |_sup: &mut Supervisor, id: u64| -> Result<()> {
             let mut f = fs::OpenOptions::new().append(true).open(&p1)?;
-            f.write_all(Record { t_us: 10, event: Event::Motion { x: bx, y: by } }.to_line().as_bytes())?;
+            f.write_all(Record { t_us: 10, event: Event::Marker { id } }.to_line().as_bytes())?;
             f.flush()?;
             Ok(())
         };
@@ -2166,30 +2171,49 @@ mod tests {
         )
         .unwrap();
 
-        // Late stray click flushed before the barrier marker must fail.
+        // Late stray motion at any coordinate before the marker must fail (cannot spoof barrier).
         let p2 = log_path.clone();
-        let mut dirty_barrier = move |_sup: &mut Supervisor, bx: f64, by: f64| -> Result<()> {
+        let mut motion_barrier = move |_sup: &mut Supervisor, id: u64| -> Result<()> {
             let mut f = fs::OpenOptions::new().append(true).open(&p2)?;
+            f.write_all(Record { t_us: 20, event: Event::Motion { x: 11.0, y: 13.0 } }.to_line().as_bytes())?;
+            f.write_all(Record { t_us: 30, event: Event::Marker { id } }.to_line().as_bytes())?;
+            f.flush()?;
+            Ok(())
+        };
+        let motion_err = assert_no_trailing_events_via_barrier(
+            &mut supervisor,
+            &mut log,
+            Duration::from_secs(1),
+            "stray motion barrier",
+            &mut motion_barrier,
+        )
+        .unwrap_err();
+        assert!(motion_err.to_string().contains("Motion"), "unexpected error: {motion_err:#}");
+
+        // Late stray click flushed before the barrier marker must fail.
+        let p3 = log_path.clone();
+        let mut click_barrier = move |_sup: &mut Supervisor, id: u64| -> Result<()> {
+            let mut f = fs::OpenOptions::new().append(true).open(&p3)?;
             f.write_all(
                 Record {
-                    t_us: 20,
+                    t_us: 40,
                     event: Event::Button { button: Button::Right, pressed: true, x: Some(100.0), y: Some(100.0) },
                 }
                 .to_line()
                 .as_bytes(),
             )?;
-            f.write_all(Record { t_us: 30, event: Event::Motion { x: bx, y: by } }.to_line().as_bytes())?;
+            f.write_all(Record { t_us: 50, event: Event::Marker { id } }.to_line().as_bytes())?;
             f.flush()?;
             Ok(())
         };
-        let err = assert_no_trailing_events_via_barrier(
+        let click_err = assert_no_trailing_events_via_barrier(
             &mut supervisor,
             &mut log,
             Duration::from_secs(1),
             "dirty barrier",
-            &mut dirty_barrier,
+            &mut click_barrier,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("Button"), "unexpected error: {err:#}");
+        assert!(click_err.to_string().contains("Button"), "unexpected error: {click_err:#}");
     }
 }

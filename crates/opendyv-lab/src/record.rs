@@ -19,6 +19,7 @@ pub enum Event {
     Scroll { unit: ScrollUnit, dx: f64, dy: f64, x: Option<f64>, y: Option<f64> },
     Key { key: String, code: String, text: Option<String>, pressed: bool, repeat: bool },
     Modifiers(Modifiers),
+    Marker { id: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +192,7 @@ mod tests {
                 Event::Modifiers(Modifiers { shift: true, ctrl: false, alt: false, super_key: true }),
                 r#"{"t_us":5,"kind":"modifiers","shift":true,"ctrl":false,"alt":false,"super":true}"#,
             ),
+            (Event::Marker { id: 42 }, r#"{"t_us":5,"kind":"marker","id":42}"#),
         ];
         for (event, expected) in cases {
             assert_eq!(line(5, event), format!("{expected}\n"));
@@ -219,6 +221,7 @@ mod tests {
                 t_us: u64::MAX,
                 event: Event::Modifiers(Modifiers { shift: false, ctrl: true, alt: true, super_key: false }),
             },
+            Record { t_us: 99, event: Event::Marker { id: 7 } },
         ];
         for record in records {
             let line = record.to_line();

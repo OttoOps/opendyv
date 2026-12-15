@@ -106,6 +106,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let _portal_relay = start_portal_stack(supervisor, context, &runtime, &config_home, &display)?;
 
     let log_path = supervisor.dir().join("lab-wayland.jsonl");
+    let barrier_sock = supervisor.dir().join("lab-wayland-barrier.sock");
     let mut log = LogTail::new(&log_path);
     supervisor.start(
         "opendyv-lab",
@@ -117,6 +118,8 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
             OsStr::new("50"),
             OsStr::new("--log"),
             log_path.as_os_str(),
+            OsStr::new("--barrier-sock"),
+            barrier_sock.as_os_str(),
         ],
     )?;
     let presented = expect::presented(supervisor, &mut log, context.timeout, (WIDTH, HEIGHT))?;
@@ -140,7 +143,10 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     expect::input_round(supervisor, &mut log, &mut input, context.timeout, context.say)?;
 
     // Verify Wayland Unavailable detection and error reporting before enabling in-lab EIS.
-    let mut wl_barrier = |sup: &mut Supervisor, bx: f64, by: f64| input.pointer_to(sup, bx, by);
+    let mut wl_barrier = |sup: &mut Supervisor, marker_id: u64| -> Result<()> {
+        input.sync(sup)?;
+        input_verify::send_lab_marker(&barrier_sock, marker_id)
+    };
     input_verify::verify_wayland_unavailable(supervisor, &mut log, context.timeout, context.say, &mut wl_barrier)?;
 
     // Verify hardened ydotool 1.x fallback auto-detection, `--` argument safety, teardown, and dry-run.
@@ -157,20 +163,16 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     )?;
     supervisor.set_env("LIBEI_SOCKET", eis_socket_name);
 
-    let mut eis_barrier = |sup: &mut Supervisor, bx: f64, by: f64| -> Result<()> {
-        sup.wait_for(context.timeout, "EIS bridge sessions to finish forwarding", |_, _| {
-            Ok(eis_bridge.all_sessions_settled().then_some(()))
-        })?;
-        input.pointer_to(sup, bx, by)
+    let mut eis_barrier = |sup: &mut Supervisor, marker_id: u64| -> Result<()> {
+        let _ = eis_bridge.sync_snapshot(sup, context.timeout)?;
+        input.sync(sup)?;
+        input_verify::send_lab_marker(&barrier_sock, marker_id)
     };
 
     // Under `--dry-run`, `opendyv` must emit 0 synthetic events AND never open `$LIBEI_SOCKET`.
     input_verify::verify_dry_run_isolation(supervisor, &mut log, context, "wayland EIS env", &[], &mut eis_barrier)?;
-    ensure!(
-        eis_bridge.connections() == 0,
-        "Wayland --dry-run opened {} EIS socket connection(s), expected 0",
-        eis_bridge.connections()
-    );
+    let (dry_run_conns, _) = eis_bridge.sync_snapshot(supervisor, context.timeout)?;
+    ensure!(dry_run_conns == 0, "Wayland --dry-run opened {dry_run_conns} EIS socket connection(s), expected 0");
     (context.say)("dry-run (wayland EIS env): verified 0 connections opened to $LIBEI_SOCKET");
 
     // Full Wayland EIS command suite and teardown/cancellation release verified against opendyv-lab.
@@ -194,11 +196,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     // Expect 3 complete EIS v3 sessions (full suite, teardown release_all/cancel/shutdown, and Drop),
     // each transitioning both virtual devices in strict order through Created -> Ready ->
     // StartEmulating -> StopEmulating -> Closed followed by a single Disconnect.
-    let traces = supervisor.wait_for(context.timeout, "EIS v3 per-device lifecycle traces to settle", |_, _| {
-        let traces = eis_bridge.session_traces();
-        let complete = traces.len() == 3 && traces.iter().all(EisSessionTrace::is_settled);
-        Ok(complete.then_some(traces))
-    })?;
+    let (_, traces) = eis_bridge.sync_snapshot(supervisor, context.timeout)?;
     verify_eis_lifecycle_traces(&traces, 3)?;
     (context.say)(&format!(
         "input (wayland EIS v3 lifecycle): {} active sessions verified (each pointer+keyboard: Created->Ready->StartEmulating->StopEmulating->Closed + 1 Disconnect)",
@@ -1416,6 +1414,10 @@ impl InputWorker {
         self.keymap_len
     }
 
+    fn sync(&self, supervisor: &mut Supervisor) -> Result<()> {
+        self.send(supervisor, VirtualInput::sync)
+    }
+
     fn send(
         &self,
         supervisor: &mut Supervisor,
@@ -1523,7 +1525,16 @@ fn verify_eis_lifecycle_traces(traces: &[EisSessionTrace], expected_sessions: us
 #[derive(Default)]
 struct EisBridgeStats {
     connections: AtomicUsize,
+    active_conns: AtomicUsize,
     sessions: Mutex<Vec<EisSessionTrace>>,
+}
+
+struct ActiveConnGuard(Arc<EisBridgeStats>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// In-lab EIS v3 server listening on `$LIBEI_SOCKET` and forwarding pointer, button, wheel, and
@@ -1532,6 +1543,7 @@ struct EisBridge {
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
     stats: Arc<EisBridgeStats>,
+    sync_tx: mpsc::Sender<mpsc::SyncSender<()>>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -1545,6 +1557,7 @@ impl EisBridge {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(EisBridgeStats::default());
+        let (sync_tx, sync_rx) = mpsc::channel::<mpsc::SyncSender<()>>();
         let stop_accept = Arc::clone(&stop);
         let stats_accept = Arc::clone(&stats);
 
@@ -1552,30 +1565,44 @@ impl EisBridge {
             .name("lab-eis-bridge".into())
             .spawn(move || {
                 let mut children = Vec::new();
+                let mut drain_accepts = || -> bool {
+                    loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                stats_accept.connections.fetch_add(1, Ordering::SeqCst);
+                                stats_accept.active_conns.fetch_add(1, Ordering::SeqCst);
+                                let input_conn = input.clone();
+                                let km_path = keymap_path.clone();
+                                let stop_conn = Arc::clone(&stop_accept);
+                                let stats_conn = Arc::clone(&stats_accept);
+                                match std::thread::Builder::new().name("lab-eis-conn".into()).spawn(move || {
+                                    let _guard = ActiveConnGuard(Arc::clone(&stats_conn));
+                                    serve_eis_client(stream, input_conn, &km_path, keymap_len, &stop_conn, &stats_conn);
+                                }) {
+                                    Ok(handle) => children.push(handle),
+                                    Err(_) => {
+                                        stats_accept.active_conns.fetch_sub(1, Ordering::SeqCst);
+                                    }
+                                }
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return true,
+                            Err(_) => return false,
+                        }
+                    }
+                };
                 while !stop_accept.load(Ordering::Acquire) {
                     let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                     // SAFETY: `pfd` points to a single initialized `pollfd`.
                     let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
-                    if rc <= 0 {
-                        continue;
+                    if rc > 0 && !drain_accepts() {
+                        break;
                     }
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            stats_accept.connections.fetch_add(1, Ordering::Relaxed);
-                            let input_conn = input.clone();
-                            let km_path = keymap_path.clone();
-                            let stop_conn = Arc::clone(&stop_accept);
-                            let stats_conn = Arc::clone(&stats_accept);
-                            if let Ok(handle) =
-                                std::thread::Builder::new().name("lab-eis-conn".into()).spawn(move || {
-                                    serve_eis_client(stream, input_conn, &km_path, keymap_len, &stop_conn, &stats_conn);
-                                })
-                            {
-                                children.push(handle);
-                            }
+                    while let Ok(ack) = sync_rx.try_recv() {
+                        let keep_going = drain_accepts();
+                        let _ = ack.send(());
+                        if !keep_going {
+                            break;
                         }
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(_) => break,
                     }
                 }
                 for child in children {
@@ -1584,19 +1611,30 @@ impl EisBridge {
             })
             .context("cannot spawn lab EIS bridge thread")?;
 
-        Ok(Self { socket_path, stop, stats, accept_thread: Some(accept_thread) })
+        Ok(Self { socket_path, stop, stats, sync_tx, accept_thread: Some(accept_thread) })
     }
 
-    fn connections(&self) -> usize {
-        self.stats.connections.load(Ordering::Relaxed)
-    }
-
-    fn session_traces(&self) -> Vec<EisSessionTrace> {
-        self.stats.sessions.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    fn all_sessions_settled(&self) -> bool {
-        self.stats.sessions.lock().unwrap_or_else(|e| e.into_inner()).iter().all(EisSessionTrace::is_settled)
+    /// Forces the listener thread to drain all queued `accept()` calls, waits until every accepted
+    /// connection handler has finished forwarding and exited, and returns `(connections, traces)`.
+    fn sync_snapshot(&self, supervisor: &mut Supervisor, timeout: Duration) -> Result<(usize, Vec<EisSessionTrace>)> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.sync_tx.send(ack_tx).map_err(|_| anyhow::anyhow!("lab EIS bridge listener stopped"))?;
+        supervisor.wait_for(timeout, "lab EIS bridge to drain pending accepts", |_, _| match ack_rx.try_recv() {
+            Ok(()) => Ok(Some(())),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => bail!("lab EIS bridge listener stopped"),
+        })?;
+        supervisor.wait_for(timeout, "lab EIS bridge connections to settle", |_, _| {
+            if self.stats.active_conns.load(Ordering::SeqCst) > 0 {
+                return Ok(None);
+            }
+            let traces = self.stats.sessions.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if traces.iter().all(EisSessionTrace::is_settled) {
+                Ok(Some((self.stats.connections.load(Ordering::SeqCst), traces)))
+            } else {
+                Ok(None)
+            }
+        })
     }
 }
 
@@ -2065,5 +2103,22 @@ mod tests {
             ],
         );
         assert!(verify_eis_lifecycle_traces(std::slice::from_ref(&skewed), 1).is_err());
+    }
+
+    #[test]
+    fn eis_bridge_sync_snapshot_drains_queued_connection_before_reporting_count() {
+        let dir = crate::TestDir::new();
+        let mut supervisor = Supervisor::new(&dir, Default::default()).unwrap();
+        let sock = dir.join("test-eis.sock");
+        let (jobs_tx, _jobs_rx) = mpsc::channel();
+        let bridge = EisBridge::start(sock.clone(), InputHandle { jobs: jobs_tx }, dir.join("km"), 0).unwrap();
+
+        // Connect and immediately drop before the accept thread may have woken from poll(25ms).
+        let client = UnixStream::connect(&sock).unwrap();
+        drop(client);
+
+        let (conns, traces) = bridge.sync_snapshot(&mut supervisor, Duration::from_secs(2)).unwrap();
+        assert_eq!(conns, 1, "sync_snapshot must drain queued accept() before returning connection count");
+        assert!(traces.is_empty());
     }
 }

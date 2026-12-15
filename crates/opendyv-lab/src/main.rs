@@ -13,7 +13,7 @@ use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop, EventLoopProxy};
 use winit::window::{Fullscreen, Window, WindowId};
 
 #[derive(Debug, Parser)]
@@ -34,6 +34,9 @@ struct Args {
 
     #[arg(long, default_value_t = 0, help = "Optional periodic redraw interval in milliseconds (0 disables)")]
     redraw_ms: u64,
+
+    #[arg(long, help = "Optional Unix socket path for ordered Event::Marker acknowledgments")]
+    barrier_sock: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -65,6 +68,8 @@ struct Lab {
     wheel_buttons: WheelButtons,
     redraw_interval: Option<Duration>,
     next_redraw: Option<Instant>,
+    pending_markers: Vec<u64>,
+    ready_markers: Vec<u64>,
     failure: Option<anyhow::Error>,
 }
 
@@ -88,6 +93,8 @@ impl Lab {
             wheel_buttons: WheelButtons::default(),
             redraw_interval,
             next_redraw: redraw_interval.map(|d| Instant::now() + d),
+            pending_markers: Vec::new(),
+            ready_markers: Vec::new(),
             failure: None,
         }
     }
@@ -158,7 +165,10 @@ impl Lab {
                     graphics.window.request_redraw();
                 }
             }
-            WindowEvent::RedrawRequested => self.redraw()?,
+            WindowEvent::RedrawRequested => {
+                self.redraw()?;
+                self.ready_markers.append(&mut self.pending_markers);
+            }
             WindowEvent::CursorEntered { .. } => {
                 self.pointer_inside = true;
                 self.entering = true;
@@ -216,12 +226,25 @@ impl Lab {
     }
 }
 
-impl ApplicationHandler for Lab {
+impl ApplicationHandler<u64> for Lab {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.graphics.is_none()
             && let Err(error) = self.open_window(event_loop)
         {
             self.fail(event_loop, error);
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, marker_id: u64) {
+        if let Some(graphics) = &self.graphics {
+            // On X11, `outer_position()` performs a synchronous server round-trip that pulls any
+            // already-dispatched input events into winit's queue; requesting a redraw then orders
+            // the marker record strictly after those events are dispatched and logged.
+            let _ = graphics.window.outer_position();
+            self.pending_markers.push(marker_id);
+            graphics.window.request_redraw();
+        } else {
+            self.ready_markers.push(marker_id);
         }
     }
 
@@ -240,6 +263,12 @@ impl ApplicationHandler for Lab {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        for id in std::mem::take(&mut self.ready_markers) {
+            if let Err(error) = self.emit(Event::Marker { id }) {
+                self.fail(event_loop, error);
+                return;
+            }
+        }
         if let Err(error) = self.log.flush() {
             self.fail(event_loop, anyhow::Error::new(error).context("cannot flush input log"));
             return;
@@ -273,12 +302,89 @@ fn open_log(path: Option<&Path>) -> Result<Box<dyn Write>> {
     Ok(Box::new(BufWriter::new(file)))
 }
 
+#[cfg(unix)]
+struct BarrierServer {
+    path: PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl BarrierServer {
+    fn start(path: PathBuf, proxy: EventLoopProxy<u64>) -> Result<Self> {
+        use std::io::BufRead as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _ = std::fs::remove_file(&path);
+        let listener =
+            UnixListener::bind(&path).with_context(|| format!("cannot bind barrier socket {}", path.display()))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("cannot set mode 0600 on barrier socket {}", path.display()))?;
+        listener.set_nonblocking(true).context("cannot make barrier socket non-blocking")?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("lab-barrier".into())
+            .spawn(move || {
+                while !stop_flag.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let mut line = String::new();
+                            let ok = io::BufReader::new(&stream)
+                                .read_line(&mut line)
+                                .ok()
+                                .and_then(|_| line.trim().parse::<u64>().ok())
+                                .is_some_and(|id| proxy.send_event(id).is_ok());
+                            let _ = stream.write_all(if ok { b"ok\n" } else { b"err\n" });
+                            let _ = stream.flush();
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .context("cannot spawn barrier socket thread")?;
+
+        Ok(Self { path, stop, thread: Some(thread) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BarrierServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(not(unix))]
+struct BarrierServer;
+
+#[cfg(not(unix))]
+impl BarrierServer {
+    fn start(_path: PathBuf, _proxy: EventLoopProxy<u64>) -> Result<Self> {
+        anyhow::bail!("--barrier-sock is only supported on Unix")
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn event_loop(backend: Backend) -> Result<EventLoop<()>> {
+fn event_loop(backend: Backend) -> Result<EventLoop<u64>> {
     use winit::platform::wayland::EventLoopBuilderExtWayland;
     use winit::platform::x11::EventLoopBuilderExtX11;
 
-    let mut builder = EventLoop::builder();
+    let mut builder = EventLoop::<u64>::with_user_event();
     match backend {
         Backend::Auto => &mut builder,
         Backend::X11 => builder.with_x11(),
@@ -288,16 +394,18 @@ fn event_loop(backend: Backend) -> Result<EventLoop<()>> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn event_loop(backend: Backend) -> Result<EventLoop<()>> {
+fn event_loop(backend: Backend) -> Result<EventLoop<u64>> {
     if backend != Backend::Auto {
         anyhow::bail!("--backend {backend:?} is only supported on Linux");
     }
-    EventLoop::new().context("cannot create the event loop")
+    EventLoop::<u64>::with_user_event().build().context("cannot create the event loop")
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
     let event_loop = event_loop(args.backend)?;
+    let _barrier =
+        args.barrier_sock.clone().map(|path| BarrierServer::start(path, event_loop.create_proxy())).transpose()?;
     let mut lab = Lab::new(&args);
     event_loop.set_control_flow(ControlFlow::Wait);
     event_loop.listen_device_events(DeviceEvents::Always);

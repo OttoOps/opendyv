@@ -58,11 +58,19 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     (context.say)("session: openbox manages the screen");
 
     let log_path = supervisor.dir().join("lab-x11.jsonl");
+    let barrier_sock = supervisor.dir().join("lab-x11-barrier.sock");
     let mut log = LogTail::new(&log_path);
     supervisor.start(
         "opendyv-lab",
         context.lab_bin,
-        [OsStr::new("--backend"), OsStr::new("x11"), OsStr::new("--log"), log_path.as_os_str()],
+        [
+            OsStr::new("--backend"),
+            OsStr::new("x11"),
+            OsStr::new("--log"),
+            log_path.as_os_str(),
+            OsStr::new("--barrier-sock"),
+            barrier_sock.as_os_str(),
+        ],
     )?;
     let presented = expect::presented(supervisor, &mut log, context.timeout, (WIDTH, HEIGHT))?;
     (context.say)(&format!("opendyv-lab presented {WIDTH}x{HEIGHT} at scale 1 after {} ms", presented.t_us / 1000));
@@ -92,7 +100,10 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
 
     expect::input_round(supervisor, &mut log, &mut Xdotool(context.timeout), context.timeout, context.say)?;
 
-    let mut x11_barrier = |sup: &mut Supervisor, bx: f64, by: f64| Xdotool(context.timeout).pointer_to(sup, bx, by);
+    let mut x11_barrier = |sup: &mut Supervisor, marker_id: u64| -> Result<()> {
+        Xdotool(context.timeout).sync(sup)?;
+        input_verify::send_lab_marker(&barrier_sock, marker_id)
+    };
     input_verify::verify_dry_run_isolation(supervisor, &mut log, context, "x11", &[], &mut x11_barrier)?;
     input_verify::verify_full_input_suite(
         supervisor,
@@ -417,6 +428,10 @@ struct Xdotool(Duration);
 impl Xdotool {
     fn send(&self, supervisor: &mut Supervisor, args: &[&str]) -> Result<()> {
         supervisor.run("xdotool", args, deadline(self.0)?).map(drop)
+    }
+
+    fn sync(&self, supervisor: &mut Supervisor) -> Result<()> {
+        self.send(supervisor, &["getmouselocation"])
     }
 }
 
