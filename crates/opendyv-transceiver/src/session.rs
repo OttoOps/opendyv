@@ -16,7 +16,6 @@ use crate::peer::{InboundAudioReceiver, OverflowDiagnostics, PeerConfig, Transce
 use crate::signaling::SignalingClient;
 
 const STARTUP_ERROR_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
-const MAX_SYNC_DRAIN_EVENTS: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -257,7 +256,7 @@ impl SkydiveSession {
     pub async fn next_event(&mut self) -> Option<ServerEvent> {
         loop {
             if *self.transport_closed.borrow() {
-                return drain_disconnect_diagnostic(&mut self.events, &self.overflow_diagnostics)
+                return drain_disconnect_diagnostic(&mut self.events, &self.pending_event, &self.overflow_diagnostics)
                     .await
                     .map(|ev| redact_server_event(&self.creds, ev));
             }
@@ -265,7 +264,7 @@ impl SkydiveSession {
                 biased;
                 changed = self.transport_closed.changed() => {
                     if changed.is_err() || *self.transport_closed.borrow() {
-                        return drain_disconnect_diagnostic(&mut self.events, &self.overflow_diagnostics)
+                        return drain_disconnect_diagnostic(&mut self.events, &self.pending_event, &self.overflow_diagnostics)
                             .await
                             .map(|ev| redact_server_event(&self.creds, ev));
                     }
@@ -273,7 +272,7 @@ impl SkydiveSession {
                 ev = self.events.recv() => {
                     return match ev {
                         Some(ev) => Some(redact_server_event(&self.creds, ev)),
-                        None => pop_overflow_diagnostic(&self.overflow_diagnostics)
+                        None => try_drain_disconnect_diagnostic(&mut self.events, &self.pending_event, &self.overflow_diagnostics)
                             .map(|ev| redact_server_event(&self.creds, ev)),
                     };
                 }
@@ -428,10 +427,6 @@ fn redact_server_event(creds: &Credentials, event: ServerEvent) -> ServerEvent {
     }
 }
 
-fn pop_overflow_diagnostic(overflow: &StdMutex<OverflowDiagnostics>) -> Option<ServerEvent> {
-    overflow.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
-}
-
 fn pop_overflow_startup_error(
     creds: &Credentials,
     overflow: &StdMutex<OverflowDiagnostics>,
@@ -520,27 +515,15 @@ fn try_drain_disconnect_diagnostic(
 ) -> Option<ServerEvent> {
     // Acquire `pending` then `overflow` (same lock order as `peer.rs`) before reading `events`.
     // The single producer always publishes older events to `events` before staging anything in
-    // `pending` or `overflow`, so draining `events` to empty while holding both locks guarantees
+    // `pending` or `overflow`, so draining the queue snapshot while holding both locks guarantees
     // neither `pending` nor `overflow` can overtake an older queued diagnostic.
     let mut pending_guard = pending.lock().unwrap_or_else(|e| e.into_inner());
     let mut overflow_guard = overflow.lock().unwrap_or_else(|e| e.into_inner());
-    let mut checked = 0usize;
-    let events_empty = loop {
-        match events.try_recv() {
-            Ok(ev) => {
-                if is_disconnect_diagnostic(&ev) {
-                    return Some(ev);
-                }
-                checked += 1;
-                if checked > MAX_SYNC_DRAIN_EVENTS {
-                    break false;
-                }
-            }
-            Err(_) => break true,
+    for _ in 0..events.len() {
+        let Ok(ev) = events.try_recv() else { break };
+        if is_disconnect_diagnostic(&ev) {
+            return Some(ev);
         }
-    };
-    if !events_empty {
-        return None;
     }
     if pending_guard.as_ref().is_some_and(is_disconnect_diagnostic) {
         return pending_guard.take();
@@ -550,6 +533,7 @@ fn try_drain_disconnect_diagnostic(
 
 async fn drain_disconnect_diagnostic(
     events: &mut mpsc::Receiver<ServerEvent>,
+    pending: &StdMutex<Option<ServerEvent>>,
     overflow: &StdMutex<OverflowDiagnostics>,
 ) -> Option<ServerEvent> {
     while let Some(ev) = events.recv().await {
@@ -557,7 +541,7 @@ async fn drain_disconnect_diagnostic(
             return Some(ev);
         }
     }
-    pop_overflow_diagnostic(overflow)
+    try_drain_disconnect_diagnostic(events, pending, overflow)
 }
 
 #[cfg(test)]
@@ -601,6 +585,7 @@ mod tests {
     #[tokio::test]
     async fn drain_disconnect_diagnostic_preserves_errors_and_close_once_and_skips_other_events() {
         let (tx, mut rx) = mpsc::channel(8);
+        let pending = StdMutex::new(Some(ServerEvent::Error { code: Some("staged".into()), message: None }));
         let overflow = StdMutex::new(OverflowDiagnostics::default());
         tx.send(ServerEvent::ComputerLabelUpdated { label_id: Some("l1".into()), title: Some("working".into()) })
             .await
@@ -622,22 +607,26 @@ mod tests {
             .push(ServerEvent::Error { code: Some("overflow_err".into()), message: Some("after queue".into()) });
 
         assert!(matches!(
-            drain_disconnect_diagnostic(&mut rx, &overflow).await,
+            drain_disconnect_diagnostic(&mut rx, &pending, &overflow).await,
             Some(ServerEvent::Error { code: Some(code), message: Some(msg) })
                 if code == "rate_limit" && msg == "slow down"
         ));
         assert!(matches!(
-            drain_disconnect_diagnostic(&mut rx, &overflow).await,
+            drain_disconnect_diagnostic(&mut rx, &pending, &overflow).await,
             Some(ServerEvent::SessionClosed { reason: Some(CloseReason::Expired), message: Some(msg) })
                 if msg == "done"
         ));
         assert!(matches!(
-            drain_disconnect_diagnostic(&mut rx, &overflow).await,
+            drain_disconnect_diagnostic(&mut rx, &pending, &overflow).await,
+            Some(ServerEvent::Error { code: Some(code), .. }) if code == "staged"
+        ));
+        assert!(matches!(
+            drain_disconnect_diagnostic(&mut rx, &pending, &overflow).await,
             Some(ServerEvent::Error { code: Some(code), message: Some(msg) })
                 if code == "overflow_err" && msg == "after queue"
         ));
-        assert!(drain_disconnect_diagnostic(&mut rx, &overflow).await.is_none());
-        assert!(drain_disconnect_diagnostic(&mut rx, &overflow).await.is_none());
+        assert!(drain_disconnect_diagnostic(&mut rx, &pending, &overflow).await.is_none());
+        assert!(drain_disconnect_diagnostic(&mut rx, &pending, &overflow).await.is_none());
     }
 
     #[tokio::test]
@@ -882,13 +871,11 @@ mod tests {
 
     #[test]
     fn try_drain_disconnect_diagnostic_preserves_events_before_overflow_order() {
-        // Older Error in `events` must precede newer SessionClosed in `overflow`, even when
-        // `events` is flooded past `MAX_SYNC_DRAIN_EVENTS` non-diagnostic items first.
-        let (tx, mut rx) = mpsc::channel(MAX_SYNC_DRAIN_EVENTS + 4);
+        let (tx, mut rx) = mpsc::channel(512);
         let pending = StdMutex::new(None);
         let overflow = StdMutex::new(OverflowDiagnostics::default());
 
-        for i in 0..=MAX_SYNC_DRAIN_EVENTS {
+        for i in 0..511 {
             tx.try_send(ServerEvent::ComputerLabelUpdated {
                 label_id: Some(format!("l-{i}")),
                 title: Some("fill".into()),
@@ -901,11 +888,6 @@ mod tests {
             message: Some("second".into()),
         });
 
-        // First bounded sync call hits MAX_SYNC_DRAIN_EVENTS without reaching `events` EOF, so it
-        // must NOT skip ahead to `overflow`.
-        assert!(try_drain_disconnect_diagnostic(&mut rx, &pending, &overflow).is_none());
-
-        // Second sync call reaches the older Error in `events` BEFORE the newer SessionClosed in `overflow`.
         let first = try_drain_disconnect_diagnostic(&mut rx, &pending, &overflow).expect("expected older Error");
         assert!(matches!(first, ServerEvent::Error { code: Some(ref c), .. } if c == "older_err"));
 
