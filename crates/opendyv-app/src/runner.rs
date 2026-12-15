@@ -3336,34 +3336,42 @@ where
     .await
 }
 
-async fn send_first_video_frame(
+async fn drive_startup_step(
     session: &impl SessionTransport,
-    overlay: &OverlayState,
     audio: &mut SessionAudio,
-    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
     stdin_rx: &mut mpsc::Receiver<StdinLine>,
     pending_stdin: &mut VecDeque<StdinLine>,
+    step: impl Future<Output = Result<bool>>,
 ) -> Result<bool> {
-    let write = async {
-        let Some(frame) = frame_rx.recv().await else { return Ok(false) };
-        session.push_video_frame(frame).await.map_err(|_| anyhow!("failed to send the first video frame"))?;
-        Ok(true)
-    };
-    tokio::pin!(write);
+    let clear = session.clear_audio();
+    tokio::pin!(step, clear);
+    let mut pending_clears = 0usize;
+    let mut step_done = false;
     let mut stdin_open = true;
-    loop {
+    while !step_done || pending_clears > 0 {
         tokio::select! {
             biased;
+            result = &mut clear, if pending_clears > 0 => {
+                if let Err(err) = result {
+                    warn!("Failed to send audio_clear during startup: {err}");
+                }
+                audio.notify_clear(session.audio_clear_epoch());
+                pending_clears -= 1;
+                clear.set(session.clear_audio());
+            }
             line = stdin_rx.recv(), if stdin_open => match line {
                 None => stdin_open = false,
                 Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => return Ok(false),
-                Some(line) if line.text.trim() == "/audio-clear" => {
-                    handle_stdin_line(session, overlay, audio.playback(), line).await;
-                }
+                Some(line) if line.text.trim() == "/audio-clear" => pending_clears += 1,
                 Some(line) if pending_stdin.len() < MAX_PENDING_STDIN => pending_stdin.push_back(line),
-                Some(_) => warn!("Dropping deferred stdin line during video startup"),
+                Some(_) => warn!("Dropping deferred stdin line during session startup"),
             },
-            result = &mut write => return result,
+            result = &mut step, if !step_done => {
+                if !result? {
+                    return Ok(false);
+                }
+                step_done = true;
+            }
             frame = audio.next_activity(), if audio.has_activity() => {
                 if let Some(frame) = frame {
                     audio.start_write(session, frame);
@@ -3371,6 +3379,7 @@ async fn send_first_video_frame(
             }
         }
     }
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3416,12 +3425,24 @@ where
     let mut prefer_audio = false;
     let started = {
         let startup = async {
-            if capture.is_some()
-                && !send_first_video_frame(session, overlay, &mut audio, frame_rx, stdin_rx, &mut pending_stdin).await?
-            {
+            if capture.is_none() && initial_prompt.is_none() {
+                emit_startup_timing(session, &mut config).await;
+                return Ok(true);
+            }
+            let prepare = async {
+                if capture.is_some() {
+                    let Some(frame) = frame_rx.recv().await else { return Ok(false) };
+                    session
+                        .push_video_frame(frame)
+                        .await
+                        .map_err(|_| anyhow!("failed to send the first video frame"))?;
+                }
+                emit_startup_timing(session, &mut config).await;
+                Ok(true)
+            };
+            if !drive_startup_step(session, &mut audio, stdin_rx, &mut pending_stdin, prepare).await? {
                 return Ok(false);
             }
-            emit_startup_timing(session, &mut config).await;
             if let Some(prompt) = initial_prompt {
                 if capture.is_some() {
                     match drain_ready_transport_events(
@@ -3455,8 +3476,12 @@ where
                         }
                     }
                 }
-                println!("> {}", config.redactor.redact(&prompt));
-                session.send_text(prompt).await?;
+                let submit = async {
+                    println!("> {}", config.redactor.redact(&prompt));
+                    session.send_text(prompt).await?;
+                    Ok(true)
+                };
+                return drive_startup_step(session, &mut audio, stdin_rx, &mut pending_stdin, submit).await;
             }
             Ok(true)
         };
@@ -4637,6 +4662,7 @@ mod tests {
         audio_count_tx: watch::Sender<usize>,
         audio_send_entered_tx: Mutex<Option<oneshot::Sender<()>>>,
         audio_send_release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+        event_send_release_rx: Mutex<Option<oneshot::Receiver<()>>>,
         writes: Mutex<Vec<&'static str>>,
         fail_first_frame: bool,
         stall_first_frame: bool,
@@ -4667,6 +4693,7 @@ mod tests {
                     audio_count_tx,
                     audio_send_entered_tx: Mutex::new(None),
                     audio_send_release_rx: Mutex::new(None),
+                    event_send_release_rx: Mutex::new(None),
                     writes: Mutex::new(Vec::new()),
                     fail_first_frame: false,
                     stall_first_frame: false,
@@ -4783,6 +4810,10 @@ mod tests {
                 guard.len()
             };
             self.events_count_tx.send_replace(len);
+            let gate = self.event_send_release_rx.lock().unwrap().take();
+            if let Some(release) = gate {
+                let _ = release.await;
+            }
             Ok(())
         }
 
@@ -6804,10 +6835,14 @@ mod tests {
 
     #[tokio::test]
     async fn video_startup_keeps_audio_and_clear_live_with_a_full_prompt_queue() {
-        for stall_write in [false, true] {
+        for (stall_write, stall_clear) in [(false, false), (true, false), (true, true)] {
             let (_events, rx) = mpsc::channel(1);
             let (mut session, _closed) = FakeSession::new(rx);
             session.stall_first_frame = stall_write;
+            let (_release, gate) = oneshot::channel();
+            if stall_clear {
+                *session.event_send_release_rx.lock().unwrap() = Some(gate);
+            }
             let mut sent = session.audio_watcher();
             let mut cleared = session.audio_clear_watcher();
             let (frames, mut frame_rx) = mpsc::channel(1);
@@ -6835,6 +6870,10 @@ mod tests {
                 }
                 sent.wait_for(|&count| count == 65).await.unwrap();
                 cleared.wait_for(|&epoch| epoch == 1).await.unwrap();
+                if stall_clear {
+                    stdin.send(StdinLine::now("/quit")).await.unwrap();
+                    std::future::pending::<()>().await;
+                }
             };
             tokio::time::timeout(
                 Duration::from_secs(2),
@@ -6856,9 +6895,59 @@ mod tests {
             .expect("microphone and /audio-clear must progress before video")
             .unwrap();
             assert!(session.sent_texts.lock().unwrap().is_empty());
+            assert_eq!(session.sent_audio.lock().unwrap().len(), 65);
             assert_eq!(session.writes.lock().unwrap().len(), usize::from(stall_write));
             assert!(matches!(&session.sent_events.lock().unwrap()[..], [ClientEvent::AudioClear {}]));
             assert_eq!(mic_stops.load(Ordering::Acquire), 1);
+            assert!(finished.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn quit_during_startup_telemetry_prevents_the_initial_prompt() {
+        for quit in ["/quit", "/exit"] {
+            let (_events, rx) = mpsc::channel(1);
+            let (mut session, _closed) = FakeSession::new(rx);
+            let mut sending = session.events_watcher();
+            let (release, gate) = oneshot::channel();
+            *session.event_send_release_rx.lock().unwrap() = Some(gate);
+            let (frames, mut frame_rx) = mpsc::channel(1);
+            let (capture, finished) = spawn_slow_capture_probe(frames).await;
+            let (stdin, mut lines) = mpsc::channel(1);
+            let config = EventLoopConfig {
+                send_telemetry_reports: true,
+                startup_timing: Some(StartupTiming {
+                    offer_to_data_channel_open_ms: 42,
+                    data_channel_open_to_session_created_ms: 17,
+                }),
+                ..Default::default()
+            };
+            let shutdown = async {
+                sending.wait_for(|&count| count == 1).await.unwrap();
+                stdin.send(StdinLine::now(quit)).await.unwrap();
+                release.send(()).unwrap();
+                std::future::pending::<()>().await;
+            };
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_managed_session(
+                    &mut session,
+                    &FakeRunner::default(),
+                    &OverlayState::new(),
+                    Some("initial".into()),
+                    Some(capture),
+                    None,
+                    &mut frame_rx,
+                    &mut lines,
+                    config,
+                    shutdown,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(*session.writes.lock().unwrap(), ["video"]);
+            assert_eq!(session.close_calls.load(Ordering::Acquire), 1);
             assert!(finished.load(Ordering::Acquire));
         }
     }
