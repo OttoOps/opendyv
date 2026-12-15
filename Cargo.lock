@@ -3454,6 +3454,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols-misc",
  "wayland-protocols-wlr 0.3.12",
+ "webrtc",
  "winit",
 ]
 

@@ -367,7 +367,7 @@ fn offer_head(server: &MockServer, content_length: usize) -> String {
 struct WaitingAnswerer(mpsc::UnboundedSender<oneshot::Sender<String>>);
 
 impl SdpAnswerer for WaitingAnswerer {
-    fn answer<'a>(&'a self, _: &'a opendyv_protocol::OfferRequest) -> AnswerFuture<'a> {
+    fn answer<'a>(&'a self, _: &'a opendyv_protocol::OfferRequest, _: &'a str) -> AnswerFuture<'a> {
         let (send, receive) = oneshot::channel();
         self.0.send(send).unwrap();
         Box::pin(async move { Ok(receive.await?) })

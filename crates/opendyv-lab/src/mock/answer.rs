@@ -7,7 +7,8 @@ pub type AnswerFuture<'a> = Pin<Box<dyn Future<Output = anyhow::Result<String>> 
 
 /// Turns a validated SDP offer into the SDP answer the mock returns from `POST /realtime/sd`.
 pub trait SdpAnswerer: Send + Sync {
-    fn answer<'a>(&'a self, offer: &'a OfferRequest) -> AnswerFuture<'a>;
+    /// `session_id` is the mock's configured session ID, which a peer announces in `session.created`.
+    fn answer<'a>(&'a self, offer: &'a OfferRequest, session_id: &'a str) -> AnswerFuture<'a>;
 }
 
 /// Answers every offer with the same SDP text, whatever the offer holds.
@@ -28,7 +29,7 @@ impl Default for CannedAnswerer {
 }
 
 impl SdpAnswerer for CannedAnswerer {
-    fn answer<'a>(&'a self, _offer: &'a OfferRequest) -> AnswerFuture<'a> {
+    fn answer<'a>(&'a self, _offer: &'a OfferRequest, _session_id: &'a str) -> AnswerFuture<'a> {
         let sdp = self.sdp.clone();
         Box::pin(async move { Ok(sdp) })
     }

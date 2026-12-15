@@ -179,15 +179,18 @@ async fn signaling(
         return error(StatusCode::BAD_REQUEST, "offer needs a webrtc transport with an SDP");
     }
 
-    let sdp = match tokio::time::timeout(shared.answer_timeout, shared.answerer.answer(&offer)).await {
-        Ok(Ok(sdp)) => sdp,
-        Ok(Err(_)) => return error(StatusCode::INTERNAL_SERVER_ERROR, "answerer failed"),
-        Err(_) => return error(StatusCode::GATEWAY_TIMEOUT, "answerer timed out"),
+    let sdp = if fault == Some(Fault::EmptySdp) {
+        String::new()
+    } else {
+        match tokio::time::timeout(shared.answer_timeout, shared.answerer.answer(&offer, &shared.session_id)).await {
+            Ok(Ok(sdp)) => sdp,
+            Ok(Err(_)) => return error(StatusCode::INTERNAL_SERVER_ERROR, "answerer failed"),
+            Err(_) => return error(StatusCode::GATEWAY_TIMEOUT, "answerer timed out"),
+        }
     };
-    let (id, sdp) = match fault {
-        Some(Fault::EmptySdp) => (shared.session_id.clone(), String::new()),
-        Some(Fault::SessionIdMismatch) => (format!("{}-mismatch", shared.session_id), sdp),
-        _ => (shared.session_id.clone(), sdp),
+    let id = match fault {
+        Some(Fault::SessionIdMismatch) => format!("{}-mismatch", shared.session_id),
+        _ => shared.session_id.clone(),
     };
     let answer =
         AnswerResponse { session: AnswerSession { id }, transport: AnswerTransport { kind: "answer".into(), sdp } };

@@ -29,15 +29,16 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 opendyv-protocol = { path = "../opendyv-protocol" }
+opendyv-transceiver = { path = "../opendyv-transceiver" }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 softbuffer.workspace = true
 tokio.workspace = true
+webrtc.workspace = true
 winit.workspace = true
 
 [dev-dependencies]
 opendyv-auth = { path = "../opendyv-auth" }
-opendyv-transceiver = { path = "../opendyv-transceiver" }
 reqwest.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

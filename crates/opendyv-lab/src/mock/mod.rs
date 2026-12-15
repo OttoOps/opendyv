@@ -1,5 +1,6 @@
 mod answer;
 mod http;
+mod peer;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -15,6 +16,7 @@ use tokio::task::JoinHandle;
 
 pub use answer::{AnswerFuture, CANNED_ANSWER_SDP, CannedAnswerer, SdpAnswerer};
 pub use http::CACHE_EXPIRES_AT;
+pub use peer::{MockPeer, PeerAction, PeerObservation};
 
 pub const TBO_PRIMARY_PATH: &str = "/backend-api/tbo/primary";
 pub const USAGE_PATH: &str = "/backend-api/wham/usage";
