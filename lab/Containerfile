@@ -19,4 +19,4 @@ RUN curl -sSf https://sh.rustup.rs | CARGO_HOME=/usr/local/cargo sh -s -- -y --p
 ARG LAB_UID=1000
 ARG LAB_GID=1000
 RUN (getent group "$LAB_GID" >/dev/null || groupadd --gid "$LAB_GID" lab) \
- && (getent passwd "$LAB_UID" >/dev/null || useradd --no-create-home --no-log-init --uid "$LAB_UID" --gid "$LAB_GID" lab)
+ && (getent passwd "$LAB_UID" >/dev/null || useradd --create-home --no-log-init --uid "$LAB_UID" --gid "$LAB_GID" lab)
