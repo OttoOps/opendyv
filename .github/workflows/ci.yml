@@ -114,20 +114,62 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  lab-smoke:
+    name: lab smoke (ubuntu-latest)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux lab build and runtime dependencies
+        run: bash lab/install-deps.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run X11 lab smoke
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: lab/smoke x11
+
+      - name: Run Wayland lab smoke
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: lab/smoke wayland
+
+      - name: Upload lab smoke logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: opendyv-lab-smoke-logs
+          path: ${{ runner.temp }}/opendyv-lab-smoke-*
+          if-no-files-found: ignore
+          retention-days: 7
+
   check:
     name: check
-    needs: [changes, platform]
+    needs: [changes, platform, lab-smoke]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Every platform passed, or the change needs none
+      - name: Every platform and lab smoke check passed, or the change needs none
         env:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           PLATFORM: ${{ needs.platform.result }}
+          LAB_SMOKE: ${{ needs.lab-smoke.result }}
         run: |
           test "$CHANGES" = success
-          case "$CODE/$PLATFORM" in
-            true/success|false/skipped) ;;
+          case "$CODE/$PLATFORM/$LAB_SMOKE" in
+            true/success/success|false/skipped/skipped) ;;
             *) exit 1 ;;
           esac

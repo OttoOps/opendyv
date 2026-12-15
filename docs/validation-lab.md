@@ -42,13 +42,35 @@ lab/smoke wayland
 `sudo apt-get`. `lab/smoke` builds the target and runner with
 `cargo build --locked`. It uses Python 3 to read the executable paths from
 Cargo's JSON output, so a configured build target selects the matching
-binaries. A plain `ubuntu-latest` GitHub runner takes the same two steps.
+binaries. The CI job runs these same commands on `ubuntu-latest`.
+
+## Continuous integration
+
+The `lab-smoke` job (`lab smoke (ubuntu-latest)`) in
+`.github/workflows/ci.yml` runs both sessions on `ubuntu-latest` as the
+ordinary runner user:
+
+- It is gated by the `changes` job's `code` output. On pull requests and
+  merge groups, path and release-bump filtering runs it whenever code,
+  build scripts, lab files, or `.github/workflows/ci.yml` change and skips
+  it on docs-only changes and pure release version bumps. Pushes to `main`
+  and manual dispatches always set `code=true` and run the job.
+- It installs the lab build and runtime packages with `lab/install-deps.sh`,
+  caches Cargo artifacts with `Swatinem/rust-cache`, and runs `lab/smoke x11`
+  followed by `lab/smoke wayland` with `TMPDIR` set to `${{ runner.temp }}`.
+- Smoke output streams directly through the runner's log pipe to the job log
+  rather than a regular file. If either session fails, the job fails and
+  uploads any kept `${{ runner.temp }}/opendyv-lab-smoke-*` directory as an
+  artifact for debugging.
+- The required `check` aggregate job depends on both `platform` and
+  `lab-smoke`, so a failure in either session fails `check`, while
+  non-code pull requests and merge groups pass when both jobs are skipped.
 
 ## What each session provides
 
 | | X11 | Wayland |
 | --- | --- | --- |
-| Display server | Xvfb on the first free display, 1280x720, depth 24 | sway 1.9, headless backend, pixman renderer, output `HEADLESS-1` at 1280x720 scale 1 |
+| Display server | Xvfb on the first free display, 1280x720, depth 24 | sway (1.9 in the Ubuntu 24.04 container), headless backend, pixman renderer, output `HEADLESS-1` at 1280x720 scale 1 |
 | Window manager | openbox | sway, with no bar, no borders and Xwayland off |
 | Capture | `xwd -root`, read as XWD | `grim -t ppm` over wlr-screencopy |
 | Input | XTEST through `xdotool` | a wlroots virtual pointer and virtual keyboard that the smoke runner holds open |
@@ -70,7 +92,8 @@ events.
 `opendyv-lab-smoke x11` and `opendyv-lab-smoke wayland` run the same steps:
 
 1. Start the session and wait until it is ready. For X11 that means Xvfb
-   reports its display and openbox sets `_NET_SUPPORTING_WM_CHECK`. For
+   reports its display and openbox sets `_NET_SUPPORTING_WM_CHECK` and focuses
+   its support window (so startup has finished before `opendyv-lab` maps). For
    Wayland it means sway reports `HEADLESS-1` at 1280x720 and the portal
    answers for `org.freedesktop.portal.ScreenCast`.
 2. Start `opendyv-lab --backend x11|wayland --log <new path>` and wait for its

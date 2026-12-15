@@ -144,9 +144,11 @@ the triage labels.
 ## Development setup
 
 **Requirements.** Use Linux, Windows or macOS, Git, and stable Rust 1.89 or
-later. CI checks formatting, runs Clippy and the workspace tests, and builds
-the release binary. To change workflows, also install
-[actionlint](https://github.com/rhysd/actionlint).
+later. CI checks formatting, runs Clippy and the workspace tests, builds
+the release binary, and runs the isolated Linux X11 and Wayland lab smoke
+tests (`lab-smoke` on `ubuntu-latest`; see
+[docs/validation-lab.md](../docs/validation-lab.md)). To change workflows,
+also install [actionlint](https://github.com/rhysd/actionlint).
 
 On Debian/Ubuntu Linux, install the native libraries required for Wayland, X11,
 PipeWire, D-Bus, ALSA, OpenH264/bindgen, and EGL:
@@ -196,6 +198,11 @@ bash .github/scripts/test_ai_review_gate.sh  # offline gate tests
 The offline gate tests require Bash 4+, jq, Python 3.8+ and `cmark-gfm`
 0.29.0.gfm.13, the version Ubuntu 26.04 ships. Ubuntu 24.04 ships an older
 parser that treats some HTML comments as visible text.
+
+To run the Linux lab smoke tests locally (matching the `lab-smoke` CI job),
+use `lab/container x11` and `lab/container wayland` (or `lab/smoke x11` and
+`lab/smoke wayland` after `lab/install-deps.sh` on Ubuntu 24.04). See
+[docs/validation-lab.md](../docs/validation-lab.md) for details.
 
 For documentation-only changes, check the examples and links, and say that no
 code tests were needed.
