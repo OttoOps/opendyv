@@ -130,8 +130,9 @@ events.
    target opens so the runner can capture the launcher on both desktops.
    - The mock peer receives the prompt in `input.text.append` and decodes a
      1280x720 video frame of the isolated desktop. The runner checks that
-     `move` returns `dry-run` and that `box`, `rect`, `fill`, `circle`, `line`,
-     `polyline`, `ink` and `label` each return a successful result.
+     `move` succeeds without sending the local `dry-run` diagnostic on the
+     wire and that `box`, `rect`, `fill`, `circle`, `line`, `polyline`, `ink`
+     and `label` each return a successful result.
    - The runner finds the magenta fill in a desktop capture. The peer sends
      a status update and an allowed safety result one at a time. Each adds
      a row above the preview, which moves the fill down. The runner checks
