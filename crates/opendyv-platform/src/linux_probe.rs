@@ -254,7 +254,7 @@ pub fn evaluate_platform_readiness(
 ) -> PlatformReadiness {
     let capture = evaluate_capture_readiness(display_server, discovery, linux);
     let input = evaluate_input_readiness(display_server, input_backend, discovery, linux);
-    let audio = evaluate_audio_readiness(audio_devices, linux.is_some());
+    let audio = evaluate_audio_readiness(audio_devices, linux);
     PlatformReadiness { capture, input, audio }
 }
 
@@ -561,10 +561,9 @@ fn evaluate_perfuncted_readiness(
         summary: format!(
             "Perfuncted (`pf`) local prerequisites met on {display_server:?}; `pf` {min_ver} version{extra} remain unverified until execution"
         ),
-        remediation: vec![
-            "Verify pf compatibility with a dry-run check: OPENDYV_INPUT_BACKEND=perfuncted opendyv exec --dry-run 'move 0.5,0.5'"
-                .into(),
-        ],
+        remediation: vec![format!(
+            "Check Perfuncted CLI version: pf version (requires {min_ver}; compositor support is verified on live execution)"
+        )],
     }
 }
 
@@ -610,7 +609,7 @@ fn evaluate_input_readiness(
                     ReadinessCheck { status: ReadinessStatus::Ready, summary: detail, remediation: Vec::new() }
                 }
                 InputBackendKind::LinuxYdotool => {
-                    if !layout_authoritative {
+                    let Ok(primary) = discovery.primary_for_input_backend(input_backend) else {
                         return ReadinessCheck {
                             status: ReadinessStatus::Unavailable,
                             summary: "Wayland ydotool 1.x fallback available, but display layout geometry is not authoritative for live input targeting".into(),
@@ -618,7 +617,19 @@ fn evaluate_input_readiness(
                                 "Verify native Wayland xdg-output geometry (no X11 fallback), or run read-only: opendyv run --dry-run".into(),
                             ],
                         };
+                    };
+                    #[cfg(any(target_os = "linux", test))]
+                    if crate::ydotool::resolve_ydotool_point(&primary, 0.0, 0.0).is_err() {
+                        return ReadinessCheck {
+                            status: ReadinessStatus::Degraded,
+                            summary: "Wayland ydotool 1.x fallback is reachable, but absolute pointer input is rejected on scaled displays with a non-zero origin".into(),
+                            remediation: vec![
+                                "Move the primary display to origin (0,0), use scale 1.0, or enable XDG Desktop Portal RemoteDesktop v2+ (EIS)".into(),
+                            ],
+                        };
                     }
+                    #[cfg(not(any(target_os = "linux", test)))]
+                    let _ = primary;
                     if linux.portal.is_activatable_idle() && !linux.portal.libei_socket_reachable {
                         return ReadinessCheck {
                             status: ReadinessStatus::Degraded,
@@ -781,7 +792,8 @@ fn evaluate_input_readiness(
     }
 }
 
-fn evaluate_audio_readiness(audio_devices: &[AudioDeviceSummary], is_linux: bool) -> ReadinessCheck {
+fn evaluate_audio_readiness(audio_devices: &[AudioDeviceSummary], linux: Option<&LinuxCapabilities>) -> ReadinessCheck {
+    let is_linux = linux.is_some();
     let inputs = audio_devices.iter().filter(|d| d.is_input).count();
     let outputs = audio_devices.iter().filter(|d| !d.is_input).count();
 
@@ -802,6 +814,15 @@ fn evaluate_audio_readiness(audio_devices: &[AudioDeviceSummary], is_linux: bool
             status: ReadinessStatus::Degraded,
             summary: format!("{inputs} input, {outputs} output audio device(s) detected (missing {missing})"),
             remediation,
+        }
+    } else if linux.is_some_and(|l| l.pipewire.socket_present && l.pipewire.socket_accessible) {
+        ReadinessCheck {
+            status: ReadinessStatus::Degraded,
+            summary: "No local ALSA hardware PCM devices detected (PipeWire socket is present; virtual audio devices are not opened by non-mutating doctor)".into(),
+            remediation: vec![
+                "Inspect active PipeWire/PulseAudio audio streams: pactl list short sources && pactl list short sinks"
+                    .into(),
+            ],
         }
     } else {
         let mut remediation = Vec::new();
@@ -1415,10 +1436,45 @@ mod tests {
             InputBackendKind::Unavailable,
             &discovery,
             &sample_audio_both(),
-            Some(&LinuxCapabilities { ydotool: LinuxYdotoolProbe::default(), ..linux }),
+            Some(&LinuxCapabilities { ydotool: LinuxYdotoolProbe::default(), ..linux.clone() }),
         );
         assert_eq!(without_ydotool.input.status, ReadinessStatus::Degraded);
         assert!(without_ydotool.input.summary.contains("pending portal activation"));
+
+        // Scaled primary display at non-zero origin must degrade ydotool input readiness.
+        let mut scaled_origin = DisplayDiscovery::with_authority(
+            vec![DisplayInfo {
+                id: 2,
+                name: "DP-2".into(),
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.5,
+                is_primary: true,
+            }],
+            DisplayCoordinateSpace::Logical,
+            true,
+        );
+        let ydotool_only = LinuxCapabilities { portal: LinuxPortalProbe::default(), ..linux };
+        let scaled_readiness = evaluate_platform_readiness(
+            DisplayServer::Wayland,
+            InputBackendKind::LinuxYdotool,
+            &scaled_origin,
+            &sample_audio_both(),
+            Some(&ydotool_only),
+        );
+        assert_eq!(scaled_readiness.input.status, ReadinessStatus::Degraded);
+        assert!(scaled_readiness.input.summary.contains("non-zero origin"));
+        scaled_origin.displays[0].x = 0;
+        let origin_readiness = evaluate_platform_readiness(
+            DisplayServer::Wayland,
+            InputBackendKind::LinuxYdotool,
+            &scaled_origin,
+            &sample_audio_both(),
+            Some(&ydotool_only),
+        );
+        assert_eq!(origin_readiness.input.status, ReadinessStatus::Ready);
     }
 
     #[test]
@@ -1631,6 +1687,8 @@ mod tests {
         );
         assert_eq!(good.input.status, ReadinessStatus::Degraded);
         assert!(good.input.summary.contains("remain unverified"));
+        assert!(good.input.remediation.iter().any(|h| h.contains("pf version")));
+        assert!(!good.input.remediation.iter().any(|h| h.contains("exec --dry-run")));
     }
 
     #[cfg(target_os = "linux")]

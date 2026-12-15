@@ -57,6 +57,7 @@ fn isolated_doctor_cmd(temp: &Path) -> Command {
     cmd.env("PATH", "")
         .env("HOME", temp)
         .env("XDG_RUNTIME_DIR", temp)
+        .env("ALSA_CONFIG_PATH", "/dev/null")
         .env("RUST_LOG", "warn")
         .env_remove("XDG_SESSION_TYPE")
         .env_remove("WAYLAND_DISPLAY")

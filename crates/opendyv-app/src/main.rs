@@ -641,7 +641,18 @@ fn format_doctor_report_human(report: &DoctorReport) -> String {
     let _ = writeln!(out, "opendyv doctor ({}/{})", diag.os, diag.arch);
     let _ = writeln!(out, "  Display server : {:?}", diag.display_server);
     let _ = writeln!(out, "  Coordinates    : {:?}", diag.display_coordinate_space);
-    let _ = writeln!(out, "  Input backend  : {:?}", diag.input_backend);
+    let portal_pending = diag.display_server == opendyv_platform::DisplayServer::Wayland
+        && diag.linux.as_ref().is_some_and(|l| l.portal.is_activatable_idle() && !l.portal.libei_socket_reachable);
+    if portal_pending
+        && matches!(
+            diag.input_backend,
+            opendyv_platform::InputBackendKind::Unavailable | opendyv_platform::InputBackendKind::LinuxYdotool
+        )
+    {
+        let _ = writeln!(out, "  Input backend  : {:?} (XDG Desktop Portal pending activation)", diag.input_backend);
+    } else {
+        let _ = writeln!(out, "  Input backend  : {:?}", diag.input_backend);
+    }
     let _ = writeln!(out, "  Displays       : {}", diag.displays.len());
     for d in &diag.displays {
         let _ = writeln!(

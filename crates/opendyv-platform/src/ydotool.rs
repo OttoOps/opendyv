@@ -156,11 +156,25 @@ pub(crate) fn find_executable_on_path(name: &str) -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn find_executable_on_path_in(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    find_executable_on_path_in_with_cwd(name, path_env, cwd.as_deref())
+}
+
+#[cfg(target_os = "linux")]
+fn find_executable_on_path_in_with_cwd(name: &str, path_env: Option<&OsStr>, cwd: Option<&Path>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
     let path = path_env?;
     for dir in std::env::split_paths(path) {
-        let candidate = dir.join(name);
+        let candidate = if dir.as_os_str().is_empty() {
+            let Some(base) = cwd else { continue };
+            base.join(name)
+        } else if dir.is_relative() {
+            let Some(base) = cwd else { continue };
+            base.join(&dir).join(name)
+        } else {
+            dir.join(name)
+        };
         if let Ok(meta) = std::fs::metadata(&candidate)
             && meta.is_file()
             && (meta.permissions().mode() & 0o111 != 0)
@@ -210,12 +224,30 @@ fn drain_nonblocking_pipe(pipe: &mut Option<impl Read>, buf: &mut Vec<u8>, cap: 
     }
 }
 
+/// Checks whether `child` has exited without reaping it (`WNOWAIT`), keeping its PID and
+/// process-group ID reserved until `kill_probe_process_group` or final `child.wait()` completes.
+#[cfg(target_os = "linux")]
+fn child_has_exited_without_reaping(child: &std::process::Child) -> Result<bool, std::io::Error> {
+    let pid = libc::id_t::from(child.id());
+    // SAFETY: `siginfo_t` is a plain C struct safe to zero-initialize; `waitid` writes to it
+    // with `WEXITED | WNOHANG | WNOWAIT`, leaving the zombie unreaped so PID/PGID cannot be reused.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::waitid(libc::P_PID, pid, &raw mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // POSIX / Linux: when WNOHANG returns 0 and the child has not changed state, `si_pid` stays 0.
+    // SAFETY: `si_pid()` is valid for a zeroed or populated `siginfo_t` after `waitid`.
+    Ok(unsafe { info.si_pid() != 0 })
+}
+
 #[cfg(target_os = "linux")]
 fn kill_probe_process_group(child: &mut std::process::Child) {
     if let Ok(pgid) = libc::pid_t::try_from(child.id())
         && pgid > 0
     {
-        // SAFETY: `child` was spawned with `.process_group(0)` so `-pgid` targets only this probe group.
+        // SAFETY: `child` was spawned with `.process_group(0)` and has not been reaped yet, so
+        // `-pgid` is guaranteed to target only this probe's process group (no PID reuse possible).
         unsafe {
             libc::kill(-pgid, libc::SIGKILL);
         }
@@ -242,7 +274,18 @@ pub(crate) fn is_supported_ydotool_cli_at(bin: &Path, socket_path: &Path, timeou
 
     const MAX_PIPE_BYTES: usize = 4096;
 
-    let mut cmd = Command::new(bin);
+    // Resolve relative paths to absolute before `env_clear()` so `Command::new` never falls back
+    // to libc's default PATH search and executes a different binary than the one discovered.
+    let abs_bin = if bin.is_absolute() {
+        bin.to_path_buf()
+    } else {
+        let Ok(cwd) = std::env::current_dir() else {
+            return false;
+        };
+        cwd.join(bin)
+    };
+
+    let mut cmd = Command::new(abs_bin);
     cmd.args(["mousemove", "--help"])
         .env_clear()
         .env("YDOTOOL_SOCKET", socket_path)
@@ -280,9 +323,9 @@ pub(crate) fn is_supported_ydotool_cli_at(bin: &Path, socket_path: &Path, timeou
         drain_nonblocking_pipe(&mut stderr, &mut err_bytes, MAX_PIPE_BYTES);
 
         if !exited {
-            match child.try_wait() {
-                Ok(Some(_)) => exited = true,
-                Ok(None) => {}
+            match child_has_exited_without_reaping(&child) {
+                Ok(true) => exited = true,
+                Ok(false) => {}
                 Err(_) => {
                     drop(stdout);
                     drop(stderr);
@@ -293,6 +336,7 @@ pub(crate) fn is_supported_ydotool_cli_at(bin: &Path, socket_path: &Path, timeou
         }
 
         if exited && stdout.is_none() && stderr.is_none() {
+            let _ = child.wait();
             break;
         }
 
@@ -1282,6 +1326,13 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(!ok, "probe must fail when descendant holds pipe open past deadline");
         assert!(elapsed < Duration::from_millis(1200), "probe outlived deadline: {elapsed:?}");
+
+        // 3. Verify empty/relative PATH components resolve to an absolute path rather than a bare name.
+        let empty_path_found =
+            find_executable_on_path_in_with_cwd("fake-ydotool-env", Some(OsStr::new(":/nonexistent")), Some(&dir))
+                .expect("empty PATH entry should resolve against cwd");
+        assert!(empty_path_found.is_absolute(), "expected absolute path, got: {empty_path_found:?}");
+        assert_eq!(empty_path_found, env_script);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

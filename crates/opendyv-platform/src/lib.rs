@@ -87,7 +87,11 @@ pub fn detect_display_server() -> DisplayServer {
     }
 }
 
-fn diagnostics_notes(display_server: DisplayServer, input_backend: InputBackendKind) -> Vec<String> {
+fn diagnostics_notes(
+    display_server: DisplayServer,
+    input_backend: InputBackendKind,
+    portal_activatable_idle: bool,
+) -> Vec<String> {
     let mut notes = Vec::new();
 
     match display_server {
@@ -104,9 +108,21 @@ fn diagnostics_notes(display_server: DisplayServer, input_backend: InputBackendK
                             .into(),
                     );
                 }
+                InputBackendKind::LinuxYdotool if portal_activatable_idle => {
+                    notes.push(
+                        "Input injection fallback `ydotool` is ready, while XDG Desktop Portal is D-Bus-activatable and idle (live sessions may activate and prefer RemoteDesktop + EIS)."
+                            .into(),
+                    );
+                }
                 InputBackendKind::LinuxYdotool => {
                     notes.push(
                         "Input injection uses `ydotool` fallback via a reachable `ydotoold` socket (requires /dev/uinput access)."
+                            .into(),
+                    );
+                }
+                InputBackendKind::Unavailable if portal_activatable_idle => {
+                    notes.push(
+                        "XDG Desktop Portal is D-Bus-activatable but idle: RemoteDesktop (EIS) availability is pending activation (run `systemctl --user start xdg-desktop-portal` to verify live portal input, or start `ydotoold`)."
                             .into(),
                     );
                 }
@@ -168,10 +184,15 @@ pub fn collect_diagnostics() -> PlatformDiagnostics {
 
     let discovery = list_displays_detailed()
         .unwrap_or_else(|_| DisplayDiscovery::empty(DisplayCoordinateSpace::for_display_server(display_server)));
+    #[cfg(target_os = "linux")]
+    let audio_devices = audio::probe_audio_devices_passive();
+    #[cfg(not(target_os = "linux"))]
     let audio_devices = probe_audio_devices();
     let readiness =
         evaluate_platform_readiness(display_server, input_backend, &discovery, &audio_devices, linux.as_ref());
-    let notes = diagnostics_notes(display_server, input_backend);
+    let portal_activatable_idle =
+        linux.as_ref().is_some_and(|l| l.portal.is_activatable_idle() && !l.portal.libei_socket_reachable);
+    let notes = diagnostics_notes(display_server, input_backend, portal_activatable_idle);
 
     PlatformDiagnostics {
         os: std::env::consts::OS.to_string(),
@@ -207,31 +228,35 @@ mod tests {
 
     #[test]
     fn x11_diagnostics_notes_reflect_enigo_xtest_without_xdotool() {
-        let notes = diagnostics_notes(DisplayServer::X11, InputBackendKind::Enigo);
+        let notes = diagnostics_notes(DisplayServer::X11, InputBackendKind::Enigo, false);
         assert!(notes.iter().any(|n| n.contains("XTest (enigo)")));
         assert!(!notes.iter().any(|n| n.contains("xdotool")));
     }
 
     #[test]
     fn wayland_diagnostics_notes_reflect_portal_pipewire_capture() {
-        let notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::LinuxYdotool);
+        let notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::LinuxYdotool, false);
         assert!(notes.iter().any(|n| n.contains("XDG Desktop Portal ScreenCast + PipeWire")));
     }
 
     #[test]
     fn wayland_diagnostics_notes_reflect_portal_ydotool_and_unavailable() {
-        let portal_notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::LinuxWaylandPortal);
+        let portal_notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::LinuxWaylandPortal, false);
         assert!(portal_notes.iter().any(|n| n.contains("RemoteDesktop") && n.contains("EIS")));
 
-        let ydotool_notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::LinuxYdotool);
+        let ydotool_notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::LinuxYdotool, false);
         assert!(ydotool_notes.iter().any(|n| n.contains("ydotool") && n.contains("ydotoold")));
 
-        let unavail_notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::Unavailable);
+        let unavail_notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::Unavailable, false);
         assert!(unavail_notes.iter().any(|n| n.contains("No Wayland input backend available")));
         assert!(unavail_notes.iter().any(|n| n.contains("RemoteDesktop")));
         assert!(unavail_notes.iter().any(|n| n.contains("ydotoold")));
 
-        let pf_notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::LinuxPerfuncted);
+        let pending_notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::Unavailable, true);
+        assert!(pending_notes.iter().any(|n| n.contains("pending activation")));
+        assert!(!pending_notes.iter().any(|n| n.contains("No Wayland input backend available")));
+
+        let pf_notes = diagnostics_notes(DisplayServer::Wayland, InputBackendKind::LinuxPerfuncted, false);
         assert!(pf_notes.iter().any(|n| n.contains("Perfuncted input selected")));
     }
 }
