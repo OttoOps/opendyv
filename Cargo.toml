@@ -45,7 +45,7 @@ url = "2.5"
 uuid = { version = "1.16", features = ["v4", "serde"] }
 webrtc = "0.17"
 xcap = "0.4"
-openh264 = "0.6"
+openh264 = "0.9"
 enigo = "0.3"
 cpal = "0.15"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }

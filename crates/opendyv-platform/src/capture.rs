@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use openh264::encoder::{Encoder, EncoderConfig};
+use openh264::encoder::{Encoder, EncoderConfig, FrameRate};
 use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use xcap::Monitor;
 
@@ -47,7 +47,7 @@ impl H264ScreenCapturer {
         let target_width = (((src_w as f64 * scale).round() as usize) & !1).max(16);
         let target_height = (((src_h as f64 * scale).round() as usize) & !1).max(16);
 
-        let cfg = EncoderConfig::new().max_frame_rate(fps.max(1) as f32).enable_skip_frame(false);
+        let cfg = EncoderConfig::new().max_frame_rate(FrameRate::from_hz(fps.max(1) as f32)).skip_frames(false);
         let encoder = Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg)
             .map_err(|e| PlatformError::Encode(e.to_string()))?;
 
