@@ -76,6 +76,12 @@ body:
       label: Track
       description: Flow swimlane slug for `## Flow` (`Track:`).
       placeholder: "platform-wayland"
+  - type: dropdown
+    id: flow_priority
+    attributes:
+      label: Priority
+      description: Suggest a priority for triage or leave this blank. Maintainers set Flow priority with an issue label.
+      options: [P0, P1, P2, P3]
   - type: input
     id: flow_touches
     attributes:
