@@ -72,20 +72,21 @@ before anything is sent to it:
 
 ## Output and error redaction
 
-- `probe` output and discovery logs replace the access token and the account
-  ID with `<redacted>`. Discovery logs and the summary lines `probe` prints
-  (URLs, model, plan, warnings) also have terminal escape sequences and control
-  characters removed from server-supplied text; the raw `tbo/primary` JSON
-  that `probe` prints is not cleaned that way.
-- Errors that stop a session from starting, the session ID line, and debug
-  answer logs replace the access token and the account ID with `<redacted>`.
-  Startup errors carry no promise about control characters.
+- `probe` output, the discovery messages `opendyv run` prints, the errors it
+  prints when it cannot connect to the signaling endpoint, the session ID
+  line, and debug answer logs replace the access token and the account ID with
+  `<redacted>`.
+- The summary lines `probe` prints (URLs, model, plan, warnings), and the
+  backend origin, discovered origin and default model `opendyv run` logs, also
+  have terminal escape sequences and control characters removed. Other
+  server-supplied text in those messages, including the raw `tbo/primary`
+  JSON that `probe` prints, carries no such promise.
 - Once a session runs, its status lines, error messages, and confirmation
   prompts replace the access token with `<redacted>` and escape terminal
   control characters. They do not promise to redact the account ID.
-- Other output, including `opendyv doctor` (which prints your account ID) and
-  logs at `RUST_LOG=debug`, carries no such promise. Read it before you share
-  it.
+- Other output, including `opendyv doctor` (which prints your account ID),
+  errors about URLs you pass on the command line, and logs at
+  `RUST_LOG=debug`, carries no such promise. Read it before you share it.
 - Signaling logs name only the endpoint's origin, and transport errors from
   backend and signaling requests carry no request URL.
 - An HTTP error body is displayed only when it is valid JSON of at most 64 KiB,

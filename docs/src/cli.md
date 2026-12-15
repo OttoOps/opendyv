@@ -95,13 +95,14 @@ When Skydive asks you to confirm an action, `opendyv` prints
 each time, and reads your next lines as the reply. Type `y` and that code to
 approve, or `n` to deny; `/quit` or `/exit` ends the session. Lines typed
 before the prompt appeared cannot approve it: `opendyv` discards the ones
-waiting to be read, except `/quit` and `/exit`, and sends lines it set aside
-while an earlier command ran to Skydive as prompts afterwards. When stdin is not a terminal, or has
-closed, confirmations are denied. With `--dry-run` they are approved without a
+waiting to be read, except `/quit` and `/exit`. Lines it set aside while an
+earlier command ran are handled as ordinary input once the commands finish.
+When stdin is not a terminal, or has closed, confirmations are denied. With `--dry-run` they are approved without a
 prompt, because no input is injected.
 
-When Skydive cancels a command that has not started, `opendyv` drops it. When
-it cancels the running command, `opendyv` interrupts it where it can (long
+When Skydive cancels a command that has not started, `opendyv` drops it,
+except a cancelled `confirm`, which counts as a refused confirmation, so the
+commands it guards do not run. When Skydive cancels the running command, `opendyv` interrupts it where it can (long
 typing and scrolling run in small chunks) and then tries to release the keys
 and buttons it holds; a failed release is logged. A `stop` or `hangup` that
 was not itself cancelled still runs.

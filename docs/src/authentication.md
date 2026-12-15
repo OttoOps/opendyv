@@ -16,10 +16,10 @@ Codex CLI.
 3. **Codex app-server JSON-RPC**: spawns `codex app-server` and queries
    `account/read`. When that returns no token and does not say you are signed
    out, `opendyv` uses a usable token from `auth.json` if there is one, and
-   otherwise asks `getAuthStatus`. During a token refresh, if `auth.json` now
-   holds a different account or workspace, it stops with an error instead of
-   switching accounts. The
-   `codex` binary is the first that exists of: `CODEX_CLI_PATH`, `codex` on
+   otherwise asks `getAuthStatus`. During a token refresh, `opendyv` accepts
+   only credentials for the same account and workspace; when it finds only
+   another account's, it stops with an error instead of switching accounts.
+   The `codex` binary is the first that exists of: `CODEX_CLI_PATH`, `codex` on
    `PATH`, `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`,
    `/usr/local/bin`, and on macOS the copies bundled in `ChatGPT.app` and
    `Codex.app`.
