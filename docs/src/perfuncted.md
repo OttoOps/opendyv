@@ -45,10 +45,11 @@ initialization and never launches `pf`.
   Each tick requires unchanged topology and a pointer inside the output.
   Long scrolls release the server between batches so other clients can run.
   Before resuming, `opendyv` grabs the server again and repeats the output
-  and pointer checks. Each batch has a two-second I/O deadline. The whole
-  scroll has two seconds plus 250 ms per requested tick across both axes,
-  which allows time for those repeated checks. A cancellation, layout
-  change or timeout stops further scrolling. Completed ticks remain in effect.
+  and pointer checks. Each batch has a two-second I/O deadline. To allow
+  for repeated checks, the whole scroll gets the longer of 20 seconds or
+  two seconds plus 250 ms per requested tick across both axes. A cancellation,
+  layout change or timeout stops further scrolling. Completed ticks remain
+  in effect.
 - Persistent X11 holds return an error; use an atomic drag or hotkey instead.
 
 The server grab serializes requests from ordinary X11 clients such as

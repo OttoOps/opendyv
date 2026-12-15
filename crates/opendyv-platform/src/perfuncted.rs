@@ -43,7 +43,9 @@ impl X11PointerRequest {
     pub(crate) fn dispatch_timeout(self) -> Duration {
         match self {
             Self::Scroll { dy, dx } => {
-                X11_LAYOUT_TIMEOUT + X11_SCROLL_TICK_BUDGET * (dy.unsigned_abs() + dx.unsigned_abs())
+                let ticks = dy.unsigned_abs() + dx.unsigned_abs();
+                let two_axis_timeout = COMMAND_TIMEOUT * 2;
+                two_axis_timeout.max(X11_LAYOUT_TIMEOUT + X11_SCROLL_TICK_BUDGET * ticks)
             }
             _ => X11_LAYOUT_TIMEOUT,
         }
@@ -1365,6 +1367,8 @@ mod tests {
     #[test]
     fn x11_scroll_deadline_depends_on_total_ticks_across_both_axes() {
         let timeout = |dy, dx| X11PointerRequest::Scroll { dy, dx }.dispatch_timeout();
+        assert_eq!(timeout(13, 0), COMMAND_TIMEOUT * 2);
+        assert_eq!(timeout(13, 0), timeout(-12, 1));
         assert_eq!(timeout(120, 0), timeout(-60, 60));
         assert_eq!(timeout(120, 0), timeout(0, -120));
         assert_eq!(timeout(120, -1) - timeout(120, 0), Duration::from_millis(250));

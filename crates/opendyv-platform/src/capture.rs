@@ -4043,18 +4043,23 @@ mod tests {
         }
 
         #[test]
+        fn x11_short_scroll_completes_across_delayed_batches() {
+            check_delayed_scroll(13, 0, Duration::from_millis(50));
+        }
+
+        #[test]
         fn x11_scroll_at_limit_completes_over_delayed_tcp() {
-            check_delayed_scroll(0, Duration::from_millis(20));
+            check_delayed_scroll(120, 0, Duration::from_millis(20));
         }
 
         #[test]
         fn x11_two_axis_scroll_at_limit_completes_over_delayed_tcp() {
-            check_delayed_scroll(-120, Duration::from_millis(10));
+            check_delayed_scroll(120, -120, Duration::from_millis(10));
         }
 
-        fn check_delayed_scroll(dx: i32, reply_delay: Duration) {
+        fn check_delayed_scroll(dy: i32, dx: i32, reply_delay: Duration) {
             let selected = selected_dp1();
-            let request = X11PointerRequest::Scroll { dy: 120, dx };
+            let request = X11PointerRequest::Scroll { dy, dx };
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (stream, _) = listener.accept().unwrap();
@@ -4082,13 +4087,15 @@ mod tests {
                 |snap, ptr| validate_x11_pointer_dispatch(snap, ptr, &selected, request),
             );
             drop(conn);
-            server.join().unwrap();
+            let server_result = server.join();
             let trace = trace.lock().unwrap();
             assert!(result.is_ok(), "{result:?} after {} ticks", trace.fake_inputs.len() / 2);
+            server_result.unwrap();
             assert!(trace.grab_count > 1);
             assert_eq!(trace.grab_count, trace.ungrab_count);
             assert!(trace.fake_inputs.iter().all(|event| event.while_grabbed));
-            assert_eq!(trace.fake_inputs.len(), 2 * (120 + dx.unsigned_abs() as usize));
+            let vertical_ticks = dy.unsigned_abs() as usize;
+            assert_eq!(trace.fake_inputs.len(), 2 * (vertical_ticks + dx.unsigned_abs() as usize));
             let mut previous = 0;
             for &end in &trace.inputs_at_ungrab {
                 assert!(end.is_multiple_of(2));
@@ -4096,7 +4103,7 @@ mod tests {
                 previous = end;
             }
             for (i, pair) in trace.fake_inputs.as_chunks::<2>().0.iter().enumerate() {
-                let button = if i < 120 { 5 } else { 6 };
+                let button = if i < vertical_ticks { 5 } else { 6 };
                 assert_eq!((pair[0].event_type, pair[0].detail), (xproto::BUTTON_PRESS_EVENT, button));
                 assert_eq!((pair[1].event_type, pair[1].detail), (xproto::BUTTON_RELEASE_EVENT, button));
             }
