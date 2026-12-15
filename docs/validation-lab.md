@@ -164,8 +164,10 @@ events.
      --dry-run --no-video --no-audio --no-ice-servers --no-discovery` against
      the local
      `MockServer`/`MockPeer` WebRTC peer for every structured desktop command.
-     Confirm every call returns `ok: true` with output `"dry-run"` and zero
-     synthetic input events reach `opendyv-lab`. On Wayland with
+     Confirm every `opendyv exec --dry-run` call returns `ok: true` with output
+     `"dry-run"`, every `opendyv run --dry-run` WebRTC command result succeeds
+     (`status: "succeeded"`, deserialized as `ok: true`), and zero synthetic
+     input events reach `opendyv-lab`. On Wayland with
      `$LIBEI_SOCKET` active, also confirm zero connections open to the EIS
      socket; with a mock `ydotoold` socket on `PATH`, confirm zero `ydotool`
      invocations occur.
