@@ -73,7 +73,7 @@ ordinary runner user:
 | Display server | Xvfb on the first free display, 1280x720, depth 24 | sway (1.9 in the Ubuntu 24.04 container), headless backend, pixman renderer, output `HEADLESS-1` at 1280x720 scale 1 |
 | Window manager | openbox | sway, with no bar, no borders and Xwayland off |
 | Capture | `xwd -root`, read as XWD | `grim -t ppm` over wlr-screencopy |
-| Input | XTEST through `xdotool` | a wlroots virtual pointer and virtual keyboard that the smoke runner holds open |
+| Input | XTEST through `xdotool` and `DesktopCommandExecutor` (`enigo`) | a wlroots virtual pointer and virtual keyboard held open by the smoke runner, bridged to an in-lab EIS v3 server over `$LIBEI_SOCKET` for `DesktopCommandExecutor` (`LinuxWaylandPortal`), plus a scoped `ydotool` 1.x fallback probe over a live `AF_UNIX`/`SOCK_DGRAM` socket |
 | Session services | none | private D-Bus session bus, PipeWire, WirePlumber, `xdg-desktop-portal` with `xdg-desktop-portal-wlr` |
 
 The Wayland session uses sway because sway draws nothing above a fullscreen
@@ -132,14 +132,50 @@ events.
    rootless XWayland.
 6. Inject input and read each log line with
    `opendyv_lab::record::Record::parse_line`. A line that does not parse fails
-   the run. The runner expects:
+   the run. First, the baseline session injector (`xdotool` on X11, wlroots
+   virtual pointer and keyboard on Wayland) checks:
    - the pointer at (200, 150),
    - a left press and release at (200, 150),
    - one wheel step up logged as one `scroll` record, `unit` line, `dy` 1,
    - `a` pressed and released, with code `KeyA` and text `a`,
    - Shift+a logged as Shift held, `A` with text `A`, then both `KeyA` and
      Shift released in either order.
-7. On X11, set `Xft.dpi: 192` in `RESOURCE_MANAGER`, re-run display discovery
+7. Verify `opendyv`'s `DesktopCommandExecutor` and `parse_dsl_line` inside the
+   live session against `opendyv-lab`:
+   - **Dry-run isolation (X11 and Wayland):** execute every structured desktop
+     command and DSL line with `dry_run: true`, confirm every call returns
+     `ok: true` with output `"dry-run"`, and verify zero synthetic input events
+     reach `opendyv-lab`. On Wayland with `$LIBEI_SOCKET` active, also confirm
+     zero connections open to the EIS socket; with a mock `ydotoold` socket on
+     `PATH`, confirm zero `ydotool` invocations occur.
+   - **Full command suite (X11 `Enigo` and Wayland `LinuxWaylandPortal` over
+     EIS v3):** execute `move` (absolute pixel, absolute normalized, relative
+     positive and negative, and DSL), `click` (left, right, middle, single,
+     double, and triple), `drag` (holding the button between endpoints),
+     `scroll` (vertical and horizontal in both directions), `press` (`a`,
+     `delete`, `backspace`, `enter`, `tab`, `arrowleft`), `text` (`"Hi 42!"`),
+     `hold` (`hold left`, `hold shift`, `hold b`) plus `release`, and `hotkey`
+     (`shift+a`, `ctrl+c`, `cmd+z`). Assert exact pointer coordinates, button
+     counts, scroll deltas, key codes, text, and modifier transitions in the
+     JSONL log.
+   - **Teardown and cancellation release (X11 and Wayland):** hold a mouse
+     button, a modifier key, and a regular key, then trigger explicit
+     `release_all()`, mid-command cancellation via `execute_cancellable`, and
+     process exit by dropping `DesktopCommandExecutor` without calling
+     `release_all()`. Confirm `opendyv-lab` logs release events for every held
+     input in all three paths, and confirm clean EIS `device.ready`,
+     `start_emulating`, `stop_emulating`, and `disconnect` lifecycle counters
+     on Wayland.
+   - **Wayland `Unavailable` and `ydotool` fallback:** before enabling the
+     in-lab EIS bridge, verify `collect_diagnostics()` reports
+     `InputBackendKind::Unavailable`, every command returns `ok: false` with an
+     explicit Wayland unavailability error and zero target events, and forced
+     `LinuxWaylandPortal` or `LinuxYdotool` fail cleanly. In a scoped probe
+     with a live `AF_UNIX`/`SOCK_DGRAM` socket and a `ydotool` 1.x CLI stub,
+     verify auto-detection selects `LinuxYdotool`, commands terminate negative
+     and user arguments with `--`, non-ASCII text and unsupported drags return
+     explicit errors, and teardown releases held inputs in reverse order.
+8. On X11, set `Xft.dpi: 192` in `RESOURCE_MANAGER`, re-run display discovery
    to verify `scale_factor = 2.0` while root-window coordinates stay in
    physical pixels for XTest/XShm, and verify `H264ScreenCapturer` still
    captures full physical `1280x720` H.264 frames matching all 160 fiducial
@@ -148,7 +184,7 @@ events.
    offset 1280,0) and re-run display discovery to verify multi-monitor offsets,
    HiDPI `scale_factor`, primary selection, authoritative `xdg-output`
    geometry, and frame/logical coordinate resolution.
-8. Stop every process the session started and confirm that none is left.
+9. Stop every process the session started and confirm that none is left.
 
 The output has one line per step and ends with `PASS <session>`,
 `FAIL <session>: <reason>` or `INTERRUPTED <session>`. Lines that start with
@@ -227,17 +263,19 @@ handles Wayland input so a stalled compositor cannot block cleanup.
   both `grim` (wlr-screencopy) and `H264ScreenCapturer` (XDG Desktop Portal
   `ScreenCast` + PipeWire `wayland-pipewire`) against `xdg-desktop-portal-wlr`
   without an interactive chooser dialog.
-- Wayland input goes through the wlroots virtual pointer and virtual keyboard.
-  The `ydotool` path through `/dev/uinput` that `opendyv` uses on compositors
-  that block virtual input needs root or a `uinput` group, which neither the
-  container nor a stock runner has.
+- Wayland EIS input is verified end-to-end against `opendyv-lab` through an
+  in-lab EIS v3 server over `$LIBEI_SOCKET` bridged to sway's wlroots virtual
+  pointer and virtual keyboard (compiled from the standard US XKB layout). The
+  `ydotool` fallback is verified with a scoped CLI stub over a live
+  `AF_UNIX`/`SOCK_DGRAM` socket. Kernel `/dev/uinput` delivery through a real
+  `ydotoold` daemon requires root or `uinput` group access that neither the
+  container nor a stock CI runner has, and interactive GNOME or KDE
+  `RemoteDesktop` portal consent dialogs are outside the headless sway session.
 - The fiducial capture and input checks run at scale 1 with one output;
   multi-output HiDPI (scale 2) is currently verified for display discovery on
   Wayland.
 - Only sway is covered on Wayland in automated CI. GNOME, KDE and Weston are
   not.
-- The runner's virtual keyboard keymap holds only `a` and Shift, so the
-  Wayland run covers those two keys.
 - No test shows that the WirePlumber override keeps the host's devices
   closed. In the container, WirePlumber lists no ALSA device even with its
   defaults, so the two setups look the same there.

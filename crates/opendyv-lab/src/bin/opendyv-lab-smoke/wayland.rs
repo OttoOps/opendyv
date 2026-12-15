@@ -7,13 +7,18 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, bail};
-use opendyv_platform::{DisplayCoordinateSpace, DisplayServer};
+use anyhow::{Context as _, Result, bail, ensure};
+use opendyv_platform::{DisplayCoordinateSpace, DisplayServer, InputBackendKind};
+use reis::PendingRequestResult;
+use reis::eis;
+use reis::enumflags2::BitFlags;
+use reis::handshake::EisHandshaker;
+use reis::request::{DeviceCapability, EisRequest, EisRequestConverter};
 use serde_json::Value;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
@@ -23,9 +28,11 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboar
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
+use xkbcommon::xkb;
 
 use crate::capture::parse_ppm;
 use crate::expect::{Injector, LogTail};
+use crate::input_verify;
 use crate::supervisor::{Supervisor, deadline};
 use crate::{
     CaptureProbe, Context, DisplayProbe, HEIGHT, WIDTH, check_capture, expect, probe_capture_paced, probe_displays,
@@ -44,29 +51,11 @@ const SECONDARY_Y: i32 = 0;
 const KEY_A: u32 = 30;
 const KEY_LEFTSHIFT: u32 = 42;
 const BTN_LEFT: u32 = 0x110;
-const SHIFT_MASK: u32 = 1;
 const XKB_V1: u32 = 1;
 const WHEEL_STEP: f64 = 15.0;
 
 pub const TOOLS: &[&str] =
     &["sway", "swaymsg", "grim", "dbus-daemon", "dbus-send", "pipewire", "pw-dump", "wireplumber"];
-
-const KEYMAP: &str = r#"xkb_keymap {
-    xkb_keycodes "opendyv-lab" {
-        minimum = 8;
-        maximum = 255;
-        <AC01> = 38;
-        <LFSH> = 50;
-    };
-    xkb_types "opendyv-lab" { include "complete" };
-    xkb_compatibility "opendyv-lab" { include "complete" };
-    xkb_symbols "opendyv-lab" {
-        key <AC01> { [ a, A ] };
-        key <LFSH> { [ Shift_L ] };
-        modifier_map Shift { <LFSH> };
-    };
-};
-"#;
 
 pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let runtime = PathBuf::from(supervisor.env("XDG_RUNTIME_DIR").context("no XDG_RUNTIME_DIR")?);
@@ -150,10 +139,71 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
 
     expect::input_round(supervisor, &mut log, &mut input, context.timeout, context.say)?;
 
+    // Verify Wayland Unavailable detection and error reporting before enabling in-lab EIS.
+    input_verify::verify_wayland_unavailable(supervisor, &mut log, context.timeout, context.say)?;
+
+    // Verify hardened ydotool 1.x fallback auto-detection, `--` argument safety, teardown, and dry-run.
+    input_verify::verify_wayland_ydotool_fallback(supervisor, &mut log, context.timeout, context.say)?;
+
+    // Start an in-lab EIS v3 server bridged to sway's wlroots virtual pointer/keyboard and expose
+    // it via a relative `$LIBEI_SOCKET` inside `$XDG_RUNTIME_DIR` to test real `PortalEisDriver`.
+    let eis_socket_name = "opendyv-lab-eis.sock";
+    let eis_bridge = EisBridge::start(
+        runtime.join(eis_socket_name),
+        input.handle(),
+        input.keymap_path().to_owned(),
+        input.keymap_len(),
+    )?;
+    supervisor.set_env("LIBEI_SOCKET", eis_socket_name);
+
+    // Under `--dry-run`, `opendyv` must emit 0 synthetic events AND never open `$LIBEI_SOCKET`.
+    input_verify::verify_dry_run_isolation(supervisor, &mut log, "wayland EIS env", &[], context.timeout, context.say)?;
+    ensure!(
+        eis_bridge.connections() == 0,
+        "Wayland --dry-run opened {} EIS socket connection(s), expected 0",
+        eis_bridge.connections()
+    );
+    (context.say)("dry-run (wayland EIS env): verified 0 connections opened to $LIBEI_SOCKET");
+
+    // Full Wayland EIS command suite and teardown/cancellation release verified against opendyv-lab.
+    input_verify::verify_full_input_suite(
+        supervisor,
+        &mut log,
+        DisplayServer::Wayland,
+        InputBackendKind::LinuxWaylandPortal,
+        context.timeout,
+        context.say,
+    )?;
+    input_verify::verify_teardown_release(
+        supervisor,
+        &mut log,
+        InputBackendKind::LinuxWaylandPortal,
+        context.timeout,
+        context.say,
+    )?;
+    supervisor.wait_for(context.timeout, "EIS v3 lifecycle counters to settle", |_, _| {
+        let settled = eis_bridge.ready_events() >= 4
+            && eis_bridge.start_emulating() >= 4
+            && eis_bridge.stop_emulating() >= 4
+            && eis_bridge.disconnects() >= 2;
+        Ok(settled.then_some(()))
+    })?;
+    (context.say)(&format!(
+        "input (wayland EIS v3 lifecycle): {} connections, {} device.ready, {} start_emulating, {} stop_emulating, {} disconnect",
+        eis_bridge.connections(),
+        eis_bridge.ready_events(),
+        eis_bridge.start_emulating(),
+        eis_bridge.stop_emulating(),
+        eis_bridge.disconnects()
+    ));
+
+    supervisor.remove_env("LIBEI_SOCKET");
+    drop(eis_bridge);
+
     verify_multi_output_hidpi_discovery(supervisor, context)?;
 
     (context.gap)(
-        "input goes through the wlroots virtual pointer and keyboard; /dev/uinput (ydotool) injection is not exercised",
+        "Wayland EIS is bridged in-lab via $LIBEI_SOCKET to wlroots virtual input and ydotool uses a scoped CLI stub over a real SOCK_DGRAM socket; kernel /dev/uinput delivery and interactive GNOME/KDE portal consent dialogs are not exercised",
     );
     Ok(())
 }
@@ -1134,11 +1184,13 @@ struct VirtualInput {
     queue: EventQueue<Globals>,
     pointer: ZwlrVirtualPointerV1,
     keyboard: ZwpVirtualKeyboardV1,
+    xkb_state: xkb::State,
+    last_mods: (u32, u32, u32, u32),
     started: Instant,
 }
 
 impl VirtualInput {
-    fn connect(socket: &Path, dir: &Path) -> Result<Self> {
+    fn connect(socket: &Path, dir: &Path) -> Result<(Self, PathBuf, u32)> {
         let stream = UnixStream::connect(socket).with_context(|| format!("cannot connect to {}", socket.display()))?;
         let connection = Connection::from_socket(stream)?;
         let (globals, mut queue) = registry_queue_init::<Globals>(&connection)?;
@@ -1153,15 +1205,26 @@ impl VirtualInput {
         let pointer = pointers.create_virtual_pointer(Some(&seat), &handle, ());
         let keyboard = keyboards.create_virtual_keyboard(&seat, &handle, ());
 
+        let xkb_ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(&xkb_ctx, "", "", "us", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+            .context("cannot compile standard US XKB keymap (is xkb-data installed?)")?;
+        let keymap_text = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        let keymap_len = u32::try_from(keymap_text.len() + 1).context("XKB keymap exceeds u32 length")?;
+        let xkb_state = xkb::State::new(&keymap);
+
         let path = dir.join("keymap.xkb");
         let mut file = File::create(&path)?;
-        file.write_all(KEYMAP.as_bytes())?;
+        file.write_all(keymap_text.as_bytes())?;
         file.write_all(&[0])?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        let keymap = File::open(&path)?;
-        keyboard.keymap(XKB_V1, keymap.as_fd(), KEYMAP.len() as u32 + 1);
+        let keymap_file = File::open(&path)?;
+        keyboard.keymap(XKB_V1, keymap_file.as_fd(), keymap_len);
         queue.roundtrip(&mut Globals).context("the compositor dropped the virtual input devices")?;
-        Ok(Self { queue, pointer, keyboard, started: Instant::now() })
+        Ok((
+            Self { queue, pointer, keyboard, xkb_state, last_mods: (0, 0, 0, 0), started: Instant::now() },
+            path,
+            keymap_len,
+        ))
     }
 
     fn time(&self) -> u32 {
@@ -1173,100 +1236,177 @@ impl VirtualInput {
         Ok(())
     }
 
-    fn key(&mut self, key: u32, pressed: bool) -> Result<()> {
-        self.keyboard.key(self.time(), key, u32::from(pressed));
-        self.sync()
-    }
-
-    fn modifiers(&mut self, depressed: u32) -> Result<()> {
-        self.keyboard.modifiers(depressed, 0, 0, 0);
-        self.sync()
+    fn key_evdev(&mut self, code: u32, pressed: bool) -> Result<(u32, u32, u32, u32)> {
+        let dir = if pressed { xkb::KeyDirection::Down } else { xkb::KeyDirection::Up };
+        self.xkb_state.update_key(xkb::Keycode::new(code + 8), dir);
+        self.keyboard.key(self.time(), code, u32::from(pressed));
+        let mods = (
+            self.xkb_state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+            self.xkb_state.serialize_mods(xkb::STATE_MODS_LATCHED),
+            self.xkb_state.serialize_mods(xkb::STATE_MODS_LOCKED),
+            self.xkb_state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+        );
+        if mods != self.last_mods {
+            self.last_mods = mods;
+            self.keyboard.modifiers(mods.0, mods.1, mods.2, mods.3);
+        }
+        self.sync()?;
+        Ok(mods)
     }
 
     fn pointer_to(&mut self, x: f64, y: f64) -> Result<()> {
-        self.pointer.motion_absolute(self.time(), x as u32, y as u32, WIDTH, HEIGHT);
+        let ux = x.round().clamp(0.0, f64::from(WIDTH)) as u32;
+        let uy = y.round().clamp(0.0, f64::from(HEIGHT)) as u32;
+        self.pointer.motion_absolute(self.time(), ux, uy, WIDTH, HEIGHT);
+        self.pointer.frame();
+        self.sync()
+    }
+
+    fn pointer_relative(&mut self, dx: f64, dy: f64) -> Result<()> {
+        self.pointer.motion(self.time(), dx, dy);
+        self.pointer.frame();
+        self.sync()
+    }
+
+    fn button_evdev(&mut self, code: u32, pressed: bool) -> Result<()> {
+        let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
+        self.pointer.button(self.time(), code, state);
         self.pointer.frame();
         self.sync()
     }
 
     fn click_left(&mut self) -> Result<()> {
-        for state in [ButtonState::Pressed, ButtonState::Released] {
-            self.pointer.button(self.time(), BTN_LEFT, state);
-            self.pointer.frame();
-            self.sync()?;
-        }
+        self.button_evdev(BTN_LEFT, true)?;
+        self.button_evdev(BTN_LEFT, false)
+    }
+
+    fn scroll_discrete(&mut self, dx_120: i32, dy_120: i32) -> Result<()> {
+        let emit_axis = |this: &mut Self, axis: Axis, ticks: i32| -> Result<()> {
+            if ticks == 0 {
+                return Ok(());
+            }
+            let step = ticks.signum();
+            for _ in 0..ticks.abs() {
+                let time = this.time();
+                this.pointer.axis_source(AxisSource::Wheel);
+                this.pointer.axis_discrete(time, axis, f64::from(step) * WHEEL_STEP, step);
+                this.pointer.frame();
+                this.sync()?;
+            }
+            Ok(())
+        };
+        emit_axis(self, Axis::VerticalScroll, dy_120 / 120)?;
+        emit_axis(self, Axis::HorizontalScroll, dx_120 / 120)?;
         Ok(())
     }
 
     fn wheel_up(&mut self) -> Result<()> {
-        let time = self.time();
-        self.pointer.axis_source(AxisSource::Wheel);
-        self.pointer.axis_discrete(time, Axis::VerticalScroll, -WHEEL_STEP, -1);
-        self.pointer.frame();
-        self.sync()
+        self.scroll_discrete(0, -120)
     }
 
     fn tap_a(&mut self) -> Result<()> {
-        self.key(KEY_A, true)?;
-        self.key(KEY_A, false)
+        self.key_evdev(KEY_A, true)?;
+        self.key_evdev(KEY_A, false)?;
+        Ok(())
     }
 
     fn shift_tap_a(&mut self) -> Result<()> {
-        self.key(KEY_LEFTSHIFT, true)?;
-        self.modifiers(SHIFT_MASK)?;
-        self.key(KEY_A, true)?;
-        self.key(KEY_A, false)?;
-        self.key(KEY_LEFTSHIFT, false)?;
-        self.modifiers(0)
+        self.key_evdev(KEY_LEFTSHIFT, true)?;
+        self.key_evdev(KEY_A, true)?;
+        self.key_evdev(KEY_A, false)?;
+        self.key_evdev(KEY_LEFTSHIFT, false)?;
+        Ok(())
     }
 }
 
-type Action = Box<dyn FnOnce(&mut VirtualInput) -> Result<()> + Send>;
+type WorkerJob = Box<dyn FnOnce(&mut VirtualInput) + Send>;
+
+#[derive(Clone)]
+struct InputHandle {
+    jobs: Sender<WorkerJob>,
+}
+
+impl InputHandle {
+    fn exec_timeout<T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        f: impl FnOnce(&mut VirtualInput) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.jobs
+            .send(Box::new(move |input| {
+                let _ = tx.send(f(input));
+            }))
+            .map_err(|_| anyhow::anyhow!("Wayland input worker stopped"))?;
+        rx.recv_timeout(timeout).map_err(|_| anyhow::anyhow!("Wayland input worker timed out"))?
+    }
+}
 
 struct InputWorker {
-    actions: Sender<Action>,
-    replies: Receiver<Result<()>>,
+    handle: InputHandle,
+    keymap_path: PathBuf,
+    keymap_len: u32,
     timeout: Duration,
 }
 
 impl InputWorker {
     fn connect(supervisor: &mut Supervisor, socket: PathBuf, timeout: Duration) -> Result<Self> {
         let dir = supervisor.dir().to_owned();
-        let (actions, requests) = mpsc::channel::<Action>();
-        let (responses, replies) = mpsc::channel();
+        let (jobs, requests) = mpsc::channel::<WorkerJob>();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(PathBuf, u32)>>(1);
         std::thread::Builder::new().name("wayland-input".into()).spawn(move || {
-            let mut input = match VirtualInput::connect(&socket, &dir) {
-                Ok(input) => input,
+            let (mut input, keymap_path, keymap_len) = match VirtualInput::connect(&socket, &dir) {
+                Ok(v) => v,
                 Err(error) => {
-                    let _ = responses.send(Err(error));
+                    let _ = init_tx.send(Err(error));
                     return;
                 }
             };
-            if responses.send(Ok(())).is_err() {
+            if init_tx.send(Ok((keymap_path, keymap_len))).is_err() {
                 return;
             }
-            for request in requests {
-                if responses.send(request(&mut input)).is_err() {
-                    break;
-                }
+            for job in requests {
+                job(&mut input);
             }
         })?;
-        let worker = Self { actions, replies, timeout };
-        worker.wait(supervisor)?;
-        Ok(worker)
+        let (keymap_path, keymap_len) =
+            supervisor.wait_for(timeout, "the Wayland input worker to connect", |_, _| match init_rx.try_recv() {
+                Ok(result) => result.map(Some),
+                Err(TryRecvError::Empty) => Ok(None),
+                Err(TryRecvError::Disconnected) => anyhow::bail!("Wayland input worker stopped"),
+            })?;
+        Ok(Self { handle: InputHandle { jobs }, keymap_path, keymap_len, timeout })
     }
 
-    fn wait(&self, supervisor: &mut Supervisor) -> Result<()> {
-        supervisor.wait_for(self.timeout, "the Wayland input reply", |_, _| match self.replies.try_recv() {
+    fn handle(&self) -> InputHandle {
+        self.handle.clone()
+    }
+
+    fn keymap_path(&self) -> &Path {
+        &self.keymap_path
+    }
+
+    fn keymap_len(&self) -> u32 {
+        self.keymap_len
+    }
+
+    fn send(
+        &self,
+        supervisor: &mut Supervisor,
+        action: impl FnOnce(&mut VirtualInput) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.handle
+            .jobs
+            .send(Box::new(move |input| {
+                let _ = tx.send(action(input));
+            }))
+            .map_err(|_| anyhow::anyhow!("Wayland input worker stopped"))?;
+        supervisor.wait_for(self.timeout, "the Wayland input reply", |_, _| match rx.try_recv() {
             Ok(result) => result.map(Some),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => anyhow::bail!("Wayland input worker stopped"),
         })
-    }
-
-    fn send(&self, supervisor: &mut Supervisor, action: Action) -> Result<()> {
-        self.actions.send(action).map_err(|_| anyhow::anyhow!("Wayland input worker stopped"))?;
-        self.wait(supervisor)
     }
 }
 
@@ -1276,23 +1416,325 @@ impl Injector for InputWorker {
     }
 
     fn pointer_to(&mut self, supervisor: &mut Supervisor, x: f64, y: f64) -> Result<()> {
-        self.send(supervisor, Box::new(move |input| input.pointer_to(x, y)))
+        self.send(supervisor, move |input| input.pointer_to(x, y))
     }
 
     fn click_left(&mut self, supervisor: &mut Supervisor) -> Result<()> {
-        self.send(supervisor, Box::new(VirtualInput::click_left))
+        self.send(supervisor, VirtualInput::click_left)
     }
 
     fn wheel_up(&mut self, supervisor: &mut Supervisor) -> Result<()> {
-        self.send(supervisor, Box::new(VirtualInput::wheel_up))
+        self.send(supervisor, VirtualInput::wheel_up)
     }
 
     fn tap_a(&mut self, supervisor: &mut Supervisor) -> Result<()> {
-        self.send(supervisor, Box::new(VirtualInput::tap_a))
+        self.send(supervisor, VirtualInput::tap_a)
     }
 
     fn shift_tap_a(&mut self, supervisor: &mut Supervisor) -> Result<()> {
-        self.send(supervisor, Box::new(VirtualInput::shift_tap_a))
+        self.send(supervisor, VirtualInput::shift_tap_a)
+    }
+}
+
+#[derive(Default)]
+struct EisBridgeStats {
+    connections: AtomicUsize,
+    ready_events: AtomicUsize,
+    start_emulating: AtomicUsize,
+    stop_emulating: AtomicUsize,
+    disconnects: AtomicUsize,
+}
+
+/// In-lab EIS v3 server listening on `$LIBEI_SOCKET` and forwarding pointer, button, wheel, and
+/// keyboard events into sway's persistent wlroots virtual pointer and virtual keyboard.
+struct EisBridge {
+    socket_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    stats: Arc<EisBridgeStats>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl EisBridge {
+    fn start(socket_path: PathBuf, input: InputHandle, keymap_path: PathBuf, keymap_len: u32) -> Result<Self> {
+        let _ = fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path)
+            .with_context(|| format!("cannot bind lab EIS bridge socket {}", socket_path.display()))?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(EisBridgeStats::default());
+        let stop_accept = Arc::clone(&stop);
+        let stats_accept = Arc::clone(&stats);
+
+        let accept_thread = std::thread::Builder::new()
+            .name("lab-eis-bridge".into())
+            .spawn(move || {
+                let mut children = Vec::new();
+                while !stop_accept.load(Ordering::Acquire) {
+                    let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    // SAFETY: `pfd` points to a single initialized `pollfd`.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
+                    if rc <= 0 {
+                        continue;
+                    }
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stats_accept.connections.fetch_add(1, Ordering::Relaxed);
+                            let input_conn = input.clone();
+                            let km_path = keymap_path.clone();
+                            let stop_conn = Arc::clone(&stop_accept);
+                            let stats_conn = Arc::clone(&stats_accept);
+                            if let Ok(handle) =
+                                std::thread::Builder::new().name("lab-eis-conn".into()).spawn(move || {
+                                    serve_eis_client(stream, input_conn, &km_path, keymap_len, &stop_conn, &stats_conn);
+                                })
+                            {
+                                children.push(handle);
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(_) => break,
+                    }
+                }
+                for child in children {
+                    let _ = child.join();
+                }
+            })
+            .context("cannot spawn lab EIS bridge thread")?;
+
+        Ok(Self { socket_path, stop, stats, accept_thread: Some(accept_thread) })
+    }
+
+    fn connections(&self) -> usize {
+        self.stats.connections.load(Ordering::Relaxed)
+    }
+
+    fn ready_events(&self) -> usize {
+        self.stats.ready_events.load(Ordering::Relaxed)
+    }
+
+    fn start_emulating(&self) -> usize {
+        self.stats.start_emulating.load(Ordering::Relaxed)
+    }
+
+    fn stop_emulating(&self) -> usize {
+        self.stats.stop_emulating.load(Ordering::Relaxed)
+    }
+
+    fn disconnects(&self) -> usize {
+        self.stats.disconnects.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for EisBridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+fn serve_eis_client(
+    stream: UnixStream,
+    input: InputHandle,
+    keymap_path: &Path,
+    keymap_len: u32,
+    stop: &AtomicBool,
+    stats: &EisBridgeStats,
+) {
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let Ok(context) = eis::Context::new(stream) else {
+        return;
+    };
+    let mut handshaker = EisHandshaker::new(&context, 1);
+    let handshake_deadline = Instant::now() + Duration::from_secs(5);
+    let resp = loop {
+        if stop.load(Ordering::Acquire) || Instant::now() >= handshake_deadline {
+            return;
+        }
+        let mut pfd = libc::pollfd { fd: context.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: `pfd` points to one initialized `pollfd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
+        if rc <= 0 {
+            continue;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return;
+        }
+        match context.read() {
+            Ok(0) if (pfd.revents & libc::POLLHUP) != 0 => return,
+            Ok(0) => continue,
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(_) => return,
+        }
+        let mut done = None;
+        while let Some(res) = context.pending_request() {
+            match res {
+                PendingRequestResult::Request(req) => match handshaker.handle_request(req) {
+                    Ok(Some(r)) => {
+                        done = Some(r);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => return,
+                },
+                PendingRequestResult::ParseError(_) | PendingRequestResult::InvalidObject(_) => return,
+            }
+        }
+        if let Some(r) = done {
+            break r;
+        }
+    };
+
+    let mut converter = EisRequestConverter::new(&context, resp, 1);
+    let seat_caps = DeviceCapability::Pointer
+        | DeviceCapability::PointerAbsolute
+        | DeviceCapability::Button
+        | DeviceCapability::Scroll
+        | DeviceCapability::Keyboard;
+    let _seat = converter.handle().add_seat(Some("lab-seat"), seat_caps);
+    let _ = context.flush();
+
+    let mut active_devices: Vec<reis::request::Device> = Vec::new();
+    let mut keyboard_device: Option<reis::request::Device> = None;
+    let mut last_echoed_mods = (0u32, 0u32, 0u32, 0u32);
+
+    while !stop.load(Ordering::Acquire) {
+        let mut pfd = libc::pollfd { fd: context.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: `pfd` points to one initialized `pollfd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            continue;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            break;
+        }
+        match context.read() {
+            Ok(0) if (pfd.revents & libc::POLLHUP) != 0 => break,
+            Ok(0) => continue,
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(_) => break,
+        }
+
+        while let Some(res) = context.pending_request() {
+            if let PendingRequestResult::Request(req) = res {
+                let _ = converter.handle_request(req);
+            }
+            while let Some(req) = converter.next_request() {
+                match req {
+                    EisRequest::Bind(bind) => {
+                        let caps: BitFlags<DeviceCapability> = bind.capabilities;
+                        if active_devices.is_empty() {
+                            let ptr_caps = caps
+                                & (DeviceCapability::Pointer
+                                    | DeviceCapability::PointerAbsolute
+                                    | DeviceCapability::Button
+                                    | DeviceCapability::Scroll);
+                            if !ptr_caps.is_empty() {
+                                let dev = bind.seat.add_device(
+                                    Some("lab-virtual-pointer"),
+                                    eis::device::DeviceType::Virtual,
+                                    ptr_caps,
+                                    |d| {
+                                        d.device().region(0, 0, WIDTH, HEIGHT, 1.0);
+                                    },
+                                );
+                                if dev.device().version() < 3 {
+                                    dev.resumed();
+                                }
+                                active_devices.push(dev);
+                            }
+                            let kbd_caps = caps & DeviceCapability::Keyboard;
+                            if !kbd_caps.is_empty() {
+                                let km_file = File::open(keymap_path).ok();
+                                let dev = bind.seat.add_device(
+                                    Some("lab-virtual-keyboard"),
+                                    eis::device::DeviceType::Virtual,
+                                    kbd_caps,
+                                    |d| {
+                                        if let Some(ref f) = km_file
+                                            && let Some(kbd) = d.interface::<eis::Keyboard>()
+                                        {
+                                            kbd.keymap(eis::keyboard::KeymapType::Xkb, keymap_len, f.as_fd());
+                                        }
+                                    },
+                                );
+                                if dev.device().version() < 3 {
+                                    dev.resumed();
+                                }
+                                keyboard_device = Some(dev.clone());
+                                active_devices.push(dev);
+                            }
+                            let _ = context.flush();
+                        }
+                    }
+                    EisRequest::Ready(ready) => {
+                        stats.ready_events.fetch_add(1, Ordering::Relaxed);
+                        ready.device.resumed();
+                        let _ = context.flush();
+                    }
+                    EisRequest::DeviceStartEmulating(_) => {
+                        stats.start_emulating.fetch_add(1, Ordering::Relaxed);
+                    }
+                    EisRequest::DeviceStopEmulating(_) => {
+                        stats.stop_emulating.fetch_add(1, Ordering::Relaxed);
+                    }
+                    EisRequest::PointerMotionAbsolute(m) => {
+                        let (x, y) = (f64::from(m.dx_absolute), f64::from(m.dy_absolute));
+                        let _ = input.exec_timeout(Duration::from_secs(2), move |v| v.pointer_to(x, y));
+                    }
+                    EisRequest::PointerMotion(m) => {
+                        let (dx, dy) = (f64::from(m.dx), f64::from(m.dy));
+                        let _ = input.exec_timeout(Duration::from_secs(2), move |v| v.pointer_relative(dx, dy));
+                    }
+                    EisRequest::Button(b) => {
+                        let code = b.button;
+                        let pressed = b.state == eis::button::ButtonState::Press;
+                        let _ = input.exec_timeout(Duration::from_secs(2), move |v| v.button_evdev(code, pressed));
+                    }
+                    EisRequest::ScrollDiscrete(s) => {
+                        let (dx, dy) = (s.discrete_dx, s.discrete_dy);
+                        let _ = input.exec_timeout(Duration::from_secs(2), move |v| v.scroll_discrete(dx, dy));
+                    }
+                    EisRequest::KeyboardKey(k) => {
+                        let code = k.key;
+                        let pressed = k.state == eis::keyboard::KeyState::Press;
+                        if let Ok(mods) =
+                            input.exec_timeout(Duration::from_secs(2), move |v| v.key_evdev(code, pressed))
+                            && mods != last_echoed_mods
+                        {
+                            last_echoed_mods = mods;
+                            if let Some(ref kbd_dev) = keyboard_device
+                                && let Some(kbd) = kbd_dev.interface::<eis::Keyboard>()
+                            {
+                                converter.handle().with_next_serial(|serial| {
+                                    kbd.modifiers(serial, mods.0, mods.1, mods.2, mods.3);
+                                });
+                            }
+                        }
+                    }
+                    EisRequest::Disconnect => {
+                        stats.disconnects.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let _ = context.flush();
     }
 }
 

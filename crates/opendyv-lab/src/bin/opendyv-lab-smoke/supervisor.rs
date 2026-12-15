@@ -179,6 +179,10 @@ impl Supervisor {
         self.env.insert(key.into(), value.as_ref().to_owned());
     }
 
+    pub fn remove_env(&mut self, key: &str) -> Option<OsString> {
+        self.env.remove(OsStr::new(key))
+    }
+
     pub fn env(&self, key: &str) -> Option<&OsStr> {
         self.env.get(OsStr::new(key)).map(OsString::as_os_str)
     }
@@ -279,7 +283,22 @@ impl Supervisor {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self.try_run_named(name, program, args, deadline)?;
+        self.run_named_with(name, program, args, &[], deadline)
+    }
+
+    pub fn run_named_with<I, S>(
+        &mut self,
+        name: &str,
+        program: impl AsRef<OsStr>,
+        args: I,
+        extra_env: &[(&str, &str)],
+        deadline: Instant,
+    ) -> Result<ToolOutput>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let output = self.try_run_named_with(name, program, args, extra_env, deadline)?;
         if output.success() {
             return Ok(output);
         }
@@ -291,14 +310,15 @@ impl Supervisor {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.try_run_named(program, OsStr::new(program), args, deadline)
+        self.try_run_named_with(program, OsStr::new(program), args, &[], deadline)
     }
 
-    fn try_run_named<I, S>(
+    fn try_run_named_with<I, S>(
         &mut self,
         name: &str,
         program: impl AsRef<OsStr>,
         args: I,
+        extra_env: &[(&str, &str)],
         deadline: Instant,
     ) -> Result<ToolOutput>
     where
@@ -314,7 +334,7 @@ impl Supervisor {
         let base = self.dir.join("logs").join(format!("tool-{:03}-{name}", self.tools_run));
         let (out_path, err_path) = (base.with_extension("out"), base.with_extension("err"));
         let child = self
-            .command(program.as_ref(), args, &[], None)
+            .command(program.as_ref(), args, extra_env, None)
             .stdout(File::create(&out_path)?)
             .stderr(File::create(&err_path)?)
             .spawn()
@@ -362,6 +382,41 @@ impl Supervisor {
             }
         }
         Ok(())
+    }
+
+    pub fn finish_daemon(&mut self, pid: i32, deadline: Instant) -> Result<i32> {
+        let daemon = self
+            .daemons
+            .iter()
+            .position(|d| d.pid == pid)
+            .map(|idx| self.daemons.remove(idx))
+            .ok_or_else(|| anyhow!("unknown daemon pid {pid}"))?;
+        loop {
+            check_interrupt()?;
+            self.reap();
+            if let Some(status) = self.exited.remove(&pid) {
+                if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                    return Ok(status);
+                }
+                bail!(
+                    "{} exited with failure ({}); last lines of {}:\n{}",
+                    daemon.name,
+                    describe_status(status),
+                    daemon.log.display(),
+                    tail(&daemon.log, 15)
+                );
+            }
+            if Instant::now() >= deadline {
+                signal_child(pid, libc::SIGKILL);
+                bail!(
+                    "timed out waiting for {} to exit; last lines of {}:\n{}",
+                    daemon.name,
+                    daemon.log.display(),
+                    tail(&daemon.log, 15)
+                );
+            }
+            thread::sleep(Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())));
+        }
     }
 
     pub fn wait_for<T>(
@@ -576,5 +631,24 @@ mod tests {
         names.sort();
         assert_eq!(names, ["DISPLAY", "PATH"]);
         assert!(output.stdout_text().contains("DISPLAY=:4242"));
+    }
+
+    #[test]
+    fn finish_daemon_waits_for_clean_exit_and_reports_failures() {
+        let _serial = PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = crate::TestDir::new();
+        let env = BTreeMap::from([("PATH".into(), std::env::var_os("PATH").unwrap_or_default())]);
+        let mut supervisor = Supervisor::new(&dir, env).unwrap();
+
+        let ok_pid = supervisor.start("quick-ok", "sh", ["-c", "exit 0"]).unwrap();
+        let status = supervisor.finish_daemon(ok_pid, deadline(Duration::from_secs(5)).unwrap()).unwrap();
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        supervisor.check_daemons().unwrap();
+
+        let fail_pid = supervisor.start("quick-fail", "sh", ["-c", "echo boom; exit 7"]).unwrap();
+        let err =
+            supervisor.finish_daemon(fail_pid, deadline(Duration::from_secs(5)).unwrap()).unwrap_err().to_string();
+        assert!(err.contains("exit code 7") && err.contains("boom"), "{err}");
+        supervisor.shutdown();
     }
 }

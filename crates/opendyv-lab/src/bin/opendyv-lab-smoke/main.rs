@@ -3,6 +3,8 @@ mod capture;
 #[cfg(target_os = "linux")]
 mod expect;
 #[cfg(target_os = "linux")]
+mod input_verify;
+#[cfg(target_os = "linux")]
 mod supervisor;
 #[cfg(target_os = "linux")]
 mod wayland;
@@ -126,6 +128,15 @@ mod linux {
 
         #[arg(long, hide = true, default_value_t = 0)]
         pace_ms: u64,
+
+        #[arg(long, hide = true)]
+        control_socket: Option<PathBuf>,
+
+        #[arg(long, hide = true)]
+        dry_run: bool,
+
+        #[arg(long, hide = true)]
+        force_backend: Option<String>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -136,6 +147,10 @@ mod linux {
         ProbeDisplays,
         #[value(name = "probe-capture", hide = true)]
         ProbeCapture,
+        #[value(name = "probe-input", hide = true)]
+        ProbeInput,
+        #[value(name = "probe-diagnostics", hide = true)]
+        ProbeDiagnostics,
     }
 
     impl Session {
@@ -145,6 +160,8 @@ mod linux {
                 Session::Wayland => "wayland",
                 Session::ProbeDisplays => "probe-displays",
                 Session::ProbeCapture => "probe-capture",
+                Session::ProbeInput => "probe-input",
+                Session::ProbeDiagnostics => "probe-diagnostics",
             }
         }
 
@@ -152,7 +169,7 @@ mod linux {
             match self {
                 Session::X11 => x11::TOOLS,
                 Session::Wayland => wayland::TOOLS,
-                Session::ProbeDisplays | Session::ProbeCapture => &[],
+                Session::ProbeDisplays | Session::ProbeCapture | Session::ProbeInput | Session::ProbeDiagnostics => &[],
             }
         }
     }
@@ -951,6 +968,26 @@ mod linux {
         if args.session == Session::ProbeCapture {
             return run_probe_capture(&args);
         }
+        if args.session == Session::ProbeDiagnostics {
+            return crate::input_verify::run_probe_diagnostics();
+        }
+        if args.session == Session::ProbeInput {
+            let Some(socket) = args.control_socket.as_deref() else {
+                eprintln!("probe-input requires --control-socket");
+                return ExitCode::FAILURE;
+            };
+            let forced = match args.force_backend.as_deref() {
+                Some(raw) => match crate::input_verify::parse_force_backend(raw) {
+                    Ok(backend) => Some(backend),
+                    Err(err) => {
+                        eprintln!("{err:#}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            return crate::input_verify::run_probe_input(socket, args.dry_run, forced);
+        }
         if let Err(error) = supervisor::take_over_signals_and_orphans() {
             let _ = writeln!(std::io::stderr(), "FAIL {}: {error:#}", args.session.name());
             return ExitCode::FAILURE;
@@ -982,7 +1019,9 @@ mod linux {
             match args.session {
                 Session::X11 => x11::run(supervisor, &context),
                 Session::Wayland => wayland::run(supervisor, &context),
-                Session::ProbeDisplays | Session::ProbeCapture => unreachable!("handled before supervisor setup"),
+                Session::ProbeDisplays | Session::ProbeCapture | Session::ProbeInput | Session::ProbeDiagnostics => {
+                    unreachable!("handled before supervisor setup")
+                }
             }
         });
         let cleanup = supervisor.as_mut().map(Supervisor::shutdown).unwrap_or_default();

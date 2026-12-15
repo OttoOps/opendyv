@@ -6,10 +6,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use opendyv_platform::{DisplayCoordinateSpace, DisplayServer};
+use opendyv_platform::{DisplayCoordinateSpace, DisplayServer, InputBackendKind};
 
 use crate::capture::parse_xwd;
 use crate::expect::{Injector, LogTail};
+use crate::input_verify;
 use crate::supervisor::{Supervisor, check_interrupt, deadline};
 use crate::{
     CaptureProbe, Context, DisplayProbe, HEIGHT, WIDTH, check_capture, expect, probe_capture, probe_capture_error,
@@ -90,6 +91,17 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     verify_x11_h264_capture(supervisor, context)?;
 
     expect::input_round(supervisor, &mut log, &mut Xdotool(context.timeout), context.timeout, context.say)?;
+
+    input_verify::verify_dry_run_isolation(supervisor, &mut log, "x11", &[], context.timeout, context.say)?;
+    input_verify::verify_full_input_suite(
+        supervisor,
+        &mut log,
+        DisplayServer::X11,
+        InputBackendKind::Enigo,
+        context.timeout,
+        context.say,
+    )?;
+    input_verify::verify_teardown_release(supervisor, &mut log, InputBackendKind::Enigo, context.timeout, context.say)?;
 
     verify_x11_hidpi_discovery(supervisor, context)
 }
