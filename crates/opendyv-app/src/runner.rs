@@ -2937,6 +2937,28 @@ async fn wait_for_closed(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
+async fn send_batch_reports(
+    session: &impl SessionTransport,
+    batch_seq: Option<u64>,
+    results: Vec<CommandExecutionResult>,
+    timing_records: Vec<TelemetryRecord>,
+    exiting: bool,
+) {
+    let send = async {
+        send_command_results_fitted(session, batch_seq, results).await;
+        if !timing_records.is_empty() {
+            send_telemetry_report(session, timing_records).await;
+        }
+    };
+    if exiting {
+        if tokio::time::timeout(EXIT_REPORT_TIMEOUT, send).await.is_err() {
+            warn!("Timed out sending batch reports during shutdown");
+        }
+    } else {
+        send.await;
+    }
+}
+
 async fn acknowledge_terminal_batch<S, E>(
     session: &S,
     executor: &E,
@@ -2976,12 +2998,13 @@ async fn acknowledge_terminal_batch<S, E>(
     log_command_timing(command_seq, &cmd.kind, res.ok, &timing);
     res.timing = Some(timing.clone());
     config.command(command_seq, &cmd.kind, res.ok);
-    send_command_results_fitted(session, batch.batch_seq, vec![res]).await;
+    let mut records = Vec::new();
     if config.send_telemetry_reports
         && let Some(record) = command_timing_record(command_seq, &timing)
     {
-        send_telemetry_report(session, vec![record]).await;
+        records.push(record);
     }
+    send_batch_reports(session, batch.batch_seq, vec![res], records, true).await;
 }
 
 fn remaining_batch_cancels_confirm(remaining: &[ReadyUpdate], tracker: &CommandStreamTracker) -> bool {
@@ -3310,6 +3333,7 @@ where
 
 #[derive(Default)]
 struct StartupInput {
+    burst: usize,
     closed: bool,
     pending_clears: usize,
     clear: Option<Pin<Box<dyn Future<Output = Result<()>> + Send>>>,
@@ -3317,6 +3341,10 @@ struct StartupInput {
 
 impl StartupInput {
     async fn next(&mut self, stdin: &mut mpsc::Receiver<StdinLine>, deferred: &mut VecDeque<StdinLine>) -> bool {
+        if self.burst == MAX_PENDING_STDIN {
+            self.burst = 0;
+            tokio::task::yield_now().await;
+        }
         tokio::select! {
             biased;
             result = async { self.clear.as_mut().expect("guarded").await }, if self.clear.is_some() => {
@@ -3335,6 +3363,7 @@ impl StartupInput {
             },
             else => std::future::pending().await,
         }
+        self.burst += 1;
         true
     }
 
@@ -3774,24 +3803,13 @@ where
                     }
                 }
                 let should_exit = busy.exit.is_some() || terminal_executed;
-                let interrupted =
-                    matches!(busy.exit, Some(SessionExit::Local | SessionExit::Closed | SessionExit::Fatal(_)));
                 if should_exit {
                     video.pending_write = None;
-                }
-                if !results.is_empty() {
-                    let send = send_command_results_fitted(busy.session, batch_seq, results);
-                    if interrupted {
-                        if tokio::time::timeout(EXIT_REPORT_TIMEOUT, send).await.is_err() {
-                            warn!("Timed out sending completed command results during shutdown");
-                        }
-                    } else {
-                        send.await;
+                    if !terminal_executed {
+                        timing_records.clear();
                     }
                 }
-                if config.send_telemetry_reports && !timing_records.is_empty() && !interrupted {
-                    send_telemetry_report(busy.session, timing_records).await;
-                }
+                send_batch_reports(busy.session, batch_seq, results, timing_records, should_exit).await;
                 if terminal_executed {
                     break;
                 }
@@ -4091,6 +4109,7 @@ mod tests {
         sent_texts: Mutex<Vec<String>>,
         sent_audio: Arc<Mutex<Vec<EncodedAudioFrame>>>,
         disconnect_diagnostics: Mutex<VecDeque<ServerEvent>>,
+        result_gate: Mutex<Option<oneshot::Receiver<()>>>,
         results_count_tx: watch::Sender<usize>,
         events_count_tx: watch::Sender<usize>,
         audio_count_tx: watch::Sender<usize>,
@@ -4123,6 +4142,7 @@ mod tests {
                     sent_texts: Mutex::new(Vec::new()),
                     sent_audio: Arc::default(),
                     disconnect_diagnostics: Mutex::new(VecDeque::new()),
+                    result_gate: Mutex::default(),
                     results_count_tx,
                     events_count_tx,
                     audio_count_tx,
@@ -4297,6 +4317,10 @@ mod tests {
                 guard.len()
             };
             self.results_count_tx.send_replace(len);
+            let gate = self.result_gate.lock().unwrap().take();
+            if let Some(release) = gate {
+                let _ = release.await;
+            }
             Ok(())
         }
 
@@ -6331,6 +6355,11 @@ mod tests {
                 let (mut session, closed) = FakeSession::new(rx);
                 let (entered, release) = session.stall_video();
                 let mut results = session.results_watcher();
+                let (result_release, result_gate) = oneshot::channel();
+                let stall_result = confirming && trigger == "stop";
+                if stall_result {
+                    *session.result_gate.lock().unwrap() = Some(result_gate);
+                }
                 let stall_clear = stage == "startup" && trigger == "hangup";
                 let (clear_release, clear_gate) = oneshot::channel();
                 let mut clearing = session.events_watcher();
@@ -6340,8 +6369,12 @@ mod tests {
                 let runner = FakeRunner::default();
                 let (stdin, mut lines) = mpsc::channel(2);
                 let (prompts, mut challenges) = mpsc::unbounded_channel();
-                let config =
-                    EventLoopConfig { interactive_stdin: true, confirm_observer: Some(prompts), ..Default::default() };
+                let config = EventLoopConfig {
+                    send_telemetry_reports: stall_result,
+                    interactive_stdin: true,
+                    confirm_observer: Some(prompts),
+                    ..Default::default()
+                };
                 let (frames, mut frame_rx) = mpsc::channel(1);
                 let (capture, finished) = if stage == "startup" {
                     let (capture, finished) = spawn_slow_capture_probe(frames.clone()).await;
@@ -6434,6 +6467,10 @@ mod tests {
                 .unwrap_or_else(|_| panic!("stalled in {stage} on {trigger}"))
                 .unwrap();
                 assert!(release.is_closed());
+                if stall_result {
+                    assert!(result_release.is_closed());
+                    assert_eq!(session.sent_events.lock().unwrap().len(), 1);
+                }
                 if stall_clear {
                     assert!(clear_release.is_closed());
                 }
@@ -6522,6 +6559,54 @@ mod tests {
         assert_eq!(*sent.borrow(), [1, 2, 3]);
         assert_eq!(*session.writes.lock().unwrap(), ["video"; 3]);
         assert_eq!(*runner.executed.lock().unwrap(), [CommandKind::Inspect]);
+        assert_eq!(session.close_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn video_startup_services_frames_and_stop_under_continuous_stdin() {
+        let (events, rx) = mpsc::channel(1);
+        let (mut session, _closed) = FakeSession::new(rx);
+        let (entered, release) = session.stall_video();
+        let (frames, mut frame_rx) = mpsc::channel(1);
+        let (capture, finished) = spawn_slow_capture_probe(frames).await;
+        let (stdin, mut lines) = mpsc::channel(1024);
+        while stdin.try_send(StdinLine::now("deferred")).is_ok() {}
+        let flood = tokio::spawn(async move { while stdin.send(StdinLine::now("refill")).await.is_ok() {} });
+        let controls = async {
+            entered.await.unwrap();
+            events
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![ready_update("stop", CommandBody::empty(CommandKind::Stop))],
+                })
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        };
+        let runner = FakeRunner::default();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_managed_session(
+                &mut session,
+                &runner,
+                &OverlayState::new(),
+                Some("initial".into()),
+                Some(capture),
+                None,
+                &mut frame_rx,
+                &mut lines,
+                EventLoopConfig::default(),
+                controls,
+            ),
+        )
+        .await
+        .expect("stdin starved the first video write or Stop")
+        .unwrap();
+        flood.await.unwrap();
+        assert!(release.is_closed());
+        assert!(finished.load(Ordering::Acquire));
+        assert_eq!(*runner.executed.lock().unwrap(), [CommandKind::Stop]);
+        assert!(session.sent_texts.lock().unwrap().is_empty());
         assert_eq!(session.close_calls.load(Ordering::Acquire), 1);
     }
 
