@@ -143,7 +143,7 @@ the triage labels.
 
 ## Development setup
 
-**Requirements.** Use Linux, Windows or macOS, Git, and stable Rust 1.89 or
+**Requirements.** Use Linux, Windows or macOS, Git, and stable Rust 1.95 or
 later. CI checks formatting, runs Clippy and the workspace tests, builds
 the release binary, and runs the isolated Linux X11 and Wayland lab smoke
 tests (`lab-smoke` on `ubuntu-latest`; see
