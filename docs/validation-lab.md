@@ -1,11 +1,11 @@
 # Validation lab
 
-The validation lab runs `opendyv-lab`, the fiducial target window, inside a
-private X11 or headless Wayland session and checks that a capture of the
-screen matches the fiducial grid pixel for pixel, and that injected pointer,
-wheel and key events reach the window and show up in its JSONL log. Both
-sessions run beside the desktop you are logged in to without touching it, so
-you can run them on your workstation as well as in CI.
+The validation lab opens `opendyv gui` on a private X11 or headless Wayland
+desktop and connects it to a local mock Skydive peer. After the launcher
+closes, the runner opens the `opendyv-lab` target window, compares a screen
+capture with its fiducial grid pixel for pixel and checks the JSONL log for
+pointer, wheel and key events. Both sessions run alongside your desktop
+without touching it.
 
 ## Run the smoke tests
 
@@ -16,8 +16,8 @@ lab/container x11
 lab/container wayland
 ```
 
-The first run builds the `opendyv-lab:local` image from `lab/Containerfile`
-and compiles the `opendyv-lab` crate inside it, and later runs reuse both. The
+The first run creates the `opendyv-lab:local` image from `lab/Containerfile`
+and builds the app and lab binaries inside it. Later runs reuse both. The
 Cargo registry, the build output and the kept work directories live under
 `~/.cache/opendyv-lab`, or `$OPENDYV_LAB_CACHE` when it is set. The container
 mounts the repository read-only and runs as your user. It gets no display
@@ -39,7 +39,7 @@ lab/smoke wayland
 
 `lab/install-deps.sh` installs the workspace build packages from
 `.cargo-lane/golden-setup.sh` and then the lab's runtime packages with
-`sudo apt-get`. `lab/smoke` builds the target and runner with
+`sudo apt-get`. `lab/smoke` builds the app, target and runner with
 `cargo build --locked`. It uses Python 3 to read the executable paths from
 Cargo's JSON output, so a configured build target selects the matching
 binaries. The CI job runs these same commands on `ubuntu-latest`.
@@ -105,12 +105,29 @@ events.
    environment (`$DISPLAY` set on X11; `$DISPLAY` unset on Wayland) and verify
    `detect_display_server()`, `list_displays()`, `primary_display()`, and
    `DisplayInfo::resolve_point()`.
-3. Start `opendyv-lab --backend x11|wayland --log <new path>` and wait for its
+3. Start `opendyv gui` with a synthetic `OPENDYV_ACCESS_TOKEN`, the mock
+   signaling URL, an initial prompt and `--dry-run --no-audio
+   --no-ice-servers --no-discovery`. The GUI check runs before the fullscreen
+   target opens so the runner can capture the launcher on both desktops.
+   - The mock peer receives the prompt in `input.text.append` and decodes a
+     1280x720 video frame of the isolated desktop. The runner checks that
+     `move` returns `dry-run` and that `box`, `rect`, `fill`, `circle`, `line`,
+     `polyline`, `ink` and `label` each return a successful result.
+   - The runner finds the magenta fill in a desktop capture. The peer sends
+     a status update and an allowed safety result one at a time. Each adds
+     a row above the preview, which moves the fill down. The runner checks
+     both moves, then checks that `annotations.clear` succeeds and the
+     preview background replaces the fill.
+   - The runner asks Openbox through `wmctrl` or sway through `swaymsg kill`
+     to close the launcher by process ID and window title. The GUI must
+     exit with status zero, leave its process group empty and close the
+     data channel and video track before the runner shuts down the mock.
+4. Start `opendyv-lab --backend x11|wayland --log <new path>` and wait for its
    `presented` record at 1280x720 and scale 1.
-4. Wait until the window has focus and covers the output at 0,0. Check
+5. Wait until the window has focus and covers the output at 0,0. Check
    `_NET_WM_STATE_FULLSCREEN` on X11 or `fullscreen_mode` on sway, since a
    maximized window can have the same dimensions.
-5. Capture the screen and compare every pixel with
+6. Capture the screen and compare every pixel with
    `opendyv_lab::fiducial::Pattern::color_at`. The runner captures again
    until the frame matches or the step times out. A failure names the count
    of wrong pixels and the first five, with expected and found colors.
@@ -130,7 +147,7 @@ events.
    session's Wayland-with-`$DISPLAY` fallback check, it verifies that broken
    Wayland capture fails with an actionable error instead of falling back to
    rootless XWayland.
-6. Inject input and read each log line with
+7. Inject input and read each log line with
    `opendyv_lab::record::Record::parse_line`. A line that does not parse fails
    the run. First, the baseline session injector (`xdotool` on X11, wlroots
    virtual pointer and keyboard on Wayland) checks:
@@ -140,7 +157,7 @@ events.
    - `a` pressed and released, with code `KeyA` and text `a`,
    - Shift+a logged as Shift held, `A` with text `A`, then both `KeyA` and
      Shift released in either order.
-7. Verify `opendyv`'s `DesktopCommandExecutor` and `parse_dsl_line` inside the
+8. Verify `opendyv`'s `DesktopCommandExecutor` and `parse_dsl_line` inside the
    live session against `opendyv-lab`:
    - **Dry-run isolation (X11 and Wayland):** run the `opendyv` CLI binary
      through `opendyv exec --dry-run` for every DSL line and `opendyv run
@@ -182,7 +199,7 @@ events.
      user arguments with `--`, non-ASCII text and unsupported drags return
      explicit errors without invoking the CLI, and both explicit `release` and
      `Drop` teardown release held inputs in reverse order.
-8. On X11, set `Xft.dpi: 192` in `RESOURCE_MANAGER`, re-run display discovery
+9. On X11, set `Xft.dpi: 192` in `RESOURCE_MANAGER`, re-run display discovery
    to verify `scale_factor = 2.0` while root-window coordinates stay in
    physical pixels for XTest/XShm, and verify `H264ScreenCapturer` still
    captures full physical `1280x720` H.264 frames matching all 160 fiducial
@@ -191,7 +208,7 @@ events.
    offset 1280,0) and re-run display discovery to verify multi-monitor offsets,
    HiDPI `scale_factor`, primary selection, authoritative `xdg-output`
    geometry, and frame/logical coordinate resolution.
-9. Stop every process the session started and confirm that none is left.
+10. Stop every process the session started and confirm that none is left.
 
 The output has one line per step and ends with `PASS <session>`,
 `FAIL <session>: <reason>` or `INTERRUPTED <session>`. Lines that start with

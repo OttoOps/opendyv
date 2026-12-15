@@ -3,12 +3,12 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use opendyv_platform::{DisplayCoordinateSpace, DisplayServer, InputBackendKind};
 
-use crate::capture::parse_xwd;
+use crate::capture::{Frame, parse_xwd};
 use crate::expect::{Injector, LogTail};
 use crate::input_verify;
 use crate::supervisor::{Supervisor, check_interrupt, deadline};
@@ -17,7 +17,7 @@ use crate::{
     probe_capture_without_shm, probe_displays,
 };
 
-pub const TOOLS: &[&str] = &["Xvfb", "openbox", "xprop", "xdpyinfo", "xwininfo", "xwd", "xdotool"];
+pub const TOOLS: &[&str] = &["Xvfb", "openbox", "xprop", "xdpyinfo", "xwininfo", "xwd", "xdotool", "wmctrl"];
 
 pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let display = start_xvfb(supervisor, context)?;
@@ -57,6 +57,8 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     })?;
     (context.say)("session: openbox manages the screen");
 
+    crate::gui::verify(supervisor, context, capture_screen, close_gui)?;
+
     let log_path = supervisor.dir().join("lab-x11.jsonl");
     let barrier_sock = supervisor.dir().join("lab-x11-barrier.sock");
     let mut log = LogTail::new(&log_path);
@@ -86,14 +88,8 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     (context.say)(&format!("window {window:#x} \"opendyv-lab\" is focused at 0,0 {WIDTH}x{HEIGHT}"));
 
     let capture = supervisor.dir().join("capture-x11.xwd");
-    let comparison = check_capture(supervisor, context, &capture, |supervisor, until| {
-        supervisor.run(
-            "xwd",
-            [OsStr::new("-root"), OsStr::new("-silent"), OsStr::new("-out"), capture.as_os_str()],
-            until,
-        )?;
-        parse_xwd(&std::fs::read(&capture)?)
-    })?;
+    let comparison =
+        check_capture(supervisor, context, &capture, |supervisor, until| capture_screen(supervisor, until, &capture))?;
     (context.say)(&format!("capture (xwd -root): {comparison}"));
 
     verify_x11_h264_capture(supervisor, context)?;
@@ -124,6 +120,22 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     )?;
 
     verify_x11_hidpi_discovery(supervisor, context)
+}
+
+fn capture_screen(supervisor: &mut Supervisor, until: Instant, path: &std::path::Path) -> Result<Frame> {
+    supervisor.run("xwd", [OsStr::new("-root"), OsStr::new("-silent"), OsStr::new("-out"), path.as_os_str()], until)?;
+    parse_xwd(&std::fs::read(path)?)
+}
+
+fn close_gui(supervisor: &mut Supervisor, pid: i32, until: Instant) -> Result<()> {
+    let window = supervisor.run(
+        "xdotool",
+        ["search", "--onlyvisible", "--all", "--pid", &pid.to_string(), "--name", "^opendyv - Skydive Launcher$"],
+        until,
+    )?;
+    let id = window.stdout_text().trim().parse::<u64>().context("expected one visible opendyv GUI window")?;
+    supervisor.run("wmctrl", ["-ic", &format!("{id:#x}")], until)?;
+    Ok(())
 }
 
 fn verify_x11_h264_capture(supervisor: &mut Supervisor, context: &Context) -> Result<()> {

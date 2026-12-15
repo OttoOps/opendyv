@@ -528,6 +528,21 @@ fn direct_children() -> Vec<i32> {
     children
 }
 
+pub fn process_group_empty(leader: i32) -> Result<bool> {
+    if leader <= 1 {
+        bail!("invalid process group leader {leader}");
+    }
+    // SAFETY: signal zero checks group membership without delivering a signal.
+    if unsafe { libc::kill(-leader, 0) } == 0 {
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(true);
+    }
+    Err(error).context("cannot check child process group")
+}
+
 fn signal_child(pid: i32, signal: i32) {
     // Only this thread reaps. A live direct child cannot release its PID between waitpid and kill.
     if pid > 0 && matches!(wait_nohang(pid), Ok(None)) {
@@ -616,6 +631,21 @@ mod tests {
         assert!(cleanup.stopped >= 4, "{cleanup}");
         assert!(direct_children().is_empty());
         assert!(cleanup.killed.len() >= 3);
+    }
+
+    #[test]
+    fn a_clean_exit_can_leave_a_worker_in_the_process_group() {
+        let _serial = TEST_PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) }, 0);
+        let dir = crate::TestDir::new();
+        let env = BTreeMap::from([("PATH".into(), std::env::var_os("PATH").unwrap_or_default())]);
+        let mut supervisor = Supervisor::new(&dir, env).unwrap();
+        let pid = supervisor.start("launcher", "sh", ["-c", "sleep 300 & exit 0"]).unwrap();
+        let child = supervisor.expect_daemon_exit(pid).unwrap();
+        supervisor.finish_expected_daemon(child, deadline(Duration::from_secs(5)).unwrap()).unwrap();
+        assert!(!process_group_empty(pid).unwrap());
+        assert!(supervisor.shutdown().left.is_empty());
+        assert!(process_group_empty(pid).unwrap());
     }
 
     #[test]

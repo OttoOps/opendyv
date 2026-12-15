@@ -30,7 +30,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_man
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 use xkbcommon::xkb;
 
-use crate::capture::parse_ppm;
+use crate::capture::{Frame, parse_ppm};
 use crate::expect::{Injector, LogTail};
 use crate::input_verify;
 use crate::supervisor::{Supervisor, deadline};
@@ -105,6 +105,8 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
 
     let _portal_relay = start_portal_stack(supervisor, context, &runtime, &config_home, &display)?;
 
+    crate::gui::verify(supervisor, context, capture_screen, close_gui)?;
+
     let log_path = supervisor.dir().join("lab-wayland.jsonl");
     let barrier_sock = supervisor.dir().join("lab-wayland-barrier.sock");
     let mut log = LogTail::new(&log_path);
@@ -132,10 +134,8 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     (context.say)(&format!("window \"opendyv-lab\" is focused and fullscreen at 0,0 {WIDTH}x{HEIGHT}"));
 
     let capture = supervisor.dir().join("capture-wayland.ppm");
-    let comparison = check_capture(supervisor, context, &capture, |supervisor, until| {
-        supervisor.run("grim", [OsStr::new("-t"), OsStr::new("ppm"), capture.as_os_str()], until)?;
-        parse_ppm(&fs::read(&capture)?)
-    })?;
+    let comparison =
+        check_capture(supervisor, context, &capture, |supervisor, until| capture_screen(supervisor, until, &capture))?;
     (context.say)(&format!("capture (grim, wlr-screencopy): {comparison}"));
 
     verify_wayland_h264_capture(supervisor, context)?;
@@ -211,6 +211,17 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     (context.gap)(
         "Wayland EIS is bridged in-lab via $LIBEI_SOCKET to wlroots virtual input and ydotool uses a scoped CLI stub over a real SOCK_DGRAM socket; kernel /dev/uinput delivery and interactive GNOME/KDE portal consent dialogs are not exercised",
     );
+    Ok(())
+}
+
+fn capture_screen(supervisor: &mut Supervisor, until: Instant, path: &Path) -> Result<Frame> {
+    supervisor.run("grim", [OsStr::new("-t"), OsStr::new("ppm"), path.as_os_str()], until)?;
+    parse_ppm(&fs::read(path)?)
+}
+
+fn close_gui(supervisor: &mut Supervisor, pid: i32, until: Instant) -> Result<()> {
+    let command = format!(r#"[pid={pid} title="^opendyv - Skydive Launcher$"] kill"#);
+    supervisor.run("swaymsg", ["--raw", &command], until)?;
     Ok(())
 }
 

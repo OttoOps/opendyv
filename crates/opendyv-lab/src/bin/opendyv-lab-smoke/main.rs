@@ -3,6 +3,8 @@ mod capture;
 #[cfg(target_os = "linux")]
 mod expect;
 #[cfg(target_os = "linux")]
+mod gui;
+#[cfg(target_os = "linux")]
 mod input_verify;
 #[cfg(target_os = "linux")]
 mod supervisor;
@@ -96,7 +98,7 @@ mod linux {
     #[derive(Debug, Parser)]
     #[command(
         name = "opendyv-lab-smoke",
-        about = "Start an isolated X11 or headless Wayland session, run opendyv-lab in it, and check capture and input"
+        about = "Start an isolated X11 or headless Wayland session, check the GUI, capture and input"
     )]
     struct Args {
         #[arg(value_enum)]

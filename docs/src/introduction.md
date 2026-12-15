@@ -10,7 +10,7 @@ extracted specification.
 
 Status: early prototype (`0.x`), so CLI flags, crate APIs and internal wire
 adapters may still change. Linux is the development target: CI builds and
-tests it, and runs capture and input smoke tests on X11 and headless Wayland.
+tests it, and runs GUI, capture and input smoke tests on X11 and headless Wayland.
 Windows and macOS have native capture and input backends, but their CI jobs
 and release builds are paused during Linux bring-up
 ([#15](https://github.com/OttoOps/opendyv/issues/15)). These pages describe
@@ -39,6 +39,6 @@ to v0.7.0 lack.
 - [Security model](security.md): `--dry-run`, credential-bearing URL rules, redaction, and vulnerability reporting.
 - [Troubleshooting](troubleshooting.md): what `doctor` notes, input errors, and 401/403/429 responses mean, and what to do about them.
 - [Mock Skydive server](mock-server.md): run sessions end to end locally with `opendyv-mock` and no external network.
-- [Validation lab](validation-lab.md): isolated X11 and headless Wayland capture and input smoke tests.
+- [Validation lab](validation-lab.md): GUI, capture and input smoke tests on isolated X11 and headless Wayland desktops.
 - [Wire protocol](protocol.md): the extracted Skydive v1 signaling, media, DataChannel, and command specification.
 - [Contributing](contributing.md): local checks, DCO signoff, and how this documentation site is built.

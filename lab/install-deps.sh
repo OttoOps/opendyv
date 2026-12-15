@@ -11,6 +11,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommend
   openbox \
   x11-apps \
   x11-utils \
+  wmctrl \
   xdotool \
   sway \
   grim \
