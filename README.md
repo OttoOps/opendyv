@@ -21,10 +21,17 @@ Documentation: https://ottoops.com/opendyv/
 
 ## Install
 
-On Linux x86_64, download the package for your distribution and `SHA256SUMS`
-from the [latest release](https://github.com/OttoOps/opendyv/releases/latest).
-[Verify the download](https://ottoops.com/opendyv/getting-started.html#install-a-release),
-then run the matching command in the download directory.
+On Linux x86_64, open the [latest release](https://github.com/OttoOps/opendyv/releases/latest).
+Download `SHA256SUMS` and one Linux asset into an empty directory, then
+[verify the download](https://ottoops.com/opendyv/getting-started.html#install-a-release).
+
+For archive-only releases such as v0.13.0, choose the Linux `.tar.gz` and
+[check the runtime libraries](https://ottoops.com/opendyv/getting-started.html#manual-install).
+v0.13.0 requires glibc 2.43 or newer and `libxdo.so.3` even on Wayland.
+Extract the archive and copy `opendyv` to a directory on your `PATH`.
+
+If the release includes a package for your distribution, you can choose it
+instead and install it from the download directory.
 
 | Distribution | Install |
 |---|---|
@@ -34,10 +41,6 @@ then run the matching command in the download directory.
 On older Debian or Ubuntu releases, or if your repositories lack
 `libxdo.so.3`, [build from source](https://ottoops.com/opendyv/getting-started.html#build-from-source).
 The archive uses the same binary and requires the same libraries.
-
-For a `.tar.gz` archive, [install the runtime libraries](https://ottoops.com/opendyv/getting-started.html#manual-install)
-first. Even on Wayland, the binary needs `libxdo.so.3` to start. Extract the
-archive and copy `opendyv` to a directory on your `PATH`.
 
 Run `opendyv doctor` in the desktop session you want to share to check your
 display server, input backend, monitors, audio and sign-in.

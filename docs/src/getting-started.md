@@ -4,10 +4,11 @@
 
 On Linux x86_64, download `SHA256SUMS` and **one** asset from the
 [latest release](https://github.com/OttoOps/opendyv/releases/latest) into
-an empty directory. Choose `.deb` for Debian 13+ or Ubuntu 24.04+,
-`.rpm` for Fedora with `libxdo.so.3`,
-or the Linux `.tar.gz` archive for a manual install. Older releases only
-provide the archive. On Windows and macOS, [build from source](#build-from-source)
+an empty directory. For archive-only releases such as v0.13.0, choose
+`opendyv-<version>-x86_64-unknown-linux-gnu.tar.gz`. If the release also
+offers a compatible `.deb` or `.rpm`, you can choose that package instead.
+
+On Windows and macOS, [build from source](#build-from-source)
 while release builds are [paused](https://github.com/OttoOps/opendyv/issues/15).
 
 In that directory, check the checksum and verify the build attestation with
@@ -18,7 +19,9 @@ sha256sum --check --ignore-missing SHA256SUMS &&
   gh attestation verify ./opendyv* --repo OttoOps/opendyv
 ```
 
-Install or upgrade using the command for your distribution. The package
+For a `.tar.gz` archive, continue to [Manual install](#manual-install).
+
+For a `.deb` or `.rpm`, run the matching command below. The package
 manager installs the binary in `/usr/bin` and resolves library dependencies
 from your configured repositories.
 
