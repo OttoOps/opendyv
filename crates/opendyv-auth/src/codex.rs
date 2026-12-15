@@ -21,6 +21,7 @@ pub const DEFAULT_EXPIRY_LEEWAY: Duration = Duration::from_secs(300);
 const MAX_JWT_BYTES: usize = 64 * 1024;
 const APP_SERVER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const APP_SERVER_REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+const APP_SERVER_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 const APP_SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 
@@ -122,6 +123,12 @@ struct TokenIdentity {
     user_id: Option<String>,
 }
 
+impl TokenIdentity {
+    fn can_verify_refresh(&self) -> bool {
+        self.user_id.is_some()
+    }
+}
+
 #[derive(Clone)]
 struct RefreshContext {
     original_token: String,
@@ -133,7 +140,14 @@ struct AppServerTimeouts {
     read: Duration,
     refresh: Duration,
     supervisor_grace: Duration,
+    stall_timeout: Duration,
     shutdown_grace: Duration,
+}
+
+impl AppServerTimeouts {
+    fn in_flight_lease(&self) -> Duration {
+        self.refresh.saturating_add(self.supervisor_grace).saturating_add(self.stall_timeout)
+    }
 }
 
 impl Default for AppServerTimeouts {
@@ -142,6 +156,7 @@ impl Default for AppServerTimeouts {
             read: APP_SERVER_READ_TIMEOUT,
             refresh: APP_SERVER_REFRESH_TIMEOUT,
             supervisor_grace: APP_SERVER_REFRESH_TIMEOUT,
+            stall_timeout: APP_SERVER_STALL_TIMEOUT,
             shutdown_grace: APP_SERVER_SHUTDOWN_GRACE,
         }
     }
@@ -266,16 +281,27 @@ fn extract_chatgpt_account_id_from_jwt(jwt: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn normalize_email_identity(email: &str) -> Option<String> {
+    let trimmed = email.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("email:{}", trimmed.to_ascii_lowercase()))
+}
+
 fn extract_user_id_from_jwt(jwt: &str) -> Option<String> {
     let payload = decode_jwt_payload(jwt).ok()?;
-    payload
+    if let Some(id) = payload
         .get("https://api.openai.com/auth")
         .and_then(|auth| auth.get("chatgpt_user_id"))
         .or_else(|| payload.get("sub"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    {
+        return Some(id.to_owned());
+    }
+    payload.get("email").and_then(|v| v.as_str()).and_then(normalize_email_identity)
 }
 
 fn extract_token_identity(creds: &Credentials) -> TokenIdentity {
@@ -298,13 +324,10 @@ fn merge_identity(mut base: TokenIdentity, fallback_user_id: Option<&str>) -> To
 }
 
 fn matches_original_identity(original: &TokenIdentity, candidate: &TokenIdentity) -> bool {
-    if original.account_id.is_some() && candidate.account_id != original.account_id {
+    let Some(orig_user) = original.user_id.as_deref() else {
         return false;
-    }
-    if original.user_id.is_some() && candidate.user_id != original.user_id {
-        return false;
-    }
-    true
+    };
+    candidate.user_id.as_deref() == Some(orig_user) && candidate.account_id == original.account_id
 }
 
 /// Inspects a token's JWT `exp` claim against the current clock using `DEFAULT_EXPIRY_LEEWAY`.
@@ -399,55 +422,103 @@ async fn resolve_from_codex() -> Result<Credentials, AuthError> {
 struct RefreshLockGuard(std::fs::File);
 
 struct RefreshLease {
-    until_ms: u128,
+    hard_until_ms: u128,
     pid: Option<u32>,
 }
 
 impl RefreshLease {
     fn is_active(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        if let Some(pid) = self.pid {
-            // On Linux, inspect `/proc/<pid>` directly so an active Codex child still blocks peers even
-            // past the elapsed-time window, and an already-exited child releases peers immediately.
-            return linux_app_server_pid_is_alive(pid);
+        // Always enforce the hard deadline so a permanently stalled child cannot wedge the store forever.
+        if current_unix_millis() >= self.hard_until_ms {
+            return false;
         }
-        current_unix_millis() < self.until_ms
+        if let Some(pid) = self.pid {
+            // Check process liveness on every platform so an active child keeps ownership across parent
+            // shutdown while an already-exited child releases peers immediately.
+            return app_server_pid_is_alive(pid).unwrap_or(true);
+        }
+        true
     }
 }
 
 #[cfg(target_os = "linux")]
-fn linux_app_server_pid_is_alive(pid: u32) -> bool {
+fn app_server_pid_is_alive(pid: u32) -> Option<bool> {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
+        return Some(false);
     };
-    // Process state is the first byte after the last `)` in `/proc/<pid>/stat`; 'Z' means zombie (exited).
+    // Process state is the first byte after the last `)` in `/proc/<pid>/stat`; 'Z'/'X' means exited.
     if let Some((_, after_comm)) = stat.rsplit_once(')')
-        && after_comm.trim_start().starts_with('Z')
+        && after_comm.trim_start().starts_with(['Z', 'X'])
     {
-        return false;
+        return Some(false);
     }
     // Verify argv contains `app-server` so an unrelated recycled PID cannot block refreshes.
     let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-        return false;
+        return Some(false);
     };
-    cmdline.split(|&b| b == 0).any(|arg| arg == b"app-server")
+    Some(cmdline.split(|&b| b == 0).any(|arg| arg == b"app-server"))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn app_server_pid_is_alive(pid: u32) -> Option<bool> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "stat=,args="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return Some(false);
+    }
+    let line = String::from_utf8_lossy(&output.stdout);
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Some(false);
+    }
+    let mut parts = trimmed.split_whitespace();
+    let stat = parts.next().unwrap_or("");
+    if stat.starts_with('Z') {
+        return Some(false);
+    }
+    Some(parts.any(|arg| arg == "app-server"))
+}
+
+#[cfg(target_os = "windows")]
+fn app_server_pid_is_alive(pid: u32) -> Option<bool> {
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Some(stdout.contains(&format!(",\"{pid}\",")))
 }
 
 impl RefreshLockGuard {
-    fn write_lease(&mut self, duration: Duration, pid: Option<u32>) {
+    fn write_lease(&mut self, duration: Duration, pid: Option<u32>) -> std::io::Result<u128> {
         use std::io::{Seek, SeekFrom, Write};
 
-        let until = current_unix_millis().saturating_add(duration.as_millis());
-        if self.0.seek(SeekFrom::Start(0)).is_ok() && self.0.set_len(0).is_ok() {
-            match pid {
-                Some(pid) => {
-                    let _ = write!(self.0, "{until}:{pid}");
-                }
-                None => {
-                    let _ = write!(self.0, "{until}");
-                }
-            }
-            let _ = self.0.flush();
+        let hard_until = current_unix_millis().saturating_add(duration.as_millis());
+        self.0.seek(SeekFrom::Start(0))?;
+        self.0.set_len(0)?;
+        match pid {
+            Some(pid) => write!(self.0, "{hard_until}:{pid}")?,
+            None => write!(self.0, "{hard_until}")?,
+        }
+        self.0.flush()?;
+        self.0.sync_data()?;
+        Ok(hard_until)
+    }
+
+    fn write_and_verify_lease(&mut self, duration: Duration, pid: Option<u32>) -> Result<(), AuthError> {
+        let expected_until = self.write_lease(duration, pid).map_err(AuthError::Io)?;
+        match self.read_lease() {
+            Some(lease) if lease.hard_until_ms == expected_until && lease.pid == pid => Ok(()),
+            _ => Err(AuthError::AppServer("failed to verify persisted credential refresh lease".into())),
         }
     }
 
@@ -470,9 +541,9 @@ impl RefreshLockGuard {
             return None;
         }
         let mut parts = trimmed.split(':');
-        let until_ms = parts.next()?.parse::<u128>().ok()?;
+        let hard_until_ms = parts.next()?.parse::<u128>().ok()?;
         let pid = parts.next().and_then(|s| s.parse::<u32>().ok());
-        Some(RefreshLease { until_ms, pid })
+        Some(RefreshLease { hard_until_ms, pid })
     }
 }
 
@@ -527,49 +598,224 @@ fn store_key_for_lock(auth_path: Option<&Path>) -> PathBuf {
     canonicalize_existing_prefix(&raw)
 }
 
-fn refresh_lock_path(store_key: &Path) -> PathBuf {
+#[cfg(unix)]
+fn current_unix_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: POSIX `geteuid()` has no preconditions and cannot fail.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn unix_o_nofollow_flag() -> Option<i32> {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        Some(0o100000)
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")))]
+    {
+        Some(0o400000)
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    {
+        Some(0x0100)
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")),
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")),
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    )))]
+    {
+        None
+    }
+}
+
+fn lock_base_root() -> std::io::Result<PathBuf> {
+    let base = directories::BaseDirs::new().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "could not determine user home directory for credential refresh lock",
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        Ok(base.home_dir().to_path_buf())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(base.cache_dir().to_path_buf())
+    }
+}
+
+fn refresh_lock_path_in_base(base_root: Option<&Path>, store_key: &Path) -> std::io::Result<PathBuf> {
+    let root = base_root.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "could not determine user home directory for credential refresh lock",
+        )
+    })?;
     let hash = fnv1a64(store_key.as_os_str().as_encoded_bytes());
     // Anchor under `home_dir/.cache/opendyv` on Unix (invariant to `XDG_RUNTIME_DIR` and `XDG_CACHE_HOME`)
-    // and `cache_dir/opendyv` on non-Unix, so every process for the same user shares one lock directory.
-    let base_dir = directories::BaseDirs::new()
-        .map(|b| {
-            #[cfg(unix)]
-            {
-                b.home_dir().join(".cache").join("opendyv")
-            }
-            #[cfg(not(unix))]
-            {
-                b.cache_dir().join("opendyv")
-            }
-        })
-        .unwrap_or_else(|| std::env::temp_dir().join("opendyv-locks"));
-    base_dir.join(format!("refresh-{hash:016x}.lock"))
+    // and `cache_dir/opendyv` on non-Unix, never falling back to a shared temp directory.
+    #[cfg(unix)]
+    let lock_dir = root.join(".cache").join("opendyv");
+    #[cfg(not(unix))]
+    let lock_dir = root.join("opendyv");
+    Ok(lock_dir.join(format!("refresh-{hash:016x}.lock")))
+}
+
+#[cfg(test)]
+fn refresh_lock_path(store_key: &Path) -> std::io::Result<PathBuf> {
+    let root = lock_base_root()?;
+    refresh_lock_path_in_base(Some(&root), store_key)
+}
+
+#[cfg(unix)]
+fn ensure_verified_unix_dir(path: &Path, euid: u32, require_private_mode: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let mut meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "credential refresh lock directory must be a real directory, not a symlink",
+        ));
+    }
+    if meta.uid() != euid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "credential refresh lock directory is not owned by the current user",
+        ));
+    }
+    // Reject any directory writable by group or others so another user cannot plant symlinks inside it.
+    if (meta.mode() & 0o022) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "credential refresh lock directory must not be group- or world-writable",
+        ));
+    }
+    if require_private_mode && (meta.mode() & 0o077) != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_dir()
+            || meta.uid() != euid
+            || (meta.mode() & 0o077) != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "failed to verify user-private permissions on credential refresh lock directory",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "credential refresh lock path must be a regular file, not a symlink",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).read(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        if let Some(o_nofollow) = unix_o_nofollow_flag() {
+            opts.custom_flags(o_nofollow);
+        }
     }
-    opts.open(path)
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "credential refresh lock must be a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = current_unix_euid();
+        if meta.uid() != euid || (meta.mode() & 0o022) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "credential refresh lock file is not owned exclusively by the current user",
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            let rechecked = file.metadata()?;
+            if !rechecked.file_type().is_file() || rechecked.uid() != euid || (rechecked.mode() & 0o077) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "failed to verify user-private permissions on credential refresh lock file",
+                ));
+            }
+        }
+    }
+    Ok(file)
+}
+
+fn open_refresh_lock_file_in_base(base_root: Option<&Path>, store_key: &Path) -> std::io::Result<std::fs::File> {
+    let lock_path = refresh_lock_path_in_base(base_root, store_key)?;
+    let root = base_root.expect("refresh_lock_path_in_base validated base_root");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = current_unix_euid();
+        let home_meta = std::fs::metadata(root)?;
+        if !home_meta.is_dir() || home_meta.uid() != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "user home directory for credential refresh lock is not owned by the current user",
+            ));
+        }
+        let cache_dir = root.join(".cache");
+        ensure_verified_unix_dir(&cache_dir, euid, false)?;
+        let lock_dir = cache_dir.join("opendyv");
+        ensure_verified_unix_dir(&lock_dir, euid, true)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let lock_dir = root.join("opendyv");
+        match std::fs::create_dir(&lock_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        let meta = std::fs::symlink_metadata(&lock_dir)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "credential refresh lock directory must be a real directory",
+            ));
+        }
+    }
+    open_lock_file(&lock_path)
 }
 
 fn open_refresh_lock_file(auth_path: Option<&Path>) -> std::io::Result<std::fs::File> {
-    let lock_path = refresh_lock_path(&store_key_for_lock(auth_path));
-    if let Some(parent) = lock_path.parent() {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(parent)?;
-    }
-    open_lock_file(&lock_path)
+    let root = lock_base_root()?;
+    open_refresh_lock_file_in_base(Some(&root), &store_key_for_lock(auth_path))
 }
 
 fn try_reuse_persisted_rotation(
@@ -584,7 +830,7 @@ fn try_reuse_persisted_rotation(
         return Some(Ok(fresh));
     }
     if selection.saw_account_switch {
-        return Some(Err(account_switched_error()));
+        return Some(Err(identity_mismatch_error(&ctx.identity)));
     }
     None
 }
@@ -662,6 +908,9 @@ where
                 if !freshness.needs_refresh() {
                     return Ok(creds);
                 }
+                if !identity.can_verify_refresh() {
+                    return Err(unverifiable_identity_error());
+                }
                 warn!(
                     path = %path.display(),
                     freshness = %freshness,
@@ -709,6 +958,9 @@ where
     let freshness = creds.freshness_at(now_unix(), leeway);
     if !freshness.needs_refresh() {
         return Ok(creds);
+    }
+    if !identity.can_verify_refresh() {
+        return Err(unverifiable_identity_error());
     }
 
     warn!(
@@ -762,12 +1014,25 @@ fn validate_refreshed_result(
                 refreshed_identity = merge_identity(refreshed_identity, disk_identity.user_id.as_deref());
             }
             if !matches_original_identity(&ctx.identity, &refreshed_identity) {
-                return Err(account_switched_error());
+                return Err(identity_mismatch_error(&ctx.identity));
             }
             Ok(refreshed)
         }
         Err(err) => Err(refresh_failed_error(initial_freshness, err)),
     }
+}
+
+fn identity_mismatch_error(original: &TokenIdentity) -> AuthError {
+    if !original.can_verify_refresh() {
+        return unverifiable_identity_error();
+    }
+    account_switched_error()
+}
+
+fn unverifiable_identity_error() -> AuthError {
+    AuthError::TokenExpired(
+        "ChatGPT/Codex access token lacks user identity claims required to verify automatic token refresh.".into(),
+    )
 }
 
 fn account_switched_error() -> AuthError {
@@ -934,6 +1199,7 @@ struct AppServerChild {
     reader: Option<tokio::io::Lines<BufReader<tokio::process::ChildStdout>>>,
     in_flight_refresh_id: Option<u64>,
     refresh_grace: Duration,
+    stall_timeout: Duration,
     shutdown_grace: Duration,
     lock: Option<RefreshLockGuard>,
 }
@@ -957,9 +1223,28 @@ impl AppServerChild {
             reader: Some(reader),
             in_flight_refresh_id: None,
             refresh_grace: timeouts.supervisor_grace,
+            stall_timeout: timeouts.stall_timeout,
             shutdown_grace: timeouts.shutdown_grace,
             lock,
         })
+    }
+
+    /// Persists and verifies the child lease under the store lock before dispatching any RPC that can
+    /// rotate single-use credentials, so an abrupt parent exit (without `Drop`) still serializes peers.
+    fn begin_in_flight_rpc(&mut self, id: u64, lease_duration: Duration) -> Result<(), AuthError> {
+        let child_pid = self.child.as_ref().and_then(tokio::process::Child::id);
+        if let Some(ref mut guard) = self.lock {
+            guard.write_and_verify_lease(lease_duration, child_pid)?;
+        }
+        self.in_flight_refresh_id = Some(id);
+        Ok(())
+    }
+
+    fn clear_in_flight_rpc(&mut self) {
+        self.in_flight_refresh_id = None;
+        if let Some(ref mut guard) = self.lock {
+            guard.clear_lease();
+        }
     }
 
     async fn send_json(&mut self, value: &Value) -> Result<(), AuthError> {
@@ -1000,15 +1285,17 @@ impl Drop for AppServerChild {
         let reader = self.reader.take();
         let in_flight_refresh_id = self.in_flight_refresh_id;
         let refresh_grace = self.refresh_grace;
+        let stall_timeout = self.stall_timeout;
         let shutdown_grace = self.shutdown_grace;
         let mut lock = self.lock.take();
 
-        // Synchronously persist a lease (including child PID) before spawning or returning so even if a CLI's
-        // Tokio runtime shuts down immediately, concurrent invocations still wait while the child is active.
+        // Synchronously refresh the lease (with child PID and hard ceiling) before spawning or returning
+        // so even if a CLI's Tokio runtime shuts down immediately, peers wait while the child is active
+        // yet recover once the hard stall ceiling expires.
         if in_flight_refresh_id.is_some()
             && let Some(ref mut guard) = lock
         {
-            guard.write_lease(refresh_grace, child.id());
+            let _ = guard.write_lease(refresh_grace.saturating_add(stall_timeout), child.id());
         }
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1027,9 +1314,10 @@ impl Drop for AppServerChild {
                     if completed {
                         reap_child(&mut child, shutdown_grace).await;
                     } else {
-                        // Never SIGKILL an in-flight credential rotation when no matching response was observed
-                        // (including timeout, stdout EOF, or I/O error): close stdin and wait for Codex to exit.
-                        let _ = child.wait().await;
+                        // Do not kill on short shutdown_grace when no matching response was observed (timeout,
+                        // early stdout EOF, or I/O error): let Codex finish and exit naturally, reaping only
+                        // if the child stays permanently stalled past `stall_timeout`.
+                        reap_child(&mut child, stall_timeout).await;
                     }
                 } else {
                     drop(stdin);
@@ -1115,7 +1403,10 @@ fn parse_get_auth_status(resp: &Value, codex_bin: &Path) -> AuthStatusOutcome {
 }
 
 fn account_read_user_id(resp: &Value) -> Option<String> {
-    resp.pointer("/result/userId").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+    if let Some(id) = resp.pointer("/result/userId").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(id.to_owned());
+    }
+    resp.pointer("/result/account/email").and_then(|v| v.as_str()).and_then(normalize_email_identity)
 }
 
 fn account_read_non_chatgpt_error(resp: &Value) -> Option<AuthError> {
@@ -1224,7 +1515,9 @@ fn reconcile_disk_on_timeout(
         return Some(Ok((creds, resolved_identity, None)));
     }
     if selection.saw_account_switch {
-        return Some(Err(account_switched_error()));
+        return Some(
+            Err(refresh_ctx.map_or_else(account_switched_error, |ctx| identity_mismatch_error(&ctx.identity))),
+        );
     }
     None
 }
@@ -1281,9 +1574,12 @@ async fn query_codex_app_server(
         "method": "account/read",
         "params": { "refreshToken": refresh_token }
     });
-    // Protect every RPC that can trigger OAuth rotation inside Codex with the full refresh timeout
-    // and detached supervisor, so a timeout or cancellation never kills Codex mid-persistence.
-    proc.in_flight_refresh_id = Some(2);
+    // Persist and verify the child lease BEFORE dispatching any RPC that can rotate credentials,
+    // so an abrupt parent exit, timeout, or cancellation never races or kills Codex mid-persistence.
+    if let Err(err) = proc.begin_in_flight_rpc(2, timeouts.in_flight_lease()) {
+        let _ = proc.finish().await;
+        return Err(err);
+    }
     if let Err(err) = proc.send_json(&read_req).await {
         let _ = proc.finish().await;
         return Err(err);
@@ -1292,7 +1588,7 @@ async fn query_codex_app_server(
     let account_read_res = proc.read_response(2, timeouts.refresh).await;
     if let Err(err @ (RpcReadError::TimedOut | RpcReadError::Eof | RpcReadError::Io(_))) = account_read_res {
         // No matching RPC response arrived (timeout, early stdout EOF, or I/O error). Drop `proc` with
-        // `in_flight_refresh_id = Some(2)` so the supervisor holds the lock and waits without SIGKILL.
+        // `in_flight_refresh_id = Some(2)` so the supervisor holds the lock and waits past short grace.
         drop(proc);
         if let Some(reconciled) =
             reconcile_disk_on_timeout(auth_path, codex_bin, refresh_token, refresh_ctx, None, now_unix(), leeway)
@@ -1301,7 +1597,7 @@ async fn query_codex_app_server(
         }
         return Err(rpc_error_to_auth_error("account/read", err));
     }
-    proc.in_flight_refresh_id = None;
+    proc.clear_in_flight_rpc();
 
     let mut rpc_candidates: Vec<(Credentials, TokenIdentity)> = Vec::new();
     let mut rpc_user_id: Option<String> = None;
@@ -1368,11 +1664,14 @@ async fn query_codex_app_server(
             }
         });
         // Codex can proactively rotate credentials during `getAuthStatus` even when `refreshToken: false`.
-        proc.in_flight_refresh_id = Some(3);
+        if let Err(err) = proc.begin_in_flight_rpc(3, timeouts.in_flight_lease()) {
+            let _ = proc.finish().await;
+            return Err(err);
+        }
         if proc.send_json(&status_req).await.is_ok() {
             match proc.read_response(3, timeouts.refresh).await {
                 Ok(status_resp) => {
-                    proc.in_flight_refresh_id = None;
+                    proc.clear_in_flight_rpc();
                     match parse_get_auth_status(&status_resp, codex_bin) {
                         AuthStatusOutcome::Credentials(creds) => {
                             let id = merge_identity(extract_token_identity(&creds), rpc_user_id.as_deref());
@@ -1403,11 +1702,11 @@ async fn query_codex_app_server(
                     return Err(rpc_error_to_auth_error("getAuthStatus", err));
                 }
                 Err(RpcReadError::JsonRpc(_)) => {
-                    proc.in_flight_refresh_id = None;
+                    proc.clear_in_flight_rpc();
                 }
             }
         } else {
-            proc.in_flight_refresh_id = None;
+            proc.clear_in_flight_rpc();
         }
     }
 
@@ -1429,7 +1728,7 @@ async fn query_codex_app_server(
     }
 
     if selection.saw_account_switch {
-        return Err(account_switched_error());
+        return Err(refresh_ctx.map_or_else(account_switched_error, |ctx| identity_mismatch_error(&ctx.identity)));
     }
 
     if let Some(err) = account_read_err {
@@ -1547,7 +1846,9 @@ mod tests {
 
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(refresh_lock_path(&store_key_for_lock(Some(&self.0.join("auth.json")))));
+            if let Ok(lock_path) = refresh_lock_path(&store_key_for_lock(Some(&self.0.join("auth.json")))) {
+                let _ = std::fs::remove_file(lock_path);
+            }
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -2164,6 +2465,7 @@ mod tests {
                 read: Duration::from_secs(5),
                 refresh: Duration::from_secs(5),
                 supervisor_grace: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(5),
                 shutdown_grace: Duration::from_millis(500),
             }
         }
@@ -2529,6 +2831,7 @@ done
                 read: Duration::from_secs(5),
                 refresh: Duration::from_millis(50),
                 supervisor_grace: Duration::from_secs(2),
+                stall_timeout: Duration::from_secs(2),
                 shutdown_grace: Duration::from_secs(2),
             };
             let ctx = RefreshContext {
@@ -2738,6 +3041,7 @@ done
                 read: Duration::from_secs(5),
                 refresh: Duration::from_millis(80),
                 supervisor_grace: Duration::from_secs(2),
+                stall_timeout: Duration::from_secs(2),
                 shutdown_grace: Duration::from_secs(1),
             };
             let ctx = RefreshContext {
@@ -2806,6 +3110,7 @@ done
                         read: Duration::from_secs(5),
                         refresh: Duration::from_millis(50),
                         supervisor_grace: Duration::from_secs(2),
+                        stall_timeout: Duration::from_secs(2),
                         shutdown_grace: Duration::from_secs(1),
                     },
                 ))
@@ -3044,6 +3349,7 @@ done
                 read: Duration::from_secs(5),
                 refresh: Duration::from_millis(40),
                 supervisor_grace: Duration::from_millis(40),
+                stall_timeout: Duration::from_secs(2),
                 shutdown_grace: Duration::from_millis(40),
             };
 
@@ -3120,6 +3426,7 @@ done
                     read: Duration::from_secs(5),
                     refresh: Duration::from_millis(30),
                     supervisor_grace: Duration::from_secs(2),
+                    stall_timeout: Duration::from_secs(2),
                     shutdown_grace: Duration::from_millis(20),
                 },
                 Duration::from_secs(2),
@@ -3193,6 +3500,7 @@ done
                     read: Duration::from_secs(5),
                     refresh: Duration::from_millis(40),
                     supervisor_grace: Duration::from_millis(20),
+                    stall_timeout: Duration::from_secs(2),
                     shutdown_grace: Duration::from_secs(1),
                 },
                 Duration::from_secs(2),
@@ -3242,7 +3550,9 @@ done
             let fake_codex = write_fake_codex(dir.path(), script);
 
             let err = resolve_with_fake_codex(&fake_codex, Some(missing_auth.clone())).await.unwrap_err();
-            let _ = std::fs::remove_file(refresh_lock_path(&store_key_for_lock(Some(&missing_auth))));
+            if let Ok(lock_path) = refresh_lock_path(&store_key_for_lock(Some(&missing_auth))) {
+                let _ = std::fs::remove_file(lock_path);
+            }
             assert!(
                 matches!(err, AuthError::NotSignedIn(_)),
                 "fresh install without ~/.codex should reach app-server and report NotSignedIn, got: {err:?}"
@@ -3318,6 +3628,7 @@ done
                     read: Duration::from_secs(5),
                     refresh: Duration::from_secs(5),
                     supervisor_grace: Duration::from_secs(2),
+                    stall_timeout: Duration::from_secs(2),
                     shutdown_grace: Duration::from_millis(20),
                 },
                 Duration::from_secs(2),
@@ -3346,18 +3657,337 @@ done
             let link_home = dir.path().join("link-home");
             std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
 
-            let lock_real = refresh_lock_path(&store_key_for_lock(Some(&real_home.join("auth.json"))));
-            let lock_link = refresh_lock_path(&store_key_for_lock(Some(&link_home.join("auth.json"))));
+            let lock_real = refresh_lock_path(&store_key_for_lock(Some(&real_home.join("auth.json")))).unwrap();
+            let lock_link = refresh_lock_path(&store_key_for_lock(Some(&link_home.join("auth.json")))).unwrap();
             assert_eq!(lock_real, lock_link, "symlink alias must share the same refresh lock file");
 
             let lock_nested_real =
-                refresh_lock_path(&store_key_for_lock(Some(&real_home.join("nested").join("auth.json"))));
+                refresh_lock_path(&store_key_for_lock(Some(&real_home.join("nested").join("auth.json")))).unwrap();
             let lock_nested_link =
-                refresh_lock_path(&store_key_for_lock(Some(&link_home.join("nested").join("auth.json"))));
+                refresh_lock_path(&store_key_for_lock(Some(&link_home.join("nested").join("auth.json")))).unwrap();
             assert_eq!(
                 lock_nested_real, lock_nested_link,
                 "symlinked ancestor for nonexistent leaf must share the same refresh lock file"
             );
+        }
+
+        #[tokio::test]
+        async fn refresh_rejects_expired_token_without_verifiable_user_identity() {
+            let dir = TempDirGuard::new("unverifiable-identity");
+            // Case 1: Expired token has neither account_id nor user_id.
+            let no_id_expired = make_jwt(json!({ "exp": TEST_NOW - 120 }));
+            let other_login_fresh = make_jwt_for_identity(TEST_NOW + 3600, Some("acct_other"), "user_other");
+            let auth_path = write_auth_file(dir.path(), &no_id_expired, None);
+
+            let err = resolve_from_codex_with(
+                Some(auth_path.clone()),
+                || TEST_NOW,
+                DEFAULT_EXPIRY_LEEWAY,
+                Duration::from_secs(5),
+                |_, _, _| async {
+                    panic!("must fail before invoking refresh when original user identity cannot be established")
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, AuthError::TokenExpired(_)), "{err:?}");
+
+            // Even direct persisted-rotation reuse must reject replacement for an unidentified token.
+            let ctx_none = RefreshContext {
+                original_token: no_id_expired,
+                identity: TokenIdentity { account_id: None, user_id: None },
+            };
+            write_auth_file(dir.path(), &other_login_fresh, Some("acct_other"));
+            let reused = try_reuse_persisted_rotation(&auth_path, &ctx_none, &|| TEST_NOW, DEFAULT_EXPIRY_LEEWAY);
+            assert!(matches!(reused, Some(Err(AuthError::TokenExpired(_)))), "{reused:?}");
+
+            // Case 2: Expired token has workspace account_id only (no user_id) -> must not accept another user.
+            let workspace_only_expired = make_jwt(json!({
+                "exp": TEST_NOW - 120,
+                "https://api.openai.com/auth": { "chatgpt_account_id": "acct_shared" }
+            }));
+            let auth_path_ws = write_auth_file(dir.path(), &workspace_only_expired, Some("acct_shared"));
+            let err_ws = resolve_from_codex_with(
+                Some(auth_path_ws.clone()),
+                || TEST_NOW,
+                DEFAULT_EXPIRY_LEEWAY,
+                Duration::from_secs(5),
+                |_, _, _| async { panic!("must fail before invoking refresh when only workspace ID is present") },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err_ws, AuthError::TokenExpired(_)), "{err_ws:?}");
+
+            let ctx_ws_only = RefreshContext {
+                original_token: workspace_only_expired,
+                identity: TokenIdentity { account_id: Some("acct_shared".into()), user_id: None },
+            };
+            let different_user_same_ws = make_jwt_for_identity(TEST_NOW + 3600, Some("acct_shared"), "user_b");
+            write_auth_file(dir.path(), &different_user_same_ws, Some("acct_shared"));
+            let reused_ws =
+                try_reuse_persisted_rotation(&auth_path_ws, &ctx_ws_only, &|| TEST_NOW, DEFAULT_EXPIRY_LEEWAY);
+            assert!(matches!(reused_ws, Some(Err(AuthError::TokenExpired(_)))), "{reused_ws:?}");
+
+            // Case 3: Personal account (user_id present, account_id None) matches same personal account
+            // and rejects switching into a workspace or another user.
+            let personal_orig = TokenIdentity { account_id: None, user_id: Some("user_a".into()) };
+            assert!(matches_original_identity(
+                &personal_orig,
+                &TokenIdentity { account_id: None, user_id: Some("user_a".into()) }
+            ));
+            assert!(!matches_original_identity(
+                &personal_orig,
+                &TokenIdentity { account_id: Some("acct_new".into()), user_id: Some("user_a".into()) }
+            ));
+            assert!(!matches_original_identity(
+                &personal_orig,
+                &TokenIdentity { account_id: None, user_id: Some("user_b".into()) }
+            ));
+        }
+
+        #[tokio::test]
+        async fn lease_is_persisted_before_dispatching_rotation_capable_rpc() {
+            let dir = TempDirGuard::new("lease-before-rpc");
+            let expired_jwt = make_jwt_with_exp(TEST_NOW - 120, Some("acct_same"));
+            let fresh_jwt = make_jwt_with_exp(TEST_NOW + 3600, Some("acct_same"));
+            let auth_path = write_auth_file(dir.path(), &expired_jwt, Some("acct_same"));
+            let fresh_auth_path = dir.path().join("fresh-auth.json");
+            let observed_lease_path = dir.path().join("observed-lease");
+            let lock_path = refresh_lock_path(&store_key_for_lock(Some(&auth_path))).unwrap();
+            std::fs::write(
+                &fresh_auth_path,
+                serde_json::to_vec(&json!({
+                    "auth_mode": "chatgpt",
+                    "tokens": {
+                        "access_token": fresh_jwt,
+                        "account_id": "acct_same",
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            // At the exact moment `account/read` arrives (before any response or Drop), copy the lock
+            // file contents and child PID to a marker so we verify the lease was already persisted.
+            let script = format!(
+                r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+      ;;
+    *'"method":"account/read"'*)
+      lease_content="$(cat "{lock_path}" 2>/dev/null || true)"
+      printf '%s|%s' "$$" "$lease_content" > "{observed}"
+      cp "{fresh_auth}" "{auth_path}"
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"account":{{"type":"chatgpt"}},"requiresOpenaiAuth":true}}}}'
+      ;;
+  esac
+done
+"#,
+                lock_path = lock_path.display(),
+                observed = observed_lease_path.display(),
+                fresh_auth = fresh_auth_path.display(),
+                auth_path = auth_path.display(),
+            );
+            let fake_codex = write_fake_codex(dir.path(), &script);
+
+            let creds = resolve_with_fake_codex(&fake_codex, Some(auth_path)).await.unwrap();
+            assert_eq!(creds.access_token, fresh_jwt);
+
+            let observed = std::fs::read_to_string(&observed_lease_path).unwrap();
+            let (child_pid_str, lease_text) = observed.split_once('|').unwrap();
+            let child_pid: u32 = child_pid_str.trim().parse().unwrap();
+            let mut parts = lease_text.trim().split(':');
+            let hard_until: u128 = parts
+                .next()
+                .expect("lease deadline must be written before sending account/read")
+                .parse()
+                .expect("lease deadline must be numeric");
+            let lease_pid: u32 = parts
+                .next()
+                .expect("lease child PID must be written before sending account/read")
+                .parse()
+                .expect("lease PID must be numeric");
+            assert_eq!(lease_pid, child_pid, "persisted lease must record the running child's PID");
+            assert!(hard_until > 0);
+        }
+
+        #[tokio::test]
+        async fn hung_app_server_is_reaped_after_stall_timeout_so_next_refresh_recovers() {
+            let dir = TempDirGuard::new("hung-app-server-recovery");
+            let expired_jwt = make_jwt_with_exp(TEST_NOW - 120, Some("acct_same"));
+            let fresh_jwt = make_jwt_with_exp(TEST_NOW + 3600, Some("acct_same"));
+            let auth_path = write_auth_file(dir.path(), &expired_jwt, Some("acct_same"));
+            let fresh_auth_path = dir.path().join("fresh-auth.json");
+            std::fs::write(
+                &fresh_auth_path,
+                serde_json::to_vec(&json!({
+                    "auth_mode": "chatgpt",
+                    "tokens": {
+                        "access_token": fresh_jwt,
+                        "account_id": "acct_same",
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            // Hung server: replies to initialize, then hangs even after stdin closes while keeping `app-server` in argv.
+            let hung_script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"account/read"'*)
+      i=0
+      while [ "$i" -lt 150 ]; do sleep 0.2; i=$((i + 1)); done
+      ;;
+  esac
+done
+i=0
+while [ "$i" -lt 150 ]; do sleep 0.2; i=$((i + 1)); done
+"#;
+            let hung_codex = write_fake_codex(dir.path(), hung_script);
+
+            let err1 = resolve_with_fake_codex_timeouts(
+                &hung_codex,
+                Some(auth_path.clone()),
+                AppServerTimeouts {
+                    read: Duration::from_secs(5),
+                    refresh: Duration::from_millis(40),
+                    supervisor_grace: Duration::from_millis(30),
+                    stall_timeout: Duration::from_millis(120),
+                    shutdown_grace: Duration::from_millis(30),
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err1, AuthError::TokenExpired(_)), "{err1}");
+
+            // Healthy server: once the supervisor reaps the stalled child after stall_timeout, the next
+            // refresh acquires the lock cleanly and succeeds.
+            let healthy_dir = TempDirGuard::new("hung-app-server-recovery-healthy");
+            let healthy_script = format!(
+                r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+      ;;
+    *'"method":"account/read"'*)
+      cp "{fresh_auth}" "{auth_path}"
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"account":{{"type":"chatgpt"}},"requiresOpenaiAuth":true}}}}'
+      ;;
+  esac
+done
+"#,
+                fresh_auth = fresh_auth_path.display(),
+                auth_path = auth_path.display(),
+            );
+            let healthy_codex = write_fake_codex(healthy_dir.path(), &healthy_script);
+
+            let creds2 = resolve_with_fake_codex_timeouts(
+                &healthy_codex,
+                Some(auth_path),
+                fast_timeouts(),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            assert_eq!(creds2.access_token, fresh_jwt);
+        }
+
+        #[test]
+        fn expired_hard_lease_releases_store_even_when_child_pid_is_still_running() {
+            use std::io::BufRead;
+
+            let dir = TempDirGuard::new("expired-hard-lease");
+            let script = "printf 'ready\\n'\ni=0\nwhile [ \"$i\" -lt 150 ]; do sleep 0.2; i=$((i + 1)); done\n";
+            let fake_codex = write_fake_codex(dir.path(), script);
+            let mut child = std::process::Command::new(&fake_codex)
+                .arg("app-server")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "ready");
+            let pid = child.id();
+
+            let active_lease =
+                RefreshLease { hard_until_ms: current_unix_millis().saturating_add(60_000), pid: Some(pid) };
+            assert!(active_lease.is_active(), "live app-server inside hard ceiling must keep lease active");
+
+            let expired_lease = RefreshLease { hard_until_ms: current_unix_millis().saturating_sub(1), pid: Some(pid) };
+            assert!(
+                !expired_lease.is_active(),
+                "lease past hard ceiling must expire even if a stalled child PID is still alive"
+            );
+
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        #[test]
+        fn lock_file_enforces_verified_user_private_directory_and_blocks_symlinks() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = TempDirGuard::new("lock-dir-security");
+            let store_key = dir.path().join("store");
+
+            // 1. Missing home directory must error instead of falling back to a shared temp directory.
+            let missing_home_err = open_refresh_lock_file_in_base(None, &store_key).unwrap_err();
+            assert_eq!(missing_home_err.kind(), std::io::ErrorKind::NotFound);
+
+            // 2. Symlink at lock file path must fail without truncating the target file.
+            let home_symlink_file = dir.path().join("home-symlink-file");
+            std::fs::create_dir_all(&home_symlink_file).unwrap();
+            let lock_path = refresh_lock_path_in_base(Some(&home_symlink_file), &store_key).unwrap();
+            std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+            std::fs::set_permissions(lock_path.parent().unwrap(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let victim = dir.path().join("victim.txt");
+            std::fs::write(&victim, "untouched-victim-content").unwrap();
+            std::os::unix::fs::symlink(&victim, &lock_path).unwrap();
+
+            let err = open_refresh_lock_file_in_base(Some(&home_symlink_file), &store_key).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                std::fs::read_to_string(&victim).unwrap(),
+                "untouched-victim-content",
+                "symlinked lock path must never modify or truncate target file"
+            );
+
+            // 3. Symlink at `.cache/opendyv` must be rejected.
+            let home_symlink_dir = dir.path().join("home-symlink-dir");
+            std::fs::create_dir_all(home_symlink_dir.join(".cache")).unwrap();
+            let target_dir = dir.path().join("elsewhere");
+            std::fs::create_dir_all(&target_dir).unwrap();
+            std::os::unix::fs::symlink(&target_dir, home_symlink_dir.join(".cache").join("opendyv")).unwrap();
+            let err_dir_link = open_refresh_lock_file_in_base(Some(&home_symlink_dir), &store_key).unwrap_err();
+            assert_eq!(err_dir_link.kind(), std::io::ErrorKind::PermissionDenied);
+
+            // 4. World-writable `.cache/opendyv` (0o777) must be rejected.
+            let home_world_writable = dir.path().join("home-world-writable");
+            let lock_dir_ww = home_world_writable.join(".cache").join("opendyv");
+            std::fs::create_dir_all(&lock_dir_ww).unwrap();
+            std::fs::set_permissions(&lock_dir_ww, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let err_ww = open_refresh_lock_file_in_base(Some(&home_world_writable), &store_key).unwrap_err();
+            assert_eq!(err_ww.kind(), std::io::ErrorKind::PermissionDenied);
+
+            // 5. Valid user-owned home directory creates private 0o700 dir and 0o600 lock file.
+            let home_ok = dir.path().join("home-ok");
+            std::fs::create_dir_all(&home_ok).unwrap();
+            let file = open_refresh_lock_file_in_base(Some(&home_ok), &store_key).unwrap();
+            let dir_mode =
+                std::fs::symlink_metadata(home_ok.join(".cache").join("opendyv")).unwrap().permissions().mode();
+            let file_mode = file.metadata().unwrap().permissions().mode();
+            assert_eq!(dir_mode & 0o077, 0);
+            assert_eq!(file_mode & 0o077, 0);
         }
     }
 }
