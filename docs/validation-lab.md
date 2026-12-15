@@ -118,10 +118,10 @@ events.
 ## Automated end-to-end scenarios
 
 Both `lab/smoke` commands and their `lab/container` equivalents run these
-checks. The runner supplies a synthetic token and checks for it in the
-output of `doctor` and `probe` and the session logs. It points `probe` and
-`run` at the mock with `--backend-url` and passes `--no-ice-servers` to
-`run` so WebRTC uses only host candidates.
+checks. The runner supplies a synthetic token and fails the test if the
+token appears in `doctor` or `probe` output or in the `run` logs. It points
+`probe` and `run` at the mock with `--backend-url` and passes
+`--no-ice-servers` to `run` so WebRTC uses only host candidates.
 
 1. **`opendyv doctor --json`** must report Linux, one primary 1280x720
    display and ready capture, input and authentication. The runner checks
