@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/OttoOps/opendyv/compare/v0.6.0...v0.7.0) - 2026-12-15
+
+### Added
+
+- *(auth)* detect JWT expiry and refresh tokens
+- *(platform)* add Wayland PipeWire capture
+
+### Fixed
+
+- *(platform)* make the X11 input check atomic
+- *(platform)* revalidate X11 output before input
+- *(transceiver,app)* keep disconnect diagnostics
+- *(app)* report Perfuncted deferred overflow
+- *(app)* skip unstarted overlay edits on cancel
+- *(auth)* harden refresh identity and locks
+- *(platform)* map PipeWire MemFd safely
+- *(platform)* bound X11 check by queue-time deadline
+- *(platform)* count all CRTC outputs, watch Xft.dpi
+- *(platform)* watch X11 topology during input check
+- *(platform)* check X11 CRTC right before input
+
+### Other
+
+- *(platform)* run X11 timeout test on real clock
+- *(platform)* cover stalled X11 check timeout
+
 ## [0.6.0](https://github.com/OttoOps/opendyv/compare/v0.5.0...v0.6.0) - 2026-12-15
 
 ### Added
