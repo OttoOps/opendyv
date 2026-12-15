@@ -13,7 +13,10 @@ adapters may still change. Linux is the development target: CI builds and
 tests it, and runs capture and input smoke tests on X11 and headless Wayland.
 Windows and macOS have native capture and input backends, but their CI jobs
 and release builds are paused during Linux bring-up
-([#15](https://github.com/OttoOps/opendyv/issues/15)).
+([#15](https://github.com/OttoOps/opendyv/issues/15)). These pages describe
+the `main` branch, which is ahead of the latest release; see
+[Getting started](getting-started.md#install-a-release) for what the release
+lacks.
 
 ## Architecture
 

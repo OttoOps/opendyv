@@ -249,13 +249,13 @@ interactive portal consent, PipeWire streaming, and GNOME/Mutter teardown on a
 live GNOME Wayland desktop:
 
 ```sh
-cargo run -- doctor
+cargo run -- doctor --json
 cargo run -p opendyv-lab --bin opendyv-lab-smoke -- probe-capture --max-width 1280 --fps 2 --frames 5 --pace-ms 150
 ```
 
 Checklist:
 
-1. `opendyv doctor` reports `display_server: wayland`, `display_coordinate_space: logical`,
+1. `opendyv doctor --json` reports `display_server: wayland`, `display_coordinate_space: logical`,
    accurate logical dimensions and HiDPI `scale_factor`, and the Portal/PipeWire capture note.
 2. `probe-capture` opens GNOME's screen-sharing portal dialog once (no per-frame prompts or
    screenshot flashes).

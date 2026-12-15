@@ -12,17 +12,20 @@ user share the same desktop session and `~/.codex/auth.json` trust boundary.
 
 ## Input consent on Wayland
 
-On Wayland, `opendyv` controls input through the XDG Desktop Portal
-`RemoteDesktop` interface, which asks you before granting control. If you deny
-or cancel that prompt, `opendyv` does not fall back to `ydotool`. See
-[Platform support](platforms.md#portal-and-eis).
+When `opendyv` uses the XDG Desktop Portal `RemoteDesktop` interface for
+Wayland input, the compositor asks you before granting control. If you deny or
+cancel that prompt, `opendyv` does not fall back to `ydotool`. A direct
+`$LIBEI_SOCKET` connection, `ydotool`, and Perfuncted show no such prompt. See
+[Platform support](platforms.md#wayland-input-backends).
 
 ## Dry-run guarantees
 
-Passing `--dry-run` to `opendyv run`, `opendyv gui`, or `opendyv exec` logs
-parsed commands without initializing live input backends or injecting pointer
-or keyboard events. Start with `--dry-run` whenever testing a new prompt,
-backend, or display configuration.
+Passing `--dry-run` to `opendyv run` or `opendyv exec` logs parsed commands
+without initializing live input backends or injecting pointer or keyboard
+events. Ink and annotation commands still update the local overlay, screen
+capture still runs, and confirmation requests are approved without a prompt
+because nothing is injected. Start with `--dry-run` whenever testing a new
+prompt, backend, or display configuration.
 
 ## Credential-bearing targets
 
@@ -35,9 +38,9 @@ carries the OAuth bearer token:
   accepted only for loopback hosts (`127.0.0.0/8`, `::1`, and `localhost`).
 - **Loopback isolation**: requests to loopback hosts bypass any configured HTTP
   proxy, and `localhost` is pinned to `127.0.0.1` and `::1`.
-- **Subprocess scrubbing**: external input helpers such as `pf` are launched
-  with `OPENDYV_ACCESS_TOKEN` and `OPENDYV_ACCOUNT_ID` removed from their
-  environment.
+- **Subprocess scrubbing**: `pf` (Perfuncted) is launched with
+  `OPENDYV_ACCESS_TOKEN` and `OPENDYV_ACCOUNT_ID` removed from its environment.
+  `ydotool` inherits `opendyv`'s environment unchanged.
 - **Bounded requests**: each backend request has a 15-second time budget, and
   a success body larger than 256 KiB after decoding is refused.
 
@@ -50,22 +53,28 @@ before anything is sent to it:
 - It must pass the same transport rules as any other credential-bearing
   target.
 - For a loopback backend, it must have the backend's origin.
-- For any other backend, it must use `https://`. With the default backend,
-  `https://chatgpt.com`, it may be `chatgpt.com`, a subdomain of `chatgpt.com`,
-  or a subdomain of `openai.com`, on port 443. With a custom backend, it must
-  have the backend's origin.
-- A URL that fails these checks stops the run. Pass `--signaling-url` to target
-  another host deliberately.
+- For any other backend, it must use `https://`. When the backend's origin is
+  `https://chatgpt.com` on port 443, whether by default or through
+  `--backend-url`, it may be `chatgpt.com`, a subdomain of `chatgpt.com`, or a
+  subdomain of `openai.com`, on port 443. Otherwise it must have the backend's
+  origin.
+- A URL that fails these checks stops the run, and nothing is sent to it.
+- `--signaling-url` and `OPENDYV_SIGNALING_URL` skip discovery and these
+  checks, so set them only to an endpoint you trust with your token.
 - When `--backend-url` is set, `opendyv` never falls back to the production
   signaling URL after a discovery failure.
 
 ## Output and error redaction
 
-- Response text printed or logged by `opendyv` (`probe` output, discovery and
-  session logs, session IDs, debug answer logs) replaces the access token and
-  the account ID with `<redacted>` while keeping parsed in-memory values
-  intact. Server-supplied text in diagnostics has terminal escape sequences
-  and control characters removed.
+- `probe` output, discovery logs, session IDs, debug answer logs, and the
+  session's status lines, error messages and confirmation prompts replace the
+  access token and the account ID with `<redacted>`, while parsed in-memory
+  values stay intact. In `probe` output, discovery logs, and those session
+  lines, server-supplied text also has terminal escape sequences and control
+  characters removed.
+- Other output, including `opendyv doctor` (which prints your account ID) and
+  logs at `RUST_LOG=debug`, carries no such promise. Read it before you share
+  it.
 - Signaling logs name only the endpoint's origin, and transport errors from
   backend and signaling requests carry no request URL.
 - An HTTP error body is displayed only when it is valid JSON of at most 64 KiB,

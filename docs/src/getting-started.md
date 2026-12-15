@@ -2,6 +2,12 @@
 
 ## Install a release
 
+This site documents the `main` branch. Release v0.7.0 predates engine
+discovery in `opendyv run` (`--backend-url`, `--no-discovery`), the Wayland
+portal/EIS input backend and the hardened `ydotool` backend, confirmation
+codes, and `--telemetry-report`. Until the next release, build from source to
+use them.
+
 Each [release](https://github.com/OttoOps/opendyv/releases) carries a Linux
 x86_64 archive, `opendyv-<version>-x86_64-unknown-linux-gnu.tar.gz`, a
 `SHA256SUMS` file, and a build provenance attestation for the archive. Windows
@@ -9,19 +15,20 @@ and macOS archives return when their builds come back after Linux bring-up
 ([#15](https://github.com/OttoOps/opendyv/issues/15)); until then, build from
 source on those platforms.
 
-Download the archive and `SHA256SUMS` from the release, then check both before
-you unpack:
+Download the archive and `SHA256SUMS` from the release into one directory, set
+`archive` to the archive's file name, and unpack it only if both checks pass:
 
 ```sh
-sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify opendyv-<version>-x86_64-unknown-linux-gnu.tar.gz --repo OttoOps/opendyv
-tar -xzf opendyv-<version>-x86_64-unknown-linux-gnu.tar.gz
+archive=opendyv-0.7.0-x86_64-unknown-linux-gnu.tar.gz
+sha256sum --check --ignore-missing SHA256SUMS &&
+  gh attestation verify "$archive" --repo OttoOps/opendyv &&
+  tar -xzf "$archive"
 ```
 
 The archive holds the `opendyv` binary, `README.md`, `LICENSE`, `NOTICE`, the
-[wire protocol](protocol.md) specification, the project's banner and icons, and its
-security policy, contribution guide and Code of Conduct. Put the binary
-anywhere on your `PATH`.
+[wire protocol](protocol.md) specification, the project's banner and icons,
+and its security policy, contribution guide and Code of Conduct. Put the
+binary anywhere on your `PATH`.
 
 ## Build from source
 
@@ -63,7 +70,7 @@ on Windows). The commands below call it `opendyv`; from a source checkout,
 ## First session
 
 Check what `opendyv` detects on this machine: OS, display server, monitors,
-audio devices, input backend, and sign-in. Its notes say what to fix when an
+the number of audio devices, input backend, and sign-in. Its notes say what to fix when an
 input backend is missing.
 
 ```sh
@@ -92,23 +99,23 @@ opendyv exec "move 640,360" --dry-run
 ```
 
 Run a live session in `--dry-run` mode, so you can watch the commands Skydive
-sends before you let it control input:
+sends before you let it control input. Your screen is still shared with the
+session:
 
 ```sh
 opendyv run "Describe what is on my screen" --dry-run
 ```
 
 During a session, type follow-up prompts on stdin. Enter `/clear` to clear the
-overlay annotations, or `/quit` (or `/exit`) to end the session. Drop
+overlay annotations, or `/quit` (or `/exit`) to end the session. When Skydive
+asks you to confirm an action outside `--dry-run`, reply `y` followed by the
+code in the prompt, or `n`; see [CLI and GUI](cli.md#opendyv-run-prompt). Drop
 `--dry-run` once the commands look right. On Wayland, the first session may
 show a screen-sharing prompt and a remote-control prompt; see
 [Platform support](platforms.md).
 
-To open the floating launcher instead:
-
-```sh
-opendyv gui
-```
+`opendyv gui` opens a preview of the floating launcher; it does not run
+sessions yet.
 
 To try all of this with no account and no network, run the
 [mock Skydive server](mock-server.md).

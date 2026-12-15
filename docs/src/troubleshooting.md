@@ -28,6 +28,7 @@ one of the backends in
 | --- | --- |
 | `RemoteDesktop Start denied or cancelled` | The remote-control prompt was denied or closed. Start the session again and allow it. |
 | `no EIS absolute pointer device advertises a region covering the selected display` | The compositor gave `opendyv` no absolute pointer over the primary display, so absolute moves cannot be placed safely. Check the compositor's output layout, then restart the session. |
+| `multiple EIS absolute pointer devices match ambiguously` | More than one EIS pointer matches the primary display, so `opendyv` cannot tell which one reaches it. Check the compositor's output layout, then restart the session. |
 | `EIS display/pointer layout changed after startup` | A monitor or pointer device changed during the session. Restart the session. |
 | `ydotoold 1.x datagram socket is not reachable` | Start `ydotoold`, or set `YDOTOOL_SOCKET` to its socket. |
 | `ydotool text only supports printable ASCII` | `ydotool` cannot type this text. Use the portal backend, which follows your keyboard layout. |
@@ -36,8 +37,10 @@ one of the backends in
 
 ## Backend 401, 403, and 429
 
-`opendyv probe` and `opendyv run` classify these responses from `tbo/primary`,
-`wham/usage`, and signaling, and print a redacted summary with a hint:
+`opendyv probe` calls `tbo/primary` and `wham/usage`. `opendyv run` calls
+`tbo/primary` for engine discovery, unless a signaling URL is set or you pass
+`--no-discovery`, and then the signaling endpoint. Both commands classify these
+responses and print a redacted summary with a hint:
 
 | Status | Meaning | What to do |
 | --- | --- | --- |
@@ -52,7 +55,7 @@ falling back to another endpoint.
 
 | Error contains | What to do |
 | --- | --- |
-| `tbo/primary returned a rejected signaling URL` | The returned URL failed the [origin rules](security.md#engine-discovery). To use it anyway, pass it as `--signaling-url`. |
+| `tbo/primary returned a rejected signaling URL` | The backend returned a signaling URL outside the [allowed origins](security.md#engine-discovery), so `opendyv` sent nothing to it. Check the backend you pointed at. Pass `--signaling-url` only for an endpoint you have verified and trust with your token. |
 | `refusing to fall back to the default production signaling URL while --backend-url is set` | Your custom backend returned no signaling URL. Pass `--signaling-url`. |
 | `tbo/primary discovery failed at` | A 401, 403, or 429 always stops the run, and with `--backend-url` set any failure does. Fix the cause, or pass `--signaling-url`. |
 
@@ -69,7 +72,8 @@ again.
 ## Reporting a bug
 
 Open an [issue](https://github.com/OttoOps/opendyv/issues) with the
-`opendyv doctor` output and the commit or release you ran. Remove tokens,
-`~/.codex/auth.json` contents, screenshots with private data, and
-machine-specific paths first. Report security problems privately through the
+`opendyv doctor` output and the commit or release you ran. Remove tokens, your
+account ID (the `Auth` line of `doctor`, or `auth.account_id` with `--json`),
+`~/.codex/auth.json` contents, screenshots with private data, other personal
+data, and machine-specific paths first. Report security problems privately through the
 [security policy](https://github.com/OttoOps/opendyv/blob/main/.github/SECURITY.md).

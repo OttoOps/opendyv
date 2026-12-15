@@ -5,9 +5,10 @@
 
 opendyv is a native Rust client for OpenAI Skydive on Linux (Wayland and X11),
 Windows and macOS. It streams your screen to a Skydive session as H.264 over
-WebRTC, receives the session's desktop and ink commands over its DataChannel,
-and carries them out with real pointer and keyboard input. With `--dry-run` it
-logs each command instead.
+WebRTC and receives the session's commands over its DataChannel. Desktop
+commands become real pointer and keyboard input, and ink commands draw on a
+local overlay. With `--dry-run` it logs pointer and keyboard commands instead
+of injecting them.
 
 The Skydive wire protocol was reverse-engineered from the macOS-only
 `Skydive.app` (`com.openai.sky.dive`) with [REA](https://github.com/morluto/rea),
@@ -24,8 +25,9 @@ Documentation: https://ottoops.com/opendyv/
 ## Install
 
 Each [release](https://github.com/OttoOps/opendyv/releases) has a Linux x86_64
-archive, a `SHA256SUMS` file and a build attestation. To build from source
-instead, use stable Rust 1.95 or later:
+archive, a `SHA256SUMS` file and a build attestation. The documentation follows
+`main`, which is ahead of the latest release. To build from source, use stable
+Rust 1.95 or later:
 
 ```bash
 cargo build --release              # writes target/release/opendyv
@@ -46,7 +48,7 @@ session.
 | `opendyv probe` | [Checks](https://ottoops.com/opendyv/cli.html#opendyv-probe) your Skydive engine, plan and rate limits. |
 | `opendyv run [PROMPT]` | [Runs a live session](https://ottoops.com/opendyv/cli.html#opendyv-run-prompt). Start with `--dry-run`. |
 | `opendyv exec <COMMAND>` | [Runs one Skydive command](https://ottoops.com/opendyv/cli.html#opendyv-exec-command) locally, to test input. |
-| `opendyv gui` | Opens the [floating launcher](https://ottoops.com/opendyv/cli.html#opendyv-gui). |
+| `opendyv gui` | Opens a preview of the [floating launcher](https://ottoops.com/opendyv/cli.html#opendyv-gui); it does not run sessions yet. |
 
 How capture and input work on each platform is in
 [Platform support](https://ottoops.com/opendyv/platforms.html). When something

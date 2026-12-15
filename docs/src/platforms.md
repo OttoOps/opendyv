@@ -6,7 +6,8 @@ encoding (OpenH264 constrained baseline Level 3.1 matching
 Linux, Windows, and macOS.
 
 Run `opendyv doctor` on your machine to see the detected display server,
-coordinate space, input backend, monitors, and actionable platform notes.
+input backend, monitors, and actionable platform notes. `opendyv doctor --json`
+adds the display coordinate space.
 
 ## Linux (Wayland and X11)
 
@@ -54,19 +55,25 @@ prompt while it checks:
 #### Portal and EIS
 
 This is the primary Wayland path and needs no special privileges. When
-`opendyv` sets up input for a session, or for an `opendyv exec` command, the
-compositor asks you to allow remote control of the desktop. If you deny or cancel that prompt, input fails for the session;
-`opendyv` never falls back to `ydotool` to get around your answer. It uses
-`ydotool` instead only when the portal is too old to offer `ConnectToEIS` and a
-`ydotoold` socket is reachable.
+`$LIBEI_SOCKET` is reachable, `opendyv` connects to it directly and shows no
+prompt. Otherwise, when it sets up input for a session or an `opendyv exec`
+command, it opens a `RemoteDesktop` portal session, and the compositor asks
+you to allow remote control of the desktop. If you deny or cancel that prompt,
+input fails; `opendyv` never falls back to `ydotool` to get around your
+answer. It switches to `ydotool` at that point only when the portal turns out
+to be unusable (the session bus cannot be reached, or the portal is missing,
+too old, or does not support the request) and a `ydotoold` socket is
+reachable.
 
-With EIS, `opendyv` types through the keymap the compositor's EIS server
-provides, so text follows your keyboard layout; it uses a US QWERTY map only
-when the server provides none. Absolute pointer moves need exactly one EIS
-absolute pointer whose advertised region covers the selected display, and fail
-with an error otherwise. When the pointer or display layout changes during a
-session, absolute moves fail until you restart the session, which maps the
-outputs again.
+With EIS, text goes through the server's text interface when it offers one.
+Otherwise `opendyv` types through the keymap the server provides, so text
+follows your keyboard layout, and uses a US QWERTY map only when the server
+provides none. Absolute pointer moves need one EIS absolute pointer whose
+advertised region matches the selected display exactly, or, when none matches
+exactly, one whose region covers it; when no device qualifies, or more than
+one does, they fail with an error. When the pointer or display layout changes
+during a session, absolute moves fail until you restart the session, which
+maps the outputs again.
 
 #### `ydotool`
 

@@ -7,13 +7,15 @@ session, and GUI subcommands.
 
 ### `opendyv doctor`
 
-Inspects your OS, architecture, detected display server (`Wayland`, `X11`,
-`Windows`, `MacOS`, or `Headless`), display coordinate space, input backend,
-connected monitors, audio devices, and authentication status, and prints notes
-on what each detected backend needs. On Wayland with no usable input backend,
-the notes say how to enable one; see [Platform support](platforms.md).
+Prints your OS and architecture, the detected display server (`Wayland`,
+`X11`, `Windows`, `MacOS`, or `Headless`), the input backend, each display's
+geometry and scale, the number of audio devices, your sign-in status with its
+account ID, and notes on what each detected backend needs. On Wayland with no
+usable input backend, the notes say how to enable one; see
+[Platform support](platforms.md).
 
-- `--json`: emit structured JSON output. The input backend is one of `enigo`,
+- `--json`: emit structured JSON output, which adds the display coordinate
+  space and the audio device details. The input backend is one of `enigo`,
   `linux_wayland_portal`, `linux_ydotool`, `linux_perfuncted`, `unavailable`,
   or `dry_run`.
 
@@ -53,23 +55,29 @@ DataChannel.
 
 - `PROMPT`: optional initial prompt sent as soon as `session.created` arrives.
 - `--signaling-url <URL>` (env: `OPENDYV_SIGNALING_URL`): connect to this
-  WebRTC SDP signaling endpoint and skip engine discovery.
+  WebRTC SDP signaling endpoint and skip engine discovery. It takes precedence
+  over `--backend-url` and `--no-discovery`, and the discovery origin checks do
+  not apply to it, so set it only to an endpoint you trust with your token.
 - `--backend-url <URL>` (env: `OPENDYV_BACKEND_URL`): backend base URL for
   engine discovery (defaults to `https://chatgpt.com/backend-api`). Plain
   `http://` is accepted only for loopback hosts.
-- `--no-discovery`: skip engine discovery and connect to the default signaling
-  URL, `https://chatgpt.com/realtime/sd`.
+- `--no-discovery`: skip engine discovery. Without a signaling URL, connect to
+  the default, `https://chatgpt.com/realtime/sd`.
 - `--model <MODEL>`: model override. Takes precedence over the default model
   from engine discovery.
 - `--reasoning <LEVEL>`: reasoning effort (`none`, `xlow`, `low`, `medium`,
   `high`, `xhigh`, `2xhigh`, `3xhigh`, or `max`; default `medium`). Any other
-  value means `medium`.
+  value is rejected.
 - `--fps <N>`: target capture frames per second (default `4`).
 - `--max-width <PX>`: maximum encoded screen width in pixels (default `1280`).
+  `0` removes this cap, values below `16` count as `16`, and the H.264 level
+  and encoder limits apply either way.
 - `--dry-run`: log incoming commands without executing real pointer or keyboard
   actions.
-- `--no-video`: disable screen capture and video streaming (signaling and
-  DataChannel only).
+- `--no-video`: disable screen capture, so no frames are sent. The session
+  still negotiates its audio and video tracks.
+- `--telemetry-report`: send batched startup and command timing as
+  `telemetry.report` events over the DataChannel. Off by default.
 - `--ice-server <URL>`: repeatable `stun:host[:port]` URL replacing the default
   `stun:stun.l.google.com:19302`. TURN URLs are rejected because `opendyv` does
   not pass TURN credentials.
@@ -78,19 +86,30 @@ DataChannel.
 
 Interactive stdin while a session is active:
 
-- Any other line is sent to Skydive as a prompt.
 - `/clear`: clear active overlay annotations.
 - `/quit` or `/exit`: end the session cleanly.
+- Any other non-blank line is sent to Skydive as a prompt.
 
-When Skydive cancels a command batch, `opendyv` stops the command that is
-running, skips the commands it has not started and reports them as cancelled,
-and releases any keys or buttons it holds.
+When Skydive asks you to confirm an action, `opendyv` prints
+`[confirm #<code>] "<prompt>" -> reply [y <code> / n]`, with a new random code
+each time. Type `y` and that code to approve, or `n` to deny. Lines typed
+before the prompt appeared are discarded, so they cannot approve it. When stdin
+is not a terminal, or has closed, confirmations are denied. With `--dry-run`
+they are approved without a prompt, because no input is injected.
+
+When Skydive cancels a command batch, `opendyv` interrupts the running command
+where it can (long typing and scrolling run in small chunks), skips the queued
+pointer and keyboard commands and reports them as cancelled, still runs `stop`
+and `hangup`, and tries to release the keys and buttons it holds. A failed
+release is logged.
+
+A server error ends the session, and `opendyv run` exits non-zero.
 
 #### Engine discovery
 
-Unless you pass `--signaling-url` or `--no-discovery`, `opendyv run` first asks
-`<backend-url>/tbo/primary` which signaling endpoint and default model your
-account uses:
+Unless a signaling URL is set (`--signaling-url` or `OPENDYV_SIGNALING_URL`) or
+you pass `--no-discovery`, `opendyv run` first asks `<backend-url>/tbo/primary`
+which signaling endpoint and default model your account uses:
 
 - **Success**: `opendyv` connects to the returned primary URL and, when
   `--model` is unset, uses the returned default model. The returned URL must
@@ -110,11 +129,14 @@ decoded success body.
 
 ### `opendyv gui`
 
-Launches the cross-platform floating `egui` launcher and overlay UI.
+Opens a preview of the cross-platform floating `egui` launcher. It does not
+connect to Skydive yet: a submitted prompt only goes to the window's own log,
+together with the signaling URL and dry-run setting when a signaling URL is
+set. Use `opendyv run` for live and dry-run sessions.
 
-- `--signaling-url <URL>` (env: `OPENDYV_SIGNALING_URL`): override the signaling
-  URL.
-- `--dry-run`: start sessions in dry-run mode.
+- `--signaling-url <URL>` (env: `OPENDYV_SIGNALING_URL`): signaling URL shown
+  in the log.
+- `--dry-run`: dry-run setting shown in the log.
 
 ### `opendyv exec <COMMAND>`
 

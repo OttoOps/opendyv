@@ -13,14 +13,17 @@ Codex CLI.
    `~/.codex/auth.json`. `opendyv` inspects the JWT expiry claim and triggers a
    locked refresh through `codex app-server` when the token is expired or near
    expiry.
-3. **Codex app-server JSON-RPC**: spawns `codex app-server` (found via
-   `CODEX_CLI_PATH`, a bundled helper, or `PATH`) and queries `account/read` and
-   `getAuthStatus`.
+3. **Codex app-server JSON-RPC**: spawns `codex app-server` and queries
+   `account/read`, then `getAuthStatus` when that gives no usable token. The
+   `codex` binary is the first that exists of: `CODEX_CLI_PATH`, `codex` on
+   `PATH`, `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`,
+   `/usr/local/bin`, and on macOS the copies bundled in `ChatGPT.app` and
+   `Codex.app`.
 
 ### Legacy environment variables
 
-If `MYDIVE_ACCESS_TOKEN` or `MYDIVE_ACCOUNT_ID` is set while
-`OPENDYV_ACCESS_TOKEN` is unset, `opendyv` refuses to fall back to Codex
+If `MYDIVE_ACCESS_TOKEN` or `MYDIVE_ACCOUNT_ID` is set, even to an empty
+value, while `OPENDYV_ACCESS_TOKEN` is unset or blank, `opendyv` refuses to fall back to Codex
 credentials and prints an error telling you to rename or unset the legacy
 variables. `OPENDYV_ACCOUNT_ID` is only used together with a nonblank
 `OPENDYV_ACCESS_TOKEN`.

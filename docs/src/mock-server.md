@@ -7,10 +7,11 @@ signaling endpoints on `127.0.0.1`, letting you exercise `opendyv probe` and
 ## Full loopback WebRTC peer
 
 Start the mock server with `--peer` to attach a real loopback WebRTC peer
-behind the signaling endpoint:
+behind the signaling endpoint. The examples on this page bind it to port 9000;
+without `--port` it picks a free port and prints it:
 
 ```sh
-cargo run -p opendyv-lab --bin opendyv-mock -- --peer
+cargo run -p opendyv-lab --bin opendyv-mock -- --peer --port 9000
 ```
 
 With `--peer`, the mock peer:
@@ -27,7 +28,7 @@ Point `opendyv run` at the signaling URL:
 
 ```sh
 OPENDYV_ACCESS_TOKEN=synthetic cargo run -- run \
-  --signaling-url <URL> \
+  --signaling-url http://127.0.0.1:9000/realtime/sd \
   --no-ice-servers \
   --dry-run
 ```
@@ -35,11 +36,13 @@ OPENDYV_ACCESS_TOKEN=synthetic cargo run -- run \
 Or let `opendyv run` find the signaling URL through
 [engine discovery](cli.md#engine-discovery): the mock's default `tbo/primary`
 response points at its own signaling endpoint, with the model
-`synthetic-model`.
+`synthetic-model`. A signaling URL in your environment would skip discovery,
+so this example clears it, along with any account ID:
 
 ```sh
-OPENDYV_ACCESS_TOKEN=synthetic cargo run -- run \
-  --backend-url http://127.0.0.1:<PORT>/backend-api \
+env -u OPENDYV_SIGNALING_URL -u OPENDYV_ACCOUNT_ID OPENDYV_ACCESS_TOKEN=synthetic \
+  cargo run -- run \
+  --backend-url http://127.0.0.1:9000/backend-api \
   --no-ice-servers \
   --dry-run
 ```
@@ -48,7 +51,7 @@ You can also point `opendyv probe` at the mock's backend base URL:
 
 ```sh
 OPENDYV_ACCESS_TOKEN=synthetic cargo run -- probe \
-  --backend-url http://127.0.0.1:<PORT>/backend-api
+  --backend-url http://127.0.0.1:9000/backend-api
 ```
 
 ## Signaling-only mode
