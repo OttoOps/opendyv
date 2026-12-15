@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/OttoOps/opendyv/compare/v0.8.0...v0.9.0) - 2026-12-15
+
+### Added
+
+- *(platform,app)* add Linux probes to doctor
+
+### Fixed
+
+- *(platform)* use pidfd for ydotool probe cleanup
+- *(platform,app)* gate PGID kill and /dev/snd
+- *(platform,app)* address Round 2 review findings
+- *(platform,app)* harden doctor probes and checks
+
 ## [0.8.0](https://github.com/OttoOps/opendyv/compare/v0.7.0...v0.8.0) - 2026-12-15
 
 ### Added
