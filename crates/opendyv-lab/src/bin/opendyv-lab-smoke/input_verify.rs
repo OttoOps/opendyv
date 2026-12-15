@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::ffi::OsStrExt;
@@ -1790,24 +1790,32 @@ fn read_ydotool_calls(path: &Path, expected_socket: &str) -> Result<Vec<Vec<Stri
         .collect()
 }
 
+fn is_executable_by_current_process(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a NUL-terminated path passed to `faccessat(AT_FDCWD, ..., X_OK, AT_EACCESS)`.
+    unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+}
+
 fn resolve_python3_path(path_env: &OsStr) -> Result<PathBuf> {
     let cwd = std::env::current_dir().context("cannot determine current directory for python3 lookup")?;
     for dir in std::env::split_paths(path_env) {
         let candidate = if dir.as_os_str().is_empty() { cwd.join("python3") } else { dir.join("python3") };
         let abs = if candidate.is_absolute() { candidate } else { cwd.join(candidate) };
-        if let Ok(meta) = fs::metadata(&abs)
-            && meta.is_file()
-            && (meta.permissions().mode() & 0o111 != 0)
-        {
+        if is_executable_by_current_process(&abs) {
             return Ok(abs);
         }
     }
     for fallback in ["/usr/bin/python3", "/bin/python3"] {
         let path = PathBuf::from(fallback);
-        if let Ok(meta) = fs::metadata(&path)
-            && meta.is_file()
-            && (meta.permissions().mode() & 0o111 != 0)
-        {
+        if is_executable_by_current_process(&path) {
             return Ok(path);
         }
     }
@@ -2365,5 +2373,32 @@ mod tests {
                 ],
             ]
         );
+    }
+
+    #[test]
+    fn resolve_python3_skips_candidates_not_executable_by_current_process() {
+        let dir = crate::TestDir::new();
+        let bad_dir = dir.join("bad-bin");
+        let good_dir = dir.join("good-bin");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::create_dir_all(&good_dir).unwrap();
+
+        let bad_py = bad_dir.join("python3");
+        fs::write(&bad_py, "#!/bin/sh\nexit 0\n").unwrap();
+        // Mode 0o010 sets an execute bit (`mode & 0o111 != 0`) while denying execute to the owner.
+        fs::set_permissions(&bad_py, fs::Permissions::from_mode(0o010)).unwrap();
+
+        let good_py = good_dir.join("python3");
+        fs::write(&good_py, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&good_py, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let joined = std::env::join_paths([&bad_dir, &good_dir]).unwrap();
+        let resolved = resolve_python3_path(joined.as_os_str()).unwrap();
+        // Running as root bypasses owner execute bits; only assert skip for non-root UIDs.
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(resolved, good_py);
+        } else {
+            assert!(resolved == bad_py || resolved == good_py);
+        }
     }
 }
