@@ -41,19 +41,30 @@ authorization.
 **Co-authors.** Each human co-author must add their own signoff as well as any
 `Co-authored-by` credit.
 
-**Fixing a missing signoff.** If your latest commit lacks your signoff and you
-can make the certification:
+**Fixing a missing signoff.** Start with a clean working tree and coordinate
+before rewriting a shared branch. Sign only your own commits that you can
+certify. Keep the original authors and their signoffs. Never rewrite published
+`main` history.
+
+Save the original tip with `git branch before-signoff`. If only the latest
+commit needs your signoff, amend it directly. This preserves both parents of
+a merge commit.
 
 ```sh
 git commit --amend --no-edit --signoff
-git push --force-with-lease
 ```
 
-For several unsigned commits, use an interactive rebase to edit and sign only
-the commits you can certify, then push with `--force-with-lease`. Coordinate
-before rewriting a shared contribution branch. Keep the original authors and
-their signoffs, and never sign for someone else. Published `main` history is
-not rewritten.
+For older commits, run `git rebase -i --rebase-merges <base>`, replacing
+`<base>` with the commit where your branch diverged. Mark ordinary commits
+that need your signoff with `edit`. For a merge that needs your signoff, add
+a `break` line immediately after its `merge` line. At each stop, amend as
+above and run `git rebase --continue`.
+
+Git recreates merges during the rebase, so you may need to reapply conflict
+resolutions or edits you made in a merge. Review the history with
+`git log --graph` and run `git diff --exit-code before-signoff HEAD`. Push
+with `git push --force-with-lease` only after you confirm the merges are intact
+and the diff is empty.
 
 **Before merge.** The DCO check must pass alongside CI. Each commit you
 author needs a `Signed-off-by` trailer that matches your author email, including

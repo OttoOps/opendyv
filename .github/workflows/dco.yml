@@ -8,19 +8,36 @@ permissions:
   contents: read
 
 jobs:
-  dco:
-    name: DCO
+  tests:
+    name: DCO regression tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - run: bash .github/scripts/test-dco.sh
+
+  dco:
+    name: DCO
+    needs: tests
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require passing regression tests
+        run: test "${{ needs.tests.result }}" = success
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
           fetch-depth: 0
-      - name: Test signoff and exemption rules
-        run: bash .github/scripts/test-dco.sh
+      - name: Load the base checker or the reviewed blob that introduces it
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          checker=$(git ls-tree --format='%(objectname)' "$BASE" -- .github/scripts/check-dco.sh)
+          git cat-file blob "${checker:-7122af5ba6ea2fff073683e85d201c936e64c7a3}" > "$RUNNER_TEMP/check-dco.sh"
       - name: Every human-authored commit is signed off by its author
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
           GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/check-dco.sh
+        run: bash "$RUNNER_TEMP/check-dco.sh"
