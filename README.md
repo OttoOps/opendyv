@@ -1,6 +1,4 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
-# opendyv
+# ![opendyv](assets/banner.jpg)
 
 [![CI](https://github.com/OttoOps/opendyv/actions/workflows/ci.yml/badge.svg)](https://github.com/OttoOps/opendyv/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)

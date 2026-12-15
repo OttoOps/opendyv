@@ -12,6 +12,8 @@ on:
       - README.md
       - LICENSE
       - NOTICE
+      - assets/banner.jpg
+      - assets/icon.png
       - assets/icon.svg
       - docs/protocol.md
       - .github/CONTRIBUTING.md
@@ -141,7 +143,7 @@ jobs:
           mkdir -p "dist/$ARCHIVE"/{docs,assets,.github}
           cp "$BIN" README.md LICENSE NOTICE "dist/$ARCHIVE/"
           cp docs/protocol.md "dist/$ARCHIVE/docs/"
-          cp assets/icon.svg "dist/$ARCHIVE/assets/"
+          cp assets/banner.jpg assets/icon.png assets/icon.svg "dist/$ARCHIVE/assets/"
           cp .github/{CONTRIBUTING,SECURITY,CODE_OF_CONDUCT}.md "dist/$ARCHIVE/.github/"
           cd dist
           case "$TARGET" in

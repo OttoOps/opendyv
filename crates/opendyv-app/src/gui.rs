@@ -6,6 +6,7 @@ use eframe::egui;
 use opendyv_platform::{OverlayDrawable, OverlayState, collect_diagnostics};
 
 struct OpenDyvGui {
+    icon: egui::TextureHandle,
     prompt: String,
     status: String,
     signaling_url: Option<String>,
@@ -15,11 +16,12 @@ struct OpenDyvGui {
 }
 
 impl OpenDyvGui {
-    fn new(signaling_url: Option<String>, dry_run: bool) -> Self {
+    fn new(icon: egui::TextureHandle, signaling_url: Option<String>, dry_run: bool) -> Self {
         let diag = collect_diagnostics();
         let status =
             format!("Ready • {}/{} • {:?} • {:?}", diag.os, diag.arch, diag.display_server, diag.input_backend);
         Self {
+            icon,
             prompt: String::new(),
             status,
             signaling_url,
@@ -49,6 +51,7 @@ impl eframe::App for OpenDyvGui {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.image((self.icon.id(), egui::Vec2::splat(24.0)));
                     ui.heading(egui::RichText::new("opendyv").color(egui::Color32::from_rgb(125, 211, 252)).strong());
                     ui.label(egui::RichText::new(&self.status).small().color(egui::Color32::LIGHT_GRAY));
                 });
@@ -99,14 +102,25 @@ impl eframe::App for OpenDyvGui {
 }
 
 pub fn launch_gui(signaling_url: Option<String>, dry_run: bool) -> Result<()> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png"))?;
+    let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
             .with_inner_size([560.0, 260.0])
             .with_transparent(true)
             .with_always_on_top()
-            .with_title("opendyv — Skydive Launcher"),
+            .with_title("opendyv - Skydive Launcher"),
         ..Default::default()
     };
-    eframe::run_native("opendyv", options, Box::new(move |_cc| Ok(Box::new(OpenDyvGui::new(signaling_url, dry_run)))))
-        .map_err(|e| anyhow::anyhow!("failed to start GUI: {e}"))
+    eframe::run_native(
+        "opendyv",
+        options,
+        Box::new(move |cc| {
+            let filtering = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+            let texture = cc.egui_ctx.load_texture("opendyv", image, filtering);
+            Ok(Box::new(OpenDyvGui::new(texture, signaling_url, dry_run)))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("failed to start GUI: {e}"))
 }

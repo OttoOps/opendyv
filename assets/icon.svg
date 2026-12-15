@@ -1,4 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#4f46e5"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">M</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>opendyv</title>
+  <defs>
+    <linearGradient id="sky" x1="0.22" y1="0" x2="0.68" y2="1">
+      <stop stop-color="#25ccf6"/>
+      <stop offset=".51" stop-color="#1478fa"/>
+      <stop offset="1" stop-color="#4043e5"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".45"/>
+      <stop offset=".6" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#1312a5" stop-opacity=".3"/>
+    </linearGradient>
+    <linearGradient id="cloud" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".55" stop-color="#fff"/>
+      <stop offset="1" stop-color="#b4ebff"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="31" fill="url(#sky)"/>
+  <rect x="1" y="1" width="126" height="126" rx="30" fill="none" stroke="url(#rim)" stroke-width="2"/>
+  <path d="M48 89h-5a22 22 0 0 1-5-43.4 27.5 27.5 0 0 1 53.5 4.6A19.5 19.5 0 0 1 103 81"
+        fill="none" stroke="url(#cloud)" stroke-width="12" stroke-linecap="round"/>
+  <path d="M52.5 64.5Q50.5 58.5 56.5 60.5L87.5 71.5Q92.5 73.5 87.5 75.5L79 79 93 93Q95 95 93 97L89 101Q87 103 85 101L71 87 67.5 95.5Q65.5 100.5 63.5 95.5Z" fill="#fff"/>
 </svg>
