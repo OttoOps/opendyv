@@ -60,12 +60,30 @@ pub struct SkydiveSession {
 impl SkydiveSession {
     /// Connects to Skydive's WebRTC transceiver, exchanges SDP offer/answer, waits for the
     /// pre-negotiated DataChannel (id=0), and confirms `session.created`.
-    pub async fn connect(creds: &Credentials, config: SessionConfig) -> Result<Self, TransceiverError> {
+    pub async fn connect(creds: &Credentials, mut config: SessionConfig) -> Result<Self, TransceiverError> {
         let mut peer_cfg = config.peer.clone();
         peer_cfg.enable_audio = config.enable_audio;
 
-        let signaling = SignalingClient::new(config.signaling_url.as_deref(), config.preview_header)?;
+        let signaling = SignalingClient::new(config.signaling_url.as_deref(), config.preview_header.take())?;
         let mut peer = TransceiverPeer::create(peer_cfg.clone()).await?;
+        match Self::handshake(creds, config, &peer_cfg, &signaling, &mut peer).await {
+            Ok((session_id, startup_timing, events, transport_closed)) => {
+                Ok(Self { session_id, startup_timing, peer, events, transport_closed })
+            }
+            Err(err) => {
+                let _ = peer.close().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn handshake(
+        creds: &Credentials,
+        config: SessionConfig,
+        peer_cfg: &PeerConfig,
+        signaling: &SignalingClient,
+        peer: &mut TransceiverPeer,
+    ) -> Result<(String, StartupTiming, mpsc::Receiver<ServerEvent>, watch::Receiver<bool>), TransceiverError> {
         let mut events = peer.take_event_receiver().ok_or(TransceiverError::DataChannelClosed)?;
         let transport_closed = peer.closed_watcher();
 
@@ -115,13 +133,10 @@ impl SkydiveSession {
                     )));
                 }
             }
-            Err(TransceiverError::DataChannelClosed)
-        });
-        let created_ev = tokio::select! {
-            biased;
-            _ = peer.wait_for_disconnect() => return Err(TransceiverError::DataChannelClosed),
-            result = created_ev => result.map_err(|_| TransceiverError::Timeout("Skydive session.created"))??,
-        };
+            Err(peer.closed_error())
+        })
+        .await
+        .map_err(|_| TransceiverError::Timeout("Skydive session.created"))??;
 
         let _ = created_ev;
         let dc_to_created_ms = channel_opened.elapsed().as_millis() as u64;
@@ -132,16 +147,23 @@ impl SkydiveSession {
             dc_to_created_ms
         );
 
-        Ok(Self {
-            session_id: expected_id,
-            startup_timing: StartupTiming {
+        Ok((
+            expected_id,
+            StartupTiming {
                 offer_to_data_channel_open_ms: offer_to_dc_ms,
                 data_channel_open_to_session_created_ms: dc_to_created_ms,
             },
-            peer,
             events,
             transport_closed,
-        })
+        ))
+    }
+
+    pub fn connection_state(&self) -> webrtc::peer_connection::RTCPeerConnectionState {
+        self.peer.connection_state()
+    }
+
+    pub fn ice_connection_state(&self) -> webrtc::peer_connection::RTCIceConnectionState {
+        self.peer.ice_connection_state()
     }
 
     /// Returns a watcher that flips to `true` once the WebRTC DataChannel or peer connection

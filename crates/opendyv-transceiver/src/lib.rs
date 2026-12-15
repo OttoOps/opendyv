@@ -24,6 +24,8 @@ pub enum TransceiverError {
     Timeout(&'static str),
     #[error("data channel is closed")]
     DataChannelClosed,
+    #[error("WebRTC connection failed: {0}")]
+    ConnectionFailed(String),
     #[error("session.created ID ({received}) did not match WebRTC answer ({expected})")]
     SessionIdMismatch { expected: String, received: String },
 }

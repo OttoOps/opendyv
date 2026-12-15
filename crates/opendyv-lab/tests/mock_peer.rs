@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use opendyv_auth::{AuthSource, Credentials};
 use opendyv_lab::mock::{
-    DEFAULT_SESSION_ID, Endpoint, Fault, MockConfig, MockPeer, MockServer, PeerAction, RequestOutcome, SIGNALING_PATH,
-    SdpAnswerer,
+    AnswerFuture, DEFAULT_SESSION_ID, Endpoint, Fault, MockConfig, MockPeer, MockServer, PeerAction, RequestOutcome,
+    SIGNALING_PATH, SdpAnswerer,
 };
 use opendyv_protocol::{
     ClientEvent, CloseReason, CommandBody, CommandExecutionResult, CommandUpdate, CommandUpdateOp, OfferRequest,
@@ -13,7 +13,7 @@ use opendyv_protocol::{
 };
 use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession, TransceiverError, TransceiverPeer};
 use serde_json::json;
-use webrtc::peer_connection::RTCPeerConnectionState;
+use webrtc::peer_connection::{RTCIceConnectionState, RTCPeerConnectionState};
 
 const TOKEN: &str = "synthetic-test-token";
 const WAIT: Duration = Duration::from_secs(10);
@@ -483,4 +483,272 @@ async fn an_empty_sdp_fault_skips_the_peer() {
     assert!(matches!(err, TransceiverError::InvalidAnswer(_)), "{err:?}");
     assert_eq!(lab.peer.observation().answered, 0);
     lab.shutdown().await;
+}
+
+struct ShutdownAfterAnswer(MockPeer);
+
+impl SdpAnswerer for ShutdownAfterAnswer {
+    fn answer<'a>(&'a self, offer: &'a OfferRequest, session_id: &'a str) -> AnswerFuture<'a> {
+        let peer = self.0.clone();
+        let offer = offer.clone();
+        let session_id = session_id.to_string();
+        Box::pin(async move {
+            let sdp = peer.answer(&offer, &session_id).await?;
+            peer.shutdown().await;
+            Ok(sdp)
+        })
+    }
+}
+
+fn fast_ice_failure_peer_config() -> PeerConfig {
+    PeerConfig {
+        ice_servers: vec![],
+        loopback_only: true,
+        ice_disconnected_timeout: Some(Duration::from_millis(150)),
+        ice_failed_timeout: Some(Duration::from_millis(150)),
+        ice_keepalive_interval: Some(Duration::from_millis(50)),
+        ..PeerConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn wait_for_data_channel_open_handles_already_open_and_already_closed() {
+    let peer = MockPeer::new();
+    let mut client =
+        TransceiverPeer::create(PeerConfig { loopback_only: true, ..PeerConfig::default() }).await.unwrap();
+    let mut events = client.take_event_receiver().unwrap();
+    let sdp = client.create_offer_sdp(WAIT).await.unwrap();
+    let offer = OfferRequest { session: SkydiveAppBootstrap::default(), transport: OfferTransport::offer(sdp) };
+    let answer = peer.answer(&offer, DEFAULT_SESSION_ID).await.unwrap();
+    client.apply_answer_sdp(answer).await.unwrap();
+
+    // Wait until the DataChannel is already open and has delivered session.created BEFORE calling
+    // wait_for_data_channel_open(), exercising the immediate-open path.
+    let first = tokio::time::timeout(WAIT, events.recv())
+        .await
+        .expect("timed out waiting for session.created")
+        .expect("event stream ended before session.created");
+    assert!(matches!(first, ServerEvent::SessionCreated { .. }), "{first:?}");
+    peer.wait_until(WAIT, |o| o.channel_opened).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), client.wait_for_data_channel_open(Duration::ZERO))
+        .await
+        .expect("wait_for_data_channel_open hung when channel was already open")
+        .unwrap();
+
+    // Closing transitions lifecycle state to closed, ends the event stream, and makes subsequent
+    // wait_for_data_channel_open calls fail immediately without waiting for the timeout.
+    client.close().await.unwrap();
+    assert_eq!(client.connection_state(), RTCPeerConnectionState::Closed);
+    assert_eq!(client.ice_connection_state(), RTCIceConnectionState::Closed);
+    let ended = tokio::time::timeout(Duration::from_secs(1), events.recv()).await;
+    assert!(matches!(ended, Ok(None)), "event stream did not end after client.close(): {ended:?}");
+    let open_err =
+        tokio::time::timeout(Duration::from_secs(1), client.wait_for_data_channel_open(Duration::from_secs(15)))
+            .await
+            .expect("wait_for_data_channel_open hung after close")
+            .unwrap_err();
+    assert!(matches!(open_err, TransceiverError::DataChannelClosed), "{open_err:?}");
+    peer.wait_until(WAIT, |o| o.channel_closed).await.unwrap();
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_shutdown_ends_the_event_stream() {
+    let lab = Lab::start(MockPeer::new()).await;
+    let mut session = lab.connect().await.unwrap();
+
+    lab.peer.shutdown().await;
+
+    let ended = tokio::time::timeout(WAIT, session.next_event()).await;
+    assert!(matches!(ended, Ok(None)), "event stream did not end after peer shutdown: {ended:?}");
+    let _ = session.close().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn ice_failure_wakes_wait_for_data_channel_open_and_ends_event_stream() {
+    let peer = MockPeer::new();
+    let mut client = TransceiverPeer::create(fast_ice_failure_peer_config()).await.unwrap();
+    let mut events = client.take_event_receiver().unwrap();
+    let sdp = client.create_offer_sdp(WAIT).await.unwrap();
+    let offer = OfferRequest { session: SkydiveAppBootstrap::default(), transport: OfferTransport::offer(sdp) };
+    let answer = peer.answer(&offer, DEFAULT_SESSION_ID).await.unwrap();
+    // Shut down the mock peer before applying the answer so ICE checks target a dead endpoint and fail.
+    peer.shutdown().await;
+    client.apply_answer_sdp(answer).await.unwrap();
+
+    // Must wake promptly with a connection failure rather than waiting out the 15s open timeout.
+    let err = tokio::time::timeout(Duration::from_secs(5), client.wait_for_data_channel_open(Duration::from_secs(15)))
+        .await
+        .expect("wait_for_data_channel_open hung instead of waking on ICE/peer failure")
+        .unwrap_err();
+    assert!(matches!(err, TransceiverError::ConnectionFailed(_)), "{err:?}");
+    assert_eq!(client.ice_connection_state(), RTCIceConnectionState::Failed);
+    assert_eq!(client.connection_state(), RTCPeerConnectionState::Failed);
+
+    let ended = tokio::time::timeout(Duration::from_secs(2), events.recv()).await;
+    assert!(matches!(ended, Ok(None)), "event stream did not end on ICE/peer failure: {ended:?}");
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_wakes_promptly_on_ice_failure() {
+    let peer = MockPeer::new();
+    let config = MockConfig { answerer: Arc::new(ShutdownAfterAnswer(peer)), ..MockConfig::default() };
+    let server = MockServer::start(config).await.unwrap();
+    let session_cfg = SessionConfig {
+        signaling_url: Some(server.signaling_url()),
+        peer: PeerConfig { channel_open_timeout: Duration::from_secs(15), ..fast_ice_failure_peer_config() },
+        session_created_timeout: Duration::from_secs(15),
+        ..SessionConfig::default()
+    };
+
+    let err = tokio::time::timeout(Duration::from_secs(5), SkydiveSession::connect(&creds(), session_cfg))
+        .await
+        .expect("connect hung instead of failing promptly on ICE failure")
+        .err()
+        .expect("connect should fail when ICE fails");
+    assert!(matches!(err, TransceiverError::ConnectionFailed(_)), "{err:?}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_disconnect_before_session_created_fails_connect_promptly() {
+    let lab = Lab::start(MockPeer::with_open_script(vec![PeerAction::Disconnect])).await;
+    let mut cfg = lab.session_config();
+    cfg.peer.channel_open_timeout = Duration::from_secs(15);
+    cfg.session_created_timeout = Duration::from_secs(15);
+
+    let err = tokio::time::timeout(Duration::from_secs(5), SkydiveSession::connect(&creds(), cfg))
+        .await
+        .expect("connect hung instead of failing promptly when remote peer disconnected")
+        .err()
+        .expect("connect should fail when remote peer disconnects before session.created");
+    assert!(matches!(err, TransceiverError::DataChannelClosed | TransceiverError::ConnectionFailed(_)), "{err:?}");
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn connect_closes_peer_on_session_created_timeout() {
+    let lab = Lab::start(MockPeer::with_open_script(vec![])).await;
+    let mut cfg = lab.session_config();
+    cfg.session_created_timeout = Duration::from_millis(200);
+
+    let err = SkydiveSession::connect(&creds(), cfg)
+        .await
+        .err()
+        .expect("connect should time out when session.created never arrives");
+    assert!(matches!(err, TransceiverError::Timeout(_)), "{err:?}");
+
+    let seen = lab
+        .peer
+        .wait_until(WAIT, |o| o.channel_closed && o.connection_state == Some(RTCPeerConnectionState::Closed))
+        .await
+        .expect("connect timeout left the WebRTC peer open");
+    assert!(seen.channel_closed);
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn connect_closes_peer_on_session_id_mismatch_and_server_error() {
+    // SessionIdMismatch closes the peer before returning Err.
+    let lab = Lab::start(MockPeer::new()).await;
+    lab.server.push_fault(Endpoint::Signaling, Fault::SessionIdMismatch);
+    let err = lab.connect().await.err().expect("connect should fail on session ID mismatch");
+    assert!(matches!(err, TransceiverError::SessionIdMismatch { .. }), "{err:?}");
+    lab.peer
+        .wait_until(WAIT, |o| o.channel_closed && o.connection_state == Some(RTCPeerConnectionState::Closed))
+        .await
+        .expect("SessionIdMismatch error left the WebRTC peer open");
+    lab.shutdown().await;
+
+    // Server error before session.created also closes the peer before returning Err.
+    let lab = Lab::start(MockPeer::with_open_script(vec![PeerAction::error("synthetic_denied", "no session")])).await;
+    let err = lab.connect().await.err().expect("connect should fail on server error");
+    assert!(matches!(err, TransceiverError::InvalidAnswer(_)), "{err:?}");
+    lab.peer
+        .wait_until(WAIT, |o| o.channel_closed && o.connection_state == Some(RTCPeerConnectionState::Closed))
+        .await
+        .expect("server error during connect left the WebRTC peer open");
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn normal_session_close_closes_peer_and_ends_event_stream() {
+    let lab = Lab::start(MockPeer::new()).await;
+    let mut session = lab.connect().await.unwrap();
+
+    session.close().await.unwrap();
+
+    assert_eq!(session.connection_state(), RTCPeerConnectionState::Closed);
+    assert_eq!(session.ice_connection_state(), RTCIceConnectionState::Closed);
+    let ended = tokio::time::timeout(Duration::from_secs(1), session.next_event()).await;
+    assert!(matches!(ended, Ok(None)), "event stream did not end after session.close(): {ended:?}");
+    lab.peer
+        .wait_until(WAIT, |o| o.channel_closed && o.connection_state == Some(RTCPeerConnectionState::Closed))
+        .await
+        .expect("normal session.close() did not close remote peer connection");
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn backpressured_event_queue_detects_remote_disconnect_and_fails_readiness() {
+    let peer = MockPeer::new();
+    let mut client =
+        TransceiverPeer::create(PeerConfig { loopback_only: true, ..PeerConfig::default() }).await.unwrap();
+    let mut events = client.take_event_receiver().unwrap();
+    let sdp = client.create_offer_sdp(WAIT).await.unwrap();
+    let offer = OfferRequest { session: SkydiveAppBootstrap::default(), transport: OfferTransport::offer(sdp) };
+    let answer = peer.answer(&offer, DEFAULT_SESSION_ID).await.unwrap();
+    client.apply_answer_sdp(answer).await.unwrap();
+    client.wait_for_data_channel_open(WAIT).await.unwrap();
+    peer.wait_until(WAIT, |o| o.channel_opened).await.unwrap();
+
+    // Fill the bounded inbound event queue without draining `events`, send a trailing
+    // `session.closed`, then disconnect from MockPeer.
+    let mut burst: Vec<PeerAction> = (0..269).map(|_| PeerAction::error("synthetic_burst", "fill")).collect();
+    burst.push(PeerAction::session_closed(CloseReason::ServerClosed, "done"));
+    peer.act(burst).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while events.len() < events.max_capacity() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("inbound event queue never reached capacity");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    peer.act(vec![PeerAction::Disconnect]).await.unwrap();
+    peer.wait_until(WAIT, |o| o.channel_closed).await.unwrap();
+
+    let open_err = tokio::time::timeout(WAIT, async {
+        loop {
+            match client.wait_for_data_channel_open(Duration::from_secs(15)).await {
+                Err(err) => break err,
+                Ok(()) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("wait_for_data_channel_open kept returning Ok(()) after remote disconnect");
+    assert!(
+        matches!(open_err, TransceiverError::DataChannelClosed | TransceiverError::ConnectionFailed(_)),
+        "{open_err:?}"
+    );
+
+    let mut drained = 0usize;
+    let mut last = None;
+    let ended = tokio::time::timeout(WAIT, async {
+        while let Some(ev) = events.recv().await {
+            drained += 1;
+            last = Some(ev);
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "event stream did not end after remote disconnect under backpressure (drained={drained})");
+    assert_eq!(drained, 271, "expected session.created + 269 errors + session.closed before EOF");
+    assert!(matches!(last, Some(ServerEvent::SessionClosed { .. })), "missing trailing session.closed: {last:?}");
+
+    client.close().await.unwrap();
+    peer.shutdown().await;
 }
