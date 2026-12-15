@@ -615,8 +615,51 @@ fn skipped_command(command_id: String, reason: &str) -> CommandExecutionResult {
     CommandExecutionResult { command_id, ok: false, error: Some(reason.into()), output: None, timing: None }
 }
 
-async fn run_perfuncted_batch(
-    executor: &DesktopCommandExecutor,
+trait PerfunctedExecutor {
+    fn execute(&self, command_id: &str, cmd: &CommandBody) -> impl Future<Output = CommandExecutionResult>;
+    fn execute_cancellable<'a>(
+        &'a self,
+        command_id: &'a str,
+        cmd: &'a CommandBody,
+        cancellation: Option<&'a watch::Receiver<bool>>,
+    ) -> impl Future<Output = CommandExecutionResult> + 'a;
+    fn cancel_owned_input(&self) -> impl Future<Output = ()>;
+}
+
+impl PerfunctedExecutor for DesktopCommandExecutor {
+    async fn execute(&self, command_id: &str, cmd: &CommandBody) -> CommandExecutionResult {
+        DesktopCommandExecutor::execute(self, command_id, cmd).await
+    }
+
+    async fn execute_cancellable(
+        &self,
+        command_id: &str,
+        cmd: &CommandBody,
+        cancellation: Option<&watch::Receiver<bool>>,
+    ) -> CommandExecutionResult {
+        DesktopCommandExecutor::execute_cancellable(self, command_id, cmd, cancellation).await
+    }
+
+    async fn cancel_owned_input(&self) {
+        DesktopCommandExecutor::cancel_owned_input(self).await
+    }
+}
+
+async fn cancel_action<E: PerfunctedExecutor>(
+    executor: &E,
+    cancel: &watch::Sender<bool>,
+    action: Pin<&mut impl Future>,
+    action_started: bool,
+) {
+    cancel.send_replace(true);
+    if action_started {
+        action.await;
+    }
+    executor.cancel_owned_input().await;
+}
+
+async fn run_perfuncted_batch<E: PerfunctedExecutor>(
+    executor: &E,
     updates: Vec<CommandUpdate>,
     skip_commands: bool,
     deferred: &mut DeferredEvents,
@@ -643,37 +686,36 @@ async fn run_perfuncted_batch(
         }
         let (cancel, signal) = watch::channel(false);
         let mut action = std::pin::pin!(executor.execute_cancellable(&update.id, &cmd, Some(&signal)));
+        let mut action_started = false;
         loop {
             tokio::select! {
                 biased;
                 _ = &mut interrupt => {
-                    cancel.send_replace(true);
-                    action.await;
+                    cancel_action(executor, &cancel, action, action_started).await;
                     return None;
                 }
                 event = next_event() => {
                     let Some(event) = event else {
-                        cancel.send_replace(true);
-                        action.await;
+                        cancel_action(executor, &cancel, action, action_started).await;
                         return None;
                     };
                     if matches!(event, ServerEvent::SessionClosed { .. }) || deferred.len() >= 256 {
-                        cancel.send_replace(true);
-                        action.await;
+                        cancel_action(executor, &cancel, action, action_started).await;
                         return None;
                     }
                     let stop = interrupts_input(&event);
                     deferred.push_back((event, stop));
                     if stop {
-                        cancel.send_replace(true);
-                        action.await;
-                        executor.cancel_owned_input().await;
+                        cancel_action(executor, &cancel, action, action_started).await;
                         skip = Some("input batch cancelled by the server");
                         results.push(skipped_command(update.id.clone(), "input command cancelled by the server"));
                         break;
                     }
                 }
-                result = &mut action => {
+                result = std::future::poll_fn(|cx| {
+                    action_started = true;
+                    action.as_mut().poll(cx)
+                }) => {
                     println!("[cmd {}] {:?} -> ok={}", update.id, cmd.kind, result.ok);
                     if !result.ok || stops_input(&cmd.kind) {
                         executor.cancel_owned_input().await;
@@ -1106,5 +1148,378 @@ mod tests {
         // Both commands in the original batch ran; streaming Delta batches did not abort the session.
         assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep, CommandKind::Click]);
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn cancelled_update(id: &str) -> CommandUpdate {
+        CommandUpdate {
+            id: id.into(),
+            op: CommandUpdateOp::Cancelled,
+            input_video_capture_ntp_ms: None,
+            command: None,
+            preview: None,
+            append: None,
+            field: None,
+            command_type: None,
+        }
+    }
+
+    fn seeded_overlay_executor() -> (DesktopCommandExecutor, Arc<OverlayState>) {
+        let overlay = Arc::new(OverlayState::new());
+        let mut seed = CommandBody::empty(CommandKind::Label);
+        seed.drawing_id = Some("seed".into());
+        seed.text = Some("seeded".into());
+        overlay.apply_command(&seed);
+        let executor = DesktopCommandExecutor::new(
+            ExecutorConfig {
+                dry_run: true,
+                display: DisplayInfo {
+                    id: 0,
+                    name: "Primary".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_factor: 1.0,
+                    is_primary: true,
+                },
+                force_backend: None,
+            },
+            Arc::clone(&overlay),
+        )
+        .unwrap();
+        (executor, overlay)
+    }
+
+    fn assert_seeded_overlay_unchanged(overlay: &OverlayState) {
+        let snapshot = overlay.snapshot();
+        assert_eq!(snapshot.len(), 1, "expected only the seeded overlay drawable, got {snapshot:?}");
+        assert!(matches!(
+            &snapshot[0],
+            opendyv_platform::OverlayDrawable::Label { id, text, .. }
+                if id.as_deref() == Some("seed") && text == "seeded"
+        ));
+    }
+
+    fn sample_box_command(id: &str) -> CommandBody {
+        let mut cmd = CommandBody::empty(CommandKind::Box);
+        cmd.drawing_id = Some(id.into());
+        cmd.origin = Some(opendyv_protocol::CommandPoint { x: 10.0, y: 20.0 });
+        cmd.to = Some(opendyv_protocol::CommandPoint { x: 110.0, y: 120.0 });
+        cmd
+    }
+
+    #[tokio::test]
+    async fn perfuncted_batch_ready_cancellation_leaves_seeded_overlay_unchanged() {
+        // Ready server cancellation event before first poll leaves seeded overlay unchanged for drawing.
+        {
+            let (executor, overlay) = seeded_overlay_executor();
+            let (ev_tx, mut ev_rx) = mpsc::channel(4);
+            ev_tx
+                .send(ServerEvent::ComputerCommands { batch_seq: Some(2), updates: vec![cancelled_update("cancel-1")] })
+                .await
+                .unwrap();
+
+            let mut deferred = VecDeque::new();
+            let interrupt = std::pin::pin!(std::future::pending::<()>());
+            let results = run_perfuncted_batch(
+                &executor,
+                vec![
+                    ready_update("draw-1", sample_box_command("drawn")),
+                    ready_update("clear-2", CommandBody::empty(CommandKind::ClearAnnotations)),
+                ],
+                false,
+                &mut deferred,
+                interrupt,
+                async || ev_rx.recv().await,
+            )
+            .await
+            .expect("server cancellation should return skipped results");
+
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[0].command_id, "draw-1");
+            assert!(!results[0].ok);
+            assert_eq!(results[0].error.as_deref(), Some("input command cancelled by the server"));
+            assert_eq!(results[1].command_id, "clear-2");
+            assert!(!results[1].ok);
+            assert_eq!(results[1].error.as_deref(), Some("input batch cancelled by the server"));
+            assert_eq!(deferred.len(), 1);
+            assert!(deferred[0].1);
+            assert_seeded_overlay_unchanged(&overlay);
+        }
+
+        // Ready server cancellation event before first poll leaves seeded overlay unchanged for ClearAnnotations.
+        {
+            let (executor, overlay) = seeded_overlay_executor();
+            let (ev_tx, mut ev_rx) = mpsc::channel(4);
+            ev_tx
+                .send(ServerEvent::ComputerCommands { batch_seq: Some(3), updates: vec![cancelled_update("cancel-2")] })
+                .await
+                .unwrap();
+
+            let mut deferred = VecDeque::new();
+            let interrupt = std::pin::pin!(std::future::pending::<()>());
+            let results = run_perfuncted_batch(
+                &executor,
+                vec![ready_update("clear-1", CommandBody::empty(CommandKind::ClearAnnotations))],
+                false,
+                &mut deferred,
+                interrupt,
+                async || ev_rx.recv().await,
+            )
+            .await
+            .expect("server cancellation should return skipped results");
+
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].command_id, "clear-1");
+            assert!(!results[0].ok);
+            assert_eq!(results[0].error.as_deref(), Some("input command cancelled by the server"));
+            assert_seeded_overlay_unchanged(&overlay);
+        }
+
+        // Ready interrupt before first poll leaves seeded overlay unchanged for both drawing and clearing.
+        for (id, cmd) in [
+            ("draw-int", sample_box_command("drawn-int")),
+            ("clear-int", CommandBody::empty(CommandKind::ClearAnnotations)),
+        ] {
+            let (executor, overlay) = seeded_overlay_executor();
+            let mut deferred = VecDeque::new();
+            let interrupt = std::pin::pin!(std::future::ready(()));
+            let results = run_perfuncted_batch(
+                &executor,
+                vec![ready_update(id, cmd)],
+                false,
+                &mut deferred,
+                interrupt,
+                async || std::future::pending::<Option<ServerEvent>>().await,
+            )
+            .await;
+
+            assert!(results.is_none());
+            assert_seeded_overlay_unchanged(&overlay);
+        }
+
+        // Normal execution without cancellation applies drawing and clears the overlay.
+        {
+            let (executor, overlay) = seeded_overlay_executor();
+            let mut deferred = VecDeque::new();
+
+            let draw_results = run_perfuncted_batch(
+                &executor,
+                vec![ready_update("draw-ok", sample_box_command("drawn-ok"))],
+                false,
+                &mut deferred,
+                std::pin::pin!(std::future::pending::<()>()),
+                async || std::future::pending::<Option<ServerEvent>>().await,
+            )
+            .await
+            .expect("uncanceled draw batch should succeed");
+
+            assert_eq!(draw_results.len(), 1);
+            assert!(draw_results[0].ok);
+            let snapshot = overlay.snapshot();
+            assert_eq!(snapshot.len(), 2);
+            assert!(matches!(
+                &snapshot[1],
+                opendyv_platform::OverlayDrawable::Rect { id, .. } if id.as_deref() == Some("drawn-ok")
+            ));
+
+            let clear_results = run_perfuncted_batch(
+                &executor,
+                vec![ready_update("clear-ok", CommandBody::empty(CommandKind::ClearAnnotations))],
+                false,
+                &mut deferred,
+                std::pin::pin!(std::future::pending::<()>()),
+                async || std::future::pending::<Option<ServerEvent>>().await,
+            )
+            .await
+            .expect("uncanceled clear batch should succeed");
+
+            assert_eq!(clear_results.len(), 1);
+            assert!(clear_results[0].ok);
+            assert!(overlay.snapshot().is_empty());
+        }
+    }
+
+    struct TrackingPerfunctedExecutor {
+        started: AtomicUsize,
+        cleanup_completed: AtomicUsize,
+        cancel_owned_calls: AtomicUsize,
+        wait_for_cancel: bool,
+        on_started: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    impl TrackingPerfunctedExecutor {
+        fn new(wait_for_cancel: bool, on_started: Option<oneshot::Sender<()>>) -> Self {
+            Self {
+                started: AtomicUsize::new(0),
+                cleanup_completed: AtomicUsize::new(0),
+                cancel_owned_calls: AtomicUsize::new(0),
+                wait_for_cancel,
+                on_started: Mutex::new(on_started),
+            }
+        }
+    }
+
+    impl PerfunctedExecutor for TrackingPerfunctedExecutor {
+        async fn execute(&self, command_id: &str, _cmd: &CommandBody) -> CommandExecutionResult {
+            CommandExecutionResult {
+                command_id: command_id.to_string(),
+                ok: true,
+                error: None,
+                output: None,
+                timing: None,
+            }
+        }
+
+        async fn execute_cancellable(
+            &self,
+            command_id: &str,
+            _cmd: &CommandBody,
+            cancellation: Option<&watch::Receiver<bool>>,
+        ) -> CommandExecutionResult {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = self.on_started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if self.wait_for_cancel
+                && let Some(signal) = cancellation
+            {
+                let mut rx = signal.clone();
+                let _ = rx.wait_for(|&cancelled| cancelled).await;
+                self.cleanup_completed.fetch_add(1, Ordering::SeqCst);
+                return CommandExecutionResult {
+                    command_id: command_id.to_string(),
+                    ok: false,
+                    error: Some("input command cancelled".into()),
+                    output: None,
+                    timing: None,
+                };
+            }
+            CommandExecutionResult {
+                command_id: command_id.to_string(),
+                ok: true,
+                error: None,
+                output: None,
+                timing: None,
+            }
+        }
+
+        async fn cancel_owned_input(&self) {
+            self.cancel_owned_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn perfuncted_batch_skips_unstarted_poll_preserves_running_cleanup_and_releases_owned_input() {
+        // Ready cancellation event before first poll: never starts command future, still releases owned input.
+        {
+            let executor = TrackingPerfunctedExecutor::new(false, None);
+            let (ev_tx, mut ev_rx) = mpsc::channel(4);
+            ev_tx
+                .send(ServerEvent::ComputerCommands { batch_seq: Some(10), updates: vec![cancelled_update("c-pre")] })
+                .await
+                .unwrap();
+
+            let mut deferred = VecDeque::new();
+            let results = run_perfuncted_batch(
+                &executor,
+                vec![ready_update("u1", sample_box_command("never-started"))],
+                false,
+                &mut deferred,
+                std::pin::pin!(std::future::pending::<()>()),
+                async || ev_rx.recv().await,
+            )
+            .await
+            .expect("server cancellation should return skipped result");
+
+            assert_eq!(results.len(), 1);
+            assert!(!results[0].ok);
+            assert_eq!(executor.started.load(Ordering::SeqCst), 0);
+            assert_eq!(executor.cancel_owned_calls.load(Ordering::SeqCst), 1);
+        }
+
+        // Ready interrupt before first poll: never starts command future, still releases owned input.
+        {
+            let executor = TrackingPerfunctedExecutor::new(false, None);
+            let mut deferred = VecDeque::new();
+            let results = run_perfuncted_batch(
+                &executor,
+                vec![ready_update("u2", sample_box_command("never-started-int"))],
+                false,
+                &mut deferred,
+                std::pin::pin!(std::future::ready(())),
+                async || std::future::pending::<Option<ServerEvent>>().await,
+            )
+            .await;
+
+            assert!(results.is_none());
+            assert_eq!(executor.started.load(Ordering::SeqCst), 0);
+            assert_eq!(executor.cancel_owned_calls.load(Ordering::SeqCst), 1);
+        }
+
+        // Already-running command cancelled by server event: awaits cleanup and releases owned input.
+        {
+            let (started_tx, started_rx) = oneshot::channel();
+            let executor = TrackingPerfunctedExecutor::new(true, Some(started_tx));
+            let (ev_tx, mut ev_rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                started_rx.await.unwrap();
+                ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(11),
+                        updates: vec![cancelled_update("c-mid")],
+                    })
+                    .await
+                    .unwrap();
+            });
+
+            let mut deferred = VecDeque::new();
+            let results = run_perfuncted_batch(
+                &executor,
+                vec![ready_update("u3", parse_dsl_line("sleep 5000").unwrap())],
+                false,
+                &mut deferred,
+                std::pin::pin!(std::future::pending::<()>()),
+                async || ev_rx.recv().await,
+            )
+            .await
+            .expect("server cancellation should return skipped result");
+
+            assert_eq!(results.len(), 1);
+            assert!(!results[0].ok);
+            assert_eq!(results[0].error.as_deref(), Some("input command cancelled by the server"));
+            assert_eq!(executor.started.load(Ordering::SeqCst), 1);
+            assert_eq!(executor.cleanup_completed.load(Ordering::SeqCst), 1);
+            assert_eq!(executor.cancel_owned_calls.load(Ordering::SeqCst), 1);
+        }
+
+        // Already-running command interrupted: awaits cleanup and releases owned input.
+        {
+            let (started_tx, started_rx) = oneshot::channel();
+            let executor = TrackingPerfunctedExecutor::new(true, Some(started_tx));
+            let (int_tx, int_rx) = oneshot::channel::<()>();
+            tokio::spawn(async move {
+                started_rx.await.unwrap();
+                let _ = int_tx.send(());
+            });
+
+            let mut deferred = VecDeque::new();
+            let results = run_perfuncted_batch(
+                &executor,
+                vec![ready_update("u4", parse_dsl_line("sleep 5000").unwrap())],
+                false,
+                &mut deferred,
+                std::pin::pin!(async move {
+                    let _ = int_rx.await;
+                }),
+                async || std::future::pending::<Option<ServerEvent>>().await,
+            )
+            .await;
+
+            assert!(results.is_none());
+            assert_eq!(executor.started.load(Ordering::SeqCst), 1);
+            assert_eq!(executor.cleanup_completed.load(Ordering::SeqCst), 1);
+            assert_eq!(executor.cancel_owned_calls.load(Ordering::SeqCst), 1);
+        }
     }
 }

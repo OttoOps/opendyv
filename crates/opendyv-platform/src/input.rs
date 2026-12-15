@@ -35,6 +35,10 @@ pub enum InputBackendKind {
 
 pub(crate) type CommandCancellation<'a> = Option<&'a tokio::sync::watch::Receiver<bool>>;
 
+fn is_command_cancelled(cancellation: CommandCancellation<'_>) -> bool {
+    cancellation.is_some_and(|signal| *signal.borrow())
+}
+
 pub(crate) async fn wait_for_command_cancellation(cancellation: CommandCancellation<'_>) {
     match cancellation {
         Some(cancellation) => {
@@ -593,6 +597,10 @@ impl DesktopCommandExecutor {
         cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<Option<String>, PlatformError> {
         debug!("Executing Skydive command ({:?}): {:?}", self.backend, cmd.kind);
+        if is_command_cancelled(cancellation) {
+            self.cancel_owned_input().await;
+            return Err(PlatformError::Input("input command cancelled".into()));
+        }
 
         // Overlay / annotation and control commands are handled in-process across all platforms.
         match &cmd.kind {
@@ -2028,5 +2036,61 @@ mod tests {
                 DriverEvent::Key { key: Key::Unicode('é'), direction: Direction::Click },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn execute_cancellable_skips_unstarted_overlay_changes_when_already_cancelled() {
+        let overlay = Arc::new(OverlayState::new());
+        let mut seed = CommandBody::empty(CommandKind::Label);
+        seed.drawing_id = Some("seed".into());
+        seed.text = Some("seeded".into());
+        overlay.apply_command(&seed);
+
+        let exec = DesktopCommandExecutor::new(
+            ExecutorConfig { dry_run: true, display: test_display(), force_backend: None },
+            Arc::clone(&overlay),
+        )
+        .unwrap();
+
+        let mut draw_cmd = CommandBody::empty(CommandKind::Box);
+        draw_cmd.drawing_id = Some("drawn".into());
+        draw_cmd.origin = Some(CommandPoint { x: 10.0, y: 20.0 });
+        draw_cmd.to = Some(CommandPoint { x: 110.0, y: 120.0 });
+        let clear_cmd = CommandBody::empty(CommandKind::ClearAnnotations);
+
+        let (_tx, cancelled) = tokio::sync::watch::channel(true);
+        let draw_res = exec.execute_cancellable("draw-cancelled", &draw_cmd, Some(&cancelled)).await;
+        assert!(!draw_res.ok);
+        assert!(draw_res.error.as_deref().unwrap_or_default().contains("input command cancelled"));
+        let snapshot = overlay.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert!(matches!(
+            &snapshot[0],
+            crate::OverlayDrawable::Label { id, text, .. } if id.as_deref() == Some("seed") && text == "seeded"
+        ));
+
+        let clear_res = exec.execute_cancellable("clear-cancelled", &clear_cmd, Some(&cancelled)).await;
+        assert!(!clear_res.ok);
+        assert!(clear_res.error.as_deref().unwrap_or_default().contains("input command cancelled"));
+        let snapshot = overlay.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert!(matches!(
+            &snapshot[0],
+            crate::OverlayDrawable::Label { id, text, .. } if id.as_deref() == Some("seed") && text == "seeded"
+        ));
+
+        let (_tx2, active) = tokio::sync::watch::channel(false);
+        let draw_ok = exec.execute_cancellable("draw-ok", &draw_cmd, Some(&active)).await;
+        assert!(draw_ok.ok);
+        let snapshot = overlay.snapshot();
+        assert_eq!(snapshot.len(), 2);
+        assert!(matches!(
+            &snapshot[1],
+            crate::OverlayDrawable::Rect { id, .. } if id.as_deref() == Some("drawn")
+        ));
+
+        let clear_ok = exec.execute_cancellable("clear-ok", &clear_cmd, Some(&active)).await;
+        assert!(clear_ok.ok);
+        assert!(overlay.snapshot().is_empty());
     }
 }
