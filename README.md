@@ -5,20 +5,17 @@
 
 opendyv is a native Rust client for OpenAI Skydive on Linux (Wayland and X11),
 Windows and macOS. It streams your screen to a Skydive session as H.264 over
-WebRTC and receives the session's commands over its DataChannel. Desktop
-commands become real pointer and keyboard input, and ink commands draw on a
-local overlay. With `--dry-run` it logs pointer and keyboard commands instead
-of injecting them.
+WebRTC, receives the session's commands over its DataChannel, and turns its
+desktop commands into real pointer and keyboard input. With `--dry-run` it
+logs pointer and keyboard commands instead of injecting them.
 
 The Skydive wire protocol was reverse-engineered from the macOS-only
 `Skydive.app` (`com.openai.sky.dive`) with [REA](https://github.com/morluto/rea),
 and [docs/protocol.md](docs/protocol.md) has the extracted specification.
 
 Status: early prototype (`0.x`), so CLI flags and crate APIs may still change.
-Linux is the development target: CI builds and tests it, and runs capture and
-input smoke tests on X11 and headless Wayland. Windows and macOS have native
-capture and input backends, but their CI jobs and release builds are paused
-during Linux bring-up ([#15](https://github.com/OttoOps/opendyv/issues/15)).
+Linux is the development target; the [roadmap](#roadmap) shows where it
+stands.
 
 Documentation: https://ottoops.com/opendyv/
 
@@ -56,6 +53,20 @@ refuses or fails, see
 [Troubleshooting](https://ottoops.com/opendyv/troubleshooting.html). What
 opendyv does with your token, screen and input is in the
 [Security model](https://ottoops.com/opendyv/security.html).
+
+## Roadmap
+
+The plan, in order. Epic [#15](https://github.com/OttoOps/opendyv/issues/15)
+tracks the detail.
+
+| # | Step | Status |
+|:-:|---|:-:|
+| 1 | Offline test lab: a mock Skydive server and isolated X11 and Wayland desktops | Done |
+| 2 | Live sessions on Linux: screen streaming, input and sign-in on X11 and Wayland | In progress |
+| 3 | Audio in sessions | Not started |
+| 4 | A launcher that runs sessions and draws Skydive's annotations | Not started |
+| 5 | Verified end to end on Linux, in CI and on real desktops | Not started |
+| 6 | Windows and macOS builds and releases | Paused during Linux bring-up |
 
 ## Contributing
 
