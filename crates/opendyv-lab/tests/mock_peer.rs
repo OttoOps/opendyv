@@ -8,8 +8,8 @@ use opendyv_lab::mock::{
     SIGNALING_PATH, SdpAnswerer,
 };
 use opendyv_protocol::{
-    ClientEvent, CloseReason, CommandBody, CommandExecutionResult, CommandUpdate, CommandUpdateOp, OfferRequest,
-    OfferTransport, ServerEvent, SkydiveAppBootstrap, TelemetryRecord, TelemetryReport,
+    ClientEvent, CloseReason, CommandBody, CommandExecutionResult, CommandKind, CommandUpdate, CommandUpdateOp,
+    OfferRequest, OfferTransport, ServerEvent, SkydiveAppBootstrap, TelemetryRecord, TelemetryReport,
 };
 use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession, TransceiverError, TransceiverPeer};
 use serde_json::json;
@@ -872,4 +872,40 @@ async fn backpressured_event_queue_detects_remote_disconnect_and_fails_readiness
 
     client.close().await.unwrap();
     peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_wire_command_envelope_roundtrips_over_mock_peer() {
+    let lab = Lab::start(MockPeer::new()).await;
+    let mut session = lab.connect().await.unwrap();
+
+    let live_envelope = r#"{
+        "type": "computer.commands",
+        "batch_seq": 1,
+        "updates": [
+            {"op": "begin", "command_id": "live-1", "command_type": "computer.label", "preview": {"at": [10, 20]}},
+            {"op": "ready", "command_id": "live-2", "command": {"type": "computer.move", "x": {"absolute": 100}, "y": {"absolute": 200}}},
+            {"op": "ready", "command_id": "live-3", "command": {"type": "computer.hangup"}}
+        ]
+    }"#;
+    lab.peer.act(vec![PeerAction::Raw(live_envelope.into())]).await.unwrap();
+
+    match next_event(&mut session).await {
+        ServerEvent::ComputerCommands { batch_seq: Some(1), updates } => {
+            assert_eq!(updates.len(), 3);
+            assert_eq!(updates[0].id, "live-1");
+            assert_eq!(updates[1].id, "live-2");
+            let mv = updates[1].command.as_ref().unwrap();
+            assert_eq!(mv.kind, CommandKind::Move);
+            assert_eq!(mv.x, Some(100.0));
+            assert_eq!(mv.y, Some(200.0));
+            assert_eq!(mv.absolute, Some(true));
+            assert_eq!(updates[2].id, "live-3");
+            assert_eq!(updates[2].command.as_ref().unwrap().kind, CommandKind::Hangup);
+        }
+        other => panic!("expected live computer.commands, got {other:?}"),
+    }
+
+    session.close().await.unwrap();
+    lab.shutdown().await;
 }

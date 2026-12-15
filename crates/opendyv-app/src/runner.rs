@@ -2013,10 +2013,6 @@ fn fit_single_result(_batch_seq: Option<u64>, mut res: CommandExecutionResult) -
     if fits_wire_limit(&ClientEvent::command_results(vec![res.clone()])) {
         return Some(res);
     }
-    res.timing = None;
-    if fits_wire_limit(&ClientEvent::command_results(vec![res.clone()])) {
-        return Some(res);
-    }
     if let Some(output) = res.output.as_deref() {
         res.output = Some(truncate_utf8(output, 1024));
     }
@@ -2034,7 +2030,7 @@ fn fit_single_result(_batch_seq: Option<u64>, mut res: CommandExecutionResult) -
 
 fn partition_command_results(
     batch_seq: Option<u64>,
-    mut results: Vec<CommandExecutionResult>,
+    results: Vec<CommandExecutionResult>,
 ) -> Vec<Vec<CommandExecutionResult>> {
     if results.is_empty() {
         return Vec::new();
@@ -2042,14 +2038,7 @@ fn partition_command_results(
     if fits_wire_limit(&ClientEvent::command_results(results.clone())) {
         return vec![results];
     }
-    // Strip optional per-command timings first so the whole batch can stay in one wire frame.
-    for res in &mut results {
-        res.timing = None;
-    }
-    if fits_wire_limit(&ClientEvent::command_results(results.clone())) {
-        return vec![results];
-    }
-    // Otherwise pack into bounded chunks that each fit within MAX_EVENT_BYTES.
+    // Pack into bounded chunks that each fit within MAX_EVENT_BYTES.
     let mut chunks = Vec::new();
     let mut current: Vec<CommandExecutionResult> = Vec::new();
     for res in results {

@@ -293,17 +293,41 @@ mod wire_command_results {
         timing: Option<crate::telemetry::CommandTiming>,
     }
 
+    fn parse_inspect_output(text: &str) -> Option<serde_json::Value> {
+        let mut display: Option<&str> = None;
+        let mut os: Option<&str> = None;
+        for token in text.split_whitespace() {
+            if let Some(val) = token.strip_prefix("display=") {
+                display = Some(val);
+            } else if let Some(val) = token.strip_prefix("os=") {
+                os = Some(val);
+            }
+        }
+        let (display, os) = (display?, os?);
+        let (w_str, h_str) = display.split_once('x')?;
+        let width: u32 = w_str.parse().ok()?;
+        let height: u32 = h_str.parse().ok()?;
+        Some(serde_json::json!({
+            "display": display,
+            "width": width,
+            "height": height,
+            "os": os,
+        }))
+    }
+
     pub fn serialize<S: Serializer>(results: &[CommandExecutionResult], serializer: S) -> Result<S::Ok, S::Error> {
         let wire: Vec<OutgoingResult<'_>> = results
             .iter()
             .map(|r| {
                 // Skydive expects `output` to be an optional JSON object (e.g. `{"canvases":[...]}`).
-                // Plain diagnostic strings such as `"dry-run"` or `"Hangup"` are omitted on the wire.
-                let output = r
-                    .output
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-                    .filter(|v| v.is_object());
+                // Preserve JSON-object outputs and structured `inspect` results; omit plain diagnostic
+                // strings such as `"dry-run"` or `"Hangup"` on the wire.
+                let output = r.output.as_deref().and_then(|s| {
+                    serde_json::from_str::<serde_json::Value>(s)
+                        .ok()
+                        .filter(|v| v.is_object())
+                        .or_else(|| parse_inspect_output(s))
+                });
                 OutgoingResult {
                     command_id: &r.command_id,
                     status: if r.ok { "succeeded" } else { "failed" },
@@ -535,7 +559,14 @@ mod tests {
             output: None,
             timing: None,
         };
-        let bytes = ClientEvent::command_results(vec![ok_res, obj_res, err_res]).to_wire_bytes().unwrap();
+        let inspect_res = CommandExecutionResult {
+            command_id: "c4".into(),
+            ok: true,
+            error: None,
+            output: Some("display=1920x1080 os=linux".into()),
+            timing: None,
+        };
+        let bytes = ClientEvent::command_results(vec![ok_res, obj_res, err_res, inspect_res]).to_wire_bytes().unwrap();
         let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(wire["type"], "computer.command.results");
         assert!(wire["event_id"].as_str().is_some_and(|s| !s.is_empty()));
@@ -548,6 +579,14 @@ mod tests {
         assert_eq!(
             wire["results"][2],
             serde_json::json!({"command_id": "c3", "status": "failed", "code": "inspection_timeout"})
+        );
+        assert_eq!(
+            wire["results"][3],
+            serde_json::json!({
+                "command_id": "c4",
+                "status": "succeeded",
+                "output": {"display": "1920x1080", "width": 1920, "height": 1080, "os": "linux"}
+            })
         );
 
         let nack_bytes = ClientEvent::input_nack("stale batch").to_wire_bytes().unwrap();

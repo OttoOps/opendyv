@@ -143,12 +143,12 @@ impl SkydiveSession {
         let bootstrap = SkydiveAppBootstrap {
             session_type: Some("skydive".into()),
             computer: Some(ComputerConfig {
-                platform: crate::signaling::live_computer_platform(std::env::consts::OS).into(),
+                platform: std::env::consts::OS.into(),
                 reasoning_effort: config.reasoning_effort,
                 command_extensions: Some(vec!["confirm".into(), "hangup".into()]),
                 timing: Some(ComputerTiming::relative()),
                 keyboard: Some(ComputerKeyboard::standard(false)),
-                drawing: Some(ComputerDrawing::from_flags(config.enable_ink, config.enable_ink)),
+                drawing: Some(ComputerDrawing::from_flags(false, config.enable_ink)),
                 previews: Some(vec!["label_text".into()]),
                 inspect: config.enable_inspect.then_some(true),
             }),

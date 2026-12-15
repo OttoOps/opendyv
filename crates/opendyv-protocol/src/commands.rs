@@ -306,16 +306,26 @@ pub struct CommandBody {
 #[serde(untagged)]
 enum WireAxis {
     Number(f64),
-    Absolute { absolute: f64 },
-    Relative { relative: f64 },
+    Object {
+        #[serde(default)]
+        absolute: Option<f64>,
+        #[serde(default)]
+        relative: Option<f64>,
+    },
 }
 
 impl WireAxis {
-    fn decode(self) -> (f64, Option<bool>, Option<bool>) {
+    fn decode(self) -> Result<(f64, Option<bool>, Option<bool>), &'static str> {
         match self {
-            Self::Number(v) => (v, None, None),
-            Self::Absolute { absolute } => (absolute, Some(true), None),
-            Self::Relative { relative } => (relative, None, Some(true)),
+            Self::Number(v) => Ok((v, None, None)),
+            Self::Object { absolute: Some(v), relative: None } => Ok((v, Some(true), None)),
+            Self::Object { absolute: None, relative: Some(v) } => Ok((v, None, Some(true))),
+            Self::Object { absolute: Some(_), relative: Some(_) } => {
+                Err("axis cannot specify both absolute and relative coordinates")
+            }
+            Self::Object { absolute: None, relative: None } => {
+                Err("axis object must specify either absolute or relative")
+            }
         }
     }
 }
@@ -328,11 +338,11 @@ enum WireTimestamp {
 }
 
 impl WireTimestamp {
-    fn into_u64(self) -> Option<u64> {
+    fn try_into_u64(self) -> Result<u64, &'static str> {
         match self {
-            Self::Int(v) => Some(v),
-            Self::Float(v) if v.is_finite() && v >= 0.0 => Some(v.round() as u64),
-            Self::Float(_) => None,
+            Self::Int(v) => Ok(v),
+            Self::Float(v) if v.is_finite() && v >= 0.0 && v <= u64::MAX as f64 => Ok(v.round() as u64),
+            Self::Float(_) => Err("duration/timestamp must be a non-negative finite number"),
         }
     }
 }
@@ -437,14 +447,14 @@ impl<'de> Deserialize<'de> for CommandBody {
         let raw = RawCommandBody::deserialize(deserializer)?;
         let (x, x_abs, x_rel) = match raw.x {
             Some(axis) => {
-                let (v, abs, rel) = axis.decode();
+                let (v, abs, rel) = axis.decode().map_err(serde::de::Error::custom)?;
                 (Some(v), abs, rel)
             }
             None => (None, None, None),
         };
         let (y, y_abs, y_rel) = match raw.y {
             Some(axis) => {
-                let (v, abs, rel) = axis.decode();
+                let (v, abs, rel) = axis.decode().map_err(serde::de::Error::custom)?;
                 (Some(v), abs, rel)
             }
             None => (None, None, None),
@@ -462,27 +472,34 @@ impl<'de> Deserialize<'de> for CommandBody {
         let absolute = raw.absolute.or(inferred_abs);
         let relative = raw.relative.or(inferred_rel);
 
-        let ink = raw.ink.or_else(|| {
-            if raw.kind == CommandKind::Ink
-                && let Some(tool) = raw.tool.and_then(|v| serde_json::from_value::<InkTool>(v).ok())
-            {
-                let gesture = raw
-                    .gesture
-                    .and_then(|v| serde_json::from_value::<InkGesture>(v).ok())
-                    .unwrap_or(InkGesture::Stroke);
-                Some(InkCommand {
-                    tool,
-                    gesture,
-                    color: raw.color,
-                    size: raw.size.as_ref().and_then(serde_json::Value::as_f64),
-                    speed: raw.speed,
-                    points: raw.points.clone().unwrap_or_default(),
-                    text: raw.text.clone(),
-                })
-            } else {
-                None
-            }
-        });
+        let ms = raw.ms.map(WireTimestamp::try_into_u64).transpose().map_err(serde::de::Error::custom)?;
+        let timestamp = raw.timestamp.map(WireTimestamp::try_into_u64).transpose().map_err(serde::de::Error::custom)?;
+
+        let ink = match raw.ink {
+            Some(ink) => Some(ink),
+            None if raw.kind == CommandKind::Ink => match raw.tool {
+                Some(tool_val) => {
+                    let tool: InkTool = serde_json::from_value(tool_val).map_err(serde::de::Error::custom)?;
+                    let gesture = match raw.gesture {
+                        Some(gesture_val) => {
+                            serde_json::from_value::<InkGesture>(gesture_val).map_err(serde::de::Error::custom)?
+                        }
+                        None => InkGesture::Stroke,
+                    };
+                    Some(InkCommand {
+                        tool,
+                        gesture,
+                        color: raw.color,
+                        size: raw.size.as_ref().and_then(serde_json::Value::as_f64),
+                        speed: raw.speed,
+                        points: raw.points.clone().unwrap_or_default(),
+                        text: raw.text.clone(),
+                    })
+                }
+                None => None,
+            },
+            None => None,
+        };
 
         Ok(Self {
             kind: raw.kind,
@@ -497,7 +514,7 @@ impl<'de> Deserialize<'de> for CommandBody {
             character: raw.character,
             name: raw.name,
             text: raw.text,
-            ms: raw.ms.and_then(WireTimestamp::into_u64),
+            ms,
             from: raw.from,
             to: raw.to,
             center: raw.center,
@@ -509,7 +526,7 @@ impl<'de> Deserialize<'de> for CommandBody {
             title: raw.title,
             style: raw.style,
             degrees: raw.degrees,
-            timestamp: raw.timestamp.and_then(WireTimestamp::into_u64),
+            timestamp,
             action: raw.action,
             drawing_id: raw.drawing_id,
             canvas_id: raw.canvas_id,
@@ -883,5 +900,27 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            serde_json::from_str::<CommandBody>(
+                r#"{"type":"computer.move","x":{"absolute":10,"relative":5},"y":{"absolute":20}}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<CommandBody>(r#"{"type":"computer.sleep","ms":-5}"#).is_err());
+        assert!(serde_json::from_str::<CommandBody>(r#"{"type":"computer.wait","timestamp":-1.5}"#).is_err());
+        assert!(
+            serde_json::from_str::<CommandBody>(r#"{"type":"computer.ink","tool":"invalid_tool","points":[[1,2]]}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<CommandBody>(
+                r#"{"type":"computer.ink","tool":"pen","gesture":"invalid_gesture","points":[[1,2]]}"#
+            )
+            .is_err()
+        );
+        let ink_default_gesture: CommandBody =
+            serde_json::from_str(r#"{"type":"computer.ink","tool":"pen","points":[[1,2]]}"#).unwrap();
+        assert_eq!(ink_default_gesture.ink.as_ref().unwrap().tool, InkTool::Pen);
+        assert_eq!(ink_default_gesture.ink.as_ref().unwrap().gesture, InkGesture::Stroke);
     }
 }

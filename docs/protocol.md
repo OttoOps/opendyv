@@ -46,7 +46,7 @@ Skydive authenticates via the local Codex CLI / ChatGPT OAuth session:
             "symbolic_hotkeys": []
           },
           "drawing": {
-            "supported": ["canvas", "canvas.list", "ink", "annotations.clear"]
+            "supported": ["ink", "annotations.clear"]
           },
           "previews": ["label_text"],
           "inspect": true

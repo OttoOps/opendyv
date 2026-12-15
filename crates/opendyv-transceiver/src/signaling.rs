@@ -199,6 +199,17 @@ mod tests {
         let lab = SignalingClient::new(Some("http://127.0.0.1/realtime/sd"), None).unwrap();
         let wire = serde_json::to_value(lab.prepare_session(SkydiveAppBootstrap::default())).unwrap();
         assert_eq!(wire, serde_json::json!({}));
+
+        let populated_linux = SkydiveAppBootstrap {
+            session_type: Some("skydive".into()),
+            computer: Some(ComputerConfig { platform: "linux".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let live = SignalingClient::new(None, None).unwrap();
+        let live_wire = serde_json::to_value(live.prepare_session(populated_linux.clone())).unwrap();
+        assert_eq!(live_wire["computer"]["platform"], "macos");
+        let lab_wire = serde_json::to_value(lab.prepare_session(populated_linux)).unwrap();
+        assert_eq!(lab_wire["computer"]["platform"], "linux");
     }
 
     #[test]
