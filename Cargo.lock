@@ -3229,6 +3229,8 @@ dependencies = [
  "opendyv-platform",
  "opendyv-protocol",
  "opendyv-transceiver",
+ "reqwest",
+ "semver",
  "serde_json",
  "tempfile",
  "tokio",

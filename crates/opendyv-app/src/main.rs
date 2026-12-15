@@ -1,8 +1,10 @@
 mod gui;
 mod runner;
+mod update;
 
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -36,6 +38,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    #[command(visible_alias = "upgrade", about = "Check for an opendyv release and show how to update")]
+    Update(update::Args),
     /// Inspect OS, display server (Wayland/X11/Windows/macOS), monitors, audio, input backend, and auth
     Doctor {
         #[arg(long)]
@@ -174,12 +178,15 @@ enum AuthAction {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
-
+async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
+    if !matches!(cli.command, Commands::Update(_)) {
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    }
+
     match cli.command {
+        Commands::Update(args) => return update::run(args).await,
         Commands::Doctor { json } => cmd_doctor(json).await?,
         Commands::Auth { action } => match action.unwrap_or(AuthAction::Status) {
             AuthAction::Status => cmd_auth_status().await?,
@@ -221,7 +228,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 struct DoctorAuthReport {
