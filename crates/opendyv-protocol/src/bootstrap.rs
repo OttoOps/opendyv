@@ -20,6 +20,10 @@ pub enum ReasoningEffort {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SkydiveAppBootstrap {
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub session_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub computer: Option<Computer>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,6 +56,11 @@ pub struct SkydiveAppBootstrap {
     pub inspect: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserving: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Computer {
+    pub platform: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

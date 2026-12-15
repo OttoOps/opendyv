@@ -50,6 +50,18 @@ impl SignalingClient {
         &self.endpoint
     }
 
+    pub(crate) fn uses_realtime_sd(&self) -> bool {
+        self.endpoint.host_str() == Some("chatgpt.com") && self.endpoint.path() == "/realtime/sd"
+    }
+
+    fn prepare_session(&self, mut session: SkydiveAppBootstrap) -> SkydiveAppBootstrap {
+        if self.uses_realtime_sd() {
+            session.session_type = Some("skydive".into());
+            session.computer = Some(opendyv_protocol::bootstrap::Computer { platform: std::env::consts::OS.into() });
+        }
+        session
+    }
+
     /// Performs the Skydive v1 HTTP SDP offer/answer exchange (`CallSdpExchangeClient`).
     pub async fn exchange_offer(
         &self,
@@ -57,6 +69,7 @@ impl SignalingClient {
         bootstrap: SkydiveAppBootstrap,
         sdp_offer: String,
     ) -> Result<SignalingResponse, TransceiverError> {
+        let bootstrap = self.prepare_session(bootstrap);
         let session_bytes = serde_json::to_vec(&bootstrap).map_err(ProtocolError::from)?;
         if session_bytes.len() > MAX_BOOTSTRAP_BYTES {
             return Err(ProtocolError::OfferTooLarge { size: session_bytes.len() }.into());
@@ -138,6 +151,18 @@ impl SignalingClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realtime_bootstrap_identifies_the_actual_platform_only_on_the_live_endpoint() {
+        for url in [None, Some("https+skydive-v1://chatgpt.com/realtime/sd?x=1")] {
+            let client = SignalingClient::new(url, None).unwrap();
+            let wire = serde_json::to_value(client.prepare_session(SkydiveAppBootstrap::default())).unwrap();
+            assert_eq!(wire, serde_json::json!({"type":"skydive","computer":{"platform":std::env::consts::OS}}));
+        }
+        let lab = SignalingClient::new(Some("http://127.0.0.1/realtime/sd"), None).unwrap();
+        let wire = serde_json::to_value(lab.prepare_session(SkydiveAppBootstrap::default())).unwrap();
+        assert_eq!(wire, serde_json::json!({}));
+    }
 
     #[test]
     fn normalizes_skydive_scheme() {

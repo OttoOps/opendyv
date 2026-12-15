@@ -48,6 +48,17 @@ impl Default for SessionConfig {
     }
 }
 
+impl SessionConfig {
+    fn peer_for(&self, signaling: &SignalingClient) -> PeerConfig {
+        let mut peer = self.peer.clone();
+        peer.enable_audio = self.enable_audio;
+        if signaling.uses_realtime_sd() {
+            peer.negotiated_channel_id = None;
+        }
+        peer
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionEvent {
     pub event: ServerEvent,
@@ -79,10 +90,8 @@ impl SkydiveSession {
         mut config: SessionConfig,
         shutdown: impl Future<Output = ()>,
     ) -> Result<Option<Self>, TransceiverError> {
-        let mut peer_cfg = config.peer.clone();
-        peer_cfg.enable_audio = config.enable_audio;
-
         let signaling = SignalingClient::new(config.signaling_url.as_deref(), config.preview_header.take())?;
+        let peer_cfg = config.peer_for(&signaling);
         let mut peer = TransceiverPeer::create(peer_cfg.clone()).await?;
         let pending_event = peer.pending_event();
         let overflow_diagnostics = peer.overflow_diagnostics();
@@ -397,9 +406,10 @@ async fn complete_startup(
 }
 
 fn startup_server_error(creds: &Credentials, code: Option<String>, message: Option<String>) -> TransceiverError {
-    let code = code.map(|c| creds.redact(&c));
-    let message = message.map(|m| creds.redact(&m));
-    TransceiverError::InvalidAnswer(format!("server error before session.created ({code:?}): {message:?}"))
+    let clean = |text: String| opendyv_auth::sanitize_diagnostic_text(&creds.redact(&text));
+    let code = code.map(clean).unwrap_or_else(|| "server error".into());
+    let message = message.map(clean).unwrap_or_else(|| "no reason provided".into());
+    TransceiverError::InvalidAnswer(format!("server error before session.created ({code}): {message}"))
 }
 
 fn redact_server_event(creds: &Credentials, event: ServerEvent) -> ServerEvent {
@@ -561,6 +571,15 @@ mod tests {
     use crate::peer::loopback_candidates_only;
 
     use super::*;
+
+    #[test]
+    fn live_channel_uses_dcep_while_the_lab_keeps_stream_zero() {
+        let config = SessionConfig::default();
+        let live = SignalingClient::new(None, None).unwrap();
+        let lab = SignalingClient::new(Some("http://127.0.0.1/realtime/sd"), None).unwrap();
+        assert_eq!(config.peer_for(&live).negotiated_channel_id, None);
+        assert_eq!(config.peer_for(&lab).negotiated_channel_id, Some(0));
+    }
 
     fn test_creds() -> Credentials {
         Credentials { access_token: "synthetic-secret-token".into(), account_id: None, source: AuthSource::EnvVar }

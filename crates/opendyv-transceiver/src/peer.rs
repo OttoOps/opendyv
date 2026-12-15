@@ -134,6 +134,8 @@ impl InboundAudioReceiver {
 
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
+    /// None opens an ordered channel in-band with DCEP.
+    pub negotiated_channel_id: Option<u16>,
     pub ice_servers: Vec<String>,
     /// Gathers only loopback host candidates, with no ICE servers and no mDNS, so ICE never leaves the
     /// host's loopback interface. For tests against a local peer.
@@ -152,6 +154,7 @@ pub struct PeerConfig {
 impl Default for PeerConfig {
     fn default() -> Self {
         Self {
+            negotiated_channel_id: Some(DATACHANNEL_ID),
             ice_servers: vec!["stun:stun.l.google.com:19302".to_string()],
             loopback_only: false,
             enable_audio: true,
@@ -587,7 +590,7 @@ impl TransceiverPeer {
     /// Creates the WebRTC peer connection matching `SkydiveTransceiver.LocalPeer`:
     /// - Video track `"screen"` with H.264 (`packetization-mode=1;level-asymmetry-allowed=1;profile-level-id=42e01f`)
     /// - Audio track with Opus 48 kHz stereo
-    /// - Pre-negotiated DataChannel (`negotiated: Some(0)`, `ordered: true`, `label: ""`)
+    /// - Ordered DataChannel with an empty label
     pub async fn create(config: PeerConfig) -> Result<Self, TransceiverError> {
         let lifecycle = Arc::new(watch::Sender::new(PeerLifecycle::default()));
         Self::create_with_lifecycle(config, lifecycle).await
@@ -710,7 +713,15 @@ impl TransceiverPeer {
                 .await?,
         );
 
-        let (video, audio, dc) = match setup_media_and_channel(&pc, config.enable_audio, h264_codec, opus_codec).await {
+        let (video, audio, dc) = match setup_media_and_channel(
+            &pc,
+            config.enable_audio,
+            config.negotiated_channel_id,
+            h264_codec,
+            opus_codec,
+        )
+        .await
+        {
             Ok(parts) => parts,
             Err(err) => {
                 let _ = pc.close().await;
@@ -1096,6 +1107,7 @@ impl TransceiverPeer {
 async fn setup_media_and_channel(
     pc: &Arc<dyn PeerConnection>,
     enable_audio: bool,
+    negotiated_channel_id: Option<u16>,
     h264_codec: RTCRtpCodec,
     opus_codec: RTCRtpCodec,
 ) -> Result<(MediaSender, Option<MediaSender>, Arc<dyn DataChannel>), TransceiverError> {
@@ -1150,9 +1162,7 @@ async fn setup_media_and_channel(
         None
     };
 
-    // Pre-negotiated DataChannel matching `SkydiveTransceiver.LocalPeer`:
-    // setIsNegotiated: true, setChannelId: 0, label: ""
-    let dc_init = RTCDataChannelInit { ordered: true, negotiated: Some(DATACHANNEL_ID), ..Default::default() };
+    let dc_init = RTCDataChannelInit { ordered: true, negotiated: negotiated_channel_id, ..Default::default() };
     let dc = pc.create_data_channel(DATACHANNEL_LABEL, Some(dc_init)).await?;
     Ok((video, audio, dc))
 }
@@ -1262,7 +1272,7 @@ fn spawn_data_channel_task(
             };
             match event {
                 DataChannelEvent::OnOpen => {
-                    info!("Skydive WebRTC DataChannel (id=0) opened");
+                    info!("Skydive WebRTC DataChannel (id={}) opened", dc.id());
                     lifecycle.send_if_modified(PeerLifecycle::mark_channel_open);
                 }
                 DataChannelEvent::OnMessage(msg) => match ServerEvent::parse_wire(&msg.data) {
@@ -1349,14 +1359,14 @@ fn spawn_data_channel_task(
                     });
                 }
                 DataChannelEvent::OnClose => {
-                    info!("Skydive WebRTC DataChannel (id=0) closed");
+                    info!("Skydive WebRTC DataChannel (id={}) closed", dc.id());
                     track_tasks.lock().unwrap_or_else(|e| e.into_inner()).close_sender();
                     lifecycle.send_if_modified(PeerLifecycle::mark_channel_closed);
                     mark_disconnected(&disconnected);
                     break;
                 }
                 DataChannelEvent::OnError => {
-                    warn!("Skydive WebRTC DataChannel (id=0) reported an error");
+                    warn!("Skydive WebRTC DataChannel (id={}) reported an error", dc.id());
                 }
                 _ => {}
             }

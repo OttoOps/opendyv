@@ -31,6 +31,8 @@ Skydive authenticates via the local Codex CLI / ChatGPT OAuth session:
     ```json
     {
       "session": {
+        "type": "skydive",
+        "computer": { "platform": "linux" },
         "model": "...",
         "messages": [],
         "context": "...",
@@ -47,6 +49,7 @@ Skydive authenticates via the local Codex CLI / ChatGPT OAuth session:
       }
     }
     ```
+- The default endpoint requires `session.type` and `session.computer.platform`. The client reports its build target. The example shows a Linux request, which the service rejected during live testing. Alternate endpoints retain the original bootstrap.
 - **HTTP Response** (`200 OK`):
   ```json
   {
@@ -62,7 +65,8 @@ Extracted directly from `SkydiveTransceiver.LocalPeer` (`0x100bd5478` and `0x100
 - **Video track**: Track ID `"screen"`, codec **H.264** (`profile-level-id`, `packetization-mode=1`, `level-asymmetry-allowed=1`), Annex-B frames.
 - **Audio track**: Codec **Opus** (48 kHz stereo PCM).
 - **DataChannel**:
-  - **Pre-negotiated**: `negotiated = true`, `id = 0`, `ordered = true`, `label = ""` (empty string).
+  - The default `chatgpt.com/realtime/sd` endpoint uses in-band negotiation (DCEP). The offline lab and alternate endpoints default to pre-negotiated stream 0. Both use ordered delivery and an empty label.
+  - Startup can fail after a successful SDP exchange. The client reads both nested `error.code` and `error.message` and the original top-level fields.
   - Message size limit: 65,536 bytes (`64 KiB`) UTF-8 JSON.
 - **ICE servers**: opendyv defaults to `stun:stun.l.google.com:19302`. `opendyv run --ice-server stun:<host>[:<port>]` (repeatable, STUN only) replaces it. `--no-ice-servers` (`PeerConfig.ice_servers = vec![]`) uses none and gathers host candidates only, loopback included, for offline local use.
 

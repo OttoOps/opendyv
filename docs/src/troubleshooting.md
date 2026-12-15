@@ -4,6 +4,17 @@ Start with `opendyv doctor`. It names the display server and input backend it
 detected, and its notes say what each backend needs. Set `RUST_LOG=debug` on
 any command for more detail, and read that log before you share it.
 
+## Live session rejected before `session.created`
+
+On December 15, 2026, the default Skydive endpoint rejected Linux with
+`Invalid value for session.computer.platform. Supported values are macos, windows.`
+This happens after WebRTC connects and before any desktop commands run.
+Changing Wayland permissions or switching to X11 cannot resolve that rejection.
+Use the [mock server](mock-server.md) to test the Linux client offline.
+
+The same endpoint rejected offers without an audio media section with HTTP 400.
+`--no-audio` intentionally omits that section and remains suitable for the lab.
+
 ## No Wayland input backend
 
 `opendyv doctor` reports the input backend as `Unavailable` with the note

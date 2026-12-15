@@ -172,7 +172,14 @@ impl ServerEvent {
         if bytes.len() > MAX_EVENT_BYTES {
             return Err(ProtocolError::EventTooLarge { size: bytes.len() });
         }
-        Ok(serde_json::from_slice(bytes)?)
+        let mut event = serde_json::from_slice(bytes)?;
+        if let Self::Error { code, message } = &mut event {
+            let value: serde_json::Value = serde_json::from_slice(bytes)?;
+            let nested = &value["error"];
+            *code = code.take().or_else(|| nested["code"].as_str().map(str::to_owned));
+            *message = message.take().or_else(|| nested["message"].as_str().map(str::to_owned));
+        }
+        Ok(event)
     }
 }
 
@@ -254,6 +261,17 @@ mod tests {
 
         let server_ev_extra = ServerEvent::parse_wire(br#"{"type":"audio_clear","event_id":"evt_1"}"#).unwrap();
         assert!(matches!(server_ev_extra, ServerEvent::AudioClear {}));
+    }
+
+    #[test]
+    fn reads_nested_realtime_errors_and_preserves_flat_fields() {
+        let nested = br#"{"type":"error","error":{"type":"invalid_request_error","code":"invalid_value","message":"Unsupported platform","param":"session.computer.platform"}}"#;
+        let flat = br#"{"type":"error","code":"invalid_value","message":"Unsupported platform"}"#;
+        for wire in [nested.as_slice(), flat.as_slice()] {
+            assert!(matches!(ServerEvent::parse_wire(wire).unwrap(),
+                ServerEvent::Error { code: Some(code), message: Some(message) }
+                if code == "invalid_value" && message == "Unsupported platform"));
+        }
     }
 
     #[test]
