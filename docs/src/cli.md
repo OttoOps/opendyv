@@ -108,8 +108,11 @@ approve, or `n`, `no`, `n <code>`, `no <code>`, or a blank line to deny; both
 the reply word and the code are case-insensitive. Before committing an
 approval, `opendyv` drains ready server events, so a cancellation, safety
 denial, or terminal session event still prevents approval even after a matching
-reply. Enter `/quit` or `/exit` to end the session. Any other line re-prompts
-until you enter a valid reply.
+reply. If a denial reply and a server cancellation or revocation are ready at
+the same time, the denial reply is handled first and reports a user denial
+while still draining ready transport events, releasing held inputs, and
+suppressing remaining and already-queued batches. Enter `/quit` or `/exit` to
+end the session. Any other line re-prompts until you enter a valid reply.
 
 Before printing a confirmation prompt, `opendyv` drains and discards lines
 waiting in its stdin queue. After printing and flushing the prompt, it records
@@ -121,11 +124,13 @@ batch finishes, if the session continues.
 
 With `--dry-run`, `opendyv` approves confirmations without prompting because it
 injects no input, even when stdin is not a terminal or has closed. A cancelled
-confirmation, a safety denial, or a queued `stop` or `hangup` still cancels the
-confirmation in `--dry-run`. Without `--dry-run`, `opendyv` denies
-confirmations when the executor returns an error releasing held inputs before
-prompting, when stdin is not a terminal, or when stdin reaches EOF without a
-valid reply.
+confirmation, a revoked earlier confirmation in the same batch, a safety
+denial, a queued `confirm.cancel`, or a `stop` or `hangup` later in the same
+batch still prevents approval in `--dry-run`; an incoming `stop` or `hangup`
+batch ends the session without approving it. Without `--dry-run`, `opendyv`
+denies confirmations when the executor returns an error releasing held inputs
+before prompting, when stdin is not a terminal, or when stdin reaches EOF
+without a valid reply.
 
 When Skydive cancels a command in the stream before it starts, `opendyv`
 produces no result and drops it unless a `ready` update identifies it as a
@@ -133,27 +138,37 @@ produces no result and drops it unless a `ready` update identifies it as a
 whether before or after its `ready` update arrives, `opendyv` keeps it so that
 reaching it reports a `confirmation cancelled` failure and suppresses the
 remaining commands in that batch and any already-queued batches. After
-pre-prompt input release succeeds, or in `--dry-run`, an uncancelled
-`confirm.cancel`, `stop`, or `hangup` already later in that batch or already
-queued prevents the prompt, reports a cancelled confirmation failure, and
-suppresses the remaining commands in that batch and any already-queued batches.
-That failure uses `confirmation cancelled by safety outcome` when a non-allowed
-safety outcome contributes to the cancellation decision, and `confirmation
-cancelled` otherwise. If pre-prompt input release fails outside `--dry-run`,
-`opendyv` denies the confirmation with a failed-release error before checking
-queued cancellations. While a `confirm` waits for your reply, stream
-cancellation for that `confirm` or an uncancelled `confirm.cancel` cancels it
-with that same cancellation failure and suppression. A standalone
-`confirm.cancel` that has already run does not cancel future `confirm`
-commands. While a non-`confirm` command in the same batch as an approved
-`confirm` is running, or before the next command in that batch starts,
+pre-prompt input release succeeds, or in `--dry-run`, `opendyv` drains ready
+transport events; an uncancelled `confirm.cancel`, `stop`, or `hangup` already
+later in that batch, an already-queued uncancelled `confirm.cancel`, or a
+stream cancellation drained there for that `confirm` or an earlier approved
+`confirm` in the same batch prevents the prompt, reports a cancelled
+confirmation failure, and suppresses the remaining commands in that batch and
+any already-queued batches. That failure uses `confirmation cancelled by safety
+outcome` when a non-allowed safety outcome contributes to the cancellation
+decision, and `confirmation cancelled` otherwise. If pre-prompt input release
+fails outside `--dry-run`, `opendyv` denies the confirmation with a
+failed-release error before checking queued cancellations. While a `confirm`
+waits for your reply, stream cancellation for that `confirm` or an earlier
+approved `confirm` in the same batch, or an uncancelled `confirm.cancel`,
+cancels it with that same cancellation failure and suppression (unless a ready
+denial reply is handled first, as noted above). A standalone `confirm.cancel`
+that has already run does not cancel future `confirm` commands. While a
+non-`confirm` command in the same batch as an approved `confirm` is running, or
+before the next command in that batch starts (including a later `confirm`),
 cancelling that approval or sending an uncancelled `confirm.cancel` interrupts
-any running command and suppresses the remaining commands in that batch and any
-already-queued batches. When Skydive cancels a running command, `opendyv`
-interrupts it where it can, reports it as failed, and suppresses the rest of
-that batch. If an accepted incoming batch carries an uncancelled `stop` or
-`hangup` while a confirmation prompt or command is active, that terminal
-command takes precedence; `opendyv` interrupts the active prompt or command,
+any running command and suppresses the remaining commands in that batch
+(without emitting a result for suppressed commands, unless the command is a
+`ready` `confirm` directly cancelled in the stream, which reports
+`confirmation cancelled`, or an earlier command failure or non-allowed safety
+outcome has already marked the batch failed, in which case other skipped
+commands report `skipped after earlier command failure`) and
+any already-queued batches. When Skydive cancels a running command, `opendyv` interrupts it where
+it can, reports it as failed, and suppresses the rest of that batch. If an
+accepted incoming batch carries an uncancelled `stop` or `hangup` before a
+command starts, in a pre-prompt or pre-commit drain (including in `--dry-run`),
+or while a confirmation prompt or command is active, that terminal command
+takes precedence; `opendyv` interrupts any active prompt or command,
 acknowledges `stop` or `hangup`, and ends the session without reporting a
 cancellation failure for the interrupted item.
 

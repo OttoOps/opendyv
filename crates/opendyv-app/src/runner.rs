@@ -2125,10 +2125,19 @@ fn remaining_batch_cancels_confirm(remaining: &[ReadyUpdate], tracker: &CommandS
     })
 }
 
+fn confirm_cancelled_in_tracker(
+    command_id: &str,
+    approved_confirm_ids: &[String],
+    stream_tracker: &CommandStreamTracker,
+) -> bool {
+    stream_tracker.is_cancelled(command_id) || approved_confirm_ids.iter().any(|cid| stream_tracker.is_cancelled(cid))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_confirmation<S, F>(
     session: &mut S,
     command_id: &str,
+    approved_confirm_ids: &[String],
     cmd: &CommandBody,
     remaining_in_batch: &[ReadyUpdate],
     next_confirm_seq: &mut u64,
@@ -2147,16 +2156,32 @@ where
     S: SessionTransport,
     F: Future<Output = ()>,
 {
-    // If a safety denial or control command cancelling this confirmation is already in
-    // memory (later in the same batch or in PendingEvents), honor it without blocking.
+    // Drain any transport events that arrived during pre-prompt input release or right
+    // before entering --dry-run approval so safety denials, terminal controls, and stream
+    // cancellations (for this confirm or an earlier approved confirm) take effect first.
+    match drain_ready_transport_events(session, config, batch_seq_tracker, stream_tracker, pending_events).await {
+        DrainOutcome::Exit { terminal_batch, fatal_error } => {
+            return ConfirmDecision::ExitSession { terminal_batch, fatal_error };
+        }
+        DrainOutcome::Continue { safety_blocked: true } => {
+            info!("Cancelling confirmation prompt because a non-allowed safety outcome arrived");
+            return ConfirmDecision::Cancelled { safety_blocked: true };
+        }
+        DrainOutcome::Continue { safety_blocked: false } => {}
+    }
+
+    // If a safety denial, stream cancellation/revocation, or control command cancelling
+    // this confirmation is already in memory (later in the same batch or in PendingEvents),
+    // honor it without blocking or committing a --dry-run approval.
     if pending_events.has_safety_denial() {
         info!("Cancelling confirmation prompt because a non-allowed safety outcome is already queued");
         return ConfirmDecision::Cancelled { safety_blocked: true };
     }
-    if remaining_batch_cancels_confirm(remaining_in_batch, stream_tracker)
+    if confirm_cancelled_in_tracker(command_id, approved_confirm_ids, stream_tracker)
+        || remaining_batch_cancels_confirm(remaining_in_batch, stream_tracker)
         || pending_events.has_control_cancelling_confirm(stream_tracker)
     {
-        info!("Cancelling confirmation prompt because a cancellation or stop control is already queued");
+        info!("Cancelling confirmation prompt because a cancellation or stop control is already active");
         return ConfirmDecision::Cancelled { safety_blocked: false };
     }
 
@@ -2268,8 +2293,11 @@ where
                                                 fatal_error: None,
                                             };
                                         }
-                                        if (!command_id.is_empty() && stream_tracker.is_cancelled(command_id))
-                                            || pending_events.has_control_cancelling_confirm(stream_tracker)
+                                        if confirm_cancelled_in_tracker(
+                                            command_id,
+                                            approved_confirm_ids,
+                                            stream_tracker,
+                                        ) || pending_events.has_control_cancelling_confirm(stream_tracker)
                                         {
                                             info!(confirm_seq, "Server cancellation arrived before approval committed");
                                             return ConfirmDecision::Cancelled { safety_blocked: false };
@@ -2335,13 +2363,13 @@ where
                                     fatal_error: Some(anyhow!("cancellation tracker capacity exceeded")),
                                 };
                             }
-                            IngestedBatch::StreamingOnly { cancelled_ids } => {
-                                if !command_id.is_empty() && cancelled_ids.iter().any(|id| id == command_id) {
+                            IngestedBatch::StreamingOnly { .. } => {
+                                if confirm_cancelled_in_tracker(command_id, approved_confirm_ids, stream_tracker) {
                                     info!(confirm_seq, "Pending confirmation cancelled by stream update");
                                     return ConfirmDecision::Cancelled { safety_blocked: false };
                                 }
                             }
-                            IngestedBatch::Ready { batch, cancelled_ids } => {
+                            IngestedBatch::Ready { batch, .. } => {
                                 if batch.first_terminal_index(stream_tracker).is_some() {
                                     info!("Exiting Skydive session on Stop/Hangup during confirmation prompt");
                                     return ConfirmDecision::ExitSession {
@@ -2350,7 +2378,7 @@ where
                                     };
                                 }
                                 let cancels_confirm = batch.has_cancel_confirmation(stream_tracker)
-                                    || (!command_id.is_empty() && cancelled_ids.iter().any(|id| id == command_id));
+                                    || confirm_cancelled_in_tracker(command_id, approved_confirm_ids, stream_tracker);
                                 if !pending_events.push_ready_batch(batch) {
                                     warn!("Deferred command queue overflowed during confirmation; tearing down session");
                                     return ConfirmDecision::ExitSession {
@@ -2679,9 +2707,14 @@ where
                         || (cmd.kind == CommandKind::Confirm && stream_tracker.is_cancelled(&u.id))
                     {
                         confirm_aborted = true;
-                        if let Err(err) = executor.release_all().await {
-                            warn!("Failed to release held inputs on cancelled confirmation: {err}");
-                        }
+                        let initial_release_failed = match executor.release_all().await {
+                            Ok(()) => false,
+                            Err(err) => {
+                                warn!("Failed to release held inputs on cancelled confirmation: {err}");
+                                true
+                            }
+                        };
+                        let mut retry_release_on_safety = false;
                         match drain_ready_transport_events(
                             session,
                             &config,
@@ -2693,10 +2726,8 @@ where
                         {
                             DrainOutcome::Continue { safety_blocked } => {
                                 if safety_blocked {
-                                    if let Err(err) = executor.release_all().await {
-                                        warn!("Failed to release held inputs on safety outcome: {err}");
-                                    }
                                     batch_failed = true;
+                                    retry_release_on_safety = initial_release_failed;
                                 }
                             }
                             DrainOutcome::Exit { terminal_batch, fatal_error } => {
@@ -2710,7 +2741,40 @@ where
                                 pending_terminal_batch = terminal_batch;
                             }
                         }
+                        if retry_release_on_safety {
+                            if let Err(err) = executor.release_all().await {
+                                warn!("Failed to release held inputs on safety outcome: {err}");
+                            }
+                            match drain_ready_transport_events(
+                                session,
+                                &config,
+                                &mut batch_seq_tracker,
+                                &mut stream_tracker,
+                                &mut pending_events,
+                            )
+                            .await
+                            {
+                                DrainOutcome::Continue { safety_blocked } => {
+                                    if safety_blocked {
+                                        batch_failed = true;
+                                    }
+                                }
+                                DrainOutcome::Exit { terminal_batch, fatal_error } => {
+                                    should_exit = true;
+                                    if let Some(err) = fatal_error {
+                                        exit_result = Err(err);
+                                    }
+                                    if terminal_batch.is_none() {
+                                        skip_send_results = true;
+                                    }
+                                    pending_terminal_batch = terminal_batch;
+                                }
+                            }
+                        }
                         pending_events.suppress_queued_commands();
+                        if pending_terminal_batch.is_some() {
+                            break;
+                        }
                         next_command_seq = next_command_seq.saturating_add(1);
                         let command_seq = next_command_seq;
                         let start_at = Instant::now();
@@ -2776,6 +2840,7 @@ where
                     let command_seq = next_command_seq;
                     let start_at = Instant::now();
                     let mut cancelled_active = false;
+                    let mut owned_input_cancelled = false;
                     let res = if cmd.kind == CommandKind::Confirm {
                         // Release any held keys/buttons before prompting so held modifiers cannot
                         // interfere with entering the confirmation challenge or alter guarded input.
@@ -2818,6 +2883,7 @@ where
                             match wait_for_confirmation(
                                 session,
                                 &u.id,
+                                &approved_confirm_ids,
                                 cmd,
                                 remaining,
                                 &mut next_confirm_seq,
@@ -2891,6 +2957,11 @@ where
                                 }
                                 ConfirmDecision::Cancelled { mut safety_blocked } => {
                                     confirm_aborted = true;
+                                    executor.cancel_owned_input().await;
+                                    owned_input_cancelled = true;
+                                    if let Err(err) = executor.release_all().await {
+                                        warn!("Failed to release held inputs on cancelled confirmation: {err}");
+                                    }
                                     match drain_ready_transport_events(
                                         session,
                                         &config,
@@ -2917,24 +2988,25 @@ where
                                     if safety_blocked {
                                         batch_failed = true;
                                     }
-                                    if let Err(err) = executor.release_all().await {
-                                        warn!("Failed to release held inputs on cancelled confirmation: {err}");
-                                    }
                                     pending_events.suppress_queued_commands();
-                                    Some(CommandExecutionResult {
-                                        command_id: u.id.clone(),
-                                        ok: false,
-                                        error: Some(
-                                            if safety_blocked {
-                                                "confirmation cancelled by safety outcome"
-                                            } else {
-                                                "confirmation cancelled"
-                                            }
-                                            .into(),
-                                        ),
-                                        output: Some("confirmation_cancelled".into()),
-                                        timing: None,
-                                    })
+                                    if pending_terminal_batch.is_some() {
+                                        None
+                                    } else {
+                                        Some(CommandExecutionResult {
+                                            command_id: u.id.clone(),
+                                            ok: false,
+                                            error: Some(
+                                                if safety_blocked {
+                                                    "confirmation cancelled by safety outcome"
+                                                } else {
+                                                    "confirmation cancelled"
+                                                }
+                                                .into(),
+                                            ),
+                                            output: Some("confirmation_cancelled".into()),
+                                            timing: None,
+                                        })
+                                    }
                                 }
                                 ConfirmDecision::ExitSession { terminal_batch, fatal_error } => {
                                     should_exit = true;
@@ -3213,7 +3285,9 @@ where
                         break;
                     };
                     if !res.ok {
-                        executor.cancel_owned_input().await;
+                        if !owned_input_cancelled {
+                            executor.cancel_owned_input().await;
+                        }
                         if cmd.kind != CommandKind::Confirm {
                             batch_failed = true;
                             if !cancelled_active && let Err(err) = executor.release_all().await {
@@ -6384,6 +6458,921 @@ mod tests {
             assert_eq!(sent[0].1.len(), 2);
             assert!(sent[0].1[0].ok);
             assert!(!sent[0].1[1].ok);
+        }
+    }
+
+    #[tokio::test]
+    async fn revoking_earlier_approved_confirm_while_trailing_confirm_waits_cancels_and_suppresses_deferred() {
+        // 1. Batch ending in a second Confirm [cf1, cf2] with a deferred continuation batch queued:
+        //    stream Cancelled for cf1 (StreamingOnly) while cf2 waits must cancel cf2 promptly
+        //    without stdin, release held inputs, and suppress the deferred Click.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf1", parse_dsl_line("confirm First?").unwrap()),
+                        ready_update("cf2", parse_dsl_line("confirm Second?").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            let mut results_rx = session.results_watcher();
+            tokio::spawn(async move {
+                let c1 = challenge_rx.recv().await.unwrap();
+                stdin_tx.send(StdinLine::now(format!("y {c1}"))).await.unwrap();
+                let _c2 = challenge_rx.recv().await.unwrap();
+                // Queue a deferred continuation batch, then revoke cf1 while cf2 waits.
+                ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(2),
+                        updates: vec![
+                            ready_update("deferred-click", parse_dsl_line("click").unwrap()),
+                            ready_update("deferred-release", CommandBody::empty(CommandKind::Release)),
+                        ],
+                    })
+                    .await
+                    .unwrap();
+                ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(3),
+                        updates: vec![stream_update(CommandUpdateOp::Cancelled, "cf1")],
+                    })
+                    .await
+                    .unwrap();
+                let _ = results_rx.wait_for(|&n| n >= 2).await;
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await;
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig {
+                        interactive_stdin: true,
+                        confirm_observer: Some(challenge_tx),
+                        ..Default::default()
+                    },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("revoking cf1 must cancel waiting cf2 promptly without stdin")
+            .unwrap();
+
+            assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Release]);
+            assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["deferred-release"]);
+            assert!(runner.release_calls.load(Ordering::SeqCst) >= 4);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0].0, Some(1));
+            assert_eq!(sent[0].1.len(), 2);
+            assert!(sent[0].1[0].ok);
+            assert!(!sent[0].1[1].ok);
+            assert_eq!(sent[0].1[1].output.as_deref(), Some("confirmation_cancelled"));
+            assert_eq!(sent[0].1[1].error.as_deref(), Some("confirmation cancelled"));
+            assert_eq!(sent[1].0, Some(2));
+            assert_eq!(sent[1].1.len(), 1);
+            assert_eq!(sent[1].1[0].command_id, "deferred-release");
+        }
+
+        // 2. Same [cf1, cf2] batch, but Cancelled for cf1 arrives inside a Ready batch carrying a
+        //    new Click + Release while cf2 waits: cf2 must cancel and the incoming Click must be
+        //    suppressed once queued.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf1", parse_dsl_line("confirm First?").unwrap()),
+                        ready_update("cf2", parse_dsl_line("confirm Second?").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            let mut results_rx = session.results_watcher();
+            tokio::spawn(async move {
+                let c1 = challenge_rx.recv().await.unwrap();
+                stdin_tx.send(StdinLine::now(format!("y {c1}"))).await.unwrap();
+                let _c2 = challenge_rx.recv().await.unwrap();
+                ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(2),
+                        updates: vec![
+                            stream_update(CommandUpdateOp::Cancelled, "cf1"),
+                            ready_update("inline-click", parse_dsl_line("click").unwrap()),
+                            ready_update("inline-release", CommandBody::empty(CommandKind::Release)),
+                        ],
+                    })
+                    .await
+                    .unwrap();
+                let _ = results_rx.wait_for(|&n| n >= 2).await;
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await;
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig {
+                        interactive_stdin: true,
+                        confirm_observer: Some(challenge_tx),
+                        ..Default::default()
+                    },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("Ready batch revoking cf1 must cancel waiting cf2 promptly")
+            .unwrap();
+
+            assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Release]);
+            assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["inline-release"]);
+            assert!(runner.release_calls.load(Ordering::SeqCst) >= 4);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert!(sent[0].1[0].ok);
+            assert!(!sent[0].1[1].ok);
+            assert_eq!(sent[0].1[1].output.as_deref(), Some("confirmation_cancelled"));
+        }
+
+        // 3. Simultaneous stdin approval for trailing cf2 and stream Cancelled for earlier cf1
+        //    must still reject cf2 approval in pre-commit drain and suppress queued deferred work.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf1", parse_dsl_line("confirm First?").unwrap()),
+                        ready_update("cf2", parse_dsl_line("confirm Second?").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            let mut results_rx = session.results_watcher();
+            tokio::spawn(async move {
+                let c1 = challenge_rx.recv().await.unwrap();
+                stdin_tx.send(StdinLine::now(format!("y {c1}"))).await.unwrap();
+                let c2 = challenge_rx.recv().await.unwrap();
+                ev_tx
+                    .try_send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(2),
+                        updates: vec![
+                            ready_update("deferred-click", parse_dsl_line("click").unwrap()),
+                            ready_update("deferred-release", CommandBody::empty(CommandKind::Release)),
+                        ],
+                    })
+                    .unwrap();
+                ev_tx
+                    .try_send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(3),
+                        updates: vec![stream_update(CommandUpdateOp::Cancelled, "cf1")],
+                    })
+                    .unwrap();
+                stdin_tx.try_send(StdinLine::now(format!("y {c2}"))).unwrap();
+                let _ = results_rx.wait_for(|&n| n >= 2).await;
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await;
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig {
+                        interactive_stdin: true,
+                        confirm_observer: Some(challenge_tx),
+                        ..Default::default()
+                    },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("simultaneous approval and earlier cf1 revocation must finish promptly")
+            .unwrap();
+
+            assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Release]);
+            assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["deferred-release"]);
+            assert!(runner.release_calls.load(Ordering::SeqCst) >= 4);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert!(sent[0].1[0].ok);
+            assert!(!sent[0].1[1].ok);
+            assert_eq!(sent[0].1[1].output.as_deref(), Some("confirmation_cancelled"));
+        }
+
+        // 4. Revocation of cf1 arriving during pre-prompt release_all for cf2 must cancel cf2
+        //    without prompting, release held inputs, and suppress deferred work.
+        {
+            struct InjectOnSecondReleaseRunner {
+                ev_tx: mpsc::Sender<ServerEvent>,
+                executed: Mutex<Vec<CommandKind>>,
+                release_calls: AtomicUsize,
+            }
+            impl CommandRunner for InjectOnSecondReleaseRunner {
+                async fn execute_cancellable(
+                    &self,
+                    command_id: &str,
+                    cmd: &CommandBody,
+                    _cancellation: Option<&watch::Receiver<bool>>,
+                ) -> CommandExecutionResult {
+                    self.executed.lock().unwrap().push(cmd.kind.clone());
+                    CommandExecutionResult {
+                        command_id: command_id.to_string(),
+                        ok: true,
+                        error: None,
+                        output: None,
+                        timing: None,
+                    }
+                }
+                async fn cancel_owned_input(&self) {}
+                async fn release_all(&self) -> Result<(), PlatformError> {
+                    let call = self.release_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if call == 2 {
+                        let _ = self
+                            .ev_tx
+                            .send(ServerEvent::ComputerCommands {
+                                batch_seq: Some(2),
+                                updates: vec![
+                                    ready_update("deferred-click", parse_dsl_line("click").unwrap()),
+                                    ready_update("deferred-release", CommandBody::empty(CommandKind::Release)),
+                                ],
+                            })
+                            .await;
+                        let _ = self
+                            .ev_tx
+                            .send(ServerEvent::ComputerCommands {
+                                batch_seq: Some(3),
+                                updates: vec![stream_update(CommandUpdateOp::Cancelled, "cf1")],
+                            })
+                            .await;
+                    }
+                    Ok(())
+                }
+            }
+
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = InjectOnSecondReleaseRunner {
+                ev_tx: ev_tx.clone(),
+                executed: Mutex::new(Vec::new()),
+                release_calls: AtomicUsize::new(0),
+            };
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf1", parse_dsl_line("confirm First?").unwrap()),
+                        ready_update("cf2", parse_dsl_line("confirm Second?").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            let mut results_rx = session.results_watcher();
+            let driver = tokio::spawn(async move {
+                let c1 = challenge_rx.recv().await.unwrap();
+                stdin_tx.send(StdinLine::now(format!("y {c1}"))).await.unwrap();
+                let _ = results_rx.wait_for(|&n| n >= 2).await;
+                let second_prompt = challenge_rx.try_recv();
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await;
+                second_prompt
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig {
+                        interactive_stdin: true,
+                        confirm_observer: Some(challenge_tx),
+                        ..Default::default()
+                    },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("revocation arriving during pre-prompt release_all must cancel cf2")
+            .unwrap();
+
+            assert!(driver.await.unwrap().is_err(), "cf2 must not prompt after cf1 is revoked during release_all");
+            assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Release]);
+            assert!(runner.release_calls.load(Ordering::SeqCst) >= 4);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert!(sent[0].1[0].ok);
+            assert!(!sent[0].1[1].ok);
+            assert_eq!(sent[0].1[1].output.as_deref(), Some("confirmation_cancelled"));
+        }
+
+        // 5. Direct --dry-run check: wait_for_confirmation must drain and observe stream
+        //    revocation of an earlier approved confirm before committing a dry-run approval.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let mut transport_closed = session.closed_watcher();
+            let mut batch_seq_tracker = BatchSeqTracker::default();
+            let mut stream_tracker = CommandStreamTracker::default();
+            let mut pending_events = PendingEvents::new();
+            let mut next_confirm_seq = 0;
+            let mut video_open = true;
+            let mut stdin_open = false;
+            let shutdown = std::future::pending::<()>();
+            tokio::pin!(shutdown);
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(2),
+                    updates: vec![stream_update(CommandUpdateOp::Cancelled, "cf1")],
+                })
+                .await
+                .unwrap();
+
+            let cmd = parse_dsl_line("confirm Second?").unwrap();
+            let decision = wait_for_confirmation(
+                &mut session,
+                "cf2",
+                &[String::from("cf1")],
+                &cmd,
+                &[],
+                &mut next_confirm_seq,
+                &EventLoopConfig { dry_run: true, interactive_stdin: false, ..Default::default() },
+                &mut transport_closed,
+                &mut batch_seq_tracker,
+                &mut stream_tracker,
+                &mut pending_events,
+                &mut frame_rx,
+                &mut video_open,
+                &mut stdin_rx,
+                &mut stdin_open,
+                shutdown,
+            )
+            .await;
+
+            assert!(matches!(decision, ConfirmDecision::Cancelled { safety_blocked: false }));
+        }
+
+        // 6. Revocation of cf1 arriving before trailing cf2 starts (detected at the pre-command
+        //    suppression check) must suppress cf2 without prompting or emitting a cf2 result,
+        //    release held inputs, and suppress already-queued deferred work.
+        {
+            struct InjectBeforeTrailingConfirmRunner {
+                ev_tx: mpsc::Sender<ServerEvent>,
+                executed_ids: Mutex<Vec<String>>,
+                release_calls: AtomicUsize,
+            }
+            impl CommandRunner for InjectBeforeTrailingConfirmRunner {
+                async fn execute_cancellable(
+                    &self,
+                    command_id: &str,
+                    _cmd: &CommandBody,
+                    _cancellation: Option<&watch::Receiver<bool>>,
+                ) -> CommandExecutionResult {
+                    self.executed_ids.lock().unwrap().push(command_id.to_string());
+                    if command_id == "mid-release" {
+                        let _ = self
+                            .ev_tx
+                            .send(ServerEvent::ComputerCommands {
+                                batch_seq: Some(2),
+                                updates: vec![
+                                    ready_update("deferred-click", parse_dsl_line("click").unwrap()),
+                                    ready_update("deferred-release", CommandBody::empty(CommandKind::Release)),
+                                ],
+                            })
+                            .await;
+                        let _ = self
+                            .ev_tx
+                            .send(ServerEvent::ComputerCommands {
+                                batch_seq: Some(3),
+                                updates: vec![stream_update(CommandUpdateOp::Cancelled, "cf1")],
+                            })
+                            .await;
+                    }
+                    CommandExecutionResult {
+                        command_id: command_id.to_string(),
+                        ok: true,
+                        error: None,
+                        output: None,
+                        timing: None,
+                    }
+                }
+                async fn cancel_owned_input(&self) {}
+                async fn release_all(&self) -> Result<(), PlatformError> {
+                    self.release_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            }
+
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = InjectBeforeTrailingConfirmRunner {
+                ev_tx: ev_tx.clone(),
+                executed_ids: Mutex::new(Vec::new()),
+                release_calls: AtomicUsize::new(0),
+            };
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf1", parse_dsl_line("confirm First?").unwrap()),
+                        ready_update("mid-release", CommandBody::empty(CommandKind::Release)),
+                        ready_update("cf2", parse_dsl_line("confirm Second?").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            let mut results_rx = session.results_watcher();
+            let driver = tokio::spawn(async move {
+                let c1 = challenge_rx.recv().await.unwrap();
+                stdin_tx.send(StdinLine::now(format!("y {c1}"))).await.unwrap();
+                let _ = results_rx.wait_for(|&n| n >= 2).await;
+                let second_prompt = challenge_rx.try_recv();
+                let _ = ev_tx
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await;
+                second_prompt
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig {
+                        interactive_stdin: true,
+                        confirm_observer: Some(challenge_tx),
+                        ..Default::default()
+                    },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("revocation arriving before trailing cf2 starts must suppress cf2 and deferred work")
+            .unwrap();
+
+            assert!(driver.await.unwrap().is_err(), "cf2 must not prompt when cf1 is revoked before cf2 starts");
+            assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["mid-release", "deferred-release"]);
+            // Pre-cf1 release, pre-cf2 revocation release, and teardown release.
+            assert!(runner.release_calls.load(Ordering::SeqCst) >= 3);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0].0, Some(1));
+            assert_eq!(sent[0].1.len(), 2);
+            assert!(sent[0].1[0].ok);
+            assert_eq!(sent[0].1[1].command_id, "mid-release");
+            assert_eq!(sent[1].0, Some(2));
+            assert_eq!(sent[1].1.len(), 1);
+            assert_eq!(sent[1].1[0].command_id, "deferred-release");
+        }
+
+        // 7. When cf1 revocation is consumed while cf2 waits and an already-ready incoming Stop
+        //    batch is drained in the cancellation handler, Stop takes precedence: cf1's result is
+        //    kept, cf2 omits a cancellation failure result, Stop is acknowledged, and session ends.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf1", parse_dsl_line("confirm First?").unwrap()),
+                        ready_update("cf2", parse_dsl_line("confirm Second?").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            let mut results_rx = session.results_watcher();
+            tokio::spawn(async move {
+                let c1 = challenge_rx.recv().await.unwrap();
+                stdin_tx.send(StdinLine::now(format!("y {c1}"))).await.unwrap();
+                let _c2 = challenge_rx.recv().await.unwrap();
+                // Enqueue revocation first and Stop immediately behind it so wait_for_confirmation
+                // consumes Cancelled("cf1") and the cancellation handler's drain picks up Stop.
+                ev_tx
+                    .try_send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(2),
+                        updates: vec![stream_update(CommandUpdateOp::Cancelled, "cf1")],
+                    })
+                    .unwrap();
+                ev_tx
+                    .try_send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(3),
+                        updates: vec![ready_update("s1", CommandBody::empty(CommandKind::Stop))],
+                    })
+                    .unwrap();
+                let _ = results_rx.wait_for(|&n| n >= 2).await;
+                drop(stdin_tx);
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig {
+                        interactive_stdin: true,
+                        confirm_observer: Some(challenge_tx),
+                        ..Default::default()
+                    },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("incoming Stop drained on revocation must take precedence and exit promptly")
+            .unwrap();
+
+            assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Stop]);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0].0, Some(1));
+            assert_eq!(sent[0].1.len(), 1);
+            assert_eq!(sent[0].1[0].command_id, "cf1");
+            assert!(sent[0].1[0].ok);
+            assert_eq!(sent[1].0, Some(3));
+            assert_eq!(sent[1].1.len(), 1);
+            assert_eq!(sent[1].1[0].command_id, "s1");
+            assert!(sent[1].1[0].ok);
+        }
+
+        // 8. When Stop arrives during cancel_owned_input() or release_all() inside
+        //    ConfirmDecision::Cancelled (after cf1 revocation cancels waiting cf2), finishing
+        //    both input cleanups before the final drain observes Stop, omits cf2's cancellation
+        //    failure, acknowledges Stop, and exits cleanly.
+        {
+            struct InjectStopOnCleanupRunner {
+                ev_tx: mpsc::Sender<ServerEvent>,
+                trigger_on_release_call: Option<usize>,
+                trigger_on_cancel_owned: bool,
+                stop_batch_seq: u64,
+                executed: Mutex<Vec<CommandKind>>,
+                release_calls: AtomicUsize,
+            }
+            impl CommandRunner for InjectStopOnCleanupRunner {
+                async fn execute_cancellable(
+                    &self,
+                    command_id: &str,
+                    cmd: &CommandBody,
+                    _cancellation: Option<&watch::Receiver<bool>>,
+                ) -> CommandExecutionResult {
+                    self.executed.lock().unwrap().push(cmd.kind.clone());
+                    CommandExecutionResult {
+                        command_id: command_id.to_string(),
+                        ok: true,
+                        error: None,
+                        output: None,
+                        timing: None,
+                    }
+                }
+                async fn cancel_owned_input(&self) {
+                    if self.trigger_on_cancel_owned {
+                        let _ = self
+                            .ev_tx
+                            .send(ServerEvent::ComputerCommands {
+                                batch_seq: Some(self.stop_batch_seq),
+                                updates: vec![ready_update("s-release", CommandBody::empty(CommandKind::Stop))],
+                            })
+                            .await;
+                    }
+                }
+                async fn release_all(&self) -> Result<(), PlatformError> {
+                    let call = self.release_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if self.trigger_on_release_call == Some(call) {
+                        let _ = self
+                            .ev_tx
+                            .send(ServerEvent::ComputerCommands {
+                                batch_seq: Some(self.stop_batch_seq),
+                                updates: vec![ready_update("s-release", CommandBody::empty(CommandKind::Stop))],
+                            })
+                            .await;
+                    }
+                    Ok(())
+                }
+            }
+
+            for (trigger_on_release_call, trigger_on_cancel_owned) in [(Some(3), false), (None, true)] {
+                let (ev_tx, ev_rx) = mpsc::channel(8);
+                let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+                let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+                let (challenge_tx, mut challenge_rx) = mpsc::unbounded_channel();
+                let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+                // Call 1: pre-cf1, Call 2: pre-cf2, Call 3: ConfirmDecision::Cancelled release_all().
+                let runner = InjectStopOnCleanupRunner {
+                    ev_tx: ev_tx.clone(),
+                    trigger_on_release_call,
+                    trigger_on_cancel_owned,
+                    stop_batch_seq: 3,
+                    executed: Mutex::new(Vec::new()),
+                    release_calls: AtomicUsize::new(0),
+                };
+                let overlay = OverlayState::new();
+
+                ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(1),
+                        updates: vec![
+                            ready_update("cf1", parse_dsl_line("confirm First?").unwrap()),
+                            ready_update("cf2", parse_dsl_line("confirm Second?").unwrap()),
+                        ],
+                    })
+                    .await
+                    .unwrap();
+
+                let mut results_rx = session.results_watcher();
+                tokio::spawn(async move {
+                    let c1 = challenge_rx.recv().await.unwrap();
+                    stdin_tx.send(StdinLine::now(format!("y {c1}"))).await.unwrap();
+                    let _c2 = challenge_rx.recv().await.unwrap();
+                    ev_tx
+                        .send(ServerEvent::ComputerCommands {
+                            batch_seq: Some(2),
+                            updates: vec![stream_update(CommandUpdateOp::Cancelled, "cf1")],
+                        })
+                        .await
+                        .unwrap();
+                    let _ = results_rx.wait_for(|&n| n >= 2).await;
+                    drop(stdin_tx);
+                });
+
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    run_event_loop_with_config(
+                        &mut session,
+                        &runner,
+                        &overlay,
+                        None,
+                        None,
+                        &mut frame_rx,
+                        &mut stdin_rx,
+                        EventLoopConfig {
+                            interactive_stdin: true,
+                            confirm_observer: Some(challenge_tx),
+                            ..Default::default()
+                        },
+                        std::future::pending(),
+                    ),
+                )
+                .await
+                .expect("Stop arriving during ConfirmDecision::Cancelled cleanup must take precedence")
+                .unwrap();
+
+                assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Stop]);
+                let sent = session.sent_results.lock().unwrap();
+                assert_eq!(sent.len(), 2);
+                assert_eq!(sent[0].0, Some(1));
+                assert_eq!(sent[0].1.len(), 1);
+                assert_eq!(sent[0].1[0].command_id, "cf1");
+                assert!(sent[0].1[0].ok);
+                assert_eq!(sent[1].0, Some(3));
+                assert_eq!(sent[1].1.len(), 1);
+                assert_eq!(sent[1].1[0].command_id, "s-release");
+                assert!(sent[1].1[0].ok);
+            }
+
+            // 9. When Stop arrives during release_all() for a pre-cancelled Confirm (including
+            //    alongside a non-allowed safety outcome), the single post-release cleanup drain
+            //    observes Stop without a second release_all(), omits the cancellation failure,
+            //    acknowledges Stop, and exits.
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = InjectStopOnCleanupRunner {
+                ev_tx: ev_tx.clone(),
+                trigger_on_release_call: Some(1),
+                trigger_on_cancel_owned: false,
+                stop_batch_seq: 2,
+                executed: Mutex::new(Vec::new()),
+                release_calls: AtomicUsize::new(0),
+            };
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf-pre", parse_dsl_line("confirm Pre-cancelled?").unwrap()),
+                        stream_update(CommandUpdateOp::Cancelled, "cf-pre"),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig { interactive_stdin: true, ..Default::default() },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("Stop arriving during pre-cancelled Confirm release_all must take precedence")
+            .unwrap();
+
+            assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Stop]);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, Some(2));
+            assert_eq!(sent[0].1.len(), 1);
+            assert_eq!(sent[0].1[0].command_id, "s-release");
+            assert!(sent[0].1[0].ok);
+        }
+
+        // 10. When the initial release_all() fails on a pre-cancelled Confirm and a non-allowed
+        //     safety outcome is drained, release_all() retries once, and if Stop arrives during
+        //     that retry, the final drain observes Stop, omits the cancellation failure, and exits.
+        {
+            struct FailFirstThenStopOnRetryRunner {
+                ev_tx: mpsc::Sender<ServerEvent>,
+                executed: Mutex<Vec<CommandKind>>,
+                release_calls: AtomicUsize,
+            }
+            impl CommandRunner for FailFirstThenStopOnRetryRunner {
+                async fn execute_cancellable(
+                    &self,
+                    command_id: &str,
+                    cmd: &CommandBody,
+                    _cancellation: Option<&watch::Receiver<bool>>,
+                ) -> CommandExecutionResult {
+                    self.executed.lock().unwrap().push(cmd.kind.clone());
+                    CommandExecutionResult {
+                        command_id: command_id.to_string(),
+                        ok: true,
+                        error: None,
+                        output: None,
+                        timing: None,
+                    }
+                }
+                async fn cancel_owned_input(&self) {}
+                async fn release_all(&self) -> Result<(), PlatformError> {
+                    let call = self.release_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if call == 1 {
+                        let _ = self
+                            .ev_tx
+                            .send(ServerEvent::ComputerSafetyFinished {
+                                outcome: SafetyOutcome::Blocked,
+                                explanation: Some("blocked".into()),
+                                check_id: Some("chk-1".into()),
+                            })
+                            .await;
+                        return Err(PlatformError::Input("transient release failure".into()));
+                    }
+                    if call == 2 {
+                        let _ = self
+                            .ev_tx
+                            .send(ServerEvent::ComputerCommands {
+                                batch_seq: Some(2),
+                                updates: vec![ready_update("s-retry", CommandBody::empty(CommandKind::Stop))],
+                            })
+                            .await;
+                    }
+                    Ok(())
+                }
+            }
+
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FailFirstThenStopOnRetryRunner {
+                ev_tx: ev_tx.clone(),
+                executed: Mutex::new(Vec::new()),
+                release_calls: AtomicUsize::new(0),
+            };
+            let overlay = OverlayState::new();
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf-pre-retry", parse_dsl_line("confirm Pre-cancelled?").unwrap()),
+                        stream_update(CommandUpdateOp::Cancelled, "cf-pre-retry"),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &overlay,
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig { interactive_stdin: true, ..Default::default() },
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("retry release_all on safety outcome followed by Stop must take precedence")
+            .unwrap();
+
+            // Call 1 (failed initial release), Call 2 (safety retry release), Call 3 (teardown).
+            assert!(runner.release_calls.load(Ordering::SeqCst) >= 3);
+            assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Stop]);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, Some(2));
+            assert_eq!(sent[0].1.len(), 1);
+            assert_eq!(sent[0].1[0].command_id, "s-retry");
+            assert!(sent[0].1[0].ok);
         }
     }
 
