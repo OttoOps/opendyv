@@ -1334,10 +1334,11 @@ fn click_key(
     if driver.needs_shift_reassert_after_unicode_click()
         && matches!(key, Key::Unicode(_))
         && held.is_key_confirmed_held(Key::Shift)
-        && !is_cancelled()
-        && let Err(err) = driver.key_cancellable(Key::Shift, Direction::Press, is_cancelled)
+        && let Err(err) = driver.key(Key::Shift, Direction::Press)
     {
+        held.record_release_uncertain(HeldInput::Key(Key::Shift));
         warn!("Failed to re-assert held Shift after Unicode key click: {err}");
+        return release_res.and(Err(err));
     }
 
     release_res
@@ -1848,6 +1849,7 @@ mod tests {
         fail_on_button: Option<(Button, Direction, String)>,
         text_chunk_delay: Option<Duration>,
         key_press_delay: Option<Duration>,
+        pause_key_release: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
     }
 
     impl MockDriverState {
@@ -1949,6 +1951,14 @@ mod tests {
                     return Err(PlatformError::Input(err));
                 }
                 st.record(DriverEvent::Key { key, direction });
+                if direction == Direction::Release
+                    && let Some((released, resume)) = st.pause_key_release.take()
+                {
+                    drop(st);
+                    released.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    return Ok(());
+                }
                 if direction == Direction::Press { st.key_press_delay } else { None }
             };
             if let Some(delay) = delay {
@@ -2473,6 +2483,52 @@ mod tests {
             vec![
                 DriverEvent::Key { key: Key::Control, direction: Direction::Press },
                 DriverEvent::Key { key: Key::Control, direction: Direction::Release },
+            ]
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn failed_x11_shift_restore_blocks_hotkeys_until_release() {
+        let (exec, state, _) = mock_executor(false);
+        assert!(exec.execute("hold", &parse_dsl_line("hold shift").unwrap()).await.ok);
+        state.lock().unwrap().fail_on_key = Some((Key::Shift, Direction::Press, "restore failed".into()));
+        let result = exec.execute("plus", &parse_dsl_line("press plus").unwrap()).await;
+        assert!(result.error.unwrap().contains("restore failed"));
+        let hotkey = parse_dsl_line("hotkey shift+delete").unwrap();
+        let blocked = exec.execute("blocked", &hotkey).await;
+        assert!(blocked.error.unwrap().contains("uncertain"));
+        exec.release_all().await.unwrap();
+        assert!(exec.execute("next", &hotkey).await.ok);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn dropping_unicode_press_restores_explicit_x11_shift_before_next_hotkey() {
+        let (exec, state, _) = mock_executor(false);
+        assert!(exec.execute("hold", &parse_dsl_line("hold shift").unwrap()).await.ok);
+        let (released, reached_release) = oneshot::channel();
+        let (resume, paused) = mpsc::channel();
+        state.lock().unwrap().pause_key_release = Some((released, paused));
+        let plus = parse_dsl_line("press plus").unwrap();
+        tokio::select! {
+            result = exec.execute("plus", &plus) => panic!("press finished before cancellation: {result:?}"),
+            released = reached_release => released.unwrap(),
+        }
+        resume.send(()).unwrap();
+
+        assert!(exec.execute("next", &parse_dsl_line("hotkey shift+delete").unwrap()).await.ok);
+        exec.release_all().await.unwrap();
+        assert_eq!(
+            state.lock().unwrap().events,
+            [
+                DriverEvent::Key { key: Key::Shift, direction: Direction::Press },
+                DriverEvent::Key { key: Key::Unicode('+'), direction: Direction::Press },
+                DriverEvent::Key { key: Key::Unicode('+'), direction: Direction::Release },
+                DriverEvent::Key { key: Key::Shift, direction: Direction::Press },
+                DriverEvent::Key { key: Key::Delete, direction: Direction::Press },
+                DriverEvent::Key { key: Key::Delete, direction: Direction::Release },
+                DriverEvent::Key { key: Key::Shift, direction: Direction::Release },
             ]
         );
     }
