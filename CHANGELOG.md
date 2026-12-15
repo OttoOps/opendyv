@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/OttoOps/opendyv/compare/v0.9.0...v0.10.0) - 2026-12-15
+
+### Added
+
+- *(platform,transceiver)* add Opus audio I/O
+
+### Fixed
+
+- *(platform)* bound X11 grabs during long scrolls
+- *(platform)* sync X11 Perfuncted pointer input
+- *(app)* observe confirm revocation during wait
+- *(platform)* cancel pending Wayland pf scripts
+- *(platform)* preserve clicks during X11 probes
+- *(platform)* allow time for short X11 scrolls
+- *(platform)* budget X11 scroll time by tick
+
 ## [0.9.0](https://github.com/OttoOps/opendyv/compare/v0.8.0...v0.9.0) - 2026-12-15
 
 ### Added
