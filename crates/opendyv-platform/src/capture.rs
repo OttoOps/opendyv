@@ -1517,15 +1517,20 @@ mod linux {
         }
     }
 
+    fn check_pointer_cancelled(cancelled: &AtomicBool) -> Result<(), CheckError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(CheckError::Protocol(PlatformError::Input("pf command cancelled".into())));
+        }
+        Ok(())
+    }
+
     fn verify_topology_unchanged_before_press(
         conn: &RustConnection<DeadlineStream>,
         root: Window,
         expected: RandrTimestamps,
         cancelled: &AtomicBool,
     ) -> Result<(), CheckError> {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(CheckError::Protocol(PlatformError::Input("pf command cancelled".into())));
-        }
+        check_pointer_cancelled(cancelled)?;
         let current = query_randr_timestamps(conn, root).map_err(CheckError::Transport)?;
         let saw_event = drain_topology_change_events(conn, root).map_err(CheckError::Transport)?;
         if current != expected || saw_event {
@@ -1664,9 +1669,7 @@ mod linux {
                             )));
                         }
                     }
-                    if cancelled.load(Ordering::Acquire) {
-                        return Err(CheckError::Protocol(PlatformError::Input("pf command cancelled".into())));
-                    }
+                    check_pointer_cancelled(cancelled)?;
                     send_checked_button_press_release(conn, button, button_may_be_down)?;
                 }
             }
@@ -1686,9 +1689,7 @@ mod linux {
                         "X11 RandR configuration changed during the input check".into(),
                     )));
                 }
-                if cancelled.load(Ordering::Acquire) {
-                    return Err(CheckError::Protocol(PlatformError::Input("pf command cancelled".into())));
-                }
+                check_pointer_cancelled(cancelled)?;
                 let written_before_press = conn.stream().bytes_written();
                 let press = match fake_pointer_button(conn, true, button) {
                     Ok(cookie) => cookie,
@@ -1717,6 +1718,7 @@ mod linux {
                         ))));
                     }
                 }
+                check_pointer_cancelled(cancelled)?;
                 let move_to = fake_pointer_motion(conn, root, to_x, to_y).map_err(CheckError::Transport)?;
                 let release = fake_pointer_button(conn, false, button).map_err(CheckError::Transport)?;
                 conn.sync()
@@ -1770,9 +1772,7 @@ mod linux {
                             )));
                         }
                     }
-                    if cancelled.load(Ordering::Acquire) {
-                        return Err(CheckError::Protocol(PlatformError::Input("pf command cancelled".into())));
-                    }
+                    check_pointer_cancelled(cancelled)?;
                     send_checked_button_press_release(conn, button, button_may_be_down)?;
                 }
             }
@@ -1895,6 +1895,9 @@ mod linux {
             ) {
                 Ok(next_tick) => {
                     grab.release().map_err(|e| (e, None))?;
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err((PlatformError::Input("pf command cancelled".into()), None));
+                    }
                     let Some(offset) = next_tick else { return Ok(()) };
                     scroll_offset = offset;
                     previous_ts = Some(expected_ts);
@@ -3418,7 +3421,7 @@ mod tests {
             grab_sync: Option<Arc<(Mutex<bool>, Condvar)>>,
             wait_for_ungrab: bool,
             on_first_resources: Option<Arc<dyn Fn() + Send + Sync>>,
-            on_first_button_release: Option<Arc<dyn Fn() + Send + Sync>>,
+            on_pointer_event: Option<Arc<dyn Fn(u8) + Send + Sync>>,
         }
 
         impl MockX11Config {
@@ -3438,7 +3441,7 @@ mod tests {
                     grab_sync: None,
                     wait_for_ungrab: false,
                     on_first_resources: None,
-                    on_first_button_release: None,
+                    on_pointer_event: None,
                 }
             }
         }
@@ -3672,6 +3675,9 @@ mod tests {
                                 t.currently_grabbed = false;
                                 let count = t.fake_inputs.len();
                                 t.inputs_at_ungrab.push(count);
+                            }
+                            if let Some(hook) = &config.on_pointer_event {
+                                hook(xproto::UNGRAB_SERVER_REQUEST);
                             }
                             match config.fault {
                                 DispatchFault::MoveOutputOnUngrab => config.outputs.lock().unwrap()[0].x = 1,
@@ -4023,13 +4029,13 @@ mod tests {
                                         DispatchFault::ConfinePointerTo(cx, cy) => pointer = (cx, cy),
                                         _ => pointer = (root_x, root_y),
                                     }
-                                } else if event_type == xproto::BUTTON_RELEASE_EVENT {
-                                    if let DispatchFault::DriftPointerAfterFirstClick(dx, dy) = config.fault {
-                                        pointer = (dx, dy);
-                                    }
-                                    if let Some(hook) = &config.on_first_button_release {
-                                        hook();
-                                    }
+                                } else if event_type == xproto::BUTTON_RELEASE_EVENT
+                                    && let DispatchFault::DriftPointerAfterFirstClick(dx, dy) = config.fault
+                                {
+                                    pointer = (dx, dy);
+                                }
+                                if let Some(hook) = &config.on_pointer_event {
+                                    hook(event_type);
                                 }
                             }
                             other => panic!("unexpected XTEST minor opcode {other}"),
@@ -4228,6 +4234,118 @@ mod tests {
                 let button = if i < vertical_ticks { 5 } else { 6 };
                 assert_eq!((pair[0].event_type, pair[0].detail), (xproto::BUTTON_PRESS_EVENT, button));
                 assert_eq!((pair[1].event_type, pair[1].detail), (xproto::BUTTON_RELEASE_EVENT, button));
+            }
+        }
+
+        #[test]
+        fn x11_cancel_after_drag_press_releases_without_destination_motion() {
+            let selected = selected_dp1();
+            let mut config =
+                MockX11Config::simple(800, 600, vec![dual_outputs().remove(0)], (100, 100), DispatchFault::None);
+            let cancelled = cancel_on(&mut config, xproto::BUTTON_PRESS_EVENT);
+            let request = X11PointerRequest::Drag { from_x: 10, from_y: 20, to_x: 300, to_y: 400, button: 3 };
+            let (result, trace) = run_wire_dispatch(config, selected.id, false, &cancelled, |snap, ptr, _| {
+                validate_x11_pointer_dispatch(snap, ptr, &selected, request)
+            });
+            let (err, held) = result.unwrap_err();
+            assert!(err.to_string().contains("cancelled"), "{err}");
+            assert_eq!(held, None);
+            assert_eq!(
+                trace.fake_inputs.iter().map(|ev| (ev.event_type, ev.detail)).collect::<Vec<_>>(),
+                [(xproto::MOTION_NOTIFY_EVENT, 0), (xproto::BUTTON_PRESS_EVENT, 3), (xproto::BUTTON_RELEASE_EVENT, 3)]
+            );
+            assert_eq!((trace.fake_inputs[0].root_x, trace.fake_inputs[0].root_y), (10, 20));
+            assert_eq!(trace.inputs_at_ungrab, [3]);
+        }
+
+        #[test]
+        fn x11_cancelled_transport_recovers_drag_button_before_next_command() {
+            let selected = selected_dp1();
+            let config =
+                || MockX11Config::simple(800, 600, vec![dual_outputs().remove(0)], (100, 100), DispatchFault::None);
+            let mut drag = config();
+            let cancelled = cancel_on(&mut drag, xproto::BUTTON_PRESS_EVENT);
+            let (listener, display) = bind_mock_x11_tcp();
+            let trace = Arc::new(Mutex::new(MockX11Trace::default()));
+            let recorded = Arc::clone(&trace);
+            let server = thread::spawn(move || {
+                for connection in [drag, config(), config()] {
+                    spawn_mock_x11_server(expect_mock_client(&listener), connection, Arc::clone(&recorded))
+                        .join()
+                        .unwrap();
+                }
+            });
+            let dispatch = |request, flag| {
+                x11_dispatch_pointer(
+                    &display,
+                    selected.id,
+                    false,
+                    Instant::now() + Duration::from_secs(2),
+                    flag,
+                    |snap, ptr| validate_x11_pointer_dispatch(snap, ptr, &selected, request),
+                )
+            };
+            let err = dispatch(
+                X11PointerRequest::Drag { from_x: 10, from_y: 20, to_x: 300, to_y: 400, button: 3 },
+                cancelled,
+            )
+            .unwrap_err();
+            assert_eq!(err.unreleased_button, None, "{err:?}");
+            dispatch(X11PointerRequest::MoveAbsolute { x: 40, y: 50 }, Arc::new(AtomicBool::new(false))).unwrap();
+            server.join().unwrap();
+            let trace = trace.lock().unwrap();
+            assert_eq!(
+                trace.fake_inputs.iter().map(|ev| (ev.event_type, ev.detail)).collect::<Vec<_>>(),
+                [
+                    (xproto::MOTION_NOTIFY_EVENT, 0),
+                    (xproto::BUTTON_PRESS_EVENT, 3),
+                    (xproto::BUTTON_RELEASE_EVENT, 3),
+                    (xproto::MOTION_NOTIFY_EVENT, 0)
+                ]
+            );
+            assert_eq!((trace.fake_inputs[3].root_x, trace.fake_inputs[3].root_y), (40, 50));
+        }
+
+        fn cancel_on(config: &mut MockX11Config, event: u8) -> Arc<AtomicBool> {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&cancelled);
+            config.on_pointer_event = Some(Arc::new(move |seen| {
+                if seen == event {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }));
+            cancelled
+        }
+
+        #[test]
+        fn x11_cancel_stops_repeats_and_scroll_across_grab_yields() {
+            let selected = selected_dp1();
+            for (request, event, button) in [
+                (X11PointerRequest::ClickInPlace { button: 2, repeat: 3 }, xproto::BUTTON_RELEASE_EVENT, 2),
+                (X11PointerRequest::Scroll { dy: 1, dx: -4 }, xproto::BUTTON_RELEASE_EVENT, 5),
+                (X11PointerRequest::Scroll { dy: -120, dx: 4 }, xproto::UNGRAB_SERVER_REQUEST, 4),
+            ] {
+                let mut config =
+                    MockX11Config::simple(800, 600, vec![dual_outputs().remove(0)], (100, 100), DispatchFault::None);
+                let cancelled = cancel_on(&mut config, event);
+                let (result, trace) = run_wire_dispatch(config, selected.id, true, &cancelled, |snap, ptr, _| {
+                    validate_x11_pointer_dispatch(snap, ptr, &selected, request)
+                });
+                let (err, held) = result.unwrap_err();
+                assert!(err.to_string().contains("cancelled"), "{err}");
+                assert_eq!(held, None);
+                assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+                let count = trace.fake_inputs.len();
+                if event == xproto::BUTTON_RELEASE_EVENT {
+                    assert_eq!(count, 2);
+                } else {
+                    assert!((2..2 * 120).contains(&count));
+                }
+                assert_eq!(trace.inputs_at_ungrab, [count]);
+                for pair in trace.fake_inputs.chunks(2) {
+                    assert_eq!((pair[0].event_type, pair[0].detail), (xproto::BUTTON_PRESS_EVENT, button));
+                    assert_eq!((pair[1].event_type, pair[1].detail), (xproto::BUTTON_RELEASE_EVENT, button));
+                }
             }
         }
 
@@ -4714,26 +4832,6 @@ mod tests {
             );
             assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
 
-            let cancel_after_first_tick = Arc::new(AtomicBool::new(false));
-            let cancel_cb = Arc::clone(&cancel_after_first_tick);
-            let mut scroll_cfg =
-                MockX11Config::simple(800, 600, vec![dual_outputs().remove(0)], (100, 100), DispatchFault::None);
-            scroll_cfg.on_first_button_release = Some(Arc::new(move || {
-                cancel_cb.store(true, Ordering::SeqCst);
-            }));
-            let (res, trace) = run_wire_dispatch(scroll_cfg, dp1.id, true, &cancel_after_first_tick, |snap, ptr, _| {
-                validate_x11_pointer_dispatch(snap, ptr, &dp1, X11PointerRequest::Scroll { dy: 5, dx: 0 })
-            });
-            let (err, maybe_button) = res.unwrap_err();
-            assert!(err.to_string().contains("cancelled"), "{err}");
-            assert!(maybe_button.is_none());
-            assert_eq!(
-                trace.fake_inputs.iter().map(|ev| (ev.event_type, ev.detail)).collect::<Vec<_>>(),
-                vec![(xproto::BUTTON_PRESS_EVENT, 5), (xproto::BUTTON_RELEASE_EVENT, 5)],
-                "multi-tick scroll must stop after the first tick once cancelled"
-            );
-            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
-
             let (res, trace) = run_wire_dispatch(
                 MockX11Config::simple(1824, 768, dual_outputs(), (810, 20), DispatchFault::IgnorePointerMotion),
                 hdmi.id,
@@ -4998,7 +5096,7 @@ mod tests {
                         grab_sync: Some(Arc::clone(&grab_sync_srv)),
                         wait_for_ungrab: true,
                         on_first_resources: None,
-                        on_first_button_release: None,
+                        on_pointer_event: None,
                     },
                     t2,
                 );
@@ -5018,7 +5116,7 @@ mod tests {
                                 trigger();
                             }
                         })),
-                        on_first_button_release: None,
+                        on_pointer_event: None,
                     },
                     t1,
                 );
@@ -5034,7 +5132,7 @@ mod tests {
                         grab_sync: None,
                         wait_for_ungrab: false,
                         on_first_resources: None,
-                        on_first_button_release: None,
+                        on_pointer_event: None,
                     },
                     t3,
                 );

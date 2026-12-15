@@ -1,9 +1,10 @@
 //! Ordered commands over the public `pf run - --input-only` script interface.
+use std::pin::Pin;
 use std::process::Stdio;
 
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 
@@ -19,11 +20,19 @@ pub(super) struct Cancellation<'a> {
     pub(super) signal: CommandCancellation<'a>,
 }
 
+pub(super) enum Record<'a> {
+    Info,
+    Input(&'a str),
+    Down(String),
+    Up,
+}
+
 pub(super) struct Script {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     pub(super) held: Vec<String>,
+    at_boundary: bool,
 }
 
 impl Script {
@@ -35,12 +44,12 @@ impl Script {
             .map_err(|err| input_error(format!("could not start pf script: {err}")))?;
         let stdin = child.stdin.take().ok_or_else(|| input_error("pf script stdin unavailable"))?;
         let stdout = child.stdout.take().ok_or_else(|| input_error("pf script stdout unavailable"))?;
-        Ok(Self { child, stdin, stdout: BufReader::new(stdout), held: Vec::new() })
+        Ok(Self { child, stdin, stdout: BufReader::new(stdout), held: Vec::new(), at_boundary: true })
     }
 
     pub(super) async fn command(
         &mut self,
-        line: Option<&str>,
+        record: Record<'_>,
         cancellation: Cancellation<'_>,
     ) -> Result<(), PlatformError> {
         let reply = tokio::select! {
@@ -48,19 +57,47 @@ impl Script {
             _ = wait_for_command_cancellation(cancellation.signal) => Err(input_error("pf script cancelled")),
             _ = cancellation.session.wait_for_cancel_epoch(cancellation.start_epoch) => Err(input_error("pf script cancelled")),
             _ = tokio::signal::ctrl_c() => Err(input_error("pf script interrupted")),
-            result = tokio::time::timeout(COMMAND_TIMEOUT, self.exchange(line)) => {
+            result = tokio::time::timeout(COMMAND_TIMEOUT, self.exchange(record, cancellation)) => {
                 result.map_err(|_| input_error("pf script timed out"))?
             }
         }?;
         validate_native_input(&reply)
     }
 
-    async fn exchange(&mut self, line: Option<&str>) -> Result<Vec<u8>, PlatformError> {
+    async fn exchange(&mut self, record: Record<'_>, cancellation: Cancellation<'_>) -> Result<Vec<u8>, PlatformError> {
         // Dispatch stops on a malformed or failed action. The following info
         // response confirms that dispatch completed, with no claim about the
         // receiving application. Only the adapter generates script commands.
-        let request = line.map_or_else(|| "info\n".to_owned(), |line| format!("{line}\ninfo\n"));
-        self.stdin.write_all(request.as_bytes()).await.map_err(|_| input_error("could not write pf script"))?;
+        let request = match &record {
+            Record::Info => "info\n".to_owned(),
+            Record::Input(line) => format!("{line}\ninfo\n"),
+            Record::Down(key) => format!("key \"{{{key} down}}\"\ninfo\n"),
+            Record::Up => format!("key \"{{{} up}}\"\ninfo\n", self.held.last().expect("held key")),
+        };
+        let mut remaining = request.as_bytes();
+        while !remaining.is_empty() {
+            let written = std::future::poll_fn(|cx| {
+                let poll = cancellation.session.if_active(cancellation.signal, cancellation.start_epoch, || {
+                    Ok(Pin::new(&mut self.stdin).poll_write(cx, remaining))
+                })?;
+                poll.map(|result| match result {
+                    Ok(count) if count > 0 => Ok(count),
+                    _ => Err(input_error("could not write pf script")),
+                })
+            })
+            .await?;
+            remaining = &remaining[written..];
+            self.at_boundary = remaining.is_empty();
+        }
+        // A cancelled reply does not retract a queued key transition. Cleanup
+        // follows the same pipe in order, without consuming a stale info reply.
+        match record {
+            Record::Down(key) => self.held.push(key),
+            Record::Up => {
+                self.held.pop();
+            }
+            _ => {}
+        }
         let mut response = Vec::new();
         let mut bounded = (&mut self.stdout).take(MAX_RESPONSE_BYTES + 1);
         loop {
@@ -81,11 +118,19 @@ impl Script {
     }
 
     pub(super) async fn close(self) -> Result<(), PlatformError> {
-        let Self { mut child, stdin, stdout: _, held: _ } = self;
-        // EOF unblocks the script reader. On Sway, disconnecting the native
-        // virtual keyboard releases its pressed keys even if pf was killed.
-        drop(stdin);
-        match tokio::time::timeout(CLEANUP_TIMEOUT, child.wait()).await {
+        let Self { mut child, mut stdin, mut stdout, held, at_boundary } = self;
+        let shutdown = async {
+            if at_boundary {
+                for key in held.iter().rev() {
+                    stdin.write_all(format!("key \"{{{key} up}}\"\n").as_bytes()).await?;
+                }
+            }
+            // EOF also disconnects the native keyboard if the stream was interrupted.
+            drop(stdin);
+            tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+            child.wait().await
+        };
+        match tokio::time::timeout(CLEANUP_TIMEOUT, shutdown).await {
             Ok(Ok(status)) if status.success() => Ok(()),
             Ok(Ok(status)) => Err(input_error(format!("pf script exited with {status}"))),
             _ => {
@@ -130,12 +175,17 @@ fn validate_native_input(report: &[u8]) -> Result<(), PlatformError> {
     Ok(())
 }
 
-/// Keep the operand on one record and escape the characters that are
-/// structural inside a double-quoted field.
-pub(super) fn text_command(text: &str) -> Result<String, PlatformError> {
+pub(super) fn validate_text(text: &str) -> Result<(), PlatformError> {
     if text.contains('{') || text.chars().any(char::is_control) {
         return Err(input_error("release held keys before typing an opening brace or a control character"));
     }
+    Ok(())
+}
+
+/// Keep the operand on one record and escape the characters that are
+/// structural inside a double-quoted field.
+pub(super) fn text_command(text: &str) -> Result<String, PlatformError> {
+    validate_text(text)?;
     let mut line = String::from("type -- \"");
     for ch in text.chars() {
         if matches!(ch, '\\' | '"') {

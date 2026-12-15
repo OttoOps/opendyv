@@ -12,18 +12,20 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, OnceCell};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::capture::{X11DispatchError, X11InputSnapshot, X11VerifiedPointerAction};
 use crate::input::{CommandCancellation, wait_for_command_cancellation};
 use crate::{DisplayInfo, DisplayServer, PlatformError};
 
 mod script;
-use script::Script;
+use script::{Record, Script};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024;
 const MAX_TEXT_BYTES: usize = 4096;
+const TEXT_CHUNK_GRAPHEMES: usize = 8;
 const MAX_SCROLL_CLICKS: u32 = 120;
 pub(crate) const X11_LAYOUT_TIMEOUT: Duration = Duration::from_secs(2);
 const X11_SCROLL_TICK_BUDGET: Duration = Duration::from_millis(250);
@@ -258,17 +260,17 @@ impl Perfuncted {
         Ok(process)
     }
 
-    fn spawn_if_active<T>(
+    fn if_active<T>(
         &self,
         cancellation: CommandCancellation<'_>,
         start_epoch: u64,
-        spawn: impl FnOnce() -> Result<T, PlatformError>,
+        action: impl FnOnce() -> Result<T, PlatformError>,
     ) -> Result<T, PlatformError> {
         let state = self.x11_state.lock().unwrap_or_else(|e| e.into_inner());
         if cancellation.is_some_and(|signal| *signal.borrow()) || state.cancel_epoch != start_epoch {
             return Err(input_error("pf command cancelled"));
         }
-        spawn()
+        action()
     }
 
     async fn run(
@@ -287,7 +289,7 @@ impl Perfuncted {
         } else {
             Stdio::null()
         });
-        let mut child = self.spawn_if_active(cancellation, start_epoch, || {
+        let mut child = self.if_active(cancellation, start_epoch, || {
             process.spawn().map_err(|err| input_error(format!("could not start pf: {err}")))
         })?;
         let complete = tokio::time::timeout(COMMAND_TIMEOUT, exchange(&mut child, invocation.stdin.as_deref()));
@@ -325,18 +327,19 @@ impl Perfuncted {
         // Own the child inside this future, so cancelling any in-flight action
         // drops the connection instead of restoring unconfirmed held state.
         let mut script = state.take();
-        match self.execute_ordered(display, cmd, &mut script, cancellation, start_epoch).await {
-            Ok(()) => {
-                *state = script;
+        let result = self.execute_ordered(display, cmd, &mut script, cancellation, start_epoch).await;
+        let result = result.and_then(|()| {
+            self.if_active(cancellation, start_epoch, || {
+                *state = script.take();
                 Ok(None)
-            }
-            Err(error) => {
-                if let Some(script) = script {
-                    let _ = script.close().await;
-                }
-                Err(error)
-            }
+            })
+        });
+        if let (Err(error), Some(script)) = (&result, script)
+            && let Err(cleanup) = script.close().await
+        {
+            return Err(input_error(format!("{error}; {cleanup}")));
         }
+        result
     }
 
     fn cancel_epoch(&self) -> u64 {
@@ -451,7 +454,7 @@ impl Perfuncted {
         self.cancel_notify.notify_waiters();
         let mut state = self.script.lock().await;
         if let Some(script) = state.take() {
-            let _ = script.close().await;
+            script.close().await?;
         }
         self.release_pending_x11_button().await
     }
@@ -473,27 +476,25 @@ impl Perfuncted {
                 return Err(input_error("release takes no operands and releases all held keys"));
             }
             if let Some(script) = held {
-                while let Some(key) = script.held.last() {
-                    let line = format!("key \"{{{key} up}}\"");
-                    script.command(Some(&line), script_cancel).await?;
-                    script.held.pop();
+                while !script.held.is_empty() {
+                    script.command(Record::Up, script_cancel).await?;
                 }
             }
-            if matches!(self.target, Target::X11(_)) {
-                tokio::select! {
-                    biased;
-                    _ = wait_for_command_cancellation(cancellation) => {
-                        self.signal_x11_inflight_cancel();
-                        return Err(input_error("pf command cancelled"));
-                    }
-                    _ = self.wait_for_cancel_epoch(start_epoch) => {
-                        return Err(input_error("pf command cancelled"));
-                    }
-                    res = self.release_pending_x11_button() => {
-                        res?;
-                    }
+        }
+        if matches!(self.target, Target::X11(_)) {
+            tokio::select! {
+                biased;
+                _ = wait_for_command_cancellation(cancellation) => {
+                    self.signal_x11_inflight_cancel();
+                    return Err(input_error("pf command cancelled"));
                 }
+                _ = self.wait_for_cancel_epoch(start_epoch) => {
+                    return Err(input_error("pf command cancelled"));
+                }
+                res = self.release_pending_x11_button() => res?,
             }
+        }
+        if cmd.kind == CommandKind::Release {
             return Ok(());
         }
         let modern = *self
@@ -521,8 +522,8 @@ impl Perfuncted {
                 // Sway seat without other devices, tearing the last device
                 // down between one-shots can drop clicks during reacquisition.
                 let process = self.process(&Invocation::new(script::ARGS).args)?;
-                let script = self.spawn_if_active(cancellation, start_epoch, || Script::spawn(process))?;
-                held.insert(script).command(None, script_cancel).await?;
+                let script = self.if_active(cancellation, start_epoch, || Script::spawn(process))?;
+                held.insert(script).command(Record::Info, script_cancel).await?;
             }
             &native_display
         } else {
@@ -535,7 +536,7 @@ impl Perfuncted {
             return Self::hold(cmd, held.as_mut().expect("native Wayland script initialized"), script_cancel).await;
         }
         if let Some(script) = held {
-            script.command(None, script_cancel).await?;
+            script.command(Record::Info, script_cancel).await?;
         }
         if !wayland
             && matches!(cmd.kind, CommandKind::Move | CommandKind::Click | CommandKind::Drag | CommandKind::Scroll)
@@ -556,15 +557,21 @@ impl Perfuncted {
             self.run(call, false, cancellation, start_epoch).await?;
         } else {
             let invocations = plan(display, cmd, modern)?;
-            for invocation in invocations {
+            if held.as_ref().is_some_and(|script| !script.held.is_empty()) && cmd.kind == CommandKind::Text {
+                script::validate_text(cmd.text.as_deref().unwrap_or_default())?;
+            }
+            for (index, invocation) in invocations.into_iter().enumerate() {
+                if wayland && index > 0 {
+                    self.scoped_display(display, "wayland", cancellation, start_epoch).await?;
+                }
                 match (held.as_mut().filter(|script| !script.held.is_empty()), invocation.args[0].as_str()) {
                     (Some(script), "key") => {
                         let keys = &invocation.args[2];
-                        script.command(Some(&format!("key \"{keys}\"")), script_cancel).await?;
+                        script.command(Record::Input(&format!("key \"{keys}\"")), script_cancel).await?;
                     }
                     (Some(script), "type") => {
                         let line = script::text_command(invocation.stdin.as_deref().unwrap_or_default())?;
-                        script.command(Some(&line), script_cancel).await?;
+                        script.command(Record::Input(&line), script_cancel).await?;
                     }
                     _ => {
                         self.run(invocation, false, cancellation, start_epoch).await?;
@@ -573,7 +580,7 @@ impl Perfuncted {
             }
         }
         if let Some(script) = held {
-            script.command(None, script_cancel).await?;
+            script.command(Record::Info, script_cancel).await?;
         }
         Ok(())
     }
@@ -588,13 +595,11 @@ impl Perfuncted {
             return Err(input_error("Perfuncted does not support mouse button holds; use an atomic drag"));
         }
         let key = key_name(name)?;
-        script.command(None, cancellation).await?;
+        script.command(Record::Info, cancellation).await?;
         if script.held.contains(&key) {
             return Err(input_error("key is already held by the Perfuncted session"));
         }
-        script.command(Some(&format!("key \"{{{key} down}}\"")), cancellation).await?;
-        script.held.push(key);
-        Ok(())
+        script.command(Record::Down(key), cancellation).await
     }
 
     async fn scoped_display(
@@ -630,19 +635,6 @@ impl Perfuncted {
             return Err(input_error("X11 pointer dispatch requires an X11 session"));
         };
         let display = display.to_str().ok_or_else(|| input_error("X11 DISPLAY is not valid UTF-8"))?.to_owned();
-        tokio::select! {
-            biased;
-            _ = wait_for_command_cancellation(cancellation) => {
-                self.signal_x11_inflight_cancel();
-                return Err(input_error("pf command cancelled"));
-            }
-            _ = self.wait_for_cancel_epoch(start_epoch) => {
-                return Err(input_error("pf command cancelled"));
-            }
-            res = self.release_pending_x11_button() => {
-                res?;
-            }
-        }
         #[cfg(test)]
         if let Some((paused, resume)) = &self.before_x11_register {
             let wait = resume.notified();
@@ -947,7 +939,7 @@ fn offset_x11_point(x: i32, y: i32, dx: i32, dy: i32) -> Result<(i32, i32), Plat
     Ok((axis(x, dx)?, axis(y, dy)?))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Invocation {
     args: Vec<String>,
     stdin: Option<String>,
@@ -1138,13 +1130,10 @@ fn key_invocation(expression: String) -> Invocation {
     Invocation::new(&["key", "--", &format!("{{{expression}}}")])
 }
 
-fn literal(text: &str) -> Result<Invocation, PlatformError> {
-    if text.len() > MAX_TEXT_BYTES || text.contains('\0') {
-        return Err(input_error("pf literal text exceeds its size limit or contains NUL"));
-    }
+fn literal(text: &str) -> Invocation {
     let mut call = Invocation::new(&["type", "--stdin"]);
     call.stdin = Some(text.to_owned());
-    Ok(call)
+    call
 }
 
 fn plan(display: &DisplayInfo, cmd: &CommandBody, modern: bool) -> Result<Vec<Invocation>, PlatformError> {
@@ -1160,14 +1149,9 @@ fn plan(display: &DisplayInfo, cmd: &CommandBody, modern: bool) -> Result<Vec<In
             if cmd.relative == Some(true) {
                 return Err(input_error("pf click requires absolute coordinates"));
             }
-            let count = match cmd.action.as_deref() {
-                None | Some("single") | Some("click") => "1",
-                Some("double") => "2",
-                Some("triple") => "3",
-                _ => return Err(input_error("unsupported click action")),
-            };
+            let count = click_repeat(cmd.action.as_deref())?;
             let mut call =
-                Invocation::new(&["click", "--button", mouse_button(cmd.button.as_deref())?, "--repeat", count]);
+                Invocation::new(&["click", "--button", mouse_button(cmd.button.as_deref())?, "--repeat", "1"]);
             if cmd.x.is_some() || cmd.y.is_some() {
                 let (x, y) = coordinates(cmd)?;
                 let (x, y) = point(display, x, y)?;
@@ -1175,7 +1159,7 @@ fn plan(display: &DisplayInfo, cmd: &CommandBody, modern: bool) -> Result<Vec<In
             } else if !modern {
                 return Err(input_error("clicking at the current pointer requires pf 2.3.1 or newer"));
             }
-            call
+            return Ok(vec![call; usize::from(count)]);
         }
         CommandKind::Drag => {
             let button = mouse_button(cmd.button.as_deref())?;
@@ -1221,15 +1205,24 @@ fn plan(display: &DisplayInfo, cmd: &CommandBody, modern: bool) -> Result<Vec<In
         }
         CommandKind::Text => {
             let text = cmd.text.as_deref().unwrap_or_default();
-            if text.is_empty() {
-                return Ok(Vec::new());
+            if text.len() > MAX_TEXT_BYTES || text.contains('\0') {
+                return Err(input_error("pf literal text exceeds its size limit or contains NUL"));
             }
-            literal(text)?
+            let mut calls = Vec::new();
+            let mut start = 0;
+            for (end, _) in text.grapheme_indices(true).step_by(TEXT_CHUNK_GRAPHEMES).skip(1) {
+                calls.push(literal(&text[start..end]));
+                start = end;
+            }
+            if start < text.len() {
+                calls.push(literal(&text[start..]));
+            }
+            return Ok(calls);
         }
         CommandKind::Press => {
             let key = cmd.key.as_deref().or(cmd.character.as_deref()).ok_or_else(|| input_error("missing key"))?;
             if key.chars().count() == 1 && !key.chars().any(char::is_control) {
-                return Ok(vec![literal(key)?]);
+                return Ok(vec![literal(key)]);
             }
             key_invocation(key_name(key)?)
         }
@@ -1340,10 +1333,11 @@ mod tests {
         cmd.y = Some(0.5);
         cmd.action = Some("triple".into());
         cmd.button = Some("right".into());
-        assert_eq!(
-            plan(&display(), &cmd, false).unwrap()[0].args,
-            ["click", "--button", "3", "--repeat", "3", "--x", "300", "--y", "350"]
-        );
+        let clicks = plan(&display(), &cmd, false).unwrap();
+        assert_eq!(clicks.len(), 3);
+        for click in clicks {
+            assert_eq!(click.args, ["click", "--button", "3", "--repeat", "1", "--x", "300", "--y", "350"]);
+        }
         cmd = CommandBody::empty(CommandKind::Drag);
         cmd.from = Some(CommandPoint { x: 0.25, y: 0.5 });
         cmd.to = Some(CommandPoint { x: 0.5, y: 0.5 });
@@ -1361,8 +1355,8 @@ mod tests {
         let text = "--help {ctrl+q}\nHi";
         cmd.text = Some(text.into());
         let invocations = plan(&display(), &cmd, false).unwrap();
-        assert_eq!(invocations[0].args, ["type", "--stdin"]);
-        assert_eq!(invocations[0].stdin.as_deref(), Some(text));
+        assert!(invocations.iter().all(|call| call.args == ["type", "--stdin"]));
+        assert_eq!(invocations.iter().map(|call| call.stdin.as_deref().unwrap()).collect::<String>(), text);
         cmd.text = Some("a".repeat(MAX_TEXT_BYTES + 1));
         assert!(plan(&display(), &cmd, false).is_err());
 
@@ -1675,8 +1669,8 @@ mod tests {
         drop(release_tx);
         let err = result.unwrap_err();
         assert!(err.to_string().contains("cancelled"), "{err}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(pf.x11_actions().is_empty(), "{:?}", pf.x11_actions());
+        pf.backend.execute(&selected, &cmd, None).await.unwrap();
+        assert_eq!(pf.x11_actions(), [X11VerifiedPointerAction::Move { x: 0, y: 0, verify_destination: false }]);
     }
 
     #[tokio::test]
@@ -1774,9 +1768,14 @@ mod tests {
         assert!(err.to_string().contains("mouse button 1"), "{err}");
         assert_eq!(dispatch_calls.load(Ordering::SeqCst), 1, "must not start a new pointer command while button held");
 
+        let text = r#"{"type":"text","text":"ok"}"#;
+        assert!(pf.run(&selected, text).await.unwrap_err().to_string().contains("mouse button 1"));
+        assert!(pf.pf_input().is_empty());
         release_should_fail.store(false, Ordering::Release);
+        pf.run(&selected, text).await.unwrap();
+        assert_eq!(pf.pf_input(), ["type --stdin"]);
         pf.backend.cancel().await.unwrap();
-        assert_eq!(*release_attempts.lock().unwrap(), [1, 1, 1]);
+        assert_eq!(*release_attempts.lock().unwrap(), [1, 1, 1, 1]);
         pf.run(&selected, POINTER_GESTURES[0]).await.unwrap();
         assert_eq!(dispatch_calls.load(Ordering::SeqCst), 2);
     }
@@ -1966,6 +1965,140 @@ mod tests {
         assert!(exec_res.unwrap_err().to_string().contains("cancelled"));
         cancel_res.unwrap();
         assert_eq!(dispatch_calls.load(Ordering::SeqCst), 0, "worker must never start after cancel_epoch advanced");
+    }
+
+    impl FakePf {
+        fn wayland(name: &str) -> (Self, std::os::unix::net::UnixListener) {
+            let mut pf = Self::new(name);
+            let path = pf.dir.join("wayland");
+            let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            pf.backend.target = Target::Wayland(path.clone(), socket_identity(&path).unwrap());
+            std::fs::write(&pf.backend.executable, r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$1" in
+  version) echo 'pf 2.3.1' ;;
+  output) echo '[{"name":"test","backend":"wayland","available":true,"geometry":{"x":0,"y":0,"w":800,"h":600},"resolution_w":800,"resolution_h":600,"scale":1,"scale_numerator":1,"scale_denominator":1}]' ;;
+  run)
+    while IFS= read -r line; do
+      if test "$line" = info; then
+        if test -f skip; then
+          rm skip
+          touch waiting
+          continue
+        fi
+        echo '{"capabilities":{"input":{"supported":true,"backend":"*input.WlVirtualBackend","operations":["keyboard","pointer","click","scroll","drag"]}}
+}'
+      else
+        printf '%s\n' "$line" >> input
+        if test -f pause; then mv pause skip; fi
+      fi
+    done
+    echo closed >> input ;;
+  *)
+    printf '%s\n' "$*" >> input
+    if test "$1" = type; then cat >> text; fi
+    if test -f pause; then mv pause waiting; exec sleep 10; fi ;;
+esac
+"#).unwrap();
+            pf.backend.executable_id = FileIdentity::read(&pf.backend.executable).unwrap();
+            (pf, socket)
+        }
+
+        async fn interrupt(&self, selected: &DisplayInfo, cmd: &CommandBody, watch: bool) {
+            std::fs::write(self.dir.join("pause"), "").unwrap();
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let exec = self.backend.execute(selected, cmd, watch.then_some(&rx));
+            let cancel = async {
+                while !self.dir.join("waiting").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if watch {
+                    tx.send(true).unwrap();
+                } else {
+                    self.backend.cancel().await.unwrap();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(exec, cancel) })
+                .await
+                .expect("interrupted pf command did not settle");
+            assert!(result.unwrap_err().to_string().contains("cancelled"));
+            assert!(self.backend.script.lock().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn wayland_cli_cancellation_preserves_text_boundaries_and_recovers() {
+        let (pf, _socket) = FakePf::wayland("cli-text");
+        let selected = monitor(1, "test", 0, 800, 600);
+        let mut text = CommandBody::empty(CommandKind::Text);
+        let prefix = "ab\tc\\de\r\n";
+        let rest = "1234567👩🏽‍💻e\u{301}\n{ctrl+a}";
+        text.text = Some(format!("{prefix}{rest}"));
+        pf.interrupt(&selected, &text, true).await;
+        assert_eq!(pf.pf_input(), ["type --stdin", "closed"]);
+        assert_eq!(std::fs::read_to_string(pf.dir.join("text")).unwrap(), prefix);
+        pf.backend.execute(&selected, &text, None).await.unwrap();
+        assert_eq!(std::fs::read_to_string(pf.dir.join("text")).unwrap(), format!("{prefix}{prefix}{rest}"));
+        let calls = plan(&selected, &text, true).unwrap();
+        assert_eq!(calls[1].stdin.as_deref(), Some("1234567👩🏽‍💻"));
+        pf.backend.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wayland_cancel_stops_repeated_clicks_and_releases_held_keys() {
+        let (pf, _socket) = FakePf::wayland("cli-click");
+        let selected = monitor(1, "test", 0, 800, 600);
+        pf.run(&selected, r#"{"type":"hold","key":"shift"}"#).await.unwrap();
+        let mut click = CommandBody::empty(CommandKind::Click);
+        click.action = Some("triple".into());
+        pf.interrupt(&selected, &click, false).await;
+        assert_eq!(
+            pf.pf_input(),
+            [r#"key "{shift down}""#, "click --button 1 --repeat 1", r#"key "{shift up}""#, "closed"]
+        );
+        pf.run(&selected, r#"{"type":"click"}"#).await.unwrap();
+        assert_eq!(pf.pf_input().last().unwrap(), "click --button 1 --repeat 1");
+        pf.backend.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wayland_cancel_during_script_reply_releases_each_key_once() {
+        for kind in [CommandKind::Hold, CommandKind::Text, CommandKind::Release] {
+            let (pf, _socket) = FakePf::wayland(&format!("script-{kind:?}"));
+            let selected = monitor(1, "test", 0, 800, 600);
+            pf.run(&selected, r#"{"type":"hold","key":"ctrl"}"#).await.unwrap();
+            if kind != CommandKind::Hold {
+                pf.run(&selected, r#"{"type":"hold","key":"shift"}"#).await.unwrap();
+            }
+            let mut cmd = CommandBody::empty(kind.clone());
+            let mut expected = vec![r#"key "{ctrl down}""#, r#"key "{shift down}""#];
+            match kind {
+                CommandKind::Hold => cmd.key = Some("shift".into()),
+                CommandKind::Text => {
+                    cmd.text = Some("abcdefghmore".into());
+                    expected.push(r#"type -- "abcdefgh""#);
+                }
+                _ => {}
+            }
+            pf.interrupt(&selected, &cmd, kind != CommandKind::Release).await;
+            pf.backend.cancel().await.unwrap();
+            expected.extend([r#"key "{shift up}""#, r#"key "{ctrl up}""#, "closed"]);
+            assert_eq!(pf.pf_input(), expected);
+            pf.run(&selected, r#"{"type":"press","key":"enter"}"#).await.unwrap();
+            expected.push("key -- {enter}");
+            assert_eq!(pf.pf_input(), expected);
+            pf.backend.cancel().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn wayland_rejects_unsafe_held_text_before_any_chunk() {
+        let (pf, _socket) = FakePf::wayland("held-validation");
+        let selected = monitor(1, "test", 0, 800, 600);
+        pf.run(&selected, r#"{"type":"hold","key":"shift"}"#).await.unwrap();
+        assert!(pf.run(&selected, r#"{"type":"text","text":"12345678\n{f1}"}"#).await.is_err());
+        assert_eq!(pf.pf_input(), [r#"key "{shift down}""#, r#"key "{shift up}""#, "closed"]);
     }
 
     #[tokio::test]
