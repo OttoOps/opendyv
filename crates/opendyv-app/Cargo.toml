@@ -16,7 +16,6 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 eframe.workspace = true
-egui.workspace = true
 opendyv-auth = { path = "../opendyv-auth" }
 opendyv-platform = { path = "../opendyv-platform" }
 opendyv-protocol = { path = "../opendyv-protocol" }

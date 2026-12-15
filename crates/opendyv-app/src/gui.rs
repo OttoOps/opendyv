@@ -38,7 +38,7 @@ impl eframe::App for OpenDyvGui {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -47,7 +47,7 @@ impl eframe::App for OpenDyvGui {
                     .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(120, 180, 255, 90)))
                     .inner_margin(egui::Margin::same(14)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading(egui::RichText::new("opendyv").color(egui::Color32::from_rgb(125, 211, 252)).strong());
                     ui.label(egui::RichText::new(&self.status).small().color(egui::Color32::LIGHT_GRAY));
