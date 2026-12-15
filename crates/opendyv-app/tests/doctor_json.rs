@@ -128,7 +128,8 @@ fn doctor_json_emits_single_json_object_on_stdout_when_wayland_falls_back() {
         assert_eq!(parsed["platform"]["linux"]["session"]["xdg_session_type"], serde_json::json!("wayland"));
         assert_eq!(parsed["platform"]["linux"]["session"]["wayland_display_set"], serde_json::json!(true));
         assert_eq!(parsed["platform"]["linux"]["portal"]["session_bus_available"], serde_json::json!(false));
-        assert_eq!(parsed["platform"]["linux"]["pipewire"]["socket_reachable"], serde_json::json!(false));
+        assert_eq!(parsed["platform"]["linux"]["pipewire"]["socket_present"], serde_json::json!(false));
+        assert_eq!(parsed["platform"]["linux"]["pipewire"]["socket_accessible"], serde_json::json!(false));
         assert_eq!(parsed["platform"]["linux"]["x11"]["display_set"], serde_json::json!(true));
         assert_eq!(parsed["platform"]["linux"]["x11"]["server_reachable"], serde_json::json!(false));
         assert!(
@@ -223,23 +224,62 @@ fn doctor_json_reports_valid_and_expired_auth_json_freshness_without_leaking_sec
         expired_body,
         "opendyv doctor must never mutate auth.json"
     );
+
+    // Existing API-key-only auth.json with a fake codex binary on PATH must NOT claim "no auth.json found".
+    let fake_bin = temp.path().join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let fake_codex = fake_bin.join("codex");
+    std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(&auth_path, r#"{"auth_mode":"apikey"}"#).unwrap();
+    let apikey_out = isolated_doctor_cmd(temp.path())
+        .args(["doctor", "--json"])
+        .env("CODEX_HOME", &codex_dir)
+        .env("PATH", &fake_bin)
+        .output()
+        .expect("doctor --json apikey");
+    assert!(apikey_out.status.success());
+    let apikey_parsed: serde_json::Value = serde_json::from_slice(&apikey_out.stdout).unwrap();
+    assert_eq!(apikey_parsed["auth"]["authenticated"], serde_json::json!(false));
+    let summary = apikey_parsed["auth"]["summary"].as_str().unwrap();
+    assert!(summary.contains("API key"), "expected specific API-key diagnosis, got: {summary}");
+    assert!(!summary.contains("no auth.json found"), "must not claim missing auth.json when file exists: {summary}");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn doctor_probes_simulated_linux_wayland_x11_and_headless_states_offline() {
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixDatagram, UnixListener};
 
     let temp = TempDirGuard::new("opendyv-doctor-linux-states");
     let valid_jwt = synthetic_jwt(r#"{"exp":4102444800}"#);
 
-    // 1. Simulated Wayland with reachable PipeWire stream socket and reachable ydotoold DGRAM socket.
-    let _pw_listener = UnixListener::bind(temp.path().join("pipewire-0")).expect("bind fake pipewire socket");
+    // 1. Simulated Wayland with PipeWire socket (must NOT be connected to) and reachable ydotoold DGRAM socket.
+    let pw_listener = UnixListener::bind(temp.path().join("pipewire-0")).expect("bind fake pipewire socket");
+    pw_listener.set_nonblocking(true).unwrap();
     let _ydotoold_sock =
         UnixDatagram::bind(temp.path().join(".ydotool_socket")).expect("bind fake ydotoold dgram socket");
 
+    // Fake `ydotool` on PATH that logs its env and outputs 1.x flags; doctor must strip OPENDYV_* secrets.
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let ydotool_env_log = temp.path().join("ydotool-env.log");
+    let fake_ydotool = bin_dir.join("ydotool");
+    std::fs::write(
+        &fake_ydotool,
+        format!("#!/bin/sh\nexport -p > '{}'\necho '--absolute --wheel'\n", ydotool_env_log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ydotool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
     let wayland_json_out = isolated_doctor_cmd(temp.path())
         .args(["doctor", "--json"])
+        .env("PATH", &bin_dir)
         .env("XDG_SESSION_TYPE", "wayland")
         .env("WAYLAND_DISPLAY", "nonexistent-wayland")
         .env("OPENDYV_ACCESS_TOKEN", &valid_jwt)
@@ -251,13 +291,25 @@ fn doctor_probes_simulated_linux_wayland_x11_and_headless_states_offline() {
     let wayland_parsed: serde_json::Value = serde_json::from_str(&wayland_stdout).unwrap();
     assert_eq!(wayland_parsed["platform"]["display_server"], serde_json::json!("wayland"));
     assert_eq!(wayland_parsed["platform"]["linux"]["pipewire"]["socket_present"], serde_json::json!(true));
-    assert_eq!(wayland_parsed["platform"]["linux"]["pipewire"]["socket_reachable"], serde_json::json!(true));
+    assert_eq!(wayland_parsed["platform"]["linux"]["pipewire"]["socket_accessible"], serde_json::json!(true));
     assert_eq!(wayland_parsed["platform"]["linux"]["ydotool"]["socket_present"], serde_json::json!(true));
     assert_eq!(wayland_parsed["platform"]["linux"]["ydotool"]["socket_reachable"], serde_json::json!(true));
+    assert_eq!(wayland_parsed["platform"]["linux"]["ydotool"]["cli_compatible"], serde_json::json!(true));
     assert_eq!(wayland_parsed["platform"]["linux"]["portal"]["session_bus_available"], serde_json::json!(false));
     assert_eq!(wayland_parsed["platform"]["linux"]["x11"]["display_set"], serde_json::json!(false));
     assert!(!wayland_stdout.contains("acct-wayland-secret"));
     assert!(!wayland_stdout.contains(&valid_jwt));
+
+    // PipeWire probe must never connect to a socket-activated listener.
+    assert!(
+        matches!(pw_listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "doctor connected to pipewire-0 socket and could trigger systemd activation"
+    );
+    // ydotool subprocess must never inherit OPENDYV_ACCESS_TOKEN or OPENDYV_ACCOUNT_ID.
+    let ydotool_env = std::fs::read_to_string(&ydotool_env_log).expect("ydotool env log written on Wayland");
+    assert!(!ydotool_env.contains(&valid_jwt), "ydotool inherited access token: {ydotool_env}");
+    assert!(!ydotool_env.contains("acct-wayland-secret"), "ydotool inherited account_id: {ydotool_env}");
+    let _ = std::fs::remove_file(&ydotool_env_log);
 
     let wayland_human_out = isolated_doctor_cmd(temp.path())
         .args(["doctor"])
@@ -270,22 +322,24 @@ fn doctor_probes_simulated_linux_wayland_x11_and_headless_states_offline() {
     assert!(wayland_human_out.status.success());
     let wayland_human = String::from_utf8(wayland_human_out.stdout).unwrap();
     assert!(wayland_human.contains("Linux probes"), "{wayland_human}");
-    assert!(wayland_human.contains("PipeWire     : socket reachable"), "{wayland_human}");
+    assert!(wayland_human.contains("PipeWire     : socket present (accessible)"), "{wayland_human}");
     assert!(wayland_human.contains("ydotoold=reachable"), "{wayland_human}");
     assert!(wayland_human.contains("Remediation"), "{wayland_human}");
     assert!(wayland_human.contains("opendyv run --dry-run"), "{wayland_human}");
     assert!(!wayland_human.contains("acct-wayland-secret"), "leaked account_id in human output: {wayland_human}");
     assert!(!wayland_human.contains(&valid_jwt), "leaked JWT in human output: {wayland_human}");
 
-    // 2. Simulated X11 with unreachable DISPLAY.
+    // 2. Simulated X11 with unreachable DISPLAY (must NOT spawn ydotool and must NOT suggest `xauth list`).
     let x11_json_out = isolated_doctor_cmd(temp.path())
         .args(["doctor", "--json"])
+        .env("PATH", &bin_dir)
         .env("XDG_SESSION_TYPE", "x11")
         .env("DISPLAY", ":99999")
         .env("OPENDYV_ACCESS_TOKEN", &valid_jwt)
         .output()
         .expect("doctor --json x11");
     assert!(x11_json_out.status.success());
+    assert!(!ydotool_env_log.exists(), "doctor must not spawn ydotool on X11");
     let x11_parsed: serde_json::Value = serde_json::from_slice(&x11_json_out.stdout).unwrap();
     assert_eq!(x11_parsed["platform"]["display_server"], serde_json::json!("x11"));
     assert_eq!(x11_parsed["platform"]["linux"]["x11"]["display_set"], serde_json::json!(true));
@@ -304,7 +358,8 @@ fn doctor_probes_simulated_linux_wayland_x11_and_headless_states_offline() {
     assert!(x11_human_out.status.success());
     let x11_human = String::from_utf8(x11_human_out.stdout).unwrap();
     assert!(x11_human.contains("X11          : server unreachable"), "{x11_human}");
-    assert!(x11_human.contains("echo \"$DISPLAY\" && xauth list"), "{x11_human}");
+    assert!(x11_human.contains("xauth info && xdpyinfo >/dev/null"), "{x11_human}");
+    assert!(!x11_human.contains("xauth list"), "remediation must never dump Xauthority cookies: {x11_human}");
 
     // 3. Simulated Headless session.
     let headless_json_out = isolated_doctor_cmd(temp.path())

@@ -153,7 +153,7 @@ pub fn collect_diagnostics() -> PlatformDiagnostics {
     let display_server = detect_display_server();
     #[cfg(target_os = "linux")]
     let (linux, input_backend) = {
-        let caps = linux_probe::probe_linux_capabilities();
+        let caps = linux_probe::probe_linux_capabilities(display_server);
         let backend = input::select_input_backend(
             display_server,
             caps.perfuncted.selected,
@@ -166,22 +166,20 @@ pub fn collect_diagnostics() -> PlatformDiagnostics {
     #[cfg(not(target_os = "linux"))]
     let (linux, input_backend) = (None, input::detect_input_backend(display_server));
 
-    let (displays, display_coordinate_space) = match list_displays_detailed() {
-        Ok(discovery) => (discovery.displays, discovery.coordinate_space),
-        Err(_) => (Vec::new(), DisplayCoordinateSpace::for_display_server(display_server)),
-    };
+    let discovery = list_displays_detailed()
+        .unwrap_or_else(|_| DisplayDiscovery::empty(DisplayCoordinateSpace::for_display_server(display_server)));
     let audio_devices = probe_audio_devices();
     let readiness =
-        evaluate_platform_readiness(display_server, input_backend, &displays, &audio_devices, linux.as_ref());
+        evaluate_platform_readiness(display_server, input_backend, &discovery, &audio_devices, linux.as_ref());
     let notes = diagnostics_notes(display_server, input_backend);
 
     PlatformDiagnostics {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         display_server,
-        display_coordinate_space,
+        display_coordinate_space: discovery.coordinate_space,
         input_backend,
-        displays,
+        displays: discovery.displays,
         audio_devices,
         linux,
         readiness,

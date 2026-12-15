@@ -362,6 +362,7 @@ fn sanitize_auth_error_text(raw: &str, env_token: Option<&str>, env_account_id: 
 fn evaluate_doctor_auth(
     result: Result<Credentials, AuthError>,
     codex_cli_found: bool,
+    auth_file_missing: bool,
     now_unix: Option<i64>,
     env_token: Option<&str>,
     env_account_id: Option<&str>,
@@ -453,12 +454,16 @@ fn evaluate_doctor_auth(
                     "Codex CLI not found".into(),
                     vec!["Install the codex CLI or set CODEX_CLI_PATH, then run: opendyv auth login".into()],
                 ),
-                AuthError::NotSignedIn(_) if codex_cli_found => (
+                AuthError::NotSignedIn(_) if auth_file_missing && codex_cli_found => (
                     "Not signed in locally (no auth.json found; codex CLI detected)".into(),
                     vec![
                         "Check Codex keyring/app-server session: opendyv auth status".into(),
                         "Or sign in: opendyv auth login".into(),
                     ],
+                ),
+                AuthError::NotSignedIn(_) if !auth_file_missing => (
+                    format!("Local auth.json unusable: {sanitized_err}"),
+                    vec!["Re-authenticate with ChatGPT: opendyv auth login (or codex login)".into()],
                 ),
                 _ => (
                     "Not signed in to ChatGPT/Codex".into(),
@@ -490,22 +495,29 @@ async fn inspect_doctor_auth() -> DoctorAuthReport {
         std::env::var_os("MYDIVE_ACCESS_TOKEN").is_some() || std::env::var_os("MYDIVE_ACCOUNT_ID").is_some();
     let codex_cli_found = opendyv_auth::codex::locate_codex_cli().is_some();
 
-    let result = if env_token.is_some() || has_legacy_override {
+    let (result, auth_file_missing) = if env_token.is_some() || has_legacy_override {
         // Pure in-memory resolution when env token or legacy MYDIVE_* guard applies.
-        resolve_credentials().await
+        (resolve_credentials().await, false)
     } else if let Some(path) = opendyv_auth::codex::codex_auth_json_path() {
         match resolve_from_auth_file(&path) {
-            Ok(creds) => Ok(creds),
+            Ok(creds) => (Ok(creds), false),
             Err(AuthError::Io(io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
-                Err(AuthError::NotSignedIn("No local Codex auth.json found.".into()))
+                (Err(AuthError::NotSignedIn("No local Codex auth.json found.".into())), true)
             }
-            Err(err) => Err(err),
+            Err(err) => (Err(err), false),
         }
     } else {
-        Err(AuthError::NotSignedIn("No local Codex auth.json directory found.".into()))
+        (Err(AuthError::NotSignedIn("No local Codex auth.json directory found.".into())), true)
     };
 
-    evaluate_doctor_auth(result, codex_cli_found, None, env_token.as_deref(), env_account_id.as_deref())
+    evaluate_doctor_auth(
+        result,
+        codex_cli_found,
+        auth_file_missing,
+        None,
+        env_token.as_deref(),
+        env_account_id.as_deref(),
+    )
 }
 
 fn format_linux_probes_human(out: &mut String, linux: &LinuxCapabilities) {
@@ -562,10 +574,10 @@ fn format_linux_probes_human(out: &mut String, linux: &LinuxCapabilities) {
     };
     let _ = writeln!(out, "    RemoteDesktop: {remote_desktop_state}");
 
-    let pipewire_state = if linux.pipewire.socket_reachable {
-        "socket reachable"
+    let pipewire_state = if linux.pipewire.socket_accessible {
+        "socket present (accessible)"
     } else if linux.pipewire.socket_present {
-        "socket present (unreachable/stale)"
+        "socket present (not accessible)"
     } else {
         "socket not found"
     };
@@ -715,10 +727,9 @@ fn format_doctor_report_human(report: &DoctorReport) -> String {
 }
 
 async fn cmd_doctor(as_json: bool) -> Result<()> {
-    let (diag, auth) = tokio::join!(
-        async { tokio::task::spawn_blocking(collect_diagnostics).await.unwrap_or_else(|_| collect_diagnostics()) },
-        inspect_doctor_auth(),
-    );
+    // Keep platform diagnostics on the OS main thread (macOS AppKit/NSScreen enumeration requires it).
+    let diag = collect_diagnostics();
+    let auth = inspect_doctor_auth().await;
     let report = DoctorReport::new(diag, auth);
 
     if as_json {
@@ -1279,10 +1290,13 @@ mod tests {
         audio_devices: Vec<opendyv_platform::AudioDeviceSummary>,
         linux: LinuxCapabilities,
     ) -> PlatformDiagnostics {
+        let space = opendyv_platform::DisplayCoordinateSpace::for_display_server(display_server);
+        let discovery =
+            opendyv_platform::DisplayDiscovery::with_authority(displays.clone(), space, !displays.is_empty());
         let readiness = opendyv_platform::evaluate_platform_readiness(
             display_server,
             input_backend,
-            &displays,
+            &discovery,
             &audio_devices,
             Some(&linux),
         );
@@ -1290,7 +1304,7 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             display_server,
-            display_coordinate_space: opendyv_platform::DisplayCoordinateSpace::for_display_server(display_server),
+            display_coordinate_space: space,
             input_backend,
             displays,
             audio_devices,
@@ -1328,12 +1342,14 @@ mod tests {
             account_id: Some("acct-synthetic-private".into()),
             source: AuthSource::CodexAuthFile(std::path::PathBuf::from("/home/private-user/.codex/auth.json")),
         };
-        let auth = evaluate_doctor_auth(Ok(creds), true, Some(2_000_000_000), None, None);
+        let auth = evaluate_doctor_auth(Ok(creds), true, false, Some(2_000_000_000), None, None);
 
         let linux = LinuxCapabilities {
             session: opendyv_platform::LinuxSessionProbe {
                 xdg_session_type: Some("wayland".into()),
                 wayland_display_set: true,
+                wayland_socket_inherited: false,
+                wayland_named_socket_present: true,
                 x11_display_set: false,
             },
             portal: opendyv_platform::LinuxPortalProbe {
@@ -1353,7 +1369,7 @@ mod tests {
                 },
                 libei_socket_reachable: false,
             },
-            pipewire: opendyv_platform::LinuxPipeWireProbe { socket_present: true, socket_reachable: true },
+            pipewire: opendyv_platform::LinuxPipeWireProbe { socket_present: true, socket_accessible: true },
             x11: opendyv_platform::LinuxX11Probe::default(),
             ydotool: opendyv_platform::LinuxYdotoolProbe::default(),
             perfuncted: opendyv_platform::LinuxPerfunctedProbe::default(),
@@ -1405,7 +1421,7 @@ mod tests {
             account_id: None,
             source: AuthSource::CodexAuthFile(std::path::PathBuf::from("/tmp/auth.json")),
         };
-        let near = evaluate_doctor_auth(Ok(near_creds), true, Some(now), None, None);
+        let near = evaluate_doctor_auth(Ok(near_creds), true, false, Some(now), None, None);
         assert!(near.authenticated);
         assert_eq!(near.status, ReadinessStatus::Degraded);
         assert!(matches!(near.freshness, Some(TokenFreshness::NearExpiry { .. })));
@@ -1416,7 +1432,7 @@ mod tests {
             account_id: Some("acct-expired".into()),
             source: AuthSource::EnvVar,
         };
-        let expired = evaluate_doctor_auth(Ok(expired_creds), false, Some(now), None, None);
+        let expired = evaluate_doctor_auth(Ok(expired_creds), false, false, Some(now), None, None);
         assert!(!expired.authenticated);
         assert_eq!(expired.status, ReadinessStatus::Unavailable);
         assert!(matches!(expired.freshness, Some(TokenFreshness::Expired { .. })));
@@ -1427,22 +1443,23 @@ mod tests {
             account_id: None,
             source: AuthSource::EnvVar,
         };
-        let malformed = evaluate_doctor_auth(Ok(malformed_creds), false, Some(now), None, None);
+        let malformed = evaluate_doctor_auth(Ok(malformed_creds), false, false, Some(now), None, None);
         assert!(!malformed.authenticated);
         assert_eq!(malformed.status, ReadinessStatus::Unavailable);
         assert_eq!(malformed.freshness, Some(TokenFreshness::Malformed));
 
         let non_jwt_creds =
             Credentials { access_token: "opaque-synthetic-token".into(), account_id: None, source: AuthSource::EnvVar };
-        let non_jwt = evaluate_doctor_auth(Ok(non_jwt_creds), false, Some(now), None, None);
+        let non_jwt = evaluate_doctor_auth(Ok(non_jwt_creds), false, false, Some(now), None, None);
         assert!(non_jwt.authenticated);
         assert_eq!(non_jwt.status, ReadinessStatus::Degraded);
         assert_eq!(non_jwt.freshness, Some(TokenFreshness::NonJwt));
         assert!(non_jwt.remediation.iter().any(|h| h.contains("opendyv probe")));
 
+        // Missing auth.json with codex CLI present suggests checking Codex session.
         let leaked_err = AuthError::NotSignedIn("bad secret-env-tok acct-env-id \x1b[31m".into());
         let err_report =
-            evaluate_doctor_auth(Err(leaked_err), true, Some(now), Some("secret-env-tok"), Some("acct-env-id"));
+            evaluate_doctor_auth(Err(leaked_err), true, true, Some(now), Some("secret-env-tok"), Some("acct-env-id"));
         assert!(!err_report.authenticated);
         assert_eq!(err_report.status, ReadinessStatus::Unavailable);
         let err_text = err_report.error.as_deref().unwrap();
@@ -1450,6 +1467,14 @@ mod tests {
         assert!(!err_text.contains("acct-env-id"), "{err_text}");
         assert!(!err_text.contains('\x1b'), "{err_text:?}");
         assert!(err_report.remediation.iter().any(|h| h.contains("opendyv auth status")));
+
+        // Existing unusable auth.json (e.g. API key mode) with codex CLI present must NOT claim no auth.json found.
+        let apikey_err = AuthError::NotSignedIn("Codex is using an API key; Skydive requires ChatGPT sign-in.".into());
+        let apikey_report = evaluate_doctor_auth(Err(apikey_err), true, false, Some(now), None, None);
+        assert!(!apikey_report.authenticated);
+        assert_eq!(apikey_report.status, ReadinessStatus::Unavailable);
+        assert!(apikey_report.summary.contains("API key"), "{}", apikey_report.summary);
+        assert!(!apikey_report.summary.contains("no auth.json found"), "{}", apikey_report.summary);
     }
 
     #[test]
@@ -1461,6 +1486,7 @@ mod tests {
                 source: AuthSource::EnvVar,
             }),
             false,
+            false,
             Some(2_000_000_000),
             None,
             None,
@@ -1470,6 +1496,8 @@ mod tests {
             session: opendyv_platform::LinuxSessionProbe {
                 xdg_session_type: Some("x11".into()),
                 wayland_display_set: false,
+                wayland_socket_inherited: false,
+                wayland_named_socket_present: false,
                 x11_display_set: true,
             },
             x11: opendyv_platform::LinuxX11Probe {
@@ -1495,6 +1523,7 @@ mod tests {
 
         let headless_auth = evaluate_doctor_auth(
             Err(AuthError::LegacyOverride("MYDIVE_ACCESS_TOKEN to OPENDYV_ACCESS_TOKEN")),
+            false,
             false,
             Some(2_000_000_000),
             None,

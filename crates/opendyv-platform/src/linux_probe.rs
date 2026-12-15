@@ -1,9 +1,10 @@
 //! Non-mutating Linux runtime capability probes and cross-platform readiness evaluation for `opendyv doctor`.
 //!
 //! Probes inspect session environment variables, XDG Desktop Portal D-Bus interfaces (`ScreenCast`,
-//! `RemoteDesktop`), PipeWire sockets, X11 extensions (`XTEST`, `MIT-SHM`), `ydotoold` sockets, and
-//! `/dev/uinput` permissions using short bounded timeouts and read-only checks. No probe opens a
-//! desktop consent dialog, activates a D-Bus daemon, injects input, or opens `/dev/uinput`.
+//! `RemoteDesktop`), PipeWire socket metadata/permissions, X11 extensions (`XTEST`, `MIT-SHM`),
+//! `ydotoold` sockets, and `/dev/uinput` permissions using short bounded timeouts and read-only
+//! checks. No probe opens a desktop consent dialog, activates a D-Bus or systemd socket-activated
+//! daemon, injects input, or opens `/dev/uinput`.
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::DisplayServer;
 use crate::audio::AudioDeviceSummary;
-use crate::display::DisplayInfo;
+use crate::display::{DisplayCoordinateSpace, DisplayDiscovery};
 use crate::input::InputBackendKind;
 
 const SOURCE_TYPE_MONITOR: u32 = 1;
@@ -55,6 +56,8 @@ pub struct PlatformReadiness {
 pub struct LinuxSessionProbe {
     pub xdg_session_type: Option<String>,
     pub wayland_display_set: bool,
+    pub wayland_socket_inherited: bool,
+    pub wayland_named_socket_present: bool,
     pub x11_display_set: bool,
 }
 
@@ -92,12 +95,20 @@ impl LinuxPortalProbe {
                 && self.remote_desktop.supports_eis
                 && self.remote_desktop.supports_pointer_and_keyboard == Some(true))
     }
+
+    /// Returns `true` when `org.freedesktop.portal.Desktop` is D-Bus-activatable on the session bus
+    /// but not currently running, so live sessions may activate it even though doctor did not.
+    pub fn is_activatable_idle(&self) -> bool {
+        self.session_bus_available && !self.portal_service_running && self.portal_service_activatable
+    }
 }
 
+/// Non-mutating inspection of PipeWire's public Unix socket (`stat` + `faccessat` only; never
+/// connects, so systemd `pipewire.socket` activation is never triggered).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinuxPipeWireProbe {
     pub socket_present: bool,
-    pub socket_reachable: bool,
+    pub socket_accessible: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,26 +243,27 @@ fn push_unique(list: &mut Vec<String>, item: impl Into<String>) {
     }
 }
 
-/// Evaluates structured capture, input, and audio readiness from collected diagnostics and optional
-/// Linux runtime capability probes.
+/// Evaluates structured capture, input, and audio readiness from collected display discovery, audio
+/// inventory, and optional Linux runtime capability probes.
 pub fn evaluate_platform_readiness(
     display_server: DisplayServer,
     input_backend: InputBackendKind,
-    displays: &[DisplayInfo],
+    discovery: &DisplayDiscovery,
     audio_devices: &[AudioDeviceSummary],
     linux: Option<&LinuxCapabilities>,
 ) -> PlatformReadiness {
-    let capture = evaluate_capture_readiness(display_server, displays, linux);
-    let input = evaluate_input_readiness(display_server, input_backend, linux);
+    let capture = evaluate_capture_readiness(display_server, discovery, linux);
+    let input = evaluate_input_readiness(display_server, input_backend, discovery, linux);
     let audio = evaluate_audio_readiness(audio_devices, linux.is_some());
     PlatformReadiness { capture, input, audio }
 }
 
 fn evaluate_capture_readiness(
     display_server: DisplayServer,
-    displays: &[DisplayInfo],
+    discovery: &DisplayDiscovery,
     linux: Option<&LinuxCapabilities>,
 ) -> ReadinessCheck {
+    let displays = &discovery.displays;
     match display_server {
         DisplayServer::Wayland => {
             let Some(linux) = linux else {
@@ -262,85 +274,106 @@ fn evaluate_capture_readiness(
                 };
             };
 
-            let mut issues = Vec::new();
+            let mut hard_issues = Vec::new();
+            let mut soft_issues = Vec::new();
             let mut remediation = Vec::new();
-            let mut portal_only_activatable = false;
+
+            if displays.is_empty() {
+                hard_issues.push("no Wayland outputs enumerated");
+                push_unique(
+                    &mut remediation,
+                    "Verify Wayland outputs are active (echo \"$WAYLAND_DISPLAY\"), or run: opendyv run --no-video",
+                );
+            } else if discovery.coordinate_space != DisplayCoordinateSpace::Logical {
+                hard_issues.push(
+                    "native Wayland display discovery fell back to X11/$DISPLAY; Wayland Portal/PipeWire capture requires native Wayland outputs",
+                );
+                push_unique(
+                    &mut remediation,
+                    "Verify your Wayland compositor socket ($WAYLAND_DISPLAY / $XDG_RUNTIME_DIR), or run: opendyv run --no-video",
+                );
+            }
 
             if !linux.portal.session_bus_available {
-                issues.push("D-Bus session bus unavailable");
+                hard_issues.push("D-Bus session bus unavailable");
                 push_unique(
                     &mut remediation,
                     "Ensure a D-Bus user session bus is running: echo \"${DBUS_SESSION_BUS_ADDRESS:-$XDG_RUNTIME_DIR/bus}\"",
                 );
             } else if !linux.portal.portal_service_running {
                 if linux.portal.portal_service_activatable {
-                    portal_only_activatable = true;
-                    issues.push("XDG Desktop Portal is activatable but not currently running");
+                    soft_issues
+                        .push("XDG Desktop Portal is D-Bus-activatable but idle (ScreenCast pending activation)");
                     push_unique(&mut remediation, "systemctl --user start xdg-desktop-portal");
                 } else {
-                    issues.push("org.freedesktop.portal.Desktop service not found on session bus");
+                    hard_issues.push("org.freedesktop.portal.Desktop service not found on session bus");
                     push_unique(
                         &mut remediation,
                         "Install xdg-desktop-portal and a compositor backend (xdg-desktop-portal-gnome, xdg-desktop-portal-kde, or xdg-desktop-portal-wlr), then run: systemctl --user restart xdg-desktop-portal",
                     );
                 }
             } else if !linux.portal.screencast.present {
-                issues.push("XDG Desktop Portal ScreenCast interface not present");
+                hard_issues.push("XDG Desktop Portal ScreenCast interface not present");
                 push_unique(
                     &mut remediation,
                     "Install a ScreenCast portal backend (xdg-desktop-portal-gnome, xdg-desktop-portal-kde, or xdg-desktop-portal-wlr), then run: systemctl --user restart xdg-desktop-portal",
                 );
             } else if linux.portal.screencast.supports_monitor_source == Some(false) {
-                issues.push("ScreenCast portal does not advertise monitor capture support");
+                hard_issues.push("ScreenCast portal does not advertise monitor capture support");
                 push_unique(
                     &mut remediation,
                     "Enable monitor sharing in your XDG Desktop Portal backend, or run: opendyv run --no-video",
                 );
             }
 
-            if !linux.pipewire.socket_reachable {
-                if linux.pipewire.socket_present {
-                    issues.push("PipeWire socket exists but is not accepting connections");
-                    push_unique(&mut remediation, "systemctl --user restart pipewire wireplumber");
-                } else {
-                    issues.push("PipeWire socket not found");
-                    push_unique(&mut remediation, "systemctl --user enable --now pipewire wireplumber");
-                }
-            }
-
-            if displays.is_empty() {
-                issues.push("no Wayland outputs enumerated");
+            // Live Wayland capture obtains a PipeWire fd from the portal's `OpenPipeWireRemote`
+            // rather than opening `$PIPEWIRE_REMOTE` directly, so a missing/inaccessible public
+            // socket is reported as degraded/unverified rather than hard-unavailable when the
+            // ScreenCast portal itself is present.
+            if !linux.pipewire.socket_present {
+                soft_issues
+                    .push("public PipeWire socket not found (portal OpenPipeWireRemote unverified until capture)");
                 push_unique(
                     &mut remediation,
-                    "Verify Wayland outputs are active (echo \"$WAYLAND_DISPLAY\"), or run: opendyv run --no-video",
+                    "Verify PipeWire is active: systemctl --user status pipewire wireplumber",
+                );
+            } else if !linux.pipewire.socket_accessible {
+                soft_issues.push(
+                    "public PipeWire socket is not read/write accessible (portal OpenPipeWireRemote unverified until capture)",
+                );
+                push_unique(
+                    &mut remediation,
+                    "Verify PipeWire permissions: systemctl --user status pipewire wireplumber",
                 );
             }
 
-            if issues.is_empty() {
+            if hard_issues.is_empty() && soft_issues.is_empty() {
                 let version_note = linux.portal.screencast.version.map(|v| format!(" v{v}")).unwrap_or_default();
                 return ReadinessCheck {
                     status: ReadinessStatus::Ready,
                     summary: format!(
-                        "Wayland ScreenCast{version_note} + PipeWire socket ready ({} display(s))",
+                        "Wayland ScreenCast{version_note} + PipeWire socket present ({} display(s); portal remote verified at capture start)",
                         displays.len()
                     ),
                     remediation,
                 };
             }
 
-            let pipewire_and_displays_ok = linux.pipewire.socket_reachable && !displays.is_empty();
-            let portal_and_pipewire_ok = linux.portal.screencast.present
-                && linux.portal.screencast.supports_monitor_source != Some(false)
-                && linux.pipewire.socket_reachable;
-            let status = if (portal_only_activatable && pipewire_and_displays_ok)
-                || (portal_and_pipewire_ok && displays.is_empty())
-            {
-                ReadinessStatus::Degraded
-            } else {
-                ReadinessStatus::Unavailable
-            };
+            if hard_issues.is_empty() {
+                return ReadinessCheck {
+                    status: ReadinessStatus::Degraded,
+                    summary: format!("Wayland capture degraded: {}", soft_issues.join("; ")),
+                    remediation,
+                };
+            }
 
-            ReadinessCheck { status, summary: format!("Wayland capture not ready: {}", issues.join("; ")), remediation }
+            let mut all_issues = hard_issues;
+            all_issues.extend(soft_issues);
+            ReadinessCheck {
+                status: ReadinessStatus::Unavailable,
+                summary: format!("Wayland capture not ready: {}", all_issues.join("; ")),
+                remediation,
+            }
         }
         DisplayServer::X11 => {
             if let Some(linux) = linux {
@@ -349,7 +382,8 @@ fn evaluate_capture_readiness(
                         status: ReadinessStatus::Unavailable,
                         summary: "X11 server unreachable on $DISPLAY".into(),
                         remediation: vec![
-                            "Verify your X11 display and Xauthority: echo \"$DISPLAY\" && xauth list".into(),
+                            "Verify your X11 display and access: echo \"$DISPLAY\" && xauth info && xdpyinfo >/dev/null"
+                                .into(),
                             "Or run without screen capture: opendyv run --no-video".into(),
                         ],
                     };
@@ -360,6 +394,16 @@ fn evaluate_capture_readiness(
                         summary: "X11 server reachable, but no active displays were enumerated".into(),
                         remediation: vec![
                             "Verify active X11 RandR outputs: xrandr --listmonitors".into(),
+                            "Or run without screen capture: opendyv run --no-video".into(),
+                        ],
+                    };
+                }
+                if !discovery.geometry_authoritative {
+                    return ReadinessCheck {
+                        status: ReadinessStatus::Unavailable,
+                        summary: "X11 display layout is not authoritative (missing single-output RandR geometry, overlapping origins, or nonzero screen); live X11 capture will reject it".into(),
+                        remediation: vec![
+                            "Verify single-output RandR geometry on screen 0: xrandr --listmonitors".into(),
                             "Or run without screen capture: opendyv run --no-video".into(),
                         ],
                     };
@@ -427,9 +471,14 @@ fn evaluate_capture_readiness(
     }
 }
 
-fn evaluate_perfuncted_readiness(display_server: DisplayServer, linux: &LinuxCapabilities) -> ReadinessCheck {
+fn evaluate_perfuncted_readiness(
+    display_server: DisplayServer,
+    discovery: &DisplayDiscovery,
+    linux: &LinuxCapabilities,
+) -> ReadinessCheck {
     let mut issues = Vec::new();
     let mut remediation = Vec::new();
+
     if !linux.perfuncted.binary_found {
         issues.push("`pf` executable not found on PATH");
         let min_ver = if display_server == DisplayServer::Wayland { "2.3.1" } else { "2.3.0" };
@@ -445,26 +494,88 @@ fn evaluate_perfuncted_readiness(display_server: DisplayServer, linux: &LinuxCap
             "Revoke /dev/uinput write access for this session or unset OPENDYV_INPUT_BACKEND",
         );
     }
-    if issues.is_empty() {
-        ReadinessCheck {
-            status: ReadinessStatus::Ready,
-            summary: format!("Perfuncted (`pf`) input backend ready on {display_server:?}"),
-            remediation,
+
+    match display_server {
+        DisplayServer::Wayland => {
+            if linux.session.wayland_socket_inherited {
+                issues.push("inherited WAYLAND_SOCKET is set (Perfuncted requires a named WAYLAND_DISPLAY socket)");
+                push_unique(
+                    &mut remediation,
+                    "Run with a named WAYLAND_DISPLAY socket (without WAYLAND_SOCKET) or unset OPENDYV_INPUT_BACKEND",
+                );
+            } else if !linux.session.wayland_named_socket_present {
+                issues.push("named Wayland display socket is unavailable ($WAYLAND_DISPLAY / $XDG_RUNTIME_DIR)");
+                push_unique(
+                    &mut remediation,
+                    "Verify WAYLAND_DISPLAY and XDG_RUNTIME_DIR point to a live Wayland socket",
+                );
+            }
+            if discovery.primary_for_input_backend(InputBackendKind::LinuxPerfuncted).is_err() {
+                issues.push("Wayland display layout geometry is not authoritative for live input");
+                push_unique(
+                    &mut remediation,
+                    "Verify Wayland xdg-output geometry, or run read-only: opendyv run --dry-run",
+                );
+            } else if discovery.displays.len() != 1
+                || discovery.displays[0].x != 0
+                || discovery.displays[0].y != 0
+                || (discovery.displays[0].scale_factor - 1.0).abs() > 1e-4
+            {
+                issues.push("Perfuncted Wayland requires exactly one unscaled output at origin (0,0)");
+                push_unique(
+                    &mut remediation,
+                    "Use one unscaled output at (0,0) for Perfuncted Wayland or unset OPENDYV_INPUT_BACKEND",
+                );
+            }
         }
-    } else {
-        ReadinessCheck {
+        DisplayServer::X11 => {
+            if !linux.x11.server_reachable {
+                issues.push("X11 server unreachable on $DISPLAY");
+                push_unique(
+                    &mut remediation,
+                    "Verify your X11 display and access: echo \"$DISPLAY\" && xauth info && xdpyinfo >/dev/null",
+                );
+            } else if discovery.primary_for_input_backend(InputBackendKind::LinuxPerfuncted).is_err() {
+                issues.push("X11 display layout geometry is not authoritative for live input");
+                push_unique(&mut remediation, "Verify single-output RandR geometry on screen 0: xrandr --listmonitors");
+            }
+        }
+        _ => {
+            issues.push("Perfuncted requires an X11 or native Wayland session");
+        }
+    }
+
+    if !issues.is_empty() {
+        return ReadinessCheck {
             status: ReadinessStatus::Unavailable,
             summary: format!("Perfuncted input backend not ready: {}", issues.join("; ")),
             remediation,
-        }
+        };
+    }
+
+    let min_ver = if display_server == DisplayServer::Wayland { "2.3.1+" } else { "2.3.0+" };
+    let extra =
+        if display_server == DisplayServer::Wayland { " and wlroots virtual-input protocol support" } else { "" };
+    ReadinessCheck {
+        status: ReadinessStatus::Degraded,
+        summary: format!(
+            "Perfuncted (`pf`) local prerequisites met on {display_server:?}; `pf` {min_ver} version{extra} remain unverified until execution"
+        ),
+        remediation: vec![
+            "Verify pf compatibility with a dry-run check: OPENDYV_INPUT_BACKEND=perfuncted opendyv exec --dry-run 'move 0.5,0.5'"
+                .into(),
+        ],
     }
 }
 
 fn evaluate_input_readiness(
     display_server: DisplayServer,
     input_backend: InputBackendKind,
+    discovery: &DisplayDiscovery,
     linux: Option<&LinuxCapabilities>,
 ) -> ReadinessCheck {
+    let layout_authoritative = discovery.primary_for_input_backend(input_backend).is_ok();
+
     match display_server {
         DisplayServer::Wayland => {
             let Some(linux) = linux else {
@@ -476,11 +587,20 @@ fn evaluate_input_readiness(
             };
 
             if input_backend == InputBackendKind::LinuxPerfuncted {
-                return evaluate_perfuncted_readiness(display_server, linux);
+                return evaluate_perfuncted_readiness(display_server, discovery, linux);
             }
 
             match input_backend {
                 InputBackendKind::LinuxWaylandPortal => {
+                    if !layout_authoritative {
+                        return ReadinessCheck {
+                            status: ReadinessStatus::Unavailable,
+                            summary: "Wayland Portal/EIS available, but display layout geometry is not authoritative for live input targeting".into(),
+                            remediation: vec![
+                                "Verify native Wayland xdg-output geometry (no X11 fallback), or run read-only: opendyv run --dry-run".into(),
+                            ],
+                        };
+                    }
                     let detail = if linux.portal.libei_socket_reachable {
                         "Wayland EIS input ready via $LIBEI_SOCKET".to_string()
                     } else {
@@ -489,11 +609,31 @@ fn evaluate_input_readiness(
                     };
                     ReadinessCheck { status: ReadinessStatus::Ready, summary: detail, remediation: Vec::new() }
                 }
-                InputBackendKind::LinuxYdotool => ReadinessCheck {
-                    status: ReadinessStatus::Ready,
-                    summary: "Wayland input ready via ydotool 1.x fallback (ydotoold socket reachable)".into(),
-                    remediation: Vec::new(),
-                },
+                InputBackendKind::LinuxYdotool => {
+                    if !layout_authoritative {
+                        return ReadinessCheck {
+                            status: ReadinessStatus::Unavailable,
+                            summary: "Wayland ydotool 1.x fallback available, but display layout geometry is not authoritative for live input targeting".into(),
+                            remediation: vec![
+                                "Verify native Wayland xdg-output geometry (no X11 fallback), or run read-only: opendyv run --dry-run".into(),
+                            ],
+                        };
+                    }
+                    if linux.portal.is_activatable_idle() && !linux.portal.libei_socket_reachable {
+                        return ReadinessCheck {
+                            status: ReadinessStatus::Degraded,
+                            summary: "Wayland ydotool 1.x fallback is ready, but XDG Desktop Portal is D-Bus-activatable and idle (live sessions may activate and prefer RemoteDesktop EIS)".into(),
+                            remediation: vec![
+                                "Start the portal to verify RemoteDesktop EIS availability: systemctl --user start xdg-desktop-portal".into(),
+                            ],
+                        };
+                    }
+                    ReadinessCheck {
+                        status: ReadinessStatus::Ready,
+                        summary: "Wayland input ready via ydotool 1.x fallback (ydotoold socket reachable)".into(),
+                        remediation: Vec::new(),
+                    }
+                }
                 InputBackendKind::Enigo => ReadinessCheck {
                     status: ReadinessStatus::Degraded,
                     summary: "Wayland input forced to XTest (enigo); native Wayland surfaces may ignore XWayland input"
@@ -505,11 +645,12 @@ fn evaluate_input_readiness(
                 InputBackendKind::Unavailable | InputBackendKind::DryRun | InputBackendKind::LinuxPerfuncted => {
                     let mut issues = Vec::new();
                     let mut remediation = Vec::new();
+                    let portal_pending = linux.portal.is_activatable_idle();
 
                     if !linux.portal.session_bus_available {
                         issues.push("D-Bus session bus unavailable");
-                    } else if !linux.portal.portal_service_running && linux.portal.portal_service_activatable {
-                        issues.push("XDG Desktop Portal is activatable but not running");
+                    } else if portal_pending {
+                        issues.push("XDG Desktop Portal is D-Bus-activatable but idle (RemoteDesktop v2+ EIS pending activation)");
                         push_unique(&mut remediation, "systemctl --user start xdg-desktop-portal");
                     } else if !linux.portal.remote_desktop.present {
                         issues.push("RemoteDesktop portal interface absent");
@@ -563,25 +704,28 @@ fn evaluate_input_readiness(
 
                     push_unique(&mut remediation, "Or run read-only without input injection: opendyv run --dry-run");
 
-                    ReadinessCheck {
-                        status: ReadinessStatus::Unavailable,
-                        summary: format!("No Wayland input backend available: {}", issues.join("; ")),
-                        remediation,
-                    }
+                    let status = if portal_pending { ReadinessStatus::Degraded } else { ReadinessStatus::Unavailable };
+                    let prefix = if portal_pending {
+                        "Wayland input backend pending portal activation"
+                    } else {
+                        "No Wayland input backend available"
+                    };
+                    ReadinessCheck { status, summary: format!("{prefix}: {}", issues.join("; ")), remediation }
                 }
             }
         }
         DisplayServer::X11 => {
             if let Some(linux) = linux {
                 if input_backend == InputBackendKind::LinuxPerfuncted {
-                    return evaluate_perfuncted_readiness(display_server, linux);
+                    return evaluate_perfuncted_readiness(display_server, discovery, linux);
                 }
                 if !linux.x11.server_reachable {
                     return ReadinessCheck {
                         status: ReadinessStatus::Unavailable,
                         summary: "X11 input unavailable: X11 server unreachable on $DISPLAY".into(),
                         remediation: vec![
-                            "Verify your X11 display and Xauthority: echo \"$DISPLAY\" && xauth list".into(),
+                            "Verify your X11 display and access: echo \"$DISPLAY\" && xauth info && xdpyinfo >/dev/null"
+                                .into(),
                             "Or run read-only without input injection: opendyv run --dry-run".into(),
                         ],
                     };
@@ -592,6 +736,16 @@ fn evaluate_input_readiness(
                         summary: "X11 input unavailable: XTEST extension is not enabled on the X11 server".into(),
                         remediation: vec![
                             "Enable the XTEST extension in your X11 server (check: xdpyinfo | grep -i xtest)".into(),
+                            "Or run read-only without input injection: opendyv run --dry-run".into(),
+                        ],
+                    };
+                }
+                if !layout_authoritative {
+                    return ReadinessCheck {
+                        status: ReadinessStatus::Unavailable,
+                        summary: "X11 XTEST is available, but display layout geometry is not authoritative for live input targeting".into(),
+                        remediation: vec![
+                            "Verify single-output RandR geometry on screen 0: xrandr --listmonitors".into(),
                             "Or run read-only without input injection: opendyv run --dry-run".into(),
                         ],
                     };
@@ -684,6 +838,7 @@ mod live {
         LinuxUinputProbe, LinuxX11Probe, LinuxYdotoolProbe, parse_remote_desktop_properties,
         parse_screencast_properties, pipewire_socket_candidates, sanitize_session_type,
     };
+    use crate::DisplayServer;
     use crate::display;
     use crate::wayland_portal;
     use crate::ydotool;
@@ -697,7 +852,6 @@ mod live {
     const DBUS_PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 
     const PORTAL_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
-    const PIPEWIRE_SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
     const LIBEI_SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
     const YDOTOOL_SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
     const X11_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
@@ -735,6 +889,14 @@ mod live {
         std::fs::metadata(path).map(|m| m.file_type().is_socket()).unwrap_or(false)
     }
 
+    fn faccess_mode(path: &Path, mode: libc::c_int) -> bool {
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated path; `faccessat` performs a read-only permission check.
+        unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, libc::AT_EACCESS) == 0 }
+    }
+
     fn has_session_dbus_hint(dbus_addr: Option<&OsStr>, xdg_runtime_dir: Option<&OsStr>) -> bool {
         if dbus_addr.is_some_and(|v| !v.is_empty()) {
             return true;
@@ -745,12 +907,26 @@ mod live {
         false
     }
 
-    pub(crate) fn probe_linux_capabilities() -> LinuxCapabilities {
+    fn resolve_wayland_named_socket(
+        wayland_display: Option<&OsStr>,
+        xdg_runtime_dir: Option<&OsStr>,
+    ) -> Option<PathBuf> {
+        let display = wayland_display.filter(|v| !v.is_empty())?;
+        let path = PathBuf::from(display);
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            let runtime = xdg_runtime_dir.filter(|v| !v.is_empty()).map(PathBuf::from).filter(|d| d.is_absolute())?;
+            Some(runtime.join(path))
+        }
+    }
+
+    pub(crate) fn probe_linux_capabilities(display_server: DisplayServer) -> LinuxCapabilities {
         let session = probe_session();
         let portal = probe_portal();
         let pipewire = probe_pipewire();
         let x11 = probe_x11(session.x11_display_set);
-        let ydotool = probe_ydotool();
+        let ydotool = probe_ydotool(display_server);
         let perfuncted = probe_perfuncted();
 
         LinuxCapabilities { session, portal, pipewire, x11, ydotool, perfuncted }
@@ -758,11 +934,23 @@ mod live {
 
     fn probe_session() -> LinuxSessionProbe {
         let xdg_session_type = sanitize_session_type(std::env::var("XDG_SESSION_TYPE").ok().as_deref());
-        let wayland_display_set = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty())
+        let wayland_socket_inherited = std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty());
+        let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
+        let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+        let wayland_named_socket_present =
+            resolve_wayland_named_socket(wayland_display.as_deref(), xdg_runtime_dir.as_deref())
+                .is_some_and(|p| is_socket_file(&p));
+        let wayland_display_set = wayland_display.is_some_and(|v| !v.is_empty())
+            || wayland_socket_inherited
             || display::has_inherited_wayland_connection();
         let x11_display_set = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        LinuxSessionProbe { xdg_session_type, wayland_display_set, x11_display_set }
+        LinuxSessionProbe {
+            xdg_session_type,
+            wayland_display_set,
+            wayland_socket_inherited,
+            wayland_named_socket_present,
+            x11_display_set,
+        }
     }
 
     fn probe_portal() -> LinuxPortalProbe {
@@ -798,73 +986,75 @@ mod live {
             .unwrap_or(LinuxPortalProbe { libei_socket_reachable, ..LinuxPortalProbe::default() })
     }
 
-    fn probe_portal_dbus_blocking(timeout: Duration, libei_socket_reachable: bool) -> LinuxPortalProbe {
-        let mut out = LinuxPortalProbe { libei_socket_reachable, ..LinuxPortalProbe::default() };
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build() else {
+    pub(super) async fn probe_portal_on_connection(
+        conn: &ashpd::zbus::Connection,
+        libei_socket_reachable: bool,
+    ) -> LinuxPortalProbe {
+        let mut out =
+            LinuxPortalProbe { session_bus_available: true, libei_socket_reachable, ..LinuxPortalProbe::default() };
+
+        // Read activatable service names without starting any service.
+        if let Ok(reply) = conn
+            .call_method(Some(DBUS_BUS_NAME), DBUS_OBJECT_PATH, Some(DBUS_BUS_NAME), "ListActivatableNames", &())
+            .await
+            && let Ok(names) = reply.body().deserialize::<Vec<String>>()
+        {
+            out.portal_service_activatable = names.iter().any(|n| n == PORTAL_BUS_NAME);
+        }
+
+        // Check whether the portal already has a live bus owner so GetAll never auto-activates it.
+        let owner = match conn
+            .call_method(
+                Some(DBUS_BUS_NAME),
+                DBUS_OBJECT_PATH,
+                Some(DBUS_BUS_NAME),
+                "GetNameOwner",
+                &(PORTAL_BUS_NAME,),
+            )
+            .await
+        {
+            Ok(reply) => reply.body().deserialize::<String>().ok(),
+            Err(_) => None,
+        };
+
+        let Some(owner) = owner.filter(|s| !s.is_empty()) else {
             return out;
+        };
+        out.portal_service_running = true;
+
+        // Query ScreenCast and RemoteDesktop properties directly on the unique owner name.
+        if let Some(props) = get_portal_properties(conn, &owner, PORTAL_SCREENCAST_IFACE).await {
+            let version = props.get("version").and_then(|v| u32::try_from(v).ok());
+            let sources = props.get("AvailableSourceTypes").and_then(|v| u32::try_from(v).ok());
+            out.screencast = parse_screencast_properties(version, sources, !props.is_empty());
+        }
+
+        if let Some(props) = get_portal_properties(conn, &owner, PORTAL_REMOTE_DESKTOP_IFACE).await {
+            let version = props.get("version").and_then(|v| u32::try_from(v).ok());
+            let devices = props.get("AvailableDeviceTypes").and_then(|v| u32::try_from(v).ok());
+            out.remote_desktop = parse_remote_desktop_properties(version, devices, !props.is_empty());
+        }
+
+        out
+    }
+
+    fn probe_portal_dbus_blocking(timeout: Duration, libei_socket_reachable: bool) -> LinuxPortalProbe {
+        let fallback = LinuxPortalProbe { libei_socket_reachable, ..LinuxPortalProbe::default() };
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build() else {
+            return fallback;
         };
 
         let probed = rt.block_on(async move {
             let future = async move {
                 // Fresh per-probe zbus connection so we never populate ashpd's process-global OnceLock.
                 let conn = ashpd::zbus::Connection::session().await.ok()?;
-                out.session_bus_available = true;
-
-                // Read activatable service names without starting any service.
-                if let Ok(reply) = conn
-                    .call_method(
-                        Some(DBUS_BUS_NAME),
-                        DBUS_OBJECT_PATH,
-                        Some(DBUS_BUS_NAME),
-                        "ListActivatableNames",
-                        &(),
-                    )
-                    .await
-                    && let Ok(names) = reply.body().deserialize::<Vec<String>>()
-                {
-                    out.portal_service_activatable = names.iter().any(|n| n == PORTAL_BUS_NAME);
-                }
-
-                // Check whether the portal already has a live bus owner so GetAll never auto-activates it.
-                let owner = match conn
-                    .call_method(
-                        Some(DBUS_BUS_NAME),
-                        DBUS_OBJECT_PATH,
-                        Some(DBUS_BUS_NAME),
-                        "GetNameOwner",
-                        &(PORTAL_BUS_NAME,),
-                    )
-                    .await
-                {
-                    Ok(reply) => reply.body().deserialize::<String>().ok(),
-                    Err(_) => None,
-                };
-
-                let Some(owner) = owner.filter(|s| !s.is_empty()) else {
-                    return Some(out);
-                };
-                out.portal_service_running = true;
-
-                // Query ScreenCast and RemoteDesktop properties directly on the unique owner name.
-                if let Some(props) = get_portal_properties(&conn, &owner, PORTAL_SCREENCAST_IFACE).await {
-                    let version = props.get("version").and_then(|v| u32::try_from(v).ok());
-                    let sources = props.get("AvailableSourceTypes").and_then(|v| u32::try_from(v).ok());
-                    out.screencast = parse_screencast_properties(version, sources, !props.is_empty());
-                }
-
-                if let Some(props) = get_portal_properties(&conn, &owner, PORTAL_REMOTE_DESKTOP_IFACE).await {
-                    let version = props.get("version").and_then(|v| u32::try_from(v).ok());
-                    let devices = props.get("AvailableDeviceTypes").and_then(|v| u32::try_from(v).ok());
-                    out.remote_desktop = parse_remote_desktop_properties(version, devices, !props.is_empty());
-                }
-
-                Some(out)
+                Some(probe_portal_on_connection(&conn, libei_socket_reachable).await)
             };
 
             tokio::time::timeout(timeout, future).await.ok().flatten()
         });
 
-        probed.unwrap_or(LinuxPortalProbe { libei_socket_reachable, ..LinuxPortalProbe::default() })
+        probed.unwrap_or(fallback)
     }
 
     async fn get_portal_properties(
@@ -884,27 +1074,27 @@ mod live {
             std::env::var_os("PIPEWIRE_REMOTE").as_deref(),
             std::env::var_os("PIPEWIRE_RUNTIME_DIR").as_deref(),
             std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
-            PIPEWIRE_SOCKET_PROBE_TIMEOUT,
         )
     }
 
+    /// Inspects PipeWire socket presence and read/write permissions without calling `connect()`,
+    /// so systemd `pipewire.socket` activation is never triggered on idle hosts.
     pub(super) fn probe_pipewire_from(
         pipewire_remote: Option<&OsStr>,
         pipewire_runtime_dir: Option<&OsStr>,
         xdg_runtime_dir: Option<&OsStr>,
-        timeout: Duration,
     ) -> LinuxPipeWireProbe {
         let candidates = pipewire_socket_candidates(pipewire_remote, pipewire_runtime_dir, xdg_runtime_dir);
         let mut socket_present = false;
         for path in candidates {
             if is_socket_file(&path) {
                 socket_present = true;
-            }
-            if wayland_portal::connect_unix_stream_with_timeout(&path, timeout).is_ok() {
-                return LinuxPipeWireProbe { socket_present: true, socket_reachable: true };
+                if faccess_mode(&path, libc::R_OK | libc::W_OK) {
+                    return LinuxPipeWireProbe { socket_present: true, socket_accessible: true };
+                }
             }
         }
-        LinuxPipeWireProbe { socket_present, socket_reachable: false }
+        LinuxPipeWireProbe { socket_present, socket_accessible: false }
     }
 
     pub(super) fn probe_x11_extensions_on_connection<C: Connection>(conn: &C) -> (bool, bool) {
@@ -943,17 +1133,12 @@ mod live {
         if !exists {
             return LinuxUinputProbe::default();
         }
-        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-            return LinuxUinputProbe { exists: true, readable: false, writable: false };
-        };
-        // SAFETY: `c_path` is a valid NUL-terminated path; `faccessat` performs a read-only permission check.
-        let readable = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::R_OK, libc::AT_EACCESS) } == 0;
-        // SAFETY: same valid NUL-terminated path; `AT_EACCESS` checks effective UID/GID without opening `/dev/uinput`.
-        let writable = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, libc::AT_EACCESS) } == 0;
+        let readable = faccess_mode(path, libc::R_OK);
+        let writable = faccess_mode(path, libc::W_OK);
         LinuxUinputProbe { exists: true, readable, writable }
     }
 
-    fn probe_ydotool() -> LinuxYdotoolProbe {
+    fn probe_ydotool(display_server: DisplayServer) -> LinuxYdotoolProbe {
         let binary_found = ydotool::find_executable_on_path("ydotool").is_some();
         let env_socket = std::env::var_os("YDOTOOL_SOCKET");
         let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
@@ -965,7 +1150,8 @@ mod live {
             YDOTOOL_SOCKET_PROBE_TIMEOUT,
         );
         let socket_reachable = reachable_socket.is_some();
-        let cli_compatible = if binary_found {
+        // Only invoke `ydotool mousemove --help` on Wayland sessions where ydotool can be selected.
+        let cli_compatible = if display_server == DisplayServer::Wayland && binary_found {
             reachable_socket.as_deref().map(ydotool::is_supported_ydotool_cli_available)
         } else {
             None
@@ -987,7 +1173,10 @@ pub(crate) use live::probe_linux_capabilities;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::display::DisplayInfo;
 
     fn sample_display() -> DisplayInfo {
         DisplayInfo {
@@ -999,6 +1188,36 @@ mod tests {
             height: 1080,
             scale_factor: 1.0,
             is_primary: true,
+        }
+    }
+
+    fn authoritative_discovery(space: DisplayCoordinateSpace) -> DisplayDiscovery {
+        DisplayDiscovery {
+            displays: vec![sample_display()],
+            coordinate_space: space,
+            physical_sizes: BTreeMap::new(),
+            geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
+        }
+    }
+
+    fn inventory_only_discovery(space: DisplayCoordinateSpace) -> DisplayDiscovery {
+        DisplayDiscovery {
+            displays: vec![sample_display()],
+            coordinate_space: space,
+            physical_sizes: BTreeMap::new(),
+            geometry_authoritative: false,
+            wayland_hidpi_geometry_authoritative: false,
+        }
+    }
+
+    fn empty_discovery(space: DisplayCoordinateSpace) -> DisplayDiscovery {
+        DisplayDiscovery {
+            displays: Vec::new(),
+            coordinate_space: space,
+            physical_sizes: BTreeMap::new(),
+            geometry_authoritative: false,
+            wayland_hidpi_geometry_authoritative: false,
         }
     }
 
@@ -1076,6 +1295,8 @@ mod tests {
             session: LinuxSessionProbe {
                 xdg_session_type: Some("wayland".into()),
                 wayland_display_set: true,
+                wayland_socket_inherited: false,
+                wayland_named_socket_present: true,
                 x11_display_set: false,
             },
             portal: LinuxPortalProbe {
@@ -1095,17 +1316,18 @@ mod tests {
                 },
                 libei_socket_reachable: false,
             },
-            pipewire: LinuxPipeWireProbe { socket_present: true, socket_reachable: true },
+            pipewire: LinuxPipeWireProbe { socket_present: true, socket_accessible: true },
             x11: LinuxX11Probe::default(),
             ydotool: LinuxYdotoolProbe::default(),
             perfuncted: LinuxPerfunctedProbe::default(),
         };
 
         assert!(linux.portal.is_eis_ready());
+        let discovery = authoritative_discovery(DisplayCoordinateSpace::Logical);
         let readiness = evaluate_platform_readiness(
             DisplayServer::Wayland,
             InputBackendKind::LinuxWaylandPortal,
-            &[sample_display()],
+            &discovery,
             &sample_audio_both(),
             Some(&linux),
         );
@@ -1115,14 +1337,43 @@ mod tests {
         assert!(readiness.input.remediation.is_empty());
         assert_eq!(readiness.audio.status, ReadinessStatus::Ready);
         assert!(readiness.audio.remediation.is_empty());
+
+        // Missing public PipeWire socket degrades rather than hard-fails capture when ScreenCast portal is ready.
+        let mut no_public_pw = linux.clone();
+        no_public_pw.pipewire = LinuxPipeWireProbe::default();
+        let pw_degraded = evaluate_platform_readiness(
+            DisplayServer::Wayland,
+            InputBackendKind::LinuxWaylandPortal,
+            &discovery,
+            &sample_audio_both(),
+            Some(&no_public_pw),
+        );
+        assert_eq!(pw_degraded.capture.status, ReadinessStatus::Degraded);
+        assert!(pw_degraded.capture.summary.contains("OpenPipeWireRemote"));
+
+        // Inventory-only Wayland-to-X11 fallback discovery must be marked unavailable for both capture and input.
+        let x11_fallback = inventory_only_discovery(DisplayCoordinateSpace::Physical);
+        let fallback_readiness = evaluate_platform_readiness(
+            DisplayServer::Wayland,
+            InputBackendKind::LinuxWaylandPortal,
+            &x11_fallback,
+            &sample_audio_both(),
+            Some(&linux),
+        );
+        assert_eq!(fallback_readiness.capture.status, ReadinessStatus::Unavailable);
+        assert!(fallback_readiness.capture.summary.contains("fell back to X11"));
+        assert_eq!(fallback_readiness.input.status, ReadinessStatus::Unavailable);
+        assert!(fallback_readiness.input.summary.contains("not authoritative"));
     }
 
     #[test]
-    fn wayland_degraded_when_portal_is_activatable_but_not_running_and_input_uses_ydotool() {
+    fn wayland_activatable_idle_portal_reports_degraded_for_capture_and_input() {
         let linux = LinuxCapabilities {
             session: LinuxSessionProbe {
                 xdg_session_type: Some("wayland".into()),
                 wayland_display_set: true,
+                wayland_socket_inherited: false,
+                wayland_named_socket_present: true,
                 x11_display_set: false,
             },
             portal: LinuxPortalProbe {
@@ -1131,7 +1382,7 @@ mod tests {
                 portal_service_activatable: true,
                 ..LinuxPortalProbe::default()
             },
-            pipewire: LinuxPipeWireProbe { socket_present: true, socket_reachable: true },
+            pipewire: LinuxPipeWireProbe { socket_present: true, socket_accessible: true },
             x11: LinuxX11Probe::default(),
             ydotool: LinuxYdotoolProbe {
                 binary_found: true,
@@ -1144,24 +1395,40 @@ mod tests {
         };
 
         assert!(linux.ydotool.is_ready());
-        let readiness = evaluate_platform_readiness(
+        let discovery = authoritative_discovery(DisplayCoordinateSpace::Logical);
+        let with_ydotool = evaluate_platform_readiness(
             DisplayServer::Wayland,
             InputBackendKind::LinuxYdotool,
-            &[sample_display()],
+            &discovery,
             &sample_audio_both(),
             Some(&linux),
         );
-        assert_eq!(readiness.capture.status, ReadinessStatus::Degraded);
-        assert!(readiness.capture.remediation.iter().any(|h| h.contains("systemctl --user start xdg-desktop-portal")));
-        assert_eq!(readiness.input.status, ReadinessStatus::Ready);
+        assert_eq!(with_ydotool.capture.status, ReadinessStatus::Degraded);
+        assert!(
+            with_ydotool.capture.remediation.iter().any(|h| h.contains("systemctl --user start xdg-desktop-portal"))
+        );
+        assert_eq!(with_ydotool.input.status, ReadinessStatus::Degraded);
+        assert!(with_ydotool.input.summary.contains("activatable and idle"));
+
+        let without_ydotool = evaluate_platform_readiness(
+            DisplayServer::Wayland,
+            InputBackendKind::Unavailable,
+            &discovery,
+            &sample_audio_both(),
+            Some(&LinuxCapabilities { ydotool: LinuxYdotoolProbe::default(), ..linux }),
+        );
+        assert_eq!(without_ydotool.input.status, ReadinessStatus::Degraded);
+        assert!(without_ydotool.input.summary.contains("pending portal activation"));
     }
 
     #[test]
-    fn wayland_unavailable_emits_pipewire_portal_and_uinput_remediation_hints() {
+    fn wayland_unavailable_emits_portal_and_uinput_remediation_hints() {
         let linux = LinuxCapabilities {
             session: LinuxSessionProbe {
                 xdg_session_type: Some("wayland".into()),
                 wayland_display_set: true,
+                wayland_socket_inherited: false,
+                wayland_named_socket_present: true,
                 x11_display_set: false,
             },
             portal: LinuxPortalProbe {
@@ -1172,7 +1439,7 @@ mod tests {
                 remote_desktop: PortalRemoteDesktopProbe::default(),
                 libei_socket_reachable: false,
             },
-            pipewire: LinuxPipeWireProbe { socket_present: false, socket_reachable: false },
+            pipewire: LinuxPipeWireProbe::default(),
             x11: LinuxX11Probe::default(),
             ydotool: LinuxYdotoolProbe {
                 binary_found: true,
@@ -1184,10 +1451,11 @@ mod tests {
             perfuncted: LinuxPerfunctedProbe::default(),
         };
 
+        let discovery = authoritative_discovery(DisplayCoordinateSpace::Logical);
         let readiness = evaluate_platform_readiness(
             DisplayServer::Wayland,
             InputBackendKind::Unavailable,
-            &[sample_display()],
+            &discovery,
             &[],
             Some(&linux),
         );
@@ -1204,11 +1472,13 @@ mod tests {
     }
 
     #[test]
-    fn x11_readiness_checks_xtest_and_mit_shm_fallback() {
+    fn x11_readiness_checks_xtest_mit_shm_authority_and_never_suggests_xauth_list() {
         let linux_ready = LinuxCapabilities {
             session: LinuxSessionProbe {
                 xdg_session_type: Some("x11".into()),
                 wayland_display_set: false,
+                wayland_socket_inherited: false,
+                wayland_named_socket_present: false,
                 x11_display_set: true,
             },
             x11: LinuxX11Probe {
@@ -1220,16 +1490,53 @@ mod tests {
             ..LinuxCapabilities::default()
         };
 
+        let auth_discovery = authoritative_discovery(DisplayCoordinateSpace::Physical);
         let readiness = evaluate_platform_readiness(
             DisplayServer::X11,
             InputBackendKind::Enigo,
-            &[sample_display()],
+            &auth_discovery,
             &sample_audio_both(),
             Some(&linux_ready),
         );
         assert_eq!(readiness.capture.status, ReadinessStatus::Ready);
         assert!(readiness.capture.summary.contains("GetImage fallback"));
         assert_eq!(readiness.input.status, ReadinessStatus::Ready);
+
+        // Inventory-only X11 root fallback must be unavailable for both capture and input.
+        let non_auth_discovery = inventory_only_discovery(DisplayCoordinateSpace::Physical);
+        let non_auth = evaluate_platform_readiness(
+            DisplayServer::X11,
+            InputBackendKind::Enigo,
+            &non_auth_discovery,
+            &sample_audio_both(),
+            Some(&linux_ready),
+        );
+        assert_eq!(non_auth.capture.status, ReadinessStatus::Unavailable);
+        assert!(non_auth.capture.summary.contains("not authoritative"));
+        assert_eq!(non_auth.input.status, ReadinessStatus::Unavailable);
+        assert!(non_auth.input.summary.contains("not authoritative"));
+
+        // Unreachable X11 must never tell the user to run `xauth list`.
+        let unreachable = LinuxCapabilities {
+            x11: LinuxX11Probe {
+                display_set: true,
+                server_reachable: false,
+                xtest_available: false,
+                mit_shm_available: false,
+            },
+            ..linux_ready.clone()
+        };
+        let unreachable_readiness = evaluate_platform_readiness(
+            DisplayServer::X11,
+            InputBackendKind::Enigo,
+            &empty_discovery(DisplayCoordinateSpace::Physical),
+            &sample_audio_both(),
+            Some(&unreachable),
+        );
+        for hint in unreachable_readiness.capture.remediation.iter().chain(&unreachable_readiness.input.remediation) {
+            assert!(!hint.contains("xauth list"), "remediation must never dump Xauthority cookies: {hint}");
+        }
+        assert!(unreachable_readiness.capture.remediation.iter().any(|h| h.contains("xdpyinfo >/dev/null")));
 
         let linux_no_xtest = LinuxCapabilities {
             x11: LinuxX11Probe {
@@ -1243,7 +1550,7 @@ mod tests {
         let no_xtest = evaluate_platform_readiness(
             DisplayServer::X11,
             InputBackendKind::Enigo,
-            &[sample_display()],
+            &auth_discovery,
             &sample_audio_both(),
             Some(&linux_no_xtest),
         );
@@ -1256,8 +1563,13 @@ mod tests {
     #[test]
     fn headless_readiness_is_unavailable_with_dry_run_and_no_video_hints() {
         let linux = LinuxCapabilities::default();
-        let readiness =
-            evaluate_platform_readiness(DisplayServer::Headless, InputBackendKind::DryRun, &[], &[], Some(&linux));
+        let readiness = evaluate_platform_readiness(
+            DisplayServer::Headless,
+            InputBackendKind::DryRun,
+            &empty_discovery(DisplayCoordinateSpace::Logical),
+            &[],
+            Some(&linux),
+        );
         assert_eq!(readiness.capture.status, ReadinessStatus::Unavailable);
         assert!(readiness.capture.remediation.iter().any(|h| h.contains("--no-video")));
         assert_eq!(readiness.input.status, ReadinessStatus::Unavailable);
@@ -1266,8 +1578,15 @@ mod tests {
     }
 
     #[test]
-    fn perfuncted_readiness_rejects_writable_uinput_or_missing_binary() {
-        let linux = LinuxCapabilities {
+    fn perfuncted_readiness_validates_prerequisites_and_marks_unverified_version_degraded() {
+        let bad_linux = LinuxCapabilities {
+            session: LinuxSessionProbe {
+                xdg_session_type: Some("wayland".into()),
+                wayland_display_set: true,
+                wayland_socket_inherited: true,
+                wayland_named_socket_present: false,
+                x11_display_set: false,
+            },
             ydotool: LinuxYdotoolProbe {
                 uinput: LinuxUinputProbe { exists: true, readable: true, writable: true },
                 ..LinuxYdotoolProbe::default()
@@ -1275,23 +1594,50 @@ mod tests {
             perfuncted: LinuxPerfunctedProbe { selected: true, binary_found: false },
             ..LinuxCapabilities::default()
         };
-        let readiness = evaluate_platform_readiness(
+        let discovery = authoritative_discovery(DisplayCoordinateSpace::Logical);
+        let bad = evaluate_platform_readiness(
             DisplayServer::Wayland,
             InputBackendKind::LinuxPerfuncted,
-            &[sample_display()],
+            &discovery,
             &sample_audio_both(),
-            Some(&linux),
+            Some(&bad_linux),
         );
-        assert_eq!(readiness.input.status, ReadinessStatus::Unavailable);
-        assert!(readiness.input.summary.contains("/dev/uinput"));
-        assert!(readiness.input.summary.contains("`pf`"));
+        assert_eq!(bad.input.status, ReadinessStatus::Unavailable);
+        assert!(bad.input.summary.contains("/dev/uinput"));
+        assert!(bad.input.summary.contains("`pf`"));
+        assert!(bad.input.summary.contains("WAYLAND_SOCKET"));
+
+        let good_linux = LinuxCapabilities {
+            session: LinuxSessionProbe {
+                xdg_session_type: Some("wayland".into()),
+                wayland_display_set: true,
+                wayland_socket_inherited: false,
+                wayland_named_socket_present: true,
+                x11_display_set: false,
+            },
+            ydotool: LinuxYdotoolProbe {
+                uinput: LinuxUinputProbe { exists: true, readable: false, writable: false },
+                ..LinuxYdotoolProbe::default()
+            },
+            perfuncted: LinuxPerfunctedProbe { selected: true, binary_found: true },
+            ..LinuxCapabilities::default()
+        };
+        let good = evaluate_platform_readiness(
+            DisplayServer::Wayland,
+            InputBackendKind::LinuxPerfuncted,
+            &discovery,
+            &sample_audio_both(),
+            Some(&good_linux),
+        );
+        assert_eq!(good.input.status, ReadinessStatus::Degraded);
+        assert!(good.input.summary.contains("remain unverified"));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn probe_pipewire_detects_live_stale_and_missing_sockets() {
+    fn probe_pipewire_checks_socket_metadata_without_connecting() {
+        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
-        use std::time::Duration;
 
         let dir = std::env::temp_dir().join(format!(
             "opendyv-pw-probe-test-{}-{}",
@@ -1302,18 +1648,28 @@ mod tests {
         let sock_path = dir.join("pipewire-0");
 
         // Missing socket
-        let missing = live::probe_pipewire_from(None, None, Some(dir.as_os_str()), Duration::from_millis(100));
-        assert_eq!(missing, LinuxPipeWireProbe { socket_present: false, socket_reachable: false });
+        let missing = live::probe_pipewire_from(None, None, Some(dir.as_os_str()));
+        assert_eq!(missing, LinuxPipeWireProbe { socket_present: false, socket_accessible: false });
 
-        // Live listening socket
+        // Present socket: verify probe does NOT trigger a connection on the listener.
         let listener = UnixListener::bind(&sock_path).unwrap();
-        let live_probe = live::probe_pipewire_from(None, None, Some(dir.as_os_str()), Duration::from_millis(100));
-        assert_eq!(live_probe, LinuxPipeWireProbe { socket_present: true, socket_reachable: true });
+        listener.set_nonblocking(true).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let present = live::probe_pipewire_from(None, None, Some(dir.as_os_str()));
+        assert_eq!(present, LinuxPipeWireProbe { socket_present: true, socket_accessible: true });
+        assert!(
+            matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "PipeWire probe must never connect to a socket-activated listener"
+        );
 
-        // Stale socket file after listener drops
-        drop(listener);
-        let stale = live::probe_pipewire_from(None, None, Some(dir.as_os_str()), Duration::from_millis(100));
-        assert_eq!(stale, LinuxPipeWireProbe { socket_present: true, socket_reachable: false });
+        // Inaccessible socket (non-root)
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = live::probe_pipewire_from(None, None, Some(dir.as_os_str()));
+        assert!(denied.socket_present);
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(!denied.socket_accessible);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1354,6 +1710,238 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn probe_portal_on_connection_decodes_running_and_idle_activatable_portals_without_activating() {
+        use std::collections::HashMap;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use ashpd::zbus;
+        use ashpd::zbus::message::{Message, PrimaryHeader};
+
+        fn spawn_mock_dbus_server(
+            server_sock: UnixStream,
+            portal_owner: Option<String>,
+            activatable: Vec<String>,
+            start_calls: Arc<AtomicUsize>,
+            get_all_calls: Arc<AtomicUsize>,
+            stop: Arc<std::sync::atomic::AtomicBool>,
+        ) -> std::thread::JoinHandle<()> {
+            std::thread::spawn(move || {
+                let _ = server_sock.set_read_timeout(Some(Duration::from_millis(50)));
+                let _ = server_sock.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut writer = server_sock.try_clone().unwrap();
+                let mut reader = BufReader::new(server_sock);
+
+                // Minimal D-Bus SASL handshake (`\0`, AUTH EXTERNAL -> OK, NEGOTIATE_UNIX_FD -> AGREE, BEGIN).
+                let mut nul = [0u8; 1];
+                loop {
+                    match reader.read_exact(&mut nul) {
+                        Ok(()) => break,
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => return,
+                        Ok(_) => {}
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            continue;
+                        }
+                        Err(_) => return,
+                    }
+                    let cmd = line.trim();
+                    if cmd.starts_with("AUTH") {
+                        writer.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n").unwrap();
+                    } else if cmd == "NEGOTIATE_UNIX_FD" {
+                        writer.write_all(b"AGREE_UNIX_FD\r\n").unwrap();
+                    } else if cmd == "BEGIN" {
+                        break;
+                    }
+                }
+
+                // Serve D-Bus method calls until the client disconnects or the test finishes.
+                loop {
+                    let mut prefix = [0u8; 16];
+                    match reader.read_exact(&mut prefix) {
+                        Ok(()) => {}
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                    let (_, total_len) = PrimaryHeader::parse_with_len(&prefix).unwrap();
+                    let mut buf = vec![0u8; total_len];
+                    buf[..16].copy_from_slice(&prefix);
+                    if reader.read_exact(&mut buf[16..]).is_err() {
+                        break;
+                    }
+                    let mut fds = Vec::new();
+                    let msg = Message::from_parts(buf, &mut fds).unwrap();
+                    let hdr = msg.header();
+                    let member = hdr.member().map(|m| m.as_str()).unwrap_or_default();
+
+                    let reply = match member {
+                        "Hello" => {
+                            Message::method_return(&hdr).sender("org.freedesktop.DBus").build(&":1.100").unwrap()
+                        }
+                        "ListActivatableNames" => {
+                            Message::method_return(&hdr).sender("org.freedesktop.DBus").build(&activatable).unwrap()
+                        }
+                        "GetNameOwner" => {
+                            let requested: String = msg.body().deserialize().unwrap();
+                            if requested == "org.freedesktop.portal.Desktop"
+                                && let Some(ref owner) = portal_owner
+                            {
+                                Message::method_return(&hdr).sender("org.freedesktop.DBus").build(owner).unwrap()
+                            } else {
+                                Message::error(&hdr, "org.freedesktop.DBus.Error.NameHasNoOwner")
+                                    .sender("org.freedesktop.DBus")
+                                    .build(&"name has no owner")
+                                    .unwrap()
+                            }
+                        }
+                        "StartServiceByName" => {
+                            start_calls.fetch_add(1, Ordering::Relaxed);
+                            Message::method_return(&hdr).sender("org.freedesktop.DBus").build(&1u32).unwrap()
+                        }
+                        "GetAll" => {
+                            get_all_calls.fetch_add(1, Ordering::Relaxed);
+                            let iface: String = msg.body().deserialize().unwrap();
+                            let mut props: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
+                            if iface == "org.freedesktop.portal.ScreenCast" {
+                                props.insert("version", zbus::Variant::from(4u32));
+                                props.insert("AvailableSourceTypes", zbus::Variant::from(1u32));
+                            } else if iface == "org.freedesktop.portal.RemoteDesktop" {
+                                props.insert("version", zbus::Variant::from(2u32));
+                                props.insert("AvailableDeviceTypes", zbus::Variant::from(3u32));
+                            }
+                            Message::method_return(&hdr)
+                                .sender(portal_owner.as_deref().unwrap_or(":1.42"))
+                                .build(&props)
+                                .unwrap()
+                        }
+                        _ => Message::error(&hdr, "org.freedesktop.DBus.Error.UnknownMethod")
+                            .sender("org.freedesktop.DBus")
+                            .build(&"unknown method")
+                            .unwrap(),
+                    };
+
+                    if writer.write_all(reply.data()).is_err() {
+                        break;
+                    }
+                }
+            })
+        }
+
+        // Case 1: Running portal exposing ScreenCast v4 (monitor) + RemoteDesktop v2 (pointer+keyboard).
+        {
+            let (client_sock, server_sock) = UnixStream::pair().unwrap();
+            let start_calls = Arc::new(AtomicUsize::new(0));
+            let get_all_calls = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let server = spawn_mock_dbus_server(
+                server_sock,
+                Some(":1.42".into()),
+                vec!["org.freedesktop.portal.Desktop".into()],
+                Arc::clone(&start_calls),
+                Arc::clone(&get_all_calls),
+                Arc::clone(&stop),
+            );
+
+            let client_conn = tokio::time::timeout(
+                Duration::from_secs(5),
+                zbus::connection::Builder::unix_stream(client_sock).build(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let probed =
+                tokio::time::timeout(Duration::from_secs(5), live::probe_portal_on_connection(&client_conn, false))
+                    .await
+                    .unwrap();
+            stop.store(true, Ordering::Relaxed);
+            client_conn.graceful_shutdown().await;
+            server.join().unwrap();
+
+            assert!(probed.session_bus_available);
+            assert!(probed.portal_service_running);
+            assert!(probed.portal_service_activatable);
+            assert_eq!(
+                probed.screencast,
+                PortalScreenCastProbe { present: true, version: Some(4), supports_monitor_source: Some(true) }
+            );
+            assert_eq!(
+                probed.remote_desktop,
+                PortalRemoteDesktopProbe {
+                    present: true,
+                    version: Some(2),
+                    supports_eis: true,
+                    supports_pointer_and_keyboard: Some(true),
+                }
+            );
+            assert!(probed.is_eis_ready());
+            assert_eq!(start_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(get_all_calls.load(Ordering::Relaxed), 2);
+        }
+
+        // Case 2: Idle activatable portal — doctor must NOT activate it or call GetAll on portal interfaces.
+        {
+            let (client_sock, server_sock) = UnixStream::pair().unwrap();
+            let start_calls = Arc::new(AtomicUsize::new(0));
+            let get_all_calls = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let server = spawn_mock_dbus_server(
+                server_sock,
+                None,
+                vec!["org.freedesktop.portal.Desktop".into()],
+                Arc::clone(&start_calls),
+                Arc::clone(&get_all_calls),
+                Arc::clone(&stop),
+            );
+
+            let client_conn = tokio::time::timeout(
+                Duration::from_secs(5),
+                zbus::connection::Builder::unix_stream(client_sock).build(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let probed =
+                tokio::time::timeout(Duration::from_secs(5), live::probe_portal_on_connection(&client_conn, false))
+                    .await
+                    .unwrap();
+            stop.store(true, Ordering::Relaxed);
+            client_conn.graceful_shutdown().await;
+            server.join().unwrap();
+
+            assert!(probed.session_bus_available);
+            assert!(!probed.portal_service_running);
+            assert!(probed.portal_service_activatable);
+            assert!(probed.is_activatable_idle());
+            assert!(!probed.screencast.present);
+            assert!(!probed.remote_desktop.present);
+            assert_eq!(start_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(get_all_calls.load(Ordering::Relaxed), 0);
+        }
+    }
+
     #[cfg(all(target_os = "linux", target_endian = "little"))]
     #[test]
     fn probe_x11_extensions_queries_xtest_and_mit_shm_over_mock_x11_stream() {
@@ -1368,10 +1956,9 @@ mod tests {
         let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
 
         let server = std::thread::spawn(move || {
-            // Read client X11 connection setup (12-byte header).
             let mut setup_hdr = [0u8; 12];
             server_stream.read_exact(&mut setup_hdr).unwrap();
-            assert_eq!(setup_hdr[0], b'l'); // little-endian
+            assert_eq!(setup_hdr[0], b'l');
             let auth_name_len = u16::from_le_bytes([setup_hdr[6], setup_hdr[7]]) as usize;
             let auth_data_len = u16::from_le_bytes([setup_hdr[8], setup_hdr[9]]) as usize;
             let padded_auth = ((auth_name_len + 3) & !3) + ((auth_data_len + 3) & !3);
@@ -1380,28 +1967,25 @@ mod tests {
                 server_stream.read_exact(&mut discard).unwrap();
             }
 
-            // Minimal valid X11 setup success reply (little-endian, 0 pixmap formats, 1 minimal screen).
-            // Header: 8 bytes + body (32 fixed + 0 vendor + 0 formats + 40 screen = 72 bytes = 18 4-byte units).
             let mut reply = vec![0u8; 8 + 72];
-            reply[0] = 1; // Success
-            reply[2..4].copy_from_slice(&11u16.to_le_bytes()); // protocol major
-            reply[6..8].copy_from_slice(&18u16.to_le_bytes()); // additional data length in 4-byte units
-            reply[12..16].copy_from_slice(&0x0020_0000u32.to_le_bytes()); // resource_id_base
-            reply[16..20].copy_from_slice(&0x001f_ffffu32.to_le_bytes()); // resource_id_mask
-            reply[26..28].copy_from_slice(&65535u16.to_le_bytes()); // maximum_request_length
-            reply[28] = 1; // roots_len
-            reply[29] = 0; // pixmap_formats_len
-            reply[32] = 32; // bitmap_format_scanline_unit
-            reply[33] = 32; // bitmap_format_scanline_pad
-            reply[34] = 8; // min_keycode
-            reply[35] = 255; // max_keycode
+            reply[0] = 1;
+            reply[2..4].copy_from_slice(&11u16.to_le_bytes());
+            reply[6..8].copy_from_slice(&18u16.to_le_bytes());
+            reply[12..16].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+            reply[16..20].copy_from_slice(&0x001f_ffffu32.to_le_bytes());
+            reply[26..28].copy_from_slice(&65535u16.to_le_bytes());
+            reply[28] = 1;
+            reply[29] = 0;
+            reply[32] = 32;
+            reply[33] = 32;
+            reply[34] = 8;
+            reply[35] = 255;
             server_stream.write_all(&reply).unwrap();
 
-            // Handle two QueryExtension (opcode 98) requests: XTEST -> present=1, MIT-SHM -> present=0.
             for seq in 1u16..=2 {
                 let mut req_hdr = [0u8; 8];
                 server_stream.read_exact(&mut req_hdr).unwrap();
-                assert_eq!(req_hdr[0], 98); // QueryExtension opcode
+                assert_eq!(req_hdr[0], 98);
                 let total_len = (u16::from_le_bytes([req_hdr[2], req_hdr[3]]) as usize) * 4;
                 let name_len = u16::from_le_bytes([req_hdr[4], req_hdr[5]]) as usize;
                 let mut body = vec![0u8; total_len - 8];
@@ -1410,10 +1994,10 @@ mod tests {
 
                 let present = u8::from(name == b"XTEST");
                 let mut ext_reply = [0u8; 32];
-                ext_reply[0] = 1; // Reply
+                ext_reply[0] = 1;
                 ext_reply[2..4].copy_from_slice(&seq.to_le_bytes());
                 ext_reply[8] = present;
-                ext_reply[9] = if present == 1 { 132 } else { 0 }; // major opcode
+                ext_reply[9] = if present == 1 { 132 } else { 0 };
                 server_stream.write_all(&ext_reply).unwrap();
             }
         });

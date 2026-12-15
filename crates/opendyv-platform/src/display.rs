@@ -70,6 +70,33 @@ pub struct DisplayDiscovery {
 }
 
 impl DisplayDiscovery {
+    /// Creates an empty, non-authoritative discovery snapshot for the given coordinate space.
+    pub fn empty(coordinate_space: DisplayCoordinateSpace) -> Self {
+        Self {
+            displays: Vec::new(),
+            coordinate_space,
+            physical_sizes: BTreeMap::new(),
+            geometry_authoritative: false,
+            wayland_hidpi_geometry_authoritative: false,
+        }
+    }
+
+    /// Creates a discovery snapshot with explicit display geometry authority (useful for tests
+    /// and readiness evaluation).
+    pub fn with_authority(
+        displays: Vec<DisplayInfo>,
+        coordinate_space: DisplayCoordinateSpace,
+        geometry_authoritative: bool,
+    ) -> Self {
+        Self {
+            displays,
+            coordinate_space,
+            physical_sizes: BTreeMap::new(),
+            geometry_authoritative,
+            wayland_hidpi_geometry_authoritative: false,
+        }
+    }
+
     /// Returns `true` when the discovered layout is safe for absolute input targeting.
     pub fn has_authoritative_layout(&self) -> bool {
         self.geometry_authoritative

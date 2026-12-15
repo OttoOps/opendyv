@@ -171,6 +171,59 @@ pub(crate) fn find_executable_on_path_in(name: &str, path_env: Option<&OsStr>) -
     None
 }
 
+#[cfg(target_os = "linux")]
+fn set_fd_nonblocking(fd: std::os::fd::RawFd) -> bool {
+    // SAFETY: `F_GETFL` / `F_SETFL` on a valid open pipe fd owned by `ChildStdout`/`ChildStderr`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return false;
+    }
+    // SAFETY: preserves existing descriptor flags while enabling `O_NONBLOCK`.
+    unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn drain_nonblocking_pipe(pipe: &mut Option<impl Read>, buf: &mut Vec<u8>, cap: usize) {
+    let Some(reader) = pipe.as_mut() else {
+        return;
+    };
+    let mut tmp = [0u8; 512];
+    loop {
+        if buf.len() >= cap {
+            *pipe = None;
+            return;
+        }
+        let max_read = (cap - buf.len()).min(tmp.len());
+        match reader.read(&mut tmp[..max_read]) {
+            Ok(0) => {
+                *pipe = None;
+                return;
+            }
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                *pipe = None;
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kill_probe_process_group(child: &mut std::process::Child) {
+    if let Ok(pgid) = libc::pid_t::try_from(child.id())
+        && pgid > 0
+    {
+        // SAFETY: `child` was spawned with `.process_group(0)` so `-pgid` targets only this probe group.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Verifies that `ydotool` is executable on `PATH` and implements the 1.x `mousemove` flags
 /// (`--absolute` and `--wheel`) within a bounded timeout, passing `socket_path` via
 /// `$YDOTOOL_SOCKET` because `ydotool 1.0.4` connects to `ydotoold` before printing `--help`.
@@ -179,45 +232,97 @@ pub(crate) fn is_supported_ydotool_cli_available(socket_path: &Path) -> bool {
     let Some(bin) = find_executable_on_path("ydotool") else {
         return false;
     };
-    let Ok(mut child) = Command::new(bin)
-        .args(["mousemove", "--help"])
+    is_supported_ydotool_cli_at(&bin, socket_path, YDOTOOL_HELP_PROBE_TIMEOUT)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_supported_ydotool_cli_at(bin: &Path, socket_path: &Path, timeout: Duration) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    const MAX_PIPE_BYTES: usize = 4096;
+
+    let mut cmd = Command::new(bin);
+    cmd.args(["mousemove", "--help"])
+        .env_clear()
         .env("YDOTOOL_SOCKET", socket_path)
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-    else {
+        .process_group(0);
+    if let Some(xdg_runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        cmd.env("XDG_RUNTIME_DIR", xdg_runtime_dir);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
         return false;
     };
-    let deadline = Instant::now() + YDOTOOL_HELP_PROBE_TIMEOUT;
-    let exited = loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break true,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    if stdout.as_ref().is_some_and(|p| !set_fd_nonblocking(p.as_raw_fd()))
+        || stderr.as_ref().is_some_and(|p| !set_fd_nonblocking(p.as_raw_fd()))
+    {
+        drop(stdout);
+        drop(stderr);
+        kill_probe_process_group(&mut child);
+        return false;
+    }
+
+    let mut out_bytes = Vec::new();
+    let mut err_bytes = Vec::new();
+    let deadline = Instant::now() + timeout;
+    let mut exited = false;
+
+    loop {
+        drain_nonblocking_pipe(&mut stdout, &mut out_bytes, MAX_PIPE_BYTES);
+        drain_nonblocking_pipe(&mut stderr, &mut err_bytes, MAX_PIPE_BYTES);
+
+        if !exited {
+            match child.try_wait() {
+                Ok(Some(_)) => exited = true,
+                Ok(None) => {}
+                Err(_) => {
+                    drop(stdout);
+                    drop(stderr);
+                    kill_probe_process_group(&mut child);
+                    return false;
                 }
-                std::thread::sleep(YDOTOOL_POLL_INTERVAL);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break false;
             }
         }
-    };
-    if !exited {
-        return false;
+
+        if exited && stdout.is_none() && stderr.is_none() {
+            break;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drop(stdout);
+            drop(stderr);
+            kill_probe_process_group(&mut child);
+            return false;
+        }
+
+        let mut pfds = Vec::with_capacity(2);
+        if let Some(ref p) = stdout {
+            pfds.push(libc::pollfd { fd: p.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
+        if let Some(ref p) = stderr {
+            pfds.push(libc::pollfd { fd: p.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
+
+        let wait_ms = remaining.min(YDOTOOL_POLL_INTERVAL).as_millis().clamp(1, i32::MAX as u128) as i32;
+        if !pfds.is_empty() {
+            // SAFETY: `pfds` points to a valid slice of `pollfd` structs for `pfds.len()` entries.
+            let _ = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, wait_ms) };
+        } else {
+            std::thread::sleep(Duration::from_millis(wait_ms as u64));
+        }
     }
-    let mut combined = String::new();
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take(4096).read_to_string(&mut combined);
-    }
-    if let Some(stderr) = child.stderr.take() {
-        let _ = stderr.take(4096).read_to_string(&mut combined);
-    }
+
+    let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&err_bytes));
     ydotool_mousemove_help_is_compatible(&combined)
 }
 
@@ -1134,5 +1239,50 @@ mod tests {
             "Usage: mousemove [OPTION]... <x> <y>\n  -a, --absolute\n  -w, --wheel\n"
         ));
         assert!(!ydotool_mousemove_help_is_compatible("Usage: mousemove <x> <y>\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ydotool_help_probe_clears_inherited_env_and_enforces_deadline_with_descendant() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "opendyv-ydotool-probe-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Verify env_clear strips parent env (including PATH/HOME/OPENDYV_*) while keeping YDOTOOL_SOCKET.
+        let env_dump = dir.join("env.txt");
+        let env_script = dir.join("fake-ydotool-env");
+        std::fs::write(
+            &env_script,
+            format!("#!/bin/sh\nexport -p > '{}'\necho '--absolute --wheel'\n", env_dump.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&env_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sock = dir.join(".ydotool_socket");
+        assert!(is_supported_ydotool_cli_at(&env_script, &sock, Duration::from_millis(500)));
+        let dumped = std::fs::read_to_string(&env_dump).unwrap();
+        assert!(dumped.contains("YDOTOOL_SOCKET="), "{dumped}");
+        assert!(!dumped.contains("OPENDYV_ACCESS_TOKEN"), "leaked OPENDYV_ACCESS_TOKEN: {dumped}");
+        assert!(!dumped.contains("OPENDYV_ACCOUNT_ID"), "leaked OPENDYV_ACCOUNT_ID: {dumped}");
+        assert!(!dumped.contains("HOME="), "unexpected inherited env var HOME: {dumped}");
+
+        // 2. Verify a descendant holding stdout open cannot outlive the probe deadline.
+        let hang_script = dir.join("fake-ydotool-hang");
+        std::fs::write(&hang_script, "#!/bin/sh\nPATH=/usr/bin:/bin sleep 30 &\necho '--absolute --wheel'\nexit 0\n")
+            .unwrap();
+        std::fs::set_permissions(&hang_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let ok = is_supported_ydotool_cli_at(&hang_script, &sock, Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        assert!(!ok, "probe must fail when descendant holds pipe open past deadline");
+        assert!(elapsed < Duration::from_millis(1200), "probe outlived deadline: {elapsed:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
