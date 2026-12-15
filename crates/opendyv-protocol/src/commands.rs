@@ -314,7 +314,12 @@ pub fn parse_dsl_line(line: &str) -> Result<CommandBody, ProtocolError> {
                 return Err(ProtocolError::InvalidCommand("hold requires a key or button".into()));
             }
             let mut cmd = CommandBody::empty(CommandKind::Hold);
-            cmd.key = Some(rest.to_string());
+            let lower = rest.to_ascii_lowercase();
+            if matches!(lower.as_str(), "left" | "right" | "middle") {
+                cmd.button = Some(lower);
+            } else {
+                cmd.key = Some(rest.to_string());
+            }
             Ok(cmd)
         }
         "hotkey" => {
@@ -411,10 +416,99 @@ mod tests {
         assert_eq!(s.dy, Some(-120.0));
         assert_eq!(s.dx, Some(40.0));
 
+        let s2 = parse_dsl_line("scroll 240,-15").unwrap();
+        assert_eq!(s2.kind, CommandKind::Scroll);
+        assert_eq!(s2.dy, Some(240.0));
+        assert_eq!(s2.dx, Some(-15.0));
+
         let r = parse_dsl_line("release").unwrap();
         assert_eq!(r.kind, CommandKind::Release);
 
         assert!(parse_dsl_line("release extra").is_err());
+    }
+
+    #[test]
+    fn parses_hold_buttons_and_keys() {
+        for (input, expected) in [
+            ("hold left", "left"),
+            ("hold LEFT", "left"),
+            ("hold Right", "right"),
+            ("hold MIDDLE", "middle"),
+            ("hold   middle  ", "middle"),
+        ] {
+            let cmd = parse_dsl_line(input).unwrap();
+            assert_eq!(cmd.kind, CommandKind::Hold, "{input}");
+            assert_eq!(cmd.button.as_deref(), Some(expected), "{input}");
+            assert_eq!(cmd.key, None, "{input}");
+        }
+
+        for (input, expected) in [
+            ("hold shift", "shift"),
+            ("hold Control", "Control"),
+            ("hold arrowleft", "arrowleft"),
+            ("hold delete", "delete"),
+            ("hold a", "a"),
+        ] {
+            let cmd = parse_dsl_line(input).unwrap();
+            assert_eq!(cmd.kind, CommandKind::Hold, "{input}");
+            assert_eq!(cmd.button, None, "{input}");
+            assert_eq!(cmd.key.as_deref(), Some(expected), "{input}");
+        }
+
+        assert!(parse_dsl_line("hold").is_err());
+        assert!(parse_dsl_line("hold   ").is_err());
+    }
+
+    #[test]
+    fn parses_press_click_hotkey_text_and_control_dsl() {
+        let p = parse_dsl_line("press delete").unwrap();
+        assert_eq!(p.kind, CommandKind::Press);
+        assert_eq!(p.key.as_deref(), Some("delete"));
+        assert!(parse_dsl_line("press").is_err());
+
+        let c_bare = parse_dsl_line("click").unwrap();
+        assert_eq!(c_bare.kind, CommandKind::Click);
+        assert_eq!(c_bare.x, None);
+        assert_eq!(c_bare.y, None);
+        assert_eq!(c_bare.button, None);
+
+        let c_btn = parse_dsl_line("click right").unwrap();
+        assert_eq!(c_btn.kind, CommandKind::Click);
+        assert_eq!(c_btn.button.as_deref(), Some("right"));
+        assert_eq!(c_btn.x, None);
+
+        let c_xy = parse_dsl_line("click 120,240").unwrap();
+        assert_eq!(c_xy.kind, CommandKind::Click);
+        assert_eq!(c_xy.x, Some(120.0));
+        assert_eq!(c_xy.y, Some(240.0));
+        assert_eq!(c_xy.button, None);
+
+        let hk = parse_dsl_line("hotkey ctrl+shift+c").unwrap();
+        assert_eq!(hk.kind, CommandKind::Hotkey);
+        assert_eq!(hk.name.as_deref(), Some("ctrl+shift+c"));
+        assert!(parse_dsl_line("hotkey").is_err());
+
+        let t = parse_dsl_line("type hello world").unwrap();
+        assert_eq!(t.kind, CommandKind::Text);
+        assert_eq!(t.text.as_deref(), Some("hello world"));
+
+        let sl = parse_dsl_line("sleep 250").unwrap();
+        assert_eq!(sl.kind, CommandKind::Sleep);
+        assert_eq!(sl.ms, Some(250));
+        assert!(parse_dsl_line("sleep nope").is_err());
+
+        assert_eq!(parse_dsl_line("stop").unwrap().kind, CommandKind::Stop);
+        assert_eq!(parse_dsl_line("hangup").unwrap().kind, CommandKind::Hangup);
+        assert_eq!(parse_dsl_line("inspect").unwrap().kind, CommandKind::Inspect);
+        assert!(parse_dsl_line("inspect extra").is_err());
+        assert_eq!(parse_dsl_line("clear").unwrap().kind, CommandKind::ClearAnnotations);
+        assert!(parse_dsl_line("clear extra").is_err());
+        assert_eq!(parse_dsl_line("confirm Proceed?").unwrap().title.as_deref(), Some("Proceed?"));
+
+        assert!(parse_dsl_line("").is_err());
+        assert!(parse_dsl_line("   ").is_err());
+        assert!(parse_dsl_line("click\nmove 1,2").is_err());
+        assert!(parse_dsl_line("unknown_cmd").is_err());
     }
 
     #[test]

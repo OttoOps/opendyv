@@ -1,7 +1,7 @@
 use std::io::Cursor;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -69,19 +69,35 @@ enum ChannelLifecycle {
 struct PeerEvents {
     gathering: Arc<watch::Sender<RTCIceGatheringState>>,
     disconnected: Arc<watch::Sender<bool>>,
+    inbound_tx: Arc<Mutex<Option<mpsc::Sender<ServerEvent>>>>,
 }
 
 #[async_trait]
 impl PeerConnectionEventHandler for PeerEvents {
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         info!("WebRTC peer connection state: {state}");
-        if matches!(state, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) {
+        if matches!(
+            state,
+            RTCPeerConnectionState::Disconnected | RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+        ) {
             self.disconnected.send_replace(true);
+            if let Ok(mut guard) = self.inbound_tx.lock() {
+                guard.take();
+            }
         }
     }
 
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
         debug!("WebRTC ICE connection state: {state}");
+        if matches!(
+            state,
+            RTCIceConnectionState::Disconnected | RTCIceConnectionState::Failed | RTCIceConnectionState::Closed
+        ) {
+            self.disconnected.send_replace(true);
+            if let Ok(mut guard) = self.inbound_tx.lock() {
+                guard.take();
+            }
+        }
     }
 
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
@@ -105,6 +121,7 @@ pub struct TransceiverPeer {
     disconnected: Arc<watch::Sender<bool>>,
     gathering: Arc<watch::Sender<RTCIceGatheringState>>,
     dc_task: JoinHandle<()>,
+    inbound_tx: Arc<Mutex<Option<mpsc::Sender<ServerEvent>>>>,
     inbound_events: Option<mpsc::Receiver<ServerEvent>>,
     loopback_only: bool,
 }
@@ -173,10 +190,16 @@ impl TransceiverPeer {
             vec!["0.0.0.0:0"]
         };
 
+        let (tx, rx) = mpsc::channel(256);
+        let inbound_tx = Arc::new(Mutex::new(Some(tx)));
+
         let gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
         let disconnected = Arc::new(watch::Sender::new(false));
-        let handler =
-            Arc::new(PeerEvents { gathering: Arc::clone(&gathering), disconnected: Arc::clone(&disconnected) });
+        let handler = Arc::new(PeerEvents {
+            gathering: Arc::clone(&gathering),
+            disconnected: Arc::clone(&disconnected),
+            inbound_tx: Arc::clone(&inbound_tx),
+        });
 
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
@@ -247,10 +270,10 @@ impl TransceiverPeer {
         let dc = pc.create_data_channel(DATACHANNEL_LABEL, Some(dc_init)).await?;
 
         let dc_lifecycle = Arc::new(watch::Sender::new(ChannelLifecycle::Pending));
-        let (tx, rx) = mpsc::channel(256);
         let dc_poll = Arc::clone(&dc);
         let dc_lifecycle_clone = Arc::clone(&dc_lifecycle);
         let dc_disconnected = Arc::clone(&disconnected);
+        let dc_inbound_tx = Arc::clone(&inbound_tx);
         let dc_task = tokio::spawn(async move {
             while let Some(event) = dc_poll.poll().await {
                 match event {
@@ -258,19 +281,29 @@ impl TransceiverPeer {
                         info!("Skydive WebRTC DataChannel (id=0) opened");
                         dc_lifecycle_clone.send_replace(ChannelLifecycle::Open);
                     }
-                    DataChannelEvent::OnMessage(msg) => match ServerEvent::parse_wire(&msg.data) {
-                        Ok(ev) => {
-                            if tx.send(ev).await.is_err() {
-                                debug!("Inbound event receiver dropped");
+                    DataChannelEvent::OnMessage(msg) => {
+                        let sender = dc_inbound_tx.lock().ok().and_then(|guard| guard.clone());
+                        let Some(tx) = sender else {
+                            continue;
+                        };
+                        match ServerEvent::parse_wire(&msg.data) {
+                            Ok(ev) => {
+                                if tx.send(ev).await.is_err() {
+                                    debug!("Inbound event receiver dropped");
+                                }
+                            }
+                            Err(err) => {
+                                warn!("Rejected inbound Skydive event: {err}");
                             }
                         }
-                        Err(err) => {
-                            warn!("Rejected inbound Skydive event: {err}");
-                        }
-                    },
+                    }
                     DataChannelEvent::OnClose => {
+                        info!("Skydive WebRTC DataChannel (id=0) closed");
                         dc_lifecycle_clone.send_replace(ChannelLifecycle::Closed);
                         dc_disconnected.send_replace(true);
+                        if let Ok(mut guard) = dc_inbound_tx.lock() {
+                            guard.take();
+                        }
                         break;
                     }
                     _ => {}
@@ -278,6 +311,9 @@ impl TransceiverPeer {
             }
             dc_lifecycle_clone.send_replace(ChannelLifecycle::Closed);
             dc_disconnected.send_replace(true);
+            if let Ok(mut guard) = dc_inbound_tx.lock() {
+                guard.take();
+            }
         });
 
         Ok(Self {
@@ -289,6 +325,7 @@ impl TransceiverPeer {
             disconnected,
             gathering,
             dc_task,
+            inbound_tx,
             inbound_events: Some(rx),
             loopback_only: config.loopback_only,
         })
@@ -350,6 +387,10 @@ impl TransceiverPeer {
         let _ = disconnected.wait_for(|closed| *closed).await;
     }
 
+    pub fn closed_watcher(&self) -> watch::Receiver<bool> {
+        self.disconnected.subscribe()
+    }
+
     pub async fn send_event(&self, event: &ClientEvent) -> Result<(), TransceiverError> {
         let bytes = event.to_wire_bytes()?;
         let text =
@@ -383,6 +424,10 @@ impl TransceiverPeer {
     }
 
     pub async fn close(&self) -> Result<(), TransceiverError> {
+        self.disconnected.send_replace(true);
+        if let Ok(mut guard) = self.inbound_tx.lock() {
+            guard.take();
+        }
         let _ = self.dc.close().await;
         self.pc.close().await?;
         Ok(())

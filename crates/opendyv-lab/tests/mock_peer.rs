@@ -307,13 +307,39 @@ async fn peer_disconnect_makes_client_sends_fail() {
 }
 
 #[tokio::test]
-#[ignore = "client bug: TransceiverPeer keeps the inbound event sender alive after the data channel closes, \
-            so next_event() never returns None when the peer goes away"]
 async fn peer_disconnect_ends_the_event_stream() {
     let (lab, mut session) = disconnected_session().await;
 
     let ended = tokio::time::timeout(WAIT, session.next_event()).await;
     assert!(matches!(ended, Ok(None)), "event stream did not end after the peer disconnected: {ended:?}");
+    let _ = session.close().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_disconnect_signals_eof_even_with_buffered_non_terminal_events() {
+    let lab = Lab::start(MockPeer::new()).await;
+    let mut session = lab.connect().await.unwrap();
+
+    // Queue non-terminal events before disconnecting without calling next_event().
+    lab.peer
+        .act(vec![
+            PeerAction::error("buffered_1", "before disconnect"),
+            PeerAction::error("buffered_2", "before disconnect"),
+            PeerAction::Disconnect,
+        ])
+        .await
+        .unwrap();
+    lab.peer
+        .wait_until(WAIT, |o| o.channel_closed && o.connection_state == Some(RTCPeerConnectionState::Closed))
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, session.wait_for_transport_closed())
+        .await
+        .expect("transport closed signal did not fire");
+
+    let ended = tokio::time::timeout(WAIT, session.next_event()).await;
+    assert!(matches!(ended, Ok(None)), "buffered events delayed disconnect EOF: {ended:?}");
     let _ = session.close().await;
     lab.shutdown().await;
 }

@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::info;
 
 use opendyv_auth::Credentials;
@@ -54,6 +54,7 @@ pub struct SkydiveSession {
     pub startup_timing: StartupTiming,
     peer: TransceiverPeer,
     events: mpsc::Receiver<ServerEvent>,
+    transport_closed: watch::Receiver<bool>,
 }
 
 impl SkydiveSession {
@@ -66,6 +67,7 @@ impl SkydiveSession {
         let signaling = SignalingClient::new(config.signaling_url.as_deref(), config.preview_header)?;
         let mut peer = TransceiverPeer::create(peer_cfg.clone()).await?;
         let mut events = peer.take_event_receiver().ok_or(TransceiverError::DataChannelClosed)?;
+        let transport_closed = peer.closed_watcher();
 
         let offer_sdp = peer.create_offer_sdp(peer_cfg.ice_gather_timeout).await?;
 
@@ -138,14 +140,43 @@ impl SkydiveSession {
             },
             peer,
             events,
+            transport_closed,
         })
     }
 
+    /// Returns a watcher that flips to `true` once the WebRTC DataChannel or peer connection
+    /// disconnects or closes, independent of buffered inbound events.
+    pub fn closed_watcher(&self) -> watch::Receiver<bool> {
+        self.transport_closed.clone()
+    }
+
+    /// Resolves once the underlying WebRTC DataChannel or peer connection disconnects or closes.
+    pub async fn wait_for_transport_closed(&self) {
+        let mut rx = self.closed_watcher();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
+
     pub async fn next_event(&mut self) -> Option<ServerEvent> {
+        if *self.transport_closed.borrow() {
+            return drain_session_closed(&mut self.events);
+        }
         tokio::select! {
             biased;
-            _ = self.peer.wait_for_disconnect() => None,
-            event = self.events.recv() => event,
+            changed = self.transport_closed.changed() => {
+                if changed.is_err() || *self.transport_closed.borrow() {
+                    drain_session_closed(&mut self.events)
+                } else {
+                    self.events.recv().await
+                }
+            }
+            ev = self.events.recv() => ev,
         }
     }
 
@@ -184,4 +215,13 @@ impl SkydiveSession {
     pub async fn close(&self) -> Result<(), TransceiverError> {
         self.peer.close().await
     }
+}
+
+fn drain_session_closed(events: &mut mpsc::Receiver<ServerEvent>) -> Option<ServerEvent> {
+    while let Ok(ev) = events.try_recv() {
+        if matches!(ev, ServerEvent::SessionClosed { .. }) {
+            return Some(ev);
+        }
+    }
+    None
 }

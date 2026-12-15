@@ -161,6 +161,9 @@ async fn main() -> Result<()> {
             let overlay = Arc::new(OverlayState::new());
             let exec = DesktopCommandExecutor::new(ExecutorConfig { dry_run, display, force_backend: None }, overlay)?;
             let result = exec.execute("local-exec", &parsed).await;
+            if let Err(err) = exec.release_all().await {
+                tracing::warn!("Failed to release held inputs after exec: {err}");
+            }
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
     }

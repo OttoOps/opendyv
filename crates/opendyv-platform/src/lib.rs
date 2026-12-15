@@ -69,14 +69,7 @@ pub fn detect_display_server() -> DisplayServer {
     }
 }
 
-pub fn collect_diagnostics() -> PlatformDiagnostics {
-    let display_server = detect_display_server();
-    let input_backend = input::detect_input_backend(display_server);
-    let (displays, display_coordinate_space) = match list_displays_detailed() {
-        Ok(discovery) => (discovery.displays, discovery.coordinate_space),
-        Err(_) => (Vec::new(), DisplayCoordinateSpace::for_display_server(display_server)),
-    };
-    let audio_devices = probe_audio_devices();
+fn diagnostics_notes(display_server: DisplayServer, input_backend: InputBackendKind) -> Vec<String> {
     let mut notes = Vec::new();
 
     match display_server {
@@ -89,13 +82,13 @@ pub fn collect_diagnostics() -> PlatformDiagnostics {
                 InputBackendKind::Enigo => {
                     notes.push("Input injection uses enigo; if Wayland compositor blocks synthetic input, install `ydotool` + `ydotoold`.".into());
                 }
-                _ => {}
+                InputBackendKind::LinuxPerfuncted | InputBackendKind::DryRun => {}
             }
         }
         DisplayServer::X11 => {
             notes.push("X11 detected: screen capture uses XCB/XShm (xcap).".into());
             if input_backend != InputBackendKind::LinuxPerfuncted {
-                notes.push("Input uses XTest (enigo) or `xdotool`.".into());
+                notes.push("Input uses XTest (enigo).".into());
             }
         }
         DisplayServer::Windows => {
@@ -112,6 +105,19 @@ pub fn collect_diagnostics() -> PlatformDiagnostics {
     if input_backend == InputBackendKind::LinuxPerfuncted {
         notes.push("Perfuncted input selected via OPENDYV_INPUT_BACKEND. X11 requires pf 2.3.0 or later in the 2.x series. Wayland requires pf 2.3.1 or later in the 2.x series, native wlroots virtual input, and one unscaled output.".into());
     }
+
+    notes
+}
+
+pub fn collect_diagnostics() -> PlatformDiagnostics {
+    let display_server = detect_display_server();
+    let input_backend = input::detect_input_backend(display_server);
+    let (displays, display_coordinate_space) = match list_displays_detailed() {
+        Ok(discovery) => (discovery.displays, discovery.coordinate_space),
+        Err(_) => (Vec::new(), DisplayCoordinateSpace::for_display_server(display_server)),
+    };
+    let audio_devices = probe_audio_devices();
+    let notes = diagnostics_notes(display_server, input_backend);
 
     PlatformDiagnostics {
         os: std::env::consts::OS.to_string(),
@@ -137,4 +143,16 @@ pub enum PlatformError {
     Audio(String),
     #[error("no display found")]
     NoDisplay,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x11_diagnostics_notes_reflect_enigo_xtest_without_xdotool() {
+        let notes = diagnostics_notes(DisplayServer::X11, InputBackendKind::Enigo);
+        assert!(notes.iter().any(|n| n.contains("XTest (enigo)")));
+        assert!(!notes.iter().any(|n| n.contains("xdotool")));
+    }
 }
