@@ -349,6 +349,7 @@ struct XkbKeyboardState {
     latched: u32,
     locked: u32,
     active_group: u32,
+    shift_release: Option<ei::Callback>,
 }
 
 enum KeyboardKeymap {
@@ -382,7 +383,6 @@ pub(crate) struct EisClient {
     last_serial: u32,
     sequence: u32,
     shift_held: bool,
-    shift_release_pending: bool,
     #[cfg(test)]
     after_flush: Option<Box<dyn FnMut() + Send>>,
 }
@@ -432,7 +432,6 @@ impl EisClient {
             last_serial: serial,
             sequence: 1,
             shift_held: false,
-            shift_release_pending: false,
             #[cfg(test)]
             after_flush: None,
         };
@@ -456,7 +455,12 @@ impl EisClient {
 
     fn wait_writable(&mut self, deadline: Instant, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
         let ready = poll_fd_events_cancellable(self.context.as_raw_fd(), libc::POLLOUT, deadline, is_cancelled)
-            .inspect_err(|_| self.transport_failed = true)?;
+            .map_err(|err| {
+                if err.kind() != io::ErrorKind::TimedOut {
+                    self.transport_failed = true;
+                }
+                PlatformError::Input(format!("EIS socket wait failed: {err}"))
+            })?;
         check_cancelled(&|| !ready || is_cancelled())
     }
 
@@ -756,6 +760,13 @@ impl EisClient {
                 if let Some(done) = self.pending_syncs.get_mut(&cb) {
                     *done = true;
                 }
+                for keyboard in self.keyboards.values_mut() {
+                    if let KeyboardKeymap::Valid(state) = keyboard
+                        && state.shift_release.as_ref() == Some(&cb)
+                    {
+                        state.shift_release = None;
+                    }
+                }
             }
             ei::Event::Seat(seat, ev) => match ev {
                 ei::seat::Event::Destroyed { serial } => {
@@ -907,6 +918,7 @@ impl EisClient {
                                         latched: 0,
                                         locked: 0,
                                         active_group: 0,
+                                        shift_release: None,
                                     }),
                                 );
                             }
@@ -925,11 +937,6 @@ impl EisClient {
                         state.latched = latched;
                         state.locked = locked;
                         state.active_group = group;
-                        let shift_idx = state.keymap.mod_get_index("Shift");
-                        let shift_mask = if shift_idx == xkb::MOD_INVALID { 0 } else { 1u32 << shift_idx };
-                        if shift_mask == 0 || (depressed & shift_mask) == 0 {
-                            self.shift_release_pending = false;
-                        }
                     }
                 }
                 ei::keyboard::Event::Key { .. } | _ => {}
@@ -1031,9 +1038,6 @@ impl EisClient {
 
     fn refresh_shift_held(&mut self) {
         self.shift_held = self.pressed_keys.keys().any(|k| matches!(k, Key::Shift | Key::LShift | Key::RShift));
-        if !self.shift_held {
-            self.shift_release_pending = false;
-        }
     }
 
     fn resolve_key_for_keyboard(
@@ -1042,7 +1046,7 @@ impl EisClient {
         key: Key,
         literal_text: bool,
     ) -> Result<EvdevKey, PlatformError> {
-        self.resolve_key_with_modifiers(keyboard, key, literal_text, self.shift_release_pending)
+        self.resolve_key_with_modifiers(keyboard, key, literal_text, false)
     }
 
     fn resolve_key_with_modifiers(
@@ -1124,20 +1128,31 @@ impl EisClient {
                 }
                 self.drain_incoming_nonblocking(&|| false)?;
                 if self.is_emulating(device, keyboard) {
-                    self.emit_key_frame(device, keyboard, code, ei::keyboard::KeyState::Released);
+                    self.release_key_frame(device, keyboard, code, true);
                     self.flush()?;
-                    self.shift_release_pending = true;
                 }
                 return Err(err);
             }
         }
         self.emit_key_frame(device, keyboard, mapped.code, ei::keyboard::KeyState::Press);
-        self.emit_key_frame(device, keyboard, mapped.code, ei::keyboard::KeyState::Released);
+        self.release_key_frame(device, keyboard, mapped.code, matches!(key, Key::Shift | Key::LShift | Key::RShift));
         if let Some(code) = shift {
-            self.emit_key_frame(device, keyboard, code, ei::keyboard::KeyState::Released);
-            self.shift_release_pending = true;
+            self.release_key_frame(device, keyboard, code, true);
         }
         self.flush_input(is_cancelled)
+    }
+
+    fn release_key_frame(&mut self, device: &ei::Device, keyboard: &ei::Keyboard, code: u32, is_shift: bool) {
+        self.emit_key_frame(device, keyboard, code, ei::keyboard::KeyState::Released);
+        if is_shift && let Some(KeyboardKeymap::Valid(state)) = self.keyboards.get_mut(keyboard) {
+            // A Shift-up echo may belong to an older click. Only the latest sync covers
+            // every modifier update caused by the releases we have already sent.
+            state.shift_release = Some(self.connection.sync(1));
+            let shift_idx = state.keymap.mod_get_index("Shift");
+            if shift_idx != xkb::MOD_INVALID {
+                state.depressed &= !(1u32 << shift_idx);
+            }
+        }
     }
 
     fn emit_key_frame(&self, device: &ei::Device, keyboard: &ei::Keyboard, code: u32, state: ei::keyboard::KeyState) {
@@ -1406,12 +1421,11 @@ impl InputDriver for EisClient {
             && let Some((rec_dev, rec_kbd, rec_code)) = self.pressed_keys.remove(&key)
         {
             if self.is_emulating(&rec_dev, &rec_kbd) {
-                self.emit_key_frame(&rec_dev, &rec_kbd, rec_code, ei::keyboard::KeyState::Released);
+                self.release_key_frame(&rec_dev, &rec_kbd, rec_code, is_shift_key);
                 self.flush()?;
             }
             if is_shift_key {
                 self.shift_held = false;
-                self.shift_release_pending = true;
             }
             return Ok(());
         }
@@ -1450,17 +1464,15 @@ impl InputDriver for EisClient {
                 self.invalidated_holds.keys.retain(|&k| k != key);
                 if is_shift_key {
                     self.shift_held = true;
-                    self.shift_release_pending = false;
                 }
                 Ok(())
             }
             Direction::Release => {
                 let mapped = self.resolve_key_for_keyboard(&keyboard, key, false)?;
-                self.emit_key_frame(&device, &keyboard, mapped.code, ei::keyboard::KeyState::Released);
+                self.release_key_frame(&device, &keyboard, mapped.code, is_shift_key);
                 self.flush()?;
                 if is_shift_key {
                     self.shift_held = false;
-                    self.shift_release_pending = true;
                 }
                 Ok(())
             }
@@ -1907,7 +1919,9 @@ fn handshake_with_deadline(
 }
 
 fn poll_fd_events(raw_fd: i32, events: libc::c_short, deadline: Instant) -> Result<(), PlatformError> {
-    poll_fd_events_cancellable(raw_fd, events, deadline, &|| false).map(|_| ())
+    poll_fd_events_cancellable(raw_fd, events, deadline, &|| false)
+        .map(|_| ())
+        .map_err(|err| PlatformError::Input(format!("EIS socket wait failed: {err}")))
 }
 
 fn poll_fd_events_cancellable(
@@ -1915,14 +1929,14 @@ fn poll_fd_events_cancellable(
     events: libc::c_short,
     deadline: Instant,
     is_cancelled: &dyn Fn() -> bool,
-) -> Result<bool, PlatformError> {
+) -> io::Result<bool> {
     loop {
         if is_cancelled() {
             return Ok(false);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(PlatformError::Input("EIS I/O timed out".into()));
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "EIS I/O timed out"));
         }
         let timeout_ms = remaining.as_millis().clamp(1, 10) as i32;
         let mut pfd = libc::pollfd { fd: raw_fd, events, revents: 0 };
@@ -1938,7 +1952,7 @@ fn poll_fd_events_cancellable(
         if err.kind() == io::ErrorKind::Interrupted {
             continue;
         }
-        return Err(PlatformError::Input(format!("EIS poll failed: {err}")));
+        return Err(err);
     }
 }
 
@@ -2025,7 +2039,7 @@ fn lookup_keysym_in_state(
     state: &XkbKeyboardState,
     target: xkb::Keysym,
     self_shift_held: bool,
-    shift_release_pending: bool,
+    ignore_shift_echo: bool,
     literal_text: bool,
 ) -> Option<EvdevKey> {
     let keymap = &state.keymap;
@@ -2045,7 +2059,7 @@ fn lookup_keysym_in_state(
         state.depressed
     } else if self_shift_held {
         if literal_text { state.depressed | shift_mask } else { state.depressed & !shift_mask }
-    } else if shift_release_pending {
+    } else if ignore_shift_echo || state.shift_release.is_some() {
         state.depressed & !shift_mask
     } else {
         state.depressed
@@ -2509,6 +2523,14 @@ xkb_symbols "test" {
             (client_stream, Self { events, actions_tx, join: Some(join) })
         }
 
+        fn block_reads(&self) -> mpsc::Sender<()> {
+            let (ready, blocked) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            self.actions_tx.send(ServerAction::BlockReads(ready, wait)).unwrap();
+            blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+            resume
+        }
+
         fn finish(mut self) -> Vec<RecordedEisEvent> {
             if let Some(join) = self.join.take() {
                 let _ = join.join();
@@ -2704,6 +2726,59 @@ xkb_symbols "test" {
     }
 
     #[test]
+    fn delayed_shift_echoes_do_not_lowercase_the_next_character() {
+        let (stream, server) = MockEisServer::spawn(false, true, vec![(100, 50, 1920, 1080)]);
+        let mut eis = EisClient::from_stream(stream, wayland_display(), EIS_SETUP_TIMEOUT).unwrap();
+        let resume = server.block_reads();
+        let actions = server.actions_tx.clone();
+        let (finish_echoes, wait) = mpsc::channel();
+        let mut wait = Some(wait);
+        let mut count = 0;
+        eis.after_flush = Some(Box::new(move || {
+            count += 1;
+            if count == 4 {
+                for depressed in [1, 0, 1] {
+                    actions
+                        .send(ServerAction::SetKeyboardModifiers { depressed, latched: 0, locked: 0, group: 0 })
+                        .unwrap();
+                }
+                let (ready, blocked) = mpsc::channel();
+                actions.send(ServerAction::BlockReads(ready, wait.take().unwrap())).unwrap();
+                resume.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+        }));
+        eis.text("AAA").unwrap();
+        eis.after_flush = None;
+        server
+            .actions_tx
+            .send(ServerAction::SetKeyboardModifiers { depressed: 0, latched: 0, locked: 0, group: 0 })
+            .unwrap();
+        finish_echoes.send(()).unwrap();
+        eis.sync_roundtrip(Instant::now() + EIS_SETUP_TIMEOUT).unwrap();
+        server
+            .actions_tx
+            .send(ServerAction::SetKeyboardModifiers { depressed: 1, latched: 0, locked: 0, group: 0 })
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        server.actions_tx.send(ServerAction::Barrier(tx)).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        eis.text("A").unwrap();
+        drop(eis);
+        let mut expected = Vec::new();
+        for _ in 0..3 {
+            expected.extend([
+                RecordedEisEvent::Key(KEY_LEFTSHIFT, true),
+                RecordedEisEvent::Key(KEY_A, true),
+                RecordedEisEvent::Key(KEY_A, false),
+                RecordedEisEvent::Key(KEY_LEFTSHIFT, false),
+            ]);
+        }
+        expected.extend([RecordedEisEvent::Key(KEY_A, true), RecordedEisEvent::Key(KEY_A, false)]);
+        assert_eq!(input_events(server.finish()), expected);
+    }
+
+    #[test]
     fn temporary_shift_echo_preserves_shifted_key() {
         let (mut eis, server) = change_after_first_flush(ServerAction::SetKeyboardModifiers {
             depressed: 1,
@@ -2780,13 +2855,29 @@ xkb_symbols "test" {
     }
 
     #[test]
+    fn timeout_before_queuing_input_keeps_the_session_usable() {
+        let (stream, server) = MockEisServer::spawn(false, false, vec![(100, 50, 1920, 1080)]);
+        let mut eis = EisClient::from_stream(stream, wayland_display(), EIS_SETUP_TIMEOUT).unwrap();
+        let resume = server.block_reads();
+        while poll_fd_events(eis.context.as_raw_fd(), libc::POLLOUT, Instant::now() + Duration::from_millis(5)).is_ok()
+        {
+            eis.connection.sync(1);
+            eis.flush().unwrap();
+        }
+        let mut driver = PortalEisDriver { eis: Some(eis), portal: None, just_torn_down: false };
+        let err = driver.scroll(1, Axis::Vertical).unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        resume.send(()).unwrap();
+        driver.scroll(1, Axis::Horizontal).unwrap();
+        drop(driver);
+        assert_eq!(input_events(server.finish()), [RecordedEisEvent::ScrollDiscrete(120, 0)]);
+    }
+
+    #[test]
     fn cancel_while_socket_is_full_keeps_session_without_replaying_input() {
         let (stream, server) = MockEisServer::spawn(false, false, vec![(100, 50, 1920, 1080)]);
         let mut eis = EisClient::from_stream(stream, wayland_display(), EIS_SETUP_TIMEOUT).unwrap();
-        let (ready, blocked) = mpsc::channel();
-        let (resume, wait) = mpsc::channel();
-        server.actions_tx.send(ServerAction::BlockReads(ready, wait)).unwrap();
-        blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+        let resume = server.block_reads();
         loop {
             eis.connection.sync(1);
             if !eis.try_flush().unwrap() {
