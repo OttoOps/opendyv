@@ -26,6 +26,7 @@ const MAX_RESPONSE_BYTES: u64 = 16 * 1024;
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_SCROLL_CLICKS: u32 = 120;
 pub(crate) const X11_LAYOUT_TIMEOUT: Duration = Duration::from_secs(2);
+const X11_SCROLL_TICK_BUDGET: Duration = Duration::from_millis(250);
 const X11_CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +42,9 @@ pub(crate) enum X11PointerRequest {
 impl X11PointerRequest {
     pub(crate) fn dispatch_timeout(self) -> Duration {
         match self {
-            Self::Scroll { dy, dx } => COMMAND_TIMEOUT * (u32::from(dy != 0) + u32::from(dx != 0)),
+            Self::Scroll { dy, dx } => {
+                X11_LAYOUT_TIMEOUT + X11_SCROLL_TICK_BUDGET * (dy.unsigned_abs() + dx.unsigned_abs())
+            }
             _ => X11_LAYOUT_TIMEOUT,
         }
     }
@@ -1357,6 +1360,15 @@ mod tests {
         assert_eq!(plan(&display(), &cmd, false).unwrap()[0].args, ["key", "--", "{ctrl+shift+a}"]);
         cmd.name = Some("ctrl+{a}".into());
         assert!(plan(&display(), &cmd, false).is_err());
+    }
+
+    #[test]
+    fn x11_scroll_deadline_depends_on_total_ticks_across_both_axes() {
+        let timeout = |dy, dx| X11PointerRequest::Scroll { dy, dx }.dispatch_timeout();
+        assert_eq!(timeout(120, 0), timeout(-60, 60));
+        assert_eq!(timeout(120, 0), timeout(0, -120));
+        assert_eq!(timeout(120, -1) - timeout(120, 0), Duration::from_millis(250));
+        assert_eq!(timeout(-120, 120), Duration::from_secs(62));
     }
 
     #[test]

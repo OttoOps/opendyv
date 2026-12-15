@@ -4044,15 +4044,15 @@ mod tests {
 
         #[test]
         fn x11_scroll_at_limit_completes_over_delayed_tcp() {
-            check_delayed_scroll(0);
+            check_delayed_scroll(0, Duration::from_millis(20));
         }
 
         #[test]
         fn x11_two_axis_scroll_at_limit_completes_over_delayed_tcp() {
-            check_delayed_scroll(-120);
+            check_delayed_scroll(-120, Duration::from_millis(10));
         }
 
-        fn check_delayed_scroll(dx: i32) {
+        fn check_delayed_scroll(dx: i32, reply_delay: Duration) {
             let selected = selected_dp1();
             let request = X11PointerRequest::Scroll { dy: 120, dx };
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4065,7 +4065,7 @@ mod tests {
                 600,
                 vec![dual_outputs().remove(0)],
                 (100, 100),
-                DispatchFault::DelayReplies(Duration::from_millis(10)),
+                DispatchFault::DelayReplies(reply_delay),
             );
             let server = spawn_mock_x11_server(stream, config, Arc::clone(&trace));
             let start = Instant::now();
