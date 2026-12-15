@@ -721,8 +721,8 @@ fn expect_key_tap(
 }
 
 fn verify_text_events(events: &[Event], expected: &[(&str, &str, Option<&str>)]) -> Result<()> {
-    let mut downs: Vec<(&str, &str, Option<&str>)> = Vec::new();
-    let mut ups: Vec<&str> = Vec::new();
+    let mut expected_idx = 0usize;
+    let mut pending_release: Option<&str> = None;
     let mut last_mods: Option<Modifiers> = None;
 
     for ev in events {
@@ -731,9 +731,28 @@ fn verify_text_events(events: &[Event], expected: &[(&str, &str, Option<&str>)])
                 ensure!(!repeat, "unexpected key repeat during text entry: {ev:?}");
                 if !is_modifier_code(code) {
                     if *pressed {
-                        downs.push((code.as_str(), key.as_str(), text.as_deref()));
+                        ensure!(
+                            pending_release.is_none(),
+                            "key {code} pressed before previous key {:?} was released: {events:?}",
+                            pending_release
+                        );
+                        let Some(want) = expected.get(expected_idx) else {
+                            bail!("unexpected extra text key press {code} ({key}): {events:?}");
+                        };
+                        ensure!(
+                            code == want.0 && key == want.1 && want.2.is_none_or(|t| text.as_deref() == Some(t)),
+                            "text key #{expected_idx} mismatch: got ({code:?}, {key:?}, {text:?}), expected {want:?}"
+                        );
+                        pending_release = Some(want.0);
                     } else {
-                        ups.push(code.as_str());
+                        let Some(want_code) = pending_release.take() else {
+                            bail!("unexpected text key release {code} with no key pressed: {events:?}");
+                        };
+                        ensure!(
+                            code == want_code,
+                            "expected release of {want_code} for text key #{expected_idx}, got {code}: {events:?}"
+                        );
+                        expected_idx += 1;
                     }
                 }
             }
@@ -744,19 +763,10 @@ fn verify_text_events(events: &[Event], expected: &[(&str, &str, Option<&str>)])
     }
 
     ensure!(
-        downs.len() == expected.len(),
-        "expected exactly {} non-modifier key presses during text entry, got {}: {downs:?}",
-        expected.len(),
-        downs.len()
+        expected_idx == expected.len() && pending_release.is_none(),
+        "incomplete text sequence: completed {expected_idx}/{} keys, pending_release={pending_release:?}, events={events:?}",
+        expected.len()
     );
-    for (idx, (actual, want)) in downs.iter().zip(expected.iter()).enumerate() {
-        ensure!(
-            actual.0 == want.0 && actual.1 == want.1 && want.2.is_none_or(|t| actual.2 == Some(t)),
-            "text key #{idx} mismatch: got {actual:?}, expected {want:?}"
-        );
-    }
-    let expected_codes: Vec<&str> = expected.iter().map(|(c, _, _)| *c).collect();
-    ensure!(ups == expected_codes, "expected key releases {expected_codes:?}, got {ups:?}");
     if let Some(mods) = last_mods {
         ensure!(
             mods == Modifiers { shift: false, ctrl: false, alt: false, super_key: false },
@@ -1284,6 +1294,9 @@ pub fn verify_full_input_suite(
     say(&format!("input ({label}): hotkey (shift+a, ctrl+c, cmd+z) verified"));
 
     session.shutdown_and_finish(supervisor)?;
+    pause(Duration::from_millis(120))?;
+    let trailing = log.drain(supervisor)?;
+    assert_no_synthetic_input(&trailing, &format!("trailing events after {label} full suite"))?;
     Ok(())
 }
 
@@ -1431,6 +1444,9 @@ pub fn verify_teardown_release(
         "KeyQ",
         "Drop releasing KeyQ, ShiftLeft, and Middle",
     )?;
+    pause(Duration::from_millis(120))?;
+    let trailing = log.drain(supervisor)?;
+    assert_no_synthetic_input(&trailing, &format!("trailing events after {label} teardown"))?;
 
     say(&format!(
         "teardown ({label}): release_all, cancellation, shutdown(), and Drop released all held keys and buttons"
@@ -1439,8 +1455,9 @@ pub fn verify_teardown_release(
 }
 
 /// Runs the real `opendyv run --dry-run` against an in-process `MockServer` + `MockPeer`, sending
-/// every structured desktop input command over WebRTC DataChannel and verifying every result
-/// reports `ok: true, output: "dry-run"`.
+/// every structured desktop input command over WebRTC DataChannel, waiting for `MockPeer` to
+/// record every batch-1 result before sending `Stop`, and verifying every result reports
+/// `ok: true, output: "dry-run"`.
 fn run_app_dry_run_session(
     supervisor: &mut Supervisor,
     app_bin: &Path,
@@ -1449,7 +1466,7 @@ fn run_app_dry_run_session(
 ) -> Result<usize> {
     let structured = all_desktop_input_commands();
     let expected_ids: Vec<&'static str> = structured.iter().map(|(id, _)| *id).collect();
-    let mut updates: Vec<CommandUpdate> = structured
+    let updates: Vec<CommandUpdate> = structured
         .into_iter()
         .map(|(id, body)| CommandUpdate {
             op: CommandUpdateOp::Ready,
@@ -1462,7 +1479,7 @@ fn run_app_dry_run_session(
             command_type: None,
         })
         .collect();
-    updates.push(CommandUpdate {
+    let stop_update = CommandUpdate {
         op: CommandUpdateOp::Ready,
         id: "stop-dry-run".into(),
         input_video_capture_ntp_ms: None,
@@ -1471,7 +1488,7 @@ fn run_app_dry_run_session(
         append: None,
         field: None,
         command_type: None,
-    });
+    };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1489,51 +1506,60 @@ fn run_app_dry_run_session(
     run_env.extend_from_slice(extra_env);
     run_env.push(("OPENDYV_ACCESS_TOKEN", "synthetic-lab-dry-run-token"));
 
-    let run_res = supervisor.run_named_with(
-        "opendyv-run-dry-run",
-        app_bin,
-        [
-            "run",
-            "--dry-run",
-            "--no-video",
-            "--no-ice-servers",
-            "--no-discovery",
-            "--signaling-url",
-            signaling_url.as_str(),
-        ],
-        &run_env,
-        deadline(timeout)?,
-    );
+    let outcome = (|| -> Result<usize> {
+        let pid = supervisor.start_with(
+            "opendyv-run-dry-run",
+            app_bin,
+            [
+                "run",
+                "--dry-run",
+                "--no-video",
+                "--no-ice-servers",
+                "--no-discovery",
+                "--signaling-url",
+                signaling_url.as_str(),
+            ],
+            &run_env,
+            None,
+        )?;
 
-    let obs = peer.observation();
+        // Wait until `MockPeer` has recorded every batch-1 command result while `supervisor` still
+        // monitors `opendyv run` for any premature exit or crash.
+        let batch1_results =
+            supervisor.wait_for(timeout, "opendyv run --dry-run batch 1 command results", |_, _| {
+                let obs = peer.observation();
+                let mut by_id: HashMap<String, CommandExecutionResult> = HashMap::new();
+                for ev in &obs.received {
+                    if let ClientEvent::ComputerCommandResults { batch_seq: Some(1), results } = ev {
+                        for res in results {
+                            by_id.insert(res.command_id.clone(), res.clone());
+                        }
+                    }
+                }
+                Ok(expected_ids.iter().all(|id| by_id.contains_key(*id)).then_some(by_id))
+            })?;
+
+        for id in &expected_ids {
+            let res = &batch1_results[*id];
+            ensure!(
+                res.ok && res.output.as_deref() == Some("dry-run"),
+                "opendyv run --dry-run returned unexpected result for {id}: {res:?}"
+            );
+        }
+
+        // Now mark `opendyv run` as expecting clean exit, send `Stop` as batch 2, and wait for exit 0.
+        let expected_exit = supervisor.expect_daemon_exit(pid)?;
+        rt.block_on(peer.act(vec![PeerAction::commands(2, vec![stop_update])]))
+            .context("cannot send Stop command to opendyv run --dry-run")?;
+        supervisor.finish_expected_daemon(expected_exit, deadline(timeout)?)?;
+        Ok(expected_ids.len())
+    })();
+
     rt.block_on(async {
         peer.shutdown().await;
         server.shutdown().await;
     });
-    run_res?;
-
-    let mut results_by_id: HashMap<String, CommandExecutionResult> = HashMap::new();
-    for ev in &obs.received {
-        if let ClientEvent::ComputerCommandResults { batch_seq: Some(1), results } = ev {
-            for res in results {
-                results_by_id.insert(res.command_id.clone(), res.clone());
-            }
-        }
-    }
-    for id in &expected_ids {
-        let res = results_by_id
-            .get(*id)
-            .with_context(|| format!("opendyv run --dry-run omitted command result for {id:?}: {obs:?}"))?;
-        ensure!(
-            res.ok && res.output.as_deref() == Some("dry-run"),
-            "opendyv run --dry-run returned unexpected result for {id}: {res:?}"
-        );
-    }
-    let stop_res = results_by_id
-        .get("stop-dry-run")
-        .with_context(|| format!("opendyv run --dry-run omitted stop result: {obs:?}"))?;
-    ensure!(stop_res.ok, "opendyv run --dry-run failed stop command: {stop_res:?}");
-    Ok(expected_ids.len())
+    outcome
 }
 
 /// Verifies `--dry-run` through the real `opendyv` application binary (`opendyv exec --dry-run` for
@@ -1640,15 +1666,10 @@ pub fn verify_wayland_unavailable(
     let portal_res = portal_session.execute(supervisor, "forced-portal-move", move_cmd.clone())?;
     ensure!(!portal_res.ok, "forced Portal backend without RemoteDesktop must fail, got {portal_res:?}");
     let portal_err = portal_res.error.as_deref().unwrap_or("");
-    let has_specific_portal_reason = portal_err.contains("RemoteDesktop")
-        && (portal_err.contains("UnknownInterface")
-            || portal_err.contains("UnknownMethod")
-            || portal_err.contains("ServiceUnknown")
-            || portal_err.contains("PortalNotFound")
-            || portal_err.contains("CreateSession")
-            || portal_err.contains("SelectDevices")
-            || portal_err.contains("RemoteDesktop unavailable"));
-    ensure!(has_specific_portal_reason, "expected actionable missing-RemoteDesktop portal error, got {portal_err:?}");
+    ensure!(
+        is_actionable_missing_portal_error(portal_err),
+        "expected actionable missing-interface or unsupported-version RemoteDesktop portal error, got {portal_err:?}"
+    );
     portal_session.shutdown_and_finish(supervisor)?;
 
     // Explicitly forced ydotool backend without ydotoold socket must report the unreachable socket.
@@ -1677,6 +1698,18 @@ pub fn verify_wayland_unavailable(
         "input (wayland Unavailable): auto-detect reported Unavailable; all {count} commands + forced Portal/ydotool reported actionable errors with 0 events"
     ));
     Ok(())
+}
+
+fn is_actionable_missing_portal_error(err: &str) -> bool {
+    err.contains("RemoteDesktop")
+        && (err.contains("No such interface")
+            || err.contains("UnknownInterface")
+            || err.contains("UnknownMethod")
+            || err.contains("ServiceUnknown")
+            || err.contains("PortalNotFound")
+            || err.contains("NotSupported")
+            || err.contains("RequiresVersion")
+            || err.contains("does not support ConnectToEIS"))
 }
 
 fn read_ydotool_calls(path: &Path, expected_socket: &str) -> Result<Vec<Vec<String>>> {
@@ -1817,17 +1850,24 @@ if len(args) >= 2 and args[0] == "mousemove" and args[1] == "--help":
     session.execute_dsl_ok(supervisor, "ydo-press-del", "press delete")?;
     session.execute_dsl_ok(supervisor, "ydo-hotkey", "hotkey ctrl+c")?;
 
-    // Explicit `release` command must release held inputs in LIFO order before session exit.
-    let calls_before_explicit_release = read_ydotool_calls(&invocations_log, &sock_str)?.len();
+    // Explicit `release` command: verify holds emit only presses, then `release` itself emits
+    // exact LIFO Ctrl-up followed by Left-up.
+    let calls_before_holds = read_ydotool_calls(&invocations_log, &sock_str)?.len();
     session.execute_dsl_ok(supervisor, "ydo-hold-left", "hold left")?;
     session.execute_dsl_ok(supervisor, "ydo-hold-ctrl", "hold ctrl")?;
-    session.execute_dsl_ok(supervisor, "ydo-explicit-release", "release")?;
-    let explicit_release_slice = &read_ydotool_calls(&invocations_log, &sock_str)?[calls_before_explicit_release..];
-    let ctrl_up = explicit_release_slice.iter().position(|c| c.iter().map(String::as_str).eq(["key", "--", "29:0"]));
-    let left_up = explicit_release_slice.iter().position(|c| c.iter().map(String::as_str).eq(["click", "--", "0x80"]));
+    let calls_after_holds = read_ydotool_calls(&invocations_log, &sock_str)?;
+    let hold_slice = &calls_after_holds[calls_before_holds..];
     ensure!(
-        matches!((ctrl_up, left_up), (Some(c), Some(l)) if c < l),
-        "expected explicit `release` to release Ctrl (29:0) before Left (0x80), got {explicit_release_slice:?}"
+        hold_slice == [vec!["click", "--", "0x40"], vec!["key", "--", "29:1"]],
+        "expected hold phase to emit only Left-down and Ctrl-down, got {hold_slice:?}"
+    );
+    let calls_before_release = calls_after_holds.len();
+    session.execute_dsl_ok(supervisor, "ydo-explicit-release", "release")?;
+    let calls_after_release = read_ydotool_calls(&invocations_log, &sock_str)?;
+    let release_slice = &calls_after_release[calls_before_release..];
+    ensure!(
+        release_slice == [vec!["key", "--", "29:0"], vec!["click", "--", "0x80"]],
+        "expected explicit `release` alone to emit LIFO Ctrl-up (29:0) then Left-up (0x80), got {release_slice:?}"
     );
 
     // Fresh holds released via Drop teardown on process exit.
@@ -1982,6 +2022,17 @@ mod tests {
         ];
         assert!(verify_text_events(&extra_text, &expected).is_err());
 
+        // Interleaved press-all-then-release-all must be rejected by text verifier.
+        let un_interleaved_text = [
+            key_ev("KeyH", "H", Some("H"), true),
+            key_ev("KeyI", "i", Some("i"), true),
+            key_ev("KeyH", "h", Some("h"), false),
+            key_ev("KeyI", "i", Some("i"), false),
+        ];
+        assert!(
+            verify_text_events(&un_interleaved_text, &[("KeyH", "H", Some("H")), ("KeyI", "i", Some("i"))]).is_err()
+        );
+
         // Drag releasing before reaching destination must fail.
         let early_release_drag = [
             Event::Motion { x: 300.0, y: 250.0 },
@@ -2000,5 +2051,24 @@ mod tests {
             Event::Scroll { unit: ScrollUnit::Line, dx: 0.0, dy: -1.0, x: Some(420.0), y: Some(310.0) },
         ];
         assert!(verify_scroll_events(&wiggle_scroll, 0.0, 1.0, (420.0, 310.0)).is_err());
+    }
+
+    #[test]
+    fn portal_missing_error_matcher_requires_concrete_reason() {
+        assert!(!is_actionable_missing_portal_error(
+            "LinuxWaylandPortal input backend unavailable: RemoteDesktop CreateSession failed: timeout"
+        ));
+        assert!(!is_actionable_missing_portal_error(
+            "LinuxWaylandPortal input backend unavailable: RemoteDesktop Start denied or cancelled"
+        ));
+        assert!(is_actionable_missing_portal_error(
+            "LinuxWaylandPortal input backend unavailable: XDG Desktop Portal RemoteDesktop unavailable: ZBus Error: org.freedesktop.DBus.Error.InvalidArgs: No such interface \"org.freedesktop.portal.RemoteDesktop\""
+        ));
+        assert!(is_actionable_missing_portal_error(
+            "LinuxWaylandPortal input backend unavailable: RemoteDesktop CreateSession failed: org.freedesktop.DBus.Error.UnknownInterface"
+        ));
+        assert!(is_actionable_missing_portal_error(
+            "LinuxWaylandPortal input backend unavailable: XDG Desktop Portal RemoteDesktop v1 does not support ConnectToEIS (requires v2+)"
+        ));
     }
 }
