@@ -15,10 +15,32 @@ pub struct OverlayStyle {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum OverlayDrawable {
-    Rect { id: Option<String>, origin: CommandPoint, width: f64, height: f64, style: OverlayStyle },
-    Circle { id: Option<String>, center: CommandPoint, radius: f64, style: OverlayStyle },
-    Polyline { id: Option<String>, points: Vec<CommandPoint>, color: String, width: f64 },
-    Label { id: Option<String>, at: CommandPoint, text: String, color: String },
+    Rect {
+        id: Option<String>,
+        origin: CommandPoint,
+        normalized_origin: bool,
+        width: f64,
+        height: f64,
+        style: OverlayStyle,
+    },
+    Circle {
+        id: Option<String>,
+        center: CommandPoint,
+        radius: f64,
+        style: OverlayStyle,
+    },
+    Polyline {
+        id: Option<String>,
+        points: Vec<CommandPoint>,
+        color: String,
+        width: f64,
+    },
+    Label {
+        id: Option<String>,
+        at: CommandPoint,
+        text: String,
+        color: String,
+    },
 }
 
 fn valid_length(value: f64) -> bool {
@@ -29,9 +51,14 @@ fn valid_point(point: &CommandPoint) -> bool {
     point.x.abs() <= u32::MAX as f64 && point.y.abs() <= u32::MAX as f64
 }
 
-fn rectangle(cmd: &CommandBody) -> Option<(CommandPoint, f64, f64)> {
+pub fn normalized(point: &CommandPoint) -> bool {
+    (0.0..=1.0).contains(&point.x) && (0.0..=1.0).contains(&point.y)
+}
+
+fn rectangle(cmd: &CommandBody, style: OverlayStyle) -> Option<OverlayDrawable> {
     let mut origin =
         cmd.origin.or(cmd.from).or(cmd.at).unwrap_or(CommandPoint { x: cmd.x.unwrap_or(0.0), y: cmd.y.unwrap_or(0.0) });
+    let normalized_origin = normalized(&origin) && cmd.to.as_ref().is_none_or(normalized);
     let (width, height) = if let Some(to) = cmd.to {
         let dimensions = ((to.x - origin.x).abs(), (to.y - origin.y).abs());
         origin.x = origin.x.min(to.x);
@@ -51,7 +78,14 @@ fn rectangle(cmd: &CommandBody) -> Option<(CommandPoint, f64, f64)> {
     } else {
         (120.0, 60.0)
     };
-    (valid_point(&origin) && valid_length(width) && valid_length(height)).then_some((origin, width, height))
+    (valid_point(&origin) && valid_length(width) && valid_length(height)).then(|| OverlayDrawable::Rect {
+        id: cmd.drawing_id.clone(),
+        origin,
+        normalized_origin,
+        width,
+        height,
+        style,
+    })
 }
 
 impl OverlayDrawable {
@@ -79,10 +113,7 @@ impl OverlayDrawable {
             })
         };
         match cmd.kind {
-            CommandKind::Box | CommandKind::Rect | CommandKind::Fill => {
-                let (origin, width, height) = rectangle(cmd)?;
-                Some(Self::Rect { id: cmd.drawing_id.clone(), origin, width, height, style: shape_style() })
-            }
+            CommandKind::Box | CommandKind::Rect | CommandKind::Fill => rectangle(cmd, shape_style()),
             CommandKind::Circle => {
                 let center = cmd.center.or(cmd.at).or_else(xy).filter(valid_point)?;
                 let radius = cmd.radius.unwrap_or(32.0);
@@ -104,7 +135,10 @@ impl OverlayDrawable {
                 )
             }
             CommandKind::Label => {
-                let at = cmd.at.or(cmd.origin).or_else(xy).unwrap_or(CommandPoint { x: 40.0, y: 40.0 });
+                let at = cmd
+                    .at
+                    .or(cmd.origin)
+                    .unwrap_or(CommandPoint { x: cmd.x.unwrap_or(40.0), y: cmd.y.unwrap_or(40.0) });
                 let text = cmd.text.as_ref().or(cmd.title.as_ref())?;
                 let color = style
                     .color
@@ -209,6 +243,7 @@ mod tests {
             [OverlayDrawable::Rect {
                 id: None,
                 origin: point(10.0, 20.0),
+                normalized_origin: false,
                 width: 100.0,
                 height: 40.0,
                 style: OverlayStyle { fill: Some("#1234".into()), stroke: Some("#abc".into()), width: 5.0 }

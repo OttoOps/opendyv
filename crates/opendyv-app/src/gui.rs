@@ -4,7 +4,8 @@ use anyhow::Result;
 use eframe::egui;
 
 use opendyv_platform::{
-    DisplayServer, OverlayDrawable, OverlayState, collect_diagnostics, detect_display_server, overlay::OverlayStyle,
+    DisplayServer, OverlayDrawable, OverlayState, collect_diagnostics, detect_display_server,
+    overlay::{OverlayStyle, normalized},
 };
 use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
 
@@ -89,10 +90,6 @@ fn color(value: &str) -> egui::Color32 {
     }
 }
 
-fn normalized(point: &CommandPoint) -> bool {
-    (0.0..=1.0).contains(&point.x) && (0.0..=1.0).contains(&point.y)
-}
-
 fn paint_annotations(painter: &egui::Painter, bounds: egui::Rect, display: egui::Vec2, items: &[OverlayDrawable]) {
     if !bounds.is_positive() || display.min_elem() <= 0.0 {
         return;
@@ -114,11 +111,11 @@ fn paint_annotations(painter: &egui::Painter, bounds: egui::Rect, display: egui:
     };
     for item in items {
         match item {
-            OverlayDrawable::Rect { origin, width, height, style, .. } => {
-                let unit = normalized(origin) && *width <= 1.0 && *height <= 1.0;
+            OverlayDrawable::Rect { origin, normalized_origin, width, height, style, .. } => {
+                let normalized_size = *normalized_origin && *width <= 1.0 && *height <= 1.0;
                 let size = egui::vec2(*width as f32, *height as f32);
-                let size = if unit { size * canvas.size() } else { size * scale };
-                let rect = egui::Rect::from_min_size(point(origin, unit), size);
+                let size = if normalized_size { size * canvas.size() } else { size * scale };
+                let rect = egui::Rect::from_min_size(point(origin, *normalized_origin), size);
                 let (fill, edge) = paints(style);
                 painter.rect(rect, 0, fill, edge, egui::StrokeKind::Middle);
             }
@@ -254,6 +251,41 @@ mod tests {
                 item.shape
             })
             .collect()
+    }
+
+    #[test]
+    fn preserves_rectangle_units_before_converting_endpoints_to_size() {
+        let state = OverlayState::new();
+        for command in [
+            json!({"type":"rect","from":{"x":1,"y":1},"to":{"x":2,"y":2}}),
+            json!({"type":"box","from":{"x":2,"y":2},"to":{"x":1,"y":1}}),
+            json!({"type":"rect","origin":{"x":0.5,"y":0.5}}),
+            json!({"type":"fill","origin":{"x":0.5,"y":0.5},"size":[40,20]}),
+        ] {
+            state.apply_command(&serde_json::from_value(command).unwrap());
+        }
+        let shapes = render(&state);
+        let [Shape::Rect(local), Shape::Rect(reversed), Shape::Rect(default_size), Shape::Rect(sized)] =
+            shapes.as_slice()
+        else {
+            panic!("expected four rectangles")
+        };
+        assert_eq!(local.rect, Rect::from_min_max(pos2(10.5, 70.5), pos2(11.0, 71.0)));
+        assert_eq!(reversed.rect, local.rect);
+        assert_eq!(default_size.rect, Rect::from_min_size(pos2(110.0, 120.0), vec2(60.0, 30.0)));
+        assert_eq!(sized.rect, Rect::from_min_size(pos2(110.0, 120.0), vec2(20.0, 10.0)));
+    }
+
+    #[test]
+    fn preserves_the_supplied_label_axis() {
+        let state = OverlayState::new();
+        for command in [json!({"type":"label","x":200,"text":"X"}), json!({"type":"label","y":100,"text":"Y"})] {
+            state.apply_command(&serde_json::from_value(command).unwrap());
+        }
+        let shapes = render(&state);
+        let [Shape::Text(x), Shape::Text(y)] = shapes.as_slice() else { panic!("expected two labels") };
+        assert_eq!(x.pos, pos2(110.0, 90.0));
+        assert_eq!(y.pos, pos2(30.0, 120.0));
     }
 
     #[test]
