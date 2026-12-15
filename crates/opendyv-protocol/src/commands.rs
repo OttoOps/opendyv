@@ -22,17 +22,45 @@ impl<'de> Deserialize<'de> for CommandPoint {
     }
 }
 
+fn deserialize_opt_string_or_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<serde_json::Value>::deserialize(deserializer)?.map(|v| match v {
+        serde_json::Value::String(s) => s,
+        other => other.to_string(),
+    }))
+}
+
+fn deserialize_opt_f64_lenient<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+    Ok(Option::<serde_json::Value>::deserialize(deserializer)?.and_then(|v| v.as_f64()))
+}
+
+fn deserialize_opt_point_lenient<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<CommandPoint>, D::Error> {
+    let Some(value) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if let Ok(pt) = serde_json::from_value::<CommandPoint>(value.clone()) {
+        return Ok(Some(pt));
+    }
+    for nested_key in ["at", "point", "origin", "center"] {
+        if let Some(nested) = value.get(nested_key)
+            && let Ok(pt) = serde_json::from_value::<CommandPoint>(nested.clone())
+        {
+            return Ok(Some(pt));
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CommandStyle {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_string_or_value")]
     pub fill: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_string_or_value")]
     pub stroke: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_string_or_value")]
     pub color: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_f64_lenient")]
     pub width: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_string_or_value")]
     pub text_style: Option<String>,
 }
 
@@ -356,20 +384,20 @@ impl<'de> Deserialize<'de> for CommandBody {
             #[serde(default)]
             text: Option<String>,
             #[serde(default)]
-            ms: Option<u64>,
-            #[serde(default)]
+            ms: Option<WireTimestamp>,
+            #[serde(default, deserialize_with = "deserialize_opt_point_lenient")]
             from: Option<CommandPoint>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_opt_point_lenient")]
             to: Option<CommandPoint>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_opt_point_lenient")]
             center: Option<CommandPoint>,
             #[serde(default)]
             radius: Option<f64>,
             #[serde(default)]
             points: Option<Vec<CommandPoint>>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_opt_point_lenient")]
             at: Option<CommandPoint>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_opt_point_lenient")]
             origin: Option<CommandPoint>,
             #[serde(default)]
             size: Option<serde_json::Value>,
@@ -397,9 +425,9 @@ impl<'de> Deserialize<'de> for CommandBody {
             ink: Option<InkCommand>,
             // Top-level ink command fields sent by Skydive.app on `computer.ink`.
             #[serde(default)]
-            tool: Option<InkTool>,
+            tool: Option<serde_json::Value>,
             #[serde(default)]
-            gesture: Option<InkGesture>,
+            gesture: Option<serde_json::Value>,
             #[serde(default)]
             color: Option<String>,
             #[serde(default)]
@@ -428,11 +456,15 @@ impl<'de> Deserialize<'de> for CommandBody {
 
         let ink = raw.ink.or_else(|| {
             if raw.kind == CommandKind::Ink
-                && let Some(tool) = raw.tool
+                && let Some(tool) = raw.tool.and_then(|v| serde_json::from_value::<InkTool>(v).ok())
             {
+                let gesture = raw
+                    .gesture
+                    .and_then(|v| serde_json::from_value::<InkGesture>(v).ok())
+                    .unwrap_or(InkGesture::Stroke);
                 Some(InkCommand {
                     tool,
-                    gesture: raw.gesture.unwrap_or(InkGesture::Stroke),
+                    gesture,
                     color: raw.color,
                     size: raw.size.as_ref().and_then(serde_json::Value::as_f64),
                     speed: raw.speed,
@@ -457,7 +489,7 @@ impl<'de> Deserialize<'de> for CommandBody {
             character: raw.character,
             name: raw.name,
             text: raw.text,
-            ms: raw.ms,
+            ms: raw.ms.and_then(WireTimestamp::into_u64),
             from: raw.from,
             to: raw.to,
             center: raw.center,
@@ -811,5 +843,15 @@ mod tests {
         let wait: CommandBody = serde_json::from_str(r#"{"type":"computer.wait","timestamp":1234.5}"#).unwrap();
         assert_eq!(wait.kind, CommandKind::Wait);
         assert_eq!(wait.timestamp, Some(1235));
+
+        let label: CommandBody = serde_json::from_str(
+            r#"{"type":"computer.label","at":{"at":[100,200]},"text":"hi","style":{"fill":true,"width":"medium","text_style":{"size":14}}}"#,
+        )
+        .unwrap();
+        assert_eq!(label.kind, CommandKind::Label);
+        assert_eq!(label.at, Some(CommandPoint { x: 100.0, y: 200.0 }));
+        assert_eq!(label.text.as_deref(), Some("hi"));
+        assert_eq!(label.style.as_ref().unwrap().fill.as_deref(), Some("true"));
+        assert_eq!(label.style.as_ref().unwrap().width, None);
     }
 }

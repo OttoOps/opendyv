@@ -1887,7 +1887,7 @@ fn command_kind_label(kind: &CommandKind) -> &'static str {
 }
 
 fn allowlisted_command_type(raw: Option<&str>) -> &'static str {
-    match raw {
+    match raw.map(|s| s.strip_prefix("computer.").unwrap_or(s)) {
         None => "none",
         Some("move") => "move",
         Some("click") => "click",
