@@ -1118,6 +1118,7 @@ enum PendingYdotoolRelease {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TrackedPendingRelease {
     item: PendingYdotoolRelease,
+    interrupted: bool,
     failed_attempts: u8,
     acquire_seq: u64,
 }
@@ -1206,6 +1207,11 @@ impl<R: YdotoolRunner> YdotoolDriver<R> {
 
     fn run_command(&mut self, args: &[String], is_cancelled: &dyn Fn() -> bool) -> Result<(), RunFailure> {
         check_cancelled(is_cancelled).map_err(RunFailure::NotStarted)?;
+        if self.has_exhausted_pending_cleanup() || self.pending_cleanup.iter().any(|entry| entry.interrupted) {
+            return Err(RunFailure::NotStarted(PlatformError::Input(
+                "cannot send ydotool input while a previous release remains unconfirmed".into(),
+            )));
+        }
         let timeout = ydotool_timeout_for_args(self.timeouts.command_timeout, args);
         self.runner.run_cancellable(args, timeout, is_cancelled)
     }
@@ -1229,9 +1235,10 @@ impl<R: YdotoolRunner> YdotoolDriver<R> {
                     .map(|code| (code, false))
                     .collect();
                 if !releases.is_empty() {
+                    let interrupted = is_cancelled();
                     let released = self.run_immediate_cleanup(&argv_key_events(&releases)).is_ok();
                     for &(code, _) in releases.iter().rev() {
-                        self.record_compensation(PendingYdotoolRelease::Key(code), released);
+                        self.record_compensation(PendingYdotoolRelease::Key(code), released, interrupted);
                     }
                 }
                 Err(err)
@@ -1245,18 +1252,11 @@ impl<R: YdotoolRunner> YdotoolDriver<R> {
         self.runner.run_with_timeout(args, timeout)
     }
 
-    fn record_compensation(&mut self, item: PendingYdotoolRelease, released: bool) {
-        if released {
-            self.clear_pending_cleanup(item);
-            return;
-        }
-        let failed_attempts = 1;
-        let acquire_seq = self.alloc_acquire_seq();
-        if let Some(existing) = self.pending_cleanup.iter_mut().find(|entry| entry.item == item) {
-            existing.failed_attempts = failed_attempts;
-            existing.acquire_seq = acquire_seq;
-        } else {
-            self.pending_cleanup.push(TrackedPendingRelease { item, failed_attempts, acquire_seq });
+    fn record_compensation(&mut self, item: PendingYdotoolRelease, released: bool, interrupted: bool) {
+        self.clear_pending_cleanup(item);
+        if !released {
+            let acquire_seq = self.alloc_acquire_seq();
+            self.pending_cleanup.push(TrackedPendingRelease { item, interrupted, failed_attempts: 1, acquire_seq });
         }
     }
 
@@ -1356,8 +1356,9 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
                 Err(RunFailure::NotStarted(err)) => return Err(err),
                 Err(RunFailure::Dispatched(err)) => {
                     if self.acquire_seq_for(target).is_none() {
+                        let interrupted = is_cancelled();
                         let released = self.run_immediate_cleanup(&argv_button(button, Direction::Release)?).is_ok();
-                        self.record_compensation(target, released);
+                        self.record_compensation(target, released, interrupted);
                     }
                     return Err(err);
                 }
@@ -2254,6 +2255,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn cancelled_typing_blocks_further_input_if_both_releases_fail() {
+        let (exec, state) = ydotool_executor(hidpi_origin_display());
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        {
+            let mut st = state.lock().unwrap();
+            st.cancel_during = Some((1, sender));
+            st.fail_all = Some("daemon down".into());
+        }
+        let cmd = parse_dsl_line("type a").unwrap();
+        let result = exec.execute_cancellable("cancel", &cmd, Some(&receiver)).await;
+        assert!(result.error.unwrap().contains("cancelled"));
+        state.lock().unwrap().fail_all = None;
+
+        for line in ["type ok", "press delete", "move 10,20", "click", "scroll 240"] {
+            let result = exec.execute(line, &parse_dsl_line(line).unwrap()).await;
+            assert!(!result.ok, "{line} ran with an unresolved key");
+        }
+        assert!(exec.release_all().await.is_err());
+        drop(exec);
+        let attempts = state.lock().unwrap().attempts.clone();
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0].args, argv_text("a").unwrap());
+        assert!(attempts[1..].iter().all(|a| a.args == ["key", "--", "30:0"] && !a.succeeded));
+    }
+
     #[test]
     fn interrupted_shifted_click_retries_failed_compensation_in_order_within_budget() {
         let (sender, receiver) = tokio::sync::watch::channel(false);
@@ -2274,6 +2301,7 @@ mod tests {
         assert!(driver.has_uncertain_key_hold(Key::Unicode('=')));
         assert!(driver.has_any_uncertain_modifier_hold());
         assert!(driver.text("blocked").is_err());
+        assert!(driver.scroll(1, Axis::Vertical).is_err());
         assert_eq!(driver.pending_cleanup.len(), 2);
         assert!(driver.pending_cleanup.iter().all(|entry| entry.failed_attempts == 1));
         let held = HeldInput::Button(Button::Left);
