@@ -43,11 +43,20 @@ We agree to restrict the following behaviors in our community. Instances, threat
 
 ## Reporting and enforcement
 
-Report possible violations privately to Paul Otto (`potto007`) at
-[potto007@gmail.com](mailto:potto007@gmail.com). Paul is the project's sole
-moderator and reviews conduct reports. Include links, dates, relevant context,
-and any immediate concerns. Keep sensitive reports out of public issues and
-pull requests.
+Report possible violations through
+[opendyv's private reporting form](https://github.com/OttoOps/opendyv/security/advisories/new).
+GitHub uses the same form for software vulnerabilities. For a conduct
+report, enter only `Code of Conduct report` in the title. Keep names and
+incident details out of the title.
+
+- **Summary**. State that you're reporting a possible Code of Conduct violation.
+- **Details**. Describe what happened and include links, dates, and relevant context.
+- **Proof of concept**. Enter `Not applicable to a conduct report`.
+- **Impact**. Explain how the incident affected you or others and flag any
+  immediate concerns.
+
+Paul Otto (`potto007`) is the project's sole moderator and reviews conduct
+reports. Keep sensitive reports out of public issues and pull requests.
 
 The moderator reviews the available evidence, seeks clarification from affected
 people when appropriate, and chooses a response proportionate to the behavior
