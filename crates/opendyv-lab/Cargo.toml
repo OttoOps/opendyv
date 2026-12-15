@@ -43,6 +43,7 @@ reqwest.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+opendyv-platform = { path = "../opendyv-platform" }
 wayland-client.workspace = true
 wayland-protocols-misc.workspace = true
 wayland-protocols-wlr.workspace = true

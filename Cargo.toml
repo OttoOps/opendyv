@@ -54,8 +54,10 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 libc = "0.2"
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+x11rb = { version = "0.13", default-features = false, features = ["randr", "resource_manager"] }
 
 [profile.dev.package."*"]
 opt-level = 2

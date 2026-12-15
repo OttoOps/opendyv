@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
+use opendyv_platform::{DisplayCoordinateSpace, DisplayServer};
 use serde_json::Value;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
@@ -21,11 +22,19 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1:
 
 use crate::capture::parse_ppm;
 use crate::expect::{Injector, LogTail};
-use crate::supervisor::Supervisor;
-use crate::{Context, HEIGHT, WIDTH, check_capture, expect};
+use crate::supervisor::{Supervisor, deadline};
+use crate::{Context, DisplayProbe, HEIGHT, WIDTH, check_capture, expect, probe_displays};
 
 const PORTAL_TOOL: Duration = Duration::from_secs(30);
 const OUTPUT: &str = "HEADLESS-1";
+const SECONDARY_OUTPUT: &str = "HEADLESS-2";
+const SECONDARY_PHYSICAL_WIDTH: u32 = 2560;
+const SECONDARY_PHYSICAL_HEIGHT: u32 = 1440;
+const SECONDARY_SCALE: f32 = 2.0;
+const SECONDARY_LOGICAL_WIDTH: u32 = 1280;
+const SECONDARY_LOGICAL_HEIGHT: u32 = 720;
+const SECONDARY_X: i32 = 1280;
+const SECONDARY_Y: i32 = 0;
 const KEY_A: u32 = 30;
 const KEY_LEFTSHIFT: u32 = 42;
 const BTN_LEFT: u32 = 0x110;
@@ -78,6 +87,23 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     })?;
     (context.say)(&format!("session: sway (headless, pixman) on {display}, output {OUTPUT} {WIDTH}x{HEIGHT} scale 1"));
 
+    if supervisor.env("DISPLAY").is_some() {
+        bail!("pure Wayland lab session must have $DISPLAY unset");
+    }
+    let single_probe = probe_displays(supervisor, deadline(context.timeout)?)?;
+    supervisor.check_daemons()?;
+    verify_single_wayland_probe(&single_probe)?;
+    (context.say)(&format!(
+        "display discovery (wayland, DISPLAY unset): {} {}x{} @ {},{} scale={} primary={}",
+        single_probe.primary.name,
+        single_probe.primary.width,
+        single_probe.primary.height,
+        single_probe.primary.x,
+        single_probe.primary.y,
+        single_probe.primary.scale_factor,
+        single_probe.primary.is_primary,
+    ));
+
     let mut input = InputWorker::connect(supervisor, runtime.join(&display), context.timeout)?;
     (context.say)("session: virtual pointer and keyboard attached to seat0");
 
@@ -107,13 +133,140 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     (context.say)(&format!("capture (grim, wlr-screencopy): {comparison}"));
 
     expect::input_round(supervisor, &mut log, &mut input, context.timeout, context.say)?;
+
+    verify_multi_output_hidpi_discovery(supervisor, context)?;
+
     (context.gap)(
         "pixels are read through wlr-screencopy (grim); frames from the portal's PipeWire ScreenCast stream are not compared",
     );
-    (context.gap)("Xwayland is disabled, so xcap monitor discovery over XCB is not exercised");
     (context.gap)(
         "input goes through the wlroots virtual pointer and keyboard; /dev/uinput (ydotool) injection is not exercised",
     );
+    Ok(())
+}
+
+fn verify_single_wayland_probe(probe: &DisplayProbe) -> Result<()> {
+    if probe.display_server != DisplayServer::Wayland {
+        bail!("expected DisplayServer::Wayland, got {:?}", probe.display_server);
+    }
+    if !probe.geometry_authoritative {
+        bail!("expected authoritative single-output Wayland layout, got {probe:?}");
+    }
+    if probe.displays.len() != 1 {
+        bail!("expected 1 Wayland display, got {}: {:?}", probe.displays.len(), probe.displays);
+    }
+    let primary = &probe.primary;
+    if primary.name != OUTPUT
+        || primary.width != WIDTH
+        || primary.height != HEIGHT
+        || primary.x != 0
+        || primary.y != 0
+        || (primary.scale_factor - 1.0).abs() > 1e-4
+        || !primary.is_primary
+    {
+        bail!("unexpected Wayland primary display: {primary:?}");
+    }
+    Ok(())
+}
+
+fn verify_multi_output_hidpi_discovery(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
+    supervisor.run("swaymsg", ["create_output"], deadline(context.timeout)?)?;
+    let mode = format!("{SECONDARY_PHYSICAL_WIDTH}x{SECONDARY_PHYSICAL_HEIGHT}");
+    let pos_x = SECONDARY_X.to_string();
+    let pos_y = SECONDARY_Y.to_string();
+    let scale = format!("{}", SECONDARY_SCALE as u32);
+    supervisor.run(
+        "swaymsg",
+        [
+            "output",
+            SECONDARY_OUTPUT,
+            "mode",
+            mode.as_str(),
+            "position",
+            pos_x.as_str(),
+            pos_y.as_str(),
+            "scale",
+            scale.as_str(),
+        ],
+        deadline(context.timeout)?,
+    )?;
+    supervisor.wait_for(context.timeout, "the second headless output at 2560x1440 scale 2", |supervisor, until| {
+        let output = supervisor.try_run("swaymsg", ["--raw", "--type", "get_outputs"], until)?;
+        Ok((output.success() && multi_output_ready(&output.stdout)).then_some(()))
+    })?;
+
+    let probe = probe_displays(supervisor, deadline(context.timeout)?)?;
+    supervisor.check_daemons()?;
+    verify_multi_wayland_probe(&probe)?;
+    (context.say)(&format!(
+        "display discovery (wayland multi-output + HiDPI): {OUTPUT} {WIDTH}x{HEIGHT}@0,0 scale=1 primary=true; \
+         {SECONDARY_OUTPUT} {SECONDARY_LOGICAL_WIDTH}x{SECONDARY_LOGICAL_HEIGHT}@{SECONDARY_X},{SECONDARY_Y} \
+         scale={} physical={SECONDARY_PHYSICAL_WIDTH}x{SECONDARY_PHYSICAL_HEIGHT} primary=false",
+        SECONDARY_SCALE as u32
+    ));
+    Ok(())
+}
+
+fn verify_multi_wayland_probe(probe: &DisplayProbe) -> Result<()> {
+    if probe.display_server != DisplayServer::Wayland {
+        bail!("expected DisplayServer::Wayland, got {:?}", probe.display_server);
+    }
+    if !probe.geometry_authoritative {
+        bail!("expected authoritative xdg-output geometry on multi-output Wayland probe: {probe:?}");
+    }
+    if probe.displays.len() != 2 {
+        bail!("expected 2 Wayland displays, got {}: {:?}", probe.displays.len(), probe.displays);
+    }
+    let first = probe
+        .displays
+        .iter()
+        .find(|d| d.name == OUTPUT)
+        .with_context(|| format!("missing {OUTPUT} in {:?}", probe.displays))?;
+    let second = probe
+        .displays
+        .iter()
+        .find(|d| d.name == SECONDARY_OUTPUT)
+        .with_context(|| format!("missing {SECONDARY_OUTPUT} in {:?}", probe.displays))?;
+
+    if first.x != 0
+        || first.y != 0
+        || first.width != WIDTH
+        || first.height != HEIGHT
+        || (first.scale_factor - 1.0).abs() > 1e-4
+        || !first.is_primary
+        || probe.primary.name != OUTPUT
+    {
+        bail!("unexpected primary output in multi-monitor Wayland probe: first={first:?}, primary={:?}", probe.primary);
+    }
+    let space = probe.coordinate_space;
+    if space != DisplayCoordinateSpace::Logical {
+        bail!("expected DisplayCoordinateSpace::Logical in Wayland probe, got {space:?}");
+    }
+    if second.x != SECONDARY_X
+        || second.y != SECONDARY_Y
+        || second.width != SECONDARY_LOGICAL_WIDTH
+        || second.height != SECONDARY_LOGICAL_HEIGHT
+        || (second.scale_factor - SECONDARY_SCALE).abs() > 1e-4
+        || second.is_primary
+        || second.physical_size_in(space) != (SECONDARY_PHYSICAL_WIDTH, SECONDARY_PHYSICAL_HEIGHT)
+    {
+        bail!("unexpected secondary HiDPI output in multi-monitor Wayland probe: {second:?}");
+    }
+    let expected_center =
+        (SECONDARY_X + SECONDARY_LOGICAL_WIDTH as i32 / 2, SECONDARY_Y + SECONDARY_LOGICAL_HEIGHT as i32 / 2);
+    let expected_edge =
+        (SECONDARY_X + SECONDARY_LOGICAL_WIDTH as i32 - 1, SECONDARY_Y + SECONDARY_LOGICAL_HEIGHT as i32 - 1);
+    if second.resolve_point(0.5, 0.5, Some(true)) != expected_center
+        || second.resolve_point(1.0, 1.0, Some(true)) != expected_edge
+        || second.resolve_frame_point(
+            f64::from(SECONDARY_PHYSICAL_WIDTH) / 2.0,
+            f64::from(SECONDARY_PHYSICAL_HEIGHT) / 2.0,
+            SECONDARY_PHYSICAL_WIDTH,
+            SECONDARY_PHYSICAL_HEIGHT,
+        ) != expected_center
+    {
+        bail!("unexpected HiDPI multi-monitor coordinate mapping on {second:?}");
+    }
     Ok(())
 }
 
@@ -228,6 +381,29 @@ fn output_ready(json: &[u8]) -> bool {
             && output["current_mode"]["height"] == HEIGHT
             && output["scale"].as_f64() == Some(1.0)
     })
+}
+
+fn multi_output_ready(json: &[u8]) -> bool {
+    let Ok(Value::Array(outputs)) = serde_json::from_slice(json) else { return false };
+    let has_first = outputs.iter().any(|output| {
+        output["name"] == OUTPUT
+            && output["current_mode"]["width"] == WIDTH
+            && output["current_mode"]["height"] == HEIGHT
+            && output["scale"].as_f64() == Some(1.0)
+            && output["rect"]["x"] == 0
+            && output["rect"]["y"] == 0
+    });
+    let has_second = outputs.iter().any(|output| {
+        output["name"] == SECONDARY_OUTPUT
+            && output["current_mode"]["width"] == SECONDARY_PHYSICAL_WIDTH
+            && output["current_mode"]["height"] == SECONDARY_PHYSICAL_HEIGHT
+            && output["scale"].as_f64() == Some(f64::from(SECONDARY_SCALE))
+            && output["rect"]["x"] == SECONDARY_X
+            && output["rect"]["y"] == SECONDARY_Y
+            && output["rect"]["width"] == SECONDARY_LOGICAL_WIDTH
+            && output["rect"]["height"] == SECONDARY_LOGICAL_HEIGHT
+    });
+    has_first && has_second
 }
 
 fn focused_fullscreen_lab(json: &[u8]) -> bool {
@@ -467,6 +643,19 @@ mod tests {
         assert!(!output_ready(outputs(1920, 1.0).as_bytes()));
         assert!(!output_ready(outputs(1280, 2.0).as_bytes()));
         assert!(!output_ready(b"not json"));
+    }
+
+    #[test]
+    fn multi_output_ready_checks_both_outputs_and_hidpi_geometry() {
+        let valid = format!(
+            r#"[
+                {{"name":"{OUTPUT}","current_mode":{{"width":1280,"height":720}},"scale":1.0,"rect":{{"x":0,"y":0,"width":1280,"height":720}}}},
+                {{"name":"{SECONDARY_OUTPUT}","current_mode":{{"width":2560,"height":1440}},"scale":2.0,"rect":{{"x":1280,"y":0,"width":1280,"height":720}}}}
+            ]"#
+        );
+        assert!(multi_output_ready(valid.as_bytes()));
+        assert!(!multi_output_ready(valid.replace("2.0", "1.0").as_bytes()));
+        assert!(!multi_output_ready(valid.replace(r#""x":1280"#, r#""x":0"#).as_bytes()));
     }
 
     #[test]

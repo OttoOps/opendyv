@@ -8,7 +8,9 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 use opendyv_auth::{AuthError, BackendClient, resolve_credentials, start_codex_login};
-use opendyv_platform::{DesktopCommandExecutor, ExecutorConfig, OverlayState, collect_diagnostics, primary_display};
+use opendyv_platform::{
+    DesktopCommandExecutor, ExecutorConfig, OverlayState, collect_diagnostics, list_displays_detailed, primary_display,
+};
 use opendyv_protocol::{ReasoningEffort, parse_dsl_line};
 
 use crate::runner::{RunOptions, run_session};
@@ -98,7 +100,7 @@ enum AuthAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
 
     let cli = Cli::parse();
     match cli.command {
@@ -142,16 +144,20 @@ async fn main() -> Result<()> {
         }
         Commands::Exec { command, dry_run } => {
             let parsed = parse_dsl_line(&command)?;
-            let display = primary_display().unwrap_or(opendyv_platform::DisplayInfo {
-                id: 0,
-                name: "Fallback".into(),
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                scale_factor: 1.0,
-                is_primary: true,
-            });
+            let display = if dry_run {
+                primary_display().unwrap_or(opendyv_platform::DisplayInfo {
+                    id: 0,
+                    name: "Fallback".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_factor: 1.0,
+                    is_primary: true,
+                })
+            } else {
+                list_displays_detailed()?.primary_for_input()?
+            };
             let overlay = Arc::new(OverlayState::new());
             let exec = DesktopCommandExecutor::new(ExecutorConfig { dry_run, display, force_backend: None }, overlay)?;
             let result = exec.execute("local-exec", &parsed).await;

@@ -96,16 +96,20 @@ events.
    its support window (so startup has finished before `opendyv-lab` maps). For
    Wayland it means sway reports `HEADLESS-1` at 1280x720 and the portal
    answers for `org.freedesktop.portal.ScreenCast`.
-2. Start `opendyv-lab --backend x11|wayland --log <new path>` and wait for its
+2. Probe display discovery via `opendyv_platform` inside the isolated session
+   environment (`$DISPLAY` set on X11; `$DISPLAY` unset on Wayland) and verify
+   `detect_display_server()`, `list_displays()`, `primary_display()`, and
+   `DisplayInfo::resolve_point()`.
+3. Start `opendyv-lab --backend x11|wayland --log <new path>` and wait for its
    `presented` record at 1280x720 and scale 1.
-3. Wait until the window has focus and covers the output at 0,0. Check
+4. Wait until the window has focus and covers the output at 0,0. Check
    `_NET_WM_STATE_FULLSCREEN` on X11 or `fullscreen_mode` on sway, since a
    maximized window can have the same dimensions.
-4. Capture the screen and compare every pixel with
+5. Capture the screen and compare every pixel with
    `opendyv_lab::fiducial::Pattern::color_at`. The runner captures again
    until the frame matches or the step times out. A failure names the count
    of wrong pixels and the first five, with expected and found colors.
-5. Inject input and read each log line with
+6. Inject input and read each log line with
    `opendyv_lab::record::Record::parse_line`. A line that does not parse fails
    the run. The runner expects:
    - the pointer at (200, 150),
@@ -114,7 +118,14 @@ events.
    - `a` pressed and released, with code `KeyA` and text `a`,
    - Shift+a logged as Shift held, `A` with text `A`, then both `KeyA` and
      Shift released in either order.
-6. Stop every process the session started and confirm that none is left.
+7. On X11, set `Xft.dpi: 192` in `RESOURCE_MANAGER` and re-run display
+   discovery to verify `scale_factor = 2.0` while root-window coordinates stay
+   in physical pixels for XTest/XShm. On Wayland, dynamically add a second
+   headless output `HEADLESS-2` at 2560x1440 scale 2 (logical 1280x720 at
+   offset 1280,0) and re-run display discovery to verify multi-monitor offsets,
+   HiDPI `scale_factor`, primary selection, authoritative `xdg-output`
+   geometry, and frame/logical coordinate resolution.
+8. Stop every process the session started and confirm that none is left.
 
 The output has one line per step and ends with `PASS <session>`,
 `FAIL <session>: <reason>` or `INTERRUPTED <session>`. Lines that start with
@@ -187,15 +198,18 @@ handles Wayland input so a stalled compositor cannot block cleanup.
 
 ## Known gaps
 
-- The Wayland session has no Xwayland. The version of `xcap` in `Cargo.lock`
-  uses XCB to enumerate monitors, so `opendyv` cannot discover a monitor
-  here. The lab compares pixels from `grim` over wlr-screencopy. It queries
-  the portal's ScreenCast version but never opens a PipeWire stream.
+- The Wayland session has no Xwayland. Native Wayland display discovery is
+  exercised against sway (`wl_output` + `xdg-output-unstable-v1`), including a
+  second HiDPI output at scale 2. The lab still compares pixels from `grim` over
+  wlr-screencopy and queries the portal's ScreenCast version without opening a
+  PipeWire stream.
 - Wayland input goes through the wlroots virtual pointer and virtual keyboard.
   The `ydotool` path through `/dev/uinput` that `opendyv` uses on compositors
   that block virtual input needs root or a `uinput` group, which neither the
   container nor a stock runner has.
-- The sessions run at scale 1 only, with one output.
+- The fiducial capture and input checks run at scale 1 with one output;
+  multi-output HiDPI (scale 2) is currently verified for display discovery on
+  Wayland.
 - Only sway is covered on Wayland. GNOME, KDE and Weston are not.
 - The runner's virtual keyboard keymap holds only `a` and Shift, so the
   Wayland run covers those two keys.

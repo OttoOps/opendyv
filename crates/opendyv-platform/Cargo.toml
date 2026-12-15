@@ -19,3 +19,9 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 xcap.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+x11rb.workspace = true

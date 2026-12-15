@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 pub use audio::{AudioDeviceSummary, probe_audio_devices};
 pub use capture::{EncodedVideoFrame, H264ScreenCapturer};
-pub use display::{DisplayInfo, list_displays, primary_display};
+pub use display::{
+    DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, list_displays, list_displays_detailed, primary_display,
+};
 pub use input::{DesktopCommandExecutor, ExecutorConfig, InputBackendKind};
 pub use overlay::{OverlayDrawable, OverlayState};
 
@@ -27,6 +29,7 @@ pub struct PlatformDiagnostics {
     pub os: String,
     pub arch: String,
     pub display_server: DisplayServer,
+    pub display_coordinate_space: DisplayCoordinateSpace,
     pub input_backend: InputBackendKind,
     pub displays: Vec<DisplayInfo>,
     pub audio_devices: Vec<AudioDeviceSummary>,
@@ -46,8 +49,10 @@ pub fn detect_display_server() -> DisplayServer {
     #[cfg(target_os = "linux")]
     {
         let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_default().to_lowercase();
-        let has_wayland = std::env::var("WAYLAND_DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
-        let has_x11 = std::env::var("DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty())
+            || display::has_inherited_wayland_connection();
+        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
         if session_type == "wayland" || has_wayland {
             DisplayServer::Wayland
         } else if session_type == "x11" || has_x11 {
@@ -65,7 +70,10 @@ pub fn detect_display_server() -> DisplayServer {
 pub fn collect_diagnostics() -> PlatformDiagnostics {
     let display_server = detect_display_server();
     let input_backend = input::detect_input_backend(display_server);
-    let displays = list_displays().unwrap_or_default();
+    let (displays, display_coordinate_space) = match list_displays_detailed() {
+        Ok(discovery) => (discovery.displays, discovery.coordinate_space),
+        Err(_) => (Vec::new(), DisplayCoordinateSpace::for_display_server(display_server)),
+    };
     let audio_devices = probe_audio_devices();
     let mut notes = Vec::new();
 
@@ -102,6 +110,7 @@ pub fn collect_diagnostics() -> PlatformDiagnostics {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         display_server,
+        display_coordinate_space,
         input_backend,
         displays,
         audio_devices,

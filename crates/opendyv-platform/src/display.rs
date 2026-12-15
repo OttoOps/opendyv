@@ -1,9 +1,43 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "linux"))]
 use xcap::Monitor;
 
-use crate::PlatformError;
+use crate::{DisplayServer, PlatformError};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Coordinate space represented by `DisplayInfo::{x, y, width, height}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayCoordinateSpace {
+    /// `width`/`height` are logical desktop coordinates; physical pixels are `logical * scale_factor`.
+    /// Used on Linux Wayland (`xdg-output`) and macOS (`CGDisplayBounds`).
+    Logical,
+    /// `width`/`height` are physical root-window pixels; logical coordinates are `physical / scale_factor`.
+    /// Used on Linux X11 (XRandR / XTest / XShm) and Windows (`EnumDisplaySettingsW`).
+    Physical,
+}
+
+impl DisplayCoordinateSpace {
+    /// Returns the coordinate space populated by `list_displays()` for a given display server.
+    pub const fn for_display_server(server: DisplayServer) -> Self {
+        match server {
+            DisplayServer::X11 | DisplayServer::Windows => Self::Physical,
+            DisplayServer::Wayland | DisplayServer::MacOS | DisplayServer::Headless => Self::Logical,
+        }
+    }
+
+    /// Returns the coordinate space expected for the active OS/session environment.
+    ///
+    /// Prefer `DisplayDiscovery::coordinate_space` when available, since a Wayland session that
+    /// falls back to X11 produces `DisplayCoordinateSpace::Physical` dimensions even while the
+    /// environment reports `DisplayServer::Wayland`.
+    pub fn current_platform() -> Self {
+        Self::for_display_server(crate::detect_display_server())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DisplayInfo {
     pub id: u32,
     pub name: String,
@@ -15,27 +49,390 @@ pub struct DisplayInfo {
     pub is_primary: bool,
 }
 
+/// Result of display discovery, including coordinate space, exact physical pixel modes when
+/// reported by the compositor, and whether layout geometry is authoritative for live input.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayDiscovery {
+    pub displays: Vec<DisplayInfo>,
+    /// Coordinate unit populated in `displays[*].{x, y, width, height}` by the backend that
+    /// actually supplied the geometry.
+    pub coordinate_space: DisplayCoordinateSpace,
+    /// Exact transformed physical `(width, height)` reported by the compositor per `display.id`
+    /// when known (e.g. Wayland `wl_output.mode`), avoiding rounding drift on fractional scales.
+    pub physical_sizes: BTreeMap<u32, (u32, u32)>,
+    /// `true` when the discovered layout is complete, verified against the active capture
+    /// coordinate space, and authoritative for absolute input targeting.
+    pub geometry_authoritative: bool,
+}
+
+impl DisplayDiscovery {
+    /// Returns `true` when the discovered layout is safe for absolute input targeting.
+    pub fn has_authoritative_layout(&self) -> bool {
+        self.geometry_authoritative
+    }
+
+    /// Returns logical `(width, height)` for a display discovered in this snapshot.
+    pub fn logical_size(&self, display: &DisplayInfo) -> (u32, u32) {
+        display.logical_size_in(self.coordinate_space)
+    }
+
+    /// Returns exact physical `(width, height)` in pixels when reported by the backend, falling
+    /// back to `display.physical_size_in(self.coordinate_space)`.
+    pub fn physical_size(&self, display: &DisplayInfo) -> (u32, u32) {
+        self.physical_sizes.get(&display.id).copied().unwrap_or_else(|| display.physical_size_in(self.coordinate_space))
+    }
+
+    /// Maps display-local logical pixel coordinates `(logical_x, logical_y)` into absolute desktop
+    /// coordinates in this discovery's native coordinate space.
+    pub fn resolve_logical_point(&self, display: &DisplayInfo, logical_x: f64, logical_y: f64) -> (i32, i32) {
+        display.resolve_logical_point_in(logical_x, logical_y, self.coordinate_space)
+    }
+
+    /// Returns the selected primary display (or first display) for inventory/diagnostic purposes.
+    pub fn primary_display(&self) -> Result<DisplayInfo, PlatformError> {
+        self.displays
+            .iter()
+            .find(|d| d.is_primary)
+            .cloned()
+            .or_else(|| self.displays.first().cloned())
+            .ok_or(PlatformError::NoDisplay)
+    }
+
+    /// Returns the primary display only when the discovered layout is complete and authoritative
+    /// for absolute input targeting.
+    pub fn primary_for_input(&self) -> Result<DisplayInfo, PlatformError> {
+        if !self.has_authoritative_layout() {
+            return Err(PlatformError::Capture(
+                "display layout geometry is not authoritative for absolute input (missing xdg-output-unstable-v1 \
+                 or current mode, incomplete hotplug snapshot, Wayland-to-X11 fallback, unverified XWayland \
+                 alignment/scaling, missing or output-less X11 RandR geometry, or nonzero X11 screen)"
+                    .into(),
+            ));
+        }
+        self.primary_display()
+    }
+}
+
 impl DisplayInfo {
-    /// Maps a Skydive coordinate into absolute desktop pixel coordinates.
-    /// Supports both normalized `[0.0, 1.0]` coordinates and logical pixel coordinates.
+    /// Returns a validated positive, finite HiDPI scale factor, falling back to `1.0`.
+    pub fn effective_scale_factor(&self) -> f64 {
+        f64::from(sanitize_scale_factor(self.scale_factor))
+    }
+
+    /// Returns the display's logical `(width, height)` interpreting `self.width`/`self.height`
+    /// in the given coordinate space.
+    pub fn logical_size_in(&self, space: DisplayCoordinateSpace) -> (u32, u32) {
+        match space {
+            DisplayCoordinateSpace::Logical => (self.width, self.height),
+            DisplayCoordinateSpace::Physical => {
+                let scale = self.effective_scale_factor();
+                (unscale_dimension(self.width, scale), unscale_dimension(self.height, scale))
+            }
+        }
+    }
+
+    /// Returns the display's physical `(width, height)` in pixels interpreting
+    /// `self.width`/`self.height` in the given coordinate space.
+    pub fn physical_size_in(&self, space: DisplayCoordinateSpace) -> (u32, u32) {
+        match space {
+            DisplayCoordinateSpace::Logical => {
+                let scale = self.effective_scale_factor();
+                (scale_dimension(self.width, scale), scale_dimension(self.height, scale))
+            }
+            DisplayCoordinateSpace::Physical => (self.width, self.height),
+        }
+    }
+
+    /// Returns the display's logical `(width, height)` for the active platform environment.
+    /// Prefer `DisplayDiscovery::logical_size` when fallback backends may apply.
+    pub fn logical_size(&self) -> (u32, u32) {
+        self.logical_size_in(DisplayCoordinateSpace::current_platform())
+    }
+
+    /// Returns the display's estimated physical `(width, height)` in pixels for the active
+    /// platform environment. Prefer `DisplayDiscovery::physical_size` when exact compositor modes
+    /// or fallback backends may apply.
+    pub fn physical_size(&self) -> (u32, u32) {
+        self.physical_size_in(DisplayCoordinateSpace::current_platform())
+    }
+
+    /// Returns the `(scale_x, scale_y)` ratio of a captured or encoded frame relative
+    /// to this display's `(width, height)` coordinate space, falling back to `(1.0, 1.0)`
+    /// if any dimension is zero.
+    pub fn scale_for_frame(&self, frame_width: u32, frame_height: u32) -> (f64, f64) {
+        if self.width == 0 || self.height == 0 || frame_width == 0 || frame_height == 0 {
+            return (1.0, 1.0);
+        }
+        (f64::from(frame_width) / f64::from(self.width), f64::from(frame_height) / f64::from(self.height))
+    }
+
+    /// Maps a Skydive coordinate into absolute desktop coordinates matching this display's
+    /// native `(x, y, width, height)` space.
+    ///
+    /// Supports both normalized `[0.0, 1.0]` coordinates and display-local coordinates in the
+    /// display's native unit (`DisplayCoordinateSpace`). Local offsets are clamped within
+    /// `[0, extent.saturating_sub(1)]`, added to `(self.x, self.y)` in `i64`, and clamped to
+    /// `[i32::MIN, i32::MAX]`.
     pub fn resolve_point(&self, raw_x: f64, raw_y: f64, normalized_hint: Option<bool>) -> (i32, i32) {
         let is_norm = normalized_hint.unwrap_or((0.0..=1.0).contains(&raw_x) && (0.0..=1.0).contains(&raw_y));
-        let (dx, dy) = if is_norm {
-            (
-                (raw_x.clamp(0.0, 1.0) * self.width as f64).round() as i32,
-                (raw_y.clamp(0.0, 1.0) * self.height as f64).round() as i32,
-            )
-        } else {
-            (
-                raw_x.round().clamp(0.0, self.width.saturating_sub(1) as f64) as i32,
-                raw_y.round().clamp(0.0, self.height.saturating_sub(1) as f64) as i32,
-            )
-        };
-        (self.x + dx, self.y + dy)
+        let dx = resolve_axis_offset(raw_x, self.width, is_norm);
+        let dy = resolve_axis_offset(raw_y, self.height, is_norm);
+        (add_origin_clamped(self.x, dx), add_origin_clamped(self.y, dy))
+    }
+
+    /// Maps display-local logical coordinates `(logical_x, logical_y)` into absolute desktop
+    /// coordinates in this display's native space (scaling by `scale_factor` when `space` is
+    /// `DisplayCoordinateSpace::Physical`, e.g. X11/XTest or Windows HiDPI).
+    pub fn resolve_logical_point_in(
+        &self,
+        logical_x: f64,
+        logical_y: f64,
+        space: DisplayCoordinateSpace,
+    ) -> (i32, i32) {
+        match space {
+            DisplayCoordinateSpace::Logical => self.resolve_point(logical_x, logical_y, Some(false)),
+            DisplayCoordinateSpace::Physical => {
+                let scale = self.effective_scale_factor();
+                self.resolve_point(logical_x * scale, logical_y * scale, Some(false))
+            }
+        }
+    }
+
+    /// Maps a pixel coordinate from a captured or encoded frame of `(frame_width, frame_height)`
+    /// into absolute desktop coordinates on this display, reconciling HiDPI scaling and
+    /// frame downscaling.
+    pub fn resolve_frame_point(&self, frame_x: f64, frame_y: f64, frame_width: u32, frame_height: u32) -> (i32, i32) {
+        let dx = resolve_frame_axis_offset(frame_x, frame_width, self.width);
+        let dy = resolve_frame_axis_offset(frame_y, frame_height, self.height);
+        (add_origin_clamped(self.x, dx), add_origin_clamped(self.y, dy))
+    }
+}
+
+fn sanitize_scale_factor(raw: f32) -> f32 {
+    if raw.is_finite() && raw > 0.0 { raw } else { 1.0 }
+}
+
+fn scale_dimension(dim: u32, scale: f64) -> u32 {
+    if dim == 0 {
+        return 0;
+    }
+    let scaled = (f64::from(dim) * scale).round();
+    if !scaled.is_finite() {
+        return dim;
+    }
+    scaled.clamp(1.0, f64::from(u32::MAX)) as u32
+}
+
+fn unscale_dimension(dim: u32, scale: f64) -> u32 {
+    if dim == 0 {
+        return 0;
+    }
+    let unscaled = (f64::from(dim) / scale).round();
+    if !unscaled.is_finite() {
+        return dim;
+    }
+    unscaled.clamp(1.0, f64::from(u32::MAX)) as u32
+}
+
+fn resolve_axis_offset(raw: f64, extent: u32, normalized: bool) -> i64 {
+    if extent == 0 || raw.is_nan() {
+        return 0;
+    }
+    let max_offset = f64::from(extent.saturating_sub(1));
+    let scaled = if normalized { raw.clamp(0.0, 1.0) * f64::from(extent) } else { raw };
+    scaled.round().clamp(0.0, max_offset) as i64
+}
+
+fn resolve_frame_axis_offset(frame_coord: f64, frame_extent: u32, display_extent: u32) -> i64 {
+    if display_extent == 0 || frame_extent == 0 || frame_coord.is_nan() {
+        return 0;
+    }
+    let max_offset = f64::from(display_extent.saturating_sub(1));
+    let local = if frame_coord.is_infinite() {
+        frame_coord
+    } else {
+        (frame_coord / f64::from(frame_extent)) * f64::from(display_extent)
+    };
+    local.round().clamp(0.0, max_offset) as i64
+}
+
+fn add_origin_clamped(origin: i32, offset: i64) -> i32 {
+    (i64::from(origin) + offset).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrimaryHint {
+    name: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl From<&DisplayInfo> for PrimaryHint {
+    fn from(display: &DisplayInfo) -> Self {
+        Self { name: display.name.clone(), x: display.x, y: display.y, width: display.width, height: display.height }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unique_match(displays: &[DisplayInfo], predicate: impl Fn(&DisplayInfo) -> bool) -> Option<usize> {
+    let mut matches = displays.iter().enumerate().filter(|(_, d)| predicate(d));
+    let first = matches.next().map(|(idx, _)| idx);
+    if matches.next().is_none() { first } else { None }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn apply_primary_hint(
+    displays: &mut [DisplayInfo],
+    physical_sizes: &BTreeMap<u32, (u32, u32)>,
+    hint: &PrimaryHint,
+) -> Option<usize> {
+    let matched_idx = (!hint.name.trim().is_empty())
+        .then(|| displays.iter().position(|d| d.name == hint.name))
+        .flatten()
+        .or_else(|| {
+            unique_match(displays, |d| (d.x, d.y, d.width, d.height) == (hint.x, hint.y, hint.width, hint.height))
+        })
+        .or_else(|| {
+            // XWayland may expose physical pixel rectangles while Wayland reports logical dimensions.
+            unique_match(displays, |d| {
+                let (pw, ph) = physical_sizes
+                    .get(&d.id)
+                    .copied()
+                    .unwrap_or_else(|| d.physical_size_in(DisplayCoordinateSpace::Logical));
+                if (pw, ph) != (hint.width, hint.height) {
+                    return false;
+                }
+                let scale = d.effective_scale_factor();
+                let sx = (f64::from(d.x) * scale).round() as i32;
+                let sy = (f64::from(d.y) * scale).round() as i32;
+                (d.x, d.y) == (hint.x, hint.y) || (sx, sy) == (hint.x, hint.y)
+            })
+        })?;
+
+    for (idx, display) in displays.iter_mut().enumerate() {
+        display.is_primary = idx == matched_idx;
+    }
+    Some(matched_idx)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn reconcile_xwayland_alignment(discovery: &mut DisplayDiscovery, x11_result: Result<DisplayDiscovery, PlatformError>) {
+    let x11_discovery = match x11_result {
+        Ok(x11_discovery) => x11_discovery,
+        Err(err) => {
+            tracing::warn!("Could not verify XWayland RandR primary ({err}); marking layout non-authoritative");
+            discovery.geometry_authoritative = false;
+            return;
+        }
+    };
+
+    if !x11_discovery.geometry_authoritative || x11_discovery.displays.is_empty() {
+        tracing::warn!("XWayland RandR layout is non-authoritative or empty; marking Wayland layout non-authoritative");
+        discovery.geometry_authoritative = false;
+        return;
+    }
+
+    let Ok(x11_primary) = x11_discovery.primary_display() else {
+        discovery.geometry_authoritative = false;
+        return;
+    };
+    let hint = PrimaryHint::from(&x11_primary);
+    let Some(matched_idx) = apply_primary_hint(&mut discovery.displays, &discovery.physical_sizes, &hint) else {
+        tracing::warn!(
+            "Could not match XWayland RandR primary {:?} to Wayland outputs; marking layout non-authoritative",
+            hint.name
+        );
+        discovery.geometry_authoritative = false;
+        return;
+    };
+
+    // Require an exact 1:1 rectangle match between the Wayland logical output and the active
+    // XWayland RandR primary before authorizing live input while $DISPLAY is active, so scaled
+    // XWayland coordinate mismatches cannot misplace clicks under either Enigo/xdo or ydotool.
+    let matched = &discovery.displays[matched_idx];
+    let rect_matches_xwayland =
+        (matched.x, matched.y, matched.width, matched.height) == (hint.x, hint.y, hint.width, hint.height);
+    if !rect_matches_xwayland {
+        tracing::warn!(
+            "Matched Wayland output {:?} logical rect ({},{} {}x{}) differs from XWayland rect ({},{} {}x{}); \
+             marking layout non-authoritative",
+            matched.name,
+            matched.x,
+            matched.y,
+            matched.width,
+            matched.height,
+            hint.x,
+            hint.y,
+            hint.width,
+            hint.height,
+        );
+        discovery.geometry_authoritative = false;
+    }
+}
+
+fn has_distinct_origins(displays: &[DisplayInfo]) -> bool {
+    for (i, left) in displays.iter().enumerate() {
+        if displays[i + 1..].iter().any(|right| (left.x, left.y) == (right.x, right.y)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn ensure_primary_display(displays: &mut [DisplayInfo], trust_origin_hint: bool) {
+    if displays.is_empty() {
+        return;
+    }
+    let primary_idx = displays
+        .iter()
+        .position(|d| d.is_primary)
+        .or_else(|| {
+            (trust_origin_hint && has_distinct_origins(displays))
+                .then(|| displays.iter().position(|d| d.x == 0 && d.y == 0))
+                .flatten()
+        })
+        .unwrap_or(0);
+    for (idx, display) in displays.iter_mut().enumerate() {
+        display.is_primary = idx == primary_idx;
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn has_inherited_wayland_connection() -> bool {
+    wayland::has_inherited_connection()
+}
+
+/// Discovers active displays along with coordinate space and layout authority metadata.
+pub fn list_displays_detailed() -> Result<DisplayDiscovery, PlatformError> {
+    #[cfg(target_os = "linux")]
+    {
+        list_linux_displays()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(DisplayDiscovery {
+            displays: list_xcap_displays()?,
+            coordinate_space: DisplayCoordinateSpace::current_platform(),
+            physical_sizes: BTreeMap::new(),
+            geometry_authoritative: true,
+        })
     }
 }
 
 pub fn list_displays() -> Result<Vec<DisplayInfo>, PlatformError> {
+    Ok(list_displays_detailed()?.displays)
+}
+
+pub fn primary_display() -> Result<DisplayInfo, PlatformError> {
+    list_displays_detailed()?.primary_display()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn list_xcap_displays() -> Result<Vec<DisplayInfo>, PlatformError> {
     let monitors = Monitor::all().map_err(|e| PlatformError::Capture(e.to_string()))?;
     let mut out = Vec::with_capacity(monitors.len());
     for (idx, m) in monitors.into_iter().enumerate() {
@@ -45,40 +442,1678 @@ pub fn list_displays() -> Result<Vec<DisplayInfo>, PlatformError> {
         let y = m.y().unwrap_or(0);
         let width = m.width().unwrap_or(0);
         let height = m.height().unwrap_or(0);
-        let scale_factor = m.scale_factor().unwrap_or(1.0);
-        let is_primary = m.is_primary().unwrap_or(idx == 0);
+        let scale_factor = sanitize_scale_factor(m.scale_factor().unwrap_or(1.0));
+        let is_primary = m.is_primary().unwrap_or(false);
         out.push(DisplayInfo { id, name, x, y, width, height, scale_factor, is_primary });
     }
+    ensure_primary_display(&mut out, true);
     Ok(out)
 }
 
-pub fn primary_display() -> Result<DisplayInfo, PlatformError> {
-    let displays = list_displays()?;
-    displays
-        .iter()
-        .find(|d| d.is_primary)
-        .cloned()
-        .or_else(|| displays.into_iter().next())
-        .ok_or(PlatformError::NoDisplay)
+#[cfg(target_os = "linux")]
+const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(target_os = "linux")]
+fn has_nonempty_env(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn list_linux_displays() -> Result<DisplayDiscovery, PlatformError> {
+    let deadline = std::time::Instant::now() + DISCOVERY_TIMEOUT;
+    match crate::detect_display_server() {
+        DisplayServer::Wayland => match wayland::list_wayland_displays(deadline) {
+            Ok((mut discovery, used_inherited_socket)) => {
+                // Keep primary selection and coordinate space aligned with XWayland when $DISPLAY
+                // is active. Never touch X11 if $DISPLAY is unset.
+                if !discovery.displays.is_empty() && has_nonempty_env("DISPLAY") {
+                    if used_inherited_socket {
+                        // xcap ignores WAYLAND_SOCKET and captures from $DISPLAY, which may point
+                        // at a separate X server even if primary rectangles happen to match.
+                        tracing::warn!(
+                            "Inherited WAYLAND_SOCKET active alongside $DISPLAY; marking layout non-authoritative"
+                        );
+                        discovery.geometry_authoritative = false;
+                    } else {
+                        let x11_result = x11::list_x11_displays(std::time::Instant::now() + DISCOVERY_TIMEOUT);
+                        reconcile_xwayland_alignment(&mut discovery, x11_result);
+                    }
+                }
+                Ok(discovery)
+            }
+            Err(wayland_err) => {
+                if has_nonempty_env("DISPLAY") {
+                    tracing::warn!(
+                        "Wayland display enumeration failed ({wayland_err}); falling back to X11 via $DISPLAY"
+                    );
+                    // Give X11 fallback its own fresh timeout budget so a Wayland timeout does not
+                    // starve a healthy X11 server.
+                    let fallback_deadline = std::time::Instant::now() + DISCOVERY_TIMEOUT;
+                    let mut fallback = x11::list_x11_displays(fallback_deadline)?;
+                    // A Wayland session falling back to $DISPLAY may still route input via
+                    // Wayland (e.g. local ydotool) while $DISPLAY points elsewhere; preserve
+                    // fallback displays for diagnostics/inventory only.
+                    fallback.geometry_authoritative = false;
+                    Ok(fallback)
+                } else {
+                    Err(wayland_err)
+                }
+            }
+        },
+        DisplayServer::X11 => {
+            if !has_nonempty_env("DISPLAY") {
+                return Err(PlatformError::Capture("X11 session detected but $DISPLAY is not set".into()));
+            }
+            x11::list_x11_displays(deadline)
+        }
+        DisplayServer::Headless | DisplayServer::Windows | DisplayServer::MacOS => Ok(DisplayDiscovery {
+            displays: Vec::new(),
+            coordinate_space: DisplayCoordinateSpace::Logical,
+            physical_sizes: BTreeMap::new(),
+            geometry_authoritative: true,
+        }),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Default, Clone)]
+struct RawWaylandOutput {
+    id: u32,
+    wl_x: i32,
+    wl_y: i32,
+    current_mode: Option<(u32, u32)>,
+    fallback_mode: Option<(u32, u32)>,
+    transform_swaps_axes: bool,
+    wl_scale: Option<i32>,
+    make: String,
+    model: String,
+    wl_name: Option<String>,
+    wl_description: Option<String>,
+    xdg_position: Option<(i32, i32)>,
+    xdg_size: Option<(u32, u32)>,
+    xdg_name: Option<String>,
+    xdg_description: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl RawWaylandOutput {
+    fn new(id: u32) -> Self {
+        Self { id, ..Self::default() }
+    }
+
+    fn transformed_physical_size(&self) -> Option<(u32, u32)> {
+        self.current_mode.or(self.fallback_mode).map(|(w, h)| if self.transform_swaps_axes { (h, w) } else { (w, h) })
+    }
+
+    fn has_authoritative_geometry(&self) -> bool {
+        self.xdg_position.is_some()
+            && matches!(self.xdg_size, Some((w, h)) if w > 0 && h > 0)
+            && matches!(self.current_mode, Some((w, h)) if w > 0 && h > 0)
+    }
+
+    fn to_display_info(&self) -> Option<(DisplayInfo, Option<(u32, u32)>)> {
+        let physical = self.transformed_physical_size();
+        let int_scale = self.wl_scale.filter(|&s| s > 0).map(|s| s as f32).unwrap_or(1.0);
+
+        let (width, height, scale_factor) = match (self.xdg_size, physical) {
+            (Some((lw, lh)), Some((pw, ph))) if lw > 0 && lh > 0 => {
+                let sx = f64::from(pw) / f64::from(lw);
+                let sy = f64::from(ph) / f64::from(lh);
+                let inferred =
+                    if sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0 && (sx - sy).abs() <= 0.05 * sx.max(sy)
+                    {
+                        ((sx + sy) * 0.5) as f32
+                    } else {
+                        int_scale
+                    };
+                (lw, lh, sanitize_scale_factor(inferred))
+            }
+            (Some((lw, lh)), None) if lw > 0 && lh > 0 => (lw, lh, sanitize_scale_factor(int_scale)),
+            (_, Some((pw, ph))) if pw > 0 && ph > 0 => {
+                let scale = f64::from(sanitize_scale_factor(int_scale));
+                let lw = (f64::from(pw) / scale).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+                let lh = (f64::from(ph) / scale).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+                (lw, lh, sanitize_scale_factor(int_scale))
+            }
+            _ => return None,
+        };
+
+        let (x, y) = self.xdg_position.unwrap_or((self.wl_x, self.wl_y));
+        let name = non_empty(self.wl_name.as_deref())
+            .or_else(|| non_empty(self.xdg_name.as_deref()))
+            .or_else(|| non_empty(self.wl_description.as_deref()))
+            .or_else(|| non_empty(self.xdg_description.as_deref()))
+            .map(str::to_owned)
+            .or_else(|| {
+                let combined = format!("{} {}", self.make.trim(), self.model.trim());
+                let trimmed = combined.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+            .unwrap_or_else(|| format!("Wayland-{}", self.id));
+
+        Some((DisplayInfo { id: self.id, name, x, y, width, height, scale_factor, is_primary: false }, physical))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct AssembledWaylandOutput {
+    display: DisplayInfo,
+    authoritative: bool,
+    physical: Option<(u32, u32)>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn assemble_wayland_displays(
+    raw_outputs: impl IntoIterator<Item = RawWaylandOutput>,
+    primary_hint: Option<&PrimaryHint>,
+    has_unbound_live_outputs: bool,
+) -> DisplayDiscovery {
+    let mut total_live_bound = 0usize;
+    let mut assembled = Vec::new();
+    for raw in raw_outputs {
+        total_live_bound += 1;
+        let authoritative = raw.has_authoritative_geometry();
+        if let Some((display, physical)) = raw.to_display_info() {
+            assembled.push(AssembledWaylandOutput { display, authoritative, physical });
+        }
+    }
+    assembled.sort_by_key(|entry| entry.display.id);
+
+    let all_converted = assembled.len() == total_live_bound;
+    let all_authoritative = assembled.iter().all(|entry| entry.authoritative);
+    let mut physical_sizes = BTreeMap::new();
+    let mut displays = Vec::with_capacity(assembled.len());
+    for entry in assembled {
+        if let Some(size) = entry.physical {
+            physical_sizes.insert(entry.display.id, size);
+        }
+        displays.push(entry.display);
+    }
+
+    let geometry_authoritative = !has_unbound_live_outputs && all_converted && all_authoritative;
+
+    if primary_hint.and_then(|hint| apply_primary_hint(&mut displays, &physical_sizes, hint)).is_none() {
+        ensure_primary_display(&mut displays, geometry_authoritative);
+    }
+
+    DisplayDiscovery {
+        displays,
+        coordinate_space: DisplayCoordinateSpace::Logical,
+        physical_sizes,
+        geometry_authoritative,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod net_deadline {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    const MAX_IN_FLIGHT_BLOCKING_WORKERS: usize = 4;
+    static IN_FLIGHT_BLOCKING_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+    struct WorkerSlotGuard;
+
+    impl Drop for WorkerSlotGuard {
+        fn drop(&mut self) {
+            IN_FLIGHT_BLOCKING_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn acquire_worker_slot() -> Option<WorkerSlotGuard> {
+        let mut current = IN_FLIGHT_BLOCKING_WORKERS.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_IN_FLIGHT_BLOCKING_WORKERS {
+                return None;
+            }
+            match IN_FLIGHT_BLOCKING_WORKERS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(WorkerSlotGuard),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub(super) enum UnixTarget<'a> {
+        Path(&'a [u8]),
+        Abstract(&'a [u8]),
+    }
+
+    pub(super) fn run_with_deadline<T: Send + 'static>(
+        deadline: Instant,
+        stage: &'static str,
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("timed out before {stage}")));
+        }
+        let Some(slot) = acquire_worker_slot() else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("too many stalled blocking {stage} workers already in flight"),
+            ));
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name(format!("display-{stage}"))
+            .spawn(move || {
+                let _slot = slot;
+                let _ = tx.send(work());
+            })
+            .map_err(|e| io::Error::other(format!("failed to spawn {stage} helper thread: {e}")))?;
+
+        match rx.recv_timeout(remaining) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(io::Error::new(io::ErrorKind::TimedOut, format!("timed out during {stage}")))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(io::Error::other(format!("{stage} helper thread exited unexpectedly")))
+            }
+        }
+    }
+
+    pub(super) fn poll_fd_io(raw_fd: i32, events: i16, deadline: Instant) -> io::Result<()> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline expired"));
+            }
+            let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd { fd: raw_fd, events, revents: 0 };
+            // SAFETY: pfd points to a single initialized pollfd struct for the duration of poll.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 {
+                return Ok(());
+            }
+            if rc == 0 {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline expired"));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    pub(super) fn connect_unix_with_deadline(target: UnixTarget<'_>, deadline: Instant) -> io::Result<UnixStream> {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline expired before connect"));
+        }
+        // SAFETY: socket returns a new fd or -1 on error; wrapped immediately in OwnedFd.
+        let raw_fd =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: raw_fd was just created by socket() and is owned exclusively here.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        // SAFETY: sockaddr_un is a plain C struct safe to zero-initialize.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let max_len = addr.sun_path.len();
+        let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+
+        let addr_len = match target {
+            UnixTarget::Path(bytes) => {
+                if bytes.is_empty() || bytes.len() >= max_len || bytes.contains(&0) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid Unix socket path"));
+                }
+                for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+                    *dst = src as libc::c_char;
+                }
+                (path_offset + bytes.len() + 1) as libc::socklen_t
+            }
+            UnixTarget::Abstract(bytes) => {
+                if bytes.is_empty() || bytes.len() + 1 > max_len {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid abstract Unix socket name"));
+                }
+                addr.sun_path[0] = 0;
+                for (dst, &src) in addr.sun_path[1..].iter_mut().zip(bytes.iter()) {
+                    *dst = src as libc::c_char;
+                }
+                (path_offset + 1 + bytes.len()) as libc::socklen_t
+            }
+        };
+
+        // SAFETY: addr is initialized for addr_len bytes and fd is a valid AF_UNIX socket.
+        let rc = unsafe { libc::connect(fd.as_raw_fd(), (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            let raw = err.raw_os_error();
+            if raw == Some(libc::EINPROGRESS) || raw == Some(libc::EAGAIN) {
+                poll_fd_io(fd.as_raw_fd(), libc::POLLOUT, deadline)?;
+                let mut so_error: libc::c_int = 0;
+                let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: so_error and opt_len are valid writable pointers for getsockopt(SO_ERROR).
+                let gsc = unsafe {
+                    libc::getsockopt(
+                        fd.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&raw mut so_error).cast(),
+                        &raw mut opt_len,
+                    )
+                };
+                if gsc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if so_error != 0 {
+                    return Err(io::Error::from_raw_os_error(so_error));
+                }
+            } else {
+                return Err(err);
+            }
+        }
+
+        Ok(UnixStream::from(fd))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod x11 {
+    use std::collections::BTreeMap;
+    use std::io::{self, IoSlice};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+    use std::os::fd::AsRawFd;
+    #[cfg(test)]
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+
+    use x11rb::connection::Connection;
+    use x11rb::errors::{ConnectionError, ReplyError};
+    use x11rb::protocol::randr;
+    use x11rb::protocol::xproto;
+    use x11rb::reexports::x11rb_protocol::parse_display::{ConnectAddress, parse_display};
+    use x11rb::reexports::x11rb_protocol::xauth::{Family, get_auth};
+    use x11rb::resource_manager;
+    use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
+    use x11rb::utils::RawFdContainer;
+
+    use super::net_deadline::{UnixTarget, connect_unix_with_deadline, poll_fd_io, run_with_deadline};
+    use super::{
+        DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, ensure_primary_display, has_distinct_origins,
+        sanitize_scale_factor,
+    };
+    use crate::PlatformError;
+
+    struct DeadlineStream {
+        inner: DefaultStream,
+        deadline: Instant,
+    }
+
+    impl Stream for DeadlineStream {
+        fn poll(&self, mode: PollMode) -> io::Result<()> {
+            let mut events: i16 = 0;
+            if mode.readable() {
+                events |= libc::POLLIN;
+            }
+            if mode.writable() {
+                events |= libc::POLLOUT;
+            }
+            poll_fd_io(self.inner.as_raw_fd(), events, self.deadline)
+        }
+
+        fn read(&self, buf: &mut [u8], fd_storage: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+            self.inner.read(buf, fd_storage)
+        }
+
+        fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+            self.inner.write(buf, fds)
+        }
+
+        fn write_vectored(&self, bufs: &[IoSlice<'_>], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+            self.inner.write_vectored(bufs, fds)
+        }
+    }
+
+    fn resolve_tcp_addrs_with_deadline(host: &str, port: u16, deadline: Instant) -> io::Result<Vec<SocketAddr>> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        if host.eq_ignore_ascii_case("localhost") {
+            return Ok(vec![
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+            ]);
+        }
+        let host_owned = host.to_owned();
+        run_with_deadline(deadline, "x11-dns", move || {
+            (host_owned.as_str(), port).to_socket_addrs().map(|iter| iter.collect())
+        })
+    }
+
+    fn get_auth_with_deadline(
+        family: Family,
+        address: Vec<u8>,
+        display: u16,
+        deadline: Instant,
+    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        run_with_deadline(deadline, "x11-xauth", move || {
+            Ok(get_auth(family, &address, display).unwrap_or(None).unwrap_or_default())
+        })
+    }
+
+    fn connect_default_stream_with_deadline(
+        addr: &ConnectAddress<'_>,
+        deadline: Instant,
+    ) -> io::Result<(DefaultStream, (Family, Vec<u8>))> {
+        match addr {
+            ConnectAddress::Socket(path) => {
+                let bytes = path.as_bytes();
+                match connect_unix_with_deadline(UnixTarget::Abstract(bytes), deadline) {
+                    Ok(stream) => return DefaultStream::from_unix_stream(stream),
+                    Err(err) if err.kind() == io::ErrorKind::TimedOut => return Err(err),
+                    Err(_) => {}
+                }
+                let stream = connect_unix_with_deadline(UnixTarget::Path(bytes), deadline)?;
+                DefaultStream::from_unix_stream(stream)
+            }
+            ConnectAddress::Hostname(host, port) => {
+                let addrs = resolve_tcp_addrs_with_deadline(host, *port, deadline)?;
+                let mut last_err = None;
+                for sock_addr in addrs {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "X11 TCP connect timed out"));
+                    }
+                    match TcpStream::connect_timeout(&sock_addr, remaining) {
+                        Ok(stream) => return DefaultStream::from_tcp_stream(stream),
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no X11 host address")))
+            }
+            _ => Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported X11 connect address")),
+        }
+    }
+
+    fn connect_x11_with_deadline(deadline: Instant) -> Result<(RustConnection<DeadlineStream>, usize), PlatformError> {
+        let parsed = parse_display(None)
+            .map_err(|e| PlatformError::Capture(format!("failed to parse $DISPLAY for X11 discovery: {e}")))?;
+        let screen = usize::from(parsed.screen);
+
+        let mut last_err = None;
+        for addr in parsed.connect_instruction() {
+            match connect_default_stream_with_deadline(&addr, deadline) {
+                Ok((inner, (family, address))) => {
+                    let (auth_name, auth_data) = get_auth_with_deadline(family, address, parsed.display, deadline)
+                        .map_err(|e| PlatformError::Capture(format!("X11 Xauthority lookup failed: {e}")))?;
+                    let stream = DeadlineStream { inner, deadline };
+                    let conn = RustConnection::connect_to_stream_with_auth_info(stream, screen, auth_name, auth_data)
+                        .map_err(|e| PlatformError::Capture(format!("X11 connection handshake failed: {e}")))?;
+                    return Ok((conn, screen));
+                }
+                Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                    return Err(PlatformError::Capture(format!("timed out connecting to X11 server: {err}")));
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+
+        Err(PlatformError::Capture(format!(
+            "failed to connect to X11 server: {}",
+            last_err.map(|e| e.to_string()).unwrap_or_else(|| "no valid display address".into())
+        )))
+    }
+
+    pub(super) fn list_x11_displays(deadline: Instant) -> Result<DisplayDiscovery, PlatformError> {
+        let (conn, screen_num) = connect_x11_with_deadline(deadline)?;
+        list_x11_displays_on_connection(&conn, screen_num)
+    }
+
+    #[cfg(test)]
+    pub(super) fn list_x11_displays_from_unix_stream(
+        stream: UnixStream,
+        screen_num: usize,
+        deadline: Instant,
+    ) -> Result<DisplayDiscovery, PlatformError> {
+        let (inner, _) = DefaultStream::from_unix_stream(stream)
+            .map_err(|e| PlatformError::Capture(format!("X11 stream setup failed: {e}")))?;
+        let conn = RustConnection::connect_to_stream_with_auth_info(
+            DeadlineStream { inner, deadline },
+            screen_num,
+            Vec::new(),
+            Vec::new(),
+        )
+        .map_err(|e| PlatformError::Capture(format!("X11 connection handshake failed: {e}")))?;
+        list_x11_displays_on_connection(&conn, screen_num)
+    }
+
+    fn read_xft_scale_factor<C: Connection>(conn: &C) -> f32 {
+        let Ok(Some(db)) = resource_manager::new_from_resource_manager(conn) else {
+            return 1.0;
+        };
+        let Ok(Some(dpi)) = db.get_value::<f32>("Xft.dpi", "") else {
+            return 1.0;
+        };
+        sanitize_scale_factor(dpi / 96.0)
+    }
+
+    fn resolve_x11_monitor_name<C: Connection>(conn: &C, output: Option<u32>, name_atom: u32, idx: usize) -> String {
+        if let Some(output_id) = output
+            && let Ok(cookie) = randr::get_output_info(conn, output_id, x11rb::CURRENT_TIME)
+            && let Ok(reply) = cookie.reply()
+            && let Ok(name) = String::from_utf8(reply.name)
+            && !name.trim().is_empty()
+        {
+            return name;
+        }
+        if name_atom != 0
+            && let Ok(cookie) = xproto::get_atom_name(conn, name_atom)
+            && let Ok(reply) = cookie.reply()
+            && let Ok(name) = String::from_utf8(reply.name)
+            && !name.trim().is_empty()
+        {
+            return name;
+        }
+        format!("Display {idx}")
+    }
+
+    pub(super) struct X11RandrMonitor {
+        pub(super) display: DisplayInfo,
+        pub(super) output_count: usize,
+    }
+
+    pub(super) fn assemble_x11_discovery(
+        randr_monitors: Option<Vec<X11RandrMonitor>>,
+        root_fallback: Option<(u32, u32)>,
+        screen_num: usize,
+        scale_factor: f32,
+    ) -> DisplayDiscovery {
+        let (mut out, has_output_mismatch) = match randr_monitors {
+            Some(monitors) => {
+                // xcap 0.4.1 enumerates one ImplMonitor per attached RandR output and skips
+                // monitors with no attached outputs; any monitor with output_count != 1 can
+                // diverge between discovery and capture.
+                let mismatch = monitors.iter().any(|m| m.output_count != 1);
+                let displays: Vec<DisplayInfo> = monitors.into_iter().map(|m| m.display).collect();
+                (displays, mismatch)
+            }
+            None => (Vec::new(), false),
+        };
+        let randr_authoritative = !out.is_empty() && !has_output_mismatch;
+        if out.is_empty()
+            && let Some((w, h)) = root_fallback
+            && w > 0
+            && h > 0
+        {
+            out.push(DisplayInfo {
+                id: 0,
+                name: format!("Screen {screen_num}"),
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+                scale_factor,
+                is_primary: true,
+            });
+        }
+        ensure_primary_display(&mut out, true);
+        let physical_sizes = out.iter().map(|d| (d.id, (d.width, d.height))).collect::<BTreeMap<_, _>>();
+        // Enigo's X11 xdo backend hardcodes screen 0 for absolute pointer movement, so nonzero
+        // X11 screens ($DISPLAY=:N.1), synthetic root fallbacks, overlapping-origin layouts, and
+        // output-mismatched virtual RandR monitors are kept for inventory only.
+        let geometry_authoritative = randr_authoritative && screen_num == 0 && has_distinct_origins(&out);
+        DisplayDiscovery {
+            displays: out,
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            physical_sizes,
+            geometry_authoritative,
+        }
+    }
+
+    fn list_x11_displays_on_connection<C: Connection>(
+        conn: &C,
+        screen_num: usize,
+    ) -> Result<DisplayDiscovery, PlatformError> {
+        let screen = conn
+            .setup()
+            .roots
+            .get(screen_num)
+            .or_else(|| conn.setup().roots.first())
+            .ok_or(PlatformError::NoDisplay)?;
+        let root = screen.root;
+        let scale_factor = read_xft_scale_factor(conn);
+
+        let randr_monitors = match randr::get_monitors(conn, root, true) {
+            Ok(cookie) => match cookie.reply() {
+                Ok(reply) => {
+                    let mut monitors = Vec::new();
+                    for (idx, monitor) in reply.monitors.into_iter().enumerate() {
+                        let width = u32::from(monitor.width);
+                        let height = u32::from(monitor.height);
+                        if width == 0 || height == 0 {
+                            continue;
+                        }
+                        let output_count = monitor.outputs.len();
+                        let output = monitor.outputs.first().copied();
+                        let id = output.unwrap_or(monitor.name);
+                        let name = resolve_x11_monitor_name(conn, output, monitor.name, idx);
+                        monitors.push(X11RandrMonitor {
+                            display: DisplayInfo {
+                                id,
+                                name,
+                                x: i32::from(monitor.x),
+                                y: i32::from(monitor.y),
+                                width,
+                                height,
+                                scale_factor,
+                                is_primary: monitor.primary,
+                            },
+                            output_count,
+                        });
+                    }
+                    Some(monitors)
+                }
+                Err(ReplyError::ConnectionError(err)) => {
+                    return Err(PlatformError::Capture(format!("X11 RandR GetMonitors failed: {err}")));
+                }
+                Err(ReplyError::X11Error(err)) => {
+                    tracing::warn!(
+                        "X11 RandR GetMonitors unsupported or errored ({err:?}); using root screen fallback"
+                    );
+                    None
+                }
+            },
+            Err(ConnectionError::UnsupportedExtension) => {
+                tracing::warn!("X11 server does not advertise the RANDR extension; using root screen fallback");
+                None
+            }
+            Err(err) => {
+                return Err(PlatformError::Capture(format!("X11 RandR GetMonitors request failed: {err}")));
+            }
+        };
+
+        let root_fallback = Some((u32::from(screen.width_in_pixels), u32::from(screen.height_in_pixels)));
+        Ok(assemble_x11_discovery(randr_monitors, root_fallback, screen_num, scale_factor))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod wayland {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io;
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    use wayland_client::backend::WaylandError;
+    use wayland_client::protocol::wl_callback::{self, WlCallback};
+    use wayland_client::protocol::wl_output::{self, WlOutput};
+    use wayland_client::protocol::wl_registry::{self, WlRegistry};
+    use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
+    use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
+    use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
+
+    use super::net_deadline::{UnixTarget, connect_unix_with_deadline, poll_fd_io};
+    use super::{DisplayDiscovery, RawWaylandOutput, assemble_wayland_displays};
+    use crate::PlatformError;
+
+    const MAX_TOPOLOGY_RETRIES: usize = 2;
+
+    struct InheritedWaylandSession {
+        conn: Connection,
+        queue: EventQueue<WaylandState>,
+        registry: WlRegistry,
+        state: WaylandState,
+        next_sync_seq: u64,
+    }
+
+    /// Retains a single adopted `WAYLAND_SOCKET` session (connection + registry) under a mutex so
+    /// concurrent probes cannot race on FD ownership and repeated probes reuse one `wl_registry`
+    /// without accumulating compositor objects.
+    static INHERITED_WAYLAND_SESSION: Mutex<Option<InheritedWaylandSession>> = Mutex::new(None);
+
+    pub(super) fn has_inherited_connection() -> bool {
+        INHERITED_WAYLAND_SESSION.lock().ok().is_some_and(|guard| guard.is_some())
+    }
+
+    #[derive(Default)]
+    pub(super) struct WaylandState {
+        pub(super) live_outputs: BTreeMap<u32, u32>,
+        pub(super) xdg_manager_global: Option<(u32, u32)>,
+        pub(super) outputs: BTreeMap<u32, RawWaylandOutput>,
+        completed_sync: Option<u64>,
+    }
+
+    impl WaylandState {
+        pub(super) fn remove_global(&mut self, name: u32) {
+            self.live_outputs.remove(&name);
+            self.outputs.remove(&name);
+            if self.xdg_manager_global.is_some_and(|(id, _)| id == name) {
+                self.xdg_manager_global = None;
+            }
+        }
+
+        pub(super) fn has_unbound_live_outputs(&self, bound_ids: &BTreeSet<u32>) -> bool {
+            self.live_outputs.keys().any(|id| !bound_ids.contains(id))
+        }
+
+        pub(super) fn take_active_outputs(&mut self) -> Vec<RawWaylandOutput> {
+            let live = &self.live_outputs;
+            std::mem::take(&mut self.outputs)
+                .into_iter()
+                .filter(|(id, _)| live.contains_key(id))
+                .map(|(_, raw)| raw)
+                .collect()
+        }
+    }
+
+    impl Dispatch<WlRegistry, ()> for WaylandState {
+        fn event(
+            state: &mut Self,
+            _: &WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                wl_registry::Event::Global { name, interface, version } => {
+                    if version == 0 {
+                        return;
+                    }
+                    if interface == WlOutput::interface().name {
+                        state.live_outputs.insert(name, version.min(4));
+                    } else if interface == ZxdgOutputManagerV1::interface().name {
+                        state.xdg_manager_global = Some((name, version.min(3)));
+                    }
+                }
+                wl_registry::Event::GlobalRemove { name } => {
+                    state.remove_global(name);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<WlCallback, u64> for WaylandState {
+        fn event(
+            state: &mut Self,
+            _: &WlCallback,
+            event: wl_callback::Event,
+            seq: &u64,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                state.completed_sync = Some(*seq);
+            }
+        }
+    }
+
+    delegate_noop!(WaylandState: ZxdgOutputManagerV1);
+
+    impl Dispatch<WlOutput, u32> for WaylandState {
+        fn event(
+            state: &mut Self,
+            _: &WlOutput,
+            event: wl_output::Event,
+            global_id: &u32,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if !state.live_outputs.contains_key(global_id) {
+                return;
+            }
+            let entry = state.outputs.entry(*global_id).or_insert_with(|| RawWaylandOutput::new(*global_id));
+            match event {
+                wl_output::Event::Geometry { x, y, make, model, transform, .. } => {
+                    entry.wl_x = x;
+                    entry.wl_y = y;
+                    entry.make = make;
+                    entry.model = model;
+                    entry.transform_swaps_axes = matches!(
+                        transform,
+                        WEnum::Value(
+                            wl_output::Transform::_90
+                                | wl_output::Transform::_270
+                                | wl_output::Transform::Flipped90
+                                | wl_output::Transform::Flipped270
+                        )
+                    );
+                }
+                wl_output::Event::Mode { flags, width, height, .. } => {
+                    if width > 0 && height > 0 {
+                        let dims = (width as u32, height as u32);
+                        if matches!(flags, WEnum::Value(mode) if mode.contains(wl_output::Mode::Current)) {
+                            entry.current_mode = Some(dims);
+                        } else if entry.fallback_mode.is_none() {
+                            entry.fallback_mode = Some(dims);
+                        }
+                    }
+                }
+                wl_output::Event::Scale { factor } => {
+                    if factor > 0 {
+                        entry.wl_scale = Some(factor);
+                    }
+                }
+                wl_output::Event::Name { name } => {
+                    entry.wl_name = Some(name);
+                }
+                wl_output::Event::Description { description } => {
+                    entry.wl_description = Some(description);
+                }
+                wl_output::Event::Done => {}
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<ZxdgOutputV1, u32> for WaylandState {
+        fn event(
+            state: &mut Self,
+            _: &ZxdgOutputV1,
+            event: zxdg_output_v1::Event,
+            global_id: &u32,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if !state.live_outputs.contains_key(global_id) {
+                return;
+            }
+            let entry = state.outputs.entry(*global_id).or_insert_with(|| RawWaylandOutput::new(*global_id));
+            match event {
+                zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                    entry.xdg_position = Some((x, y));
+                }
+                zxdg_output_v1::Event::LogicalSize { width, height } => {
+                    if width > 0 && height > 0 {
+                        entry.xdg_size = Some((width as u32, height as u32));
+                    }
+                }
+                zxdg_output_v1::Event::Name { name } => {
+                    entry.xdg_name = Some(name);
+                }
+                zxdg_output_v1::Event::Description { description } => {
+                    entry.xdg_description = Some(description);
+                }
+                zxdg_output_v1::Event::Done => {}
+                _ => {}
+            }
+        }
+    }
+
+    fn poll_wayland_fd(raw_fd: i32, events: i16, deadline: Instant, stage: &str) -> Result<(), PlatformError> {
+        poll_fd_io(raw_fd, events, deadline).map_err(|err| {
+            if err.kind() == io::ErrorKind::TimedOut {
+                PlatformError::Capture(format!("timed out waiting for Wayland compositor during {stage}"))
+            } else {
+                PlatformError::Capture(format!("Wayland poll failed during {stage}: {err}"))
+            }
+        })
+    }
+
+    fn flush_with_deadline(
+        conn: &Connection,
+        queue: &EventQueue<WaylandState>,
+        deadline: Instant,
+        stage: &str,
+    ) -> Result<(), PlatformError> {
+        loop {
+            match queue.flush() {
+                Ok(()) => return Ok(()),
+                Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {
+                    poll_wayland_fd(conn.as_fd().as_raw_fd(), libc::POLLOUT, deadline, stage)?;
+                }
+                Err(err) => {
+                    return Err(PlatformError::Capture(format!("Wayland flush failed during {stage}: {err}")));
+                }
+            }
+        }
+    }
+
+    fn roundtrip_with_deadline(
+        conn: &Connection,
+        queue: &mut EventQueue<WaylandState>,
+        state: &mut WaylandState,
+        seq: u64,
+        deadline: Instant,
+        stage: &str,
+    ) -> Result<(), PlatformError> {
+        let qh = queue.handle();
+        let _callback = conn.display().sync(&qh, seq);
+        state.completed_sync = None;
+
+        while state.completed_sync != Some(seq) {
+            queue
+                .dispatch_pending(state)
+                .map_err(|e| PlatformError::Capture(format!("Wayland dispatch failed during {stage}: {e}")))?;
+            if state.completed_sync == Some(seq) {
+                break;
+            }
+            flush_with_deadline(conn, queue, deadline, stage)?;
+
+            if let Some(guard) = queue.prepare_read() {
+                let fd = guard.connection_fd().as_raw_fd();
+                if let Err(err) = poll_wayland_fd(fd, libc::POLLIN, deadline, stage) {
+                    drop(guard);
+                    return Err(err);
+                }
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(err) => {
+                        return Err(PlatformError::Capture(format!("Wayland read failed during {stage}: {err}")));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn connect_wayland_display_with_deadline(deadline: Instant) -> Result<Connection, PlatformError> {
+        let display_name =
+            std::env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty()).unwrap_or_else(|| "wayland-0".into());
+        let display_path = PathBuf::from(&display_name);
+        let socket_path = if display_path.is_absolute() {
+            display_path
+        } else {
+            let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| PlatformError::Capture("XDG_RUNTIME_DIR is not set for Wayland connection".into()))?;
+            PathBuf::from(runtime_dir).join(display_path)
+        };
+
+        let stream = connect_unix_with_deadline(UnixTarget::Path(socket_path.as_os_str().as_bytes()), deadline)
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    PlatformError::Capture("timed out connecting to Wayland display socket".into())
+                } else {
+                    PlatformError::Capture(format!("failed to connect to Wayland display: {e}"))
+                }
+            })?;
+        Connection::from_socket(stream)
+            .map_err(|e| PlatformError::Capture(format!("failed to initialize Wayland connection: {e}")))
+    }
+
+    fn probe_registry_with_deadline(
+        conn: &Connection,
+        queue: &mut EventQueue<WaylandState>,
+        registry: &WlRegistry,
+        state: &mut WaylandState,
+        sync_seq: &mut u64,
+        deadline: Instant,
+    ) -> Result<DisplayDiscovery, PlatformError> {
+        let qh = queue.handle();
+        state.outputs.clear();
+
+        *sync_seq += 1;
+        roundtrip_with_deadline(conn, queue, state, *sync_seq, deadline, "registry synchronization")?;
+
+        let mut bound_ids = BTreeSet::new();
+        let mut bound_outputs: Vec<(u32, WlOutput)> = Vec::new();
+        let mut xdg_manager: Option<ZxdgOutputManagerV1> = None;
+        let mut xdg_outputs: Vec<ZxdgOutputV1> = Vec::new();
+
+        for _attempt in 0..=MAX_TOPOLOGY_RETRIES {
+            if xdg_manager.is_none()
+                && let Some((name, version)) = state.xdg_manager_global
+            {
+                xdg_manager = Some(registry.bind::<ZxdgOutputManagerV1, _, _>(name, version, &qh, ()));
+            }
+
+            let pending: Vec<(u32, u32)> = state
+                .live_outputs
+                .iter()
+                .filter(|&(id, _)| !bound_ids.contains(id))
+                .map(|(&id, &version)| (id, version))
+                .collect();
+
+            if pending.is_empty() {
+                break;
+            }
+
+            for (global_id, version) in pending {
+                let output: WlOutput = registry.bind(global_id, version, &qh, global_id);
+                state.outputs.entry(global_id).or_insert_with(|| RawWaylandOutput::new(global_id));
+                if let Some(manager) = &xdg_manager {
+                    xdg_outputs.push(manager.get_xdg_output(&output, &qh, global_id));
+                }
+                bound_ids.insert(global_id);
+                bound_outputs.push((global_id, output));
+            }
+
+            *sync_seq += 1;
+            roundtrip_with_deadline(conn, queue, state, *sync_seq, deadline, "output enumeration")?;
+        }
+
+        let has_unbound_live_outputs = state.has_unbound_live_outputs(&bound_ids);
+        let active_raw = state.take_active_outputs();
+
+        for xdg in xdg_outputs {
+            xdg.destroy();
+        }
+        if let Some(manager) = xdg_manager {
+            manager.destroy();
+        }
+        for (_, output) in bound_outputs {
+            if output.version() >= 3 {
+                output.release();
+            }
+        }
+        let _ = conn.flush();
+
+        Ok(assemble_wayland_displays(active_raw, None, has_unbound_live_outputs))
+    }
+
+    pub(super) fn list_wayland_displays(deadline: Instant) -> Result<(DisplayDiscovery, bool), PlatformError> {
+        // Match wayland-client's precedence: WAYLAND_SOCKET (or an already-adopted inherited
+        // session) takes precedence over WAYLAND_DISPLAY, serialized under one mutex so concurrent
+        // callers never double-adopt the raw FD and repeated probes reuse one wl_registry.
+        let mut guard = INHERITED_WAYLAND_SESSION
+            .lock()
+            .map_err(|_| PlatformError::Capture("inherited Wayland session lock poisoned".into()))?;
+        if guard.is_none() && std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty()) {
+            let conn = Connection::connect_to_env()
+                .map_err(|e| PlatformError::Capture(format!("failed to connect via WAYLAND_SOCKET: {e}")))?;
+            let queue = conn.new_event_queue::<WaylandState>();
+            let registry = conn.display().get_registry(&queue.handle(), ());
+            *guard = Some(InheritedWaylandSession {
+                conn,
+                queue,
+                registry,
+                state: WaylandState::default(),
+                next_sync_seq: 0,
+            });
+        }
+        if let Some(session) = guard.as_mut() {
+            let discovery = probe_registry_with_deadline(
+                &session.conn,
+                &mut session.queue,
+                &session.registry,
+                &mut session.state,
+                &mut session.next_sync_seq,
+                deadline,
+            )?;
+            return Ok((discovery, true));
+        }
+        drop(guard);
+
+        let conn = connect_wayland_display_with_deadline(deadline)?;
+        let discovery = list_wayland_displays_from_connection(conn, deadline)?;
+        Ok((discovery, false))
+    }
+
+    pub(super) fn list_wayland_displays_from_connection(
+        conn: Connection,
+        deadline: Instant,
+    ) -> Result<DisplayDiscovery, PlatformError> {
+        let mut queue = conn.new_event_queue::<WaylandState>();
+        let registry = conn.display().get_registry(&queue.handle(), ());
+        let mut state = WaylandState::default();
+        let mut sync_seq = 0u64;
+        probe_registry_with_deadline(&conn, &mut queue, &registry, &mut state, &mut sync_seq, deadline)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn sample_display(x: i32, y: i32, width: u32, height: u32, scale_factor: f32) -> DisplayInfo {
+        DisplayInfo { id: 0, name: "Main".into(), x, y, width, height, scale_factor, is_primary: true }
+    }
+
     #[test]
     fn resolves_pixel_and_normalized_coords() {
-        let d = DisplayInfo {
-            id: 0,
-            name: "Main".into(),
-            x: 100,
-            y: 50,
-            width: 1920,
-            height: 1080,
-            scale_factor: 1.0,
-            is_primary: true,
-        };
+        let d = sample_display(100, 50, 1920, 1080, 1.0);
         assert_eq!(d.resolve_point(0.5, 0.5, Some(true)), (1060, 590));
         assert_eq!(d.resolve_point(200.0, 300.0, Some(false)), (300, 350));
+    }
+
+    #[test]
+    fn clamps_normalized_upper_boundary_inside_display() {
+        let primary = sample_display(0, 0, 1920, 1080, 1.0);
+        assert_eq!(primary.resolve_point(0.0, 0.0, Some(true)), (0, 0));
+        assert_eq!(primary.resolve_point(1.0, 1.0, Some(true)), (1919, 1079));
+        assert_eq!(primary.resolve_point(1.5, 2.0, Some(true)), (1919, 1079));
+        assert_eq!(primary.resolve_point(-0.5, -1.0, Some(true)), (0, 0));
+    }
+
+    #[test]
+    fn resolves_negative_and_positive_multi_monitor_offsets() {
+        let left = sample_display(-1920, 0, 1920, 1080, 1.0);
+        assert_eq!(left.resolve_point(0.0, 0.0, Some(true)), (-1920, 0));
+        assert_eq!(left.resolve_point(0.5, 0.5, Some(true)), (-960, 540));
+        // 1.0 stays on the left monitor (-1) instead of spilling onto x=0 of the right monitor.
+        assert_eq!(left.resolve_point(1.0, 1.0, Some(true)), (-1, 1079));
+        assert_eq!(left.resolve_point(100.0, 200.0, Some(false)), (-1820, 200));
+        assert_eq!(left.resolve_point(-25.0, -10.0, Some(false)), (-1920, 0));
+
+        let right_above = sample_display(1280, -720, 1280, 720, 2.0);
+        assert_eq!(right_above.resolve_point(0.5, 0.5, None), (1920, -360));
+        assert_eq!(right_above.resolve_point(640.0, 360.0, None), (1920, -360));
+        assert_eq!(right_above.resolve_point(1.0, 1.0, Some(true)), (2559, -1));
+    }
+
+    #[test]
+    fn handles_zero_size_and_extreme_or_non_finite_coords_without_panic() {
+        let zero = sample_display(-320, 240, 0, 0, 1.0);
+        assert_eq!(zero.resolve_point(0.5, 0.5, Some(true)), (-320, 240));
+        assert_eq!(zero.resolve_point(100.0, 100.0, Some(false)), (-320, 240));
+        assert_eq!(zero.resolve_frame_point(50.0, 50.0, 1280, 720), (-320, 240));
+        assert_eq!(zero.physical_size(), (0, 0));
+        assert_eq!(zero.scale_for_frame(1280, 720), (1.0, 1.0));
+
+        let d = sample_display(100, 50, 1280, 720, 2.0);
+        assert_eq!(d.resolve_point(f64::NAN, f64::NAN, Some(true)), (100, 50));
+        assert_eq!(d.resolve_point(f64::NAN, 0.5, Some(true)), (100, 410));
+        assert_eq!(d.resolve_point(f64::INFINITY, f64::NEG_INFINITY, Some(true)), (1379, 50));
+        assert_eq!(d.resolve_point(f64::INFINITY, f64::NEG_INFINITY, Some(false)), (1379, 50));
+        assert_eq!(d.resolve_point(f64::NAN, f64::INFINITY, None), (100, 769));
+
+        // Clamping happens in i64 after adding the origin, so negative origins + large extents stay exact.
+        let full_span = sample_display(i32::MIN, i32::MIN, u32::MAX, u32::MAX, 1.0);
+        assert_eq!(full_span.resolve_point(1.0, 1.0, Some(true)), (i32::MAX - 1, i32::MAX - 1));
+        assert_eq!(
+            full_span.resolve_frame_point(f64::from(u32::MAX), f64::from(u32::MAX), u32::MAX, u32::MAX),
+            (i32::MAX - 1, i32::MAX - 1)
+        );
+
+        // Positive overflow clamps cleanly to i32::MAX.
+        let far = sample_display(i32::MAX - 10, i32::MIN, 1920, 1080, 1.0);
+        assert_eq!(far.resolve_point(1.0, 0.0, Some(true)), (i32::MAX, i32::MIN));
+    }
+
+    #[test]
+    fn reconciles_hidpi_integer_fractional_and_downscaled_frame_coords() {
+        assert_eq!(DisplayCoordinateSpace::for_display_server(DisplayServer::Wayland), DisplayCoordinateSpace::Logical);
+        assert_eq!(DisplayCoordinateSpace::for_display_server(DisplayServer::MacOS), DisplayCoordinateSpace::Logical);
+        assert_eq!(DisplayCoordinateSpace::for_display_server(DisplayServer::X11), DisplayCoordinateSpace::Physical);
+        assert_eq!(
+            DisplayCoordinateSpace::for_display_server(DisplayServer::Windows),
+            DisplayCoordinateSpace::Physical
+        );
+
+        let hidpi_2x = sample_display(1280, 0, 1280, 720, 2.0);
+        assert_eq!(hidpi_2x.logical_size_in(DisplayCoordinateSpace::Logical), (1280, 720));
+        assert_eq!(hidpi_2x.physical_size_in(DisplayCoordinateSpace::Logical), (2560, 1440));
+        assert_eq!(hidpi_2x.scale_for_frame(2560, 1440), (2.0, 2.0));
+        assert_eq!(hidpi_2x.resolve_frame_point(1280.0, 720.0, 2560, 1440), (1920, 360));
+        assert_eq!(hidpi_2x.resolve_frame_point(400.0, 300.0, 2560, 1440), (1480, 150));
+        assert_eq!(hidpi_2x.resolve_frame_point(2559.0, 1439.0, 2560, 1440), (2559, 719));
+        assert_eq!(hidpi_2x.resolve_frame_point(f64::NAN, f64::INFINITY, 2560, 1440), (1280, 719));
+        assert_eq!(hidpi_2x.resolve_frame_point(100.0, 100.0, 0, 0), (1280, 0));
+
+        // X11 (XRandR/XTest) and Windows populate physical root pixels directly: 3840x2160 @ 2x
+        // maps normalized center (0.5, 0.5) AND logical center (960, 540) to (1920, 1080).
+        let x11_hidpi = sample_display(0, 0, 3840, 2160, 2.0);
+        assert_eq!(x11_hidpi.resolve_point(0.5, 0.5, Some(true)), (1920, 1080));
+        let x11_discovery = DisplayDiscovery {
+            displays: vec![x11_hidpi.clone()],
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            physical_sizes: BTreeMap::from([(0, (3840, 2160))]),
+            geometry_authoritative: true,
+        };
+        assert_eq!(x11_discovery.physical_size(&x11_hidpi), (3840, 2160));
+        assert_eq!(x11_discovery.logical_size(&x11_hidpi), (1920, 1080));
+        assert_eq!(x11_discovery.resolve_logical_point(&x11_hidpi, 960.0, 540.0), (1920, 1080));
+
+        let win_hidpi = sample_display(0, 0, 2560, 1440, 1.5);
+        assert_eq!(win_hidpi.physical_size_in(DisplayCoordinateSpace::Physical), (2560, 1440));
+        assert_eq!(win_hidpi.logical_size_in(DisplayCoordinateSpace::Physical), (1707, 960));
+
+        // Fractional 1.5x display (physical 3840x2160, logical 2560x1440) downscaled to 1280x720.
+        let hidpi_frac = sample_display(-2560, 0, 2560, 1440, 1.5);
+        assert_eq!(hidpi_frac.physical_size_in(DisplayCoordinateSpace::Logical), (3840, 2160));
+        assert_eq!(hidpi_frac.scale_for_frame(1280, 720), (0.5, 0.5));
+        assert_eq!(hidpi_frac.resolve_frame_point(640.0, 360.0, 1280, 720), (-1280, 720));
+        assert_eq!(hidpi_frac.resolve_point(0.5, 0.5, Some(true)), (-1280, 720));
+
+        // Invalid scale factors sanitize to 1.0.
+        for bad in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            let d = sample_display(0, 0, 1280, 720, bad);
+            assert_eq!(d.effective_scale_factor(), 1.0);
+            assert_eq!(d.physical_size_in(DisplayCoordinateSpace::Logical), (1280, 720));
+            assert_eq!(d.logical_size_in(DisplayCoordinateSpace::Physical), (1280, 720));
+        }
+    }
+
+    #[test]
+    fn assembles_wayland_outputs_preserving_exact_physical_modes_and_rotation() {
+        let mut right_hidpi = RawWaylandOutput::new(7);
+        right_hidpi.wl_name = Some("HEADLESS-2".into());
+        right_hidpi.current_mode = Some((2560, 1440));
+        right_hidpi.wl_scale = Some(2);
+        right_hidpi.xdg_position = Some((1280, 0));
+        right_hidpi.xdg_size = Some((1280, 720));
+
+        // Fractional mode where averaged scale reconstruction would round 1093 * 1.250... to 1367.
+        let mut fractional_exact = RawWaylandOutput::new(3);
+        fractional_exact.xdg_name = Some("HEADLESS-1".into());
+        fractional_exact.current_mode = Some((1366, 768));
+        fractional_exact.wl_scale = Some(2);
+        fractional_exact.xdg_position = Some((0, 0));
+        fractional_exact.xdg_size = Some((1093, 614));
+
+        let mut rotated = RawWaylandOutput::new(9);
+        rotated.wl_name = Some("DP-3".into());
+        rotated.current_mode = Some((2560, 1440));
+        rotated.transform_swaps_axes = true;
+        rotated.wl_scale = Some(2);
+        rotated.xdg_position = Some((-720, 0));
+        rotated.xdg_size = Some((720, 1280));
+
+        let discovery = assemble_wayland_displays([right_hidpi, rotated, fractional_exact], None, false);
+        assert_eq!(discovery.coordinate_space, DisplayCoordinateSpace::Logical);
+        assert!(discovery.geometry_authoritative);
+        assert!(discovery.has_authoritative_layout());
+        assert_eq!(discovery.primary_for_input().unwrap().name, "HEADLESS-1");
+
+        let displays = &discovery.displays;
+        assert_eq!(displays.len(), 3);
+
+        // Exact mode 1366x768 is preserved without fractional rounding drift.
+        assert_eq!(displays[0].id, 3);
+        assert_eq!(displays[0].name, "HEADLESS-1");
+        assert_eq!((displays[0].width, displays[0].height), (1093, 614));
+        assert_eq!(discovery.physical_size(&displays[0]), (1366, 768));
+        assert!(displays[0].is_primary);
+
+        assert_eq!(displays[1].id, 7);
+        assert_eq!(displays[1].name, "HEADLESS-2");
+        assert_eq!((displays[1].x, displays[1].y), (1280, 0));
+        assert_eq!((displays[1].width, displays[1].height), (1280, 720));
+        assert_eq!(discovery.physical_size(&displays[1]), (2560, 1440));
+        assert_eq!(displays[1].scale_factor, 2.0);
+        assert!(!displays[1].is_primary);
+
+        assert_eq!(displays[2].id, 9);
+        assert_eq!(displays[2].name, "DP-3");
+        assert_eq!((displays[2].x, displays[2].y), (-720, 0));
+        assert_eq!((displays[2].width, displays[2].height), (720, 1280));
+        assert_eq!(discovery.physical_size(&displays[2]), (1440, 2560));
+        assert_eq!(displays[2].scale_factor, 2.0);
+        assert!(!displays[2].is_primary);
+    }
+
+    #[test]
+    fn falls_back_for_inventory_while_refusing_incomplete_or_estimated_wayland_geometry_for_input() {
+        let mut rotated = RawWaylandOutput::new(4);
+        rotated.wl_x = 1280;
+        rotated.wl_y = 0;
+        rotated.current_mode = Some((2560, 1440));
+        rotated.transform_swaps_axes = true;
+        rotated.wl_scale = Some(2);
+        rotated.make = "Acme".into();
+        rotated.model = "Panel 4K".into();
+
+        let mut fallback_only_mode = RawWaylandOutput::new(2);
+        fallback_only_mode.wl_x = 0;
+        fallback_only_mode.wl_y = 0;
+        fallback_only_mode.fallback_mode = Some((1920, 1080));
+
+        let inactive = RawWaylandOutput::new(10);
+
+        let discovery = assemble_wayland_displays([rotated, inactive.clone(), fallback_only_mode.clone()], None, false);
+        assert!(!discovery.geometry_authoritative);
+        assert!(!discovery.has_authoritative_layout());
+        assert!(discovery.primary_for_input().is_err());
+
+        let displays = &discovery.displays;
+        assert_eq!(displays.len(), 2);
+        assert_eq!(displays[0].id, 2);
+        assert_eq!(displays[0].name, "Wayland-2");
+        assert_eq!((displays[0].x, displays[0].y), (0, 0));
+        assert_eq!((displays[0].width, displays[0].height), (1920, 1080));
+        assert_eq!(displays[0].scale_factor, 1.0);
+        assert!(displays[0].is_primary);
+
+        assert_eq!(displays[1].id, 4);
+        assert_eq!(displays[1].name, "Acme Panel 4K");
+        assert_eq!((displays[1].x, displays[1].y), (1280, 0));
+        assert_eq!((displays[1].width, displays[1].height), (720, 1280));
+        assert_eq!(displays[1].scale_factor, 2.0);
+        assert!(!displays[1].is_primary);
+
+        // Even a lone output built from fallback_mode or without xdg-output is inventory-only.
+        let lone_estimated = assemble_wayland_displays([fallback_only_mode], None, false);
+        assert_eq!(lone_estimated.displays.len(), 1);
+        assert!(!lone_estimated.geometry_authoritative);
+        assert!(lone_estimated.primary_for_input().is_err());
+
+        // One valid output + one unconvertible live bound output collapses to 1 display but is NOT authoritative.
+        let mut valid_lone = RawWaylandOutput::new(1);
+        valid_lone.wl_name = Some("HEADLESS-1".into());
+        valid_lone.current_mode = Some((1280, 720));
+        valid_lone.xdg_position = Some((0, 0));
+        valid_lone.xdg_size = Some((1280, 720));
+        let collapsed = assemble_wayland_displays([valid_lone.clone(), inactive], None, false);
+        assert_eq!(collapsed.displays.len(), 1);
+        assert!(!collapsed.geometry_authoritative);
+        assert!(collapsed.primary_for_input().is_err());
+
+        // Single complete output with current_mode + xdg-output IS authoritative unless unbound outputs remain.
+        let complete = assemble_wayland_displays([valid_lone.clone()], None, false);
+        assert!(complete.geometry_authoritative);
+        assert_eq!(complete.primary_for_input().unwrap().name, "HEADLESS-1");
+
+        let incomplete = assemble_wayland_displays([valid_lone], None, true);
+        assert!(!incomplete.geometry_authoritative);
+        assert!(incomplete.primary_for_input().is_err());
+    }
+
+    #[test]
+    fn reconciles_xwayland_alignment_and_rejects_scaled_or_failed_xwayland() {
+        let mut origin = RawWaylandOutput::new(1);
+        origin.wl_name = Some("DP-1".into());
+        origin.current_mode = Some((1920, 1080));
+        origin.xdg_position = Some((0, 0));
+        origin.xdg_size = Some((1920, 1080));
+
+        let mut right = RawWaylandOutput::new(2);
+        right.wl_name = Some("DP-2".into());
+        right.current_mode = Some((2560, 1440));
+        right.wl_scale = Some(2);
+        right.xdg_position = Some((1920, 0));
+        right.xdg_size = Some((1280, 720));
+
+        // 1:1 matching RandR rect stays authoritative and selects DP-2.
+        let mut disc = assemble_wayland_displays([origin.clone(), right.clone()], None, false);
+        let x11_same_rect = DisplayDiscovery {
+            displays: vec![DisplayInfo {
+                id: 10,
+                name: "XWAYLAND1".into(),
+                x: 1920,
+                y: 0,
+                width: 1280,
+                height: 720,
+                scale_factor: 1.0,
+                is_primary: true,
+            }],
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            physical_sizes: BTreeMap::from([(10, (1280, 720))]),
+            geometry_authoritative: true,
+        };
+        reconcile_xwayland_alignment(&mut disc, Ok(x11_same_rect));
+        assert!(disc.geometry_authoritative);
+        assert_eq!(disc.primary_for_input().unwrap().name, "DP-2");
+
+        // 2x physical XWayland rect (2560x1440) vs Wayland logical rect (1280x720) selects DP-2
+        // for inventory but clears authority unconditionally until native Wayland capture/input match.
+        let mut disc_scaled = assemble_wayland_displays([origin.clone(), right.clone()], None, false);
+        let x11_phys_rect = DisplayDiscovery {
+            displays: vec![DisplayInfo {
+                id: 10,
+                name: "XWAYLAND1".into(),
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_factor: 2.0,
+                is_primary: true,
+            }],
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            physical_sizes: BTreeMap::from([(10, (2560, 1440))]),
+            geometry_authoritative: true,
+        };
+        reconcile_xwayland_alignment(&mut disc_scaled, Ok(x11_phys_rect));
+        assert_eq!(disc_scaled.primary_display().unwrap().name, "DP-2");
+        assert!(!disc_scaled.geometry_authoritative);
+        assert!(disc_scaled.primary_for_input().is_err());
+
+        // Failed XWayland discovery must clear authority rather than leaving an unverified guess.
+        let mut disc_err = assemble_wayland_displays([origin.clone(), right.clone()], None, false);
+        reconcile_xwayland_alignment(&mut disc_err, Err(PlatformError::Capture("XWayland timed out".into())));
+        assert!(!disc_err.geometry_authoritative);
+        assert!(disc_err.primary_for_input().is_err());
+
+        // Unmatched synthetic XWayland hint also clears authority.
+        let mut disc_unmatched = assemble_wayland_displays([origin, right], None, false);
+        let x11_unmatched = DisplayDiscovery {
+            displays: vec![DisplayInfo {
+                id: 10,
+                name: "XWAYLAND9".into(),
+                x: 9999,
+                y: 0,
+                width: 800,
+                height: 600,
+                scale_factor: 1.0,
+                is_primary: true,
+            }],
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            physical_sizes: BTreeMap::from([(10, (800, 600))]),
+            geometry_authoritative: true,
+        };
+        reconcile_xwayland_alignment(&mut disc_unmatched, Ok(x11_unmatched));
+        assert!(!disc_unmatched.geometry_authoritative);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_rejects_nonzero_screen_root_fallback_and_outputless_monitors_for_live_input() {
+        let monitor = sample_display(0, 0, 1280, 720, 1.0);
+
+        // Screen 0 with single-output RandR monitor is authoritative.
+        let ok = x11::assemble_x11_discovery(
+            Some(vec![x11::X11RandrMonitor { display: monitor.clone(), output_count: 1 }]),
+            Some((1280, 720)),
+            0,
+            1.0,
+        );
+        assert_eq!(ok.coordinate_space, DisplayCoordinateSpace::Physical);
+        assert!(ok.geometry_authoritative);
+        assert!(ok.primary_for_input().is_ok());
+
+        // Screen 1 ($DISPLAY=:0.1) is preserved for inventory but refused for Enigo screen-0 input.
+        let screen_1 = x11::assemble_x11_discovery(
+            Some(vec![x11::X11RandrMonitor { display: monitor.clone(), output_count: 1 }]),
+            Some((1280, 720)),
+            1,
+            1.0,
+        );
+        assert_eq!(screen_1.displays.len(), 1);
+        assert!(!screen_1.geometry_authoritative);
+        assert!(screen_1.primary_for_input().is_err());
+
+        // Virtual output-less RandR monitor (output_count == 0) cannot match xcap enumeration.
+        let outputless = x11::assemble_x11_discovery(
+            Some(vec![x11::X11RandrMonitor { display: monitor, output_count: 0 }]),
+            Some((1280, 720)),
+            0,
+            1.0,
+        );
+        assert_eq!(outputless.displays.len(), 1);
+        assert!(!outputless.geometry_authoritative);
+        assert!(outputless.primary_for_input().is_err());
+
+        // Missing RandR falls back to root screen for inventory only, never authoritative for input.
+        let no_randr = x11::assemble_x11_discovery(None, Some((1280, 720)), 0, 1.0);
+        assert_eq!(no_randr.displays.len(), 1);
+        assert_eq!(no_randr.displays[0].name, "Screen 0");
+        assert!(!no_randr.geometry_authoritative);
+        assert!(no_randr.primary_for_input().is_err());
+    }
+
+    #[test]
+    fn ensure_primary_selects_origin_or_first_and_deduplicates() {
+        let mut origin_second = vec![
+            DisplayInfo {
+                id: 1,
+                name: "Left".into(),
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+            DisplayInfo {
+                id: 2,
+                name: "Origin".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ];
+        ensure_primary_display(&mut origin_second, true);
+        assert!(!origin_second[0].is_primary);
+        assert!(origin_second[1].is_primary);
+
+        let mut untrusted = origin_second.clone();
+        for d in &mut untrusted {
+            d.is_primary = false;
+        }
+        ensure_primary_display(&mut untrusted, false);
+        assert!(untrusted[0].is_primary);
+        assert!(!untrusted[1].is_primary);
+
+        let mut dup_primary = vec![
+            DisplayInfo {
+                id: 1,
+                name: "First".into(),
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            DisplayInfo {
+                id: 2,
+                name: "Second".into(),
+                x: 1280,
+                y: 0,
+                width: 1280,
+                height: 720,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+        ];
+        ensure_primary_display(&mut dup_primary, true);
+        assert!(dup_primary[0].is_primary);
+        assert!(!dup_primary[1].is_primary);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn make_test_socket_dir() -> std::path::PathBuf {
+        let mut template = *b"/tmp/odv-disp-test-XXXXXX\0";
+        // SAFETY: mkdtemp mutates the trailing six Xs in this writable NUL-terminated buffer.
+        let ptr = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+        assert!(!ptr.is_null(), "mkdtemp failed: {}", std::io::Error::last_os_error());
+        std::path::PathBuf::from(std::str::from_utf8(&template[..template.len() - 1]).unwrap())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn silent_wayland_compositor_times_out_instead_of_hanging() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+
+        let dir = make_test_socket_dir();
+        let socket_path = dir.join("wayland-silent");
+
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let stream = net_deadline::connect_unix_with_deadline(
+            net_deadline::UnixTarget::Path(socket_path.as_os_str().as_bytes()),
+            deadline,
+        )
+        .unwrap();
+        let _server_side = listener.accept().unwrap();
+
+        let conn = wayland_client::Connection::from_socket(stream).unwrap();
+        let started = Instant::now();
+        let err = wayland::list_wayland_displays_from_connection(conn, deadline).unwrap_err();
+        let elapsed = started.elapsed();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.to_string().contains("timed out"), "expected timeout error, got: {err}");
+        assert!(elapsed < Duration::from_secs(2), "timeout took too long: {elapsed:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn silent_x11_server_times_out_instead_of_hanging() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+
+        let dir = make_test_socket_dir();
+        let socket_path = dir.join("x11-silent");
+
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let stream = net_deadline::connect_unix_with_deadline(
+            net_deadline::UnixTarget::Path(socket_path.as_os_str().as_bytes()),
+            deadline,
+        )
+        .unwrap();
+        let _server_side = listener.accept().unwrap();
+
+        let started = Instant::now();
+        let err = x11::list_x11_displays_from_unix_stream(stream, 0, deadline).unwrap_err();
+        let elapsed = started.elapsed();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            err.to_string().to_lowercase().contains("timed out") || err.to_string().contains("deadline"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "timeout took too long: {elapsed:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removed_and_unbound_wayland_globals_are_handled_safely() {
+        use std::collections::BTreeSet;
+
+        let mut state = wayland::WaylandState::default();
+        state.live_outputs.insert(1, 4);
+        state.live_outputs.insert(2, 4);
+
+        let mut removed = RawWaylandOutput::new(1);
+        removed.wl_name = Some("DP-1".into());
+        removed.current_mode = Some((1920, 1080));
+        removed.xdg_position = Some((0, 0));
+        removed.xdg_size = Some((1920, 1080));
+
+        let mut remaining = RawWaylandOutput::new(2);
+        remaining.wl_name = Some("DP-2".into());
+        remaining.current_mode = Some((2560, 1440));
+        remaining.xdg_position = Some((1920, 0));
+        remaining.xdg_size = Some((1280, 720));
+
+        state.outputs.insert(1, removed);
+        state.outputs.insert(2, remaining);
+
+        // Simulate global_remove arriving for output 1 during enumeration.
+        state.remove_global(1);
+        let bound_ids = BTreeSet::from([1, 2]);
+        assert!(!state.has_unbound_live_outputs(&bound_ids));
+
+        // Adding a new live output 3 without binding it marks the snapshot incomplete.
+        state.live_outputs.insert(3, 4);
+        assert!(state.has_unbound_live_outputs(&bound_ids));
+
+        let discovery = assemble_wayland_displays(state.take_active_outputs(), None, true);
+        assert_eq!(discovery.displays.len(), 1);
+        assert_eq!(discovery.primary_display().unwrap().name, "DP-2");
+        assert!(!discovery.geometry_authoritative);
+        assert!(discovery.primary_for_input().is_err());
     }
 }

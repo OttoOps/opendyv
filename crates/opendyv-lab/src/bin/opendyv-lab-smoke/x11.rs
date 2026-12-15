@@ -6,11 +6,12 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+use opendyv_platform::{DisplayCoordinateSpace, DisplayServer};
 
 use crate::capture::parse_xwd;
 use crate::expect::{Injector, LogTail};
 use crate::supervisor::{Supervisor, check_interrupt, deadline};
-use crate::{Context, HEIGHT, WIDTH, check_capture, expect};
+use crate::{Context, DisplayProbe, HEIGHT, WIDTH, check_capture, expect, probe_displays};
 
 pub const TOOLS: &[&str] = &["Xvfb", "openbox", "xprop", "xdpyinfo", "xwininfo", "xwd", "xdotool"];
 
@@ -23,6 +24,20 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         bail!("the X server has no XTEST extension, so input cannot be injected");
     }
     (context.say)(&format!("session: Xvfb on {display} at {WIDTH}x{HEIGHT}x24 with XTEST"));
+
+    let probe = probe_displays(supervisor, deadline(context.timeout)?)?;
+    supervisor.check_daemons()?;
+    verify_x11_display_probe(&probe)?;
+    (context.say)(&format!(
+        "display discovery (x11): {} {}x{} @ {},{} scale={} primary={}",
+        probe.primary.name,
+        probe.primary.width,
+        probe.primary.height,
+        probe.primary.x,
+        probe.primary.y,
+        probe.primary.scale_factor,
+        probe.primary.is_primary,
+    ));
 
     supervisor.start("openbox", "openbox", ["--sm-disable"])?;
     supervisor.wait_for(context.timeout, "openbox to manage the screen", |supervisor, until| {
@@ -69,7 +84,96 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     })?;
     (context.say)(&format!("capture (xwd -root): {comparison}"));
 
-    expect::input_round(supervisor, &mut log, &mut Xdotool(context.timeout), context.timeout, context.say)
+    expect::input_round(supervisor, &mut log, &mut Xdotool(context.timeout), context.timeout, context.say)?;
+
+    verify_x11_hidpi_discovery(supervisor, context)
+}
+
+fn verify_x11_hidpi_discovery(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
+    supervisor.run(
+        "xprop",
+        ["-root", "-f", "RESOURCE_MANAGER", "8s", "-set", "RESOURCE_MANAGER", "Xft.dpi:\t192\n"],
+        deadline(context.timeout)?,
+    )?;
+    let probe = probe_displays(supervisor, deadline(context.timeout)?)?;
+    supervisor.check_daemons()?;
+    if probe.display_server != DisplayServer::X11 {
+        bail!("expected DisplayServer::X11 in HiDPI probe, got {:?}", probe.display_server);
+    }
+    if !probe.geometry_authoritative {
+        bail!("expected authoritative X11 HiDPI layout, got {probe:?}");
+    }
+    let primary = &probe.primary;
+    let space = probe.coordinate_space;
+    if space != DisplayCoordinateSpace::Physical {
+        bail!("expected DisplayCoordinateSpace::Physical in X11 HiDPI probe, got {space:?}");
+    }
+    // X11 root-window coordinates stay in physical pixels (matching XTest/XShm) even at 2x Xft.dpi.
+    if primary.width != WIDTH
+        || primary.height != HEIGHT
+        || primary.x != 0
+        || primary.y != 0
+        || (primary.scale_factor - 2.0).abs() > 1e-4
+        || primary.physical_size_in(space) != (WIDTH, HEIGHT)
+        || primary.logical_size_in(space) != (WIDTH / 2, HEIGHT / 2)
+        || primary.resolve_point(0.5, 0.5, Some(true)) != (WIDTH as i32 / 2, HEIGHT as i32 / 2)
+        || primary.resolve_point(f64::from(WIDTH) / 2.0, f64::from(HEIGHT) / 2.0, Some(false))
+            != (WIDTH as i32 / 2, HEIGHT as i32 / 2)
+        || primary.resolve_logical_point_in(f64::from(WIDTH) / 4.0, f64::from(HEIGHT) / 4.0, space)
+            != (WIDTH as i32 / 2, HEIGHT as i32 / 2)
+    {
+        bail!("unexpected X11 HiDPI display probe: {primary:?}");
+    }
+    let (logical_w, logical_h) = primary.logical_size_in(space);
+    (context.say)(&format!(
+        "display discovery (x11 HiDPI): {} {}x{} @ {},{} scale={} logical={}x{}",
+        primary.name, primary.width, primary.height, primary.x, primary.y, primary.scale_factor, logical_w, logical_h,
+    ));
+
+    // Verify Wayland -> X11 fallback against the live Xvfb server reports Physical coordinate
+    // space and marks layout non-authoritative for live Wayland input.
+    supervisor.set_env("XDG_SESSION_TYPE", "wayland");
+    supervisor.set_env("WAYLAND_DISPLAY", "nonexistent-wayland-socket");
+    let fallback = probe_displays(supervisor, deadline(context.timeout)?)?;
+    supervisor.check_daemons()?;
+    if fallback.display_server != DisplayServer::Wayland
+        || fallback.coordinate_space != DisplayCoordinateSpace::Physical
+        || fallback.geometry_authoritative
+        || fallback.primary.width != WIDTH
+        || fallback.primary.height != HEIGHT
+    {
+        bail!("unexpected Wayland -> X11 fallback probe: {fallback:?}");
+    }
+    (context.say)("display discovery (wayland->x11 fallback): physical 1280x720 non-authoritative");
+    Ok(())
+}
+
+fn verify_x11_display_probe(probe: &DisplayProbe) -> Result<()> {
+    if probe.display_server != DisplayServer::X11 {
+        bail!("expected DisplayServer::X11, got {:?}", probe.display_server);
+    }
+    if !probe.geometry_authoritative {
+        bail!("expected authoritative X11 RandR layout, got {probe:?}");
+    }
+    if probe.displays.len() != 1 {
+        bail!("expected 1 X11 display, got {}: {:?}", probe.displays.len(), probe.displays);
+    }
+    let primary = &probe.primary;
+    if primary.width != WIDTH
+        || primary.height != HEIGHT
+        || primary.x != 0
+        || primary.y != 0
+        || (primary.scale_factor - 1.0).abs() > 1e-4
+        || !primary.is_primary
+    {
+        bail!("unexpected X11 primary display: {primary:?}");
+    }
+    if primary.resolve_point(0.5, 0.5, Some(true)) != (WIDTH as i32 / 2, HEIGHT as i32 / 2)
+        || primary.resolve_point(1.0, 1.0, Some(true)) != (WIDTH as i32 - 1, HEIGHT as i32 - 1)
+    {
+        bail!("unexpected X11 coordinate resolution on {primary:?}");
+    }
+    Ok(())
 }
 
 fn start_xvfb(supervisor: &mut Supervisor, context: &Context) -> Result<String> {

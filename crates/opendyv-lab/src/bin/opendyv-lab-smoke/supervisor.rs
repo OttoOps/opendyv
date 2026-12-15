@@ -265,11 +265,25 @@ impl Supervisor {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self.try_run(program, args, deadline)?;
+        self.run_named(program, OsStr::new(program), args, deadline)
+    }
+
+    pub fn run_named<I, S>(
+        &mut self,
+        name: &str,
+        program: impl AsRef<OsStr>,
+        args: I,
+        deadline: Instant,
+    ) -> Result<ToolOutput>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let output = self.try_run_named(name, program, args, deadline)?;
         if output.success() {
             return Ok(output);
         }
-        bail!("{program} failed ({}): {}", describe_status(output.status), output.stderr.trim())
+        bail!("{name} failed ({}): {}", describe_status(output.status), output.stderr.trim())
     }
 
     pub fn try_run<I, S>(&mut self, program: &str, args: I, deadline: Instant) -> Result<ToolOutput>
@@ -277,26 +291,40 @@ impl Supervisor {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.try_run_named(program, OsStr::new(program), args, deadline)
+    }
+
+    fn try_run_named<I, S>(
+        &mut self,
+        name: &str,
+        program: impl AsRef<OsStr>,
+        args: I,
+        deadline: Instant,
+    ) -> Result<ToolOutput>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         check_interrupt()?;
         self.active = true;
         if Instant::now() >= deadline {
-            bail!("timed out before starting {program}");
+            bail!("timed out before starting {name}");
         }
         self.tools_run += 1;
-        let base = self.dir.join("logs").join(format!("tool-{:03}-{program}", self.tools_run));
+        let base = self.dir.join("logs").join(format!("tool-{:03}-{name}", self.tools_run));
         let (out_path, err_path) = (base.with_extension("out"), base.with_extension("err"));
         let child = self
-            .command(OsStr::new(program), args, &[], None)
+            .command(program.as_ref(), args, &[], None)
             .stdout(File::create(&out_path)?)
             .stderr(File::create(&err_path)?)
             .spawn()
-            .with_context(|| format!("cannot run {program}"))?;
+            .with_context(|| format!("cannot run {name}"))?;
         let pid = child.id() as i32;
         drop(child);
         let status = loop {
             let stop = check_interrupt()
                 .err()
-                .or_else(|| (Instant::now() >= deadline).then(|| anyhow!("timed out waiting for {program}")));
+                .or_else(|| (Instant::now() >= deadline).then(|| anyhow!("timed out waiting for {name}")));
             if let Some(error) = stop {
                 signal_child(pid, libc::SIGKILL);
                 return Err(error);
@@ -312,7 +340,7 @@ impl Supervisor {
             stderr: String::from_utf8_lossy(&fs::read(&err_path)?).into_owned(),
         };
         if Instant::now() >= deadline {
-            bail!("timed out waiting for {program}");
+            bail!("timed out waiting for {name}");
         }
         Ok(output)
     }

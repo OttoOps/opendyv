@@ -51,7 +51,7 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{Context, HEIGHT, WIDTH, check_capture};
+pub use linux::{Context, DisplayProbe, HEIGHT, WIDTH, check_capture, probe_displays};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -68,6 +68,10 @@ mod linux {
     use anyhow::{Context as _, Result, bail};
     use clap::{Parser, ValueEnum};
     use opendyv_lab::fiducial::Pattern;
+    use opendyv_platform::{
+        DisplayCoordinateSpace, DisplayInfo, DisplayServer, detect_display_server, list_displays_detailed,
+    };
+    use serde::{Deserialize, Serialize};
 
     use crate::capture::{Comparison, Frame, compare};
     use crate::supervisor::{self, Interrupted, Supervisor, pause};
@@ -101,6 +105,8 @@ mod linux {
     enum Session {
         X11,
         Wayland,
+        #[value(name = "probe-displays", hide = true)]
+        ProbeDisplays,
     }
 
     impl Session {
@@ -108,6 +114,7 @@ mod linux {
             match self {
                 Session::X11 => "x11",
                 Session::Wayland => "wayland",
+                Session::ProbeDisplays => "probe-displays",
             }
         }
 
@@ -115,8 +122,54 @@ mod linux {
             match self {
                 Session::X11 => x11::TOOLS,
                 Session::Wayland => wayland::TOOLS,
+                Session::ProbeDisplays => &[],
             }
         }
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct DisplayProbe {
+        pub display_server: DisplayServer,
+        pub coordinate_space: DisplayCoordinateSpace,
+        pub displays: Vec<DisplayInfo>,
+        pub primary: DisplayInfo,
+        pub geometry_authoritative: bool,
+    }
+
+    pub fn probe_displays(supervisor: &mut Supervisor, until: Instant) -> Result<DisplayProbe> {
+        let exe = std::env::current_exe().context("cannot locate opendyv-lab-smoke for display probe")?;
+        let output = supervisor.run_named("probe-displays", exe, ["probe-displays"], until)?;
+        serde_json::from_slice(&output.stdout).context("cannot parse display probe JSON")
+    }
+
+    fn run_probe_displays() -> ExitCode {
+        let display_server = detect_display_server();
+        let discovery = match list_displays_detailed() {
+            Ok(discovery) => discovery,
+            Err(err) => {
+                eprintln!("list_displays_detailed failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let primary = match discovery.primary_display() {
+            Ok(primary) => primary,
+            Err(err) => {
+                eprintln!("primary_display failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let probe = DisplayProbe {
+            display_server,
+            coordinate_space: discovery.coordinate_space,
+            displays: discovery.displays,
+            primary,
+            geometry_authoritative: discovery.geometry_authoritative,
+        };
+        if let Err(err) = serde_json::to_writer(io::stdout(), &probe) {
+            eprintln!("cannot serialize display probe: {err}");
+            return ExitCode::FAILURE;
+        }
+        ExitCode::SUCCESS
     }
 
     pub struct Context<'a> {
@@ -194,6 +247,9 @@ mod linux {
 
     pub fn main() -> ExitCode {
         let args = Args::parse();
+        if args.session == Session::ProbeDisplays {
+            return run_probe_displays();
+        }
         if let Err(error) = supervisor::take_over_signals_and_orphans() {
             let _ = writeln!(std::io::stderr(), "FAIL {}: {error:#}", args.session.name());
             return ExitCode::FAILURE;
@@ -225,6 +281,7 @@ mod linux {
             match args.session {
                 Session::X11 => x11::run(supervisor, &context),
                 Session::Wayland => wayland::run(supervisor, &context),
+                Session::ProbeDisplays => unreachable!("handled before supervisor setup"),
             }
         });
         let cleanup = supervisor.as_mut().map(Supervisor::shutdown).unwrap_or_default();

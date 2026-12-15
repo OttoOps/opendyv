@@ -8,7 +8,8 @@ use tracing::{error, info, warn};
 
 use opendyv_auth::resolve_credentials;
 use opendyv_platform::{
-    DesktopCommandExecutor, DisplayInfo, ExecutorConfig, H264ScreenCapturer, OverlayState, primary_display,
+    DesktopCommandExecutor, DisplayInfo, ExecutorConfig, H264ScreenCapturer, OverlayState, list_displays_detailed,
+    primary_display,
 };
 use opendyv_protocol::{CommandUpdateOp, ReasoningEffort, ServerEvent};
 use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession};
@@ -29,16 +30,20 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
     let creds = resolve_credentials().await?;
     info!("Authenticated via {:?} (account_id={:?})", creds.source, creds.account_id);
 
-    let primary = primary_display().unwrap_or(DisplayInfo {
-        id: 0,
-        name: "Primary".into(),
-        x: 0,
-        y: 0,
-        width: 1920,
-        height: 1080,
-        scale_factor: 1.0,
-        is_primary: true,
-    });
+    let primary = if opts.dry_run {
+        primary_display().unwrap_or(DisplayInfo {
+            id: 0,
+            name: "Primary".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary: true,
+        })
+    } else {
+        list_displays_detailed()?.primary_for_input()?
+    };
     let overlay = Arc::new(OverlayState::new());
     let executor = DesktopCommandExecutor::new(
         ExecutorConfig { dry_run: opts.dry_run, display: primary.clone(), force_backend: None },

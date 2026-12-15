@@ -33,11 +33,14 @@ pub struct H264ScreenCapturer {
 impl H264ScreenCapturer {
     pub fn open_primary(max_width: u32, fps: u32) -> Result<Self, PlatformError> {
         let monitors = Monitor::all().map_err(|e| PlatformError::Capture(e.to_string()))?;
-        let monitor = monitors
-            .into_iter()
-            .find(|m| m.is_primary().unwrap_or(false))
-            .or_else(|| Monitor::all().ok().and_then(|mut v| v.pop()))
-            .ok_or(PlatformError::NoDisplay)?;
+        let origins: Vec<(i32, i32)> = monitors.iter().map(|m| (m.x().unwrap_or(-1), m.y().unwrap_or(-1))).collect();
+        let distinct_origins = origins.iter().enumerate().all(|(i, left)| !origins[i + 1..].contains(left));
+        let primary_idx = monitors
+            .iter()
+            .position(|m| m.is_primary().unwrap_or(false))
+            .or_else(|| distinct_origins.then(|| origins.iter().position(|&pos| pos == (0, 0))).flatten())
+            .unwrap_or(0);
+        let monitor = monitors.into_iter().nth(primary_idx).ok_or(PlatformError::NoDisplay)?;
 
         let src_w = monitor.width().unwrap_or(1280).max(16);
         let src_h = monitor.height().unwrap_or(720).max(16);
