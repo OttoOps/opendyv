@@ -14,6 +14,7 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Cross-platform Rust client for OpenAI Skydive (Linux Wayland/X11, Windows, macOS)"
 repository = "https://github.com/OttoOps/opendyv"
+publish = false
 
 [workspace.dependencies]
 anyhow = "1.0"
