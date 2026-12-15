@@ -31,6 +31,7 @@ use opendyv_transceiver::{InboundAudioReceiver, PeerConfig, SessionConfig, Skydi
 const MAX_PENDING_EVENTS: usize = 64;
 const MAX_PENDING_EVENT_BYTES: usize = 512 * 1024;
 const MAX_PENDING_STDIN: usize = 16;
+const EXIT_REPORT_TIMEOUT: Duration = Duration::from_millis(75);
 const MAX_TRACKED_COMMANDS: usize = 256;
 const MAX_CANCELLED_COMMANDS: usize = 512;
 const MAX_PREVIEW_BYTES: usize = 4096;
@@ -287,9 +288,9 @@ trait SessionTransport {
         None
     }
     fn closed_watcher(&self) -> watch::Receiver<bool>;
-    fn push_video_frame(&self, frame: EncodedVideoFrame) -> impl Future<Output = Result<()>>;
+    fn push_video_frame(&self, frame: EncodedVideoFrame) -> impl Future<Output = Result<()>> + Send + 'static;
     fn push_audio_frame(&self, frame: EncodedAudioFrame) -> impl Future<Output = Result<()>> + Send + 'static;
-    fn clear_audio(&self) -> impl Future<Output = Result<()>>;
+    fn clear_audio(&self) -> impl Future<Output = Result<()>> + Send + 'static;
     fn audio_clear_epoch(&self) -> u64;
     fn send_text(&self, text: String) -> impl Future<Output = Result<()>>;
     fn send_event(&self, ev: &ClientEvent) -> impl Future<Output = Result<()>>;
@@ -315,8 +316,9 @@ impl SessionTransport for SkydiveSession {
         SkydiveSession::closed_watcher(self)
     }
 
-    async fn push_video_frame(&self, frame: EncodedVideoFrame) -> Result<()> {
-        SkydiveSession::push_video_frame(self, frame.annex_b, frame.duration).await.map_err(Into::into)
+    fn push_video_frame(&self, frame: EncodedVideoFrame) -> impl Future<Output = Result<()>> + Send + 'static {
+        let write = SkydiveSession::push_video_frame(self, frame.annex_b, frame.duration);
+        async move { write.await.map_err(Into::into) }
     }
 
     fn push_audio_frame(&self, frame: EncodedAudioFrame) -> impl Future<Output = Result<()>> + Send + 'static {
@@ -324,8 +326,9 @@ impl SessionTransport for SkydiveSession {
         async move { write.await.map_err(Into::into) }
     }
 
-    async fn clear_audio(&self) -> Result<()> {
-        SkydiveSession::clear_audio(self).await.map_err(Into::into)
+    fn clear_audio(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        let clear = SkydiveSession::clear_audio(self);
+        async move { clear.await.map_err(Into::into) }
     }
 
     fn audio_clear_epoch(&self) -> u64 {
@@ -2991,64 +2994,97 @@ fn remaining_batch_cancels_confirm(remaining: &[ReadyUpdate], tracker: &CommandS
     })
 }
 
-enum MediaItem {
-    Video(Option<EncodedVideoFrame>),
-    Audio(Option<EncodedAudioFrame>),
+struct SessionVideo<'a> {
+    frames: &'a mut mpsc::Receiver<EncodedVideoFrame>,
+    pending_write: Option<Pin<Box<dyn Future<Output = Result<()>> + Send>>>,
+    open: bool,
+    prefer_audio: bool,
 }
 
-/// Polls outbound video and microphone audio fairly (round-robin alternation) so a continuously
-/// ready screen-capture stream cannot starve audio startup installation or microphone frames,
-/// while letting the outer `biased;` `select!` keep shutdown, disconnect, stdin, and server
-/// events prioritized above media. Cancel-safe for use inside `tokio::select!`.
-async fn next_media_item(
-    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
-    video_open: bool,
-    audio: &mut SessionAudio,
-    prefer_audio: &mut bool,
-) -> MediaItem {
-    let audio_active = audio.has_activity();
-    match (video_open, audio_active) {
-        (true, true) => {
-            if *prefer_audio {
-                tokio::select! {
-                    biased;
-                    maybe_audio = audio.next_activity() => {
-                        *prefer_audio = false;
-                        MediaItem::Audio(maybe_audio)
-                    }
-                    maybe_frame = frame_rx.recv() => {
-                        *prefer_audio = true;
-                        MediaItem::Video(maybe_frame)
-                    }
-                }
-            } else {
-                tokio::select! {
-                    biased;
-                    maybe_frame = frame_rx.recv() => {
-                        *prefer_audio = true;
-                        MediaItem::Video(maybe_frame)
-                    }
-                    maybe_audio = audio.next_activity() => {
-                        *prefer_audio = false;
-                        MediaItem::Audio(maybe_audio)
-                    }
+impl<'a> SessionVideo<'a> {
+    fn new(frames: &'a mut mpsc::Receiver<EncodedVideoFrame>) -> Self {
+        Self { frames, pending_write: None, open: true, prefer_audio: false }
+    }
+
+    fn start_write(&mut self, session: &impl SessionTransport, frame: EncodedVideoFrame) {
+        debug_assert!(self.pending_write.is_none());
+        self.pending_write = Some(Box::pin(session.push_video_frame(frame)));
+    }
+
+    async fn next_activity(&mut self) -> VideoActivity {
+        if let Some(write) = &mut self.pending_write {
+            let result = write.await;
+            self.pending_write = None;
+            VideoActivity::Written(result)
+        } else {
+            match self.frames.recv().await {
+                Some(frame) => VideoActivity::Frame(frame),
+                None => {
+                    self.open = false;
+                    VideoActivity::Closed
                 }
             }
         }
-        (true, false) => MediaItem::Video(frame_rx.recv().await),
-        (false, true) => MediaItem::Audio(audio.next_activity().await),
-        (false, false) => std::future::pending().await,
     }
 }
 
+enum VideoActivity {
+    Frame(EncodedVideoFrame),
+    Written(Result<()>),
+    Closed,
+}
+
+enum MediaItem {
+    Video(VideoActivity),
+    Audio(Option<EncodedAudioFrame>),
+}
+
+async fn next_media_item(video: &mut SessionVideo<'_>, audio: &mut SessionAudio) -> MediaItem {
+    let item = if video.prefer_audio {
+        tokio::select! {
+            biased;
+            frame = audio.next_activity(), if audio.has_activity() => MediaItem::Audio(frame),
+            activity = video.next_activity(), if video.open => MediaItem::Video(activity),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            activity = video.next_activity(), if video.open => MediaItem::Video(activity),
+            frame = audio.next_activity(), if audio.has_activity() => MediaItem::Audio(frame),
+        }
+    };
+    video.prefer_audio = matches!(item, MediaItem::Video(_));
+    item
+}
+
+fn handle_media_item(
+    session: &impl SessionTransport,
+    video: &mut SessionVideo<'_>,
+    audio: &mut SessionAudio,
+    item: MediaItem,
+) {
+    match item {
+        MediaItem::Video(VideoActivity::Frame(frame)) => video.start_write(session, frame),
+        MediaItem::Video(VideoActivity::Written(Err(err))) => {
+            if let Some(TransceiverError::VideoSendFailed(reason)) = err.downcast_ref() {
+                warn!("Failed to push H.264 frame: {reason}");
+            } else {
+                warn!("Failed to push H.264 frame");
+            }
+        }
+        MediaItem::Audio(Some(frame)) => audio.start_write(session, frame),
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn wait_for_confirmation<S, F>(
     busy: &mut BusySession<'_, S, F>,
     command_id: &str,
     approved_confirm_ids: &[String],
     cmd: &CommandBody,
     remaining_in_batch: &[ReadyUpdate],
-    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
-    video_open: &mut bool,
+    video: &mut SessionVideo<'_>,
 ) -> ConfirmDecision
 where
     S: SessionTransport,
@@ -3056,7 +3092,6 @@ where
 {
     let config = busy.config;
     let mut challenge = None;
-    let mut prefer_audio = false;
     let mut approved = false;
     busy.drain().await;
     loop {
@@ -3123,17 +3158,8 @@ where
                 other => busy.line(other).await,
             },
             event = config.next_event(busy.session) => busy.receive(event).await,
-            media = next_media_item(frame_rx, *video_open, busy.audio, &mut prefer_audio), if *video_open || busy.audio.has_activity() => {
-                match media {
-                    MediaItem::Video(Some(frame)) => {
-                        if let Err(err) = busy.session.push_video_frame(frame).await {
-                            warn!("Failed to push H.264 frame: {err}");
-                        }
-                    }
-                    MediaItem::Video(None) => *video_open = false,
-                    MediaItem::Audio(Some(frame)) => busy.audio.start_write(busy.session, frame),
-                    MediaItem::Audio(None) => {}
-                }
+            media = next_media_item(video, busy.audio), if video.open || busy.audio.has_activity() => {
+                handle_media_item(busy.session, video, busy.audio, media);
             }
         }
     }
@@ -3237,11 +3263,11 @@ where
     drain_teardown_diagnostics(session, &config.redactor, pending_events).or(capture_error)
 }
 
-async fn emit_startup_timing<S: SessionTransport>(session: &S, config: &mut EventLoopConfig) {
-    if let Some(startup_timing) = config.startup_timing.take() {
-        log_startup_timing(&startup_timing);
+async fn emit_startup_timing<S: SessionTransport>(session: &S, config: &EventLoopConfig) {
+    if let Some(startup_timing) = &config.startup_timing {
+        log_startup_timing(startup_timing);
         if config.send_telemetry_reports
-            && let Some(record) = startup_timing_record(&startup_timing)
+            && let Some(record) = startup_timing_record(startup_timing)
         {
             send_telemetry_report(session, vec![record]).await;
         }
@@ -3282,40 +3308,65 @@ where
     .await
 }
 
+#[derive(Default)]
+struct StartupInput {
+    closed: bool,
+    pending_clears: usize,
+    clear: Option<Pin<Box<dyn Future<Output = Result<()>> + Send>>>,
+}
+
+impl StartupInput {
+    async fn next(&mut self, stdin: &mut mpsc::Receiver<StdinLine>, deferred: &mut VecDeque<StdinLine>) -> bool {
+        tokio::select! {
+            biased;
+            result = async { self.clear.as_mut().expect("guarded").await }, if self.clear.is_some() => {
+                if let Err(err) = result {
+                    warn!("Failed to send audio_clear during startup: {err}");
+                }
+                self.clear = None;
+                self.pending_clears -= 1;
+            }
+            line = stdin.recv(), if !self.closed => match line {
+                None => self.closed = true,
+                Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => return false,
+                Some(line) if line.text.trim() == "/audio-clear" => self.pending_clears += 1,
+                Some(line) if deferred.len() < MAX_PENDING_STDIN => deferred.push_back(line),
+                Some(_) => warn!("Dropping deferred stdin line during session startup"),
+            },
+            else => std::future::pending().await,
+        }
+        true
+    }
+
+    fn update(&mut self, session: &impl SessionTransport, audio: &SessionAudio) {
+        audio.notify_clear(session.audio_clear_epoch());
+        if self.pending_clears > 0 && self.clear.is_none() {
+            self.clear = Some(Box::pin(session.clear_audio()));
+        }
+    }
+}
+
 async fn drive_startup_step(
     session: &impl SessionTransport,
     audio: &mut SessionAudio,
     stdin_rx: &mut mpsc::Receiver<StdinLine>,
-    pending_stdin: &mut VecDeque<StdinLine>,
-    step: impl Future<Output = Result<bool>>,
+    deferred: &mut VecDeque<StdinLine>,
+    input: &mut StartupInput,
+    step: impl Future<Output = Result<()>>,
 ) -> Result<bool> {
-    let clear = session.clear_audio();
-    tokio::pin!(step, clear);
-    let mut pending_clears = 0usize;
+    tokio::pin!(step);
     let mut step_done = false;
-    let mut stdin_open = true;
-    while !step_done || pending_clears > 0 {
+    while !step_done || input.pending_clears > 0 {
         tokio::select! {
             biased;
-            result = &mut clear, if pending_clears > 0 => {
-                if let Err(err) = result {
-                    warn!("Failed to send audio_clear during startup: {err}");
-                }
-                audio.notify_clear(session.audio_clear_epoch());
-                pending_clears -= 1;
-                clear.set(session.clear_audio());
-            }
-            line = stdin_rx.recv(), if stdin_open => match line {
-                None => stdin_open = false,
-                Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => return Ok(false),
-                Some(line) if line.text.trim() == "/audio-clear" => pending_clears += 1,
-                Some(line) if pending_stdin.len() < MAX_PENDING_STDIN => pending_stdin.push_back(line),
-                Some(_) => warn!("Dropping deferred stdin line during session startup"),
-            },
-            result = &mut step, if !step_done => {
-                if !result? {
+            proceed = input.next(stdin_rx, deferred) => {
+                if !proceed {
                     return Ok(false);
                 }
+                input.update(session, audio);
+            }
+            result = &mut step, if !step_done => {
+                result?;
                 step_done = true;
             }
             frame = audio.next_activity(), if audio.has_activity() => {
@@ -3339,7 +3390,7 @@ async fn run_managed_session_with_audio<S, E, F>(
     stdin_handle: Option<StdinHandle>,
     frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
     stdin_rx: &mut mpsc::Receiver<StdinLine>,
-    mut config: EventLoopConfig,
+    config: EventLoopConfig,
     shutdown: F,
 ) -> Result<()>
 where
@@ -3361,40 +3412,12 @@ where
     tokio::pin!(shutdown);
     let mut transport_closed = session.closed_watcher();
     let mut pending_events = PendingEvents::new();
-    let mut pending_stdin: VecDeque<StdinLine> = VecDeque::new();
+    let mut pending_stdin = VecDeque::new();
+    let mut stdin_open = true;
     let mut batch_seq_tracker = BatchSeqTracker::default();
     let mut stream_tracker = CommandStreamTracker::default();
     let mut next_command_seq: u64 = 0;
-    let mut stdin_open = true;
-    let mut video_open = true;
-    let mut prefer_audio = false;
-    let mut started = {
-        let startup = async {
-            if capture.is_none() && initial_prompt.is_none() {
-                emit_startup_timing(session, &mut config).await;
-                return Ok(true);
-            }
-            let prepare = async {
-                if capture.is_some() {
-                    let Some(frame) = frame_rx.recv().await else { return Ok(false) };
-                    session
-                        .push_video_frame(frame)
-                        .await
-                        .map_err(|_| anyhow!("failed to send the first video frame"))?;
-                }
-                emit_startup_timing(session, &mut config).await;
-                Ok(true)
-            };
-            drive_startup_step(session, &mut audio, stdin_rx, &mut pending_stdin, prepare).await
-        };
-        tokio::select! {
-            biased;
-            _ = &mut shutdown => Ok(false),
-            _ = wait_for_closed(&mut transport_closed) => Ok(false),
-            result = startup => result,
-        }
-    };
-
+    let mut video = SessionVideo::new(frame_rx);
     let mut busy = BusySession {
         session,
         config: &config,
@@ -3411,32 +3434,87 @@ where
         exit: None,
         safety_blocked: false,
     };
-    if matches!(started, Ok(true))
-        && let Some(prompt) = initial_prompt
-    {
+    let mut input = StartupInput::default();
+    let mut started = async {
         if capture.is_some() {
-            busy.drain().await;
-            if std::mem::take(&mut busy.safety_blocked) {
-                busy.pending.suppress_queued_commands();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut busy.shutdown => return Ok(false),
+                    _ = wait_for_closed(busy.closed) => return Ok(false),
+                    proceed = input.next(busy.stdin, busy.deferred) => {
+                        if !proceed {
+                            return Ok(false);
+                        }
+                        input.update(busy.session, busy.audio);
+                    }
+                    event = config.next_event(busy.session) => {
+                        busy.receive(event).await;
+                        if busy.exit.is_some() {
+                            return Ok(false);
+                        }
+                    }
+                    media = next_media_item(&mut video, busy.audio) => {
+                        match media {
+                            MediaItem::Video(VideoActivity::Written(result)) => {
+                                result.map_err(|_| anyhow!("failed to send the first video frame"))?;
+                                break;
+                            }
+                            MediaItem::Video(VideoActivity::Closed) => return Ok(false),
+                            other => handle_media_item(busy.session, &mut video, busy.audio, other),
+                        }
+                    }
+                }
             }
         }
-        if busy.exit.is_none() {
-            let submit = async {
-                if config.observe.is_none() {
-                    println!("> {}", config.redactor.redact(&prompt));
-                }
-                busy.session.send_text(prompt).await?;
-                config.emit(SessionEvent::Log("Prompt sent".into()));
-                Ok(true)
-            };
-            started = tokio::select! {
-                biased;
-                _ = &mut busy.shutdown => Ok(false),
-                _ = wait_for_closed(busy.closed) => Ok(false),
-                result = drive_startup_step(busy.session, busy.audio, busy.stdin, busy.deferred, submit) => result,
-            };
+        let prepare = async {
+            emit_startup_timing(busy.session, &config).await;
+            Ok(())
+        };
+        let startup = async {
+            if capture.is_none() && initial_prompt.is_none() {
+                prepare.await?;
+                return Ok(true);
+            }
+            drive_startup_step(busy.session, busy.audio, busy.stdin, busy.deferred, &mut input, prepare).await
+        };
+        tokio::select! {
+            biased;
+            _ = &mut busy.shutdown => Ok(false),
+            _ = wait_for_closed(busy.closed) => Ok(false),
+            result = startup => result,
         }
     }
+    .await;
+    if matches!(started, Ok(true)) && capture.is_some() {
+        if initial_prompt.is_some() {
+            busy.drain().await;
+        }
+        if std::mem::take(&mut busy.safety_blocked) {
+            busy.pending.suppress_queued_commands();
+        }
+    }
+    if matches!(started, Ok(true))
+        && busy.exit.is_none()
+        && let Some(prompt) = initial_prompt
+    {
+        let submit = async {
+            if config.observe.is_none() {
+                println!("> {}", config.redactor.redact(&prompt));
+            }
+            busy.session.send_text(prompt).await?;
+            config.emit(SessionEvent::Log("Prompt sent".into()));
+            Ok(())
+        };
+        started = tokio::select! {
+            biased;
+            _ = &mut busy.shutdown => Ok(false),
+            _ = wait_for_closed(busy.closed) => Ok(false),
+            result = drive_startup_step(busy.session, busy.audio, busy.stdin, busy.deferred, &mut input, submit) => result,
+        };
+    }
+    *busy.stdin_open &= !input.closed;
+    drop(input);
     if matches!(started, Ok(true)) && busy.exit.is_none() {
         config.emit(SessionEvent::Connected);
     }
@@ -3510,19 +3588,8 @@ where
                         other => QueuedEvent::Other(other),
                     }
                 }
-                media = next_media_item(frame_rx, video_open, busy.audio, &mut prefer_audio), if video_open || busy.audio.has_activity() => {
-                    match media {
-                        MediaItem::Video(Some(frame)) => {
-                            if let Err(err) = busy.session.push_video_frame(frame).await {
-                                warn!("Failed to push H.264 frame: {err}");
-                            }
-                        }
-                        MediaItem::Video(None) => {
-                            video_open = false;
-                        }
-                        MediaItem::Audio(Some(frame)) => busy.audio.start_write(busy.session, frame),
-                        MediaItem::Audio(None) => {}
-                    }
+                media = next_media_item(&mut video, busy.audio), if video.open || busy.audio.has_activity() => {
+                    handle_media_item(busy.session, &mut video, busy.audio, media);
                     continue;
                 }
             }
@@ -3611,8 +3678,7 @@ where
                                 &approved_confirm_ids,
                                 cmd,
                                 &batch.updates[idx + 1..],
-                                frame_rx,
-                                &mut video_open,
+                                &mut video,
                             )
                             .await
                         };
@@ -3707,13 +3773,24 @@ where
                         busy.exit = Some(SessionExit::Terminal(batch));
                     }
                 }
-                if matches!(busy.exit, None | Some(SessionExit::Terminal(_))) {
-                    if !results.is_empty() {
-                        send_command_results_fitted(busy.session, batch_seq, results).await;
+                let should_exit = busy.exit.is_some() || terminal_executed;
+                let interrupted =
+                    matches!(busy.exit, Some(SessionExit::Local | SessionExit::Closed | SessionExit::Fatal(_)));
+                if should_exit {
+                    video.pending_write = None;
+                }
+                if !results.is_empty() {
+                    let send = send_command_results_fitted(busy.session, batch_seq, results);
+                    if interrupted {
+                        if tokio::time::timeout(EXIT_REPORT_TIMEOUT, send).await.is_err() {
+                            warn!("Timed out sending completed command results during shutdown");
+                        }
+                    } else {
+                        send.await;
                     }
-                    if config.send_telemetry_reports && !timing_records.is_empty() {
-                        send_telemetry_report(busy.session, timing_records).await;
-                    }
+                }
+                if config.send_telemetry_reports && !timing_records.is_empty() && !interrupted {
+                    send_telemetry_report(busy.session, timing_records).await;
                 }
                 if terminal_executed {
                     break;
@@ -3748,6 +3825,7 @@ where
     if matches!(busy.exit, Some(SessionExit::Local)) {
         busy.drain().await;
     }
+    drop(video);
     let exit_result = match busy.exit {
         Some(SessionExit::Terminal(batch)) => {
             acknowledge_terminal_batch(session, executor, &mut stream_tracker, &mut next_command_seq, &config, batch)
@@ -4009,7 +4087,7 @@ mod tests {
         audio_clear_tx: watch::Sender<u64>,
         sent_results: Mutex<Vec<(Option<u64>, Vec<CommandExecutionResult>)>>,
         sent_nacks: Mutex<Vec<(Option<u64>, String)>>,
-        sent_events: Mutex<Vec<ClientEvent>>,
+        sent_events: Arc<Mutex<Vec<ClientEvent>>>,
         sent_texts: Mutex<Vec<String>>,
         sent_audio: Arc<Mutex<Vec<EncodedAudioFrame>>>,
         disconnect_diagnostics: Mutex<VecDeque<ServerEvent>>,
@@ -4018,10 +4096,11 @@ mod tests {
         audio_count_tx: watch::Sender<usize>,
         audio_send_entered_tx: Mutex<Option<oneshot::Sender<()>>>,
         audio_send_release_rx: Mutex<Option<oneshot::Receiver<()>>>,
-        event_send_release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+        event_send_release_rx: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
         writes: Mutex<Vec<&'static str>>,
         fail_first_frame: bool,
-        stall_first_frame: bool,
+        video_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+        sent_video: watch::Sender<Vec<u8>>,
         fail_send_text: AtomicBool,
         close_calls: AtomicUsize,
     }
@@ -4040,7 +4119,7 @@ mod tests {
                     audio_clear_tx,
                     sent_results: Mutex::new(Vec::new()),
                     sent_nacks: Mutex::new(Vec::new()),
-                    sent_events: Mutex::new(Vec::new()),
+                    sent_events: Arc::default(),
                     sent_texts: Mutex::new(Vec::new()),
                     sent_audio: Arc::default(),
                     disconnect_diagnostics: Mutex::new(VecDeque::new()),
@@ -4049,15 +4128,43 @@ mod tests {
                     audio_count_tx,
                     audio_send_entered_tx: Mutex::new(None),
                     audio_send_release_rx: Mutex::new(None),
-                    event_send_release_rx: Mutex::new(None),
+                    event_send_release_rx: Arc::default(),
                     writes: Mutex::new(Vec::new()),
                     fail_first_frame: false,
-                    stall_first_frame: false,
+                    video_gate: Mutex::default(),
+                    sent_video: watch::Sender::new(Vec::new()),
                     fail_send_text: AtomicBool::new(false),
                     close_calls: AtomicUsize::new(0),
                 },
                 closed_tx,
             )
+        }
+
+        fn record_event(&self, ev: ClientEvent) -> impl Future<Output = Result<()>> + use<> {
+            let sent = self.sent_events.clone();
+            let count = self.events_count_tx.clone();
+            let gate = self.event_send_release_rx.clone();
+            async move {
+                let _ = ev.to_wire_bytes()?;
+                let len = {
+                    let mut guard = sent.lock().unwrap();
+                    guard.push(ev);
+                    guard.len()
+                };
+                count.send_replace(len);
+                let release = gate.lock().unwrap().take();
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                Ok(())
+            }
+        }
+
+        fn stall_video(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (entered, started) = oneshot::channel();
+            let (release, gate) = oneshot::channel();
+            *self.video_gate.lock().unwrap() = Some((entered, gate));
+            (started, release)
         }
 
         fn results_watcher(&self) -> watch::Receiver<usize> {
@@ -4115,15 +4222,22 @@ mod tests {
             self.closed_rx.clone()
         }
 
-        async fn push_video_frame(&self, _frame: EncodedVideoFrame) -> Result<()> {
+        fn push_video_frame(&self, frame: EncodedVideoFrame) -> impl Future<Output = Result<()>> + Send + 'static {
             self.writes.lock().unwrap().push("video");
-            if self.stall_first_frame {
-                return std::future::pending().await;
+            let gate = self.video_gate.lock().unwrap().take();
+            let fail = self.fail_first_frame;
+            let sent = self.sent_video.clone();
+            async move {
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.await;
+                }
+                if fail {
+                    bail!("simulated video failure");
+                }
+                sent.send_modify(|ids| ids.push(*frame.annex_b.last().unwrap()));
+                Ok(())
             }
-            if self.fail_first_frame {
-                bail!("simulated video failure");
-            }
-            Ok(())
         }
 
         fn push_audio_frame(&self, frame: EncodedAudioFrame) -> impl Future<Output = Result<()>> + Send + 'static {
@@ -4145,9 +4259,13 @@ mod tests {
             }
         }
 
-        async fn clear_audio(&self) -> Result<()> {
-            self.audio_clear_tx.send_modify(|epoch| *epoch = epoch.saturating_add(1));
-            self.send_event(&ClientEvent::AudioClear {}).await
+        fn clear_audio(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+            let epoch = self.audio_clear_tx.clone();
+            let send = self.record_event(ClientEvent::AudioClear {});
+            async move {
+                epoch.send_modify(|v| *v = v.saturating_add(1));
+                send.await
+            }
         }
 
         fn audio_clear_epoch(&self) -> u64 {
@@ -4164,18 +4282,7 @@ mod tests {
         }
 
         async fn send_event(&self, ev: &ClientEvent) -> Result<()> {
-            let _ = ev.to_wire_bytes()?;
-            let len = {
-                let mut guard = self.sent_events.lock().unwrap();
-                guard.push(ev.clone());
-                guard.len()
-            };
-            self.events_count_tx.send_replace(len);
-            let gate = self.event_send_release_rx.lock().unwrap().take();
-            if let Some(release) = gate {
-                let _ = release.await;
-            }
-            Ok(())
+            self.record_event(ev.clone()).await
         }
 
         async fn send_command_results(
@@ -4390,6 +4497,22 @@ mod tests {
         }
     }
 
+    fn gray_keyframe() -> EncodedVideoFrame {
+        EncodedVideoFrame {
+            annex_b: vec![
+                0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0b, 0x8c, 0x68, 0x42, 0x48, 0x07, 0x84, 0x42, 0x35, 0x00,
+                0x00, 0x00, 0x01, 0x68, 0xce, 0x3c, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0xb8, 0x00, 0x04, 0x09, 0xe4,
+                0xe4, 0xe4, 0xe4, 0xeb, 0xae, 0xba, 0xeb, 0xae, 0xba, 0xea, 0x4a, 0xeb, 0xaf,
+            ]
+            .into(),
+            width: 64,
+            height: 64,
+            is_keyframe: true,
+            captured_at: Instant::now(),
+            duration: Duration::from_millis(250),
+        }
+    }
+
     struct ProbeCapture {
         finished: Arc<AtomicBool>,
         stopped: bool,
@@ -4407,14 +4530,7 @@ mod tests {
             if self.fail {
                 return Err(PlatformError::Capture("portal closed".into()));
             }
-            Ok(EncodedVideoFrame {
-                annex_b: vec![0, 0, 0, 1, 0x67].into(),
-                width: 64,
-                height: 64,
-                is_keyframe: true,
-                captured_at: Instant::now(),
-                duration: Duration::from_millis(250),
-            })
+            Ok(gray_keyframe())
         }
 
         fn stop(&mut self) {
@@ -6191,12 +6307,230 @@ mod tests {
         }
     }
 
+    fn numbered_frame(id: u8) -> EncodedVideoFrame {
+        EncodedVideoFrame {
+            annex_b: vec![0, 0, 0, 1, 0x65, id].into(),
+            width: 64,
+            height: 64,
+            is_keyframe: true,
+            captured_at: Instant::now(),
+            duration: Duration::from_millis(33),
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_video_write_yields_to_controls_at_startup_in_session_and_during_confirmation() {
+        for stage in ["startup", "session", "confirmation"] {
+            for trigger in ["shutdown", "/quit", "disconnect", "closed", "stop", "hangup", "safety", "cancel"] {
+                let confirming = stage == "confirmation";
+                let cancelling = matches!(trigger, "safety" | "cancel");
+                if cancelling && !confirming {
+                    continue;
+                }
+                let (events, rx) = mpsc::channel(4);
+                let (mut session, closed) = FakeSession::new(rx);
+                let (entered, release) = session.stall_video();
+                let mut results = session.results_watcher();
+                let stall_clear = stage == "startup" && trigger == "hangup";
+                let (clear_release, clear_gate) = oneshot::channel();
+                let mut clearing = session.events_watcher();
+                if stall_clear {
+                    *session.event_send_release_rx.lock().unwrap() = Some(clear_gate);
+                }
+                let runner = FakeRunner::default();
+                let (stdin, mut lines) = mpsc::channel(2);
+                let (prompts, mut challenges) = mpsc::unbounded_channel();
+                let config =
+                    EventLoopConfig { interactive_stdin: true, confirm_observer: Some(prompts), ..Default::default() };
+                let (frames, mut frame_rx) = mpsc::channel(1);
+                let (capture, finished) = if stage == "startup" {
+                    let (capture, finished) = spawn_slow_capture_probe(frames.clone()).await;
+                    (Some(capture), Some(finished))
+                } else {
+                    (None, None)
+                };
+                let controls = async {
+                    let mut answer = None;
+                    if confirming {
+                        events
+                            .send(ServerEvent::ComputerCommands {
+                                batch_seq: Some(1),
+                                updates: vec![
+                                    ready_update("done", parse_dsl_line("inspect").unwrap()),
+                                    ready_update("confirm", parse_dsl_line("confirm Proceed?").unwrap()),
+                                    ready_update("guarded", parse_dsl_line("click").unwrap()),
+                                ],
+                            })
+                            .await
+                            .unwrap();
+                        answer = Some(StdinLine::now(format!("y {}", challenges.recv().await.unwrap())));
+                    }
+                    if stage != "startup" {
+                        frames.send(numbered_frame(1)).await.unwrap();
+                    }
+                    entered.await.unwrap();
+                    frames.try_send(numbered_frame(2)).unwrap();
+                    if stall_clear {
+                        stdin.send(StdinLine::now("/audio-clear")).await.unwrap();
+                        clearing.changed().await.unwrap();
+                    }
+                    match trigger {
+                        "shutdown" => return,
+                        "/quit" => stdin.send(StdinLine::now("/quit")).await.unwrap(),
+                        "disconnect" => closed.send(true).unwrap(),
+                        "closed" => events
+                            .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                            .await
+                            .unwrap(),
+                        "stop" | "hangup" => events
+                            .send(ServerEvent::ComputerCommands {
+                                batch_seq: Some(2),
+                                updates: vec![ready_update(trigger, parse_dsl_line(trigger).unwrap())],
+                            })
+                            .await
+                            .unwrap(),
+                        "safety" => events
+                            .send(ServerEvent::ComputerSafetyFinished {
+                                check_id: None,
+                                outcome: SafetyOutcome::Blocked,
+                                explanation: None,
+                            })
+                            .await
+                            .unwrap(),
+                        "cancel" => events
+                            .send(ServerEvent::ComputerCommands {
+                                batch_seq: Some(2),
+                                updates: vec![stream_update(CommandUpdateOp::Cancelled, "confirm")],
+                            })
+                            .await
+                            .unwrap(),
+                        _ => unreachable!(),
+                    }
+                    if let Some(answer) = answer {
+                        stdin.send(answer).await.unwrap();
+                    }
+                    if cancelling {
+                        results.changed().await.unwrap();
+                        stdin.send(StdinLine::now("/quit")).await.unwrap();
+                    }
+                    std::future::pending::<()>().await;
+                };
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    run_managed_session(
+                        &mut session,
+                        &runner,
+                        &OverlayState::new(),
+                        (stage == "startup").then(|| "initial".into()),
+                        capture,
+                        None,
+                        &mut frame_rx,
+                        &mut lines,
+                        config,
+                        controls,
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("stalled in {stage} on {trigger}"))
+                .unwrap();
+                assert!(release.is_closed());
+                if stall_clear {
+                    assert!(clear_release.is_closed());
+                }
+                assert_eq!(frame_rx.len(), 1);
+                assert_eq!(*session.writes.lock().unwrap(), ["video"]);
+                assert_eq!(session.close_calls.load(Ordering::Acquire), 1);
+                assert!(runner.release_calls.load(Ordering::Acquire) > 0);
+                assert!(finished.is_none_or(|flag| flag.load(Ordering::Acquire)));
+                let sent = session.sent_results.lock().unwrap();
+                let mut expected = Vec::new();
+                if confirming {
+                    expected.push((Some(1), "done", true));
+                }
+                if cancelling {
+                    expected.push((Some(1), "confirm", false));
+                    assert!(sent[0].1[1].error.as_deref().unwrap().contains("cancelled"));
+                }
+                if trigger == "safety" {
+                    expected.push((Some(1), "guarded", false));
+                }
+                if matches!(trigger, "stop" | "hangup") {
+                    expected.push((Some(2), trigger, true));
+                }
+                let actual: Vec<_> = sent
+                    .iter()
+                    .flat_map(|(seq, batch)| batch.iter().map(|r| (*seq, r.command_id.as_str(), r.ok)))
+                    .collect();
+                assert_eq!(actual, expected, "{stage} {trigger}");
+                assert!(!runner.executed.lock().unwrap().contains(&CommandKind::Click));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn video_write_survives_confirmation_and_command_without_reading_ahead() {
+        let (events, rx) = mpsc::channel(1);
+        let (mut session, _closed) = FakeSession::new(rx);
+        let (entered, release) = session.stall_video();
+        let mut results = session.results_watcher();
+        let mut sent = session.sent_video.subscribe();
+        let (frames, mut frame_rx) = mpsc::channel(1);
+        let (stdin, mut lines) = mpsc::channel(1);
+        let (prompts, mut challenges) = mpsc::unbounded_channel();
+        let config = EventLoopConfig { interactive_stdin: true, confirm_observer: Some(prompts), ..Default::default() };
+        let runner = FakeRunner::default();
+        let controls = async {
+            frames.send(numbered_frame(1)).await.unwrap();
+            entered.await.unwrap();
+            frames.send(numbered_frame(2)).await.unwrap();
+            events
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("confirm", parse_dsl_line("confirm Proceed?").unwrap()),
+                        ready_update("guarded", parse_dsl_line("inspect").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+            let challenge = challenges.recv().await.unwrap();
+            stdin.send(StdinLine::now(format!("y {challenge}"))).await.unwrap();
+            results.changed().await.unwrap();
+            assert_eq!(frames.capacity(), 0);
+            assert!(sent.borrow().is_empty());
+            release.send(()).unwrap();
+            frames.send(numbered_frame(3)).await.unwrap();
+            sent.wait_for(|ids| ids.len() == 3).await.unwrap();
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &OverlayState::new(),
+                None,
+                None,
+                &mut frame_rx,
+                &mut lines,
+                config,
+                controls,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(*sent.borrow(), [1, 2, 3]);
+        assert_eq!(*session.writes.lock().unwrap(), ["video"; 3]);
+        assert_eq!(*runner.executed.lock().unwrap(), [CommandKind::Inspect]);
+        assert_eq!(session.close_calls.load(Ordering::Acquire), 1);
+    }
+
     #[tokio::test]
     async fn video_startup_keeps_audio_and_clear_live_with_a_full_prompt_queue() {
         for (stall_write, stall_clear) in [(false, false), (true, false), (true, true)] {
             let (_events, rx) = mpsc::channel(1);
             let (mut session, _closed) = FakeSession::new(rx);
-            session.stall_first_frame = stall_write;
+            let _stall = stall_write.then(|| session.stall_video());
             let (_release, gate) = oneshot::channel();
             if stall_clear {
                 *session.event_send_release_rx.lock().unwrap() = Some(gate);
@@ -6349,7 +6683,7 @@ mod tests {
             } else {
                 result.unwrap();
             }
-            assert_eq!(*session.writes.lock().unwrap(), ["video"]);
+            assert_eq!(session.writes.lock().unwrap().len(), usize::from(fail_write));
             assert!(finished.load(Ordering::Acquire));
             assert_eq!(mic_stops.load(Ordering::Acquire), 1);
             assert_eq!(session.close_calls.load(Ordering::Acquire), 1);
@@ -6422,18 +6756,28 @@ mod tests {
             let executor = dry_run_executor(Arc::clone(&overlay));
             let (frame_tx, mut frame_rx) = mpsc::channel(4);
             let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-            let (capture, capture_exited) = spawn_slow_capture_probe(frame_tx).await;
-
-            peer.act(vec![PeerAction::commands(
-                1,
-                vec![
-                    ready_update("c1", parse_dsl_line("move 10,20").unwrap()),
-                    ready_update("c2", CommandBody::empty(terminal.clone())),
-                    ready_update("c3", parse_dsl_line("click").unwrap()),
-                ],
-            )])
-            .await
-            .unwrap();
+            let (capture, capture_exited) = spawn_slow_capture_probe(frame_tx.clone()).await;
+            let controls = async {
+                for count in 1..=2 {
+                    let seen = peer.wait_until(WAIT, |o| o.video.iter().any(|v| v.frames >= count)).await.unwrap();
+                    assert_eq!(seen.video[0].error_count, 0);
+                    assert_eq!(seen.video[0].dimensions, Some((64, 64)));
+                    if count == 1 {
+                        frame_tx.send(gray_keyframe()).await.unwrap();
+                    }
+                }
+                peer.act(vec![PeerAction::commands(
+                    1,
+                    vec![
+                        ready_update("c1", parse_dsl_line("move 10,20").unwrap()),
+                        ready_update("c2", CommandBody::empty(terminal.clone())),
+                        ready_update("c3", parse_dsl_line("click").unwrap()),
+                    ],
+                )])
+                .await
+                .unwrap();
+                std::future::pending::<()>().await;
+            };
 
             let cfg = EventLoopConfig {
                 dry_run: true,
@@ -6453,7 +6797,7 @@ mod tests {
                     &mut frame_rx,
                     &mut stdin_rx,
                     cfg,
-                    std::future::pending(),
+                    controls,
                 ),
             )
             .await
@@ -7926,7 +8270,7 @@ mod tests {
             let mut batch_seq_tracker = BatchSeqTracker::default();
             let mut stream_tracker = CommandStreamTracker::default();
             let mut pending_events = PendingEvents::new();
-            let mut video_open = true;
+            let mut video = SessionVideo::new(&mut frame_rx);
             let mut stdin_open = false;
             let shutdown = std::future::pending::<()>();
             tokio::pin!(shutdown);
@@ -7961,8 +8305,7 @@ mod tests {
                 &[String::from("cf1")],
                 &cmd,
                 &[],
-                &mut frame_rx,
-                &mut video_open,
+                &mut video,
             )
             .await;
 

@@ -296,16 +296,20 @@ impl SkydiveSession {
         self.peer.send_event(&ClientEvent::input_nack(reason)).await
     }
 
-    pub async fn clear_audio(&self) -> Result<(), TransceiverError> {
-        self.peer.send_event(&ClientEvent::AudioClear {}).await
+    pub fn clear_audio(&self) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<> {
+        self.peer.send_event(&ClientEvent::AudioClear {})
     }
 
     pub async fn send_event(&self, event: &ClientEvent) -> Result<(), TransceiverError> {
         self.peer.send_event(event).await
     }
 
-    pub async fn push_video_frame(&self, annex_b: Bytes, duration: Duration) -> Result<(), TransceiverError> {
-        self.peer.write_h264_frame(annex_b, duration).await
+    pub fn push_video_frame(
+        &self,
+        annex_b: Bytes,
+        duration: Duration,
+    ) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<> {
+        self.peer.write_h264_frame(annex_b, duration)
     }
 
     pub fn push_audio_frame(

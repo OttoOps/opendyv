@@ -28,6 +28,8 @@ pub enum TransceiverError {
     DataChannelClosed,
     #[error("WebRTC connection failed: {0}")]
     ConnectionFailed(String),
+    #[error("failed to send outbound video frame: {0}")]
+    VideoSendFailed(&'static str),
     #[error("failed to send outbound audio frame: {0}")]
     AudioSendFailed(&'static str),
     #[error("session.created ID ({received}) did not match WebRTC answer ({expected})")]

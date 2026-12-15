@@ -965,26 +965,49 @@ impl TransceiverPeer {
         self.disconnected.subscribe()
     }
 
-    pub async fn send_event(&self, event: &ClientEvent) -> Result<(), TransceiverError> {
-        let bytes = event.to_wire_bytes()?;
-        let text =
-            String::from_utf8(bytes).map_err(|e| TransceiverError::InvalidAnswer(format!("non-UTF-8 JSON: {e}")))?;
-        if matches!(event, ClientEvent::AudioClear {}) {
-            self.advance_audio_clear_epoch();
+    pub fn send_event<'a>(
+        &self,
+        event: &'a ClientEvent,
+    ) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<'a> {
+        let dc = Arc::clone(&self.dc);
+        let clear = matches!(event, ClientEvent::AudioClear {})
+            .then(|| (Arc::clone(&self.audio_clear_epoch), Arc::clone(&self.audio_clear_epoch_atomic)));
+        async move {
+            let bytes = event.to_wire_bytes()?;
+            let text = String::from_utf8(bytes)
+                .map_err(|e| TransceiverError::InvalidAnswer(format!("non-UTF-8 JSON: {e}")))?;
+            if let Some((epoch, atomic)) = clear {
+                bump_audio_clear_epoch(&epoch, &atomic);
+            }
+            dc.send_text(&text).await?;
+            Ok(())
         }
-        self.dc.send_text(&text).await?;
-        Ok(())
     }
 
     /// Pushes one H.264 Annex-B encoded desktop frame onto the `"screen"` WebRTC video track.
-    pub async fn write_h264_frame(&self, annex_b: Bytes, duration: Duration) -> Result<(), TransceiverError> {
+    pub fn write_h264_frame(
+        &self,
+        annex_b: Bytes,
+        duration: Duration,
+    ) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<> {
+        let track = Arc::clone(&self.video.track);
+        let ssrc = self.video.ssrc;
         let payload_type = self.video.payload_type.load(Ordering::Relaxed);
-        self.video
-            .track
-            .sample_writer(self.video.ssrc, payload_type)
-            .write_sample(&Sample { data: annex_b, duration, ..Sample::new(Instant::now()) })
-            .await?;
-        Ok(())
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let disconnected = Arc::clone(&self.disconnected);
+        async move {
+            track
+                .sample_writer(ssrc, payload_type)
+                .write_sample(&Sample { data: annex_b, duration, ..Sample::new(Instant::now()) })
+                .await
+                .map_err(|_| {
+                    if lifecycle.borrow().is_terminated() || *disconnected.borrow() {
+                        TransceiverError::VideoSendFailed("WebRTC transport closed")
+                    } else {
+                        TransceiverError::VideoSendFailed("WebRTC video track write failed")
+                    }
+                })
+        }
     }
 
     /// Pushes one Opus-encoded audio packet onto the outbound audio track.
@@ -3756,6 +3779,21 @@ a=rtpmap:112 opus/48000/2\r\n";
         assert_eq!(*watcher.borrow(), 2);
 
         peer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_h264_frame_error_after_close_omits_video_payload_bytes() {
+        let peer = TransceiverPeer::create(PeerConfig { loopback_only: true, ..PeerConfig::default() }).await.unwrap();
+        let canary = Bytes::from_static(b"\x00\x00\x00\x01\x65CANARY_VIDEO_PAYLOAD_98765");
+        let write = peer.write_h264_frame(canary, Duration::from_millis(33));
+        peer.close().await.unwrap();
+        drop(peer);
+
+        let err = write.await.unwrap_err();
+        assert!(matches!(err, TransceiverError::VideoSendFailed("WebRTC transport closed")));
+        for diagnostic in [err.to_string(), format!("{err:?}")] {
+            assert!(!diagnostic.contains("CANARY") && !diagnostic.contains("67, 65, 78"));
+        }
     }
 
     #[tokio::test]
