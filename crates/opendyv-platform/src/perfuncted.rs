@@ -313,7 +313,7 @@ impl Perfuncted {
                     }
                 }
                 if !wayland && pointer {
-                    self.verify_x11_output(display, cancellation).await?;
+                    self.verify_x11_output(display, uses_current_pointer, cancellation).await?;
                 }
                 match (held.as_mut().filter(|script| !script.held.is_empty()), invocation.args[0].as_str()) {
                     (Some(script), "key") => {
@@ -375,6 +375,7 @@ impl Perfuncted {
     async fn verify_x11_output(
         &self,
         selected: &DisplayInfo,
+        single_output: bool,
         cancellation: CommandCancellation<'_>,
     ) -> Result<(), PlatformError> {
         let Target::X11(display) = &self.target else {
@@ -392,7 +393,7 @@ impl Perfuncted {
         };
         let snapshot =
             snapshot.map_err(|err| input_error(format!("could not verify the selected X11 output: {err}")))?;
-        live_x11_output(&snapshot, selected)
+        live_x11_output(&snapshot, selected, single_output)
     }
 
     async fn move_relative(
@@ -412,7 +413,7 @@ impl Perfuncted {
         if !(left..=right).contains(&x) || !(top..=bottom).contains(&y) {
             return Err(input_error("relative pointer destination is outside the selected display"));
         }
-        self.verify_x11_output(display, cancellation).await?;
+        self.verify_x11_output(display, false, cancellation).await?;
         let mut call = Invocation::new(&["move"]);
         call.coordinates("--x", "--y", x, y);
         self.run(call, false, cancellation).await?;
@@ -524,10 +525,17 @@ fn scoped_output(reply: &[u8], selected: &DisplayInfo, backend: &str) -> Result<
     Ok(output)
 }
 
-fn live_x11_output(snapshot: &X11InputSnapshot, selected: &DisplayInfo) -> Result<(), PlatformError> {
+fn live_x11_output(
+    snapshot: &X11InputSnapshot,
+    selected: &DisplayInfo,
+    single_output: bool,
+) -> Result<(), PlatformError> {
     let layout = &snapshot.layout;
     if !layout.geometry_authoritative {
         return Err(input_error("the current X11 output layout is not authoritative for pointer input"));
+    }
+    if single_output && layout.displays.len() != 1 {
+        return Err(input_error("unscoped pointer input requires exactly one output"));
     }
     let mut matches = layout.displays.iter().filter(|live| live.id == selected.id && live.name == selected.name);
     let (Some(live), None) = (matches.next(), matches.next()) else {
@@ -1007,7 +1015,7 @@ mod tests {
                 "#!/bin/sh\nset -eu\ncd '{dir}'\ncase \"$1\" in\n\
                  version) echo 'pf 2.3.1'; exit 0 ;;\n\
                  cursor) read -r x y < pos; printf '{cursor}\\n' \"$x\" \"$y\"; exit 0 ;;\n\
-                 output) echo '{outputs}'; exit 0 ;;\n\
+                 output) cat outputs.json; exit 0 ;;\n\
                  esac\nprintf '%s\\n' \"$*\" >> input\n\
                  if [ \"$1\" = move ]; then echo \"$3 $5\" > pos; fi\n",
                 dir = dir.display(),
@@ -1018,6 +1026,7 @@ mod tests {
             let executable = dir.join("pf");
             std::fs::rename(&staged, &executable).unwrap();
             std::fs::write(dir.join("pos"), "810 10\n").unwrap();
+            std::fs::write(dir.join("outputs.json"), outputs.to_string()).unwrap();
             let layout = Arc::new(std::sync::Mutex::new(dual_head()));
             let live = Arc::clone(&layout);
             let backend = Perfuncted {
@@ -1027,8 +1036,8 @@ mod tests {
                 modern: OnceCell::new(),
                 selected_output: std::sync::OnceLock::new(),
                 script: Mutex::new(None),
-                x11_layout: Arc::new(move |display, output| {
-                    assert_eq!((display.as_str(), output), (":fake", 11));
+                x11_layout: Arc::new(move |display, _| {
+                    assert_eq!(display, ":fake");
                     Ok(live.lock().unwrap().clone())
                 }),
                 uinput: c"/nonexistent/opendyv-test-uinput",
@@ -1110,6 +1119,30 @@ mod tests {
             }
         }
         assert!(pf.input().is_empty(), "{:?}", pf.input());
+    }
+
+    #[tokio::test]
+    async fn x11_current_pointer_rejects_an_output_added_after_the_pf_probe() {
+        let pf = FakePf::new("added");
+        let selected = monitor(10, "DP-1", 0, 800, 600);
+        let probe = serde_json::json!([{"available": true, "backend": "x11", "name": "DP-1",
+            "geometry": {"x": 0, "y": 0, "w": 800, "h": 600}, "resolution_w": 800, "resolution_h": 600,
+            "scale": 1, "scale_numerator": 1, "scale_denominator": 1}]);
+        std::fs::write(pf.dir.join("outputs.json"), probe.to_string()).unwrap();
+        std::fs::write(pf.dir.join("pos"), "10 10\n").unwrap();
+        let crtc = Some((0, 0, 800, 600));
+        *pf.layout.lock().unwrap() = X11InputSnapshot { layout: layout(vec![selected.clone()]), crtc };
+        let scroll = r#"{"type":"scroll","dy":1}"#;
+        pf.run(&selected, scroll).await.unwrap();
+        assert_eq!(pf.input(), ["scroll down --clicks 1"]);
+        *pf.layout.lock().unwrap() = X11InputSnapshot { crtc, ..dual_head() };
+        for json in [scroll, r#"{"type":"click"}"#] {
+            let Err(err) = pf.run(&selected, json).await else {
+                panic!("{json} ran with a second output present");
+            };
+            assert!(err.to_string().contains("exactly one output"), "{json}: {err}");
+        }
+        assert_eq!(pf.input().len(), 1);
     }
 
     #[tokio::test]

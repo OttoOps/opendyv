@@ -1213,11 +1213,21 @@ mod linux {
         let root = conn.setup().roots.get(screen_num).ok_or(PlatformError::NoDisplay)?.root;
         let timestamps = query_randr_timestamps(&conn, root)?;
         let layout = list_x11_displays_on_connection(&conn, screen_num)?;
-        let crtc = if layout.displays.iter().any(|display| display.id == output) {
+        let crtc = if layout.displays.iter().any(|display| display.id == output)
+            && randr::get_output_info(&conn, output, timestamps.config_timestamp)
+                .map_err(|e| PlatformError::Capture(format!("X11 RandR GetOutputInfo send failed: {e}")))?
+                .reply()
+                .map_err(|e| PlatformError::Capture(format!("X11 RandR GetOutputInfo reply failed: {e}")))?
+                .connection
+                == randr::Connection::CONNECTED
+        {
             query_output_crtc_rect(&conn, output, timestamps.config_timestamp)?
         } else {
             None
         };
+        if query_randr_timestamps(&conn, root)? != timestamps {
+            return Err(PlatformError::Capture("X11 RandR configuration changed during the input check".into()));
+        }
         Ok(X11InputSnapshot { layout, crtc })
     }
 
