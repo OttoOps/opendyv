@@ -26,10 +26,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::expect::LogTail;
 use crate::supervisor::{Supervisor, check_interrupt, deadline, pause};
-use crate::{HEIGHT, WIDTH};
+use crate::{Context, HEIGHT, WIDTH};
 
-const SETTLE: Duration = Duration::from_millis(400);
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_BARRIER_STEP: AtomicU64 = AtomicU64::new(0);
+
+fn next_barrier_point() -> (f64, f64) {
+    let step = NEXT_BARRIER_STEP.fetch_add(1, Ordering::Relaxed);
+    let x = 11.0 + ((step * 7) % 60) as f64;
+    let y = 13.0 + ((step * 11) % 60) as f64;
+    (x, y)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeReady {
@@ -455,6 +462,35 @@ fn is_modifier_code(code: &str) -> bool {
             | "MetaLeft"
             | "MetaRight"
     )
+}
+
+fn assert_no_trailing_events_via_barrier(
+    supervisor: &mut Supervisor,
+    log: &mut LogTail,
+    timeout: Duration,
+    context: &str,
+    inject_barrier: &mut dyn FnMut(&mut Supervisor, f64, f64) -> Result<()>,
+) -> Result<()> {
+    let (barrier_x, barrier_y) = next_barrier_point();
+    inject_barrier(supervisor, barrier_x, barrier_y)?;
+    let until = deadline(timeout)?;
+    let what = format!("ordered barrier ({barrier_x}, {barrier_y}) for {context}");
+    let mut before_barrier = Vec::new();
+    loop {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("timed out after {timeout:?} waiting for {what} (observed {before_barrier:?})");
+        }
+        let rec = log.pop_next(supervisor, remaining, &what)?;
+        if matches!(
+            rec.event,
+            Event::Motion { x, y } | Event::Enter { x, y } if is_near(x, barrier_x) && is_near(y, barrier_y)
+        ) {
+            break;
+        }
+        before_barrier.push(rec);
+    }
+    assert_no_synthetic_input(&before_barrier, context)
 }
 
 fn collect_until(
@@ -1031,9 +1067,11 @@ pub fn verify_full_input_suite(
     expected_backend: InputBackendKind,
     timeout: Duration,
     say: &dyn Fn(&str),
+    inject_barrier: &mut dyn FnMut(&mut Supervisor, f64, f64) -> Result<()>,
 ) -> Result<()> {
     let label = format!("{expected_backend:?}");
-    log.drain(supervisor)?;
+    let pending = log.drain(supervisor)?;
+    assert_no_synthetic_input(&pending, &format!("events pending before {label} full suite"))?;
 
     let mut session = ProbeSession::start(supervisor, "input-full", false, None, &[], timeout)?;
     ensure!(
@@ -1294,9 +1332,13 @@ pub fn verify_full_input_suite(
     say(&format!("input ({label}): hotkey (shift+a, ctrl+c, cmd+z) verified"));
 
     session.shutdown_and_finish(supervisor)?;
-    pause(Duration::from_millis(120))?;
-    let trailing = log.drain(supervisor)?;
-    assert_no_synthetic_input(&trailing, &format!("trailing events after {label} full suite"))?;
+    assert_no_trailing_events_via_barrier(
+        supervisor,
+        log,
+        timeout,
+        &format!("trailing events after {label} full suite"),
+        inject_barrier,
+    )?;
     Ok(())
 }
 
@@ -1311,9 +1353,11 @@ pub fn verify_teardown_release(
     expected_backend: InputBackendKind,
     timeout: Duration,
     say: &dyn Fn(&str),
+    inject_barrier: &mut dyn FnMut(&mut Supervisor, f64, f64) -> Result<()>,
 ) -> Result<()> {
     let label = format!("{expected_backend:?}");
-    log.drain(supervisor)?;
+    let pending = log.drain(supervisor)?;
+    assert_no_synthetic_input(&pending, &format!("events pending before {label} teardown"))?;
 
     let mut session = ProbeSession::start(supervisor, "input-teardown", false, None, &[], timeout)?;
     ensure!(
@@ -1444,9 +1488,13 @@ pub fn verify_teardown_release(
         "KeyQ",
         "Drop releasing KeyQ, ShiftLeft, and Middle",
     )?;
-    pause(Duration::from_millis(120))?;
-    let trailing = log.drain(supervisor)?;
-    assert_no_synthetic_input(&trailing, &format!("trailing events after {label} teardown"))?;
+    assert_no_trailing_events_via_barrier(
+        supervisor,
+        log,
+        timeout,
+        &format!("trailing events after {label} teardown"),
+        inject_barrier,
+    )?;
 
     say(&format!(
         "teardown ({label}): release_all, cancellation, shutdown(), and Drop released all held keys and buttons"
@@ -1552,6 +1600,24 @@ fn run_app_dry_run_session(
         rt.block_on(peer.act(vec![PeerAction::commands(2, vec![stop_update])]))
             .context("cannot send Stop command to opendyv run --dry-run")?;
         supervisor.finish_expected_daemon(expected_exit, deadline(timeout)?)?;
+
+        // Wait within a bounded window for `MockPeer` to record the batch-2 `stop-dry-run` result
+        // as well, catching cases where `runner` fails to send the Stop result before exiting 0.
+        let stop_res = supervisor.wait_for(timeout, "opendyv run --dry-run batch 2 stop-dry-run result", |_, _| {
+            let obs = peer.observation();
+            for ev in &obs.received {
+                if let ClientEvent::ComputerCommandResults { batch_seq: Some(2), results } = ev
+                    && let Some(res) = results.iter().find(|r| r.command_id == "stop-dry-run")
+                {
+                    return Ok(Some(res.clone()));
+                }
+            }
+            Ok(None)
+        })?;
+        ensure!(
+            stop_res.ok && stop_res.output.as_deref() == Some("Stop"),
+            "opendyv run --dry-run returned unexpected Stop result: {stop_res:?}"
+        );
         Ok(expected_ids.len())
     })();
 
@@ -1568,11 +1634,10 @@ fn run_app_dry_run_session(
 pub fn verify_dry_run_isolation(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
-    app_bin: &Path,
+    context: &Context,
     label: &str,
     extra_env: &[(&str, &str)],
-    timeout: Duration,
-    say: &dyn Fn(&str),
+    inject_barrier: &mut dyn FnMut(&mut Supervisor, f64, f64) -> Result<()>,
 ) -> Result<()> {
     pause(Duration::from_millis(100))?;
     log.drain(supervisor)?;
@@ -1580,10 +1645,10 @@ pub fn verify_dry_run_isolation(
     for (id, line) in ALL_DSL_LINES {
         let output = supervisor.run_named_with(
             "opendyv-exec-dry-run",
-            app_bin,
+            context.app_bin,
             ["exec", "--dry-run", line],
             extra_env,
-            deadline(timeout)?,
+            deadline(context.timeout)?,
         )?;
         let res: CommandExecutionResult = serde_json::from_slice(&output.stdout)
             .with_context(|| format!("cannot parse `opendyv exec --dry-run` JSON for {id} ({line:?})"))?;
@@ -1593,13 +1658,11 @@ pub fn verify_dry_run_isolation(
         );
     }
 
-    let structured_count = run_app_dry_run_session(supervisor, app_bin, extra_env, timeout)?;
+    let structured_count = run_app_dry_run_session(supervisor, context.app_bin, extra_env, context.timeout)?;
 
-    pause(SETTLE)?;
-    let records = log.drain(supervisor)?;
-    assert_no_synthetic_input(&records, label)?;
+    assert_no_trailing_events_via_barrier(supervisor, log, context.timeout, label, inject_barrier)?;
 
-    say(&format!(
+    (context.say)(&format!(
         "dry-run ({label}): opendyv run --dry-run ({structured_count} structured commands) + opendyv exec --dry-run ({} DSL lines) produced 0 synthetic events",
         ALL_DSL_LINES.len()
     ));
@@ -1614,6 +1677,7 @@ pub fn verify_wayland_unavailable(
     log: &mut LogTail,
     timeout: Duration,
     say: &dyn Fn(&str),
+    inject_barrier: &mut dyn FnMut(&mut Supervisor, f64, f64) -> Result<()>,
 ) -> Result<()> {
     log.drain(supervisor)?;
 
@@ -1690,9 +1754,7 @@ pub fn verify_wayland_unavailable(
     );
     ydotool_session.shutdown_and_finish(supervisor)?;
 
-    pause(Duration::from_millis(150))?;
-    let records = log.drain(supervisor)?;
-    assert_no_synthetic_input(&records, "wayland unavailable")?;
+    assert_no_trailing_events_via_barrier(supervisor, log, timeout, "wayland unavailable", inject_barrier)?;
 
     say(&format!(
         "input (wayland Unavailable): auto-detect reported Unavailable; all {count} commands + forced Portal/ydotool reported actionable errors with 0 events"
@@ -1706,9 +1768,9 @@ fn is_actionable_missing_portal_error(err: &str) -> bool {
             || err.contains("UnknownInterface")
             || err.contains("UnknownMethod")
             || err.contains("ServiceUnknown")
-            || err.contains("PortalNotFound")
             || err.contains("NotSupported")
-            || err.contains("RequiresVersion")
+            || (err.contains("A portal frontend implementing") && err.contains("was not found"))
+            || err.contains("This interface requires version")
             || err.contains("does not support ConnectToEIS"))
 }
 
@@ -1731,10 +1793,11 @@ fn read_ydotool_calls(path: &Path, expected_socket: &str) -> Result<Vec<Vec<Stri
 pub fn verify_wayland_ydotool_fallback(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
-    app_bin: &Path,
-    timeout: Duration,
-    say: &dyn Fn(&str),
+    context: &Context,
+    inject_barrier: &mut dyn FnMut(&mut Supervisor, f64, f64) -> Result<()>,
 ) -> Result<()> {
+    let timeout = context.timeout;
+    let say = context.say;
     let runtime = PathBuf::from(supervisor.env("XDG_RUNTIME_DIR").context("no XDG_RUNTIME_DIR")?);
     let sock_path = runtime.join("lab-ydotoold.sock");
     let _ = fs::remove_file(&sock_path);
@@ -1769,7 +1832,7 @@ if len(args) >= 2 and args[0] == "mousemove" and args[1] == "--help":
 
     // 1. Real `opendyv exec --dry-run` and `opendyv run --dry-run` must not invoke `ydotool` at all
     //    (not even `mousemove --help`).
-    verify_dry_run_isolation(supervisor, log, app_bin, "wayland ydotool env", &extra_env, timeout, say)?;
+    verify_dry_run_isolation(supervisor, log, context, "wayland ydotool env", &extra_env, inject_barrier)?;
     ensure!(
         !invocations_log.exists(),
         "ydotool stub was invoked during --dry-run: {:?}",
@@ -2068,7 +2131,65 @@ mod tests {
             "LinuxWaylandPortal input backend unavailable: RemoteDesktop CreateSession failed: org.freedesktop.DBus.Error.UnknownInterface"
         ));
         assert!(is_actionable_missing_portal_error(
+            "LinuxWaylandPortal input backend unavailable: XDG Desktop Portal RemoteDesktop unavailable: A portal frontend implementing `org.freedesktop.portal.RemoteDesktop` was not found"
+        ));
+        assert!(is_actionable_missing_portal_error(
+            "LinuxWaylandPortal input backend unavailable: XDG Desktop Portal RemoteDesktop unavailable: This interface requires version 2, but 1 is available"
+        ));
+        assert!(is_actionable_missing_portal_error(
             "LinuxWaylandPortal input backend unavailable: XDG Desktop Portal RemoteDesktop v1 does not support ConnectToEIS (requires v2+)"
         ));
+    }
+
+    #[test]
+    fn ordered_barrier_catches_late_stray_event_before_marker() {
+        let dir = crate::TestDir::new();
+        let log_path = dir.join("lab.jsonl");
+        fs::write(&log_path, "").unwrap();
+        let mut supervisor = Supervisor::new(&dir, Default::default()).unwrap();
+        let mut log = LogTail::new(&log_path);
+
+        // Clean stream: only the barrier marker arrives.
+        let p1 = log_path.clone();
+        let mut clean_barrier = move |_sup: &mut Supervisor, bx: f64, by: f64| -> Result<()> {
+            let mut f = fs::OpenOptions::new().append(true).open(&p1)?;
+            f.write_all(Record { t_us: 10, event: Event::Motion { x: bx, y: by } }.to_line().as_bytes())?;
+            f.flush()?;
+            Ok(())
+        };
+        assert_no_trailing_events_via_barrier(
+            &mut supervisor,
+            &mut log,
+            Duration::from_secs(1),
+            "clean barrier",
+            &mut clean_barrier,
+        )
+        .unwrap();
+
+        // Late stray click flushed before the barrier marker must fail.
+        let p2 = log_path.clone();
+        let mut dirty_barrier = move |_sup: &mut Supervisor, bx: f64, by: f64| -> Result<()> {
+            let mut f = fs::OpenOptions::new().append(true).open(&p2)?;
+            f.write_all(
+                Record {
+                    t_us: 20,
+                    event: Event::Button { button: Button::Right, pressed: true, x: Some(100.0), y: Some(100.0) },
+                }
+                .to_line()
+                .as_bytes(),
+            )?;
+            f.write_all(Record { t_us: 30, event: Event::Motion { x: bx, y: by } }.to_line().as_bytes())?;
+            f.flush()?;
+            Ok(())
+        };
+        let err = assert_no_trailing_events_via_barrier(
+            &mut supervisor,
+            &mut log,
+            Duration::from_secs(1),
+            "dirty barrier",
+            &mut dirty_barrier,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Button"), "unexpected error: {err:#}");
     }
 }

@@ -92,15 +92,8 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
 
     expect::input_round(supervisor, &mut log, &mut Xdotool(context.timeout), context.timeout, context.say)?;
 
-    input_verify::verify_dry_run_isolation(
-        supervisor,
-        &mut log,
-        context.app_bin,
-        "x11",
-        &[],
-        context.timeout,
-        context.say,
-    )?;
+    let mut x11_barrier = |sup: &mut Supervisor, bx: f64, by: f64| Xdotool(context.timeout).pointer_to(sup, bx, by);
+    input_verify::verify_dry_run_isolation(supervisor, &mut log, context, "x11", &[], &mut x11_barrier)?;
     input_verify::verify_full_input_suite(
         supervisor,
         &mut log,
@@ -108,8 +101,16 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         InputBackendKind::Enigo,
         context.timeout,
         context.say,
+        &mut x11_barrier,
     )?;
-    input_verify::verify_teardown_release(supervisor, &mut log, InputBackendKind::Enigo, context.timeout, context.say)?;
+    input_verify::verify_teardown_release(
+        supervisor,
+        &mut log,
+        InputBackendKind::Enigo,
+        context.timeout,
+        context.say,
+        &mut x11_barrier,
+    )?;
 
     verify_x11_hidpi_discovery(supervisor, context)
 }

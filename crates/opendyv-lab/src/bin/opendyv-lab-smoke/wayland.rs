@@ -140,10 +140,11 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     expect::input_round(supervisor, &mut log, &mut input, context.timeout, context.say)?;
 
     // Verify Wayland Unavailable detection and error reporting before enabling in-lab EIS.
-    input_verify::verify_wayland_unavailable(supervisor, &mut log, context.timeout, context.say)?;
+    let mut wl_barrier = |sup: &mut Supervisor, bx: f64, by: f64| input.pointer_to(sup, bx, by);
+    input_verify::verify_wayland_unavailable(supervisor, &mut log, context.timeout, context.say, &mut wl_barrier)?;
 
     // Verify hardened ydotool 1.x fallback auto-detection, `--` argument safety, teardown, and dry-run.
-    input_verify::verify_wayland_ydotool_fallback(supervisor, &mut log, context.app_bin, context.timeout, context.say)?;
+    input_verify::verify_wayland_ydotool_fallback(supervisor, &mut log, context, &mut wl_barrier)?;
 
     // Start an in-lab EIS v3 server bridged to sway's wlroots virtual pointer/keyboard and expose
     // it via a relative `$LIBEI_SOCKET` inside `$XDG_RUNTIME_DIR` to test real `PortalEisDriver`.
@@ -156,16 +157,15 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     )?;
     supervisor.set_env("LIBEI_SOCKET", eis_socket_name);
 
+    let mut eis_barrier = |sup: &mut Supervisor, bx: f64, by: f64| -> Result<()> {
+        sup.wait_for(context.timeout, "EIS bridge sessions to finish forwarding", |_, _| {
+            Ok(eis_bridge.all_sessions_settled().then_some(()))
+        })?;
+        input.pointer_to(sup, bx, by)
+    };
+
     // Under `--dry-run`, `opendyv` must emit 0 synthetic events AND never open `$LIBEI_SOCKET`.
-    input_verify::verify_dry_run_isolation(
-        supervisor,
-        &mut log,
-        context.app_bin,
-        "wayland EIS env",
-        &[],
-        context.timeout,
-        context.say,
-    )?;
+    input_verify::verify_dry_run_isolation(supervisor, &mut log, context, "wayland EIS env", &[], &mut eis_barrier)?;
     ensure!(
         eis_bridge.connections() == 0,
         "Wayland --dry-run opened {} EIS socket connection(s), expected 0",
@@ -181,6 +181,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         InputBackendKind::LinuxWaylandPortal,
         context.timeout,
         context.say,
+        &mut eis_barrier,
     )?;
     input_verify::verify_teardown_release(
         supervisor,
@@ -188,6 +189,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         InputBackendKind::LinuxWaylandPortal,
         context.timeout,
         context.say,
+        &mut eis_barrier,
     )?;
     // Expect 3 complete EIS v3 sessions (full suite, teardown release_all/cancel/shutdown, and Drop),
     // each transitioning both virtual devices in strict order through Created -> Ready ->
@@ -1591,6 +1593,10 @@ impl EisBridge {
 
     fn session_traces(&self) -> Vec<EisSessionTrace> {
         self.stats.sessions.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn all_sessions_settled(&self) -> bool {
+        self.stats.sessions.lock().unwrap_or_else(|e| e.into_inner()).iter().all(EisSessionTrace::is_settled)
     }
 }
 
