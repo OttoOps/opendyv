@@ -40,8 +40,13 @@ initialization and never launches `pf`.
 - If the initial check finds a changed output identity, position, size, scale
   or scanout, or an active or frozen pointer grab, the command sends no input.
   A positioned click or drag can move the pointer before a later check stops
-  the button press. Each additional scroll tick requires unchanged topology
-  and a pointer inside the output. Completed ticks remain in effect.
+  the button press.
+- Scrolls run vertically first, then horizontally, up to 120 ticks per axis.
+  Each tick requires unchanged topology and a pointer inside the output.
+  Long scrolls release the server between batches so other clients can run.
+  Before resuming, `opendyv` grabs the server again and repeats the output
+  and pointer checks. A cancellation, layout change or timeout stops further
+  scrolling. Completed ticks remain in effect.
 - Persistent X11 holds return an error; use an atomic drag or hotkey instead.
 
 The server grab serializes requests from ordinary X11 clients such as

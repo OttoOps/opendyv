@@ -25,7 +25,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024;
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_SCROLL_CLICKS: u32 = 120;
-const X11_LAYOUT_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const X11_LAYOUT_TIMEOUT: Duration = Duration::from_secs(2);
 const X11_CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +39,13 @@ pub(crate) enum X11PointerRequest {
 }
 
 impl X11PointerRequest {
+    pub(crate) fn dispatch_timeout(self) -> Duration {
+        match self {
+            Self::Scroll { dy, dx } => COMMAND_TIMEOUT * (u32::from(dy != 0) + u32::from(dx != 0)),
+            _ => X11_LAYOUT_TIMEOUT,
+        }
+    }
+
     fn single_output(self) -> bool {
         matches!(self, Self::ClickInPlace { .. } | Self::Scroll { .. })
     }
@@ -375,8 +382,6 @@ impl Perfuncted {
     }
 
     async fn release_pending_x11_button(&self) -> Result<(), PlatformError> {
-        // Settle any in-flight dispatch or prior button-release retry first so a still-running
-        // retry completes (and clears `pending_x11_button` if it succeeds) instead of overlapping.
         self.settle_x11_inflight(CLEANUP_TIMEOUT).await?;
         let button = *self.pending_x11_button.lock().unwrap_or_else(|e| e.into_inner());
         let Some(button) = button else {
@@ -611,10 +616,6 @@ impl Perfuncted {
             return Err(input_error("X11 pointer dispatch requires an X11 session"));
         };
         let display = display.to_str().ok_or_else(|| input_error("X11 DISPLAY is not valid UTF-8"))?.to_owned();
-        // Never overlap a new X11 pointer command with an unsettled previous worker or a
-        // previously held mouse button whose release has not been confirmed. Race setup against
-        // both explicit cancellation and `Perfuncted::cancel()` (`cancel_epoch`) so cleanup can
-        // abort this command without starting fresh input while letting a release retry finish.
         tokio::select! {
             biased;
             _ = wait_for_command_cancellation(cancellation) => {
@@ -638,12 +639,10 @@ impl Perfuncted {
         }
         let dispatch = Arc::clone(&self.x11_pointer);
         let selected = selected.clone();
-        let deadline = Instant::now() + X11_LAYOUT_TIMEOUT;
+        let deadline = Instant::now() + request.dispatch_timeout();
         let cancelled = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let done = Arc::new(Notify::new());
-        // Check `cancel_epoch` and register `inflight` under the same `x11_state` lock that
-        // `cancel()` acquires, eliminating any race between cancellation and worker startup.
         {
             let mut state = self.x11_state.lock().unwrap_or_else(|e| e.into_inner());
             if state.cancel_epoch != start_epoch || cancellation.is_some_and(|signal| *signal.borrow()) {
@@ -691,10 +690,7 @@ impl Perfuncted {
                 };
             }
         };
-        // Signal cancellation immediately and wait within the runner's settle window for the
-        // blocking X11 worker (and its bounded 150ms button-release recovery) to exit. If it is
-        // still running past this budget, `x11_inflight` retains ownership so `Perfuncted::cancel`
-        // or the next command awaits settlement before acknowledging cancellation or injecting.
+        // A worker that outlives the runner's settle window stays registered until cleanup finishes.
         cancelled.store(true, Ordering::SeqCst);
         cancel_guard.armed = false;
         if let Ok(Ok(Err(X11DispatchError { error, unreleased_button: Some(button) }))) =
@@ -1546,7 +1542,6 @@ mod tests {
             assert!(pf.run(&selected, json).await.is_err(), "{json} used an unscoped pointer");
         }
         assert_eq!(pf.x11_actions().len(), 4);
-        // Keyboard paths remain routed through pf.
         pf.run(&selected, r#"{"type":"text","text":"Hi"}"#).await.unwrap();
         pf.run(&selected, r#"{"type":"hotkey","name":"ctrl+a"}"#).await.unwrap();
         assert_eq!(pf.pf_input(), ["type --stdin", "key -- {ctrl+a}"]);
@@ -1660,7 +1655,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn x11_current_pointer_enforces_single_origin_output_and_atomic_two_axis_scroll() {
+    async fn x11_current_pointer_enforces_single_origin_output_for_both_scroll_axes() {
         let pf = FakePf::new("single");
         let selected = monitor(10, "DP-1", 0, 800, 600);
         *pf.cursor.lock().unwrap() = Some((10, 10));
@@ -1681,7 +1676,6 @@ mod tests {
             ]
         );
 
-        // Pointer outside the selected single display is rejected with zero input.
         *pf.cursor.lock().unwrap() = Some((900, 10));
         for json in [scroll, r#"{"type":"click"}"#] {
             let Err(err) = pf.run(&selected, json).await else {
@@ -1691,7 +1685,6 @@ mod tests {
         }
         *pf.cursor.lock().unwrap() = Some((10, 10));
 
-        // A lone output not anchored at the origin is rejected for unscoped pointer input.
         let shifted = monitor(10, "DP-1", 100, 800, 600);
         *pf.layout.lock().unwrap() =
             X11InputSnapshot { crtc: Some((100, 0, 800, 600)), ..snapshot(layout(vec![shifted.clone()])) };
@@ -1704,7 +1697,6 @@ mod tests {
         }
         *pf.cursor.lock().unwrap() = Some((10, 10));
 
-        // A second output or mirrored active output is rejected with zero input.
         let mirrored = X11InputSnapshot { active_outputs: vec![10, 12], ..single.clone() };
         for live in [X11InputSnapshot { crtc, ..dual_head() }, mirrored] {
             *pf.layout.lock().unwrap() = live;
@@ -1748,18 +1740,15 @@ mod tests {
             Ok(())
         });
 
-        // Initial click fails with an unconfirmed button release.
         let err = pf.run(&selected, POINTER_GESTURES[2]).await.unwrap_err();
         assert!(err.to_string().contains("failed to confirm release of X11 button 1"), "{err}");
 
-        // While release still fails, cancel() surfaces the error and the next pointer command fails closed.
         let err = pf.backend.cancel().await.unwrap_err();
         assert!(err.to_string().contains("mouse button 1"), "{err}");
         let err = pf.run(&selected, POINTER_GESTURES[0]).await.unwrap_err();
         assert!(err.to_string().contains("mouse button 1"), "{err}");
         assert_eq!(dispatch_calls.load(Ordering::SeqCst), 1, "must not start a new pointer command while button held");
 
-        // Once the server recovers, cancel() confirms release and subsequent commands succeed.
         release_should_fail.store(false, Ordering::Release);
         pf.backend.cancel().await.unwrap();
         assert_eq!(*release_attempts.lock().unwrap(), [1, 1, 1]);
@@ -1783,7 +1772,6 @@ mod tests {
             while !cancelled.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            // Simulate a slow cleanup outliving the runner's 250ms drop window.
             std::thread::sleep(Duration::from_millis(120));
             worker_done_cb.store(true, Ordering::Release);
             Err(X11DispatchError { error: input_error("pf command cancelled"), unreleased_button: None })
@@ -1794,7 +1782,6 @@ mod tests {
         {
             let exec = pf.backend.execute(&selected, &cmd, Some(&cancel_rx));
             tokio::pin!(exec);
-            // Simulate runner dropping the command future after a short settle budget.
             tokio::select! {
                 _ = &mut exec => panic!("expected slow worker to stay running past short drop window"),
                 _ = async {
@@ -1806,7 +1793,6 @@ mod tests {
         }
         assert!(!worker_done.load(Ordering::Acquire), "worker should still be settling when future is dropped");
 
-        // Perfuncted::cancel() must block until the old worker completely exits.
         pf.backend.cancel().await.unwrap();
         assert!(worker_done.load(Ordering::Acquire), "cancel() returned before old X11 worker settled");
     }
@@ -1837,9 +1823,6 @@ mod tests {
             Ok(())
         });
 
-        // Start a command that attempts to retry the pending button release, then cancel it
-        // while the blocking release attempt is still in flight so `execute` returns promptly
-        // while `x11_inflight` retains ownership of the running release retry.
         let cmd: CommandBody = serde_json::from_str(POINTER_GESTURES[0]).unwrap();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let exec = pf.backend.execute(&selected, &cmd, Some(&cancel_rx));
@@ -1852,7 +1835,6 @@ mod tests {
         assert!(!release_done.load(Ordering::Acquire), "first release retry should still be running");
         assert_eq!(release_calls.load(Ordering::SeqCst), 1);
 
-        // cancel() must wait for that exact first release retry instead of spawning a second one.
         let cancel_fut = pf.backend.cancel();
         let release_done_check = Arc::clone(&release_done);
         let release_calls_check = Arc::clone(&release_calls);
@@ -1899,9 +1881,6 @@ mod tests {
             Ok(())
         });
 
-        // Public `execute` without a watch receiver blocks on the pending-button release retry;
-        // concurrent `cancel()` (`release_all()`) must abort the command while letting the retry
-        // complete, and the command must never launch a fresh pointer dispatch.
         let cmd: CommandBody = serde_json::from_str(POINTER_GESTURES[0]).unwrap();
         let exec = pf.backend.execute(&selected, &cmd, None);
         let cancel_and_unblock = async {
@@ -1942,9 +1921,6 @@ mod tests {
         let resume = Arc::new(Notify::new());
         pf.backend.before_x11_register = Some((Arc::clone(&paused), Arc::clone(&resume)));
 
-        // Pause dispatch immediately before acquiring `x11_state` to register the worker,
-        // run `cancel()` concurrently so it advances `cancel_epoch` under `x11_state`,
-        // then resume dispatch and verify the worker is never started.
         let pf = Arc::new(pf);
         let pf_exec = Arc::clone(&pf);
         let selected_exec = selected.clone();

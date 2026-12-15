@@ -967,13 +967,21 @@ pub(crate) mod x11 {
         inner: DefaultStream,
         deadline: SharedDeadline,
         cancelled: Option<Arc<AtomicBool>>,
-        bytes_written: Arc<AtomicU64>,
+        bytes_written: AtomicU64,
     }
 
     impl DeadlineStream {
         #[cfg(test)]
         pub(crate) fn new(inner: DefaultStream, deadline: SharedDeadline) -> Self {
-            Self { inner, deadline, cancelled: None, bytes_written: Arc::new(AtomicU64::new(0)) }
+            Self { inner, deadline, cancelled: None, bytes_written: AtomicU64::new(0) }
+        }
+
+        pub(crate) fn bytes_written(&self) -> u64 {
+            self.bytes_written.load(Ordering::Acquire)
+        }
+
+        pub(crate) fn set_deadline(&self, deadline: Instant) {
+            self.deadline.set(deadline);
         }
 
         fn check_active(&self) -> io::Result<()> {
@@ -1094,15 +1102,14 @@ pub(crate) mod x11 {
         display: Option<&str>,
         deadline: Instant,
     ) -> Result<(RustConnection<DeadlineStream>, usize, SharedDeadline), PlatformError> {
-        let (conn, screen, shared_deadline, _) = connect_x11_to_cancellable(display, deadline, None)?;
-        Ok((conn, screen, shared_deadline))
+        connect_x11_to_cancellable(display, deadline, None)
     }
 
     pub(crate) fn connect_x11_to_cancellable(
         display: Option<&str>,
         deadline: Instant,
         cancelled: Option<Arc<AtomicBool>>,
-    ) -> Result<(RustConnection<DeadlineStream>, usize, SharedDeadline, Arc<AtomicU64>), PlatformError> {
+    ) -> Result<(RustConnection<DeadlineStream>, usize, SharedDeadline), PlatformError> {
         if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(PlatformError::Input("pf command cancelled".into()));
         }
@@ -1117,16 +1124,15 @@ pub(crate) mod x11 {
                     let (auth_name, auth_data) = get_auth_with_deadline(family, address, parsed.display, deadline)
                         .map_err(|e| PlatformError::Capture(format!("X11 Xauthority lookup failed: {e}")))?;
                     let shared_deadline = SharedDeadline::new(deadline);
-                    let bytes_written = Arc::new(AtomicU64::new(0));
                     let stream = DeadlineStream {
                         inner,
                         deadline: shared_deadline.clone(),
                         cancelled: cancelled.clone(),
-                        bytes_written: Arc::clone(&bytes_written),
+                        bytes_written: AtomicU64::new(0),
                     };
                     let conn = RustConnection::connect_to_stream_with_auth_info(stream, screen, auth_name, auth_data)
                         .map_err(|e| PlatformError::Capture(format!("X11 connection handshake failed: {e}")))?;
-                    return Ok((conn, screen, shared_deadline, bytes_written));
+                    return Ok((conn, screen, shared_deadline));
                 }
                 Err(err) if err.kind() == io::ErrorKind::TimedOut => {
                     return Err(PlatformError::Capture(format!("timed out connecting to X11 server: {err}")));
@@ -1151,34 +1157,18 @@ pub(crate) mod x11 {
         stream: UnixStream,
         screen_num: usize,
         deadline: Instant,
-    ) -> Result<(RustConnection<DeadlineStream>, SharedDeadline, Arc<AtomicU64>), PlatformError> {
-        connect_x11_unix_stream_cancellable(stream, screen_num, deadline, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn connect_x11_unix_stream_cancellable(
-        stream: UnixStream,
-        screen_num: usize,
-        deadline: Instant,
-        cancelled: Option<Arc<AtomicBool>>,
-    ) -> Result<(RustConnection<DeadlineStream>, SharedDeadline, Arc<AtomicU64>), PlatformError> {
+    ) -> Result<(RustConnection<DeadlineStream>, SharedDeadline), PlatformError> {
         let (inner, _) = DefaultStream::from_unix_stream(stream)
             .map_err(|e| PlatformError::Capture(format!("X11 stream setup failed: {e}")))?;
         let shared_deadline = SharedDeadline::new(deadline);
-        let bytes_written = Arc::new(AtomicU64::new(0));
         let conn = RustConnection::connect_to_stream_with_auth_info(
-            DeadlineStream {
-                inner,
-                deadline: shared_deadline.clone(),
-                cancelled,
-                bytes_written: Arc::clone(&bytes_written),
-            },
+            DeadlineStream::new(inner, shared_deadline.clone()),
             screen_num,
             Vec::new(),
             Vec::new(),
         )
         .map_err(|e| PlatformError::Capture(format!("X11 connection handshake failed: {e}")))?;
-        Ok((conn, shared_deadline, bytes_written))
+        Ok((conn, shared_deadline))
     }
 
     #[cfg(test)]
@@ -1187,7 +1177,7 @@ pub(crate) mod x11 {
         screen_num: usize,
         deadline: Instant,
     ) -> Result<DisplayDiscovery, PlatformError> {
-        let (conn, _, _) = connect_x11_unix_stream(stream, screen_num, deadline)?;
+        let (conn, _) = connect_x11_unix_stream(stream, screen_num, deadline)?;
         list_x11_displays_on_connection(&conn, screen_num)
     }
 

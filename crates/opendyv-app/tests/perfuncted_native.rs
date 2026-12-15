@@ -1,5 +1,5 @@
 //! Real input regression tests. Run as an unprivileged user with the published
-//! pf binaries and the tools listed in README.md. The child test never uses
+//! pf binaries and the tools listed in docs/src/perfuncted.md. The child test never uses
 //! the caller's display or session bus.
 #![cfg(target_os = "linux")]
 
@@ -228,7 +228,7 @@ async fn run_session_regression(desktop: &Desktop, path: &OsStr, x11: bool) {
     let config = MockConfig { answerer: Arc::new(peer.clone()), ..MockConfig::default() };
     let server = MockServer::start(config).await.unwrap();
     let mut cli = desktop.command(env!("CARGO_BIN_EXE_opendyv"));
-    let runner_log = desktop.dir.join("runner.log");
+    let runner_log = desktop.dir.join("runner.err");
     cli.args([
         "run",
         "--no-video",
@@ -242,8 +242,8 @@ async fn run_session_regression(desktop: &Desktop, path: &OsStr, x11: bool) {
     .env("OPENDYV_ACCESS_TOKEN", "synthetic-test-token")
     .env("OPENDYV_ACCOUNT_ID", "synthetic-test-account")
     .stdin(Stdio::null())
-    .stdout(File::create(&runner_log).unwrap())
-    .stderr(File::create(desktop.dir.join("runner.err")).unwrap());
+    .stdout(File::create(desktop.dir.join("runner.log")).unwrap())
+    .stderr(File::create(&runner_log).unwrap());
     let mut child = tokio::process::Command::from(cli).kill_on_drop(true).spawn().unwrap();
     // Sending before both negotiated channels open can race local SCTP stream creation.
     peer.wait_until(wait, |state| state.channel_opened).await.unwrap();
