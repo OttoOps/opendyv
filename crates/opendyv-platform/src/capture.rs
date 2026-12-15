@@ -1202,6 +1202,7 @@ mod linux {
     pub(crate) struct X11InputSnapshot {
         pub(crate) layout: DisplayDiscovery,
         pub(crate) crtc: Option<(i32, i32, u32, u32)>,
+        pub(crate) active_outputs: Vec<u32>,
     }
 
     pub(crate) fn x11_input_snapshot(
@@ -1211,24 +1212,33 @@ mod linux {
     ) -> Result<X11InputSnapshot, PlatformError> {
         let (conn, screen_num, _) = connect_x11_to(Some(display), deadline)?;
         let root = conn.setup().roots.get(screen_num).ok_or(PlatformError::NoDisplay)?.root;
-        let timestamps = query_randr_timestamps(&conn, root)?;
+        subscribe_topology_events(&conn, root)?;
+        let resources = randr::get_screen_resources_current(&conn, root)
+            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetScreenResourcesCurrent send failed: {e}")))?
+            .reply()
+            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetScreenResourcesCurrent reply failed: {e}")))?;
         let layout = list_x11_displays_on_connection(&conn, screen_num)?;
-        let crtc = if layout.displays.iter().any(|display| display.id == output)
-            && randr::get_output_info(&conn, output, timestamps.config_timestamp)
+        let mut active_outputs = Vec::new();
+        for &id in &resources.outputs {
+            let info = randr::get_output_info(&conn, id, resources.config_timestamp)
                 .map_err(|e| PlatformError::Capture(format!("X11 RandR GetOutputInfo send failed: {e}")))?
                 .reply()
-                .map_err(|e| PlatformError::Capture(format!("X11 RandR GetOutputInfo reply failed: {e}")))?
-                .connection
-                == randr::Connection::CONNECTED
-        {
-            query_output_crtc_rect(&conn, output, timestamps.config_timestamp)?
+                .map_err(|e| PlatformError::Capture(format!("X11 RandR GetOutputInfo reply failed: {e}")))?;
+            if info.connection == randr::Connection::CONNECTED && info.crtc != 0 {
+                active_outputs.push(id);
+            }
+        }
+        let crtc = if active_outputs.contains(&output) && layout.displays.iter().any(|display| display.id == output) {
+            query_output_crtc_rect(&conn, output, resources.config_timestamp)?
         } else {
             None
         };
-        if query_randr_timestamps(&conn, root)? != timestamps {
+        let changed = query_randr_timestamps(&conn, root)?
+            != RandrTimestamps { timestamp: resources.timestamp, config_timestamp: resources.config_timestamp };
+        if changed || drain_topology_change_events(&conn, root)? {
             return Err(PlatformError::Capture("X11 RandR configuration changed during the input check".into()));
         }
-        Ok(X11InputSnapshot { layout, crtc })
+        Ok(X11InputSnapshot { layout, crtc, active_outputs })
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1692,15 +1702,10 @@ mod linux {
         Ok((root, root_w, root_h, layout))
     }
 
-    fn open_x11_backend(target: &CaptureTarget, allow_shm: bool) -> Result<OpenedBackend, PlatformError> {
-        let deadline_instant = Instant::now() + DISCOVERY_TIMEOUT;
-        let (conn, screen_num, shared_deadline) = connect_x11_with_deadline(deadline_instant)?;
-        let (root, root_w, root_h, layout) = resolve_x11_pixel_layout(&conn, screen_num)?;
-        // Subscribe to RandR topology notifications and root StructureNotify (ConfigureNotify,
-        // emitted by RandR SetMonitor/DeleteMonitor even when resource timestamps do not advance)
-        // so transient A->B->A layout changes during pixel acquisition discard the frame.
+    // SetMonitor and DeleteMonitor emit root ConfigureNotify without advancing RandR timestamps.
+    fn subscribe_topology_events(conn: &RustConnection<DeadlineStream>, root: Window) -> Result<(), PlatformError> {
         randr::select_input(
-            &conn,
+            conn,
             root,
             randr::NotifyMask::SCREEN_CHANGE | randr::NotifyMask::CRTC_CHANGE | randr::NotifyMask::OUTPUT_CHANGE,
         )
@@ -1708,13 +1713,21 @@ mod linux {
         .check()
         .map_err(|e| PlatformError::Capture(format!("X11 RandR SelectInput failed: {e}")))?;
         xproto::change_window_attributes(
-            &conn,
+            conn,
             root,
             &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
         )
         .map_err(|e| PlatformError::Capture(format!("X11 root StructureNotify subscribe send failed: {e}")))?
         .check()
         .map_err(|e| PlatformError::Capture(format!("X11 root StructureNotify subscribe failed: {e}")))?;
+        Ok(())
+    }
+
+    fn open_x11_backend(target: &CaptureTarget, allow_shm: bool) -> Result<OpenedBackend, PlatformError> {
+        let deadline_instant = Instant::now() + DISCOVERY_TIMEOUT;
+        let (conn, screen_num, shared_deadline) = connect_x11_with_deadline(deadline_instant)?;
+        let (root, root_w, root_h, layout) = resolve_x11_pixel_layout(&conn, screen_num)?;
+        subscribe_topology_events(&conn, root)?;
         let bound_timestamps = query_randr_timestamps(&conn, root)?;
         let discovery = list_x11_displays_on_connection(&conn, screen_num)?;
         if !discovery.geometry_authoritative {

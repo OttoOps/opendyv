@@ -534,7 +534,7 @@ fn live_x11_output(
     if !layout.geometry_authoritative {
         return Err(input_error("the current X11 output layout is not authoritative for pointer input"));
     }
-    if single_output && layout.displays.len() != 1 {
+    if single_output && (layout.displays.len() != 1 || snapshot.active_outputs != [selected.id]) {
         return Err(input_error("unscoped pointer input requires exactly one output"));
     }
     let mut matches = layout.displays.iter().filter(|live| live.id == selected.id && live.name == selected.name);
@@ -984,7 +984,8 @@ mod tests {
 
     fn snapshot(layout: DisplayDiscovery) -> X11InputSnapshot {
         let crtc = layout.displays.iter().find(|d| d.id == 11).map(|d| (d.x, d.y, d.width, d.height));
-        X11InputSnapshot { layout, crtc }
+        let active_outputs = layout.displays.iter().map(|d| d.id).collect();
+        X11InputSnapshot { layout, crtc, active_outputs }
     }
 
     fn dual_head() -> X11InputSnapshot {
@@ -1131,16 +1132,20 @@ mod tests {
         std::fs::write(pf.dir.join("outputs.json"), probe.to_string()).unwrap();
         std::fs::write(pf.dir.join("pos"), "10 10\n").unwrap();
         let crtc = Some((0, 0, 800, 600));
-        *pf.layout.lock().unwrap() = X11InputSnapshot { layout: layout(vec![selected.clone()]), crtc };
+        let single = X11InputSnapshot { crtc, ..snapshot(layout(vec![selected.clone()])) };
+        *pf.layout.lock().unwrap() = single.clone();
         let scroll = r#"{"type":"scroll","dy":1}"#;
         pf.run(&selected, scroll).await.unwrap();
         assert_eq!(pf.input(), ["scroll down --clicks 1"]);
-        *pf.layout.lock().unwrap() = X11InputSnapshot { crtc, ..dual_head() };
-        for json in [scroll, r#"{"type":"click"}"#] {
-            let Err(err) = pf.run(&selected, json).await else {
-                panic!("{json} ran with a second output present");
-            };
-            assert!(err.to_string().contains("exactly one output"), "{json}: {err}");
+        let mirrored = X11InputSnapshot { active_outputs: vec![10, 12], ..single };
+        for live in [X11InputSnapshot { crtc, ..dual_head() }, mirrored] {
+            *pf.layout.lock().unwrap() = live;
+            for json in [scroll, r#"{"type":"click"}"#] {
+                let Err(err) = pf.run(&selected, json).await else {
+                    panic!("{json} ran with a second output present");
+                };
+                assert!(err.to_string().contains("exactly one output"), "{json}: {err}");
+            }
         }
         assert_eq!(pf.input().len(), 1);
     }
