@@ -105,6 +105,9 @@ mod linux {
         #[arg(long, help = "opendyv-lab binary to test [default: the one next to this program]")]
         lab_bin: Option<PathBuf>,
 
+        #[arg(long, help = "opendyv CLI binary to test [default: the one next to this program]")]
+        app_bin: Option<PathBuf>,
+
         #[arg(long, help = "Keep the work directory (logs, captures, JSONL) after a pass")]
         keep: bool,
 
@@ -889,6 +892,7 @@ mod linux {
 
     pub struct Context<'a> {
         pub lab_bin: &'a Path,
+        pub app_bin: &'a Path,
         pub timeout: Duration,
         pub say: &'a dyn Fn(&str),
         pub gap: &'a dyn Fn(&str),
@@ -1012,10 +1016,15 @@ mod linux {
 
         let started = Instant::now();
         let mut supervisor = None;
-        let outcome = prepare(&args, &work).and_then(|(lab_bin, env)| {
+        let outcome = prepare(&args, &work).and_then(|(lab_bin, app_bin, env)| {
             let supervisor = supervisor.insert(Supervisor::new(&work.root, env)?);
-            let context =
-                Context { lab_bin: &lab_bin, timeout: Duration::from_secs(args.timeout), say: &say, gap: &gap };
+            let context = Context {
+                lab_bin: &lab_bin,
+                app_bin: &app_bin,
+                timeout: Duration::from_secs(args.timeout),
+                say: &say,
+                gap: &gap,
+            };
             match args.session {
                 Session::X11 => x11::run(supervisor, &context),
                 Session::Wayland => wayland::run(supervisor, &context),
@@ -1073,7 +1082,7 @@ mod linux {
         }
     }
 
-    fn prepare(args: &Args, work: &WorkDir) -> Result<(PathBuf, BTreeMap<OsString, OsString>)> {
+    fn prepare(args: &Args, work: &WorkDir) -> Result<(PathBuf, PathBuf, BTreeMap<OsString, OsString>)> {
         let path = std::env::var_os("PATH").unwrap_or_else(|| DEFAULT_PATH.into());
         let missing: Vec<&str> =
             args.session.tools().iter().copied().filter(|tool| find_in_path(&path, tool).is_none()).collect();
@@ -1087,7 +1096,14 @@ mod linux {
         if !lab_bin.is_file() {
             bail!("{} does not exist; build it with cargo build -p opendyv-lab --bins", lab_bin.display());
         }
-        Ok((lab_bin.canonicalize()?, work.env(path)))
+        let app_bin = match &args.app_bin {
+            Some(path) => path.clone(),
+            None => std::env::current_exe().context("cannot locate this program")?.with_file_name("opendyv"),
+        };
+        if !app_bin.is_file() {
+            bail!("{} does not exist; build it with cargo build -p opendyv-app --bin opendyv", app_bin.display());
+        }
+        Ok((lab_bin.canonicalize()?, app_bin.canonicalize()?, work.env(path)))
     }
 
     fn find_in_path(path: &std::ffi::OsStr, tool: &str) -> Option<PathBuf> {
@@ -1136,6 +1152,9 @@ mod linux {
             set("TMPDIR", self.root.join("tmp").into());
             set("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", runtime.join("bus").display()).into());
             set("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={}", runtime.join("no-system-bus").display()).into());
+            // Pin YDOTOOL_SOCKET to an unused private path so native runs can never fall back to
+            // a host `/tmp/.ydotool_socket` daemon.
+            set("YDOTOOL_SOCKET", runtime.join("no-ydotool-socket").into());
             env
         }
     }
@@ -1164,10 +1183,11 @@ mod linux {
         fn children_get_a_private_session_and_none_of_the_callers() {
             let work = WorkDir::create("test").unwrap();
             let env = work.env("/bin".into());
-            for leaked in ["DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK", "XAUTHORITY"] {
+            for leaked in ["DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK", "XAUTHORITY", "LIBEI_SOCKET"] {
                 assert!(!env.contains_key(&OsString::from(leaked)), "{leaked} must not be set");
             }
             assert_eq!(env[&OsString::from("XDG_RUNTIME_DIR")], work.runtime);
+            assert_eq!(env[&OsString::from("YDOTOOL_SOCKET")], work.runtime.join("no-ydotool-socket"));
             for (key, name) in [("DBUS_SESSION_BUS_ADDRESS", "bus"), ("DBUS_SYSTEM_BUS_ADDRESS", "no-system-bus")] {
                 assert_eq!(
                     env[&OsString::from(key)],

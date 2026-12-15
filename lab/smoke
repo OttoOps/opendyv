@@ -14,7 +14,7 @@ esac
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
-unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY SWAYSOCK DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS XDG_RUNTIME_DIR
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY SWAYSOCK DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS XDG_RUNTIME_DIR YDOTOOL_SOCKET LIBEI_SOCKET
 cancel_build() {
   trap '' INT TERM HUP
   kill -TERM %+ 2>/dev/null || true
@@ -30,7 +30,8 @@ trap 'cancel_build 143' TERM
 trap 'cancel_build 129' HUP
 set -m
 cargo build --locked --quiet --message-format=json-render-diagnostics \
-  -p opendyv-lab --bin opendyv-lab --bin opendyv-lab-smoke >"$artifacts" &
+  -p opendyv-lab --bin opendyv-lab --bin opendyv-lab-smoke \
+  -p opendyv-app --bin opendyv >"$artifacts" &
 wait "$!"
 set +m
 runner=$(python3 -I - "$artifacts" <<'PY'
@@ -45,8 +46,12 @@ with open(sys.argv[1], encoding="utf-8") as messages:
         if message["reason"] == "compiler-artifact" and message["executable"]:
             binaries.add(Path(message["executable"]))
 runners = [path for path in binaries if path.name == "opendyv-lab-smoke"]
-if len(runners) != 1 or runners[0].with_name("opendyv-lab") not in binaries:
-    sys.exit("expected one matching opendyv-lab and opendyv-lab-smoke pair from Cargo")
+if (
+    len(runners) != 1
+    or runners[0].with_name("opendyv-lab") not in binaries
+    or runners[0].with_name("opendyv") not in binaries
+):
+    sys.exit("expected one matching opendyv-lab, opendyv-lab-smoke, and opendyv tuple from Cargo")
 print(runners[0])
 PY
 )

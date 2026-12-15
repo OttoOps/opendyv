@@ -142,12 +142,15 @@ events.
      Shift released in either order.
 7. Verify `opendyv`'s `DesktopCommandExecutor` and `parse_dsl_line` inside the
    live session against `opendyv-lab`:
-   - **Dry-run isolation (X11 and Wayland):** execute every structured desktop
-     command and DSL line with `dry_run: true`, confirm every call returns
-     `ok: true` with output `"dry-run"`, and verify zero synthetic input events
-     reach `opendyv-lab`. On Wayland with `$LIBEI_SOCKET` active, also confirm
-     zero connections open to the EIS socket; with a mock `ydotoold` socket on
-     `PATH`, confirm zero `ydotool` invocations occur.
+   - **Dry-run isolation (X11 and Wayland):** run the `opendyv` CLI binary
+     through `opendyv exec --dry-run` for every DSL line and `opendyv run
+     --dry-run --no-video --no-ice-servers --no-discovery` against the local
+     `MockServer`/`MockPeer` WebRTC peer for every structured desktop command.
+     Confirm every call returns `ok: true` with output `"dry-run"` and zero
+     synthetic input events reach `opendyv-lab`. On Wayland with
+     `$LIBEI_SOCKET` active, also confirm zero connections open to the EIS
+     socket; with a mock `ydotoold` socket on `PATH`, confirm zero `ydotool`
+     invocations occur.
    - **Full command suite (X11 `Enigo` and Wayland `LinuxWaylandPortal` over
      EIS v3):** execute `move` (absolute pixel, absolute normalized, relative
      positive and negative, and DSL), `click` (left, right, middle, single,
@@ -155,26 +158,29 @@ events.
      `scroll` (vertical and horizontal in both directions), `press` (`a`,
      `delete`, `backspace`, `enter`, `tab`, `arrowleft`), `text` (`"Hi 42!"`),
      `hold` (`hold left`, `hold shift`, `hold b`) plus `release`, and `hotkey`
-     (`shift+a`, `ctrl+c`, `cmd+z`). Assert exact pointer coordinates, button
-     counts, scroll deltas, key codes, text, and modifier transitions in the
-     JSONL log.
+     (`shift+a`, `ctrl+c`, `cmd+z`). Assert the exact event sequences for
+     pointer coordinates, button counts, scroll units and deltas, key codes,
+     text, and modifier transitions in the JSONL log, rejecting stray events.
    - **Teardown and cancellation release (X11 and Wayland):** hold a mouse
      button, a modifier key, and a regular key, then trigger explicit
-     `release_all()`, mid-command cancellation via `execute_cancellable`, and
-     process exit by dropping `DesktopCommandExecutor` without calling
-     `release_all()`. Confirm `opendyv-lab` logs release events for every held
-     input in all three paths, and confirm clean EIS `device.ready`,
-     `start_emulating`, `stop_emulating`, and `disconnect` lifecycle counters
-     on Wayland.
+     `release_all()`, mid-command cancellation via `execute_cancellable`,
+     explicit `shutdown()` while inputs remain held, and process exit by
+     dropping `DesktopCommandExecutor` without calling `release_all()` or
+     `shutdown()`. Confirm `opendyv-lab` logs release events for every held
+     input in all four paths, and confirm ordered per-device EIS transitions
+     (`Created`, `Ready`, `StartEmulating`, `StopEmulating`, `Closed`) plus
+     one `Disconnect` per active session on Wayland.
    - **Wayland `Unavailable` and `ydotool` fallback:** before enabling the
      in-lab EIS bridge, verify `collect_diagnostics()` reports
      `InputBackendKind::Unavailable`, every command returns `ok: false` with an
      explicit Wayland unavailability error and zero target events, and forced
-     `LinuxWaylandPortal` or `LinuxYdotool` fail cleanly. In a scoped probe
-     with a live `AF_UNIX`/`SOCK_DGRAM` socket and a `ydotool` 1.x CLI stub,
-     verify auto-detection selects `LinuxYdotool`, commands terminate negative
-     and user arguments with `--`, non-ASCII text and unsupported drags return
-     explicit errors, and teardown releases held inputs in reverse order.
+     `LinuxWaylandPortal` or `LinuxYdotool` fail with actionable missing-portal
+     or unreachable-socket errors. In a scoped probe with a live
+     `AF_UNIX`/`SOCK_DGRAM` socket and a `ydotool` 1.x CLI stub, verify
+     auto-detection selects `LinuxYdotool`, commands terminate negative and
+     user arguments with `--`, non-ASCII text and unsupported drags return
+     explicit errors without invoking the CLI, and both explicit `release` and
+     `Drop` teardown release held inputs in reverse order.
 8. On X11, set `Xft.dpi: 192` in `RESOURCE_MANAGER`, re-run display discovery
    to verify `scale_factor = 2.0` while root-window coordinates stay in
    physical pixels for XTest/XShm, and verify `H264ScreenCapturer` still
@@ -232,6 +238,8 @@ Every child process starts with an empty environment plus these variables:
 - `DBUS_SESSION_BUS_ADDRESS`, pointing at a socket in that runtime directory,
 - `DBUS_SYSTEM_BUS_ADDRESS`, pointing to an unused path in that directory
   so a service cannot fall back to the host system bus,
+- `YDOTOOL_SOCKET`, pointing to an unused path in that directory so native
+  runs cannot fall back to a host `/tmp/.ydotool_socket` daemon,
 - `DISPLAY` and a fresh `XAUTHORITY` for X11, or `WAYLAND_DISPLAY`, `SWAYSOCK` and
   `XDG_CURRENT_DESKTOP=sway` for Wayland, all naming the lab's own session.
 

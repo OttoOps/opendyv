@@ -92,7 +92,15 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
 
     expect::input_round(supervisor, &mut log, &mut Xdotool(context.timeout), context.timeout, context.say)?;
 
-    input_verify::verify_dry_run_isolation(supervisor, &mut log, "x11", &[], context.timeout, context.say)?;
+    input_verify::verify_dry_run_isolation(
+        supervisor,
+        &mut log,
+        context.app_bin,
+        "x11",
+        &[],
+        context.timeout,
+        context.say,
+    )?;
     input_verify::verify_full_input_suite(
         supervisor,
         &mut log,

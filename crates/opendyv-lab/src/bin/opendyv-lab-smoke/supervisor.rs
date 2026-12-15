@@ -104,6 +104,12 @@ pub fn pause(duration: Duration) -> Result<()> {
     check_interrupt()
 }
 
+pub struct ExpectedDaemon {
+    name: String,
+    pid: i32,
+    log: PathBuf,
+}
+
 struct Daemon {
     name: String,
     pid: i32,
@@ -384,13 +390,18 @@ impl Supervisor {
         Ok(())
     }
 
-    pub fn finish_daemon(&mut self, pid: i32, deadline: Instant) -> Result<i32> {
+    pub fn expect_daemon_exit(&mut self, pid: i32) -> Result<ExpectedDaemon> {
         let daemon = self
             .daemons
             .iter()
             .position(|d| d.pid == pid)
             .map(|idx| self.daemons.remove(idx))
             .ok_or_else(|| anyhow!("unknown daemon pid {pid}"))?;
+        Ok(ExpectedDaemon { name: daemon.name, pid: daemon.pid, log: daemon.log })
+    }
+
+    pub fn finish_expected_daemon(&mut self, daemon: ExpectedDaemon, deadline: Instant) -> Result<i32> {
+        let pid = daemon.pid;
         loop {
             check_interrupt()?;
             self.reap();
@@ -634,20 +645,26 @@ mod tests {
     }
 
     #[test]
-    fn finish_daemon_waits_for_clean_exit_and_reports_failures() {
+    fn finish_expected_daemon_handles_early_clean_exit_and_reports_failures() {
         let _serial = PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = crate::TestDir::new();
         let env = BTreeMap::from([("PATH".into(), std::env::var_os("PATH").unwrap_or_default())]);
         let mut supervisor = Supervisor::new(&dir, env).unwrap();
 
         let ok_pid = supervisor.start("quick-ok", "sh", ["-c", "exit 0"]).unwrap();
-        let status = supervisor.finish_daemon(ok_pid, deadline(Duration::from_secs(5)).unwrap()).unwrap();
-        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        let expected_ok = supervisor.expect_daemon_exit(ok_pid).unwrap();
+        // Child exits before parent calls `check_daemons()` or `finish_expected_daemon()`.
+        thread::sleep(Duration::from_millis(100));
         supervisor.check_daemons().unwrap();
+        let status = supervisor.finish_expected_daemon(expected_ok, deadline(Duration::from_secs(5)).unwrap()).unwrap();
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
 
         let fail_pid = supervisor.start("quick-fail", "sh", ["-c", "echo boom; exit 7"]).unwrap();
-        let err =
-            supervisor.finish_daemon(fail_pid, deadline(Duration::from_secs(5)).unwrap()).unwrap_err().to_string();
+        let expected_fail = supervisor.expect_daemon_exit(fail_pid).unwrap();
+        let err = supervisor
+            .finish_expected_daemon(expected_fail, deadline(Duration::from_secs(5)).unwrap())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("exit code 7") && err.contains("boom"), "{err}");
         supervisor.shutdown();
     }

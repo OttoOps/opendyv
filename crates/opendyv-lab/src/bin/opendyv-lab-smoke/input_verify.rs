@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Write as _};
@@ -10,13 +11,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use opendyv_lab::mock::{MockConfig, MockPeer, MockServer, PeerAction};
 use opendyv_lab::record::{Button, Event, Modifiers, Record, ScrollUnit};
 use opendyv_platform::{
     DesktopCommandExecutor, DisplayInfo, DisplayServer, ExecutorConfig, InputBackendKind, OverlayState,
     PlatformDiagnostics, collect_diagnostics, detect_display_server, detect_input_backend, list_displays_detailed,
     primary_display,
 };
-use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandPoint, parse_dsl_line};
+use opendyv_protocol::{
+    ClientEvent, CommandBody, CommandExecutionResult, CommandKind, CommandPoint, CommandUpdate, CommandUpdateOp,
+    parse_dsl_line,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::expect::LogTail;
@@ -118,8 +123,6 @@ fn run_probe_input_inner(control_socket: &Path, dry_run: bool, force_backend: Op
         .context("cannot build Tokio runtime for probe-input")?;
 
     let display_server = detect_display_server();
-    // Match `opendyv exec`: under `--dry-run`, never invoke `detect_input_backend` so no OS
-    // socket/portal/CLI probes run at all.
     let detected_backend = (!dry_run).then(|| force_backend.unwrap_or_else(|| detect_input_backend(display_server)));
     let display = if dry_run {
         primary_display().unwrap_or(DisplayInfo {
@@ -381,6 +384,14 @@ impl ProbeSession {
         }
     }
 
+    pub fn shutdown(&mut self, supervisor: &mut Supervisor) -> Result<()> {
+        match self.call(supervisor, &ProbeRequest::Shutdown, "shutdown")? {
+            ProbeResponse::Ok => Ok(()),
+            ProbeResponse::Error { message } => bail!("shutdown failed: {message}"),
+            other => bail!("unexpected response for shutdown: {other:?}"),
+        }
+    }
+
     pub fn cancel_during_sleep(
         &mut self,
         supervisor: &mut Supervisor,
@@ -399,17 +410,19 @@ impl ProbeSession {
     }
 
     pub fn drop_and_finish(mut self, supervisor: &mut Supervisor) -> Result<()> {
+        // Mark this probe as expecting exit BEFORE sending `DropAndExit` so a fast child exit
+        // cannot race `Supervisor::check_daemons()` while the parent reads the buffered `Ok` reply.
+        let expected = supervisor.expect_daemon_exit(self.pid)?;
         let resp = self.call(supervisor, &ProbeRequest::DropAndExit, "drop_and_exit")?;
         ensure!(matches!(resp, ProbeResponse::Ok), "unexpected response for drop_and_exit: {resp:?}");
         let _ = self.writer.shutdown(std::net::Shutdown::Both);
-        supervisor.finish_daemon(self.pid, deadline(self.timeout)?)?;
+        supervisor.finish_expected_daemon(expected, deadline(self.timeout)?)?;
         let _ = fs::remove_file(&self.socket_path);
         Ok(())
     }
 
     pub fn shutdown_and_finish(mut self, supervisor: &mut Supervisor) -> Result<()> {
-        let resp = self.call(supervisor, &ProbeRequest::Shutdown, "shutdown")?;
-        ensure!(matches!(resp, ProbeResponse::Ok), "unexpected response for shutdown: {resp:?}");
+        self.shutdown(supervisor)?;
         self.drop_and_finish(supervisor)
     }
 }
@@ -428,35 +441,96 @@ fn at_xy(x: Option<f64>, y: Option<f64>, ex: f64, ey: f64) -> bool {
     matches!((x, y), (Some(ax), Some(ay)) if is_near(ax, ex) && is_near(ay, ey))
 }
 
-fn wait_pointer_at(supervisor: &mut Supervisor, log: &mut LogTail, timeout: Duration, ex: f64, ey: f64) -> Result<()> {
-    log.wait(
-        supervisor,
-        timeout,
-        &format!("pointer at ({ex}, {ey})"),
-        |event| matches!(event, Event::Enter { x, y } | Event::Motion { x, y } if is_near(*x, ex) && is_near(*y, ey)),
-    )?;
-    Ok(())
+fn is_modifier_code(code: &str) -> bool {
+    matches!(
+        code,
+        "ShiftLeft"
+            | "ShiftRight"
+            | "ControlLeft"
+            | "ControlRight"
+            | "AltLeft"
+            | "AltRight"
+            | "SuperLeft"
+            | "SuperRight"
+            | "MetaLeft"
+            | "MetaRight"
+    )
 }
 
-fn wait_pointer_at_without_buttons(
+fn collect_until(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
     timeout: Duration,
-    ex: f64,
-    ey: f64,
-) -> Result<()> {
-    let mut stray_button = None;
-    log.wait(supervisor, timeout, &format!("pointer at ({ex}, {ey})"), |event| {
-        if let Event::Button { .. } = event {
-            stray_button.get_or_insert_with(|| event.clone());
+    what: &str,
+    mut done: impl FnMut(&[Event]) -> bool,
+) -> Result<Vec<Event>> {
+    let until = deadline(timeout)?;
+    let mut events = Vec::new();
+    loop {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("timed out after {timeout:?} waiting for {what} (observed {events:?})");
         }
-        matches!(event, Event::Enter { x, y } | Event::Motion { x, y } if is_near(*x, ex) && is_near(*y, ey))
-    })?;
-    ensure!(stray_button.is_none(), "unexpected extra button event before moving to ({ex}, {ey}): {stray_button:?}");
+        let rec = log.pop_next(supervisor, remaining, what)?;
+        events.push(rec.event);
+        if done(&events) {
+            return Ok(events);
+        }
+    }
+}
+
+fn verify_move_events(events: &[Event], ex: f64, ey: f64) -> Result<()> {
+    let mut saw_target = false;
+    for ev in events {
+        match ev {
+            Event::Enter { x, y } | Event::Motion { x, y } => {
+                if is_near(*x, ex) && is_near(*y, ey) {
+                    saw_target = true;
+                }
+            }
+            Event::Presented { .. } | Event::Modifiers(_) => {}
+            other => bail!("unexpected non-pointer event during move to ({ex}, {ey}): {other:?}"),
+        }
+    }
+    ensure!(saw_target, "pointer never reached ({ex}, {ey}); events={events:?}");
     Ok(())
 }
 
-fn wait_button_click(
+fn expect_move(supervisor: &mut Supervisor, log: &mut LogTail, timeout: Duration, ex: f64, ey: f64) -> Result<()> {
+    let events = collect_until(supervisor, log, timeout, &format!("pointer at ({ex}, {ey})"), |evs| {
+        evs.last().is_some_and(
+            |ev| matches!(ev, Event::Enter { x, y } | Event::Motion { x, y } if is_near(*x, ex) && is_near(*y, ey)),
+        )
+    })?;
+    verify_move_events(&events, ex, ey)
+}
+
+fn verify_click_events(events: &[Event], expected_button: Button, ex: f64, ey: f64, clicks: usize) -> Result<()> {
+    let mut buttons = Vec::new();
+    for ev in events {
+        match ev {
+            Event::Button { button, pressed, x, y } => buttons.push((*button, *pressed, *x, *y)),
+            Event::Enter { .. } | Event::Motion { .. } | Event::Presented { .. } | Event::Modifiers(_) => {}
+            other => bail!("unexpected non-button event during click {expected_button:?}: {other:?}"),
+        }
+    }
+    ensure!(
+        buttons.len() == clicks * 2,
+        "expected exactly {} button transitions ({clicks} clicks) for {expected_button:?} at ({ex}, {ey}), got {}: {buttons:?}",
+        clicks * 2,
+        buttons.len()
+    );
+    for (idx, (button, pressed, x, y)) in buttons.iter().enumerate() {
+        let expect_pressed = idx % 2 == 0;
+        ensure!(
+            *button == expected_button && *pressed == expect_pressed && at_xy(*x, *y, ex, ey),
+            "unexpected button event #{idx} during click: got ({button:?}, pressed={pressed}, x={x:?}, y={y:?}), expected ({expected_button:?}, pressed={expect_pressed}, {ex}, {ey})"
+        );
+    }
+    Ok(())
+}
+
+fn expect_click(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
     timeout: Duration,
@@ -465,24 +539,114 @@ fn wait_button_click(
     ey: f64,
     clicks: usize,
 ) -> Result<()> {
-    for n in 1..=clicks {
-        log.wait(
-            supervisor,
-            timeout,
-            &format!("{expected_button:?} press {n}/{clicks} at ({ex}, {ey})"),
-            |event| matches!(event, Event::Button { button, pressed: true, x, y } if *button == expected_button && at_xy(*x, *y, ex, ey)),
-        )?;
-        log.wait(
-            supervisor,
-            timeout,
-            &format!("{expected_button:?} release {n}/{clicks} at ({ex}, {ey})"),
-            |event| matches!(event, Event::Button { button, pressed: false, x, y } if *button == expected_button && at_xy(*x, *y, ex, ey)),
-        )?;
+    let target_transitions = clicks * 2;
+    let events = collect_until(
+        supervisor,
+        log,
+        timeout,
+        &format!("{clicks} {expected_button:?} click(s) at ({ex}, {ey})"),
+        |evs| {
+            let count = evs.iter().filter(|e| matches!(e, Event::Button { .. })).count();
+            count >= target_transitions
+        },
+    )?;
+    verify_click_events(&events, expected_button, ex, ey, clicks)
+}
+
+fn verify_drag_events(events: &[Event], expected_button: Button, from: (f64, f64), to: (f64, f64)) -> Result<()> {
+    let mut press_idx = None;
+    let mut release_idx = None;
+    let mut from_before_press = false;
+    let mut to_between = false;
+    let mut button_events = Vec::new();
+
+    for (idx, ev) in events.iter().enumerate() {
+        match ev {
+            Event::Enter { x, y } | Event::Motion { x, y } => {
+                if press_idx.is_none() && is_near(*x, from.0) && is_near(*y, from.1) {
+                    from_before_press = true;
+                }
+                if press_idx.is_some() && release_idx.is_none() && is_near(*x, to.0) && is_near(*y, to.1) {
+                    to_between = true;
+                }
+            }
+            Event::Button { button, pressed, x, y } => {
+                button_events.push((*button, *pressed, *x, *y));
+                if press_idx.is_none() {
+                    press_idx = Some(idx);
+                } else if release_idx.is_none() {
+                    release_idx = Some(idx);
+                }
+            }
+            Event::Presented { .. } | Event::Modifiers(_) => {}
+            other => bail!("unexpected event during drag: {other:?}"),
+        }
     }
+
+    ensure!(
+        button_events.len() == 2
+            && button_events[0].0 == expected_button
+            && button_events[0].1
+            && at_xy(button_events[0].2, button_events[0].3, from.0, from.1)
+            && button_events[1].0 == expected_button
+            && !button_events[1].1
+            && at_xy(button_events[1].2, button_events[1].3, to.0, to.1),
+        "unexpected drag button sequence (expected press at {from:?} then release at {to:?}): {button_events:?}"
+    );
+    ensure!(from_before_press, "pointer did not reach drag origin {from:?} before button press: {events:?}");
+    ensure!(to_between, "pointer did not move to drag destination {to:?} while button was held: {events:?}");
     Ok(())
 }
 
-fn wait_scroll_delta(
+fn expect_drag(
+    supervisor: &mut Supervisor,
+    log: &mut LogTail,
+    timeout: Duration,
+    expected_button: Button,
+    from: (f64, f64),
+    to: (f64, f64),
+) -> Result<()> {
+    let events = collect_until(supervisor, log, timeout, &format!("drag {from:?} -> {to:?}"), |evs| {
+        evs.iter().filter(|e| matches!(e, Event::Button { .. })).count() >= 2
+    })?;
+    verify_drag_events(&events, expected_button, from, to)
+}
+
+fn verify_scroll_events(events: &[Event], expected_dx: f64, expected_dy: f64, at: (f64, f64)) -> Result<()> {
+    let mut acc_dx = 0.0f64;
+    let mut acc_dy = 0.0f64;
+    let mut count = 0usize;
+    for ev in events {
+        match ev {
+            Event::Scroll { unit, dx, dy, x, y } => {
+                ensure!(*unit == ScrollUnit::Line, "expected ScrollUnit::Line, got {ev:?}");
+                ensure!(at_xy(*x, *y, at.0, at.1), "scroll at wrong coordinates (expected {at:?}): {ev:?}");
+                if expected_dx == 0.0 {
+                    ensure!(is_near(*dx, 0.0), "unexpected horizontal scroll during vertical scroll: {ev:?}");
+                } else {
+                    ensure!(*dx * expected_dx >= 0.0, "opposing horizontal scroll sign: {ev:?}");
+                }
+                if expected_dy == 0.0 {
+                    ensure!(is_near(*dy, 0.0), "unexpected vertical scroll during horizontal scroll: {ev:?}");
+                } else {
+                    ensure!(*dy * expected_dy >= 0.0, "opposing vertical scroll sign: {ev:?}");
+                }
+                acc_dx += *dx;
+                acc_dy += *dy;
+                count += 1;
+            }
+            Event::Presented { .. } | Event::Modifiers(_) => {}
+            other => bail!("unexpected non-scroll event during scroll ({expected_dx}, {expected_dy}): {other:?}"),
+        }
+    }
+    ensure!(
+        count > 0 && is_near(acc_dx, expected_dx) && is_near(acc_dy, expected_dy),
+        "expected cumulative scroll ({expected_dx}, {expected_dy}), got ({acc_dx}, {acc_dy}) across {count} event(s): {events:?}"
+    );
+    Ok(())
+}
+
+fn expect_scroll_delta(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
     timeout: Duration,
@@ -490,37 +654,59 @@ fn wait_scroll_delta(
     expected_dy: f64,
     at: (f64, f64),
 ) -> Result<()> {
-    let mut acc_dx = 0.0f64;
-    let mut acc_dy = 0.0f64;
-    let mut count = 0usize;
-    log.wait(
+    let mut events = collect_until(
         supervisor,
+        log,
         timeout,
         &format!("scroll delta ({expected_dx}, {expected_dy}) at ({}, {})", at.0, at.1),
-        |event| {
-            let Event::Scroll { unit, dx, dy, x, y } = event else {
-                return false;
-            };
-            if *unit != ScrollUnit::Line || !at_xy(*x, *y, at.0, at.1) {
-                return false;
+        |evs| {
+            let (mut dx_sum, mut dy_sum) = (0.0, 0.0);
+            for ev in evs {
+                if let Event::Scroll { dx, dy, .. } = ev {
+                    dx_sum += *dx;
+                    dy_sum += *dy;
+                }
             }
-            acc_dx += *dx;
-            acc_dy += *dy;
-            count += 1;
-            is_near(acc_dx, expected_dx) && is_near(acc_dy, expected_dy)
+            is_near(dx_sum, expected_dx) && is_near(dy_sum, expected_dy)
         },
     )?;
     pause(Duration::from_millis(120))?;
-    let extra: Vec<Record> =
-        log.drain(supervisor)?.into_iter().filter(|r| matches!(r.event, Event::Scroll { .. })).collect();
+    events.extend(log.drain(supervisor)?.into_iter().map(|r| r.event));
+    verify_scroll_events(&events, expected_dx, expected_dy, at)
+}
+
+fn verify_key_tap_events(
+    events: &[Event],
+    expected_code: &str,
+    expected_key: &str,
+    expected_text: Option<&str>,
+) -> Result<()> {
+    let mut keys = Vec::new();
+    for ev in events {
+        match ev {
+            Event::Key { key, code, text, pressed, repeat } => {
+                keys.push((key.as_str(), code.as_str(), text.as_deref(), *pressed, *repeat));
+            }
+            Event::Presented { .. } | Event::Modifiers(_) => {}
+            other => bail!("unexpected non-key event during key tap {expected_code}: {other:?}"),
+        }
+    }
     ensure!(
-        extra.is_empty(),
-        "expected scroll delta ({expected_dx}, {expected_dy}) in {count} event(s), but got extra scroll event(s): {extra:?}"
+        keys.len() == 2
+            && keys[0].1 == expected_code
+            && keys[0].0 == expected_key
+            && expected_text.is_none_or(|t| keys[0].2 == Some(t))
+            && keys[0].3
+            && !keys[0].4
+            && keys[1].1 == expected_code
+            && !keys[1].3
+            && !keys[1].4,
+        "expected exact press+release for {expected_code} ({expected_key}, text={expected_text:?}), got {keys:?}"
     );
     Ok(())
 }
 
-fn wait_key_tap(
+fn expect_key_tap(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
     timeout: Duration,
@@ -528,25 +714,157 @@ fn wait_key_tap(
     expected_key: &str,
     expected_text: Option<&str>,
 ) -> Result<()> {
-    log.wait(supervisor, timeout, &format!("key {expected_code} ({expected_key}) pressed"), |event| {
-        matches!(
-            event,
-            Event::Key { key, code, text, pressed: true, repeat: false }
-                if code == expected_code
-                    && key == expected_key
-                    && expected_text.is_none_or(|t| text.as_deref() == Some(t))
-        )
+    let events = collect_until(supervisor, log, timeout, &format!("key tap {expected_code}"), |evs| {
+        evs.iter().any(|ev| matches!(ev, Event::Key { code, pressed: false, .. } if code == expected_code))
     })?;
-    log.wait(
-        supervisor,
-        timeout,
-        &format!("key {expected_code} released"),
-        |event| matches!(event, Event::Key { code, pressed: false, repeat: false, .. } if code == expected_code),
-    )?;
+    verify_key_tap_events(&events, expected_code, expected_key, expected_text)
+}
+
+fn verify_text_events(events: &[Event], expected: &[(&str, &str, Option<&str>)]) -> Result<()> {
+    let mut downs: Vec<(&str, &str, Option<&str>)> = Vec::new();
+    let mut ups: Vec<&str> = Vec::new();
+    let mut last_mods: Option<Modifiers> = None;
+
+    for ev in events {
+        match ev {
+            Event::Key { key, code, text, pressed, repeat } => {
+                ensure!(!repeat, "unexpected key repeat during text entry: {ev:?}");
+                if !is_modifier_code(code) {
+                    if *pressed {
+                        downs.push((code.as_str(), key.as_str(), text.as_deref()));
+                    } else {
+                        ups.push(code.as_str());
+                    }
+                }
+            }
+            Event::Modifiers(m) => last_mods = Some(*m),
+            Event::Presented { .. } => {}
+            other => bail!("unexpected non-keyboard event during text entry: {other:?}"),
+        }
+    }
+
+    ensure!(
+        downs.len() == expected.len(),
+        "expected exactly {} non-modifier key presses during text entry, got {}: {downs:?}",
+        expected.len(),
+        downs.len()
+    );
+    for (idx, (actual, want)) in downs.iter().zip(expected.iter()).enumerate() {
+        ensure!(
+            actual.0 == want.0 && actual.1 == want.1 && want.2.is_none_or(|t| actual.2 == Some(t)),
+            "text key #{idx} mismatch: got {actual:?}, expected {want:?}"
+        );
+    }
+    let expected_codes: Vec<&str> = expected.iter().map(|(c, _, _)| *c).collect();
+    ensure!(ups == expected_codes, "expected key releases {expected_codes:?}, got {ups:?}");
+    if let Some(mods) = last_mods {
+        ensure!(
+            mods == Modifiers { shift: false, ctrl: false, alt: false, super_key: false },
+            "modifiers remained active after text entry: {mods:?}"
+        );
+    }
     Ok(())
 }
 
-fn wait_all_released(
+fn verify_hotkey_events(
+    events: &[Event],
+    expected_mod_code: &str,
+    expected_key_code: &str,
+    expected_key_name: Option<&str>,
+    expected_text: Option<&str>,
+    check_mod_active: impl Fn(Modifiers) -> bool,
+) -> Result<()> {
+    let mut mod_down = false;
+    let mut mod_up = false;
+    let mut active_mods = Modifiers { shift: false, ctrl: false, alt: false, super_key: false };
+    let mut non_mod_downs = Vec::new();
+    let mut non_mod_ups = Vec::new();
+    let mut saw_mod_active_at_press = false;
+
+    for ev in events {
+        match ev {
+            Event::Modifiers(m) => active_mods = *m,
+            Event::Key { key, code, text, pressed, repeat } => {
+                ensure!(!repeat, "unexpected key repeat during hotkey: {ev:?}");
+                if code == expected_mod_code {
+                    if *pressed {
+                        mod_down = true;
+                    } else {
+                        mod_up = true;
+                    }
+                } else if is_modifier_code(code) {
+                    bail!("unexpected modifier {code} during hotkey (expected {expected_mod_code}): {events:?}");
+                } else if *pressed {
+                    saw_mod_active_at_press = check_mod_active(active_mods);
+                    non_mod_downs.push((code.as_str(), key.as_str(), text.as_deref()));
+                } else {
+                    non_mod_ups.push(code.as_str());
+                }
+            }
+            Event::Presented { .. } => {}
+            other => bail!("unexpected non-keyboard event during hotkey: {other:?}"),
+        }
+    }
+
+    ensure!(mod_down && mod_up, "expected {expected_mod_code} press and release: {events:?}");
+    ensure!(saw_mod_active_at_press, "expected modifier active when {expected_key_code} was pressed: {events:?}");
+    ensure!(
+        non_mod_downs.len() == 1
+            && non_mod_downs[0].0 == expected_key_code
+            && expected_key_name.is_none_or(|k| non_mod_downs[0].1 == k)
+            && expected_text.is_none_or(|t| non_mod_downs[0].2 == Some(t)),
+        "expected single hotkey press {expected_key_code}, got {non_mod_downs:?}"
+    );
+    ensure!(
+        non_mod_ups == [expected_key_code],
+        "expected single hotkey release {expected_key_code}, got {non_mod_ups:?}"
+    );
+    ensure!(
+        active_mods == Modifiers { shift: false, ctrl: false, alt: false, super_key: false },
+        "modifiers remained active after hotkey: {active_mods:?}"
+    );
+    Ok(())
+}
+
+fn verify_release_events(
+    events: &[Event],
+    expected_button: Button,
+    expected_mod_code: &str,
+    expected_key_code: &str,
+) -> Result<()> {
+    let mut btn_ups = Vec::new();
+    let mut key_ups = Vec::new();
+    let mut last_mods: Option<Modifiers> = None;
+
+    for ev in events {
+        match ev {
+            Event::Button { button, pressed, .. } => {
+                ensure!(!pressed, "unexpected button press during release: {ev:?}");
+                btn_ups.push(*button);
+            }
+            Event::Key { code, pressed, repeat, .. } => {
+                ensure!(!pressed && !repeat, "unexpected key press/repeat during release: {ev:?}");
+                key_ups.push(code.as_str());
+            }
+            Event::Modifiers(m) => last_mods = Some(*m),
+            Event::Presented { .. } => {}
+            other => bail!("unexpected event during release: {other:?}"),
+        }
+    }
+
+    ensure!(btn_ups == [expected_button], "expected release of {expected_button:?}, got {btn_ups:?}");
+    ensure!(
+        key_ups.len() == 2 && key_ups.contains(&expected_mod_code) && key_ups.contains(&expected_key_code),
+        "expected releases of [{expected_key_code}, {expected_mod_code}], got {key_ups:?}"
+    );
+    ensure!(
+        last_mods == Some(Modifiers { shift: false, ctrl: false, alt: false, super_key: false }),
+        "expected cleared modifiers after release, got {last_mods:?}"
+    );
+    Ok(())
+}
+
+fn expect_all_released(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
     timeout: Duration,
@@ -555,23 +873,19 @@ fn wait_all_released(
     expected_key_code: &str,
     what: &str,
 ) -> Result<()> {
-    let mut btn_up = false;
-    let mut mod_up = false;
-    let mut key_up = false;
-    let mut mods_clear = false;
-    log.wait(supervisor, timeout, what, |event| {
-        match event {
-            Event::Button { button, pressed: false, .. } if *button == expected_button => btn_up = true,
-            Event::Key { code, pressed: false, repeat: false, .. } if code == expected_mod_code => mod_up = true,
-            Event::Key { code, pressed: false, repeat: false, .. } if code == expected_key_code => key_up = true,
-            Event::Modifiers(Modifiers { shift: false, ctrl: false, alt: false, super_key: false }) => {
-                mods_clear = true
-            }
-            _ => {}
-        }
+    let events = collect_until(supervisor, log, timeout, what, |evs| {
+        let btn_up =
+            evs.iter().any(|e| matches!(e, Event::Button { button, pressed: false, .. } if *button == expected_button));
+        let mod_up =
+            evs.iter().any(|e| matches!(e, Event::Key { code, pressed: false, .. } if code == expected_mod_code));
+        let key_up =
+            evs.iter().any(|e| matches!(e, Event::Key { code, pressed: false, .. } if code == expected_key_code));
+        let mods_clear = evs.iter().any(|e| {
+            matches!(e, Event::Modifiers(Modifiers { shift: false, ctrl: false, alt: false, super_key: false }))
+        });
         btn_up && mod_up && key_up && mods_clear
     })?;
-    Ok(())
+    verify_release_events(&events, expected_button, expected_mod_code, expected_key_code)
 }
 
 fn assert_no_synthetic_input(records: &[Record], label: &str) -> Result<()> {
@@ -698,8 +1012,8 @@ pub const ALL_DSL_LINES: &[(&str, &str)] = &[
 ];
 
 /// Verifies every desktop input command end-to-end through `DesktopCommandExecutor` against the
-/// focused `opendyv-lab` target window, asserting exact pointer positions, buttons, scroll deltas,
-/// keystrokes, modifiers, and held-state release in `lab.jsonl`.
+/// focused `opendyv-lab` target window, asserting exact pointer positions, button sequences, scroll
+/// deltas, keystrokes, modifiers, and held-state release in `lab.jsonl`.
 pub fn verify_full_input_suite(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
@@ -728,51 +1042,49 @@ pub fn verify_full_input_suite(
     move_px.x = Some(320.0);
     move_px.y = Some(240.0);
     session.execute_ok(supervisor, "move-abs-px", move_px)?;
-    wait_pointer_at(supervisor, log, timeout, 320.0, 240.0)?;
+    expect_move(supervisor, log, timeout, 320.0, 240.0)?;
 
     let mut move_norm = CommandBody::empty(CommandKind::Move);
     move_norm.x = Some(0.5);
     move_norm.y = Some(0.5);
     session.execute_ok(supervisor, "move-abs-norm", move_norm)?;
-    wait_pointer_at(supervisor, log, timeout, 640.0, 360.0)?;
+    expect_move(supervisor, log, timeout, 640.0, 360.0)?;
 
     let mut move_rel_1 = CommandBody::empty(CommandKind::Move);
     move_rel_1.x = Some(40.0);
     move_rel_1.y = Some(-30.0);
     move_rel_1.relative = Some(true);
     session.execute_ok(supervisor, "move-rel-pos-neg", move_rel_1)?;
-    wait_pointer_at(supervisor, log, timeout, 680.0, 330.0)?;
+    expect_move(supervisor, log, timeout, 680.0, 330.0)?;
 
     let mut move_rel_2 = CommandBody::empty(CommandKind::Move);
     move_rel_2.x = Some(-20.0);
     move_rel_2.y = Some(15.0);
     move_rel_2.relative = Some(true);
     session.execute_ok(supervisor, "move-rel-neg-pos", move_rel_2)?;
-    wait_pointer_at(supervisor, log, timeout, 660.0, 345.0)?;
+    expect_move(supervisor, log, timeout, 660.0, 345.0)?;
 
     session.execute_dsl_ok(supervisor, "dsl-move", "move 250,180")?;
-    wait_pointer_at(supervisor, log, timeout, 250.0, 180.0)?;
+    expect_move(supervisor, log, timeout, 250.0, 180.0)?;
     say(&format!("input ({label}): move abs (pixel + normalized) and rel verified"));
 
     // 2. Click (left/right/middle + single/double/triple).
     session.execute_dsl_ok(supervisor, "click-left-single", "click")?;
-    wait_button_click(supervisor, log, timeout, Button::Left, 250.0, 180.0, 1)?;
+    expect_click(supervisor, log, timeout, Button::Left, 250.0, 180.0, 1)?;
 
     let mut click_right = CommandBody::empty(CommandKind::Click);
     click_right.button = Some("right".into());
     click_right.x = Some(260.0);
     click_right.y = Some(190.0);
     session.execute_ok(supervisor, "click-right-single", click_right)?;
-    wait_pointer_at_without_buttons(supervisor, log, timeout, 260.0, 190.0)?;
-    wait_button_click(supervisor, log, timeout, Button::Right, 260.0, 190.0, 1)?;
+    expect_click(supervisor, log, timeout, Button::Right, 260.0, 190.0, 1)?;
 
     let mut click_middle = CommandBody::empty(CommandKind::Click);
     click_middle.button = Some("middle".into());
     click_middle.x = Some(270.0);
     click_middle.y = Some(200.0);
     session.execute_ok(supervisor, "click-middle-single", click_middle)?;
-    wait_pointer_at_without_buttons(supervisor, log, timeout, 270.0, 200.0)?;
-    wait_button_click(supervisor, log, timeout, Button::Middle, 270.0, 200.0, 1)?;
+    expect_click(supervisor, log, timeout, Button::Middle, 270.0, 200.0, 1)?;
 
     let mut click_double = CommandBody::empty(CommandKind::Click);
     click_double.button = Some("left".into());
@@ -780,8 +1092,7 @@ pub fn verify_full_input_suite(
     click_double.x = Some(280.0);
     click_double.y = Some(210.0);
     session.execute_ok(supervisor, "click-left-double", click_double)?;
-    wait_pointer_at_without_buttons(supervisor, log, timeout, 280.0, 210.0)?;
-    wait_button_click(supervisor, log, timeout, Button::Left, 280.0, 210.0, 2)?;
+    expect_click(supervisor, log, timeout, Button::Left, 280.0, 210.0, 2)?;
 
     let mut click_triple = CommandBody::empty(CommandKind::Click);
     click_triple.button = Some("left".into());
@@ -789,8 +1100,7 @@ pub fn verify_full_input_suite(
     click_triple.x = Some(290.0);
     click_triple.y = Some(220.0);
     session.execute_ok(supervisor, "click-left-triple", click_triple)?;
-    wait_pointer_at_without_buttons(supervisor, log, timeout, 290.0, 220.0)?;
-    wait_button_click(supervisor, log, timeout, Button::Left, 290.0, 220.0, 3)?;
+    expect_click(supervisor, log, timeout, Button::Left, 290.0, 220.0, 3)?;
     say(&format!("input ({label}): click left/right/middle and single/double/triple verified"));
 
     // 3. Drag (from -> to with left button held throughout motion).
@@ -799,37 +1109,29 @@ pub fn verify_full_input_suite(
     drag.from = Some(CommandPoint { x: 300.0, y: 250.0 });
     drag.to = Some(CommandPoint { x: 420.0, y: 310.0 });
     session.execute_ok(supervisor, "drag-left", drag)?;
-    wait_pointer_at_without_buttons(supervisor, log, timeout, 300.0, 250.0)?;
-    log.wait(supervisor, timeout, "drag left press at (300, 250)", |event| {
-        matches!(event, Event::Button { button: Button::Left, pressed: true, x, y } if at_xy(*x, *y, 300.0, 250.0))
-    })?;
-    wait_pointer_at(supervisor, log, timeout, 420.0, 310.0)?;
-    log.wait(supervisor, timeout, "drag left release at (420, 310)", |event| {
-        matches!(event, Event::Button { button: Button::Left, pressed: false, x, y } if at_xy(*x, *y, 420.0, 310.0))
-    })?;
+    expect_drag(supervisor, log, timeout, Button::Left, (300.0, 250.0), (420.0, 310.0))?;
     say(&format!("input ({label}): drag (300,250) -> (420,310) verified"));
 
     // 4. Scroll (+/- dy and +/- dx).
-    log.drain(supervisor)?;
     let mut scroll_up = CommandBody::empty(CommandKind::Scroll);
     scroll_up.dy = Some(-120.0);
     session.execute_ok(supervisor, "scroll-up", scroll_up)?;
-    wait_scroll_delta(supervisor, log, timeout, 0.0, 1.0, (420.0, 310.0))?;
+    expect_scroll_delta(supervisor, log, timeout, 0.0, 1.0, (420.0, 310.0))?;
 
     let mut scroll_down = CommandBody::empty(CommandKind::Scroll);
     scroll_down.dy = Some(240.0);
     session.execute_ok(supervisor, "scroll-down-2", scroll_down)?;
-    wait_scroll_delta(supervisor, log, timeout, 0.0, -2.0, (420.0, 310.0))?;
+    expect_scroll_delta(supervisor, log, timeout, 0.0, -2.0, (420.0, 310.0))?;
 
     let mut scroll_right = CommandBody::empty(CommandKind::Scroll);
     scroll_right.dx = Some(120.0);
     session.execute_ok(supervisor, "scroll-right", scroll_right)?;
-    wait_scroll_delta(supervisor, log, timeout, -1.0, 0.0, (420.0, 310.0))?;
+    expect_scroll_delta(supervisor, log, timeout, -1.0, 0.0, (420.0, 310.0))?;
 
     let mut scroll_left = CommandBody::empty(CommandKind::Scroll);
     scroll_left.dx = Some(-120.0);
     session.execute_ok(supervisor, "scroll-left", scroll_left)?;
-    wait_scroll_delta(supervisor, log, timeout, 1.0, 0.0, (420.0, 310.0))?;
+    expect_scroll_delta(supervisor, log, timeout, 1.0, 0.0, (420.0, 310.0))?;
     say(&format!("input ({label}): scroll +/-dy and +/-dx verified"));
 
     // 5. Press (letters + Delete vs Backspace regression + Enter, Tab, ArrowLeft).
@@ -842,48 +1144,79 @@ pub fn verify_full_input_suite(
         ("press-arrowleft", "press arrowleft", "ArrowLeft", "ArrowLeft", None),
     ] {
         session.execute_dsl_ok(supervisor, id, line)?;
-        wait_key_tap(supervisor, log, timeout, code, key, text)?;
+        expect_key_tap(supervisor, log, timeout, code, key, text)?;
     }
     say(&format!("input ({label}): press (a, Delete, Backspace, Enter, Tab, ArrowLeft) verified"));
 
-    // 6. Text ("Hi 42!"): uppercase, lowercase, space, digits, shifted punctuation.
-    session.execute_dsl_ok(supervisor, "text-mixed", "type Hi 42!")?;
-    for (code, expected_key, expected_text) in [
+    // 6. Text ("Hi 42!"): exact non-modifier keystroke sequence with zero extra keys.
+    let expected_text_keys = [
         ("KeyH", "H", Some("H")),
         ("KeyI", "i", Some("i")),
         ("Space", "Space", Some(" ")),
         ("Digit4", "4", Some("4")),
         ("Digit2", "2", Some("2")),
         ("Digit1", "!", Some("!")),
-    ] {
-        wait_key_tap(supervisor, log, timeout, code, expected_key, expected_text)?;
-    }
+    ];
+    session.execute_dsl_ok(supervisor, "text-mixed", "type Hi 42!")?;
+    let mut text_events = collect_until(supervisor, log, timeout, "text \"Hi 42!\" completion", |evs| {
+        let saw_bang_up = evs.iter().any(|e| matches!(e, Event::Key { code, pressed: false, .. } if code == "Digit1"));
+        let mods_clear = evs
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Modifiers(m) => {
+                    Some(*m == Modifiers { shift: false, ctrl: false, alt: false, super_key: false })
+                }
+                _ => None,
+            })
+            .unwrap_or(false);
+        saw_bang_up && mods_clear
+    })?;
+    pause(Duration::from_millis(80))?;
+    text_events.extend(log.drain(supervisor)?.into_iter().map(|r| r.event));
+    verify_text_events(&text_events, &expected_text_keys)?;
     say(&format!("input ({label}): text \"Hi 42!\" verified"));
 
     // 7. Hold + release via DSL (verifies `hold left` presses Left mouse button, not ArrowLeft).
-    log.drain(supervisor)?;
     session.execute_dsl_ok(supervisor, "dsl-hold-left", "hold left")?;
-    let mut saw_arrow_left = false;
-    log.wait(supervisor, timeout, "hold left button press", |event| {
-        if matches!(event, Event::Key { code, .. } if code == "ArrowLeft") {
-            saw_arrow_left = true;
-        }
-        matches!(event, Event::Button { button: Button::Left, pressed: true, .. })
+    let hold_btn_events = collect_until(supervisor, log, timeout, "hold left button press", |evs| {
+        evs.iter().any(|e| matches!(e, Event::Button { button: Button::Left, pressed: true, .. }))
     })?;
-    ensure!(!saw_arrow_left, "`hold left` erroneously pressed ArrowLeft instead of Left mouse button");
+    ensure!(
+        hold_btn_events.iter().all(|e| !matches!(e, Event::Key { .. })),
+        "`hold left` erroneously emitted key event(s): {hold_btn_events:?}"
+    );
+    ensure!(
+        hold_btn_events.iter().filter(|e| matches!(e, Event::Button { .. })).count() == 1,
+        "expected exactly one button event for `hold left`, got {hold_btn_events:?}"
+    );
 
     session.execute_dsl_ok(supervisor, "dsl-hold-shift", "hold shift")?;
-    log.wait(supervisor, timeout, "hold shift modifier active", |event| {
-        matches!(event, Event::Modifiers(Modifiers { shift: true, ctrl: false, alt: false, super_key: false }))
+    let hold_shift_events = collect_until(supervisor, log, timeout, "hold shift modifier active", |evs| {
+        let key_down = evs.iter().any(|e| matches!(e, Event::Key { code, pressed: true, .. } if code == "ShiftLeft"));
+        let mod_on = evs.iter().any(|e| {
+            matches!(e, Event::Modifiers(Modifiers { shift: true, ctrl: false, alt: false, super_key: false }))
+        });
+        key_down && mod_on
     })?;
+    ensure!(
+        hold_shift_events.iter().all(|e| !matches!(e, Event::Button { .. })),
+        "unexpected button event during `hold shift`: {hold_shift_events:?}"
+    );
 
     session.execute_dsl_ok(supervisor, "dsl-hold-b", "hold b")?;
-    log.wait(supervisor, timeout, "hold key B pressed", |event| {
-        matches!(event, Event::Key { code, key, pressed: true, repeat: false, .. } if code == "KeyB" && key == "B")
+    let hold_b_events = collect_until(supervisor, log, timeout, "hold key B pressed", |evs| {
+        evs.iter().any(
+            |e| matches!(e, Event::Key { code, key, pressed: true, repeat: false, .. } if code == "KeyB" && key == "B"),
+        )
     })?;
+    ensure!(
+        hold_b_events.iter().filter(|e| matches!(e, Event::Key { .. })).count() == 1,
+        "expected exactly one key event for `hold b`, got {hold_b_events:?}"
+    );
 
     session.execute_dsl_ok(supervisor, "dsl-release", "release")?;
-    wait_all_released(
+    expect_all_released(
         supervisor,
         log,
         timeout,
@@ -896,59 +1229,58 @@ pub fn verify_full_input_suite(
 
     // 8. Hotkey (shift+a, ctrl+c, cmd+z -> Control+Z on Linux).
     session.execute_dsl_ok(supervisor, "hotkey-shift-a", "hotkey shift+a")?;
-    log.wait(supervisor, timeout, "hotkey shift active", |event| {
-        matches!(event, Event::Modifiers(Modifiers { shift: true, ctrl: false, alt: false, super_key: false }))
+    let hk_shift = collect_until(supervisor, log, timeout, "hotkey shift+a completed", |evs| {
+        let key_up = evs.iter().any(|e| matches!(e, Event::Key { code, pressed: false, .. } if code == "KeyA"));
+        let mod_up = evs.iter().any(|e| matches!(e, Event::Key { code, pressed: false, .. } if code == "ShiftLeft"));
+        let cleared = evs
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Modifiers(m) => {
+                    Some(*m == Modifiers { shift: false, ctrl: false, alt: false, super_key: false })
+                }
+                _ => None,
+            })
+            .unwrap_or(false);
+        key_up && mod_up && cleared
     })?;
-    log.wait(supervisor, timeout, "hotkey Shift+A key press", |event| {
-        matches!(
-            event,
-            Event::Key { key, code, text, pressed: true, repeat: false }
-                if code == "KeyA" && key == "A" && text.as_deref() == Some("A")
-        )
-    })?;
-    let (mut a_up, mut shift_up) = (false, false);
-    log.wait(supervisor, timeout, "hotkey shift+a released", |event| {
-        a_up |= matches!(event, Event::Key { code, pressed: false, repeat: false, .. } if code == "KeyA");
-        shift_up |=
-            matches!(event, Event::Modifiers(Modifiers { shift: false, ctrl: false, alt: false, super_key: false }));
-        a_up && shift_up
-    })?;
+    verify_hotkey_events(&hk_shift, "ShiftLeft", "KeyA", Some("A"), Some("A"), |m| m.shift && !m.ctrl && !m.alt)?;
 
     session.execute_dsl_ok(supervisor, "hotkey-ctrl-c", "hotkey ctrl+c")?;
-    log.wait(supervisor, timeout, "hotkey ctrl active", |event| {
-        matches!(event, Event::Modifiers(Modifiers { shift: false, ctrl: true, alt: false, super_key: false }))
+    let hk_ctrl = collect_until(supervisor, log, timeout, "hotkey ctrl+c completed", |evs| {
+        let key_up = evs.iter().any(|e| matches!(e, Event::Key { code, pressed: false, .. } if code == "KeyC"));
+        let mod_up = evs.iter().any(|e| matches!(e, Event::Key { code, pressed: false, .. } if code == "ControlLeft"));
+        let cleared = evs
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Modifiers(m) => {
+                    Some(*m == Modifiers { shift: false, ctrl: false, alt: false, super_key: false })
+                }
+                _ => None,
+            })
+            .unwrap_or(false);
+        key_up && mod_up && cleared
     })?;
-    log.wait(
-        supervisor,
-        timeout,
-        "hotkey Ctrl+C key press",
-        |event| matches!(event, Event::Key { code, pressed: true, repeat: false, .. } if code == "KeyC"),
-    )?;
-    let (mut c_up, mut ctrl_up) = (false, false);
-    log.wait(supervisor, timeout, "hotkey ctrl+c released", |event| {
-        c_up |= matches!(event, Event::Key { code, pressed: false, repeat: false, .. } if code == "KeyC");
-        ctrl_up |=
-            matches!(event, Event::Modifiers(Modifiers { shift: false, ctrl: false, alt: false, super_key: false }));
-        c_up && ctrl_up
-    })?;
+    verify_hotkey_events(&hk_ctrl, "ControlLeft", "KeyC", None, None, |m| m.ctrl && !m.shift && !m.alt)?;
 
     session.execute_dsl_ok(supervisor, "hotkey-cmd-z", "hotkey cmd+z")?;
-    log.wait(supervisor, timeout, "hotkey cmd->ctrl active", |event| {
-        matches!(event, Event::Modifiers(Modifiers { shift: false, ctrl: true, alt: false, super_key: false }))
+    let hk_cmd = collect_until(supervisor, log, timeout, "hotkey cmd+z completed", |evs| {
+        let key_up = evs.iter().any(|e| matches!(e, Event::Key { code, pressed: false, .. } if code == "KeyZ"));
+        let mod_up = evs.iter().any(|e| matches!(e, Event::Key { code, pressed: false, .. } if code == "ControlLeft"));
+        let cleared = evs
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Modifiers(m) => {
+                    Some(*m == Modifiers { shift: false, ctrl: false, alt: false, super_key: false })
+                }
+                _ => None,
+            })
+            .unwrap_or(false);
+        key_up && mod_up && cleared
     })?;
-    log.wait(
-        supervisor,
-        timeout,
-        "hotkey Cmd+Z key press",
-        |event| matches!(event, Event::Key { code, pressed: true, repeat: false, .. } if code == "KeyZ"),
-    )?;
-    let (mut z_up, mut cmd_ctrl_up) = (false, false);
-    log.wait(supervisor, timeout, "hotkey cmd+z released", |event| {
-        z_up |= matches!(event, Event::Key { code, pressed: false, repeat: false, .. } if code == "KeyZ");
-        cmd_ctrl_up |=
-            matches!(event, Event::Modifiers(Modifiers { shift: false, ctrl: false, alt: false, super_key: false }));
-        z_up && cmd_ctrl_up
-    })?;
+    verify_hotkey_events(&hk_cmd, "ControlLeft", "KeyZ", None, None, |m| m.ctrl && !m.shift && !m.alt)?;
     say(&format!("input ({label}): hotkey (shift+a, ctrl+c, cmd+z) verified"));
 
     session.shutdown_and_finish(supervisor)?;
@@ -957,8 +1289,9 @@ pub fn verify_full_input_suite(
 
 /// Verifies deterministic release of held mouse buttons and keys on:
 /// 1. explicit `DesktopCommandExecutor::release_all()`,
-/// 2. command cancellation (`execute_cancellable` cancelled mid-command), and
-/// 3. session exit / `Drop` of `DesktopCommandExecutor` without calling `release_all()`.
+/// 2. command cancellation (`execute_cancellable` cancelled mid-command),
+/// 3. explicit `DesktopCommandExecutor::shutdown()` BEFORE dropping the executor, and
+/// 4. session exit / `Drop` of `DesktopCommandExecutor` without calling `release_all()` or `shutdown()`.
 pub fn verify_teardown_release(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
@@ -976,9 +1309,8 @@ pub fn verify_teardown_release(
         session.ready.executor_backend
     );
 
-    // Move inside the window so button events are always logged at a deterministic coordinate.
     session.execute_dsl_ok(supervisor, "teardown-move", "move 350,260")?;
-    wait_pointer_at(supervisor, log, timeout, 350.0, 260.0)?;
+    expect_move(supervisor, log, timeout, 350.0, 260.0)?;
 
     // (a) Explicit `release_all()`.
     session.execute_dsl_ok(supervisor, "hold-a-btn", "hold left")?;
@@ -997,7 +1329,7 @@ pub fn verify_teardown_release(
         |event| matches!(event, Event::Key { code, pressed: true, repeat: false, .. } if code == "KeyK"),
     )?;
     session.release_all(supervisor)?;
-    wait_all_released(
+    expect_all_released(
         supervisor,
         log,
         timeout,
@@ -1028,7 +1360,7 @@ pub fn verify_teardown_release(
         !cancel_res.ok && cancel_res.error.as_deref().is_some_and(|e| e.to_lowercase().contains("cancel")),
         "expected cancelled command error, got {cancel_res:?}"
     );
-    wait_all_released(
+    expect_all_released(
         supervisor,
         log,
         timeout,
@@ -1038,24 +1370,59 @@ pub fn verify_teardown_release(
         "cancel releasing KeyM, ControlLeft, and Right",
     )?;
 
-    // (c) Dropping `DesktopCommandExecutor` on session exit without calling `release_all()`.
-    session.execute_dsl_ok(supervisor, "hold-c-btn", "hold middle")?;
+    // (c) Explicit `shutdown()` releases every held input BEFORE the executor is dropped.
+    session.execute_dsl_ok(supervisor, "hold-c-btn", "hold left")?;
+    log.wait(supervisor, timeout, "left button held before shutdown", |event| {
+        matches!(event, Event::Button { button: Button::Left, pressed: true, .. })
+    })?;
+    session.execute_dsl_ok(supervisor, "hold-c-mod", "hold ctrl")?;
+    log.wait(supervisor, timeout, "ctrl held before shutdown", |event| {
+        matches!(event, Event::Modifiers(Modifiers { ctrl: true, .. }))
+    })?;
+    session.execute_dsl_ok(supervisor, "hold-c-key", "hold p")?;
+    log.wait(
+        supervisor,
+        timeout,
+        "KeyP held before shutdown",
+        |event| matches!(event, Event::Key { code, pressed: true, repeat: false, .. } if code == "KeyP"),
+    )?;
+    session.shutdown(supervisor)?;
+    expect_all_released(
+        supervisor,
+        log,
+        timeout,
+        Button::Left,
+        "ControlLeft",
+        "KeyP",
+        "shutdown() releasing KeyP, ControlLeft, and Left before Drop",
+    )?;
+    session.drop_and_finish(supervisor)?;
+
+    // (d) Dropping a fresh `DesktopCommandExecutor` on session exit without calling `release_all()`
+    // or `shutdown()`.
+    let mut drop_session = ProbeSession::start(supervisor, "input-teardown-drop", false, None, &[], timeout)?;
+    ensure!(
+        drop_session.ready.executor_backend == expected_backend,
+        "expected backend {expected_backend:?} in Drop teardown probe, got {:?}",
+        drop_session.ready.executor_backend
+    );
+    drop_session.execute_dsl_ok(supervisor, "hold-d-btn", "hold middle")?;
     log.wait(supervisor, timeout, "middle button held before drop", |event| {
         matches!(event, Event::Button { button: Button::Middle, pressed: true, .. })
     })?;
-    session.execute_dsl_ok(supervisor, "hold-c-mod", "hold shift")?;
+    drop_session.execute_dsl_ok(supervisor, "hold-d-mod", "hold shift")?;
     log.wait(supervisor, timeout, "shift held before drop", |event| {
         matches!(event, Event::Modifiers(Modifiers { shift: true, .. }))
     })?;
-    session.execute_dsl_ok(supervisor, "hold-c-key", "hold q")?;
+    drop_session.execute_dsl_ok(supervisor, "hold-d-key", "hold q")?;
     log.wait(
         supervisor,
         timeout,
         "KeyQ held before drop",
         |event| matches!(event, Event::Key { code, pressed: true, repeat: false, .. } if code == "KeyQ"),
     )?;
-    session.drop_and_finish(supervisor)?;
-    wait_all_released(
+    drop_session.drop_and_finish(supervisor)?;
+    expect_all_released(
         supervisor,
         log,
         timeout,
@@ -1065,15 +1432,117 @@ pub fn verify_teardown_release(
         "Drop releasing KeyQ, ShiftLeft, and Middle",
     )?;
 
-    say(&format!("teardown ({label}): release_all, cancellation, and Drop released all held keys and buttons"));
+    say(&format!(
+        "teardown ({label}): release_all, cancellation, shutdown(), and Drop released all held keys and buttons"
+    ));
     Ok(())
 }
 
-/// Verifies `--dry-run` executes every desktop command and DSL line cleanly while delivering zero
-/// synthetic input events to `opendyv-lab`.
+/// Runs the real `opendyv run --dry-run` against an in-process `MockServer` + `MockPeer`, sending
+/// every structured desktop input command over WebRTC DataChannel and verifying every result
+/// reports `ok: true, output: "dry-run"`.
+fn run_app_dry_run_session(
+    supervisor: &mut Supervisor,
+    app_bin: &Path,
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<usize> {
+    let structured = all_desktop_input_commands();
+    let expected_ids: Vec<&'static str> = structured.iter().map(|(id, _)| *id).collect();
+    let mut updates: Vec<CommandUpdate> = structured
+        .into_iter()
+        .map(|(id, body)| CommandUpdate {
+            op: CommandUpdateOp::Ready,
+            id: id.into(),
+            input_video_capture_ntp_ms: None,
+            command: Some(body),
+            preview: None,
+            append: None,
+            field: None,
+            command_type: None,
+        })
+        .collect();
+    updates.push(CommandUpdate {
+        op: CommandUpdateOp::Ready,
+        id: "stop-dry-run".into(),
+        input_video_capture_ntp_ms: None,
+        command: Some(CommandBody::empty(CommandKind::Stop)),
+        preview: None,
+        append: None,
+        field: None,
+        command_type: None,
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("cannot build Tokio runtime for dry-run mock server")?;
+
+    let peer = MockPeer::with_open_script(vec![PeerAction::SessionCreated, PeerAction::commands(1, updates)]);
+    let server = rt
+        .block_on(MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..MockConfig::default() }))
+        .context("cannot start local mock server for opendyv run --dry-run")?;
+    let signaling_url = server.signaling_url();
+
+    let mut run_env: Vec<(&str, &str)> = Vec::with_capacity(extra_env.len() + 1);
+    run_env.extend_from_slice(extra_env);
+    run_env.push(("OPENDYV_ACCESS_TOKEN", "synthetic-lab-dry-run-token"));
+
+    let run_res = supervisor.run_named_with(
+        "opendyv-run-dry-run",
+        app_bin,
+        [
+            "run",
+            "--dry-run",
+            "--no-video",
+            "--no-ice-servers",
+            "--no-discovery",
+            "--signaling-url",
+            signaling_url.as_str(),
+        ],
+        &run_env,
+        deadline(timeout)?,
+    );
+
+    let obs = peer.observation();
+    rt.block_on(async {
+        peer.shutdown().await;
+        server.shutdown().await;
+    });
+    run_res?;
+
+    let mut results_by_id: HashMap<String, CommandExecutionResult> = HashMap::new();
+    for ev in &obs.received {
+        if let ClientEvent::ComputerCommandResults { batch_seq: Some(1), results } = ev {
+            for res in results {
+                results_by_id.insert(res.command_id.clone(), res.clone());
+            }
+        }
+    }
+    for id in &expected_ids {
+        let res = results_by_id
+            .get(*id)
+            .with_context(|| format!("opendyv run --dry-run omitted command result for {id:?}: {obs:?}"))?;
+        ensure!(
+            res.ok && res.output.as_deref() == Some("dry-run"),
+            "opendyv run --dry-run returned unexpected result for {id}: {res:?}"
+        );
+    }
+    let stop_res = results_by_id
+        .get("stop-dry-run")
+        .with_context(|| format!("opendyv run --dry-run omitted stop result: {obs:?}"))?;
+    ensure!(stop_res.ok, "opendyv run --dry-run failed stop command: {stop_res:?}");
+    Ok(expected_ids.len())
+}
+
+/// Verifies `--dry-run` through the real `opendyv` application binary (`opendyv exec --dry-run` for
+/// every DSL line and `opendyv run --dry-run` over loopback WebRTC for every structured desktop
+/// command), asserting zero synthetic input events reach `opendyv-lab`.
 pub fn verify_dry_run_isolation(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
+    app_bin: &Path,
     label: &str,
     extra_env: &[(&str, &str)],
     timeout: Duration,
@@ -1082,39 +1551,30 @@ pub fn verify_dry_run_isolation(
     pause(Duration::from_millis(100))?;
     log.drain(supervisor)?;
 
-    let mut session = ProbeSession::start(supervisor, "input-dry-run", true, None, extra_env, timeout)?;
-    ensure!(
-        session.ready.executor_backend == InputBackendKind::DryRun,
-        "expected InputBackendKind::DryRun in --dry-run probe, got {:?}",
-        session.ready.executor_backend
-    );
-
-    let structured = all_desktop_input_commands();
-    let structured_count = structured.len();
-    for (id, cmd) in structured {
-        let res = session.execute(supervisor, id, cmd)?;
-        ensure!(
-            res.ok && res.output.as_deref() == Some("dry-run"),
-            "expected dry-run ok response for {id}, got {res:?}"
-        );
-    }
     for (id, line) in ALL_DSL_LINES {
-        let res = session.execute_dsl(supervisor, id, line)?;
+        let output = supervisor.run_named_with(
+            "opendyv-exec-dry-run",
+            app_bin,
+            ["exec", "--dry-run", line],
+            extra_env,
+            deadline(timeout)?,
+        )?;
+        let res: CommandExecutionResult = serde_json::from_slice(&output.stdout)
+            .with_context(|| format!("cannot parse `opendyv exec --dry-run` JSON for {id} ({line:?})"))?;
         ensure!(
             res.ok && res.output.as_deref() == Some("dry-run"),
-            "expected dry-run ok response for {id} ({line:?}), got {res:?}"
+            "expected dry-run ok response from `opendyv exec --dry-run {line:?}`, got {res:?}"
         );
     }
 
-    session.release_all(supervisor)?;
-    session.drop_and_finish(supervisor)?;
+    let structured_count = run_app_dry_run_session(supervisor, app_bin, extra_env, timeout)?;
 
     pause(SETTLE)?;
     let records = log.drain(supervisor)?;
     assert_no_synthetic_input(&records, label)?;
 
     say(&format!(
-        "dry-run ({label}): {structured_count} structured commands + {} DSL lines produced 0 synthetic events",
+        "dry-run ({label}): opendyv run --dry-run ({structured_count} structured commands) + opendyv exec --dry-run ({} DSL lines) produced 0 synthetic events",
         ALL_DSL_LINES.len()
     ));
     Ok(())
@@ -1164,7 +1624,8 @@ pub fn verify_wayland_unavailable(
     }
     session.shutdown_and_finish(supervisor)?;
 
-    // Explicitly forced Portal backend without RemoteDesktop must fail cleanly (no hang, no ok: true).
+    // Explicitly forced Portal backend without RemoteDesktop must fail with a specific portal
+    // initialization reason, not merely a generic backend-name wrapper.
     let mut portal_session = ProbeSession::start(
         supervisor,
         "input-wayland-portal-missing",
@@ -1179,13 +1640,18 @@ pub fn verify_wayland_unavailable(
     let portal_res = portal_session.execute(supervisor, "forced-portal-move", move_cmd.clone())?;
     ensure!(!portal_res.ok, "forced Portal backend without RemoteDesktop must fail, got {portal_res:?}");
     let portal_err = portal_res.error.as_deref().unwrap_or("");
-    ensure!(
-        portal_err.contains("RemoteDesktop") || portal_err.contains("LinuxWaylandPortal"),
-        "unexpected forced Portal error: {portal_err:?}"
-    );
+    let has_specific_portal_reason = portal_err.contains("RemoteDesktop")
+        && (portal_err.contains("UnknownInterface")
+            || portal_err.contains("UnknownMethod")
+            || portal_err.contains("ServiceUnknown")
+            || portal_err.contains("PortalNotFound")
+            || portal_err.contains("CreateSession")
+            || portal_err.contains("SelectDevices")
+            || portal_err.contains("RemoteDesktop unavailable"));
+    ensure!(has_specific_portal_reason, "expected actionable missing-RemoteDesktop portal error, got {portal_err:?}");
     portal_session.shutdown_and_finish(supervisor)?;
 
-    // Explicitly forced ydotool backend without ydotoold socket must fail cleanly.
+    // Explicitly forced ydotool backend without ydotoold socket must report the unreachable socket.
     let mut ydotool_session = ProbeSession::start(
         supervisor,
         "input-wayland-ydotool-missing",
@@ -1198,8 +1664,8 @@ pub fn verify_wayland_unavailable(
     ensure!(!ydotool_res.ok, "forced ydotool backend without ydotoold must fail, got {ydotool_res:?}");
     let ydotool_err = ydotool_res.error.as_deref().unwrap_or("");
     ensure!(
-        ydotool_err.contains("ydotool") || ydotool_err.contains("ydotoold"),
-        "unexpected forced ydotool error: {ydotool_err:?}"
+        ydotool_err.contains("ydotoold 1.x datagram socket is not reachable"),
+        "expected actionable unreachable ydotoold socket error, got {ydotool_err:?}"
     );
     ydotool_session.shutdown_and_finish(supervisor)?;
 
@@ -1208,17 +1674,31 @@ pub fn verify_wayland_unavailable(
     assert_no_synthetic_input(&records, "wayland unavailable")?;
 
     say(&format!(
-        "input (wayland Unavailable): auto-detect reported Unavailable; all {count} commands + forced Portal/ydotool reported explicit errors with 0 events"
+        "input (wayland Unavailable): auto-detect reported Unavailable; all {count} commands + forced Portal/ydotool reported actionable errors with 0 events"
     ));
     Ok(())
 }
 
+fn read_ydotool_calls(path: &Path, expected_socket: &str) -> Result<Vec<Vec<String>>> {
+    let raw = fs::read_to_string(path).with_context(|| format!("missing ydotool log {}", path.display()))?;
+    raw.lines()
+        .map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line)?;
+            ensure!(v["socket"].as_str() == Some(expected_socket), "unexpected YDOTOOL_SOCKET in {v}");
+            let args: Vec<String> = serde_json::from_value(v["args"].clone())?;
+            Ok(args)
+        })
+        .collect()
+}
+
 /// Verifies hardened `ydotool` 1.x fallback auto-detection (`AF_UNIX/SOCK_DGRAM` socket + `--help`
-/// probe), `--` CLI option termination, full command coverage, teardown release, and `--dry-run`
+/// probe), `--` CLI option termination, full command coverage (including explicit `release`),
+/// rejection of unsupported inputs with 0 CLI calls, LIFO Drop teardown, and `--dry-run`
 /// zero-invocation isolation inside the live Wayland session.
 pub fn verify_wayland_ydotool_fallback(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
+    app_bin: &Path,
     timeout: Duration,
     say: &dyn Fn(&str),
 ) -> Result<()> {
@@ -1254,8 +1734,9 @@ if len(args) >= 2 and args[0] == "mousemove" and args[1] == "--help":
         ("OPENDYV_YDOTOOL_LOG", log_str.as_str()),
     ];
 
-    // 1. `--dry-run` must not invoke `ydotool` at all (not even `mousemove --help`).
-    verify_dry_run_isolation(supervisor, log, "wayland ydotool env", &extra_env, timeout, say)?;
+    // 1. Real `opendyv exec --dry-run` and `opendyv run --dry-run` must not invoke `ydotool` at all
+    //    (not even `mousemove --help`).
+    verify_dry_run_isolation(supervisor, log, app_bin, "wayland ydotool env", &extra_env, timeout, say)?;
     ensure!(
         !invocations_log.exists(),
         "ydotool stub was invoked during --dry-run: {:?}",
@@ -1270,9 +1751,6 @@ if len(args) >= 2 and args[0] == "mousemove" and args[1] == "--help":
         session.ready.executor_backend
     );
 
-    // Move abs, move rel with negative deltas (`--` safety), clicks, drag, scrolls (`--` safety),
-    // text with leading dash + backslash + newline, press delete, hold + release, hotkey, and
-    // drop-time release of held button + key.
     let mut move_abs = CommandBody::empty(CommandKind::Move);
     move_abs.x = Some(320.0);
     move_abs.y = Some(240.0);
@@ -1304,34 +1782,60 @@ if len(args) >= 2 and args[0] == "mousemove" and args[1] == "--help":
     text.text = Some("-v\\ok\n".into());
     session.execute_ok(supervisor, "ydo-text", text)?;
 
-    // Unsupported ydotool commands must return explicit `ok: false` errors, never silent `ok: true`.
+    // Unsupported commands must fail with actionable reasons AND add 0 CLI invocations.
+    let calls_before_rejects = read_ydotool_calls(&invocations_log, &sock_str)?.len();
+
     let mut non_ascii_text = CommandBody::empty(CommandKind::Text);
     non_ascii_text.text = Some("café".into());
     let non_ascii_res = session.execute(supervisor, "ydo-non-ascii", non_ascii_text)?;
-    ensure!(!non_ascii_res.ok, "ydotool must reject non-ASCII text, got {non_ascii_res:?}");
+    ensure!(
+        !non_ascii_res.ok && non_ascii_res.error.as_deref().is_some_and(|e| e.to_ascii_lowercase().contains("ascii")),
+        "expected ASCII restriction error from ydotool text, got {non_ascii_res:?}"
+    );
+    let calls_after_non_ascii = read_ydotool_calls(&invocations_log, &sock_str)?.len();
+    ensure!(
+        calls_after_non_ascii == calls_before_rejects,
+        "rejected non-ASCII text invoked ydotool {} time(s)",
+        calls_after_non_ascii - calls_before_rejects
+    );
 
     let mut bad_drag = CommandBody::empty(CommandKind::Drag);
     bad_drag.to = Some(CommandPoint { x: 200.0, y: 200.0 });
     let bad_drag_res = session.execute(supervisor, "ydo-abs-drag-no-from", bad_drag)?;
-    ensure!(!bad_drag_res.ok, "ydotool must reject absolute drag without 'from', got {bad_drag_res:?}");
+    ensure!(
+        !bad_drag_res.ok
+            && bad_drag_res.error.as_deref().is_some_and(|e| e.contains("without an explicit start point")),
+        "expected explicit missing-start-point drag error from ydotool, got {bad_drag_res:?}"
+    );
+    let calls_after_bad_drag = read_ydotool_calls(&invocations_log, &sock_str)?.len();
+    ensure!(
+        calls_after_bad_drag == calls_before_rejects,
+        "rejected absolute drag without 'from' invoked ydotool {} time(s)",
+        calls_after_bad_drag - calls_before_rejects
+    );
 
     session.execute_dsl_ok(supervisor, "ydo-press-del", "press delete")?;
     session.execute_dsl_ok(supervisor, "ydo-hotkey", "hotkey ctrl+c")?;
+
+    // Explicit `release` command must release held inputs in LIFO order before session exit.
+    let calls_before_explicit_release = read_ydotool_calls(&invocations_log, &sock_str)?.len();
+    session.execute_dsl_ok(supervisor, "ydo-hold-left", "hold left")?;
+    session.execute_dsl_ok(supervisor, "ydo-hold-ctrl", "hold ctrl")?;
+    session.execute_dsl_ok(supervisor, "ydo-explicit-release", "release")?;
+    let explicit_release_slice = &read_ydotool_calls(&invocations_log, &sock_str)?[calls_before_explicit_release..];
+    let ctrl_up = explicit_release_slice.iter().position(|c| c.iter().map(String::as_str).eq(["key", "--", "29:0"]));
+    let left_up = explicit_release_slice.iter().position(|c| c.iter().map(String::as_str).eq(["click", "--", "0x80"]));
+    ensure!(
+        matches!((ctrl_up, left_up), (Some(c), Some(l)) if c < l),
+        "expected explicit `release` to release Ctrl (29:0) before Left (0x80), got {explicit_release_slice:?}"
+    );
+
+    // Fresh holds released via Drop teardown on process exit.
     session.execute_dsl_ok(supervisor, "ydo-hold-btn", "hold middle")?;
     session.execute_dsl_ok(supervisor, "ydo-hold-key", "hold shift")?;
     session.drop_and_finish(supervisor)?;
 
-    let raw = fs::read_to_string(&invocations_log).context("missing ydotool invocations log")?;
-    let calls: Vec<Vec<String>> = raw
-        .lines()
-        .map(|line| {
-            let v: serde_json::Value = serde_json::from_str(line)?;
-            ensure!(v["socket"].as_str() == Some(sock_str.as_str()), "unexpected YDOTOOL_SOCKET in {v}");
-            let args: Vec<String> = serde_json::from_value(v["args"].clone())?;
-            Ok(args)
-        })
-        .collect::<Result<_>>()?;
-
+    let calls = read_ydotool_calls(&invocations_log, &sock_str)?;
     let has = |expected: &[&str]| calls.iter().any(|c| c.iter().map(String::as_str).eq(expected.iter().copied()));
     ensure!(has(&["mousemove", "--help"]), "expected ydotool 1.x CLI capability probe");
     ensure!(
@@ -1342,7 +1846,6 @@ if len(args) >= 2 and args[0] == "mousemove" and args[1] == "--help":
     let right_down = calls.iter().filter(|c| c.iter().map(String::as_str).eq(["click", "--", "0x41"])).count();
     let right_up = calls.iter().filter(|c| c.iter().map(String::as_str).eq(["click", "--", "0x81"])).count();
     ensure!(right_down == 2 && right_up == 2, "expected 2 right click pairs, got down={right_down} up={right_up}");
-    // Drag relative segment: (180 - 100, 90 - 120) = (80, -30) with `--`, bracketed by left down/up.
     ensure!(has(&["click", "--", "0x40"]), "expected drag left press (0x40), got {calls:?}");
     ensure!(has(&["mousemove", "--", "80", "-30"]), "expected `--`-terminated relative drag segment, got {calls:?}");
     ensure!(has(&["click", "--", "0x80"]), "expected drag left release (0x80), got {calls:?}");
@@ -1350,7 +1853,6 @@ if len(args) >= 2 and args[0] == "mousemove" and args[1] == "--help":
         has(&["mousemove", "--wheel", "--", "0", "1"]) && has(&["mousemove", "--wheel", "--", "-1", "0"]),
         "expected `--`-terminated vertical/horizontal wheel scrolls, got {calls:?}"
     );
-    // Leading-dash text must be preceded by `--` and split around `\` and `\n`.
     ensure!(
         calls.iter().any(
             |c| c.first().map(String::as_str) == Some("type") && c.windows(2).any(|w| w[0] == "--" && w[1] == "-v")
@@ -1363,8 +1865,6 @@ if len(args) >= 2 and args[0] == "mousemove" and args[1] == "--help":
         ),
         "expected `--`-terminated `type -- ok` chunk after backslash split, got {calls:?}"
     );
-    // KEY_DELETE = 111, KEY_BACKSLASH = 43, KEY_ENTER = 28, KEY_LEFTCTRL = 29, KEY_C = 46,
-    // KEY_LEFTSHIFT = 42, middle up = 0x82.
     ensure!(has(&["key", "--", "111:1"]), "expected Delete press (evdev 111), got {calls:?}");
     ensure!(has(&["key", "--", "111:0"]), "expected Delete release (evdev 111), got {calls:?}");
     ensure!(has(&["key", "--", "29:1"]) && has(&["key", "--", "29:0"]), "expected Ctrl hotkey press/release");
@@ -1380,7 +1880,7 @@ if len(args) >= 2 and args[0] == "mousemove" and args[1] == "--help":
 
     let _ = fs::remove_file(&sock_path);
     say(&format!(
-        "input (wayland LinuxYdotool fallback): auto-detected via SOCK_DGRAM + 1.x CLI probe; {} `--`-safe invocations + error rejection + LIFO teardown + dry-run verified",
+        "input (wayland LinuxYdotool fallback): auto-detected via SOCK_DGRAM + 1.x CLI probe; {} `--`-safe invocations + error rejection + explicit release + LIFO Drop teardown + dry-run verified",
         calls.len()
     ));
     Ok(())
@@ -1436,5 +1936,69 @@ mod tests {
         assert_no_synthetic_input(std::slice::from_ref(&presented), "ok").unwrap();
         let motion = Record { t_us: 2, event: Event::Motion { x: 10.0, y: 20.0 } };
         assert!(assert_no_synthetic_input(&[presented, motion], "fail").is_err());
+    }
+
+    #[test]
+    fn strict_event_verifiers_reject_stray_clicks_extra_keys_early_drag_release_and_bad_scroll() {
+        // Extra right click mixed into a left click must fail.
+        let stray_click = [
+            Event::Button { button: Button::Right, pressed: true, x: Some(250.0), y: Some(180.0) },
+            Event::Button { button: Button::Left, pressed: true, x: Some(250.0), y: Some(180.0) },
+            Event::Button { button: Button::Left, pressed: false, x: Some(250.0), y: Some(180.0) },
+        ];
+        assert!(verify_click_events(&stray_click, Button::Left, 250.0, 180.0, 1).is_err());
+
+        // Extra 'X' in "HiX 42!" must fail text verification.
+        let key_ev = |code: &str, key: &str, text: Option<&str>, pressed| Event::Key {
+            key: key.into(),
+            code: code.into(),
+            text: text.map(Into::into),
+            pressed,
+            repeat: false,
+        };
+        let extra_text = [
+            key_ev("KeyH", "H", Some("H"), true),
+            key_ev("KeyH", "h", Some("h"), false),
+            key_ev("KeyI", "i", Some("i"), true),
+            key_ev("KeyI", "i", Some("i"), false),
+            key_ev("KeyX", "X", Some("X"), true),
+            key_ev("KeyX", "x", Some("x"), false),
+            key_ev("Space", "Space", Some(" "), true),
+            key_ev("Space", "Space", Some(" "), false),
+            key_ev("Digit4", "4", Some("4"), true),
+            key_ev("Digit4", "4", Some("4"), false),
+            key_ev("Digit2", "2", Some("2"), true),
+            key_ev("Digit2", "2", Some("2"), false),
+            key_ev("Digit1", "!", Some("!"), true),
+            key_ev("Digit1", "1", Some("1"), false),
+        ];
+        let expected = [
+            ("KeyH", "H", Some("H")),
+            ("KeyI", "i", Some("i")),
+            ("Space", "Space", Some(" ")),
+            ("Digit4", "4", Some("4")),
+            ("Digit2", "2", Some("2")),
+            ("Digit1", "!", Some("!")),
+        ];
+        assert!(verify_text_events(&extra_text, &expected).is_err());
+
+        // Drag releasing before reaching destination must fail.
+        let early_release_drag = [
+            Event::Motion { x: 300.0, y: 250.0 },
+            Event::Button { button: Button::Left, pressed: true, x: Some(300.0), y: Some(250.0) },
+            Event::Button { button: Button::Left, pressed: false, x: Some(300.0), y: Some(250.0) },
+            Event::Motion { x: 420.0, y: 310.0 },
+        ];
+        assert!(verify_drag_events(&early_release_drag, Button::Left, (300.0, 250.0), (420.0, 310.0)).is_err());
+
+        // Scroll with wrong unit or opposing direction wiggle must fail.
+        let pixel_scroll =
+            [Event::Scroll { unit: ScrollUnit::Pixel, dx: 0.0, dy: 1.0, x: Some(420.0), y: Some(310.0) }];
+        assert!(verify_scroll_events(&pixel_scroll, 0.0, 1.0, (420.0, 310.0)).is_err());
+        let wiggle_scroll = [
+            Event::Scroll { unit: ScrollUnit::Line, dx: 0.0, dy: 2.0, x: Some(420.0), y: Some(310.0) },
+            Event::Scroll { unit: ScrollUnit::Line, dx: 0.0, dy: -1.0, x: Some(420.0), y: Some(310.0) },
+        ];
+        assert!(verify_scroll_events(&wiggle_scroll, 0.0, 1.0, (420.0, 310.0)).is_err());
     }
 }

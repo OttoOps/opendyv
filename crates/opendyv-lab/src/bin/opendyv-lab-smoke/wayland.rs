@@ -6,9 +6,9 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -143,7 +143,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     input_verify::verify_wayland_unavailable(supervisor, &mut log, context.timeout, context.say)?;
 
     // Verify hardened ydotool 1.x fallback auto-detection, `--` argument safety, teardown, and dry-run.
-    input_verify::verify_wayland_ydotool_fallback(supervisor, &mut log, context.timeout, context.say)?;
+    input_verify::verify_wayland_ydotool_fallback(supervisor, &mut log, context.app_bin, context.timeout, context.say)?;
 
     // Start an in-lab EIS v3 server bridged to sway's wlroots virtual pointer/keyboard and expose
     // it via a relative `$LIBEI_SOCKET` inside `$XDG_RUNTIME_DIR` to test real `PortalEisDriver`.
@@ -157,7 +157,15 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     supervisor.set_env("LIBEI_SOCKET", eis_socket_name);
 
     // Under `--dry-run`, `opendyv` must emit 0 synthetic events AND never open `$LIBEI_SOCKET`.
-    input_verify::verify_dry_run_isolation(supervisor, &mut log, "wayland EIS env", &[], context.timeout, context.say)?;
+    input_verify::verify_dry_run_isolation(
+        supervisor,
+        &mut log,
+        context.app_bin,
+        "wayland EIS env",
+        &[],
+        context.timeout,
+        context.say,
+    )?;
     ensure!(
         eis_bridge.connections() == 0,
         "Wayland --dry-run opened {} EIS socket connection(s), expected 0",
@@ -181,20 +189,18 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         context.timeout,
         context.say,
     )?;
-    supervisor.wait_for(context.timeout, "EIS v3 lifecycle counters to settle", |_, _| {
-        let settled = eis_bridge.ready_events() >= 4
-            && eis_bridge.start_emulating() >= 4
-            && eis_bridge.stop_emulating() >= 4
-            && eis_bridge.disconnects() >= 2;
-        Ok(settled.then_some(()))
+    // Expect 3 complete EIS v3 sessions (full suite, teardown release_all/cancel/shutdown, and Drop),
+    // each transitioning both virtual devices in strict order through Created -> Ready ->
+    // StartEmulating -> StopEmulating -> Closed followed by a single Disconnect.
+    let traces = supervisor.wait_for(context.timeout, "EIS v3 per-device lifecycle traces to settle", |_, _| {
+        let traces = eis_bridge.session_traces();
+        let complete = traces.len() == 3 && traces.iter().all(EisSessionTrace::is_settled);
+        Ok(complete.then_some(traces))
     })?;
+    verify_eis_lifecycle_traces(&traces, 3)?;
     (context.say)(&format!(
-        "input (wayland EIS v3 lifecycle): {} connections, {} device.ready, {} start_emulating, {} stop_emulating, {} disconnect",
-        eis_bridge.connections(),
-        eis_bridge.ready_events(),
-        eis_bridge.start_emulating(),
-        eis_bridge.stop_emulating(),
-        eis_bridge.disconnects()
+        "input (wayland EIS v3 lifecycle): {} active sessions verified (each pointer+keyboard: Created->Ready->StartEmulating->StopEmulating->Closed + 1 Disconnect)",
+        traces.len()
     ));
 
     supervisor.remove_env("LIBEI_SOCKET");
@@ -1327,18 +1333,36 @@ struct InputHandle {
 }
 
 impl InputHandle {
-    fn exec_timeout<T: Send + 'static>(
+    fn exec_interruptible<T: Send + 'static>(
         &self,
         timeout: Duration,
+        stop: &AtomicBool,
         f: impl FnOnce(&mut VirtualInput) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        if stop.load(Ordering::Acquire) {
+            bail!("Wayland EIS bridge stopping");
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         self.jobs
             .send(Box::new(move |input| {
                 let _ = tx.send(f(input));
             }))
             .map_err(|_| anyhow::anyhow!("Wayland input worker stopped"))?;
-        rx.recv_timeout(timeout).map_err(|_| anyhow::anyhow!("Wayland input worker timed out"))?
+        let until = Instant::now() + timeout;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                bail!("Wayland EIS bridge stopping");
+            }
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("Wayland input worker timed out");
+            }
+            match rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
+                Ok(res) => return res,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Wayland input worker stopped"),
+            }
+        }
     }
 }
 
@@ -1436,13 +1460,68 @@ impl Injector for InputWorker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceLifecycleEvent {
+    Created,
+    Ready,
+    StartEmulating,
+    StopEmulating,
+    Closed,
+}
+
+#[derive(Debug, Default, Clone)]
+struct EisSessionTrace {
+    devices: HashMap<String, Vec<DeviceLifecycleEvent>>,
+    disconnects: usize,
+}
+
+impl EisSessionTrace {
+    fn record_device(&mut self, name: &str, ev: DeviceLifecycleEvent) {
+        self.devices.entry(name.to_owned()).or_default().push(ev);
+    }
+
+    fn is_settled(&self) -> bool {
+        self.disconnects > 0
+    }
+}
+
+fn verify_eis_lifecycle_traces(traces: &[EisSessionTrace], expected_sessions: usize) -> Result<()> {
+    ensure!(
+        traces.len() == expected_sessions,
+        "expected {expected_sessions} active EIS sessions, observed {}: {traces:?}",
+        traces.len()
+    );
+    let expected_seq = [
+        DeviceLifecycleEvent::Created,
+        DeviceLifecycleEvent::Ready,
+        DeviceLifecycleEvent::StartEmulating,
+        DeviceLifecycleEvent::StopEmulating,
+        DeviceLifecycleEvent::Closed,
+    ];
+    for (idx, trace) in traces.iter().enumerate() {
+        ensure!(
+            trace.disconnects == 1,
+            "EIS session #{idx} expected exactly 1 Disconnect, got {}: {trace:?}",
+            trace.disconnects
+        );
+        for dev_name in ["lab-virtual-pointer", "lab-virtual-keyboard"] {
+            let seq = trace
+                .devices
+                .get(dev_name)
+                .with_context(|| format!("EIS session #{idx} missing lifecycle for {dev_name}: {trace:?}"))?;
+            ensure!(
+                seq.as_slice() == expected_seq,
+                "EIS session #{idx} device {dev_name} had unexpected lifecycle {seq:?}, expected {expected_seq:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct EisBridgeStats {
     connections: AtomicUsize,
-    ready_events: AtomicUsize,
-    start_emulating: AtomicUsize,
-    stop_emulating: AtomicUsize,
-    disconnects: AtomicUsize,
+    sessions: Mutex<Vec<EisSessionTrace>>,
 }
 
 /// In-lab EIS v3 server listening on `$LIBEI_SOCKET` and forwarding pointer, button, wheel, and
@@ -1510,20 +1589,8 @@ impl EisBridge {
         self.stats.connections.load(Ordering::Relaxed)
     }
 
-    fn ready_events(&self) -> usize {
-        self.stats.ready_events.load(Ordering::Relaxed)
-    }
-
-    fn start_emulating(&self) -> usize {
-        self.stats.start_emulating.load(Ordering::Relaxed)
-    }
-
-    fn stop_emulating(&self) -> usize {
-        self.stats.stop_emulating.load(Ordering::Relaxed)
-    }
-
-    fn disconnects(&self) -> usize {
-        self.stats.disconnects.load(Ordering::Relaxed)
+    fn session_traces(&self) -> Vec<EisSessionTrace> {
+        self.stats.sessions.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -1575,6 +1642,9 @@ fn serve_eis_client(
         }
         let mut done = None;
         while let Some(res) = context.pending_request() {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
             match res {
                 PendingRequestResult::Request(req) => match handshaker.handle_request(req) {
                     Ok(Some(r)) => {
@@ -1604,8 +1674,18 @@ fn serve_eis_client(
     let mut active_devices: Vec<reis::request::Device> = Vec::new();
     let mut keyboard_device: Option<reis::request::Device> = None;
     let mut last_echoed_mods = (0u32, 0u32, 0u32, 0u32);
+    let mut session_idx: Option<usize> = None;
 
-    while !stop.load(Ordering::Acquire) {
+    let record_device = |idx: Option<usize>, dev: &reis::request::Device, ev: DeviceLifecycleEvent| {
+        if let Some(i) = idx {
+            let name = dev.name().unwrap_or("<unnamed>");
+            if let Some(trace) = stats.sessions.lock().unwrap_or_else(|e| e.into_inner()).get_mut(i) {
+                trace.record_device(name, ev);
+            }
+        }
+    };
+
+    'outer: while !stop.load(Ordering::Acquire) {
         let mut pfd = libc::pollfd { fd: context.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: `pfd` points to one initialized `pollfd`.
         let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
@@ -1630,14 +1710,27 @@ fn serve_eis_client(
         }
 
         while let Some(res) = context.pending_request() {
+            if stop.load(Ordering::Acquire) {
+                break 'outer;
+            }
             if let PendingRequestResult::Request(req) = res {
                 let _ = converter.handle_request(req);
             }
             while let Some(req) = converter.next_request() {
+                if stop.load(Ordering::Acquire) {
+                    break 'outer;
+                }
                 match req {
                     EisRequest::Bind(bind) => {
                         let caps: BitFlags<DeviceCapability> = bind.capabilities;
                         if active_devices.is_empty() {
+                            let idx = {
+                                let mut sessions = stats.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                                sessions.push(EisSessionTrace::default());
+                                sessions.len() - 1
+                            };
+                            session_idx = Some(idx);
+
                             let ptr_caps = caps
                                 & (DeviceCapability::Pointer
                                     | DeviceCapability::PointerAbsolute
@@ -1652,6 +1745,7 @@ fn serve_eis_client(
                                         d.device().region(0, 0, WIDTH, HEIGHT, 1.0);
                                     },
                                 );
+                                record_device(session_idx, &dev, DeviceLifecycleEvent::Created);
                                 if dev.device().version() < 3 {
                                     dev.resumed();
                                 }
@@ -1672,6 +1766,7 @@ fn serve_eis_client(
                                         }
                                     },
                                 );
+                                record_device(session_idx, &dev, DeviceLifecycleEvent::Created);
                                 if dev.device().version() < 3 {
                                     dev.resumed();
                                 }
@@ -1682,38 +1777,44 @@ fn serve_eis_client(
                         }
                     }
                     EisRequest::Ready(ready) => {
-                        stats.ready_events.fetch_add(1, Ordering::Relaxed);
+                        record_device(session_idx, &ready.device, DeviceLifecycleEvent::Ready);
                         ready.device.resumed();
                         let _ = context.flush();
                     }
-                    EisRequest::DeviceStartEmulating(_) => {
-                        stats.start_emulating.fetch_add(1, Ordering::Relaxed);
+                    EisRequest::DeviceStartEmulating(ev) => {
+                        record_device(session_idx, &ev.device, DeviceLifecycleEvent::StartEmulating);
                     }
-                    EisRequest::DeviceStopEmulating(_) => {
-                        stats.stop_emulating.fetch_add(1, Ordering::Relaxed);
+                    EisRequest::DeviceStopEmulating(ev) => {
+                        record_device(session_idx, &ev.device, DeviceLifecycleEvent::StopEmulating);
+                    }
+                    EisRequest::DeviceClosed(ev) => {
+                        record_device(session_idx, &ev.device, DeviceLifecycleEvent::Closed);
                     }
                     EisRequest::PointerMotionAbsolute(m) => {
                         let (x, y) = (f64::from(m.dx_absolute), f64::from(m.dy_absolute));
-                        let _ = input.exec_timeout(Duration::from_secs(2), move |v| v.pointer_to(x, y));
+                        let _ = input.exec_interruptible(Duration::from_secs(2), stop, move |v| v.pointer_to(x, y));
                     }
                     EisRequest::PointerMotion(m) => {
                         let (dx, dy) = (f64::from(m.dx), f64::from(m.dy));
-                        let _ = input.exec_timeout(Duration::from_secs(2), move |v| v.pointer_relative(dx, dy));
+                        let _ =
+                            input.exec_interruptible(Duration::from_secs(2), stop, move |v| v.pointer_relative(dx, dy));
                     }
                     EisRequest::Button(b) => {
                         let code = b.button;
                         let pressed = b.state == eis::button::ButtonState::Press;
-                        let _ = input.exec_timeout(Duration::from_secs(2), move |v| v.button_evdev(code, pressed));
+                        let _ = input
+                            .exec_interruptible(Duration::from_secs(2), stop, move |v| v.button_evdev(code, pressed));
                     }
                     EisRequest::ScrollDiscrete(s) => {
                         let (dx, dy) = (s.discrete_dx, s.discrete_dy);
-                        let _ = input.exec_timeout(Duration::from_secs(2), move |v| v.scroll_discrete(dx, dy));
+                        let _ =
+                            input.exec_interruptible(Duration::from_secs(2), stop, move |v| v.scroll_discrete(dx, dy));
                     }
                     EisRequest::KeyboardKey(k) => {
                         let code = k.key;
                         let pressed = k.state == eis::keyboard::KeyState::Press;
                         if let Ok(mods) =
-                            input.exec_timeout(Duration::from_secs(2), move |v| v.key_evdev(code, pressed))
+                            input.exec_interruptible(Duration::from_secs(2), stop, move |v| v.key_evdev(code, pressed))
                             && mods != last_echoed_mods
                         {
                             last_echoed_mods = mods;
@@ -1727,8 +1828,12 @@ fn serve_eis_client(
                         }
                     }
                     EisRequest::Disconnect => {
-                        stats.disconnects.fetch_add(1, Ordering::Relaxed);
-                        return;
+                        if let Some(i) = session_idx
+                            && let Some(trace) = stats.sessions.lock().unwrap_or_else(|e| e.into_inner()).get_mut(i)
+                        {
+                            trace.disconnects += 1;
+                        }
+                        break 'outer;
                     }
                     _ => {}
                 }
@@ -1915,5 +2020,44 @@ mod tests {
         assert!(!focused_fullscreen_lab(tree(false, 1, 1280).as_bytes()));
         assert!(!focused_fullscreen_lab(tree(true, 0, 1280).as_bytes()));
         assert!(!focused_fullscreen_lab(tree(true, 1, 1000).as_bytes()));
+    }
+
+    #[test]
+    fn eis_lifecycle_verifier_requires_ordered_per_device_transitions() {
+        let complete_seq = vec![
+            DeviceLifecycleEvent::Created,
+            DeviceLifecycleEvent::Ready,
+            DeviceLifecycleEvent::StartEmulating,
+            DeviceLifecycleEvent::StopEmulating,
+            DeviceLifecycleEvent::Closed,
+        ];
+        let mut good = EisSessionTrace { devices: HashMap::new(), disconnects: 1 };
+        good.devices.insert("lab-virtual-pointer".into(), complete_seq.clone());
+        good.devices.insert("lab-virtual-keyboard".into(), complete_seq.clone());
+        verify_eis_lifecycle_traces(std::slice::from_ref(&good), 1).unwrap();
+
+        // Duplicated StopEmulating on pointer must not mask a missing StopEmulating on keyboard.
+        let mut skewed = EisSessionTrace { devices: HashMap::new(), disconnects: 1 };
+        skewed.devices.insert(
+            "lab-virtual-pointer".into(),
+            vec![
+                DeviceLifecycleEvent::Created,
+                DeviceLifecycleEvent::Ready,
+                DeviceLifecycleEvent::StartEmulating,
+                DeviceLifecycleEvent::StopEmulating,
+                DeviceLifecycleEvent::StopEmulating,
+                DeviceLifecycleEvent::Closed,
+            ],
+        );
+        skewed.devices.insert(
+            "lab-virtual-keyboard".into(),
+            vec![
+                DeviceLifecycleEvent::Created,
+                DeviceLifecycleEvent::Ready,
+                DeviceLifecycleEvent::StartEmulating,
+                DeviceLifecycleEvent::Closed,
+            ],
+        );
+        assert!(verify_eis_lifecycle_traces(std::slice::from_ref(&skewed), 1).is_err());
     }
 }

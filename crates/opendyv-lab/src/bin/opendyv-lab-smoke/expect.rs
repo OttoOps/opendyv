@@ -65,6 +65,13 @@ impl LogTail {
         })
     }
 
+    pub fn pop_next(&mut self, supervisor: &mut Supervisor, timeout: Duration, what: &str) -> Result<Record> {
+        supervisor.wait_for(timeout, what, |_, _| {
+            self.read_new()?;
+            Ok(self.pending.pop_front())
+        })
+    }
+
     pub fn drain(&mut self, supervisor: &mut Supervisor) -> Result<Vec<Record>> {
         supervisor.check_daemons()?;
         self.read_new()?;
