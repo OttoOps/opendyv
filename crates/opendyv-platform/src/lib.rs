@@ -15,7 +15,13 @@ mod ydotool;
 
 use serde::{Deserialize, Serialize};
 
-pub use audio::{AudioDeviceSummary, probe_audio_devices};
+pub use audio::{
+    AudioCaptureConfig, AudioCapturePipeline, AudioCaptureStream, AudioDeviceSummary, AudioPlaybackBuffer,
+    AudioPlaybackConfig, AudioPlaybackSink, AudioStreamFormat, EncodedAudioFrame, MAX_CAPTURE_CHANNEL_CAPACITY,
+    OPUS_CHANNELS, OPUS_FRAME_DURATION, OPUS_FRAME_DURATION_MS, OPUS_FRAME_INTERLEAVED_SAMPLES,
+    OPUS_FRAME_SAMPLES_PER_CHANNEL, OPUS_MAX_PACKET_BYTES, OPUS_SAMPLE_RATE, OpusAudioDecoder, OpusAudioEncoder,
+    StereoResampler, probe_audio_devices,
+};
 pub use capture::{
     AnnexBFrameInfo, CaptureGeometry, CaptureTarget, EncodedVideoFrame, H264ScreenCapturer, H264SpsInfo,
     inspect_annex_b_frame, parse_annex_b_sps,
@@ -220,6 +226,8 @@ pub enum PlatformError {
     Input(String),
     #[error("audio device error: {0}")]
     Audio(String),
+    #[error("audio unavailable: {0}")]
+    AudioUnavailable(String),
     #[error("no display found")]
     NoDisplay,
 }

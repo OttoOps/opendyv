@@ -10,6 +10,8 @@ use bytes::Bytes;
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::media::Sample;
 use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS};
+use rtc::rtp::codec::opus::OpusPacket;
+use rtc::rtp::packetizer::Depacketizer;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
@@ -24,6 +26,7 @@ use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit, RT
 use webrtc::media_stream::MediaStreamTrack;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
     RTCIceConnectionState, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState, RTCSessionDescription, Registry,
@@ -38,8 +41,77 @@ use crate::TransceiverError;
 const VIDEO_PAYLOAD_TYPE: u8 = 102;
 const AUDIO_PAYLOAD_TYPE: u8 = 111;
 const DC_TASK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const TRACK_TASK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const DC_CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const MAX_OVERFLOW_DIAGNOSTICS: usize = 512;
+const INBOUND_AUDIO_CAPACITY: usize = 128;
+const MAX_INBOUND_OPUS_PACKET_BYTES: usize = 8_192;
+
+/// One depacketized inbound Opus audio packet received on a remote WebRTC audio track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundAudioPacket {
+    pub opus: Bytes,
+    pub sequence_number: u16,
+    pub timestamp: u32,
+    /// Monotonic local `audio_clear` epoch observed when this packet arrived on the peer.
+    /// Packets with `clear_epoch` below the active clear boundary are discarded by `InboundAudioReceiver`.
+    pub clear_epoch: u64,
+}
+
+/// Bounded receiver of depacketized inbound Opus audio packets with epoch-based `audio_clear` filtering.
+///
+/// Coordinates a conservative flush boundary with DataChannel `audio_clear` events: because
+/// WebRTC delivers DataChannel messages and RTP packets over independent queues without a shared
+/// arrival tag, each audio track reader discards staged/in-flight packets and non-blockingly
+/// drains all RTP packets already queued in its track channel before advancing its local epoch.
+/// This guarantees no pre-clear RTP packet can acquire a post-clear epoch, at the cost of
+/// conservatively flushing any RTP packet that races into the track queue before the clear drain
+/// completes; packets arriving after the clear boundary is established carry the new epoch and
+/// are preserved.
+#[derive(Debug)]
+pub struct InboundAudioReceiver {
+    rx: mpsc::Receiver<InboundAudioPacket>,
+    min_clear_epoch: u64,
+}
+
+impl InboundAudioReceiver {
+    pub(crate) fn new(rx: mpsc::Receiver<InboundAudioPacket>) -> Self {
+        Self { rx, min_clear_epoch: 0 }
+    }
+
+    /// Advances the minimum accepted `clear_epoch`, causing any older queued packets stamped
+    /// before the clear boundary to be dropped while preserving packets stamped at or after the
+    /// established clear boundary.
+    pub fn advance_min_clear_epoch(&mut self, epoch: u64) {
+        if epoch > self.min_clear_epoch {
+            self.min_clear_epoch = epoch;
+        }
+    }
+
+    pub fn min_clear_epoch(&self) -> u64 {
+        self.min_clear_epoch
+    }
+
+    /// Receives the next inbound Opus packet at or after `min_clear_epoch()`, skipping older cleared packets.
+    pub async fn recv(&mut self) -> Option<InboundAudioPacket> {
+        while let Some(pkt) = self.rx.recv().await {
+            if pkt.clear_epoch >= self.min_clear_epoch {
+                return Some(pkt);
+            }
+        }
+        None
+    }
+
+    /// Non-blockingly receives the next inbound Opus packet at or after `min_clear_epoch()`.
+    pub fn try_recv(&mut self) -> Result<InboundAudioPacket, mpsc::error::TryRecvError> {
+        loop {
+            let pkt = self.rx.try_recv()?;
+            if pkt.clear_epoch >= self.min_clear_epoch {
+                return Ok(pkt);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
@@ -158,6 +230,13 @@ impl PeerLifecycle {
         true
     }
 
+    fn mark_channel_closed_locally(&mut self) -> bool {
+        let changed = !self.locally_closed || self.channel != ChannelLifecycle::Closed;
+        self.locally_closed = true;
+        self.channel = ChannelLifecycle::Closed;
+        changed
+    }
+
     fn mark_closed(&mut self) -> bool {
         let changed = !self.locally_closed
             || self.channel != ChannelLifecycle::Closed
@@ -217,12 +296,62 @@ impl PeerLifecycle {
             || matches!(self.peer, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed)
             || matches!(self.ice, RTCIceConnectionState::Failed | RTCIceConnectionState::Closed)
     }
+
+    /// True once the underlying WebRTC media transport (`peer`/`ice`) has failed or closed.
+    /// Unlike `is_terminated()`, this remains `false` after DataChannel-only closure or while
+    /// local `close()` is still shutting down `pc`, keeping remote audio tracks drained until
+    /// `pc.close()` actually finishes.
+    fn is_media_transport_terminated(self) -> bool {
+        matches!(self.peer, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed)
+            || matches!(self.ice, RTCIceConnectionState::Failed | RTCIceConnectionState::Closed)
+    }
+}
+
+#[derive(Default)]
+struct TrackTaskRegistry {
+    closed: bool,
+    audio_tx: Arc<StdMutex<Option<mpsc::Sender<InboundAudioPacket>>>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl TrackTaskRegistry {
+    fn new(audio_tx: Option<mpsc::Sender<InboundAudioPacket>>) -> Self {
+        Self { closed: false, audio_tx: Arc::new(StdMutex::new(audio_tx)), tasks: Vec::new() }
+    }
+
+    /// Stops delivering inbound audio to the application (e.g. on DataChannel-only closure) while
+    /// still allowing `on_track` to register drain-only readers until media transport shutdown.
+    /// Acquires `audio_tx` so in-flight nonblocking RTP enqueues serialize strictly before closure.
+    fn close_sender(&mut self) {
+        *self.audio_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Marks the registry closed so no further reader tasks can be spawned (media transport ended
+    /// or `close()` / `Drop` started).
+    fn close_registry(&mut self) {
+        self.closed = true;
+        *self.audio_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn take_tasks(&mut self) -> Vec<JoinHandle<()>> {
+        std::mem::take(&mut self.tasks)
+    }
+
+    fn close_and_take_tasks(&mut self) -> Vec<JoinHandle<()>> {
+        self.closed = true;
+        *self.audio_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        std::mem::take(&mut self.tasks)
+    }
 }
 
 struct PeerEvents {
     lifecycle: Arc<watch::Sender<PeerLifecycle>>,
     disconnected: Arc<watch::Sender<bool>>,
     gathering: Arc<watch::Sender<RTCIceGatheringState>>,
+    track_tasks: Arc<StdMutex<TrackTaskRegistry>>,
+    expected_opus_pt: Arc<AtomicU8>,
+    audio_clear_epoch: Arc<watch::Sender<u64>>,
+    enable_audio: bool,
 }
 
 fn mark_disconnected(disconnected: &watch::Sender<bool>) {
@@ -240,22 +369,83 @@ fn mark_disconnected(disconnected: &watch::Sender<bool>) {
 impl PeerConnectionEventHandler for PeerEvents {
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         info!("WebRTC peer connection state: {state}");
+        let mut next_lifecycle = *self.lifecycle.borrow();
+        next_lifecycle.set_peer_state(state);
+        if next_lifecycle.is_media_transport_terminated() {
+            self.track_tasks.lock().unwrap_or_else(|e| e.into_inner()).close_registry();
+        } else if next_lifecycle.is_terminated() {
+            self.track_tasks.lock().unwrap_or_else(|e| e.into_inner()).close_sender();
+        }
         self.lifecycle.send_if_modified(|s| s.set_peer_state(state));
-        if self.lifecycle.borrow().is_terminated() {
+        if next_lifecycle.is_terminated() {
             mark_disconnected(&self.disconnected);
         }
     }
 
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
         debug!("WebRTC ICE connection state: {state}");
+        let mut next_lifecycle = *self.lifecycle.borrow();
+        next_lifecycle.set_ice_state(state);
+        if next_lifecycle.is_media_transport_terminated() {
+            self.track_tasks.lock().unwrap_or_else(|e| e.into_inner()).close_registry();
+        } else if next_lifecycle.is_terminated() {
+            self.track_tasks.lock().unwrap_or_else(|e| e.into_inner()).close_sender();
+        }
         self.lifecycle.send_if_modified(|s| s.set_ice_state(state));
-        if self.lifecycle.borrow().is_terminated() {
+        if next_lifecycle.is_terminated() {
             mark_disconnected(&self.disconnected);
         }
     }
 
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
         self.gathering.send_replace(state);
+    }
+
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        if !self.enable_audio {
+            debug!("Ignoring remote WebRTC track while audio is disabled");
+            return;
+        }
+        // Snapshot the clear epoch at the very entry of `on_track` (BEFORE awaiting `kind()` /
+        // `codings()`) so an `audio_clear` arriving while WebRTC awaits track registration still
+        // triggers the reader's initial clear drain for any pending first RTP packet.
+        let audio_clear_epoch_rx = self.audio_clear_epoch.subscribe();
+        let initial_clear_epoch = *audio_clear_epoch_rx.borrow();
+        let kind = track.kind().await;
+        if kind != RtpCodecKind::Audio {
+            debug!("Ignoring non-audio remote WebRTC track (kind={kind:?})");
+            return;
+        }
+        let codings = track.codings().await;
+        let is_opus =
+            !codings.is_empty() && codings.iter().any(|c| c.codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_OPUS));
+        if !is_opus {
+            warn!("Ignoring remote audio track with missing or unsupported codec(s): {:?}", codings);
+            return;
+        }
+
+        let mut registry = self.track_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        registry.tasks.retain(|handle| !handle.is_finished());
+        if registry.closed || self.lifecycle.borrow().is_media_transport_terminated() {
+            return;
+        }
+        let delivery_enabled = !(self.lifecycle.borrow().is_terminated() || *self.disconnected.borrow());
+        let shared_audio_tx = Arc::clone(&registry.audio_tx);
+        let lifecycle_rx = self.lifecycle.subscribe();
+        let disconnected_rx = self.disconnected.subscribe();
+        let drop_first_pending_rtp = *self.audio_clear_epoch.borrow() > initial_clear_epoch;
+        let handle = spawn_audio_track_task(
+            track,
+            lifecycle_rx,
+            disconnected_rx,
+            Arc::clone(&self.expected_opus_pt),
+            audio_clear_epoch_rx,
+            initial_clear_epoch,
+            drop_first_pending_rtp,
+            shared_audio_tx,
+            delivery_enabled,
+        );
+        registry.tasks.push(handle);
     }
 }
 
@@ -305,6 +495,8 @@ impl OverflowDiagnostics {
     }
 }
 
+type CloseOutcomeReceiver = watch::Receiver<Option<Result<(), String>>>;
+
 pub struct TransceiverPeer {
     pc: Arc<dyn PeerConnection>,
     dc: Arc<dyn DataChannel>,
@@ -317,18 +509,46 @@ pub struct TransceiverPeer {
     #[cfg(test)]
     send_blocked: Arc<watch::Sender<bool>>,
     gathering: Arc<watch::Sender<RTCIceGatheringState>>,
-    dc_task: Mutex<Option<JoinHandle<()>>>,
-    pc_closed: AtomicBool,
+    close_driver: StdMutex<Option<CloseOutcomeReceiver>>,
+    dc_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    track_tasks: Arc<StdMutex<TrackTaskRegistry>>,
+    closing_track_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    expected_opus_pt: Arc<AtomicU8>,
+    audio_clear_epoch: Arc<watch::Sender<u64>>,
+    pc_closed: Arc<AtomicBool>,
     runtime: Handle,
     inbound_events: Option<mpsc::Receiver<ServerEvent>>,
+    inbound_audio: Option<InboundAudioReceiver>,
     loopback_only: bool,
 }
 
 impl Drop for TransceiverPeer {
     fn drop(&mut self) {
+        let close_driver_active_or_done = {
+            let slot = self.close_driver.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                Some(rx) => rx.borrow().is_some() || rx.has_changed().is_ok(),
+                None => false,
+            }
+        };
+        if close_driver_active_or_done {
+            // Independent close task is still driving or already completed teardown.
+            return;
+        }
+        // Close the audio sender before publishing lifecycle/disconnected closure so any
+        // concurrent reader enqueue serializes strictly before closure is observed.
+        let mut track_handles = self.track_tasks.lock().unwrap_or_else(|e| e.into_inner()).close_and_take_tasks();
         self.lifecycle.send_if_modified(PeerLifecycle::mark_closed);
         mark_disconnected(&self.disconnected);
-        if let Some(handle) = self.dc_task.get_mut().take() {
+        if let Ok(mut guard) = self.dc_task.try_lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+        if let Ok(mut guard) = self.closing_track_tasks.try_lock() {
+            track_handles.append(&mut guard);
+        }
+        for handle in track_handles {
             handle.abort();
         }
         if !self.pc_closed.load(Ordering::Acquire) {
@@ -437,10 +657,23 @@ impl TransceiverPeer {
 
         let gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
         let disconnected = Arc::new(watch::Sender::new(false));
+        let (audio_tx, audio_rx) = if config.enable_audio {
+            let (tx, rx) = mpsc::channel(INBOUND_AUDIO_CAPACITY);
+            (Some(tx), Some(InboundAudioReceiver::new(rx)))
+        } else {
+            (None, None)
+        };
+        let track_tasks = Arc::new(StdMutex::new(TrackTaskRegistry::new(audio_tx)));
+        let expected_opus_pt = Arc::new(AtomicU8::new(AUDIO_PAYLOAD_TYPE));
+        let audio_clear_epoch = Arc::new(watch::Sender::new(0));
         let handler = Arc::new(PeerEvents {
             lifecycle: Arc::clone(&lifecycle),
             disconnected: Arc::clone(&disconnected),
             gathering: Arc::clone(&gathering),
+            track_tasks: Arc::clone(&track_tasks),
+            expected_opus_pt: Arc::clone(&expected_opus_pt),
+            audio_clear_epoch: Arc::clone(&audio_clear_epoch),
+            enable_audio: config.enable_audio,
         });
 
         let pc: Arc<dyn PeerConnection> = Arc::new(
@@ -472,6 +705,8 @@ impl TransceiverPeer {
             Arc::clone(&dc),
             Arc::clone(&lifecycle),
             Arc::clone(&disconnected),
+            Arc::clone(&track_tasks),
+            Arc::clone(&audio_clear_epoch),
             tx,
             Arc::clone(&pending_event),
             Arc::clone(&overflow_diagnostics),
@@ -491,10 +726,16 @@ impl TransceiverPeer {
             #[cfg(test)]
             send_blocked,
             gathering,
-            dc_task: Mutex::new(Some(dc_task)),
-            pc_closed: AtomicBool::new(false),
+            close_driver: StdMutex::new(None),
+            dc_task: Arc::new(Mutex::new(Some(dc_task))),
+            track_tasks,
+            closing_track_tasks: Arc::new(Mutex::new(Vec::new())),
+            expected_opus_pt,
+            audio_clear_epoch,
+            pc_closed: Arc::new(AtomicBool::new(false)),
             runtime: Handle::current(),
             inbound_events: Some(rx),
+            inbound_audio: audio_rx,
             loopback_only: config.loopback_only,
         })
     }
@@ -537,9 +778,31 @@ impl TransceiverPeer {
     }
 
     pub async fn apply_answer_sdp(&self, sdp: String) -> Result<(), TransceiverError> {
+        struct RestorePayloadType<'a> {
+            slot: &'a AtomicU8,
+            previous: u8,
+            armed: bool,
+        }
+        impl Drop for RestorePayloadType<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.slot.store(self.previous, Ordering::Release);
+                }
+            }
+        }
+
         let sdp = if self.loopback_only { loopback_candidates_only(&sdp)? } else { sdp };
+        let proposed_pt = answer_opus_payload_type(&sdp);
         let answer = RTCSessionDescription::answer(sdp)?;
+        let previous_pt = self.expected_opus_pt.load(Ordering::Acquire);
+        let mut restore_guard =
+            RestorePayloadType { slot: &self.expected_opus_pt, previous: previous_pt, armed: false };
+        if let Some(pt) = proposed_pt {
+            self.expected_opus_pt.store(pt, Ordering::Release);
+            restore_guard.armed = true;
+        }
         self.pc.set_remote_description(answer).await?;
+        restore_guard.armed = false;
         if let Some(pt) = negotiated_payload_type(&self.video.sender, MIME_TYPE_H264).await {
             self.video.payload_type.store(pt, Ordering::Relaxed);
         }
@@ -547,6 +810,7 @@ impl TransceiverPeer {
             && let Some(pt) = negotiated_payload_type(&audio.sender, MIME_TYPE_OPUS).await
         {
             audio.payload_type.store(pt, Ordering::Relaxed);
+            self.expected_opus_pt.store(pt, Ordering::Release);
         }
         Ok(())
     }
@@ -619,6 +883,18 @@ impl TransceiverPeer {
         self.inbound_events.take()
     }
 
+    pub fn take_audio_receiver(&mut self) -> Option<InboundAudioReceiver> {
+        self.inbound_audio.take()
+    }
+
+    pub fn audio_clear_epoch(&self) -> u64 {
+        *self.audio_clear_epoch.borrow()
+    }
+
+    pub fn has_audio_track(&self) -> bool {
+        self.audio.is_some()
+    }
+
     pub fn closed_watcher(&self) -> watch::Receiver<bool> {
         self.disconnected.subscribe()
     }
@@ -656,29 +932,89 @@ impl TransceiverPeer {
     }
 
     pub async fn close(&self) -> Result<(), TransceiverError> {
-        self.lifecycle.send_if_modified(PeerLifecycle::mark_closed);
+        // Close the audio sender BEFORE announcing closure on `lifecycle`/`disconnected` so any
+        // concurrent reader enqueue serializes strictly before consumers observe closure, while
+        // keeping remote audio drain tasks alive until `pc.close()` actually finishes, and drive
+        // the entire shutdown in one independently owned task so cancelling `close().await` can
+        // neither leave `pc` running without readers nor detach unjoined reader tasks.
+        self.track_tasks.lock().unwrap_or_else(|e| e.into_inner()).close_sender();
+        self.lifecycle.send_if_modified(PeerLifecycle::mark_channel_closed_locally);
         mark_disconnected(&self.disconnected);
-        // Stop `dc_task` BEFORE closing `dc`/`pc` so its bounded diagnostic drain can read
-        // any diagnostics still staged in WebRTC's driver queue before the driver shuts down.
-        let mut guard = self.dc_task.lock().await;
-        if let Some(handle) = guard.as_mut() {
-            if tokio::time::timeout(DC_TASK_STOP_TIMEOUT, handle).await.is_err() {
-                if let Some(handle) = guard.take() {
-                    handle.abort();
-                    let _ = handle.await;
-                }
+
+        let mut done_rx = {
+            let mut slot = self.close_driver.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = slot.as_ref().filter(|rx| rx.borrow().is_some() || rx.has_changed().is_ok()) {
+                existing.clone()
             } else {
-                *guard = None;
+                let (done_tx, done_rx) = watch::channel(None);
+                *slot = Some(done_rx.clone());
+
+                let lifecycle = Arc::clone(&self.lifecycle);
+                let disconnected = Arc::clone(&self.disconnected);
+                let dc_task = Arc::clone(&self.dc_task);
+                let track_tasks = Arc::clone(&self.track_tasks);
+                let closing_track_tasks = Arc::clone(&self.closing_track_tasks);
+                let dc = Arc::clone(&self.dc);
+                let pc = Arc::clone(&self.pc);
+                let pc_closed = Arc::clone(&self.pc_closed);
+
+                self.runtime.spawn(async move {
+                    // 1. Stop `dc_task` BEFORE closing `dc`/`pc` so its bounded diagnostic drain
+                    //    can read any diagnostics still staged in WebRTC's driver queue.
+                    let mut guard = dc_task.lock().await;
+                    if let Some(handle) = guard.as_mut() {
+                        if tokio::time::timeout(DC_TASK_STOP_TIMEOUT, handle).await.is_err() {
+                            if let Some(handle) = guard.take() {
+                                handle.abort();
+                                let _ = handle.await;
+                            }
+                        } else {
+                            *guard = None;
+                        }
+                    }
+                    drop(guard);
+
+                    // 2. Shut down the WebRTC transport while audio readers continue draining RTP.
+                    let _ = dc.close().await;
+                    let pc_res = pc.close().await;
+                    if pc_res.is_ok() {
+                        pc_closed.store(true, Ordering::Release);
+                    }
+
+                    // 3. Now that `pc.close()` has finished, mark media transport terminated and
+                    //    deterministically join every audio reader task.
+                    lifecycle.send_if_modified(PeerLifecycle::mark_closed);
+                    mark_disconnected(&disconnected);
+                    track_tasks.lock().unwrap_or_else(|e| e.into_inner()).close_registry();
+
+                    let mut closing_tasks = closing_track_tasks.lock().await;
+                    closing_tasks.extend(track_tasks.lock().unwrap_or_else(|e| e.into_inner()).take_tasks());
+                    while let Some(handle) = closing_tasks.last_mut() {
+                        if tokio::time::timeout(TRACK_TASK_STOP_TIMEOUT, &mut *handle).await.is_err() {
+                            handle.abort();
+                            let _ = handle.await;
+                        }
+                        closing_tasks.pop();
+                    }
+                    drop(closing_tasks);
+
+                    let outcome = pc_res.map_err(|err| err.to_string());
+                    done_tx.send_replace(Some(outcome));
+                });
+
+                done_rx
             }
+        };
+
+        let _ = done_rx.wait_for(|res| res.is_some()).await;
+        let outcome = done_rx.borrow().clone();
+        match outcome {
+            Some(Ok(())) => Ok(()),
+            Some(Err(msg)) => Err(TransceiverError::ConnectionFailed(msg)),
+            None => Err(TransceiverError::ConnectionFailed(
+                "peer close driver interrupted before completing shutdown".into(),
+            )),
         }
-        drop(guard);
-        let _ = self.dc.close().await;
-        let pc_res = self.pc.close().await;
-        if pc_res.is_ok() {
-            self.pc_closed.store(true, Ordering::Release);
-        }
-        pc_res?;
-        Ok(())
     }
 }
 
@@ -804,10 +1140,13 @@ async fn drain_ready_dc_diagnostics(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_data_channel_task(
     dc: Arc<dyn DataChannel>,
     lifecycle: Arc<watch::Sender<PeerLifecycle>>,
     disconnected: Arc<watch::Sender<bool>>,
+    track_tasks: Arc<StdMutex<TrackTaskRegistry>>,
+    audio_clear_epoch: Arc<watch::Sender<u64>>,
     tx: mpsc::Sender<ServerEvent>,
     pending_event: Arc<StdMutex<Option<ServerEvent>>>,
     overflow_diagnostics: Arc<StdMutex<OverflowDiagnostics>>,
@@ -842,6 +1181,9 @@ fn spawn_data_channel_task(
                 }
                 DataChannelEvent::OnMessage(msg) => match ServerEvent::parse_wire(&msg.data) {
                     Ok(ev) => {
+                        if matches!(ev, ServerEvent::AudioClear {}) {
+                            audio_clear_epoch.send_modify(|epoch| *epoch = epoch.saturating_add(1));
+                        }
                         let mut receiver_dropped = false;
                         if let Some(sender) = &tx {
                             match sender.try_send(ev) {
@@ -867,6 +1209,7 @@ fn spawn_data_channel_task(
                                             res = sender.reserve() => break Some(res),
                                             _ = lifecycle_rx.wait_for(|s| s.is_terminated()) => break None,
                                             _ = wait_for_dc_closing_or_closed(&dc), if !dc_close_announced => {
+                                                track_tasks.lock().unwrap_or_else(|e| e.into_inner()).close_sender();
                                                 mark_disconnected(&disconnected);
                                                 dc_close_announced = true;
                                             }
@@ -921,6 +1264,7 @@ fn spawn_data_channel_task(
                 }
                 DataChannelEvent::OnClose => {
                     info!("Skydive WebRTC DataChannel (id=0) closed");
+                    track_tasks.lock().unwrap_or_else(|e| e.into_inner()).close_sender();
                     lifecycle.send_if_modified(PeerLifecycle::mark_channel_closed);
                     mark_disconnected(&disconnected);
                     break;
@@ -931,9 +1275,305 @@ fn spawn_data_channel_task(
                 _ => {}
             }
         }
+        track_tasks.lock().unwrap_or_else(|e| e.into_inner()).close_sender();
         lifecycle.send_if_modified(PeerLifecycle::mark_channel_closed);
         mark_disconnected(&disconnected);
     })
+}
+
+struct PendingRtpPacket {
+    packet: rtc::rtp::packet::Packet,
+    clear_epoch: u64,
+}
+
+struct InFlightCodecLookup {
+    packet: rtc::rtp::packet::Packet,
+    clear_epoch: u64,
+    fut: std::pin::Pin<Box<dyn std::future::Future<Output = Option<RTCRtpCodec>> + Send>>,
+}
+
+/// Enqueues a depacketized inbound audio frame while holding `shared_audio_tx`, serializing
+/// the final nonblocking send strictly with `TrackTaskRegistry::close_sender()` /
+/// `close_registry()` and closure publication.
+fn try_send_inbound_audio(
+    shared_audio_tx: &StdMutex<Option<mpsc::Sender<InboundAudioPacket>>>,
+    lifecycle_rx: &watch::Receiver<PeerLifecycle>,
+    disconnected_rx: &watch::Receiver<bool>,
+    inbound: InboundAudioPacket,
+) -> bool {
+    let mut guard = shared_audio_tx.lock().unwrap_or_else(|e| e.into_inner());
+    if lifecycle_rx.borrow().is_terminated() || *disconnected_rx.borrow() {
+        *guard = None;
+        return false;
+    }
+    let Some(tx) = guard.as_ref() else {
+        return false;
+    };
+    match tx.try_send(inbound) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            debug!("Inbound audio queue full; dropping Opus RTP packet");
+            true
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            debug!("Inbound audio receiver dropped; draining and discarding remaining remote audio");
+            *guard = None;
+            false
+        }
+    }
+}
+
+/// Polls `track.poll()` once without waiting, returning `Some(event)` when an event is already
+/// queued in WebRTC's track channel or `None` when the queue is currently empty.
+fn try_poll_track_once(track: &Arc<dyn TrackRemote>) -> Option<Option<TrackRemoteEvent>> {
+    use std::task::{Context, Poll, Waker};
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut fut = track.poll();
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(event) => Some(event),
+        Poll::Pending => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_audio_track_task(
+    track: Arc<dyn TrackRemote>,
+    mut lifecycle_rx: watch::Receiver<PeerLifecycle>,
+    mut disconnected_rx: watch::Receiver<bool>,
+    expected_opus_pt: Arc<AtomicU8>,
+    mut audio_clear_epoch_rx: watch::Receiver<u64>,
+    initial_clear_epoch: u64,
+    mut drop_first_pending_rtp: bool,
+    shared_audio_tx: Arc<StdMutex<Option<mpsc::Sender<InboundAudioPacket>>>>,
+    mut delivery_enabled: bool,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut depacketizer = OpusPacket;
+        let mut pending_rtp: VecDeque<PendingRtpPacket> = VecDeque::new();
+        let mut in_flight: Option<InFlightCodecLookup> = None;
+        // Initialize from the epoch snapshotted synchronously in `on_track` before `tokio::spawn`
+        // so any clear arriving before this task's first poll still drains pre-clear queued RTP.
+        let mut local_clear_epoch = initial_clear_epoch;
+
+        loop {
+            if lifecycle_rx.borrow().is_media_transport_terminated() {
+                break;
+            }
+            if delivery_enabled
+                && (lifecycle_rx.borrow().is_terminated()
+                    || *disconnected_rx.borrow()
+                    || shared_audio_tx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_none_or(mpsc::Sender::is_closed))
+            {
+                // Close application audio delivery immediately on DataChannel closure or receiver
+                // drop while keeping the track drained until the WebRTC media transport closes so
+                // the driver's bounded event queue does not overflow and log raw RTP payloads.
+                delivery_enabled = false;
+                pending_rtp.clear();
+                in_flight = None;
+            }
+
+            // Coordinate the `audio_clear` boundary at RTP ingress: before advancing
+            // `local_clear_epoch`, drop all pre-clear staged/in-flight packets and non-blockingly
+            // drain every RTP packet already queued in WebRTC's track channel so queued pre-clear
+            // RTP can never acquire the post-clear epoch.
+            let target_clear_epoch = *audio_clear_epoch_rx.borrow_and_update();
+            if target_clear_epoch > local_clear_epoch {
+                pending_rtp.clear();
+                in_flight = None;
+                let mut drained_rtp = false;
+                for _ in 0..512 {
+                    match try_poll_track_once(&track) {
+                        Some(Some(TrackRemoteEvent::OnEnded)) | Some(None) => return,
+                        Some(Some(TrackRemoteEvent::OnRtpPacket(_))) => {
+                            drained_rtp = true;
+                        }
+                        Some(Some(_)) => {}
+                        None => break,
+                    }
+                }
+                if drained_rtp {
+                    drop_first_pending_rtp = false;
+                }
+                local_clear_epoch = target_clear_epoch;
+            }
+
+            if delivery_enabled && in_flight.is_none() {
+                while let Some(next) = pending_rtp.pop_front() {
+                    let expected_pt = expected_opus_pt.load(Ordering::Acquire);
+                    if next.packet.header.payload_type != expected_pt {
+                        debug!(
+                            "Dropping inbound audio RTP packet with non-Opus payload type {} (expected {expected_pt})",
+                            next.packet.header.payload_type
+                        );
+                        continue;
+                    }
+                    let track_for_codec = Arc::clone(&track);
+                    let ssrc = next.packet.header.ssrc;
+                    in_flight = Some(InFlightCodecLookup {
+                        packet: next.packet,
+                        clear_epoch: next.clear_epoch,
+                        fut: Box::pin(async move { track_for_codec.codec(ssrc).await }),
+                    });
+                    break;
+                }
+            }
+
+            enum AudioSelectOutcome {
+                Stop,
+                DisableDelivery,
+                ClearBoundary,
+                CodecResolved(Option<RTCRtpCodec>),
+                TrackEvent(Option<TrackRemoteEvent>),
+            }
+
+            let wait_for_dc_close = delivery_enabled;
+            let has_in_flight = in_flight.is_some();
+            let outcome = tokio::select! {
+                biased;
+                res = lifecycle_rx.wait_for(|s| {
+                    s.is_media_transport_terminated() || (wait_for_dc_close && s.is_terminated())
+                }) => {
+                    match res {
+                        Ok(state) if !state.is_media_transport_terminated() => AudioSelectOutcome::DisableDelivery,
+                        _ => AudioSelectOutcome::Stop,
+                    }
+                }
+                _ = disconnected_rx.wait_for(|closed| *closed), if wait_for_dc_close => {
+                    AudioSelectOutcome::DisableDelivery
+                }
+                Ok(_) = audio_clear_epoch_rx.wait_for(|&epoch| epoch > local_clear_epoch) => {
+                    AudioSelectOutcome::ClearBoundary
+                }
+                codec = async { (&mut in_flight.as_mut().expect("guarded by has_in_flight").fut).await }, if has_in_flight => {
+                    AudioSelectOutcome::CodecResolved(codec)
+                }
+                event = track.poll() => {
+                    AudioSelectOutcome::TrackEvent(event)
+                }
+            };
+
+            match outcome {
+                AudioSelectOutcome::Stop => break,
+                AudioSelectOutcome::DisableDelivery => {
+                    delivery_enabled = false;
+                    pending_rtp.clear();
+                    in_flight = None;
+                }
+                AudioSelectOutcome::ClearBoundary => {
+                    // Handled immediately at the top of the loop before any new packet is stamped
+                    // or delivered.
+                    continue;
+                }
+                AudioSelectOutcome::CodecResolved(codec) => {
+                    let completed = in_flight.take().expect("guarded by has_in_flight");
+                    if !delivery_enabled || completed.clear_epoch < local_clear_epoch {
+                        continue;
+                    }
+                    match codec {
+                        Some(codec) if codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_OPUS) => {}
+                        other => {
+                            debug!(
+                                "Dropping inbound audio RTP packet for SSRC {} with missing or non-Opus codec: {:?}",
+                                completed.packet.header.ssrc,
+                                other.map(|c| c.mime_type)
+                            );
+                            continue;
+                        }
+                    }
+                    if completed.packet.payload.is_empty()
+                        || completed.packet.payload.len() > MAX_INBOUND_OPUS_PACKET_BYTES
+                    {
+                        debug!(
+                            "Dropping inbound Opus RTP packet with invalid payload size {} bytes",
+                            completed.packet.payload.len()
+                        );
+                        continue;
+                    }
+                    match depacketizer.depacketize(&completed.packet.payload) {
+                        Ok(opus) => {
+                            let inbound = InboundAudioPacket {
+                                opus,
+                                sequence_number: completed.packet.header.sequence_number,
+                                timestamp: completed.packet.header.timestamp,
+                                clear_epoch: completed.clear_epoch,
+                            };
+                            if !try_send_inbound_audio(&shared_audio_tx, &lifecycle_rx, &disconnected_rx, inbound) {
+                                delivery_enabled = false;
+                                pending_rtp.clear();
+                            }
+                        }
+                        Err(err) => {
+                            debug!("Failed to depacketize inbound Opus RTP packet: {err}");
+                        }
+                    }
+                }
+                AudioSelectOutcome::TrackEvent(event) => {
+                    let Some(event) = event else {
+                        break;
+                    };
+                    match event {
+                        TrackRemoteEvent::OnRtpPacket(pkt) => {
+                            if drop_first_pending_rtp {
+                                // `audio_clear` occurred during `on_track` before WebRTC moved the
+                                // triggering pre-clear first RTP packet into the track channel;
+                                // drop that stale triggering packet once.
+                                drop_first_pending_rtp = false;
+                                continue;
+                            }
+                            if !delivery_enabled {
+                                continue;
+                            }
+                            if pending_rtp.len() >= INBOUND_AUDIO_CAPACITY {
+                                pending_rtp.pop_front();
+                            }
+                            pending_rtp.push_back(PendingRtpPacket { packet: pkt, clear_epoch: local_clear_epoch });
+                        }
+                        TrackRemoteEvent::OnEnded => {
+                            debug!("Remote Opus audio track ended");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn answer_opus_payload_type(sdp: &str) -> Option<u8> {
+    let parsed = SessionDescription::unmarshal(&mut Cursor::new(sdp.as_bytes())).ok()?;
+    for media in &parsed.media_descriptions {
+        if !media.media_name.media.eq_ignore_ascii_case("audio") {
+            continue;
+        }
+        for attr in &media.attributes {
+            if !attr.key.eq_ignore_ascii_case("rtpmap") {
+                continue;
+            }
+            let Some(val) = attr.value.as_deref() else {
+                continue;
+            };
+            let mut parts = val.split_whitespace();
+            let Some(pt_str) = parts.next() else {
+                continue;
+            };
+            let Some(codec_spec) = parts.next() else {
+                continue;
+            };
+            if codec_spec.split('/').next().is_some_and(|name| name.eq_ignore_ascii_case("opus"))
+                && let Ok(pt) = pt_str.parse::<u8>()
+            {
+                return Some(pt);
+            }
+        }
+    }
+    None
 }
 
 async fn negotiated_payload_type(sender: &Arc<dyn RtpSender>, mime_type: &str) -> Option<u8> {
@@ -1130,10 +1770,15 @@ a=end-of-candidates\r\n";
         let lifecycle = Arc::new(watch::Sender::new(PeerLifecycle::default()));
         let disconnected = Arc::new(watch::Sender::new(false));
         let gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
+        let track_tasks = Arc::new(StdMutex::new(TrackTaskRegistry::default()));
         let events = PeerEvents {
             lifecycle: Arc::clone(&lifecycle),
             disconnected: Arc::clone(&disconnected),
             gathering: Arc::clone(&gathering),
+            track_tasks,
+            expected_opus_pt: Arc::new(AtomicU8::new(AUDIO_PAYLOAD_TYPE)),
+            audio_clear_epoch: Arc::new(watch::Sender::new(0)),
+            enable_audio: true,
         };
 
         events.on_connection_state_change(RTCPeerConnectionState::Connecting).await;
@@ -1267,6 +1912,10 @@ a=end-of-candidates\r\n";
                     lifecycle: Arc::clone(&remote_lifecycle),
                     disconnected: Arc::clone(&remote_disconnected),
                     gathering: Arc::clone(&remote_gathering),
+                    track_tasks: Arc::new(StdMutex::new(TrackTaskRegistry::default())),
+                    expected_opus_pt: Arc::new(AtomicU8::new(AUDIO_PAYLOAD_TYPE)),
+                    audio_clear_epoch: Arc::new(watch::Sender::new(0)),
+                    enable_audio: false,
                 }))
                 .with_udp_addrs(vec!["127.0.0.1:0"])
                 .build()
@@ -1561,5 +2210,1359 @@ a=end-of-candidates\r\n";
         let sanitized = sanitize_wire_parse_error(&err);
         assert!(!sanitized.contains(token), "sanitized error leaked payload token: {sanitized}");
         assert!(sanitized.contains("invalid JSON payload"), "{sanitized}");
+    }
+
+    struct MockRemoteTrack {
+        kind: RtpCodecKind,
+        codings: Vec<RTCRtpEncodingParameters>,
+        rx: Mutex<mpsc::Receiver<TrackRemoteEvent>>,
+        codec_gate: Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+    }
+
+    const MOCK_AUDIO_SSRC: u32 = 42;
+
+    impl MockRemoteTrack {
+        fn new(kind: RtpCodecKind, mime_type: Option<&str>, rx: mpsc::Receiver<TrackRemoteEvent>) -> Arc<Self> {
+            let codings = mime_type
+                .map(|mime| {
+                    vec![RTCRtpEncodingParameters {
+                        rtp_coding_parameters: RTCRtpCodingParameters {
+                            ssrc: Some(MOCK_AUDIO_SSRC),
+                            ..Default::default()
+                        },
+                        codec: RTCRtpCodec {
+                            mime_type: mime.to_owned(),
+                            clock_rate: 48_000,
+                            channels: 2,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }]
+                })
+                .unwrap_or_default();
+            Arc::new(Self { kind, codings, rx: Mutex::new(rx), codec_gate: Mutex::new(None) })
+        }
+    }
+
+    #[async_trait]
+    impl webrtc::media_stream::Track for MockRemoteTrack {
+        async fn stream_id(&self) -> rtc::media_stream::MediaStreamId {
+            "mock-stream".to_owned()
+        }
+        async fn track_id(&self) -> rtc::media_stream::MediaStreamTrackId {
+            "mock-audio".to_owned()
+        }
+        async fn label(&self) -> String {
+            "mock-audio".to_owned()
+        }
+        async fn kind(&self) -> RtpCodecKind {
+            self.kind
+        }
+        async fn rid(&self, _ssrc: rtc::rtp_transceiver::SSRC) -> Option<rtc::rtp_transceiver::RtpStreamId> {
+            None
+        }
+        async fn codec(&self, ssrc: rtc::rtp_transceiver::SSRC) -> Option<RTCRtpCodec> {
+            if let Some((entered_tx, release_rx)) = self.codec_gate.lock().await.take() {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+            }
+            self.codings.iter().find(|c| c.rtp_coding_parameters.ssrc == Some(ssrc)).map(|c| c.codec.clone())
+        }
+        async fn ssrcs(&self) -> Vec<rtc::rtp_transceiver::SSRC> {
+            vec![]
+        }
+        async fn enabled(&self) -> bool {
+            true
+        }
+        async fn set_enabled(&self, _enabled: bool) {}
+        async fn muted(&self) -> bool {
+            false
+        }
+        async fn set_muted(&self, _muted: bool) {}
+        async fn ready_state(&self) -> rtc::media_stream::MediaStreamTrackState {
+            rtc::media_stream::MediaStreamTrackState::Live
+        }
+        async fn stop(&self) {}
+        async fn get_capabilities(&self) -> rtc::media_stream::MediaTrackCapabilities {
+            Default::default()
+        }
+        async fn get_constraints(&self) -> rtc::media_stream::MediaTrackConstraints {
+            Default::default()
+        }
+        async fn get_settings(&self) -> rtc::media_stream::MediaTrackSettings {
+            Default::default()
+        }
+        async fn apply_constraints(&self, _constraints: Option<rtc::media_stream::MediaTrackConstraints>) {}
+        async fn codings(&self) -> Vec<RTCRtpEncodingParameters> {
+            self.codings.clone()
+        }
+        async fn add_coding(&self, _coding: RTCRtpEncodingParameters) {}
+    }
+
+    #[async_trait]
+    impl TrackRemote for MockRemoteTrack {
+        async fn write_rtcp(&self, _packets: Vec<Box<dyn rtc::rtcp::Packet>>) -> webrtc::error::Result<()> {
+            Ok(())
+        }
+
+        async fn poll(&self) -> Option<TrackRemoteEvent> {
+            self.rx.lock().await.recv().await
+        }
+    }
+
+    fn rtp_packet_with_ssrc(
+        seq: u16,
+        ts: u32,
+        payload_type: u8,
+        ssrc: u32,
+        payload: Bytes,
+    ) -> rtc::rtp::packet::Packet {
+        rtc::rtp::packet::Packet {
+            header: rtc::rtp::header::Header {
+                sequence_number: seq,
+                timestamp: ts,
+                payload_type,
+                ssrc,
+                ..Default::default()
+            },
+            payload,
+        }
+    }
+
+    fn rtp_packet(seq: u16, ts: u32, payload_type: u8, payload: Bytes) -> rtc::rtp::packet::Packet {
+        rtp_packet_with_ssrc(seq, ts, payload_type, MOCK_AUDIO_SSRC, payload)
+    }
+
+    #[test]
+    fn answer_opus_payload_type_extracts_negotiated_audio_pt() {
+        let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 109 101\r\na=rtpmap:109 opus/48000/2\r\na=rtpmap:101 telephone-event/8000\r\n";
+        assert_eq!(answer_opus_payload_type(sdp), Some(109));
+        assert_eq!(answer_opus_payload_type("invalid"), None);
+    }
+
+    #[tokio::test]
+    async fn audio_disabled_peer_omits_audio_track_and_receiver() {
+        let mut peer =
+            TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: false, ..PeerConfig::default() })
+                .await
+                .unwrap();
+        assert!(!peer.has_audio_track());
+        assert!(peer.take_audio_receiver().is_none());
+        let sdp = peer.create_offer_sdp(Duration::from_secs(2)).await.unwrap();
+        assert!(!sdp.contains("m=audio"), "{sdp}");
+        peer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn on_track_filters_non_opus_tracks_and_invalid_payloads() {
+        let lifecycle = Arc::new(watch::Sender::new(PeerLifecycle::default()));
+        let disconnected = Arc::new(watch::Sender::new(false));
+        let gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
+        let (audio_tx, mut audio_rx) = mpsc::channel(INBOUND_AUDIO_CAPACITY);
+        let track_tasks = Arc::new(StdMutex::new(TrackTaskRegistry::new(Some(audio_tx))));
+        let expected_opus_pt = Arc::new(AtomicU8::new(AUDIO_PAYLOAD_TYPE));
+        let events = PeerEvents {
+            lifecycle: Arc::clone(&lifecycle),
+            disconnected: Arc::clone(&disconnected),
+            gathering: Arc::clone(&gathering),
+            track_tasks: Arc::clone(&track_tasks),
+            expected_opus_pt: Arc::clone(&expected_opus_pt),
+            audio_clear_epoch: Arc::new(watch::Sender::new(0)),
+            enable_audio: true,
+        };
+
+        // Video, non-Opus audio, and unknown/empty-coding tracks must be ignored without spawning reader tasks.
+        let (_v_tx, v_rx) = mpsc::channel(4);
+        events.on_track(MockRemoteTrack::new(RtpCodecKind::Video, Some(MIME_TYPE_H264), v_rx)).await;
+        let (_pcmu_tx, pcmu_rx) = mpsc::channel(4);
+        events.on_track(MockRemoteTrack::new(RtpCodecKind::Audio, Some("audio/PCMU"), pcmu_rx)).await;
+        let (_empty_tx, empty_rx) = mpsc::channel(4);
+        events.on_track(MockRemoteTrack::new(RtpCodecKind::Audio, None, empty_rx)).await;
+        assert!(track_tasks.lock().unwrap().tasks.is_empty());
+
+        // Valid Opus audio track filters empty, oversized, and wrong-payload-type packets.
+        let (opus_tx, opus_rx) = mpsc::channel(8);
+        let opus_track = MockRemoteTrack::new(RtpCodecKind::Audio, Some(MIME_TYPE_OPUS), opus_rx);
+        events.on_track(Arc::clone(&opus_track) as Arc<dyn TrackRemote>).await;
+        assert_eq!(track_tasks.lock().unwrap().tasks.len(), 1);
+
+        opus_tx
+            .send(TrackRemoteEvent::OnRtpPacket(rtp_packet(1, 960, AUDIO_PAYLOAD_TYPE, Bytes::new())))
+            .await
+            .unwrap();
+        opus_tx
+            .send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                2,
+                1920,
+                AUDIO_PAYLOAD_TYPE,
+                Bytes::from(vec![0xAA; MAX_INBOUND_OPUS_PACKET_BYTES + 1]),
+            )))
+            .await
+            .unwrap();
+        opus_tx
+            .send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                3,
+                2880,
+                101, // non-Opus payload type (e.g. telephone-event)
+                Bytes::from_static(&[0x01, 0x02, 0x03]),
+            )))
+            .await
+            .unwrap();
+        opus_tx
+            .send(TrackRemoteEvent::OnRtpPacket(rtp_packet_with_ssrc(
+                4,
+                3840,
+                AUDIO_PAYLOAD_TYPE,
+                999, // unknown SSRC -> track.codec(999) returns None
+                Bytes::from_static(&[0xFC, 0x99, 0x88, 0x77]),
+            )))
+            .await
+            .unwrap();
+        opus_tx
+            .send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                5,
+                4800,
+                AUDIO_PAYLOAD_TYPE,
+                Bytes::from_static(&[0xFC, 0x01, 0x02, 0x03]),
+            )))
+            .await
+            .unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(1), audio_rx.recv())
+            .await
+            .expect("timed out waiting for valid Opus packet")
+            .expect("audio stream closed unexpectedly");
+        assert_eq!(received.sequence_number, 5);
+        assert_eq!(received.timestamp, 4800);
+        assert_eq!(received.opus, Bytes::from_static(&[0xFC, 0x01, 0x02, 0x03]));
+
+        // Terminal failure closes the sender and stops the reader task without waiting on track end.
+        events.on_connection_state_change(RTCPeerConnectionState::Failed).await;
+        let ended = tokio::time::timeout(Duration::from_secs(1), audio_rx.recv()).await;
+        assert!(matches!(ended, Ok(None)), "audio receiver did not close on peer failure: {ended:?}");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while Arc::strong_count(&opus_track) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("remote audio reader task did not drop track on peer failure");
+
+        // Late on_track after termination spawns nothing.
+        let (_late_tx, late_rx) = mpsc::channel(2);
+        let late_track = MockRemoteTrack::new(RtpCodecKind::Audio, Some(MIME_TYPE_OPUS), late_rx);
+        events.on_track(Arc::clone(&late_track) as Arc<dyn TrackRemote>).await;
+        assert_eq!(Arc::strong_count(&late_track), 1);
+    }
+
+    #[tokio::test]
+    async fn close_and_drop_deterministically_stop_audio_reader_tasks() {
+        // Case 1: close() stops registered audio reader task and closes inbound audio receiver.
+        let mut peer =
+            TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: true, ..PeerConfig::default() })
+                .await
+                .unwrap();
+        let mut audio_rx = peer.take_audio_receiver().unwrap();
+        let (_pkt_tx, pkt_rx) = mpsc::channel(4);
+        let mock_track = MockRemoteTrack::new(RtpCodecKind::Audio, Some(MIME_TYPE_OPUS), pkt_rx);
+        {
+            let mut registry = peer.track_tasks.lock().unwrap();
+            let shared_tx = Arc::clone(&registry.audio_tx);
+            let handle = spawn_audio_track_task(
+                Arc::clone(&mock_track) as Arc<dyn TrackRemote>,
+                peer.lifecycle.subscribe(),
+                peer.disconnected.subscribe(),
+                Arc::clone(&peer.expected_opus_pt),
+                peer.audio_clear_epoch.subscribe(),
+                *peer.audio_clear_epoch.borrow(),
+                false,
+                shared_tx,
+                true,
+            );
+            registry.tasks.push(handle);
+        }
+        assert_eq!(Arc::strong_count(&mock_track), 2);
+
+        peer.close().await.unwrap();
+        assert_eq!(Arc::strong_count(&mock_track), 1, "close() did not stop audio reader task before returning");
+        assert!(peer.track_tasks.lock().unwrap().tasks.is_empty());
+        assert!(peer.closing_track_tasks.lock().await.is_empty());
+        let ended = tokio::time::timeout(Duration::from_secs(1), audio_rx.recv()).await;
+        assert!(matches!(ended, Ok(None)), "audio receiver did not close after close(): {ended:?}");
+
+        // Case 2: Drop without explicit close() aborts reader task and closes inbound audio receiver.
+        let mut peer2 =
+            TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: true, ..PeerConfig::default() })
+                .await
+                .unwrap();
+        let mut audio_rx2 = peer2.take_audio_receiver().unwrap();
+        let (_pkt_tx2, pkt_rx2) = mpsc::channel(4);
+        let mock_track2 = MockRemoteTrack::new(RtpCodecKind::Audio, Some(MIME_TYPE_OPUS), pkt_rx2);
+        {
+            let mut registry = peer2.track_tasks.lock().unwrap();
+            let shared_tx = Arc::clone(&registry.audio_tx);
+            let handle = spawn_audio_track_task(
+                Arc::clone(&mock_track2) as Arc<dyn TrackRemote>,
+                peer2.lifecycle.subscribe(),
+                peer2.disconnected.subscribe(),
+                Arc::clone(&peer2.expected_opus_pt),
+                peer2.audio_clear_epoch.subscribe(),
+                *peer2.audio_clear_epoch.borrow(),
+                false,
+                shared_tx,
+                true,
+            );
+            registry.tasks.push(handle);
+        }
+        drop(peer2);
+
+        let ended2 = tokio::time::timeout(Duration::from_secs(1), audio_rx2.recv()).await;
+        assert!(matches!(ended2, Ok(None)), "audio receiver did not close on Drop: {ended2:?}");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while Arc::strong_count(&mock_track2) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("audio reader task was not torn down on Drop");
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_concurrent_close_preserve_audio_reader_join_guarantee() {
+        let peer = Arc::new(
+            TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: true, ..PeerConfig::default() })
+                .await
+                .unwrap(),
+        );
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let reader_finished = Arc::new(AtomicBool::new(false));
+        let finished_flag = Arc::clone(&reader_finished);
+        {
+            let mut registry = peer.track_tasks.lock().unwrap();
+            registry.tasks.push(tokio::spawn(async move {
+                let _ = release_rx.await;
+                finished_flag.store(true, Ordering::Release);
+            }));
+        }
+
+        // Start close() #1 and cancel it SPECIFICALLY while it is awaiting the reader task in `closing_track_tasks`.
+        let peer_1 = Arc::clone(&peer);
+        let close_1 = tokio::spawn(async move { peer_1.close().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !peer.track_tasks.lock().unwrap().tasks.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("close() #1 did not advance to closing_track_tasks");
+        close_1.abort();
+        let _ = close_1.await;
+        assert!(!reader_finished.load(Ordering::Acquire));
+
+        // Start two concurrent close() calls (#2 and #3); neither may return before the reader finishes.
+        let peer_2 = Arc::clone(&peer);
+        let peer_3 = Arc::clone(&peer);
+        let close_2 = tokio::spawn(async move { peer_2.close().await });
+        let close_3 = tokio::spawn(async move { peer_3.close().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!close_2.is_finished(), "subsequent close() returned before unjoined reader finished");
+        assert!(!close_3.is_finished(), "concurrent close() returned before unjoined reader finished");
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), close_2).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), close_3).await.unwrap().unwrap().unwrap();
+        assert!(reader_finished.load(Ordering::Acquire));
+        assert!(peer.closing_track_tasks.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn data_channel_only_close_under_backpressure_closes_audio_and_keeps_draining_rtp() {
+        let (mut client, events, remote_pc, remote_dc) = connect_loopback_pair().await;
+        let (audio_tx, mut audio_rx) = mpsc::channel(INBOUND_AUDIO_CAPACITY);
+        let (pkt_tx, pkt_rx) = mpsc::channel(8);
+        let mock_track = MockRemoteTrack::new(RtpCodecKind::Audio, Some(MIME_TYPE_OPUS), pkt_rx);
+        {
+            let mut registry = client.track_tasks.lock().unwrap();
+            *registry.audio_tx.lock().unwrap() = Some(audio_tx);
+            let shared_tx = Arc::clone(&registry.audio_tx);
+            registry.tasks.push(spawn_audio_track_task(
+                Arc::clone(&mock_track) as Arc<dyn TrackRemote>,
+                client.lifecycle.subscribe(),
+                client.disconnected.subscribe(),
+                Arc::clone(&client.expected_opus_pt),
+                client.audio_clear_epoch.subscribe(),
+                *client.audio_clear_epoch.borrow(),
+                false,
+                shared_tx,
+                true,
+            ));
+        }
+        assert_eq!(Arc::strong_count(&mock_track), 2);
+
+        // Fill the 256-slot event queue so dc_task blocks in reserve() while remote_dc closes.
+        let payload = r#"{"type":"error","code":"synthetic_burst","message":"fill"}"#;
+        for _ in 0..270 {
+            remote_dc.send_text(payload).await.unwrap();
+        }
+        wait_until_send_blocked(&client, &events).await;
+        remote_dc.close().await.unwrap();
+
+        // Even while `events` remains completely full and undrained, DataChannel closure must
+        // immediately close application audio delivery.
+        let ended = tokio::time::timeout(Duration::from_secs(2), audio_rx.recv()).await;
+        assert!(
+            matches!(ended, Ok(None)),
+            "audio channel stayed open after DataChannel closure under backpressure: {ended:?}"
+        );
+
+        // While the peer media transport remains open before `close()`, continued RTP packets
+        // (>256 driver queue size) must still be drained and discarded rather than backing up.
+        for seq in 1u16..=300 {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                pkt_tx.send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                    seq,
+                    u32::from(seq) * 960,
+                    AUDIO_PAYLOAD_TYPE,
+                    Bytes::from_static(&[0xFC, 0x11, 0x22]),
+                ))),
+            )
+            .await
+            .expect("audio reader stopped draining RTP after DataChannel-only closure")
+            .expect("mock track channel closed unexpectedly");
+        }
+        assert_eq!(Arc::strong_count(&mock_track), 2, "drain task exited before peer transport shutdown");
+
+        // Verify events were still preserved and closing the peer deterministically stops the drain task.
+        assert_eq!(events.len(), events.max_capacity());
+        let _ = client.take_audio_receiver();
+        client.close().await.unwrap();
+        assert_eq!(Arc::strong_count(&mock_track), 1, "close() did not stop draining audio reader task");
+        let _ = remote_pc.close().await;
+    }
+
+    #[tokio::test]
+    async fn loopback_peer_exchanges_outbound_and_inbound_opus_audio_tracks() {
+        let mut client =
+            TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: true, ..PeerConfig::default() })
+                .await
+                .unwrap();
+        assert!(client.has_audio_track());
+        let mut client_inbound_audio = client.take_audio_receiver().unwrap();
+        assert!(client.take_audio_receiver().is_none());
+
+        let offer_sdp = client.create_offer_sdp(Duration::from_secs(2)).await.unwrap();
+        assert!(offer_sdp.contains("m=audio"), "{offer_sdp}");
+        assert!(offer_sdp.contains("opus/48000/2"), "{offer_sdp}");
+
+        let opus_codec = RTCRtpCodec {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48_000,
+            channels: 2,
+            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+            rtcp_feedback: vec![],
+        };
+        let h264_codec = RTCRtpCodec {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
+            rtcp_feedback: vec![],
+        };
+
+        let mut media = MediaEngine::default();
+        media
+            .register_codec(
+                RTCRtpCodecParameters { rtp_codec: opus_codec.clone(), payload_type: AUDIO_PAYLOAD_TYPE },
+                RtpCodecKind::Audio,
+            )
+            .unwrap();
+        media
+            .register_codec(
+                RTCRtpCodecParameters { rtp_codec: h264_codec, payload_type: VIDEO_PAYLOAD_TYPE },
+                RtpCodecKind::Video,
+            )
+            .unwrap();
+        let registry = register_default_interceptors(Registry::new(), &mut media).unwrap();
+        let settings = SettingEngineBuilder::default()
+            .with_include_loopback_candidate(true)
+            .with_multicast_dns_mode(MulticastDnsMode::Disabled)
+            .build();
+        let remote_gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
+        let remote_lifecycle = Arc::new(watch::Sender::new(PeerLifecycle::default()));
+        let remote_disconnected = Arc::new(watch::Sender::new(false));
+        let (remote_audio_tx, mut remote_audio_rx) = mpsc::channel(INBOUND_AUDIO_CAPACITY);
+        let remote_track_tasks = Arc::new(StdMutex::new(TrackTaskRegistry::new(Some(remote_audio_tx))));
+        let remote_pc: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_configuration(RTCConfigurationBuilder::new().build())
+                .with_media_engine(media)
+                .with_interceptor_registry(registry)
+                .with_setting_engine(settings)
+                .with_handler(Arc::new(PeerEvents {
+                    lifecycle: Arc::clone(&remote_lifecycle),
+                    disconnected: Arc::clone(&remote_disconnected),
+                    gathering: Arc::clone(&remote_gathering),
+                    track_tasks: Arc::clone(&remote_track_tasks),
+                    expected_opus_pt: Arc::new(AtomicU8::new(AUDIO_PAYLOAD_TYPE)),
+                    audio_clear_epoch: Arc::new(watch::Sender::new(0)),
+                    enable_audio: true,
+                }))
+                .with_udp_addrs(vec!["127.0.0.1:0"])
+                .build()
+                .await
+                .unwrap(),
+        );
+        let remote_dc = remote_pc
+            .create_data_channel(
+                DATACHANNEL_LABEL,
+                Some(RTCDataChannelInit { ordered: true, negotiated: Some(DATACHANNEL_ID), ..Default::default() }),
+            )
+            .await
+            .unwrap();
+
+        remote_pc
+            .set_remote_description(
+                RTCSessionDescription::offer(loopback_candidates_only(&offer_sdp).unwrap()).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Add remote Opus audio track on the negotiated audio transceiver so the server sends audio back.
+        let remote_audio_ssrc = random_ssrc();
+        let remote_audio_track = Arc::new(
+            TrackLocalStaticSample::new(
+                Instant::now(),
+                MediaStreamTrack::new(
+                    "assistant".to_owned(),
+                    "assistant-audio".to_owned(),
+                    "assistant-audio".to_owned(),
+                    RtpCodecKind::Audio,
+                    vec![RTCRtpEncodingParameters {
+                        rtp_coding_parameters: RTCRtpCodingParameters {
+                            ssrc: Some(remote_audio_ssrc),
+                            ..Default::default()
+                        },
+                        codec: opus_codec,
+                        ..Default::default()
+                    }],
+                ),
+            )
+            .unwrap(),
+        );
+        let remote_audio_sender =
+            remote_pc.add_track(Arc::clone(&remote_audio_track) as Arc<dyn TrackLocal>).await.unwrap();
+
+        let answer = remote_pc.create_answer(None).await.unwrap();
+        let mut gathered = remote_gathering.subscribe();
+        remote_pc.set_local_description(answer).await.unwrap();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), gathered.wait_for(|s| *s == RTCIceGatheringState::Complete))
+                .await;
+        let answer_sdp = remote_pc.local_description().await.unwrap().sdp;
+        client.apply_answer_sdp(answer_sdp).await.unwrap();
+        client.wait_for_data_channel_open(Duration::from_secs(5)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = remote_dc.poll().await {
+                if matches!(ev, DataChannelEvent::OnOpen) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("remote data channel did not open");
+
+        let remote_pt =
+            negotiated_payload_type(&remote_audio_sender, MIME_TYPE_OPUS).await.unwrap_or(AUDIO_PAYLOAD_TYPE);
+
+        // Send synthetic Opus payloads in both directions and verify depacketized delivery.
+        let server_payloads = [
+            Bytes::from_static(&[0xFC, 0xFF, 0xFE, 0x10]),
+            Bytes::from_static(&[0xFC, 0xFF, 0xFE, 0x20]),
+            Bytes::from_static(&[0xFC, 0xFF, 0xFE, 0x30]),
+        ];
+        for payload in &server_payloads {
+            remote_audio_track
+                .sample_writer(remote_audio_ssrc, remote_pt)
+                .write_sample(&Sample {
+                    data: payload.clone(),
+                    duration: Duration::from_millis(20),
+                    ..Sample::new(Instant::now())
+                })
+                .await
+                .unwrap();
+        }
+        for expected in &server_payloads {
+            let received = tokio::time::timeout(Duration::from_secs(5), client_inbound_audio.recv())
+                .await
+                .expect("timed out waiting for inbound Opus packet on client")
+                .expect("client inbound audio channel closed early");
+            assert_eq!(&received.opus, expected);
+        }
+
+        let client_payloads = [
+            Bytes::from_static(&[0xF8, 0x01, 0x02, 0x03]),
+            Bytes::from_static(&[0xF8, 0x04, 0x05, 0x06]),
+            Bytes::from_static(&[0xF8, 0x07, 0x08, 0x09]),
+        ];
+        for payload in &client_payloads {
+            client.write_opus_frame(payload.clone(), Duration::from_millis(20)).await.unwrap();
+        }
+        for expected in &client_payloads {
+            let received = tokio::time::timeout(Duration::from_secs(5), remote_audio_rx.recv())
+                .await
+                .expect("timed out waiting for outbound Opus packet on remote peer")
+                .expect("remote inbound audio channel closed early");
+            assert_eq!(&received.opus, expected);
+        }
+
+        client.close().await.unwrap();
+        assert!(client.track_tasks.lock().unwrap().tasks.is_empty());
+        let ended = tokio::time::timeout(Duration::from_secs(2), client_inbound_audio.recv()).await;
+        assert!(matches!(ended, Ok(None)), "client inbound audio stream did not end on close: {ended:?}");
+
+        remote_lifecycle.send_if_modified(PeerLifecycle::mark_closed);
+        for handle in remote_track_tasks.lock().unwrap().close_and_take_tasks() {
+            handle.abort();
+        }
+        let _ = remote_dc.close().await;
+        let _ = remote_pc.close().await;
+    }
+
+    #[tokio::test]
+    async fn dropped_audio_receiver_keeps_draining_remote_track_until_shutdown() {
+        let lifecycle = Arc::new(watch::Sender::new(PeerLifecycle::default()));
+        let disconnected = Arc::new(watch::Sender::new(false));
+        let gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
+        let (audio_tx, mut audio_rx) = mpsc::channel(4);
+        let track_tasks = Arc::new(StdMutex::new(TrackTaskRegistry::new(Some(audio_tx))));
+        let events = PeerEvents {
+            lifecycle: Arc::clone(&lifecycle),
+            disconnected: Arc::clone(&disconnected),
+            gathering,
+            track_tasks: Arc::clone(&track_tasks),
+            expected_opus_pt: Arc::new(AtomicU8::new(AUDIO_PAYLOAD_TYPE)),
+            audio_clear_epoch: Arc::new(watch::Sender::new(0)),
+            enable_audio: true,
+        };
+
+        // Small bounded track queue ensures sends would block/fail if the reader exited early.
+        let (pkt_tx, pkt_rx) = mpsc::channel(8);
+        let opus_track = MockRemoteTrack::new(RtpCodecKind::Audio, Some(MIME_TYPE_OPUS), pkt_rx);
+        events.on_track(Arc::clone(&opus_track) as Arc<dyn TrackRemote>).await;
+        assert_eq!(Arc::strong_count(&opus_track), 2);
+
+        // Verify initial delivery works before the playback consumer drops its receiver.
+        pkt_tx
+            .send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                1,
+                960,
+                AUDIO_PAYLOAD_TYPE,
+                Bytes::from_static(&[0xFC, 0x01, 0x02]),
+            )))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), audio_rx.recv())
+            .await
+            .expect("timed out waiting for first packet")
+            .expect("audio channel closed early");
+        assert_eq!(first.sequence_number, 1);
+
+        // Drop the playback consumer while remote audio continues streaming (>256 driver queue size).
+        drop(audio_rx);
+        for seq in 2u16..=300 {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                pkt_tx.send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                    seq,
+                    u32::from(seq) * 960,
+                    AUDIO_PAYLOAD_TYPE,
+                    Bytes::from_static(&[0xFC, 0xAA, 0xBB]),
+                ))),
+            )
+            .await
+            .expect("remote audio reader stopped draining after receiver drop")
+            .expect("mock track channel closed unexpectedly");
+        }
+        assert_eq!(Arc::strong_count(&opus_track), 2, "reader task exited before track/transport end");
+
+        // Ending the track stops the drain task cleanly.
+        pkt_tx.send(TrackRemoteEvent::OnEnded).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while Arc::strong_count(&opus_track) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("draining audio reader did not stop on TrackRemoteEvent::OnEnded");
+    }
+
+    #[tokio::test]
+    async fn late_remote_track_after_data_channel_only_closure_still_drains_rtp() {
+        let lifecycle = Arc::new(watch::Sender::new(PeerLifecycle::default()));
+        let disconnected = Arc::new(watch::Sender::new(false));
+        let gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
+        let (audio_tx, mut audio_rx) = mpsc::channel(4);
+        let track_tasks = Arc::new(StdMutex::new(TrackTaskRegistry::new(Some(audio_tx))));
+        let events = PeerEvents {
+            lifecycle: Arc::clone(&lifecycle),
+            disconnected: Arc::clone(&disconnected),
+            gathering,
+            track_tasks: Arc::clone(&track_tasks),
+            expected_opus_pt: Arc::new(AtomicU8::new(AUDIO_PAYLOAD_TYPE)),
+            audio_clear_epoch: Arc::new(watch::Sender::new(0)),
+            enable_audio: true,
+        };
+
+        // Simulate DataChannel-only closure while peer/ICE media transport stays open.
+        lifecycle.send_if_modified(PeerLifecycle::mark_channel_closed);
+        mark_disconnected(&disconnected);
+        track_tasks.lock().unwrap().close_sender();
+
+        let ended = tokio::time::timeout(Duration::from_secs(1), audio_rx.recv()).await;
+        assert!(matches!(ended, Ok(None)), "application audio channel must close on DataChannel closure");
+
+        // A NEW remote audio track arriving AFTER DataChannel-only closure must still register
+        // a drain-only reader so WebRTC's bounded event queue does not overflow and log RTP payloads.
+        let (late_tx, late_rx) = mpsc::channel(8);
+        let late_track = MockRemoteTrack::new(RtpCodecKind::Audio, Some(MIME_TYPE_OPUS), late_rx);
+        events.on_track(Arc::clone(&late_track) as Arc<dyn TrackRemote>).await;
+        assert_eq!(Arc::strong_count(&late_track), 2, "late track after DataChannel-only close must be drained");
+
+        for seq in 1u16..=300 {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                late_tx.send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                    seq,
+                    u32::from(seq) * 960,
+                    AUDIO_PAYLOAD_TYPE,
+                    Bytes::from_static(&[0xFC, 0x33, 0x44]),
+                ))),
+            )
+            .await
+            .expect("late track drain task failed to drain RTP packets")
+            .expect("mock track channel closed unexpectedly");
+        }
+        assert_eq!(Arc::strong_count(&late_track), 2);
+
+        // Once the media transport closes, the drain task exits deterministically.
+        events.on_connection_state_change(RTCPeerConnectionState::Closed).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while Arc::strong_count(&late_track) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("late track drain task did not exit on media transport close");
+    }
+
+    #[tokio::test]
+    async fn cancelled_local_close_completes_transport_shutdown_without_leaving_audio_undrained() {
+        let peer = Arc::new(
+            TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: true, ..PeerConfig::default() })
+                .await
+                .unwrap(),
+        );
+        let (pkt_tx, pkt_rx) = mpsc::channel(8);
+        let mock_track = MockRemoteTrack::new(RtpCodecKind::Audio, Some(MIME_TYPE_OPUS), pkt_rx);
+        {
+            let mut registry = peer.track_tasks.lock().unwrap();
+            let shared_tx = Arc::clone(&registry.audio_tx);
+            registry.tasks.push(spawn_audio_track_task(
+                Arc::clone(&mock_track) as Arc<dyn TrackRemote>,
+                peer.lifecycle.subscribe(),
+                peer.disconnected.subscribe(),
+                Arc::clone(&peer.expected_opus_pt),
+                peer.audio_clear_epoch.subscribe(),
+                *peer.audio_clear_epoch.borrow(),
+                false,
+                shared_tx,
+                true,
+            ));
+        }
+
+        // Start close(), wait until the spawned shutdown driver starts, then cancel the caller
+        // future while retaining `peer`.
+        let peer_c = Arc::clone(&peer);
+        let close_handle = tokio::spawn(async move { peer_c.close().await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peer.close_driver.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("close() did not start shutdown driver");
+        close_handle.abort();
+        let _ = close_handle.await;
+
+        // The independently owned close task must still shut down `pc` and join the reader task
+        // even though the caller cancelled `close()` and retained `peer`.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !peer.pc_closed.load(Ordering::Acquire) || Arc::strong_count(&mock_track) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancelled close() failed to complete transport shutdown and reader teardown");
+        drop(pkt_tx);
+    }
+
+    #[tokio::test]
+    async fn pre_clear_rtp_packet_snapshots_epoch_before_async_codec_lookup() {
+        let lifecycle = Arc::new(watch::Sender::new(PeerLifecycle::default()));
+        let disconnected = Arc::new(watch::Sender::new(false));
+        let gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
+        let (audio_tx, raw_audio_rx) = mpsc::channel(8);
+        let mut audio_rx = InboundAudioReceiver::new(raw_audio_rx);
+        let track_tasks = Arc::new(StdMutex::new(TrackTaskRegistry::new(Some(audio_tx))));
+        let audio_clear_epoch = Arc::new(watch::Sender::new(0));
+        let events = PeerEvents {
+            lifecycle: Arc::clone(&lifecycle),
+            disconnected: Arc::clone(&disconnected),
+            gathering,
+            track_tasks,
+            expected_opus_pt: Arc::new(AtomicU8::new(AUDIO_PAYLOAD_TYPE)),
+            audio_clear_epoch: Arc::clone(&audio_clear_epoch),
+            enable_audio: true,
+        };
+
+        let (pkt_tx, pkt_rx) = mpsc::channel(8);
+        let track = MockRemoteTrack::new(RtpCodecKind::Audio, Some(MIME_TYPE_OPUS), pkt_rx);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *track.codec_gate.lock().await = Some((entered_tx, release_rx));
+
+        events.on_track(Arc::clone(&track) as Arc<dyn TrackRemote>).await;
+
+        // Send packet 1 BEFORE the clear; it pauses inside `track.codec()`.
+        pkt_tx
+            .send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                1,
+                960,
+                AUDIO_PAYLOAD_TYPE,
+                Bytes::from_static(&[0xFC, 0x01]),
+            )))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("reader did not enter track.codec()")
+            .unwrap();
+
+        // Enqueue packet 2 WHILE packet 1 is paused inside `track.codec()`, and IMMEDIATELY
+        // advance `audio_clear_epoch` WITHOUT waiting for packet 2 to be dequeued. The clear
+        // boundary fence must drain already-queued packet 2 before advancing `local_clear_epoch`
+        // so packet 2 can never acquire the post-clear epoch.
+        pkt_tx
+            .send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                2,
+                1920,
+                AUDIO_PAYLOAD_TYPE,
+                Bytes::from_static(&[0xFC, 0x02]),
+            )))
+            .await
+            .unwrap();
+        audio_clear_epoch.send_modify(|epoch| *epoch += 1);
+        release_tx.send(()).unwrap();
+
+        // Wait until the clear fence drains packet 2 and establishes epoch 1 before sending
+        // post-clear packet 3.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pkt_tx.capacity() < pkt_tx.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("clear boundary did not drain queued pre-clear packet 2");
+
+        // Send post-clear packet 3 after the clear boundary has been applied.
+        pkt_tx
+            .send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                3,
+                2880,
+                AUDIO_PAYLOAD_TYPE,
+                Bytes::from_static(&[0xFC, 0x03]),
+            )))
+            .await
+            .unwrap();
+
+        // With clear boundary at epoch 1, BOTH pre-clear packets (1 paused in codec lookup, 2
+        // queued in WebRTC's track channel prior to clear) must be discarded, while packet 3
+        // carries epoch 1 and is delivered.
+        audio_rx.advance_min_clear_epoch(1);
+        let next = tokio::time::timeout(Duration::from_secs(1), audio_rx.recv())
+            .await
+            .expect("timed out waiting for post-clear packet")
+            .expect("audio channel closed early");
+        assert_eq!(next.sequence_number, 3);
+        assert_eq!(next.clear_epoch, 1);
+
+        events.on_connection_state_change(RTCPeerConnectionState::Closed).await;
+    }
+
+    #[tokio::test]
+    async fn pre_clear_rtp_before_reader_first_poll_and_racing_packet_follow_conservative_flush() {
+        // Case 1: Queue pre-clear RTP AND advance `audio_clear_epoch` synchronously right after
+        // `on_track` returns (without yielding to the newly spawned reader task on current_thread).
+        // Because `initial_clear_epoch` is snapshotted before `tokio::spawn`, the reader's first
+        // poll must still run the clear drain and discard packet 1 rather than stamping it epoch 1.
+        let lifecycle = Arc::new(watch::Sender::new(PeerLifecycle::default()));
+        let disconnected = Arc::new(watch::Sender::new(false));
+        let gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
+        let (audio_tx, raw_audio_rx) = mpsc::channel(8);
+        let mut audio_rx = InboundAudioReceiver::new(raw_audio_rx);
+        let track_tasks = Arc::new(StdMutex::new(TrackTaskRegistry::new(Some(audio_tx))));
+        let audio_clear_epoch = Arc::new(watch::Sender::new(0));
+        let events = PeerEvents {
+            lifecycle: Arc::clone(&lifecycle),
+            disconnected: Arc::clone(&disconnected),
+            gathering,
+            track_tasks,
+            expected_opus_pt: Arc::new(AtomicU8::new(AUDIO_PAYLOAD_TYPE)),
+            audio_clear_epoch: Arc::clone(&audio_clear_epoch),
+            enable_audio: true,
+        };
+
+        let (pkt_tx, pkt_rx) = mpsc::channel(8);
+        let track = MockRemoteTrack::new(RtpCodecKind::Audio, Some(MIME_TYPE_OPUS), pkt_rx);
+        events.on_track(Arc::clone(&track) as Arc<dyn TrackRemote>).await;
+
+        // Immediately enqueue pre-clear packet 1, advance epoch 0 -> 1, and enqueue packet 2
+        // racing into the track queue before the reader task has polled once.
+        pkt_tx
+            .try_send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                1,
+                960,
+                AUDIO_PAYLOAD_TYPE,
+                Bytes::from_static(&[0xFC, 0x01]),
+            )))
+            .unwrap();
+        audio_clear_epoch.send_modify(|epoch| *epoch += 1);
+        pkt_tx
+            .try_send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                2,
+                1920,
+                AUDIO_PAYLOAD_TYPE,
+                Bytes::from_static(&[0xFC, 0x02]),
+            )))
+            .unwrap();
+
+        // Wait for the reader's first poll + clear drain to flush the queued pre-clear/racing packets.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pkt_tx.capacity() < pkt_tx.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("new reader did not run initial clear drain");
+
+        // Packet 3 arriving after the clear boundary is established carries epoch 1 and is delivered.
+        pkt_tx
+            .send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                3,
+                2880,
+                AUDIO_PAYLOAD_TYPE,
+                Bytes::from_static(&[0xFC, 0x03]),
+            )))
+            .await
+            .unwrap();
+
+        audio_rx.advance_min_clear_epoch(1);
+        let next = tokio::time::timeout(Duration::from_secs(1), audio_rx.recv())
+            .await
+            .expect("timed out waiting for post-clear packet 3")
+            .expect("audio channel closed early");
+        assert_eq!(next.sequence_number, 3);
+        assert_eq!(next.clear_epoch, 1);
+
+        events.on_connection_state_change(RTCPeerConnectionState::Closed).await;
+    }
+
+    #[tokio::test]
+    async fn audio_clear_during_on_track_registration_flushes_pending_first_packet() {
+        struct GatedCodingsTrack {
+            inner: Arc<MockRemoteTrack>,
+            codings_gate: Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+        }
+
+        #[async_trait]
+        impl webrtc::media_stream::Track for GatedCodingsTrack {
+            async fn stream_id(&self) -> rtc::media_stream::MediaStreamId {
+                self.inner.stream_id().await
+            }
+            async fn track_id(&self) -> rtc::media_stream::MediaStreamTrackId {
+                self.inner.track_id().await
+            }
+            async fn label(&self) -> String {
+                self.inner.label().await
+            }
+            async fn kind(&self) -> RtpCodecKind {
+                self.inner.kind().await
+            }
+            async fn rid(&self, ssrc: rtc::rtp_transceiver::SSRC) -> Option<rtc::rtp_transceiver::RtpStreamId> {
+                self.inner.rid(ssrc).await
+            }
+            async fn codec(&self, ssrc: rtc::rtp_transceiver::SSRC) -> Option<RTCRtpCodec> {
+                self.inner.codec(ssrc).await
+            }
+            async fn ssrcs(&self) -> Vec<rtc::rtp_transceiver::SSRC> {
+                self.inner.ssrcs().await
+            }
+            async fn enabled(&self) -> bool {
+                self.inner.enabled().await
+            }
+            async fn set_enabled(&self, enabled: bool) {
+                self.inner.set_enabled(enabled).await
+            }
+            async fn muted(&self) -> bool {
+                self.inner.muted().await
+            }
+            async fn set_muted(&self, muted: bool) {
+                self.inner.set_muted(muted).await
+            }
+            async fn ready_state(&self) -> rtc::media_stream::MediaStreamTrackState {
+                self.inner.ready_state().await
+            }
+            async fn stop(&self) {
+                self.inner.stop().await
+            }
+            async fn get_capabilities(&self) -> rtc::media_stream::MediaTrackCapabilities {
+                self.inner.get_capabilities().await
+            }
+            async fn get_constraints(&self) -> rtc::media_stream::MediaTrackConstraints {
+                self.inner.get_constraints().await
+            }
+            async fn get_settings(&self) -> rtc::media_stream::MediaTrackSettings {
+                self.inner.get_settings().await
+            }
+            async fn apply_constraints(&self, constraints: Option<rtc::media_stream::MediaTrackConstraints>) {
+                self.inner.apply_constraints(constraints).await
+            }
+            async fn codings(&self) -> Vec<RTCRtpEncodingParameters> {
+                let gate = self.codings_gate.lock().await.take();
+                if let Some((entered_tx, release_rx)) = gate {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.await;
+                }
+                self.inner.codings().await
+            }
+            async fn add_coding(&self, coding: RTCRtpEncodingParameters) {
+                self.inner.add_coding(coding).await
+            }
+        }
+
+        #[async_trait]
+        impl TrackRemote for GatedCodingsTrack {
+            async fn write_rtcp(&self, packets: Vec<Box<dyn rtc::rtcp::Packet>>) -> webrtc::error::Result<()> {
+                self.inner.write_rtcp(packets).await
+            }
+            async fn poll(&self) -> Option<TrackRemoteEvent> {
+                self.inner.poll().await
+            }
+        }
+
+        let lifecycle = Arc::new(watch::Sender::new(PeerLifecycle::default()));
+        let disconnected = Arc::new(watch::Sender::new(false));
+        let gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
+        let (audio_tx, raw_audio_rx) = mpsc::channel(8);
+        let mut audio_rx = InboundAudioReceiver::new(raw_audio_rx);
+        let track_tasks = Arc::new(StdMutex::new(TrackTaskRegistry::new(Some(audio_tx))));
+        let audio_clear_epoch = Arc::new(watch::Sender::new(0));
+        let events = Arc::new(PeerEvents {
+            lifecycle: Arc::clone(&lifecycle),
+            disconnected: Arc::clone(&disconnected),
+            gathering,
+            track_tasks,
+            expected_opus_pt: Arc::new(AtomicU8::new(AUDIO_PAYLOAD_TYPE)),
+            audio_clear_epoch: Arc::clone(&audio_clear_epoch),
+            enable_audio: true,
+        });
+
+        let (pkt_tx, pkt_rx) = mpsc::channel(8);
+        let inner_track = MockRemoteTrack::new(RtpCodecKind::Audio, Some(MIME_TYPE_OPUS), pkt_rx);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let gated_track = Arc::new(GatedCodingsTrack {
+            inner: inner_track,
+            codings_gate: Mutex::new(Some((entered_tx, release_rx))),
+        });
+
+        let events_bg = Arc::clone(&events);
+        let track_bg: Arc<dyn TrackRemote> = gated_track;
+        let reg_handle = tokio::spawn(async move { events_bg.on_track(track_bg).await });
+        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("on_track did not reach track.codings()")
+            .unwrap();
+
+        // Advance `audio_clear_epoch` WHILE `on_track` is suspended inside `track.codings()`.
+        audio_clear_epoch.send_modify(|epoch| *epoch += 1);
+        release_tx.send(()).unwrap();
+        reg_handle.await.unwrap();
+
+        // Simulate WebRTC pushing the pending first RTP packet immediately after `on_track` returns.
+        pkt_tx
+            .try_send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                1,
+                960,
+                AUDIO_PAYLOAD_TYPE,
+                Bytes::from_static(&[0xFC, 0x01]),
+            )))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pkt_tx.capacity() < pkt_tx.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader did not drain stale first packet after on_track clear");
+
+        // Post-clear packet 2 arrives after the clear drain and is delivered at epoch 1.
+        pkt_tx
+            .send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                2,
+                1920,
+                AUDIO_PAYLOAD_TYPE,
+                Bytes::from_static(&[0xFC, 0x02]),
+            )))
+            .await
+            .unwrap();
+        audio_rx.advance_min_clear_epoch(1);
+        let next = tokio::time::timeout(Duration::from_secs(1), audio_rx.recv())
+            .await
+            .expect("timed out waiting for post-clear packet")
+            .expect("audio channel closed early");
+        assert_eq!(next.sequence_number, 2);
+        assert_eq!(next.clear_epoch, 1);
+
+        events.on_connection_state_change(RTCPeerConnectionState::Closed).await;
+    }
+
+    #[tokio::test]
+    async fn rejected_answer_sdp_preserves_prior_expected_opus_payload_type_and_interrupted_close_reports_error() {
+        let peer =
+            TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: true, ..PeerConfig::default() })
+                .await
+                .unwrap();
+        assert_eq!(peer.expected_opus_pt.load(Ordering::Acquire), AUDIO_PAYLOAD_TYPE);
+
+        // Apply an invalid/unmatched answer SDP advertising Opus PT 112 without a matching offer:
+        // `set_remote_description` fails and MUST restore the prior expected PT (111).
+        let rejected_sdp = "\
+v=0\r\n\
+o=- 1 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 112\r\n\
+c=IN IP4 127.0.0.1\r\n\
+a=rtpmap:112 opus/48000/2\r\n";
+        assert!(peer.apply_answer_sdp(rejected_sdp.to_owned()).await.is_err());
+        assert_eq!(
+            peer.expected_opus_pt.load(Ordering::Acquire),
+            AUDIO_PAYLOAD_TYPE,
+            "rejected SDP answer must not overwrite active Opus payload type"
+        );
+
+        // Simulate an interrupted close driver (`done_tx` dropped before sending `Some(...)`).
+        // `close()` must treat the cached dead receiver as interrupted (re-running cleanly or
+        // reporting an error) rather than returning `Ok(())` when the driver never published.
+        let (dead_tx, dead_rx) = watch::channel(None);
+        drop(dead_tx);
+        assert!(dead_rx.borrow().is_none() && dead_rx.has_changed().is_err());
+
+        // Inject a cancelled driver on a fresh peer and verify `Drop` does not skip fallback cleanup.
+        let mut peer2 =
+            TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: true, ..PeerConfig::default() })
+                .await
+                .unwrap();
+        let mut audio_rx2 = peer2.take_audio_receiver().unwrap();
+        *peer2.close_driver.lock().unwrap() = Some(dead_rx);
+        drop(peer2);
+        let ended = tokio::time::timeout(Duration::from_secs(1), audio_rx2.recv()).await;
+        assert!(
+            matches!(ended, Ok(None)),
+            "Drop must run fallback cleanup when cached close driver was interrupted: {ended:?}"
+        );
+        peer.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn final_rtp_enqueue_serializes_with_close_sender_without_post_closure_delivery() {
+        let lifecycle = watch::Sender::new(PeerLifecycle::default());
+        let disconnected = watch::Sender::new(false);
+        let (audio_tx, raw_audio_rx) = mpsc::channel(8);
+        let mut audio_rx = InboundAudioReceiver::new(raw_audio_rx);
+        let mut registry = TrackTaskRegistry::new(Some(audio_tx));
+        let shared = Arc::clone(&registry.audio_tx);
+
+        // Close sender first: no subsequent enqueue can ever succeed, and receiver sees EOF.
+        registry.close_sender();
+        let sent = try_send_inbound_audio(
+            &shared,
+            &lifecycle.subscribe(),
+            &disconnected.subscribe(),
+            InboundAudioPacket {
+                opus: Bytes::from_static(&[0xFC, 0x01]),
+                sequence_number: 1,
+                timestamp: 960,
+                clear_epoch: 0,
+            },
+        );
+        assert!(!sent, "enqueue after close_sender must fail");
+        assert!(matches!(audio_rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+        assert!(audio_rx.recv().await.is_none(), "receiver must observe EOF immediately after close_sender");
+
+        // Verify local `TransceiverPeer::close()` closes `shared_audio_tx` BEFORE publishing
+        // `disconnected` or `lifecycle` closure so no in-flight enqueue can land after closure
+        // is observed by watchers.
+        let mut peer =
+            TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: true, ..PeerConfig::default() })
+                .await
+                .unwrap();
+        let mut peer_audio_rx = peer.take_audio_receiver().unwrap();
+        let peer_shared_tx = Arc::clone(&peer.track_tasks.lock().unwrap().audio_tx);
+        let peer_disconnected_rx = peer.disconnected.subscribe();
+        let peer_lifecycle_rx = peer.lifecycle.subscribe();
+
+        let held_guard = peer_shared_tx.lock().unwrap();
+        let peer = Arc::new(peer);
+        let peer_for_close = Arc::clone(&peer);
+        let close_task = tokio::spawn(async move { peer_for_close.close().await });
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !*peer_disconnected_rx.borrow(),
+            "close() published disconnected before serializing against shared_audio_tx"
+        );
+        assert!(
+            !peer_lifecycle_rx.borrow().is_terminated(),
+            "close() published lifecycle termination before serializing against shared_audio_tx"
+        );
+        drop(held_guard);
+        close_task.await.unwrap().unwrap();
+        assert!(*peer_disconnected_rx.borrow());
+        assert!(
+            !try_send_inbound_audio(
+                &peer_shared_tx,
+                &peer_lifecycle_rx,
+                &peer_disconnected_rx,
+                InboundAudioPacket {
+                    opus: Bytes::from_static(&[0xFC, 0x02]),
+                    sequence_number: 2,
+                    timestamp: 1920,
+                    clear_epoch: 0,
+                },
+            ),
+            "enqueue after close() must fail"
+        );
+        assert!(peer_audio_rx.recv().await.is_none());
+
+        // Verify `Drop` likewise closes `shared_audio_tx` BEFORE publishing `disconnected`/`lifecycle`.
+        let mut peer2 =
+            TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: true, ..PeerConfig::default() })
+                .await
+                .unwrap();
+        let mut peer2_audio_rx = peer2.take_audio_receiver().unwrap();
+        let peer2_shared_tx = Arc::clone(&peer2.track_tasks.lock().unwrap().audio_tx);
+        let peer2_disconnected_rx = peer2.disconnected.subscribe();
+        let peer2_lifecycle_rx = peer2.lifecycle.subscribe();
+
+        let held_guard2 = peer2_shared_tx.lock().unwrap();
+        let drop_thread = std::thread::spawn(move || drop(peer2));
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !*peer2_disconnected_rx.borrow(),
+            "Drop published disconnected before serializing against shared_audio_tx"
+        );
+        assert!(
+            !peer2_lifecycle_rx.borrow().is_terminated(),
+            "Drop published lifecycle termination before serializing against shared_audio_tx"
+        );
+        drop(held_guard2);
+        drop_thread.join().unwrap();
+        assert!(*peer2_disconnected_rx.borrow());
+        assert!(peer2_audio_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn data_channel_close_during_codec_lookup_suppresses_delivery_while_draining_rtp() {
+        let lifecycle = Arc::new(watch::Sender::new(PeerLifecycle::default()));
+        let disconnected = Arc::new(watch::Sender::new(false));
+        let gathering = Arc::new(watch::Sender::new(RTCIceGatheringState::New));
+        let (audio_tx, raw_audio_rx) = mpsc::channel(8);
+        let mut audio_rx = InboundAudioReceiver::new(raw_audio_rx);
+        let track_tasks = Arc::new(StdMutex::new(TrackTaskRegistry::new(Some(audio_tx))));
+        let events = PeerEvents {
+            lifecycle: Arc::clone(&lifecycle),
+            disconnected: Arc::clone(&disconnected),
+            gathering,
+            track_tasks: Arc::clone(&track_tasks),
+            expected_opus_pt: Arc::new(AtomicU8::new(AUDIO_PAYLOAD_TYPE)),
+            audio_clear_epoch: Arc::new(watch::Sender::new(0)),
+            enable_audio: true,
+        };
+
+        let (pkt_tx, pkt_rx) = mpsc::channel(8);
+        let track = MockRemoteTrack::new(RtpCodecKind::Audio, Some(MIME_TYPE_OPUS), pkt_rx);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *track.codec_gate.lock().await = Some((entered_tx, release_rx));
+
+        events.on_track(Arc::clone(&track) as Arc<dyn TrackRemote>).await;
+
+        // Send an RTP packet and wait until the reader suspends inside `track.codec()`.
+        pkt_tx
+            .send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                1,
+                960,
+                AUDIO_PAYLOAD_TYPE,
+                Bytes::from_static(&[0xFC, 0x01]),
+            )))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("reader did not enter track.codec()")
+            .unwrap();
+
+        // Close DataChannel delivery WHILE `track.codec()` is suspended, keeping media transport open.
+        lifecycle.send_if_modified(PeerLifecycle::mark_channel_closed);
+        mark_disconnected(&disconnected);
+        track_tasks.lock().unwrap().close_sender();
+        release_tx.send(()).unwrap();
+
+        // The in-flight packet MUST NOT be delivered; the application receiver must observe EOF.
+        let res = tokio::time::timeout(Duration::from_secs(1), audio_rx.recv()).await;
+        assert!(
+            matches!(res, Ok(None)),
+            "in-flight RTP packet reached playback after DataChannel closed during codec lookup: {res:?}"
+        );
+
+        // Continued RTP packets (>256 driver queue) must still be drained until media transport closes.
+        for seq in 2u16..=300 {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                pkt_tx.send(TrackRemoteEvent::OnRtpPacket(rtp_packet(
+                    seq,
+                    u32::from(seq) * 960,
+                    AUDIO_PAYLOAD_TYPE,
+                    Bytes::from_static(&[0xFC, 0x22, 0x33]),
+                ))),
+            )
+            .await
+            .expect("reader stopped draining RTP after DataChannel close during codec lookup")
+            .expect("mock track channel closed unexpectedly");
+        }
+        assert_eq!(Arc::strong_count(&track), 2);
+
+        events.on_connection_state_change(RTCPeerConnectionState::Closed).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while Arc::strong_count(&track) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("drain task did not stop on media transport close");
     }
 }

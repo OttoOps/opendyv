@@ -1451,6 +1451,7 @@ fn server_event_kind(ev: &ServerEvent) -> &'static str {
         ServerEvent::MemoryAttachmentRequest(_) => "memory.attachment.request",
         ServerEvent::MemoryAttachmentChunk(_) => "memory.attachment.chunk",
         ServerEvent::MemoryAttachmentUnavailable(_) => "memory.attachment.unavailable",
+        ServerEvent::AudioClear {} => "audio_clear",
         ServerEvent::Error { .. } => "error",
         ServerEvent::SessionClosed { .. } => "session.closed",
         ServerEvent::Unknown => "unknown",

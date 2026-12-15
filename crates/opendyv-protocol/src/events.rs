@@ -147,6 +147,8 @@ pub enum ServerEvent {
     MemoryAttachmentChunk(HistoryAttachmentChunk),
     #[serde(rename = "memory.attachment.unavailable")]
     MemoryAttachmentUnavailable(HistoryAttachmentUnavailable),
+    #[serde(rename = "audio_clear")]
+    AudioClear {},
     #[serde(rename = "error")]
     Error {
         #[serde(default)]
@@ -245,6 +247,13 @@ mod tests {
     fn roundtrips_audio_clear_exact_wire_string() {
         let bytes = ClientEvent::AudioClear {}.to_wire_bytes().unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap(), r#"{"type":"audio_clear"}"#);
+
+        let server_ev = ServerEvent::parse_wire(br#"{"type":"audio_clear"}"#).unwrap();
+        assert!(matches!(server_ev, ServerEvent::AudioClear {}));
+        assert_eq!(serde_json::to_string(&server_ev).unwrap(), r#"{"type":"audio_clear"}"#);
+
+        let server_ev_extra = ServerEvent::parse_wire(br#"{"type":"audio_clear","event_id":"evt_1"}"#).unwrap();
+        assert!(matches!(server_ev_extra, ServerEvent::AudioClear {}));
     }
 
     #[test]

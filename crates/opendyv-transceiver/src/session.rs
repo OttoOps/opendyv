@@ -11,7 +11,7 @@ use opendyv_protocol::{
 };
 
 use crate::TransceiverError;
-use crate::peer::{OverflowDiagnostics, PeerConfig, TransceiverPeer, is_disconnect_diagnostic};
+use crate::peer::{InboundAudioReceiver, OverflowDiagnostics, PeerConfig, TransceiverPeer, is_disconnect_diagnostic};
 use crate::signaling::SignalingClient;
 
 const STARTUP_ERROR_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
@@ -59,6 +59,7 @@ pub struct SkydiveSession {
     creds: Credentials,
     peer: TransceiverPeer,
     events: mpsc::Receiver<ServerEvent>,
+    inbound_audio: Option<InboundAudioReceiver>,
     pending_event: Arc<StdMutex<Option<ServerEvent>>>,
     overflow_diagnostics: Arc<StdMutex<OverflowDiagnostics>>,
     transport_closed: watch::Receiver<bool>,
@@ -78,12 +79,13 @@ impl SkydiveSession {
         match Self::handshake(creds, config, &peer_cfg, &signaling, &mut peer, &pending_event, &overflow_diagnostics)
             .await
         {
-            Ok((session_id, startup_timing, events, transport_closed)) => Ok(Self {
+            Ok((session_id, startup_timing, events, inbound_audio, transport_closed)) => Ok(Self {
                 session_id,
                 startup_timing,
                 creds: creds.clone(),
                 peer,
                 events,
+                inbound_audio,
                 pending_event,
                 overflow_diagnostics,
                 transport_closed,
@@ -95,6 +97,7 @@ impl SkydiveSession {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     async fn handshake(
         creds: &Credentials,
         config: SessionConfig,
@@ -103,8 +106,12 @@ impl SkydiveSession {
         peer: &mut TransceiverPeer,
         pending_event: &StdMutex<Option<ServerEvent>>,
         overflow_diagnostics: &StdMutex<OverflowDiagnostics>,
-    ) -> Result<(String, StartupTiming, mpsc::Receiver<ServerEvent>, watch::Receiver<bool>), TransceiverError> {
+    ) -> Result<
+        (String, StartupTiming, mpsc::Receiver<ServerEvent>, Option<InboundAudioReceiver>, watch::Receiver<bool>),
+        TransceiverError,
+    > {
         let mut events = peer.take_event_receiver().ok_or(TransceiverError::DataChannelClosed)?;
+        let mut inbound_audio = peer.take_audio_receiver();
         let transport_closed = peer.closed_watcher();
 
         let offer_sdp = peer.create_offer_sdp(peer_cfg.ice_gather_timeout).await?;
@@ -137,12 +144,13 @@ impl SkydiveSession {
             config.session_created_timeout,
             peer,
             &mut events,
+            inbound_audio.as_mut(),
             pending_event,
             overflow_diagnostics,
         )
         .await?;
 
-        Ok((expected_id, startup_timing, events, transport_closed))
+        Ok((expected_id, startup_timing, events, inbound_audio, transport_closed))
     }
 
     pub fn connection_state(&self) -> webrtc::peer_connection::RTCPeerConnectionState {
@@ -151,6 +159,20 @@ impl SkydiveSession {
 
     pub fn ice_connection_state(&self) -> webrtc::peer_connection::RTCIceConnectionState {
         self.peer.ice_connection_state()
+    }
+
+    pub fn audio_enabled(&self) -> bool {
+        self.peer.has_audio_track()
+    }
+
+    /// Takes the bounded receiver of depacketized inbound Opus audio packets from remote WebRTC tracks.
+    /// Returns `None` if audio is disabled or the receiver has already been taken.
+    pub fn take_audio_receiver(&mut self) -> Option<InboundAudioReceiver> {
+        self.inbound_audio.take()
+    }
+
+    pub fn audio_clear_epoch(&self) -> u64 {
+        self.peer.audio_clear_epoch()
     }
 
     /// Returns a watcher that flips to `true` once the WebRTC DataChannel or peer connection
@@ -253,6 +275,7 @@ async fn complete_startup(
     session_created_timeout: Duration,
     peer: &TransceiverPeer,
     events: &mut mpsc::Receiver<ServerEvent>,
+    inbound_audio: Option<&mut InboundAudioReceiver>,
     pending_event: &StdMutex<Option<ServerEvent>>,
     overflow_diagnostics: &StdMutex<OverflowDiagnostics>,
 ) -> Result<StartupTiming, TransceiverError> {
@@ -271,6 +294,7 @@ async fn complete_startup(
     let offer_to_dc_ms = channel_opened.duration_since(offer_sent).as_millis() as u64;
 
     // Wait for `session.created` and verify session ID matches WebRTC answer.
+    let mut startup_audio_clears: u64 = 0;
     let created_ev = match tokio::time::timeout(session_created_timeout, async {
         while let Some(ev) = events.recv().await {
             if let ServerEvent::SessionCreated { session, .. } = &ev {
@@ -283,6 +307,10 @@ async fn complete_startup(
                     });
                 }
                 return Ok(ev);
+            }
+            if matches!(ev, ServerEvent::AudioClear {}) {
+                startup_audio_clears = startup_audio_clears.saturating_add(1);
+                continue;
             }
             if let ServerEvent::Error { code, message } = ev {
                 return Err(startup_server_error(creds, code, message));
@@ -303,6 +331,12 @@ async fn complete_startup(
             return Err(TransceiverError::Timeout("Skydive session.created"));
         }
     };
+
+    if startup_audio_clears > 0
+        && let Some(audio_rx) = inbound_audio
+    {
+        audio_rx.advance_min_clear_epoch(startup_audio_clears);
+    }
 
     let _ = created_ev;
     let dc_to_created_ms = channel_opened.elapsed().as_millis() as u64;
@@ -762,6 +796,7 @@ mod tests {
             Duration::from_secs(5),
             &client,
             &mut events,
+            None,
             &pending,
             &overflow,
         )
@@ -889,6 +924,7 @@ mod tests {
             Duration::from_millis(20),
             &client,
             &mut events,
+            None,
             &pending,
             &overflow,
         )
@@ -918,6 +954,7 @@ mod tests {
             Duration::from_millis(20),
             &client,
             &mut events,
+            None,
             &pending,
             &overflow,
         )
@@ -931,6 +968,70 @@ mod tests {
             }
             other => panic!("expected staged startup error on timeout, got {other:?}"),
         }
+
+        // Verify an early `audio_clear` before `session.created` uses the shared epoch boundary:
+        // a pre-clear packet (epoch 0) AND a post-clear packet (epoch 1) BOTH already queued before
+        // `complete_startup()` runs, plus an in-flight older packet (epoch 0) arriving afterward,
+        // drop only epoch 0 packets while preserving epoch 1.
+        let (audio_tx, raw_audio_rx) = mpsc::channel(8);
+        let mut audio_rx = InboundAudioReceiver::new(raw_audio_rx);
+        audio_tx
+            .try_send(crate::peer::InboundAudioPacket {
+                opus: bytes::Bytes::from_static(&[0xFC, 0x01]),
+                sequence_number: 1,
+                timestamp: 960,
+                clear_epoch: 0,
+            })
+            .unwrap();
+        audio_tx
+            .try_send(crate::peer::InboundAudioPacket {
+                opus: bytes::Bytes::from_static(&[0xFC, 0x02]),
+                sequence_number: 2,
+                timestamp: 1920,
+                clear_epoch: 1,
+            })
+            .unwrap();
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        ev_tx.try_send(ServerEvent::AudioClear {}).unwrap();
+        ev_tx
+            .try_send(ServerEvent::SessionCreated {
+                session: serde_json::json!({ "id": "sess_audio_clear" }),
+                history: None,
+                state_revision: None,
+            })
+            .unwrap();
+        let empty_pending = StdMutex::new(None);
+        let empty_overflow = StdMutex::new(OverflowDiagnostics::default());
+        complete_startup(
+            &creds,
+            "sess_audio_clear",
+            Instant::now(),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            &client,
+            &mut ev_rx,
+            Some(&mut audio_rx),
+            &empty_pending,
+            &empty_overflow,
+        )
+        .await
+        .unwrap();
+        assert_eq!(audio_rx.min_clear_epoch(), 1);
+        assert_eq!(
+            audio_rx.try_recv().unwrap().sequence_number,
+            2,
+            "post-clear packet queued before complete_startup must be preserved while pre-clear packet is dropped"
+        );
+        // Even an older in-flight packet arriving after startup completes is dropped by epoch filter.
+        audio_tx
+            .try_send(crate::peer::InboundAudioPacket {
+                opus: bytes::Bytes::from_static(&[0xFC, 0x00]),
+                sequence_number: 0,
+                timestamp: 0,
+                clear_epoch: 0,
+            })
+            .unwrap();
+        assert!(audio_rx.try_recv().is_err(), "late epoch-0 packet must be discarded");
 
         let _ = remote_dc.close().await;
         let _ = remote_pc.close().await;

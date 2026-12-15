@@ -14,6 +14,7 @@ cpal.workspace = true
 enigo.workspace = true
 opendyv-protocol = { path = "../opendyv-protocol" }
 openh264.workspace = true
+opus-pure.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -24,9 +25,11 @@ xcap.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd.workspace = true
+cpal = { workspace = true, features = ["pipewire"] }
 dbus.workspace = true
 libc.workspace = true
 pipewire.workspace = true
+pulseaudio.workspace = true
 reis.workspace = true
 serde_json.workspace = true
 wayland-client.workspace = true

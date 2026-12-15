@@ -83,6 +83,7 @@ Extracted directly from `SkydiveTransceiver.LocalPeer` (`0x100bd5478` and `0x100
 | `memory.update` / `memory.update.chunk` | Sealed task/history state mutations |
 | `memory.history.request` | Server requests paginated local history |
 | `memory.attachment.request` / `.chunk` / `.unavailable` | Sealed attachment transfer |
+| `audio_clear` | Interrupt/clear queued assistant audio playback |
 | `error` | Protocol or service error (`code`, `message`) |
 | `session.closed` | Session termination (`reason`: `client_closed`/`expired`/`protocol_error`/`server_closed`) |
 
