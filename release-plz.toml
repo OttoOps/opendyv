@@ -27,6 +27,7 @@ changelog_include = [
   "opendyv-auth",
   "opendyv-transceiver",
   "opendyv-platform",
+  "opendyv-lab",
 ]
 
 [[package]]
@@ -43,4 +44,8 @@ version_group = "opendyv"
 
 [[package]]
 name = "opendyv-platform"
+version_group = "opendyv"
+
+[[package]]
+name = "opendyv-lab"
 version_group = "opendyv"
