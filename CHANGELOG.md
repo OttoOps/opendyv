@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/OttoOps/opendyv/compare/v0.12.0...v0.13.0) - 2026-12-15
+
+### Added
+
+- *(platform)* cancel multi-step EIS input
+- *(platform)* pass cancellation to input drivers
+
+### Fixed
+
+- *(app)* bound exit sends and startup input
+- keep controls live during video writes
+- *(app)* reconcile events during input cleanup
+- *(transceiver)* keep the first overflow error
+- *(transceiver)* drain diagnostics in order
+- *(platform)* preserve independently held Shift
+- *(platform)* sync Shift and retain idle EIS
+- *(platform)* recheck EIS state between steps
+- *(platform)* restore held Shift on cancellation
+- *(platform)* refresh frames on PipeWire resume
+
+### Other
+
+- *(lab)* exercise Linux CLI and dry-run video
+
 ## [0.12.0](https://github.com/OttoOps/opendyv/compare/v0.11.0...v0.12.0) - 2026-12-15
 
 ### Added
