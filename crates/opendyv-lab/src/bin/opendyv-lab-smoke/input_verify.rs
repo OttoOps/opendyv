@@ -825,11 +825,9 @@ fn verify_hotkey_events(
     expected_text: Option<&str>,
     check_mod_active: impl Fn(Modifiers) -> bool,
 ) -> Result<()> {
-    let mut mod_down = false;
-    let mut mod_up = false;
     let mut active_mods = Modifiers { shift: false, ctrl: false, alt: false, super_key: false };
+    let mut key_transitions = Vec::new();
     let mut non_mod_downs = Vec::new();
-    let mut non_mod_ups = Vec::new();
     let mut saw_mod_active_at_press = false;
 
     for ev in events {
@@ -837,19 +835,14 @@ fn verify_hotkey_events(
             Event::Modifiers(m) => active_mods = *m,
             Event::Key { key, code, text, pressed, repeat } => {
                 ensure!(!repeat, "unexpected key repeat during hotkey: {ev:?}");
+                key_transitions.push((code.as_str(), *pressed));
                 if code == expected_mod_code {
-                    if *pressed {
-                        mod_down = true;
-                    } else {
-                        mod_up = true;
-                    }
+                    // Validated by the ordered `key_transitions` check below.
                 } else if is_modifier_code(code) {
                     bail!("unexpected modifier {code} during hotkey (expected {expected_mod_code}): {events:?}");
                 } else if *pressed {
                     saw_mod_active_at_press = check_mod_active(active_mods);
                     non_mod_downs.push((code.as_str(), key.as_str(), text.as_deref()));
-                } else {
-                    non_mod_ups.push(code.as_str());
                 }
             }
             Event::Presented { .. } => {}
@@ -857,7 +850,16 @@ fn verify_hotkey_events(
         }
     }
 
-    ensure!(mod_down && mod_up, "expected {expected_mod_code} press and release: {events:?}");
+    ensure!(
+        key_transitions
+            == [
+                (expected_mod_code, true),
+                (expected_key_code, true),
+                (expected_key_code, false),
+                (expected_mod_code, false),
+            ],
+        "expected exact hotkey key sequence [({expected_mod_code}, true), ({expected_key_code}, true), ({expected_key_code}, false), ({expected_mod_code}, false)], got {key_transitions:?}"
+    );
     ensure!(saw_mod_active_at_press, "expected modifier active when {expected_key_code} was pressed: {events:?}");
     ensure!(
         non_mod_downs.len() == 1
@@ -865,10 +867,6 @@ fn verify_hotkey_events(
             && expected_key_name.is_none_or(|k| non_mod_downs[0].1 == k)
             && expected_text.is_none_or(|t| non_mod_downs[0].2 == Some(t)),
         "expected single hotkey press {expected_key_code}, got {non_mod_downs:?}"
-    );
-    ensure!(
-        non_mod_ups == [expected_key_code],
-        "expected single hotkey release {expected_key_code}, got {non_mod_ups:?}"
     );
     ensure!(
         active_mods == Modifiers { shift: false, ctrl: false, alt: false, super_key: false },
@@ -2119,6 +2117,32 @@ mod tests {
             Event::Scroll { unit: ScrollUnit::Line, dx: 0.0, dy: -1.0, x: Some(420.0), y: Some(310.0) },
         ];
         assert!(verify_scroll_events(&wiggle_scroll, 0.0, 1.0, (420.0, 310.0)).is_err());
+
+        // Hotkey releasing modifier early or containing an extra leading modifier tap must fail.
+        let ctrl_on = Event::Modifiers(Modifiers { shift: false, ctrl: true, alt: false, super_key: false });
+        let mods_off = Event::Modifiers(Modifiers { shift: false, ctrl: false, alt: false, super_key: false });
+        let early_mod_up = [
+            key_ev("ControlLeft", "Control", None, true),
+            ctrl_on.clone(),
+            key_ev("KeyC", "c", Some("\u{3}"), true),
+            key_ev("ControlLeft", "Control", None, false),
+            mods_off.clone(),
+            key_ev("KeyC", "c", None, false),
+        ];
+        assert!(verify_hotkey_events(&early_mod_up, "ControlLeft", "KeyC", None, None, |m| m.ctrl).is_err());
+        let extra_mod_tap = [
+            key_ev("ControlLeft", "Control", None, true),
+            ctrl_on.clone(),
+            key_ev("ControlLeft", "Control", None, false),
+            mods_off.clone(),
+            key_ev("ControlLeft", "Control", None, true),
+            ctrl_on,
+            key_ev("KeyC", "c", Some("\u{3}"), true),
+            key_ev("KeyC", "c", None, false),
+            key_ev("ControlLeft", "Control", None, false),
+            mods_off,
+        ];
+        assert!(verify_hotkey_events(&extra_mod_tap, "ControlLeft", "KeyC", None, None, |m| m.ctrl).is_err());
     }
 
     #[test]

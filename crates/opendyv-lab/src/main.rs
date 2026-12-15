@@ -311,23 +311,32 @@ struct BarrierServer {
 
 #[cfg(unix)]
 impl BarrierServer {
-    fn start(path: PathBuf, proxy: EventLoopProxy<u64>) -> Result<Self> {
-        use std::io::BufRead as _;
+    fn bind_socket(path: &Path) -> Result<std::os::unix::net::UnixListener> {
         use std::os::unix::fs::PermissionsExt as _;
         use std::os::unix::net::UnixListener;
+
+        let listener = UnixListener::bind(path)
+            .with_context(|| format!("cannot bind barrier socket {} (it must not exist yet)", path.display()))?;
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("cannot set mode 0600 on barrier socket {}", path.display()))
+            .and_then(|()| listener.set_nonblocking(true).context("cannot make barrier socket non-blocking"))
+        {
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+        Ok(listener)
+    }
+
+    fn start(path: PathBuf, proxy: EventLoopProxy<u64>) -> Result<Self> {
+        use std::io::BufRead as _;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let _ = std::fs::remove_file(&path);
-        let listener =
-            UnixListener::bind(&path).with_context(|| format!("cannot bind barrier socket {}", path.display()))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("cannot set mode 0600 on barrier socket {}", path.display()))?;
-        listener.set_nonblocking(true).context("cannot make barrier socket non-blocking")?;
+        let listener = Self::bind_socket(&path)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
-        let thread = std::thread::Builder::new()
+        let thread = match std::thread::Builder::new()
             .name("lab-barrier".into())
             .spawn(move || {
                 while !stop_flag.load(Ordering::Acquire) {
@@ -352,7 +361,14 @@ impl BarrierServer {
                     }
                 }
             })
-            .context("cannot spawn barrier socket thread")?;
+            .context("cannot spawn barrier socket thread")
+        {
+            Ok(thread) => thread,
+            Err(err) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(err);
+            }
+        };
 
         Ok(Self { path, stop, thread: Some(thread) })
     }
@@ -412,4 +428,27 @@ fn main() -> Result<()> {
     event_loop.run_app(&mut lab).context("event loop failed")?;
     lab.log.flush().context("cannot flush input log")?;
     lab.failure.map_or(Ok(()), Err)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn barrier_socket_refuses_to_overwrite_existing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "opendyv-lab-barrier-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("existing.jsonl");
+        std::fs::write(&existing, "keep-me\n").unwrap();
+
+        let err = BarrierServer::bind_socket(&existing).unwrap_err();
+        assert!(err.to_string().contains("must not exist yet"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep-me\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
