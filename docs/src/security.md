@@ -24,9 +24,10 @@ Passing `--dry-run` to `opendyv run` or `opendyv exec` logs parsed commands
 without initializing live input backends or injecting pointer or keyboard
 events. Ink and annotation commands still update `opendyv`'s overlay state.
 
-`--dry-run` does not turn off screen sharing: `opendyv run --dry-run` streams
-your screen whenever capture starts, unless you also pass `--no-video`. It
-approves confirmation requests without a prompt,
+`--dry-run` does not turn off screen sharing or microphone capture:
+`opendyv run --dry-run` streams your screen whenever capture starts unless you
+also pass `--no-video`, and streams microphone audio unless you also pass
+`--no-audio`. It approves confirmation requests without a prompt,
 because nothing is injected; a confirmation that Skydive cancels or a safety
 check denies stays refused. Start with `--dry-run` whenever testing a new
 prompt, backend, or display configuration.

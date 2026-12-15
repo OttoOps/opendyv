@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,25 @@ const DC_CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const MAX_OVERFLOW_DIAGNOSTICS: usize = 512;
 const INBOUND_AUDIO_CAPACITY: usize = 128;
 const MAX_INBOUND_OPUS_PACKET_BYTES: usize = 8_192;
+
+/// Effective audio media directions negotiated by the remote SDP answer relative to the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NegotiatedAudio {
+    /// Whether the remote peer accepted inbound audio from the client (client may capture & send).
+    pub send: bool,
+    /// Whether the remote peer may send audio to the client (client may open playback).
+    pub recv: bool,
+}
+
+impl NegotiatedAudio {
+    fn to_bits(self) -> u8 {
+        u8::from(self.send) | (u8::from(self.recv) << 1)
+    }
+
+    fn from_bits(bits: u8) -> Self {
+        Self { send: (bits & 1) != 0, recv: (bits & 2) != 0 }
+    }
+}
 
 /// One depacketized inbound Opus audio packet received on a remote WebRTC audio track.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,7 +533,9 @@ pub struct TransceiverPeer {
     track_tasks: Arc<StdMutex<TrackTaskRegistry>>,
     closing_track_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     expected_opus_pt: Arc<AtomicU8>,
+    negotiated_audio: AtomicU8,
     audio_clear_epoch: Arc<watch::Sender<u64>>,
+    audio_clear_epoch_atomic: Arc<AtomicU64>,
     pc_closed: Arc<AtomicBool>,
     runtime: Handle,
     inbound_events: Option<mpsc::Receiver<ServerEvent>>,
@@ -666,6 +687,7 @@ impl TransceiverPeer {
         let track_tasks = Arc::new(StdMutex::new(TrackTaskRegistry::new(audio_tx)));
         let expected_opus_pt = Arc::new(AtomicU8::new(AUDIO_PAYLOAD_TYPE));
         let audio_clear_epoch = Arc::new(watch::Sender::new(0));
+        let audio_clear_epoch_atomic = Arc::new(AtomicU64::new(0));
         let handler = Arc::new(PeerEvents {
             lifecycle: Arc::clone(&lifecycle),
             disconnected: Arc::clone(&disconnected),
@@ -707,6 +729,7 @@ impl TransceiverPeer {
             Arc::clone(&disconnected),
             Arc::clone(&track_tasks),
             Arc::clone(&audio_clear_epoch),
+            Arc::clone(&audio_clear_epoch_atomic),
             tx,
             Arc::clone(&pending_event),
             Arc::clone(&overflow_diagnostics),
@@ -731,7 +754,9 @@ impl TransceiverPeer {
             track_tasks,
             closing_track_tasks: Arc::new(Mutex::new(Vec::new())),
             expected_opus_pt,
+            negotiated_audio: AtomicU8::new(0),
             audio_clear_epoch,
+            audio_clear_epoch_atomic,
             pc_closed: Arc::new(AtomicBool::new(false)),
             runtime: Handle::current(),
             inbound_events: Some(rx),
@@ -793,6 +818,8 @@ impl TransceiverPeer {
 
         let sdp = if self.loopback_only { loopback_candidates_only(&sdp)? } else { sdp };
         let proposed_pt = answer_opus_payload_type(&sdp);
+        let proposed_audio =
+            if self.audio.is_some() { answer_negotiated_audio(&sdp) } else { NegotiatedAudio::default() };
         let answer = RTCSessionDescription::answer(sdp)?;
         let previous_pt = self.expected_opus_pt.load(Ordering::Acquire);
         let mut restore_guard =
@@ -803,6 +830,7 @@ impl TransceiverPeer {
         }
         self.pc.set_remote_description(answer).await?;
         restore_guard.armed = false;
+        self.negotiated_audio.store(proposed_audio.to_bits(), Ordering::Release);
         if let Some(pt) = negotiated_payload_type(&self.video.sender, MIME_TYPE_H264).await {
             self.video.payload_type.store(pt, Ordering::Relaxed);
         }
@@ -891,8 +919,32 @@ impl TransceiverPeer {
         *self.audio_clear_epoch.borrow()
     }
 
+    /// Returns a watcher that advances whenever an inbound `ServerEvent::AudioClear` arrives
+    /// or a local `ClientEvent::AudioClear` flush is initiated.
+    pub fn audio_clear_watcher(&self) -> watch::Receiver<u64> {
+        self.audio_clear_epoch.subscribe()
+    }
+
+    /// Returns a shared atomic view of the current `audio_clear` epoch so playback buffers can
+    /// reject stale pre-clear decodes and flush output callbacks synchronously without waiting
+    /// for an async task wakeup.
+    pub fn audio_clear_epoch_atomic(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.audio_clear_epoch_atomic)
+    }
+
+    /// Advances the local `audio_clear` epoch immediately so inbound audio track readers drop
+    /// pre-clear RTP packets and playback consumers flush buffered audio.
+    pub fn advance_audio_clear_epoch(&self) -> u64 {
+        bump_audio_clear_epoch(&self.audio_clear_epoch, &self.audio_clear_epoch_atomic)
+    }
+
     pub fn has_audio_track(&self) -> bool {
         self.audio.is_some()
+    }
+
+    /// Returns the audio directions accepted in the remote SDP answer relative to the client.
+    pub fn negotiated_audio(&self) -> NegotiatedAudio {
+        NegotiatedAudio::from_bits(self.negotiated_audio.load(Ordering::Acquire))
     }
 
     pub fn closed_watcher(&self) -> watch::Receiver<bool> {
@@ -903,6 +955,9 @@ impl TransceiverPeer {
         let bytes = event.to_wire_bytes()?;
         let text =
             String::from_utf8(bytes).map_err(|e| TransceiverError::InvalidAnswer(format!("non-UTF-8 JSON: {e}")))?;
+        if matches!(event, ClientEvent::AudioClear {}) {
+            self.advance_audio_clear_epoch();
+        }
         self.dc.send_text(&text).await?;
         Ok(())
     }
@@ -919,6 +974,9 @@ impl TransceiverPeer {
     }
 
     /// Pushes one Opus-encoded audio packet onto the outbound audio track.
+    ///
+    /// Maps WebRTC send errors to payload-free diagnostics so `webrtc`'s channel-send `Debug`
+    /// error formatting can never leak encoded microphone audio payloads into logs.
     pub async fn write_opus_frame(&self, opus_packet: Bytes, duration: Duration) -> Result<(), TransceiverError> {
         if let Some(audio) = &self.audio {
             let payload_type = audio.payload_type.load(Ordering::Relaxed);
@@ -926,9 +984,18 @@ impl TransceiverPeer {
                 .track
                 .sample_writer(audio.ssrc, payload_type)
                 .write_sample(&Sample { data: opus_packet, duration, ..Sample::new(Instant::now()) })
-                .await?;
+                .await
+                .map_err(|_| self.sanitize_audio_send_error())?;
         }
         Ok(())
+    }
+
+    fn sanitize_audio_send_error(&self) -> TransceiverError {
+        if self.lifecycle.borrow().is_terminated() || *self.disconnected.borrow() {
+            TransceiverError::AudioSendFailed("WebRTC transport closed")
+        } else {
+            TransceiverError::AudioSendFailed("WebRTC audio track write failed")
+        }
     }
 
     pub async fn close(&self) -> Result<(), TransceiverError> {
@@ -1140,6 +1207,16 @@ async fn drain_ready_dc_diagnostics(
     }
 }
 
+fn bump_audio_clear_epoch(watch_tx: &watch::Sender<u64>, atomic: &AtomicU64) -> u64 {
+    let mut next = 0;
+    watch_tx.send_modify(|epoch| {
+        *epoch = epoch.saturating_add(1);
+        next = *epoch;
+        atomic.store(next, Ordering::Release);
+    });
+    next
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_data_channel_task(
     dc: Arc<dyn DataChannel>,
@@ -1147,6 +1224,7 @@ fn spawn_data_channel_task(
     disconnected: Arc<watch::Sender<bool>>,
     track_tasks: Arc<StdMutex<TrackTaskRegistry>>,
     audio_clear_epoch: Arc<watch::Sender<u64>>,
+    audio_clear_epoch_atomic: Arc<AtomicU64>,
     tx: mpsc::Sender<ServerEvent>,
     pending_event: Arc<StdMutex<Option<ServerEvent>>>,
     overflow_diagnostics: Arc<StdMutex<OverflowDiagnostics>>,
@@ -1182,7 +1260,7 @@ fn spawn_data_channel_task(
                 DataChannelEvent::OnMessage(msg) => match ServerEvent::parse_wire(&msg.data) {
                     Ok(ev) => {
                         if matches!(ev, ServerEvent::AudioClear {}) {
-                            audio_clear_epoch.send_modify(|epoch| *epoch = epoch.saturating_add(1));
+                            bump_audio_clear_epoch(&audio_clear_epoch, &audio_clear_epoch_atomic);
                         }
                         let mut receiver_dropped = false;
                         if let Some(sender) = &tx {
@@ -1544,6 +1622,54 @@ fn spawn_audio_track_task(
             }
         }
     })
+}
+
+fn sdp_direction(attrs: &[Attribute]) -> Option<&'static str> {
+    for attr in attrs {
+        if attr.key.eq_ignore_ascii_case("sendrecv") {
+            return Some("sendrecv");
+        }
+        if attr.key.eq_ignore_ascii_case("sendonly") {
+            return Some("sendonly");
+        }
+        if attr.key.eq_ignore_ascii_case("recvonly") {
+            return Some("recvonly");
+        }
+        if attr.key.eq_ignore_ascii_case("inactive") {
+            return Some("inactive");
+        }
+    }
+    None
+}
+
+fn answer_negotiated_audio(sdp: &str) -> NegotiatedAudio {
+    let Ok(parsed) = SessionDescription::unmarshal(&mut Cursor::new(sdp.as_bytes())) else {
+        return NegotiatedAudio::default();
+    };
+    let session_dir = sdp_direction(&parsed.attributes);
+    let mut negotiated = NegotiatedAudio::default();
+    for media in &parsed.media_descriptions {
+        if !media.media_name.media.eq_ignore_ascii_case("audio") || media.media_name.port.value == 0 {
+            continue;
+        }
+        // RFC 4566 / 3264: direction in the remote answer is from the answerer's perspective.
+        match sdp_direction(&media.attributes).or(session_dir).unwrap_or("sendrecv") {
+            "sendrecv" => {
+                negotiated.send = true;
+                negotiated.recv = true;
+            }
+            "recvonly" => {
+                // Answerer only receives -> client may send mic audio.
+                negotiated.send = true;
+            }
+            "sendonly" => {
+                // Answerer only sends -> client may receive remote audio.
+                negotiated.recv = true;
+            }
+            _ => {}
+        }
+    }
+    negotiated
 }
 
 fn answer_opus_payload_type(sdp: &str) -> Option<u8> {
@@ -3564,5 +3690,88 @@ a=rtpmap:112 opus/48000/2\r\n";
         })
         .await
         .expect("drain task did not stop on media transport close");
+    }
+
+    #[tokio::test]
+    async fn client_audio_clear_advances_epoch_and_notifies_watcher() {
+        let peer =
+            TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: true, ..PeerConfig::default() })
+                .await
+                .unwrap();
+        let mut watcher = peer.audio_clear_watcher();
+        let atomic = peer.audio_clear_epoch_atomic();
+        assert_eq!(*watcher.borrow(), 0);
+        assert_eq!(peer.audio_clear_epoch(), 0);
+        assert_eq!(atomic.load(Ordering::Acquire), 0);
+
+        let next = peer.advance_audio_clear_epoch();
+        assert_eq!(next, 1);
+        assert_eq!(peer.audio_clear_epoch(), 1);
+        assert_eq!(atomic.load(Ordering::Acquire), 1);
+        watcher.changed().await.unwrap();
+        assert_eq!(*watcher.borrow(), 1);
+
+        // Sending ClientEvent::AudioClear advances the local epoch immediately even if the
+        // DataChannel is not open yet.
+        let _ = peer.send_event(&ClientEvent::AudioClear {}).await;
+        assert_eq!(peer.audio_clear_epoch(), 2);
+        assert_eq!(atomic.load(Ordering::Acquire), 2);
+        watcher.changed().await.unwrap();
+        assert_eq!(*watcher.borrow(), 2);
+
+        peer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_opus_frame_error_after_close_omits_audio_payload_bytes() {
+        let peer =
+            TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: true, ..PeerConfig::default() })
+                .await
+                .unwrap();
+        peer.close().await.unwrap();
+
+        let canary = Bytes::from_static(b"CANARY_MIC_AUDIO_PAYLOAD_98765");
+        let err = peer.write_opus_frame(canary, Duration::from_millis(20)).await.unwrap_err();
+        let display = format!("{err}");
+        let debug = format!("{err:?}");
+        assert!(matches!(err, TransceiverError::AudioSendFailed(_)), "{debug}");
+        assert!(!display.contains("CANARY") && !display.contains("67, 65, 78"), "display leaked payload: {display}");
+        assert!(!debug.contains("CANARY") && !debug.contains("67, 65, 78"), "debug leaked payload: {debug}");
+    }
+
+    #[test]
+    fn answer_negotiated_audio_parses_bidirectional_one_way_and_rejected_sdp() {
+        let base = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
+        assert_eq!(
+            answer_negotiated_audio(&format!("{base}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n")),
+            NegotiatedAudio { send: true, recv: true }
+        );
+        assert_eq!(
+            answer_negotiated_audio(&format!("{base}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")),
+            NegotiatedAudio { send: true, recv: true }
+        );
+        // Answerer sendonly => client only receives.
+        assert_eq!(
+            answer_negotiated_audio(&format!("{base}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\n")),
+            NegotiatedAudio { send: false, recv: true }
+        );
+        // Answerer recvonly => client only sends.
+        assert_eq!(
+            answer_negotiated_audio(&format!("{base}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly\r\n")),
+            NegotiatedAudio { send: true, recv: false }
+        );
+        // Answerer inactive or port 0 or omitted => neither direction.
+        assert_eq!(
+            answer_negotiated_audio(&format!("{base}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n")),
+            NegotiatedAudio { send: false, recv: false }
+        );
+        assert_eq!(
+            answer_negotiated_audio(&format!("{base}m=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n")),
+            NegotiatedAudio { send: false, recv: false }
+        );
+        assert_eq!(
+            answer_negotiated_audio(&format!("{base}m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=sendrecv\r\n")),
+            NegotiatedAudio { send: false, recv: false }
+        );
     }
 }

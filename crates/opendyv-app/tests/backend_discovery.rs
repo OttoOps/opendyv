@@ -79,9 +79,16 @@ async fn run_discovers_primary_url_and_default_model_from_tbo_primary() {
     .await
     .unwrap();
 
-    let output =
-        run_cli(&["run", "--backend-url", &server.backend_base_url(), "--no-ice-servers", "--no-video", "--dry-run"])
-            .await;
+    let output = run_cli(&[
+        "run",
+        "--backend-url",
+        &server.backend_base_url(),
+        "--no-ice-servers",
+        "--no-video",
+        "--no-audio",
+        "--dry-run",
+    ])
+    .await;
 
     assert!(
         output.status.success(),
@@ -117,6 +124,7 @@ async fn run_preserves_explicit_model_over_discovered_default_model() {
         "explicit-override-model",
         "--no-ice-servers",
         "--no-video",
+        "--no-audio",
         "--dry-run",
     ])
     .await;
@@ -154,6 +162,7 @@ async fn run_skips_tbo_primary_discovery_when_signaling_url_is_set() {
         &server.signaling_url(),
         "--no-ice-servers",
         "--no-video",
+        "--no-audio",
         "--dry-run",
     ])
     .await;
@@ -202,6 +211,7 @@ async fn run_no_discovery_skips_tbo_primary_without_signaling_url() {
         "--no-discovery",
         "--no-ice-servers",
         "--no-video",
+        "--no-audio",
         "--dry-run",
     ]);
     cmd.env("HTTPS_PROXY", format!("http://{proxy_addr}"))
@@ -282,6 +292,7 @@ async fn cli_redacts_echoed_credentials_in_401_403_429_responses_across_run_and_
             &format!("{}/backend-api", server.origin),
             "--no-ice-servers",
             "--no-video",
+            "--no-audio",
             "--dry-run",
         ])
         .await;
@@ -299,6 +310,7 @@ async fn cli_redacts_echoed_credentials_in_401_403_429_responses_across_run_and_
             &format!("{}/realtime/sd", server.origin),
             "--no-ice-servers",
             "--no-video",
+            "--no-audio",
             "--dry-run",
         ])
         .await;
@@ -342,6 +354,7 @@ async fn run_reports_redacted_actionable_errors_on_tbo_primary_401_403_429() {
             &server.backend_base_url(),
             "--no-ice-servers",
             "--no-video",
+            "--no-audio",
             "--dry-run",
         ])
         .await;
@@ -380,6 +393,7 @@ async fn run_reports_redacted_actionable_errors_on_signaling_401_403_429() {
             &server.signaling_url(),
             "--no-ice-servers",
             "--no-video",
+            "--no-audio",
             "--dry-run",
         ])
         .await;

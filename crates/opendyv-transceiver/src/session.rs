@@ -165,6 +165,11 @@ impl SkydiveSession {
         self.peer.has_audio_track()
     }
 
+    /// Returns the audio directions accepted in the remote SDP answer relative to the client.
+    pub fn negotiated_audio(&self) -> crate::peer::NegotiatedAudio {
+        self.peer.negotiated_audio()
+    }
+
     /// Takes the bounded receiver of depacketized inbound Opus audio packets from remote WebRTC tracks.
     /// Returns `None` if audio is disabled or the receiver has already been taken.
     pub fn take_audio_receiver(&mut self) -> Option<InboundAudioReceiver> {
@@ -173,6 +178,23 @@ impl SkydiveSession {
 
     pub fn audio_clear_epoch(&self) -> u64 {
         self.peer.audio_clear_epoch()
+    }
+
+    /// Returns a watcher that advances whenever an inbound `ServerEvent::AudioClear` arrives
+    /// or a local `ClientEvent::AudioClear` flush is initiated.
+    pub fn audio_clear_watcher(&self) -> watch::Receiver<u64> {
+        self.peer.audio_clear_watcher()
+    }
+
+    /// Returns a shared atomic view of the current `audio_clear` epoch for synchronous playback
+    /// buffer enqueue and output-callback invalidation.
+    pub fn audio_clear_epoch_atomic(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.peer.audio_clear_epoch_atomic()
+    }
+
+    /// Advances the local `audio_clear` epoch immediately without waiting on a server round-trip.
+    pub fn advance_audio_clear_epoch(&self) -> u64 {
+        self.peer.advance_audio_clear_epoch()
     }
 
     /// Returns a watcher that flips to `true` once the WebRTC DataChannel or peer connection

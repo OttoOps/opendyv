@@ -50,8 +50,10 @@ what to do next; see [Troubleshooting](troubleshooting.md#backend-401-403-and-42
 ### `opendyv run [PROMPT]`
 
 Connects to Skydive over WebRTC, streams H.264 screen video (unless
-`--no-video` is set), and runs an interactive desktop session over the
-DataChannel.
+`--no-video` is set) and Opus audio (unless `--no-audio` is set), and runs an
+interactive desktop session over the DataChannel. When audio is enabled on a
+headless host with no usable audio input or output device, `opendyv` logs a
+warning and continues without the unavailable audio direction.
 
 - `PROMPT`: optional initial prompt sent as soon as `session.created` arrives.
 - `--signaling-url <URL>` (env: `OPENDYV_SIGNALING_URL`): connect to this
@@ -75,7 +77,14 @@ DataChannel.
 - `--dry-run`: log incoming commands without executing real pointer or keyboard
   actions.
 - `--no-video`: disable screen capture, so no frames are sent. The session
-  still negotiates its audio and video tracks.
+  still negotiates its video track, and audio remains enabled unless
+  `--no-audio` is also passed. Pass `--no-video --no-audio` for signaling and
+  DataChannel only.
+- `--no-audio`: disable microphone capture, remote audio playback, and WebRTC
+  audio track negotiation without opening any audio device. Useful for
+  text-only or headless Linux sessions (on display-less headless hosts without
+  X11 or Wayland, combine with `--dry-run` because live input injection requires
+  an active display and input backend).
 - `--telemetry-report`: send batched startup and command timing as
   `telemetry.report` events over the DataChannel. Off by default.
 - `--ice-server <URL>`: repeatable `stun:host[:port]` URL replacing the default
@@ -88,6 +97,10 @@ While a session is active and no confirmation is waiting, `opendyv` reads stdin
 line by line:
 
 - `/clear`: clear active overlay annotations.
+- `/audio-clear`: flush `opendyv`'s queued assistant audio playback buffer
+  immediately, advance the inbound RTP clear epoch, and send `audio_clear` over
+  the DataChannel (samples already handed to the OS audio backend's active
+  low-latency output buffer, typically ~20-40 ms, may finish playing).
 - `/quit` or `/exit`: end the session cleanly.
 - Any other non-blank line: send it to Skydive as a prompt. `opendyv` ignores
   blank lines, discards lines longer than 64 KiB in the Unix and Windows stdin
@@ -96,10 +109,11 @@ line by line:
 
 While a command is running, `/quit` and `/exit` request cancellation of the
 running command as soon as `opendyv` receives the line, give it up to 250 ms to
-settle, and start tearing down the session. `opendyv` defers up to 16 other
-lines it receives while executing commands and drops any further lines beyond
-16. Once the current command batch finishes, `opendyv` handles those deferred
-lines as ordinary input if the session continues.
+settle, and start tearing down the session. `/audio-clear` also runs
+immediately while a command is active without cancelling the command. `opendyv`
+defers up to 16 other lines it receives while executing commands and drops any
+further lines beyond 16. Once the current command batch finishes, `opendyv`
+handles those deferred lines as ordinary input if the session continues.
 
 When Skydive asks you to confirm an action, `opendyv` prints
 `[confirm #<code>] "<prompt>" -> reply [y <code> / n]:`, with a new random code
@@ -111,16 +125,19 @@ denial, or terminal session event still prevents approval even after a matching
 reply. If a denial reply and a server cancellation or revocation are ready at
 the same time, the denial reply is handled first and reports a user denial
 while still draining ready transport events, releasing held inputs, and
-suppressing remaining and already-queued batches. Enter `/quit` or `/exit` to
-end the session. Any other line re-prompts until you enter a valid reply.
+suppressing remaining and already-queued batches. Enter `/audio-clear` to flush
+playback and send `audio_clear` while keeping the confirmation pending, or
+`/quit` or `/exit` to end the session. Any other line re-prompts until you
+enter a valid reply.
 
 Before printing a confirmation prompt, `opendyv` drains and discards lines
 waiting in its stdin queue. After printing and flushing the prompt, it records
 the time and discards any arriving line whose reader timestamp is earlier than
-that time. `/quit` and `/exit` are the exception in both cases and still end
-the session. `opendyv` keeps lines it already deferred while executing an
-earlier command and handles them as ordinary input once the current command
-batch finishes, if the session continues.
+that time. `/quit`, `/exit`, and `/audio-clear` are the exceptions in both cases
+(`/quit` and `/exit` end the session; `/audio-clear` flushes playback and sends
+`audio_clear` without answering the prompt). `opendyv` keeps lines it already
+deferred while executing an earlier command and handles them as ordinary input
+once the current command batch finishes, if the session continues.
 
 With `--dry-run`, `opendyv` approves confirmations without prompting because it
 injects no input, even when stdin is not a terminal or has closed. A cancelled

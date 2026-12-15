@@ -3269,6 +3269,7 @@ dependencies = [
  "opendyv-protocol",
  "opendyv-transceiver",
  "openh264",
+ "opus-pure",
  "reis",
  "reqwest",
  "rtc",

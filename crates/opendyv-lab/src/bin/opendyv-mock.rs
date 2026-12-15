@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
-use opendyv_lab::mock::{CannedAnswerer, DEFAULT_SESSION_ID, MockConfig, MockPeer, MockServer, PeerObservation};
+use opendyv_lab::mock::{
+    CannedAnswerer, DEFAULT_SESSION_ID, MOCK_OPUS_FRAME_DURATION, MockConfig, MockPeer, MockServer, PeerAction,
+    PeerObservation, encode_synthetic_opus_tone,
+};
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -38,6 +41,14 @@ struct Args {
 
     #[arg(long, default_value = DEFAULT_SESSION_ID, help = "Session ID carried by every answer")]
     session_id: String,
+
+    #[arg(
+        long,
+        default_value_t = 0,
+        requires = "peer",
+        help = "Send N synthetic 440 Hz stereo 20 ms Opus tone frames on the outbound audio track when a peer connects"
+    )]
+    send_audio_frames: usize,
 }
 
 fn read_json(path: &Path) -> Result<Value> {
@@ -59,7 +70,19 @@ async fn main() -> Result<()> {
         let sdp = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         config.answerer = Arc::new(CannedAnswerer::new(sdp));
     }
-    let peer = args.peer.then(MockPeer::new);
+    let peer = if args.peer {
+        let mut open_script = vec![PeerAction::SessionCreated];
+        if args.send_audio_frames > 0 {
+            let frames = encode_synthetic_opus_tone(440.0, 0.35, args.send_audio_frames)
+                .context("encoding synthetic outbound Opus tone frames")?;
+            for opus in frames {
+                open_script.push(PeerAction::audio_frame(opus, MOCK_OPUS_FRAME_DURATION));
+            }
+        }
+        Some(MockPeer::with_open_script(open_script))
+    } else {
+        None
+    };
     if let Some(peer) = &peer {
         config.answerer = Arc::new(peer.clone());
     }
@@ -122,6 +145,22 @@ fn summary(observed: &PeerObservation) -> Vec<String> {
         ));
         for error in &video.errors {
             lines.push(format!("video error: connection={} {error}", video.connection));
+        }
+    }
+    for audio in &observed.audio {
+        lines.push(format!(
+            "audio: connection={} track={} codec={} packets={} frames={} samples={} dropped={} errors={}",
+            audio.connection,
+            audio.track_id,
+            audio.mime_type,
+            audio.rtp_packets,
+            audio.frames,
+            audio.decoded_samples_per_channel,
+            audio.dropped_packets,
+            audio.error_count
+        ));
+        for error in &audio.errors {
+            lines.push(format!("audio error: connection={} {error}", audio.connection));
         }
     }
     lines

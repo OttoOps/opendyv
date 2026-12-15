@@ -19,9 +19,10 @@ With `--peer`, the mock peer:
 - answers incoming WebRTC offers,
 - sends `session.created` over the pre-negotiated DataChannel,
 - records client DataChannel events,
-- decodes the client's H.264 `"screen"` track with OpenH264,
-- prints frame, keyframe, and size counts as they change, and prints a summary
-  on Ctrl-C.
+- decodes the client's H.264 `"screen"` track with OpenH264 and any inbound
+  Opus audio track,
+- prints frame, keyframe, size, and audio counts as they change, and prints a
+  summary on Ctrl-C.
 
 `opendyv-mock` prints its backend base URL and signaling URL when it starts.
 Point `opendyv run` at the signaling URL. The examples use a synthetic token
@@ -72,6 +73,7 @@ tests.
 | `--tbo-json <FILE>` | points at the mock's own signaling endpoint | JSON payload served from `GET /backend-api/tbo/primary` |
 | `--usage-json <FILE>` | built-in default | JSON payload served from `GET /backend-api/wham/usage` |
 | `--session-id <ID>` | built-in default | Session ID returned in every signaling answer |
+| `--send-audio-frames <N>` | `0` | With `--peer`, send `N` synthetic 440 Hz stereo 20 ms Opus tone frames on connect |
 
 The same mock server and loopback peer are exposed in-process as
 `opendyv_lab::mock` for integration tests with scriptable HTTP faults and

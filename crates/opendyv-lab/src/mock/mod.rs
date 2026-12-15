@@ -1,4 +1,5 @@
 mod answer;
+mod audio;
 mod http;
 mod peer;
 mod video;
@@ -16,6 +17,10 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 pub use answer::{AnswerFuture, CANNED_ANSWER_SDP, CannedAnswerer, SdpAnswerer};
+pub use audio::{
+    AudioObservation, MAX_AUDIO_ERRORS, MOCK_OPUS_CHANNELS, MOCK_OPUS_FRAME_DURATION,
+    MOCK_OPUS_FRAME_SAMPLES_PER_CHANNEL, MOCK_OPUS_SAMPLE_RATE, encode_synthetic_opus_tone,
+};
 pub use http::CACHE_EXPIRES_AT;
 pub use peer::{MockPeer, PeerAction, PeerObservation};
 pub use video::{MAX_VIDEO_ERRORS, VideoObservation};

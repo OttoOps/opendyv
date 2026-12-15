@@ -43,6 +43,7 @@ const DEFAULT_CAPTURE_CHANNEL_CAPACITY: usize = 64;
 pub const MAX_CAPTURE_CHANNEL_CAPACITY: usize = 4_096;
 const CAPTURE_CALLBACK_QUEUE_LIMIT: usize = 32;
 const CAPTURE_RECEIVER_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const STARTUP_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DEFAULT_STREAM_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const LOW_LATENCY_BUFFER_DURATION: Duration = Duration::from_millis(20);
 const DEFAULT_PLAYBACK_BUFFER_DURATION: Duration = Duration::from_secs(2);
@@ -114,11 +115,19 @@ pub struct AudioPlaybackConfig {
     /// of the live OS audio stream, so a synchronously stalled backend `play()` call can extend
     /// teardown beyond this duration.
     pub startup_timeout: Duration,
+    /// Optional shared monotonic `audio_clear` epoch counter. When provided, `AudioPlaybackBuffer`
+    /// rejects stale decodes during `push_opus_for_epoch` and flushes queued samples to silence
+    /// inside the native output callback as soon as the counter advances.
+    pub external_clear_epoch: Option<Arc<AtomicU64>>,
 }
 
 impl Default for AudioPlaybackConfig {
     fn default() -> Self {
-        Self { max_buffer_duration: DEFAULT_PLAYBACK_BUFFER_DURATION, startup_timeout: DEFAULT_STREAM_STARTUP_TIMEOUT }
+        Self {
+            max_buffer_duration: DEFAULT_PLAYBACK_BUFFER_DURATION,
+            startup_timeout: DEFAULT_STREAM_STARTUP_TIMEOUT,
+            external_clear_epoch: None,
+        }
     }
 }
 
@@ -794,9 +803,14 @@ struct PlaybackDecoderState {
     decoded_scratch: Vec<f32>,
     resampled_scratch: Vec<f32>,
     device_scratch: Vec<f32>,
-    last_epoch: u64,
+    last_epoch: (u64, u64),
     #[cfg(test)]
     reset_count: usize,
+}
+
+struct PlaybackRing {
+    samples: VecDeque<f32>,
+    epoch: (u64, u64),
 }
 
 struct AudioPlaybackBufferInner {
@@ -804,12 +818,13 @@ struct AudioPlaybackBufferInner {
     output_channels: u16,
     max_samples: usize,
     clear_epoch: AtomicU64,
+    external_clear_epoch: Option<Arc<AtomicU64>>,
     decoder_state: Mutex<PlaybackDecoderState>,
-    ring: Mutex<VecDeque<f32>>,
+    ring: Mutex<PlaybackRing>,
 }
 
 /// Thread-safe bounded playback buffer that decodes 48 kHz Opus packets, resamples to the output
-/// device's native rate/channel layout, and flushes immediately on `clear()`.
+/// device's native rate/channel layout, and flushes immediately on `clear()` or external epoch change.
 #[derive(Clone)]
 pub struct AudioPlaybackBuffer {
     inner: Arc<AudioPlaybackBufferInner>,
@@ -821,6 +836,15 @@ impl AudioPlaybackBuffer {
         output_channels: u16,
         max_buffer_duration: Duration,
     ) -> Result<Self, PlatformError> {
+        Self::new_with_clear_epoch(output_sample_rate, output_channels, max_buffer_duration, None)
+    }
+
+    pub fn new_with_clear_epoch(
+        output_sample_rate: u32,
+        output_channels: u16,
+        max_buffer_duration: Duration,
+        external_clear_epoch: Option<Arc<AtomicU64>>,
+    ) -> Result<Self, PlatformError> {
         validate_sample_rate(output_sample_rate, "playback")?;
         validate_channels(output_channels, "playback")?;
         if max_buffer_duration.is_zero() {
@@ -830,6 +854,8 @@ impl AudioPlaybackBuffer {
         let frames = ((u128::from(output_sample_rate) * capped_duration.as_nanos()) / 1_000_000_000).max(1) as usize;
         let ch = usize::from(output_channels);
         let max_samples = frames.saturating_mul(ch).max(ch);
+        let initial_ext = external_clear_epoch.as_ref().map_or(0, |e| e.load(Ordering::Acquire));
+        let initial_epoch = (0, initial_ext);
 
         let decoder = OpusAudioDecoder::new()?;
         let resampler = StereoResampler::new(OPUS_SAMPLE_RATE, output_sample_rate)?;
@@ -839,19 +865,31 @@ impl AudioPlaybackBuffer {
                 output_channels,
                 max_samples,
                 clear_epoch: AtomicU64::new(0),
+                external_clear_epoch,
                 decoder_state: Mutex::new(PlaybackDecoderState {
                     decoder,
                     resampler,
                     decoded_scratch: Vec::new(),
                     resampled_scratch: Vec::new(),
                     device_scratch: Vec::new(),
-                    last_epoch: 0,
+                    last_epoch: initial_epoch,
                     #[cfg(test)]
                     reset_count: 0,
                 }),
-                ring: Mutex::new(VecDeque::with_capacity(max_samples.min(OPUS_SAMPLE_RATE as usize * ch))),
+                ring: Mutex::new(PlaybackRing {
+                    samples: VecDeque::with_capacity(max_samples.min(OPUS_SAMPLE_RATE as usize * ch)),
+                    epoch: initial_epoch,
+                }),
             }),
         })
+    }
+
+    fn current_external_epoch(&self) -> u64 {
+        self.inner.external_clear_epoch.as_ref().map_or(0, |e| e.load(Ordering::Acquire))
+    }
+
+    fn current_epoch_pair(&self) -> (u64, u64) {
+        (self.inner.clear_epoch.load(Ordering::Acquire), self.current_external_epoch())
     }
 
     pub fn output_sample_rate(&self) -> u32 {
@@ -871,13 +909,34 @@ impl AudioPlaybackBuffer {
     /// If `clear()` runs concurrently before or during decoding, stale pre-clear samples are discarded
     /// without disturbing post-clear decoder or resampler state.
     pub fn push_opus(&self, opus_packet: &[u8]) -> Result<usize, PlatformError> {
-        let epoch = self.inner.clear_epoch.load(Ordering::Acquire);
-        self.push_opus_with_epoch(opus_packet, epoch)
+        self.push_opus_for_epoch(opus_packet, self.current_external_epoch())
     }
 
+    /// Decodes one 48 kHz stereo Opus packet stamped with `expected_external_epoch`, discarding
+    /// the decoded samples if `clear()` or the shared external clear epoch advances before enqueue.
+    pub fn push_opus_for_epoch(
+        &self,
+        opus_packet: &[u8],
+        expected_external_epoch: u64,
+    ) -> Result<usize, PlatformError> {
+        let local_epoch = self.inner.clear_epoch.load(Ordering::Acquire);
+        let expected_ext = if self.inner.external_clear_epoch.is_some() { expected_external_epoch } else { 0 };
+        self.push_opus_with_epoch_hook(opus_packet, (local_epoch, expected_ext), || {})
+    }
+
+    #[cfg(test)]
     fn push_opus_with_epoch(&self, opus_packet: &[u8], epoch: u64) -> Result<usize, PlatformError> {
+        self.push_opus_with_epoch_hook(opus_packet, (epoch, self.current_external_epoch()), || {})
+    }
+
+    fn push_opus_with_epoch_hook(
+        &self,
+        opus_packet: &[u8],
+        epoch: (u64, u64),
+        after_decode: impl FnOnce(),
+    ) -> Result<usize, PlatformError> {
         let mut state = self.inner.decoder_state.lock().unwrap_or_else(|e| e.into_inner());
-        if self.inner.clear_epoch.load(Ordering::Acquire) != epoch {
+        if self.current_epoch_pair() != epoch {
             return Ok(0);
         }
         if state.last_epoch != epoch {
@@ -898,6 +957,7 @@ impl AudioPlaybackBuffer {
             self.inner.output_channels,
             &mut state_ref.device_scratch,
         );
+        after_decode();
         Ok(self.enqueue_device_samples(epoch, &state_ref.device_scratch))
     }
 
@@ -909,9 +969,9 @@ impl AudioPlaybackBuffer {
                 stereo_48k.len()
             )));
         }
-        let epoch = self.inner.clear_epoch.load(Ordering::Acquire);
+        let epoch = self.current_epoch_pair();
         let mut state = self.inner.decoder_state.lock().unwrap_or_else(|e| e.into_inner());
-        if self.inner.clear_epoch.load(Ordering::Acquire) != epoch {
+        if self.current_epoch_pair() != epoch {
             return Ok(0);
         }
         if state.last_epoch != epoch {
@@ -934,72 +994,132 @@ impl AudioPlaybackBuffer {
         Ok(self.enqueue_device_samples(epoch, &state_ref.device_scratch))
     }
 
-    fn enqueue_device_samples(&self, epoch: u64, device_samples: &[f32]) -> usize {
-        if device_samples.is_empty() || self.inner.clear_epoch.load(Ordering::Acquire) != epoch {
+    fn enqueue_device_samples(&self, epoch: (u64, u64), device_samples: &[f32]) -> usize {
+        if device_samples.is_empty() || self.current_epoch_pair() != epoch {
             return 0;
         }
         let ch = usize::from(self.inner.output_channels);
         let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
-        if self.inner.clear_epoch.load(Ordering::Acquire) != epoch {
+        if self.current_epoch_pair() != epoch {
             return 0;
+        }
+        if ring.epoch != epoch {
+            ring.samples.clear();
+            ring.epoch = epoch;
         }
         let aligned = (device_samples.len() / ch) * ch;
         let slice = &device_samples[..aligned];
         if slice.len() >= self.inner.max_samples {
-            ring.clear();
+            ring.samples.clear();
             let start = slice.len() - self.inner.max_samples;
-            ring.extend(&slice[start..]);
+            ring.samples.extend(&slice[start..]);
             return self.inner.max_samples;
         }
-        let projected = ring.len().saturating_add(slice.len());
+        let projected = ring.samples.len().saturating_add(slice.len());
         if projected > self.inner.max_samples {
             let overflow = projected - self.inner.max_samples;
             let drop_count = overflow.div_ceil(ch) * ch;
-            let actual_drop = drop_count.min(ring.len());
-            ring.drain(..actual_drop);
+            let actual_drop = drop_count.min(ring.samples.len());
+            ring.samples.drain(..actual_drop);
         }
-        ring.extend(slice);
+        ring.samples.extend(slice);
         slice.len()
     }
 
     /// Immediately flushes all queued playback audio and invalidates any in-flight decode from before the clear.
     pub fn clear(&self) {
         // Hold `ring` while advancing `clear_epoch` and emptying the queue so a concurrent push
-        // observing the new epoch cannot enqueue samples before `ring.clear()` runs.
+        // observing the new epoch cannot enqueue samples before `ring.samples.clear()` runs.
         let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
-        self.inner.clear_epoch.fetch_add(1, Ordering::AcqRel);
-        ring.clear();
+        let local = self.inner.clear_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        ring.epoch = (local, self.current_external_epoch());
+        ring.samples.clear();
     }
 
     /// Drains buffered audio into `output`, padding any shortfall with silence.
     ///
-    /// Preserves whole-frame channel alignment so stereo channels never swap, and clamps integer
-    /// sample formats strictly below `+1.0` so `I24`/`U24` and signed integer outputs never wrap.
+    /// Checks both local and external clear epochs under the ring lock and revalidates before
+    /// returning so any `audio_clear` epoch advance immediately silences the native output
+    /// callback without waiting for an explicit `clear()` call. Preserves whole-frame channel
+    /// alignment so stereo channels never swap, and clamps integer sample formats strictly below
+    /// `+1.0` so `I24`/`U24` and signed integer outputs never wrap.
     pub fn drain_into_output<T: SizedSample + FromSample<f32>>(&self, output: &mut [T]) -> usize {
+        let (drained, drained_epoch) = self.drain_into_output_with_epoch(output);
+        if drained > 0 && self.current_epoch_pair() != drained_epoch {
+            output.fill(T::from_sample(0.0));
+            return 0;
+        }
+        drained
+    }
+
+    fn drain_into_output_with_epoch<T: SizedSample + FromSample<f32>>(&self, output: &mut [T]) -> (usize, (u64, u64)) {
         let ch = usize::from(self.inner.output_channels);
         let aligned_len = (output.len() / ch) * ch;
         let max_pos =
             if matches!(T::FORMAT, SampleFormat::F32 | SampleFormat::F64) { 1.0 } else { MAX_POSITIVE_INT_SAMPLE_F32 };
-        let drained = {
+        let (drained, epoch) = {
             let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
-            let available_aligned = (ring.len() / ch) * ch;
-            let count = aligned_len.min(available_aligned);
-            for slot in &mut output[..count] {
-                let raw = ring.pop_front().unwrap_or(0.0);
-                let sample = if raw.is_finite() { raw.clamp(-1.0, max_pos) } else { 0.0 };
-                *slot = T::from_sample(sample);
+            let current = self.current_epoch_pair();
+            if ring.epoch != current {
+                ring.samples.clear();
+                ring.epoch = current;
+                (0, current)
+            } else {
+                let available_aligned = (ring.samples.len() / ch) * ch;
+                let count = aligned_len.min(available_aligned);
+                for slot in &mut output[..count] {
+                    let raw = ring.samples.pop_front().unwrap_or(0.0);
+                    let sample = if raw.is_finite() { raw.clamp(-1.0, max_pos) } else { 0.0 };
+                    *slot = T::from_sample(sample);
+                }
+                (count, current)
             }
-            count
         };
         let silence = T::from_sample(0.0);
         for slot in &mut output[drained..] {
             *slot = silence;
         }
-        drained
+        (drained, epoch)
+    }
+
+    /// Drains buffered audio into little-endian `f32` stereo bytes for native callbacks (such as
+    /// direct PulseAudio), revalidating the clear epoch at handoff so an `audio_clear` racing
+    /// between the scratch drain and byte copy replaces the entire output buffer with silence.
+    #[cfg(any(target_os = "linux", test))]
+    fn drain_into_f32le_bytes(&self, sample_scratch: &mut Vec<f32>, out_bytes: &mut [u8]) -> usize {
+        self.drain_into_f32le_bytes_with_hook(sample_scratch, out_bytes, || {})
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn drain_into_f32le_bytes_with_hook(
+        &self,
+        sample_scratch: &mut Vec<f32>,
+        out_bytes: &mut [u8],
+        before_handoff: impl FnOnce(),
+    ) -> usize {
+        let complete_bytes = (out_bytes.len() / 8) * 8;
+        let sample_count = complete_bytes / 4;
+        sample_scratch.resize(sample_count, 0.0f32);
+        let (drained, drained_epoch) = self.drain_into_output_with_epoch(sample_scratch);
+        before_handoff();
+        if drained == 0 || self.current_epoch_pair() != drained_epoch {
+            out_bytes.fill(0);
+            return out_bytes.len();
+        }
+        for (chunk, sample) in out_bytes[..complete_bytes].as_chunks_mut::<4>().0.iter_mut().zip(sample_scratch.iter())
+        {
+            *chunk = sample.to_le_bytes();
+        }
+        out_bytes[complete_bytes..].fill(0);
+        if self.current_epoch_pair() != drained_epoch {
+            out_bytes.fill(0);
+        }
+        out_bytes.len()
     }
 
     pub fn buffered_samples(&self) -> usize {
-        self.inner.ring.lock().unwrap_or_else(|e| e.into_inner()).len()
+        let ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.epoch != self.current_epoch_pair() { 0 } else { ring.samples.len() }
     }
 
     pub fn buffered_frames(&self) -> usize {
@@ -1011,6 +1131,13 @@ struct CaptureQueue {
     stopped: bool,
     chunks: VecDeque<Vec<f32>>,
     last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupWaitExit {
+    Cancelled,
+    Timeout,
+    Disconnected,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1030,20 +1157,31 @@ struct CaptureSignal {
     condvar: Condvar,
     running: AtomicBool,
     caller_cancelled: AtomicBool,
+    external_cancel: Option<Arc<AtomicBool>>,
     first_callback: AtomicBool,
     startup_phase: Mutex<StartupPhase>,
 }
 
 impl CaptureSignal {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::new_with_cancel(None)
+    }
+
+    fn new_with_cancel(external_cancel: Option<Arc<AtomicBool>>) -> Self {
         Self {
             queue: Mutex::new(CaptureQueue { stopped: false, chunks: VecDeque::new(), last_error: None }),
             condvar: Condvar::new(),
             running: AtomicBool::new(true),
             caller_cancelled: AtomicBool::new(false),
+            external_cancel,
             first_callback: AtomicBool::new(false),
             startup_phase: Mutex::new(StartupPhase::Preparing),
         }
+    }
+
+    fn has_external_cancel(&self) -> bool {
+        self.external_cancel.is_some()
     }
 
     fn begin_activation(&self) -> bool {
@@ -1094,20 +1232,19 @@ impl CaptureSignal {
 
     fn wait_for_first_callback(&self, deadline: Instant) -> Result<(), PlatformError> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        while !self.first_callback.load(Ordering::Acquire) && !queue.stopped {
+        while !self.first_callback.load(Ordering::Acquire) && !queue.stopped && !self.is_cancelled() {
             let now = Instant::now();
             if now >= deadline {
                 return Err(PlatformError::AudioUnavailable(
                     "audio input stream produced no callbacks before startup timeout".into(),
                 ));
             }
-            let (guard, _) = self
-                .condvar
-                .wait_timeout(queue, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
+            let remaining = deadline.saturating_duration_since(now);
+            let wait = if self.has_external_cancel() { remaining.min(STARTUP_CANCEL_POLL_INTERVAL) } else { remaining };
+            let (guard, _) = self.condvar.wait_timeout(queue, wait).unwrap_or_else(|e| e.into_inner());
             queue = guard;
         }
-        if queue.stopped || queue.last_error.is_some() || !self.running.load(Ordering::Acquire) {
+        if queue.stopped || queue.last_error.is_some() || !self.running.load(Ordering::Acquire) || self.is_cancelled() {
             let last_error = queue.last_error.clone();
             drop(queue);
             if self.is_cancelled() {
@@ -1124,12 +1261,15 @@ impl CaptureSignal {
     }
 
     fn push_callback_chunk(&self, stereo_chunk: Vec<f32>) {
+        if self.is_cancelled() || !self.running.load(Ordering::Acquire) {
+            return;
+        }
         self.mark_callback_seen();
         if stereo_chunk.is_empty() {
             return;
         }
         if let Ok(mut queue) = self.queue.try_lock() {
-            if queue.stopped {
+            if queue.stopped || self.is_cancelled() {
                 return;
             }
             if queue.chunks.len() >= CAPTURE_CALLBACK_QUEUE_LIMIT {
@@ -1157,6 +1297,7 @@ impl CaptureSignal {
 
     fn is_cancelled(&self) -> bool {
         self.caller_cancelled.load(Ordering::Acquire)
+            || self.external_cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     fn is_stopped(&self) -> bool {
@@ -1181,7 +1322,7 @@ impl CaptureSignal {
         format: AudioStreamFormat,
     ) -> bool {
         let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.stopped || queue.last_error.is_some() || !self.running.load(Ordering::Acquire) {
+        if queue.stopped || queue.last_error.is_some() || !self.running.load(Ordering::Acquire) || self.is_cancelled() {
             let err = queue.last_error.clone();
             drop(queue);
             if let Some(err) = err {
@@ -1221,11 +1362,36 @@ impl AudioCaptureStream {
         Self::start(AudioCaptureConfig::default())
     }
 
-    pub fn start(config: AudioCaptureConfig) -> Result<(Self, mpsc::Receiver<EncodedAudioFrame>), PlatformError> {
-        let startup_timeout = config.startup_timeout;
-        Self::start_with_opener(config, move |signal| open_default_cpal_input(signal, startup_timeout))
+    pub fn start_default_cancellable(
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(Self, mpsc::Receiver<EncodedAudioFrame>), PlatformError> {
+        Self::start_cancellable(AudioCaptureConfig::default(), cancel)
     }
 
+    pub fn start(config: AudioCaptureConfig) -> Result<(Self, mpsc::Receiver<EncodedAudioFrame>), PlatformError> {
+        let startup_timeout = config.startup_timeout;
+        Self::start_with_opener_and_pipeline_cancellable(
+            config,
+            None,
+            move |signal| open_default_cpal_input(signal, startup_timeout),
+            |format, _signal| AudioCapturePipeline::new(format.sample_rate, format.channels),
+        )
+    }
+
+    pub fn start_cancellable(
+        config: AudioCaptureConfig,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(Self, mpsc::Receiver<EncodedAudioFrame>), PlatformError> {
+        let startup_timeout = config.startup_timeout;
+        Self::start_with_opener_and_pipeline_cancellable(
+            config,
+            Some(cancel),
+            move |signal| open_default_cpal_input(signal, startup_timeout),
+            |format, _signal| AudioCapturePipeline::new(format.sample_rate, format.channels),
+        )
+    }
+
+    #[cfg(test)]
     fn start_with_opener<F, S>(
         config: AudioCaptureConfig,
         opener: F,
@@ -1234,13 +1400,30 @@ impl AudioCaptureStream {
         F: FnOnce(Arc<CaptureSignal>) -> Result<(AudioStreamFormat, S), PlatformError> + Send + 'static,
         S: 'static,
     {
-        Self::start_with_opener_and_pipeline(config, opener, |format, _signal| {
+        Self::start_with_opener_and_pipeline_cancellable(config, None, opener, |format, _signal| {
             AudioCapturePipeline::new(format.sample_rate, format.channels)
         })
     }
 
+    #[cfg(test)]
     fn start_with_opener_and_pipeline<F, P, S>(
         config: AudioCaptureConfig,
+        opener: F,
+        build_pipeline: P,
+    ) -> Result<(Self, mpsc::Receiver<EncodedAudioFrame>), PlatformError>
+    where
+        F: FnOnce(Arc<CaptureSignal>) -> Result<(AudioStreamFormat, S), PlatformError> + Send + 'static,
+        P: FnOnce(&AudioStreamFormat, &Arc<CaptureSignal>) -> Result<AudioCapturePipeline, PlatformError>
+            + Send
+            + 'static,
+        S: 'static,
+    {
+        Self::start_with_opener_and_pipeline_cancellable(config, None, opener, build_pipeline)
+    }
+
+    fn start_with_opener_and_pipeline_cancellable<F, P, S>(
+        config: AudioCaptureConfig,
+        external_cancel: Option<Arc<AtomicBool>>,
         opener: F,
         build_pipeline: P,
     ) -> Result<(Self, mpsc::Receiver<EncodedAudioFrame>), PlatformError>
@@ -1260,8 +1443,11 @@ impl AudioCaptureStream {
         if config.startup_timeout.is_zero() {
             return Err(PlatformError::Audio("capture startup timeout must be non-zero".into()));
         }
+        if external_cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(PlatformError::Audio("audio input startup cancelled".into()));
+        }
         let (frame_tx, frame_rx) = mpsc::channel(config.channel_capacity);
-        let signal = Arc::new(CaptureSignal::new());
+        let signal = Arc::new(CaptureSignal::new_with_cancel(external_cancel));
         let worker_signal = Arc::clone(&signal);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<AudioStreamFormat, PlatformError>>(1);
 
@@ -1307,14 +1493,14 @@ impl AudioCaptureStream {
                 worker_signal.finish_startup();
 
                 'capture: loop {
-                    if frame_tx.is_closed() {
-                        debug!("Outbound audio capture receiver dropped; stopping microphone stream");
+                    if frame_tx.is_closed() || worker_signal.is_cancelled() {
+                        debug!("Outbound audio capture stopped or receiver dropped; stopping microphone stream");
                         break 'capture;
                     }
                     let chunk = {
                         let mut queue = worker_signal.queue.lock().unwrap_or_else(|e| e.into_inner());
                         while !queue.stopped && queue.chunks.is_empty() {
-                            if frame_tx.is_closed() {
+                            if frame_tx.is_closed() || worker_signal.is_cancelled() {
                                 break 'capture;
                             }
                             let (guard, _) = worker_signal
@@ -1323,7 +1509,7 @@ impl AudioCaptureStream {
                                 .unwrap_or_else(|e| e.into_inner());
                             queue = guard;
                         }
-                        if queue.stopped || frame_tx.is_closed() {
+                        if queue.stopped || frame_tx.is_closed() || worker_signal.is_cancelled() {
                             break 'capture;
                         }
                         queue.chunks.pop_front()
@@ -1358,14 +1544,40 @@ impl AudioCaptureStream {
             })
             .map_err(|err| PlatformError::Audio(format!("failed to spawn audio capture thread: {err}")))?;
 
-        match ready_rx.recv_timeout(config.startup_timeout) {
+        let startup_deadline = Instant::now() + config.startup_timeout;
+        let wait_result = loop {
+            if signal.is_cancelled() {
+                break Err(StartupWaitExit::Cancelled);
+            }
+            let remaining = startup_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err(StartupWaitExit::Timeout);
+            }
+            let slice =
+                if signal.has_external_cancel() { remaining.min(STARTUP_CANCEL_POLL_INTERVAL) } else { remaining };
+            match ready_rx.recv_timeout(slice) {
+                Ok(res) => break Ok(res),
+                Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => break Err(StartupWaitExit::Disconnected),
+            }
+        };
+
+        match wait_result {
             Ok(Ok(format)) => Ok((Self { format, signal, thread: Some(thread) }, frame_rx)),
             Ok(Err(err)) => {
                 signal.stop();
                 let _ = thread.join();
                 Err(err)
             }
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+            Err(StartupWaitExit::Cancelled) => {
+                let should_join = signal.cancel_for_timeout();
+                drop(ready_rx);
+                if should_join {
+                    let _ = thread.join();
+                }
+                Err(PlatformError::Audio("audio input startup cancelled".into()))
+            }
+            Err(StartupWaitExit::Timeout) => {
                 // Cancel atomically against `startup_phase`: if activation already began, join
                 // the worker to guarantee active stream teardown; if still in `Preparing`, return
                 // promptly while preventing activation even if a stalled backend unblocks later.
@@ -1384,7 +1596,7 @@ impl AudioCaptureStream {
                     config.startup_timeout.as_millis()
                 )))
             }
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+            Err(StartupWaitExit::Disconnected) => {
                 signal.stop();
                 let _ = thread.join();
                 if let Some(err) = signal.last_error() {
@@ -1435,20 +1647,51 @@ struct PlaybackSignal {
     condvar: Condvar,
     running: AtomicBool,
     caller_cancelled: AtomicBool,
+    external_cancel: Option<Arc<AtomicBool>>,
+    external_clear_epoch: Option<Arc<AtomicU64>>,
+    flush_notify: Arc<tokio::sync::Notify>,
     first_callback: AtomicBool,
     startup_phase: Mutex<StartupPhase>,
 }
 
 impl PlaybackSignal {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::new_with_options(None, None)
+    }
+
+    fn new_with_options(
+        external_cancel: Option<Arc<AtomicBool>>,
+        external_clear_epoch: Option<Arc<AtomicU64>>,
+    ) -> Self {
         Self {
             state: Mutex::new(PlaybackState { stopped: false, last_error: None }),
             condvar: Condvar::new(),
             running: AtomicBool::new(true),
             caller_cancelled: AtomicBool::new(false),
+            external_cancel,
+            external_clear_epoch,
+            flush_notify: Arc::new(tokio::sync::Notify::new()),
             first_callback: AtomicBool::new(false),
             startup_phase: Mutex::new(StartupPhase::Preparing),
         }
+    }
+
+    fn has_external_cancel(&self) -> bool {
+        self.external_cancel.is_some()
+    }
+
+    fn external_clear_epoch(&self) -> Option<Arc<AtomicU64>> {
+        self.external_clear_epoch.clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn flush_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.flush_notify)
+    }
+
+    fn notify_flush(&self) {
+        self.flush_notify.notify_one();
     }
 
     fn begin_activation(&self) -> bool {
@@ -1495,20 +1738,19 @@ impl PlaybackSignal {
 
     fn wait_for_first_callback(&self, deadline: Instant) -> Result<(), PlatformError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while !self.first_callback.load(Ordering::Acquire) && !state.stopped {
+        while !self.first_callback.load(Ordering::Acquire) && !state.stopped && !self.is_cancelled() {
             let now = Instant::now();
             if now >= deadline {
                 return Err(PlatformError::AudioUnavailable(
                     "audio output stream produced no callbacks before startup timeout".into(),
                 ));
             }
-            let (guard, _) = self
-                .condvar
-                .wait_timeout(state, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
+            let remaining = deadline.saturating_duration_since(now);
+            let wait = if self.has_external_cancel() { remaining.min(STARTUP_CANCEL_POLL_INTERVAL) } else { remaining };
+            let (guard, _) = self.condvar.wait_timeout(state, wait).unwrap_or_else(|e| e.into_inner());
             state = guard;
         }
-        if state.stopped || state.last_error.is_some() || !self.running.load(Ordering::Acquire) {
+        if state.stopped || state.last_error.is_some() || !self.running.load(Ordering::Acquire) || self.is_cancelled() {
             let last_error = state.last_error.clone();
             drop(state);
             if self.is_cancelled() {
@@ -1540,6 +1782,7 @@ impl PlaybackSignal {
 
     fn is_cancelled(&self) -> bool {
         self.caller_cancelled.load(Ordering::Acquire)
+            || self.external_cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     fn stop(&self) {
@@ -1559,7 +1802,7 @@ impl PlaybackSignal {
         buffer: AudioPlaybackBuffer,
     ) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped || state.last_error.is_some() || !self.running.load(Ordering::Acquire) {
+        if state.stopped || state.last_error.is_some() || !self.running.load(Ordering::Acquire) || self.is_cancelled() {
             let err = state.last_error.clone();
             drop(state);
             if let Some(err) = err {
@@ -1591,13 +1834,31 @@ impl AudioPlaybackSink {
         Self::start(AudioPlaybackConfig::default())
     }
 
-    pub fn start(config: AudioPlaybackConfig) -> Result<Self, PlatformError> {
-        let startup_timeout = config.startup_timeout;
-        Self::start_with_opener(config, move |max_dur, signal| {
-            open_default_cpal_output(max_dur, signal, startup_timeout)
-        })
+    pub fn start_default_cancellable(cancel: Arc<AtomicBool>) -> Result<Self, PlatformError> {
+        Self::start_cancellable(AudioPlaybackConfig::default(), cancel)
     }
 
+    pub fn start(config: AudioPlaybackConfig) -> Result<Self, PlatformError> {
+        let startup_timeout = config.startup_timeout;
+        Self::start_with_opener_and_before_publish_cancellable(
+            config,
+            None,
+            move |max_dur, signal| open_default_cpal_output(max_dur, signal, startup_timeout),
+            |_| {},
+        )
+    }
+
+    pub fn start_cancellable(config: AudioPlaybackConfig, cancel: Arc<AtomicBool>) -> Result<Self, PlatformError> {
+        let startup_timeout = config.startup_timeout;
+        Self::start_with_opener_and_before_publish_cancellable(
+            config,
+            Some(cancel),
+            move |max_dur, signal| open_default_cpal_output(max_dur, signal, startup_timeout),
+            |_| {},
+        )
+    }
+
+    #[cfg(test)]
     fn start_with_opener<F, S>(config: AudioPlaybackConfig, opener: F) -> Result<Self, PlatformError>
     where
         F: FnOnce(Duration, Arc<PlaybackSignal>) -> Result<(AudioStreamFormat, AudioPlaybackBuffer, S), PlatformError>
@@ -1605,11 +1866,28 @@ impl AudioPlaybackSink {
             + 'static,
         S: 'static,
     {
-        Self::start_with_opener_and_before_publish(config, opener, |_| {})
+        Self::start_with_opener_and_before_publish_cancellable(config, None, opener, |_| {})
     }
 
+    #[cfg(test)]
     fn start_with_opener_and_before_publish<F, H, S>(
         config: AudioPlaybackConfig,
+        opener: F,
+        before_publish: H,
+    ) -> Result<Self, PlatformError>
+    where
+        F: FnOnce(Duration, Arc<PlaybackSignal>) -> Result<(AudioStreamFormat, AudioPlaybackBuffer, S), PlatformError>
+            + Send
+            + 'static,
+        H: FnOnce(&Arc<PlaybackSignal>) + Send + 'static,
+        S: 'static,
+    {
+        Self::start_with_opener_and_before_publish_cancellable(config, None, opener, before_publish)
+    }
+
+    fn start_with_opener_and_before_publish_cancellable<F, H, S>(
+        config: AudioPlaybackConfig,
+        external_cancel: Option<Arc<AtomicBool>>,
         opener: F,
         before_publish: H,
     ) -> Result<Self, PlatformError>
@@ -1626,7 +1904,10 @@ impl AudioPlaybackSink {
         if config.startup_timeout.is_zero() {
             return Err(PlatformError::Audio("playback startup timeout must be non-zero".into()));
         }
-        let signal = Arc::new(PlaybackSignal::new());
+        if external_cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(PlatformError::Audio("audio output startup cancelled".into()));
+        }
+        let signal = Arc::new(PlaybackSignal::new_with_options(external_cancel, config.external_clear_epoch));
         let worker_signal = Arc::clone(&signal);
         let (ready_tx, ready_rx) =
             std_mpsc::sync_channel::<Result<(AudioStreamFormat, AudioPlaybackBuffer), PlatformError>>(1);
@@ -1666,14 +1947,40 @@ impl AudioPlaybackSink {
             })
             .map_err(|err| PlatformError::Audio(format!("failed to spawn audio playback thread: {err}")))?;
 
-        match ready_rx.recv_timeout(config.startup_timeout) {
+        let startup_deadline = Instant::now() + config.startup_timeout;
+        let wait_result = loop {
+            if signal.is_cancelled() {
+                break Err(StartupWaitExit::Cancelled);
+            }
+            let remaining = startup_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err(StartupWaitExit::Timeout);
+            }
+            let slice =
+                if signal.has_external_cancel() { remaining.min(STARTUP_CANCEL_POLL_INTERVAL) } else { remaining };
+            match ready_rx.recv_timeout(slice) {
+                Ok(res) => break Ok(res),
+                Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => break Err(StartupWaitExit::Disconnected),
+            }
+        };
+
+        match wait_result {
             Ok(Ok((format, buffer))) => Ok(Self { format, buffer, signal, thread: Some(thread) }),
             Ok(Err(err)) => {
                 signal.stop();
                 let _ = thread.join();
                 Err(err)
             }
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+            Err(StartupWaitExit::Cancelled) => {
+                let should_join = signal.cancel_for_timeout();
+                drop(ready_rx);
+                if should_join {
+                    let _ = thread.join();
+                }
+                Err(PlatformError::Audio("audio output startup cancelled".into()))
+            }
+            Err(StartupWaitExit::Timeout) => {
                 let should_join = signal.cancel_for_timeout();
                 drop(ready_rx);
                 if should_join {
@@ -1689,7 +1996,7 @@ impl AudioPlaybackSink {
                     config.startup_timeout.as_millis()
                 )))
             }
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+            Err(StartupWaitExit::Disconnected) => {
                 signal.stop();
                 let _ = thread.join();
                 if let Some(err) = signal.last_error() {
@@ -1730,6 +2037,15 @@ impl AudioPlaybackSink {
         self.buffer.push_opus(opus_packet)
     }
 
+    /// Decodes an Opus packet stamped with `expected_clear_epoch` and enqueues it only if
+    /// neither `clear()` nor the shared external clear epoch advanced before enqueue.
+    pub fn push_opus_for_epoch(&self, opus_packet: &[u8], expected_clear_epoch: u64) -> Result<usize, PlatformError> {
+        if !self.is_running() {
+            return Err(self.stopped_error());
+        }
+        self.buffer.push_opus_for_epoch(opus_packet, expected_clear_epoch)
+    }
+
     /// Enqueues 48 kHz interleaved stereo `f32` PCM for playback.
     pub fn push_pcm_48k_stereo(&self, stereo_48k: &[f32]) -> Result<usize, PlatformError> {
         if !self.is_running() {
@@ -1738,9 +2054,11 @@ impl AudioPlaybackSink {
         self.buffer.push_pcm_48k_stereo(stereo_48k)
     }
 
-    /// Immediately flushes queued playback audio (used when `audio_clear` arrives).
+    /// Immediately flushes queued playback audio (used when `audio_clear` arrives) and notifies
+    /// any backend supporting server-side queue flush (such as direct PulseAudio).
     pub fn clear(&self) {
         self.buffer.clear();
+        self.signal.notify_flush();
     }
 
     pub fn buffered_samples(&self) -> usize {
@@ -2690,8 +3008,9 @@ where
             }
         };
         // Atomically transition from Preparing -> Activating under `startup_phase` lock; if the
-        // caller already timed out during Preparing, drop the unactivated stream immediately.
-        if !begin_activation() {
+        // caller already timed out or cancelled before native start, drop the unactivated stream
+        // immediately without invoking `play_stream()`.
+        if !begin_activation() || is_cancelled() {
             drop(stream);
             return Err(cancelled_err());
         }
@@ -2934,7 +3253,7 @@ where
     device.build_input_stream(
         stream_config,
         move |data: &[T], _| {
-            if !signal.running.load(Ordering::Acquire) {
+            if !signal.running.load(Ordering::Acquire) || signal.is_cancelled() {
                 return;
             }
             signal.mark_callback_seen();
@@ -3308,7 +3627,9 @@ fn build_pulseaudio_playback_stream_params(sink_index: u32) -> pulseaudio::proto
             minimum_request_length: fragment_bytes,
             ..Default::default()
         },
-        flags: StreamFlags { start_corked: true, adjust_latency: true, ..Default::default() },
+        // Start corked so activation happens strictly under `StartupPhase::Activating`, pin
+        // playback to the verified sink (`no_move`), and ask PA for low-latency 20-40 ms buffering.
+        flags: StreamFlags { start_corked: true, no_move: true, adjust_latency: true, ..Default::default() },
         ..Default::default()
     }
 }
@@ -3377,7 +3698,7 @@ fn open_direct_pulseaudio_input_on_socket(
     let cb_signal = Arc::clone(&signal);
     let mut leftover = Vec::new();
     let callback = move |bytes: &[u8]| {
-        if !cb_signal.running.load(Ordering::Acquire) {
+        if !cb_signal.running.load(Ordering::Acquire) || cb_signal.is_cancelled() {
             return;
         }
         cb_signal.mark_callback_seen();
@@ -3404,7 +3725,7 @@ fn open_direct_pulseaudio_input_on_socket(
         )));
     }
 
-    if !signal.begin_activation() {
+    if !signal.begin_activation() || signal.is_cancelled() {
         drop(stream);
         return Err(PlatformError::Audio("audio input startup cancelled".into()));
     }
@@ -3565,7 +3886,12 @@ fn open_direct_pulseaudio_output_on_socket(
         })?;
 
     let (sink_name, display_name) = validate_pulseaudio_sink_info(&sink_info)?;
-    let buffer = AudioPlaybackBuffer::new(OPUS_SAMPLE_RATE, OPUS_CHANNELS, max_buffer_duration)?;
+    let buffer = AudioPlaybackBuffer::new_with_clear_epoch(
+        OPUS_SAMPLE_RATE,
+        OPUS_CHANNELS,
+        max_buffer_duration,
+        signal.external_clear_epoch(),
+    )?;
     let params = build_pulseaudio_playback_stream_params(sink_info.index);
 
     let cancel = Arc::new(AtomicBool::new(false));
@@ -3574,19 +3900,11 @@ fn open_direct_pulseaudio_output_on_socket(
     let cb_buffer = buffer.clone();
     let mut sample_scratch = Vec::new();
     let callback = move |buf: &mut [u8]| -> usize {
-        if cb_cancel.load(Ordering::Acquire) || !cb_signal.running.load(Ordering::Acquire) {
+        if cb_cancel.load(Ordering::Acquire) || !cb_signal.running.load(Ordering::Acquire) || cb_signal.is_cancelled() {
             return 0;
         }
         cb_signal.mark_callback_seen();
-        let complete_bytes = (buf.len() / 8) * 8;
-        let sample_count = complete_bytes / 4;
-        sample_scratch.resize(sample_count, 0.0f32);
-        cb_buffer.drain_into_output(&mut sample_scratch);
-        for (chunk, sample) in buf[..complete_bytes].as_chunks_mut::<4>().0.iter_mut().zip(&sample_scratch) {
-            *chunk = sample.to_le_bytes();
-        }
-        buf[complete_bytes..].fill(0);
-        buf.len()
+        cb_buffer.drain_into_f32le_bytes(&mut sample_scratch, buf)
     };
 
     let create_timeout = remaining()?;
@@ -3601,7 +3919,16 @@ fn open_direct_pulseaudio_output_on_socket(
         .map_err(|_| PlatformError::AudioUnavailable("timed out creating PulseAudio output stream".into()))?
         .map_err(|err| PlatformError::AudioUnavailable(format!("failed to create PulseAudio output stream: {err}")))?;
 
-    if !signal.begin_activation() {
+    let attached_sink = stream.sink();
+    if attached_sink != sink_info.index {
+        drop(stream);
+        return Err(PlatformError::AudioUnavailable(format!(
+            "PulseAudio attached playback stream to unexpected sink index {attached_sink} instead of verified sink '{sink_name}' ({})",
+            sink_info.index
+        )));
+    }
+
+    if !signal.begin_activation() || signal.is_cancelled() {
         drop(stream);
         return Err(PlatformError::Audio("audio output startup cancelled".into()));
     }
@@ -3625,40 +3952,65 @@ fn open_direct_pulseaudio_output_on_socket(
     let cancel_notify = Arc::new(tokio::sync::Notify::new());
     let monitor_cancel = Arc::clone(&cancel);
     let monitor_notify = Arc::clone(&cancel_notify);
+    let monitor_flush = signal.flush_notify();
+    let monitor_buffer = buffer.clone();
+    // Snapshot the clear epoch BEFORE spawning the monitor thread so any `clear()` called right
+    // after startup returns is never swallowed by thread startup latency.
+    let mut last_flushed_epoch = monitor_buffer.current_epoch_pair();
     let monitor_signal = Arc::clone(&signal);
     let monitor_stream = stream.clone();
     let monitor_thread = match thread::Builder::new().name("opendyv-pa-out-mon".into()).spawn(move || {
         rt.block_on(async move {
+            let mut next_health_check = tokio::time::Instant::now();
             loop {
                 if monitor_cancel.load(Ordering::Acquire) {
                     break;
                 }
-                let poll_res = tokio::select! {
-                    biased;
-                    () = monitor_notify.notified() => break,
-                    res = tokio::time::timeout(Duration::from_secs(2), monitor_stream.timing_info()) => res,
-                };
-                match poll_res {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(err)) => {
-                        if !monitor_cancel.load(Ordering::Acquire) {
-                            warn!("PulseAudio playback stream terminated: {err}");
-                            monitor_signal.fail(format!("PulseAudio playback stream terminated: {err}"));
+                let current_epoch = monitor_buffer.current_epoch_pair();
+                if current_epoch != last_flushed_epoch {
+                    last_flushed_epoch = current_epoch;
+                    let _ = tokio::time::timeout(Duration::from_millis(250), monitor_stream.flush()).await;
+                    continue;
+                }
+                if tokio::time::Instant::now() >= next_health_check {
+                    let poll_res = tokio::select! {
+                        biased;
+                        () = monitor_notify.notified() => break,
+                        () = monitor_flush.notified() => {
+                            last_flushed_epoch = monitor_buffer.current_epoch_pair();
+                            let _ = tokio::time::timeout(Duration::from_millis(250), monitor_stream.flush()).await;
+                            continue;
                         }
-                        break;
-                    }
-                    Err(_) => {
-                        if !monitor_cancel.load(Ordering::Acquire) {
-                            warn!("PulseAudio playback stream health check timed out");
-                            monitor_signal.fail("PulseAudio playback stream health check timed out".into());
+                        res = tokio::time::timeout(Duration::from_secs(2), monitor_stream.timing_info()) => res,
+                    };
+                    match poll_res {
+                        Ok(Ok(_)) => {
+                            next_health_check = tokio::time::Instant::now() + Duration::from_millis(100);
                         }
-                        break;
+                        Ok(Err(err)) => {
+                            if !monitor_cancel.load(Ordering::Acquire) {
+                                warn!("PulseAudio playback stream terminated: {err}");
+                                monitor_signal.fail(format!("PulseAudio playback stream terminated: {err}"));
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            if !monitor_cancel.load(Ordering::Acquire) {
+                                warn!("PulseAudio playback stream health check timed out");
+                                monitor_signal.fail("PulseAudio playback stream health check timed out".into());
+                            }
+                            break;
+                        }
                     }
                 }
                 tokio::select! {
                     biased;
                     () = monitor_notify.notified() => break,
-                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    () = monitor_flush.notified() => {
+                        last_flushed_epoch = monitor_buffer.current_epoch_pair();
+                        let _ = tokio::time::timeout(Duration::from_millis(250), monitor_stream.flush()).await;
+                    }
+                    () = tokio::time::sleep_until(next_health_check) => {}
                 }
             }
         });
@@ -3803,7 +4155,7 @@ where
     device.build_output_stream(
         stream_config,
         move |data: &mut [T], _| {
-            if !signal.running.load(Ordering::Acquire) {
+            if !signal.running.load(Ordering::Acquire) || signal.is_cancelled() {
                 data.fill(T::from_sample(0.0));
                 return;
             }
@@ -3902,10 +4254,11 @@ fn open_default_cpal_output(
             let sample_format = supported.sample_format();
             let low_latency_config =
                 select_low_latency_stream_config(&supported, LOW_LATENCY_BUFFER_DURATION, use_fixed_buffer);
-            let buffer = AudioPlaybackBuffer::new(
+            let buffer = AudioPlaybackBuffer::new_with_clear_epoch(
                 low_latency_config.sample_rate,
                 low_latency_config.channels,
                 max_buffer_duration,
+                signal.external_clear_epoch(),
             )
             .map_err(CandidateOpenError::TryNext)?;
             if is_cancelled() {
@@ -5327,7 +5680,7 @@ mod tests {
         // Post-clear decoder state must stay at epoch 1 with no extra reset on the next fresh packet.
         {
             let state = buffer.inner.decoder_state.lock().unwrap();
-            assert_eq!(state.last_epoch, 1);
+            assert_eq!(state.last_epoch, (1, 0));
             assert_eq!(state.reset_count, 1);
         }
         assert!(buffer.push_opus(&frame.opus).unwrap() > 0);
@@ -5980,5 +6333,430 @@ mod tests {
         assert_eq!(devices.len(), 2);
         assert!(devices.iter().any(|d| d.name == "Probe Mic" && d.is_input && d.is_default));
         assert!(devices.iter().any(|d| d.name == "Probe Speakers" && !d.is_input && d.is_default));
+    }
+
+    #[test]
+    fn external_cancel_before_activation_prevents_capture_and_playback_activation() {
+        // 1. Capture paused in Preparing right before `begin_activation()`.
+        let cap_cancel = Arc::new(AtomicBool::new(false));
+        let cap_activated = Arc::new(AtomicBool::new(false));
+        let (cap_paused_tx, cap_paused_rx) = std_mpsc::channel::<()>();
+        let (cap_resume_tx, cap_resume_rx) = std_mpsc::channel::<()>();
+        let cap_cancel_for_start = Arc::clone(&cap_cancel);
+        let cap_activated_for_opener = Arc::clone(&cap_activated);
+
+        let cap_handle = thread::spawn(move || {
+            AudioCaptureStream::start_with_opener_and_pipeline_cancellable(
+                AudioCaptureConfig { startup_timeout: Duration::from_secs(5), ..Default::default() },
+                Some(cap_cancel_for_start),
+                move |signal| {
+                    let _ = cap_paused_tx.send(());
+                    let _ = cap_resume_rx.recv();
+                    if signal.begin_activation() {
+                        cap_activated_for_opener.store(true, Ordering::Release);
+                    }
+                    Err::<(AudioStreamFormat, ()), PlatformError>(PlatformError::Audio(
+                        "audio input startup cancelled".into(),
+                    ))
+                },
+                |format, _| AudioCapturePipeline::new(format.sample_rate, format.channels),
+            )
+        });
+
+        cap_paused_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        cap_cancel.store(true, Ordering::Release);
+        let _ = cap_resume_tx.send(());
+        let cap_err = match cap_handle.join().unwrap() {
+            Ok(_) => panic!("expected capture startup to be cancelled"),
+            Err(err) => err,
+        };
+        assert!(matches!(cap_err, PlatformError::Audio(ref msg) if msg.contains("cancelled")), "{cap_err:?}");
+        assert!(!cap_activated.load(Ordering::Acquire), "capture must never activate after external cancel");
+
+        // 2. Playback paused in Preparing right before `begin_activation()`.
+        let play_cancel = Arc::new(AtomicBool::new(false));
+        let play_activated = Arc::new(AtomicBool::new(false));
+        let (play_paused_tx, play_paused_rx) = std_mpsc::channel::<()>();
+        let (play_resume_tx, play_resume_rx) = std_mpsc::channel::<()>();
+        let play_cancel_for_start = Arc::clone(&play_cancel);
+        let play_activated_for_opener = Arc::clone(&play_activated);
+
+        let play_handle = thread::spawn(move || {
+            AudioPlaybackSink::start_with_opener_and_before_publish_cancellable(
+                AudioPlaybackConfig { startup_timeout: Duration::from_secs(5), ..Default::default() },
+                Some(play_cancel_for_start),
+                move |_max_dur, signal| {
+                    let _ = play_paused_tx.send(());
+                    let _ = play_resume_rx.recv();
+                    if signal.begin_activation() {
+                        play_activated_for_opener.store(true, Ordering::Release);
+                    }
+                    Err::<(AudioStreamFormat, AudioPlaybackBuffer, ()), PlatformError>(PlatformError::Audio(
+                        "audio output startup cancelled".into(),
+                    ))
+                },
+                |_| {},
+            )
+        });
+
+        play_paused_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        play_cancel.store(true, Ordering::Release);
+        let _ = play_resume_tx.send(());
+        let play_err = match play_handle.join().unwrap() {
+            Ok(_) => panic!("expected playback startup to be cancelled"),
+            Err(err) => err,
+        };
+        assert!(matches!(play_err, PlatformError::Audio(ref msg) if msg.contains("cancelled")), "{play_err:?}");
+        assert!(!play_activated.load(Ordering::Acquire), "playback must never activate after external cancel");
+    }
+
+    #[test]
+    fn external_clear_epoch_discards_mid_decode_packet_and_silences_drain_immediately() {
+        let mut encoder = OpusAudioEncoder::new().unwrap();
+        let mut tone = vec![0.0f32; OPUS_FRAME_INTERLEAVED_SAMPLES];
+        for i in 0..OPUS_FRAME_SAMPLES_PER_CHANNEL {
+            let s = (2.0 * PI * 440.0 * (i as f64) / (OPUS_SAMPLE_RATE as f64)).sin() as f32 * 0.5;
+            tone[i * 2] = s;
+            tone[i * 2 + 1] = s;
+        }
+        let packet = encoder.encode_frame(&tone).unwrap();
+
+        let ext_epoch = Arc::new(AtomicU64::new(0));
+        let buffer = AudioPlaybackBuffer::new_with_clear_epoch(
+            OPUS_SAMPLE_RATE,
+            OPUS_CHANNELS,
+            Duration::from_secs(1),
+            Some(Arc::clone(&ext_epoch)),
+        )
+        .unwrap();
+
+        // 1. Advancing `external_clear_epoch` while a pre-clear packet is decoding prevents enqueue.
+        let ext_for_hook = Arc::clone(&ext_epoch);
+        let written = buffer
+            .push_opus_with_epoch_hook(&packet.opus, (0, 0), move || {
+                ext_for_hook.fetch_add(1, Ordering::AcqRel);
+            })
+            .unwrap();
+        assert_eq!(written, 0, "mid-decode external clear must discard pre-clear samples before enqueue");
+        assert_eq!(buffer.buffered_samples(), 0);
+        let mut out = vec![1.0f32; 256];
+        assert_eq!(buffer.drain_into_output(&mut out), 0);
+        assert!(out.iter().all(|&s| s == 0.0), "output callback must receive silence");
+
+        // 2. Post-clear packet at epoch 1 enqueues and drains normally; bumping epoch to 2
+        //    immediately silences `drain_into_output` even before `clear()` is called.
+        let written_epoch1 = buffer.push_opus_for_epoch(&packet.opus, 1).unwrap();
+        assert!(written_epoch1 > 0);
+        assert_eq!(buffer.buffered_samples(), written_epoch1);
+
+        ext_epoch.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(buffer.buffered_samples(), 0);
+        let mut out2 = vec![1.0f32; 256];
+        assert_eq!(buffer.drain_into_output(&mut out2), 0);
+        assert!(out2.iter().all(|&s| s == 0.0), "drain must silence immediately on external epoch advance");
+    }
+
+    #[test]
+    fn cancel_between_activation_permission_and_play_skips_play_and_suppresses_callbacks() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let signal = Arc::new(CaptureSignal::new_with_cancel(Some(Arc::clone(&cancel))));
+        let play_called = Arc::new(AtomicBool::new(false));
+
+        let sig_for_cancel = Arc::clone(&signal);
+        let sig_for_begin = Arc::clone(&signal);
+        let cancel_for_begin = Arc::clone(&cancel);
+        let sig_for_revert = Arc::clone(&signal);
+        let play_flag = Arc::clone(&play_called);
+
+        let err = open_candidates_with_cancellation(
+            "input",
+            vec!["mic-0"],
+            || sig_for_cancel.is_cancelled(),
+            || {
+                let allowed = sig_for_begin.begin_activation();
+                // Simulate shutdown setting the external cancel flag right after `begin_activation()`
+                // granted permission and before `play_stream()` runs.
+                cancel_for_begin.store(true, Ordering::Release);
+                allowed
+            },
+            || sig_for_revert.revert_activation_to_preparing(),
+            |_, _| Ok(("meta", ())),
+            |_| {
+                play_flag.store(true, Ordering::Release);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, PlatformError::Audio(ref msg) if msg.contains("cancelled")), "{err:?}");
+        assert!(!play_called.load(Ordering::Acquire), "play_stream must not run after external cancel");
+
+        // Even while `running` is still true, callbacks must not record or queue PCM once cancelled.
+        assert!(signal.running.load(Ordering::Acquire));
+        signal.push_callback_chunk(vec![0.5, -0.5, 0.25, -0.25]);
+        assert!(!signal.first_callback.load(Ordering::Acquire));
+        assert!(signal.queue.lock().unwrap().chunks.is_empty());
+    }
+
+    #[test]
+    fn pulseaudio_handoff_revalidates_clear_epoch_after_scratch_drain() {
+        let mut encoder = OpusAudioEncoder::new().unwrap();
+        let mut tone = vec![0.0f32; OPUS_FRAME_INTERLEAVED_SAMPLES];
+        for i in 0..OPUS_FRAME_SAMPLES_PER_CHANNEL {
+            let s = (2.0 * PI * 440.0 * (i as f64) / (OPUS_SAMPLE_RATE as f64)).sin() as f32 * 0.5;
+            tone[i * 2] = s;
+            tone[i * 2 + 1] = s;
+        }
+        let packet1 = encoder.encode_frame(&tone).unwrap();
+        let packet2 = encoder.encode_frame(&tone).unwrap();
+
+        let ext_epoch = Arc::new(AtomicU64::new(0));
+        let buffer = AudioPlaybackBuffer::new_with_clear_epoch(
+            OPUS_SAMPLE_RATE,
+            OPUS_CHANNELS,
+            Duration::from_secs(1),
+            Some(Arc::clone(&ext_epoch)),
+        )
+        .unwrap();
+        assert!(buffer.push_opus_for_epoch(&packet1.opus, 0).unwrap() > 0);
+        assert!(buffer.push_opus_for_epoch(&packet2.opus, 0).unwrap() > 0);
+
+        let mut scratch = Vec::new();
+        let mut backend_buf = vec![0xAAu8; 4096];
+        let ext_hook = Arc::clone(&ext_epoch);
+        let written = buffer.drain_into_f32le_bytes_with_hook(&mut scratch, &mut backend_buf, move || {
+            ext_hook.fetch_add(1, Ordering::AcqRel);
+        });
+        assert_eq!(written, backend_buf.len());
+        // Confirm scratch actually drained non-silent audio before the clear arrived, while the
+        // backend buffer was zeroed at handoff.
+        assert!(scratch.iter().any(|&s| s.abs() > 0.05));
+        assert!(
+            backend_buf.iter().all(|&b| b == 0),
+            "audio_clear between scratch drain and backend handoff must zero the output buffer"
+        );
+    }
+
+    #[test]
+    fn cancel_after_play_queued_waits_for_stream_drop_and_suppresses_callbacks() {
+        struct DropTracker(Arc<AtomicBool>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stream_dropped = Arc::new(AtomicBool::new(false));
+        let (play_queued_tx, play_queued_rx) = std_mpsc::channel::<()>();
+
+        let cancel_for_start = Arc::clone(&cancel);
+        let dropped_for_opener = Arc::clone(&stream_dropped);
+        let handle = thread::spawn(move || {
+            AudioCaptureStream::start_with_opener_and_pipeline_cancellable(
+                AudioCaptureConfig { startup_timeout: Duration::from_secs(5), ..Default::default() },
+                Some(cancel_for_start),
+                move |signal| {
+                    let (meta, stream) = open_candidates_with_cancellation(
+                        "input",
+                        vec!["mic-0"],
+                        || signal.is_cancelled(),
+                        || signal.begin_activation(),
+                        || signal.revert_activation_to_preparing(),
+                        |_, _| {
+                            Ok((
+                                AudioStreamFormat {
+                                    sample_rate: OPUS_SAMPLE_RATE,
+                                    channels: OPUS_CHANNELS,
+                                    device_name: Some("queued-mic".into()),
+                                },
+                                DropTracker(Arc::clone(&dropped_for_opener)),
+                            ))
+                        },
+                        |_| {
+                            let _ = play_queued_tx.send(());
+                            Ok(())
+                        },
+                    )?;
+                    let readiness_deadline = Instant::now() + Duration::from_secs(4);
+                    if let Err(err) = signal.wait_for_first_callback(readiness_deadline) {
+                        drop(stream);
+                        return Err(err);
+                    }
+                    Ok((meta, stream))
+                },
+                |format, _| AudioCapturePipeline::new(format.sample_rate, format.channels),
+            )
+        });
+
+        // Cancel right after `play_stream()` queued activation and before any backend callback fires.
+        play_queued_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        cancel.store(true, Ordering::Release);
+        let err = match handle.join().unwrap() {
+            Ok(_) => panic!("expected cancellation after play() queued"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, PlatformError::Audio(ref msg) if msg.contains("cancelled")), "{err:?}");
+        assert!(
+            stream_dropped.load(Ordering::Acquire),
+            "start_cancellable must wait for in-flight native stream drop before returning"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_pulseaudio_playback_pins_sink_rejects_mismatch_and_flushes_server_on_clear() {
+        use std::ffi::CString;
+        use std::io::{BufReader, Read};
+        use std::os::unix::net::UnixStream;
+
+        use pulseaudio::protocol::{
+            AuthReply, ChannelMap, ChannelPosition, Command, CreatePlaybackStreamReply, MAX_VERSION, PlaybackLatency,
+            Request, SampleFormat as PaFormat, SampleSpec, SetClientNameReply, SinkInfo, read_descriptor,
+            write_command_message, write_reply_message,
+        };
+
+        let sample_spec =
+            SampleSpec { format: PaFormat::Float32Le, sample_rate: OPUS_SAMPLE_RATE, channels: OPUS_CHANNELS as u8 };
+        let channel_map = ChannelMap::new([ChannelPosition::FrontLeft, ChannelPosition::FrontRight]);
+
+        let run_mock_pb_server = |server_sock: UnixStream, reply_sink_index: u32| {
+            let saw_no_move = Arc::new(AtomicBool::new(false));
+            let saw_uncork = Arc::new(AtomicBool::new(false));
+            let saw_flush = Arc::new(AtomicBool::new(false));
+            let no_move_bg = Arc::clone(&saw_no_move);
+            let uncork_bg = Arc::clone(&saw_uncork);
+            let flush_bg = Arc::clone(&saw_flush);
+            let handle = thread::spawn(move || {
+                let mut write_sock = server_sock.try_clone().unwrap();
+                let mut reader = BufReader::new(server_sock);
+                let ver = MAX_VERSION;
+                let sink_info = SinkInfo {
+                    index: 5,
+                    name: CString::new("alsa_output.mock-headphones").unwrap(),
+                    description: Some(CString::new("Mock Headphones").unwrap()),
+                    sample_spec,
+                    channel_map,
+                    ..Default::default()
+                };
+                while let Ok(desc) = read_descriptor(&mut reader) {
+                    if desc.channel != u32::MAX {
+                        let mut skip = vec![0u8; desc.length as usize];
+                        if reader.read_exact(&mut skip).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let mut payload = vec![0u8; desc.length as usize];
+                    if reader.read_exact(&mut payload).is_err() {
+                        break;
+                    }
+                    let Ok((seq, cmd)) = Command::read_tag_prefixed(&mut std::io::Cursor::new(&payload), ver) else {
+                        break;
+                    };
+                    match cmd {
+                        Command::Auth(_) => {
+                            let _ = write_reply_message(
+                                &mut write_sock,
+                                seq,
+                                &AuthReply { version: ver, use_memfd: false, use_shm: false },
+                                ver,
+                            );
+                        }
+                        Command::SetClientName(_) => {
+                            let _ =
+                                write_reply_message(&mut write_sock, seq, &SetClientNameReply { client_id: 2 }, ver);
+                        }
+                        Command::GetSinkInfo(_) => {
+                            let _ = write_reply_message(&mut write_sock, seq, &sink_info, ver);
+                        }
+                        Command::CreatePlaybackStream(params) => {
+                            no_move_bg.store(params.flags.no_move, Ordering::Release);
+                            let reply = CreatePlaybackStreamReply {
+                                channel: 0,
+                                stream_index: 12,
+                                requested_bytes: 7680,
+                                buffer_attr: params.buffer_attr,
+                                sample_spec,
+                                channel_map,
+                                sink_index: reply_sink_index,
+                                sink_name: Some(sink_info.name.clone()),
+                                ..Default::default()
+                            };
+                            let _ = write_reply_message(&mut write_sock, seq, &reply, ver);
+                        }
+                        Command::CorkPlaybackStream(_) => {
+                            uncork_bg.store(true, Ordering::Release);
+                            let _ = write_command_message(&mut write_sock, seq, &Command::Reply, ver);
+                            let _ = write_command_message(
+                                &mut write_sock,
+                                u32::MAX,
+                                &Command::Request(Request { channel: 0, length: 7680 }),
+                                ver,
+                            );
+                        }
+                        Command::GetPlaybackLatency(_) => {
+                            let latency = PlaybackLatency {
+                                sink_usec: 0,
+                                source_usec: 0,
+                                playing: true,
+                                local_time: std::time::UNIX_EPOCH,
+                                remote_time: std::time::UNIX_EPOCH,
+                                write_offset: 0,
+                                read_offset: 0,
+                                underrun_for: 0,
+                                playing_for: 0,
+                            };
+                            let _ = write_reply_message(&mut write_sock, seq, &latency, ver);
+                        }
+                        Command::FlushPlaybackStream(_) => {
+                            flush_bg.store(true, Ordering::Release);
+                            let _ = write_command_message(&mut write_sock, seq, &Command::Reply, ver);
+                        }
+                        _ => {
+                            let _ = write_command_message(&mut write_sock, seq, &Command::Reply, ver);
+                        }
+                    }
+                }
+            });
+            (handle, saw_no_move, saw_uncork, saw_flush)
+        };
+
+        // 1. Mismatched attached sink index is rejected before uncorking.
+        let (bad_client, bad_server) = UnixStream::pair().unwrap();
+        let (bad_handle, bad_no_move, bad_uncork, _) = run_mock_pb_server(bad_server, 99);
+        let mismatch_err = match AudioPlaybackSink::start_with_opener(
+            AudioPlaybackConfig { startup_timeout: Duration::from_secs(2), ..Default::default() },
+            move |max_dur, signal| {
+                open_direct_pulseaudio_output_on_socket(bad_client, None, max_dur, signal, Duration::from_secs(2))
+            },
+        ) {
+            Ok(_) => panic!("expected sink mismatch rejection"),
+            Err(err) => err,
+        };
+        bad_handle.join().unwrap();
+        assert!(bad_no_move.load(Ordering::Acquire), "CreatePlaybackStream must set no_move=true");
+        assert!(!bad_uncork.load(Ordering::Acquire), "mismatched playback sink must never be uncorked");
+        assert!(matches!(mismatch_err, PlatformError::AudioUnavailable(_)), "{mismatch_err:?}");
+
+        // 2. Verified sink starts cleanly with `no_move=true` and sends `FlushPlaybackStream` on `clear()`.
+        let (ok_client, ok_server) = UnixStream::pair().unwrap();
+        let (ok_handle, ok_no_move, _, ok_flush) = run_mock_pb_server(ok_server, 5);
+        let mut sink = AudioPlaybackSink::start_with_opener(
+            AudioPlaybackConfig { startup_timeout: Duration::from_secs(2), ..Default::default() },
+            move |max_dur, signal| {
+                open_direct_pulseaudio_output_on_socket(ok_client, None, max_dur, signal, Duration::from_secs(2))
+            },
+        )
+        .expect("verified PulseAudio playback sink failed to start");
+        assert!(ok_no_move.load(Ordering::Acquire));
+        sink.clear();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ok_flush.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ok_flush.load(Ordering::Acquire), "sink.clear() must issue PulseAudio FlushPlaybackStream");
+        sink.stop();
+        ok_handle.join().unwrap();
     }
 }

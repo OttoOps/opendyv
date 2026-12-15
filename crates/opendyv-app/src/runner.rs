@@ -17,14 +17,15 @@ use opendyv_auth::{
     sanitize_diagnostic_text, validate_discovered_signaling_url,
 };
 use opendyv_platform::{
-    DesktopCommandExecutor, DisplayInfo, EncodedVideoFrame, ExecutorConfig, H264ScreenCapturer, InputBackendKind,
-    OverlayState, PlatformError, detect_display_server, detect_input_backend, list_displays_detailed, primary_display,
+    AudioCaptureStream, AudioPlaybackSink, DesktopCommandExecutor, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame,
+    ExecutorConfig, H264ScreenCapturer, InputBackendKind, OverlayState, PlatformError, detect_display_server,
+    detect_input_backend, list_displays_detailed, primary_display,
 };
 use opendyv_protocol::{
     ClientEvent, CommandBody, CommandExecutionResult, CommandKind, CommandTiming, CommandUpdate, CommandUpdateOp,
     MAX_EVENT_BYTES, ReasoningEffort, SafetyOutcome, ServerEvent, StartupTiming, TelemetryRecord, TelemetryReport,
 };
-use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession, TransceiverError};
+use opendyv_transceiver::{InboundAudioReceiver, PeerConfig, SessionConfig, SkydiveSession, TransceiverError};
 
 const MAX_PENDING_EVENTS: usize = 64;
 const MAX_PENDING_EVENT_BYTES: usize = 512 * 1024;
@@ -47,6 +48,7 @@ pub struct RunOptions {
     pub max_width: u32,
     pub dry_run: bool,
     pub no_video: bool,
+    pub no_audio: bool,
     pub send_telemetry_reports: bool,
     pub ice_servers: Option<Vec<String>>,
 }
@@ -227,6 +229,9 @@ trait SessionTransport {
     }
     fn closed_watcher(&self) -> watch::Receiver<bool>;
     fn push_video_frame(&self, frame: EncodedVideoFrame) -> impl Future<Output = Result<()>>;
+    fn push_audio_frame(&self, frame: EncodedAudioFrame) -> impl Future<Output = Result<()>>;
+    fn clear_audio(&self) -> impl Future<Output = Result<()>>;
+    fn audio_clear_epoch(&self) -> u64;
     fn send_text(&self, text: String) -> impl Future<Output = Result<()>>;
     fn send_event(&self, ev: &ClientEvent) -> impl Future<Output = Result<()>>;
     fn send_command_results(
@@ -253,6 +258,18 @@ impl SessionTransport for SkydiveSession {
 
     async fn push_video_frame(&self, frame: EncodedVideoFrame) -> Result<()> {
         SkydiveSession::push_video_frame(self, frame.annex_b, frame.duration).await.map_err(Into::into)
+    }
+
+    async fn push_audio_frame(&self, frame: EncodedAudioFrame) -> Result<()> {
+        SkydiveSession::push_audio_frame(self, frame.opus, frame.duration).await.map_err(Into::into)
+    }
+
+    async fn clear_audio(&self) -> Result<()> {
+        SkydiveSession::clear_audio(self).await.map_err(Into::into)
+    }
+
+    fn audio_clear_epoch(&self) -> u64 {
+        SkydiveSession::audio_clear_epoch(self)
     }
 
     async fn send_text(&self, text: String) -> Result<()> {
@@ -418,6 +435,537 @@ fn join_thread_on_drop(handle: JoinHandle<()>) {
         Err(_) => {
             let _ = handle.join();
         }
+    }
+}
+
+trait AudioCaptureControl: Send + Sync + 'static {
+    fn last_error(&self) -> Option<String>;
+    fn stop(&mut self);
+}
+
+impl AudioCaptureControl for AudioCaptureStream {
+    fn last_error(&self) -> Option<String> {
+        AudioCaptureStream::last_error(self)
+    }
+
+    fn stop(&mut self) {
+        AudioCaptureStream::stop(self);
+    }
+}
+
+struct AudioCaptureHandle {
+    stream: Option<Box<dyn AudioCaptureControl>>,
+}
+
+impl AudioCaptureHandle {
+    fn new<S: AudioCaptureControl>(stream: S) -> Self {
+        Self { stream: Some(Box::new(stream)) }
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.stream.as_ref().and_then(|s| s.last_error())
+    }
+
+    async fn stop_and_join(mut self) {
+        if let Some(mut stream) = self.stream.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                stream.stop();
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for AudioCaptureHandle {
+    fn drop(&mut self) {
+        if let Some(mut stream) = self.stream.take() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| stream.stop());
+                }
+                _ => stream.stop(),
+            }
+        }
+    }
+}
+
+trait AudioPlaybackControl: Send + 'static {
+    fn push_opus_for_epoch(
+        &self,
+        opus_packet: &[u8],
+        expected_clear_epoch: u64,
+    ) -> std::result::Result<usize, PlatformError>;
+    fn clear(&self);
+    fn is_running(&self) -> bool;
+    fn last_error(&self) -> Option<String>;
+    fn stop(&mut self);
+}
+
+impl AudioPlaybackControl for AudioPlaybackSink {
+    fn push_opus_for_epoch(
+        &self,
+        opus_packet: &[u8],
+        expected_clear_epoch: u64,
+    ) -> std::result::Result<usize, PlatformError> {
+        AudioPlaybackSink::push_opus_for_epoch(self, opus_packet, expected_clear_epoch)
+    }
+
+    fn clear(&self) {
+        AudioPlaybackSink::clear(self);
+    }
+
+    fn is_running(&self) -> bool {
+        AudioPlaybackSink::is_running(self)
+    }
+
+    fn last_error(&self) -> Option<String> {
+        AudioPlaybackSink::last_error(self)
+    }
+
+    fn stop(&mut self) {
+        AudioPlaybackSink::stop(self);
+    }
+}
+
+struct AudioPlaybackHandle {
+    stop_tx: watch::Sender<bool>,
+    local_clear_tx: watch::Sender<u64>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl AudioPlaybackHandle {
+    fn spawn<P: AudioPlaybackControl>(
+        mut sink: P,
+        mut inbound_audio: InboundAudioReceiver,
+        mut session_clear_rx: watch::Receiver<u64>,
+    ) -> Self {
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let initial_epoch = (*session_clear_rx.borrow_and_update()).max(inbound_audio.min_clear_epoch());
+        let (local_clear_tx, mut local_clear_rx) = watch::channel(initial_epoch);
+
+        let task = tokio::spawn(async move {
+            let mut last_applied_clear_epoch = inbound_audio.min_clear_epoch();
+            if initial_epoch > last_applied_clear_epoch {
+                sink.clear();
+                inbound_audio.advance_min_clear_epoch(initial_epoch);
+                last_applied_clear_epoch = initial_epoch;
+            }
+
+            let mut session_clear_open = true;
+            let mut local_clear_open = true;
+
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let pending_epoch = (*session_clear_rx.borrow_and_update()).max(*local_clear_rx.borrow_and_update());
+                if pending_epoch > last_applied_clear_epoch {
+                    sink.clear();
+                    inbound_audio.advance_min_clear_epoch(pending_epoch);
+                    last_applied_clear_epoch = pending_epoch;
+                }
+
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|&stopped| stopped) => {
+                        break;
+                    }
+                    changed = session_clear_rx.changed(), if session_clear_open => {
+                        match changed {
+                            Ok(()) => {
+                                let epoch = *session_clear_rx.borrow_and_update();
+                                if epoch > last_applied_clear_epoch {
+                                    sink.clear();
+                                    inbound_audio.advance_min_clear_epoch(epoch);
+                                    last_applied_clear_epoch = epoch;
+                                }
+                            }
+                            Err(_) => {
+                                session_clear_open = false;
+                            }
+                        }
+                    }
+                    changed = local_clear_rx.changed(), if local_clear_open => {
+                        match changed {
+                            Ok(()) => {
+                                let epoch = *local_clear_rx.borrow_and_update();
+                                if epoch > last_applied_clear_epoch {
+                                    sink.clear();
+                                    inbound_audio.advance_min_clear_epoch(epoch);
+                                    last_applied_clear_epoch = epoch;
+                                }
+                            }
+                            Err(_) => {
+                                local_clear_open = false;
+                            }
+                        }
+                    }
+                    maybe_pkt = inbound_audio.recv() => {
+                        let Some(pkt) = maybe_pkt else {
+                            break;
+                        };
+                        let latest_epoch =
+                            (*session_clear_rx.borrow_and_update()).max(*local_clear_rx.borrow_and_update());
+                        if latest_epoch > last_applied_clear_epoch {
+                            sink.clear();
+                            inbound_audio.advance_min_clear_epoch(latest_epoch);
+                            last_applied_clear_epoch = latest_epoch;
+                        }
+                        if pkt.clear_epoch < last_applied_clear_epoch {
+                            continue;
+                        }
+                        if let Err(err) = sink.push_opus_for_epoch(&pkt.opus, pkt.clear_epoch) {
+                            if !sink.is_running() {
+                                let detail = sink.last_error().unwrap_or_else(|| err.to_string());
+                                warn!(
+                                    "Audio playback output stopped after device error ({detail}); continuing without speaker playback"
+                                );
+                                break;
+                            }
+                            debug!("Dropped undecodable inbound Opus audio packet: {err}");
+                        }
+                        let post_epoch =
+                            (*session_clear_rx.borrow_and_update()).max(*local_clear_rx.borrow_and_update());
+                        if post_epoch > last_applied_clear_epoch {
+                            sink.clear();
+                            inbound_audio.advance_min_clear_epoch(post_epoch);
+                            last_applied_clear_epoch = post_epoch;
+                        }
+                    }
+                }
+            }
+
+            // Drop the inbound receiver before stopping the native output stream so the WebRTC
+            // track task switches to drain-only immediately while playback unwinds.
+            drop(inbound_audio);
+            let _ = tokio::task::spawn_blocking(move || {
+                sink.stop();
+            })
+            .await;
+        });
+
+        Self { stop_tx, local_clear_tx, task: Some(task) }
+    }
+
+    fn notify_clear(&self, epoch: u64) {
+        self.local_clear_tx.send_if_modified(|current| {
+            if epoch > *current {
+                *current = epoch;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn signal_stop(&self) {
+        self.stop_tx.send_replace(true);
+    }
+
+    async fn stop_and_join(mut self) {
+        self.signal_stop();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for AudioPlaybackHandle {
+    fn drop(&mut self) {
+        self.signal_stop();
+    }
+}
+
+type PendingCaptureOutput = Option<
+    std::result::Result<
+        (AudioCaptureHandle, mpsc::Receiver<EncodedAudioFrame>, opendyv_platform::AudioStreamFormat),
+        PlatformError,
+    >,
+>;
+type PendingCaptureTask = tokio::task::JoinHandle<PendingCaptureOutput>;
+type PendingPlaybackOutput =
+    Option<std::result::Result<(AudioPlaybackHandle, opendyv_platform::AudioStreamFormat), PlatformError>>;
+type PendingPlaybackTask = tokio::task::JoinHandle<PendingPlaybackOutput>;
+
+struct SessionAudio {
+    capture: Option<AudioCaptureHandle>,
+    capture_rx: mpsc::Receiver<EncodedAudioFrame>,
+    capture_open: bool,
+    playback: Option<AudioPlaybackHandle>,
+    pending_capture: Option<PendingCaptureTask>,
+    pending_playback: Option<PendingPlaybackTask>,
+    startup_aborted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SessionAudio {
+    fn disabled() -> Self {
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        Self {
+            capture: None,
+            capture_rx: rx,
+            capture_open: false,
+            playback: None,
+            pending_capture: None,
+            pending_playback: None,
+            startup_aborted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_ready(
+        capture: Option<AudioCaptureHandle>,
+        capture_rx: mpsc::Receiver<EncodedAudioFrame>,
+        playback: Option<AudioPlaybackHandle>,
+    ) -> Self {
+        Self {
+            capture_open: capture.is_some(),
+            capture,
+            capture_rx,
+            playback,
+            pending_capture: None,
+            pending_playback: None,
+            startup_aborted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn playback(&self) -> Option<&AudioPlaybackHandle> {
+        self.playback.as_ref()
+    }
+
+    fn notify_clear(&self, epoch: u64) {
+        if let Some(playback) = self.playback.as_ref() {
+            playback.notify_clear(epoch);
+        }
+    }
+
+    fn has_activity(&self) -> bool {
+        !self.startup_aborted.load(std::sync::atomic::Ordering::Acquire)
+            && (self.pending_capture.is_some() || self.capture_open || self.pending_playback.is_some())
+    }
+
+    /// Drives pending audio device startup and yields outbound encoded microphone frames as soon
+    /// as capture is ready. Cancel-safe for use inside `tokio::select!`.
+    async fn next_activity(&mut self) -> Option<EncodedAudioFrame> {
+        loop {
+            let poll_pending_cap = self.pending_capture.is_some();
+            let poll_cap_rx = !poll_pending_cap && self.capture_open;
+            let poll_pending_play = self.pending_playback.is_some();
+            if !poll_pending_cap && !poll_cap_rx && !poll_pending_play {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                res = async { self.pending_playback.as_mut().expect("guarded").await }, if poll_pending_play => {
+                    self.pending_playback = None;
+                    match res {
+                        Ok(Some(Ok((handle, fmt)))) => {
+                            info!(
+                                sample_rate = fmt.sample_rate,
+                                channels = fmt.channels,
+                                device = ?fmt.device_name,
+                                "Started audio playback output"
+                            );
+                            self.playback = Some(handle);
+                        }
+                        Ok(Some(Err(PlatformError::AudioUnavailable(reason)))) => {
+                            warn!("Audio playback output unavailable ({reason}); continuing without speaker playback");
+                        }
+                        Ok(Some(Err(err))) => {
+                            warn!("Audio playback output failed to start ({err}); continuing without speaker playback");
+                        }
+                        Ok(None) | Err(_) => {
+                            warn!("Audio playback output startup interrupted; continuing without speaker playback");
+                        }
+                    }
+                }
+                res = async { self.pending_capture.as_mut().expect("guarded").await }, if poll_pending_cap => {
+                    self.pending_capture = None;
+                    match res {
+                        Ok(Some(Ok((cap, rx, fmt)))) => {
+                            info!(
+                                sample_rate = fmt.sample_rate,
+                                channels = fmt.channels,
+                                device = ?fmt.device_name,
+                                "Started microphone audio capture"
+                            );
+                            self.capture = Some(cap);
+                            self.capture_rx = rx;
+                            self.capture_open = true;
+                        }
+                        Ok(Some(Err(PlatformError::AudioUnavailable(reason)))) => {
+                            warn!("Microphone audio capture unavailable ({reason}); continuing without microphone input");
+                            self.capture_open = false;
+                        }
+                        Ok(Some(Err(err))) => {
+                            warn!("Microphone audio capture failed to start ({err}); continuing without microphone input");
+                            self.capture_open = false;
+                        }
+                        Ok(None) | Err(_) => {
+                            warn!("Microphone audio capture startup interrupted; continuing without microphone input");
+                            self.capture_open = false;
+                        }
+                    }
+                }
+                maybe_frame = self.capture_rx.recv(), if poll_cap_rx => {
+                    match maybe_frame {
+                        Some(frame) => return Some(frame),
+                        None => {
+                            self.capture_open = false;
+                            if let Some(err) = self.capture.as_ref().and_then(AudioCaptureHandle::last_error) {
+                                warn!(
+                                    "Microphone audio capture stopped after device error ({err}); continuing without microphone input"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn signal_stop(&mut self) {
+        self.startup_aborted.store(true, std::sync::atomic::Ordering::Release);
+        self.capture_open = false;
+        self.capture_rx.close();
+        if let Some(ref playback) = self.playback {
+            playback.signal_stop();
+        }
+    }
+
+    async fn stop_and_join(mut self) {
+        self.signal_stop();
+        let active_capture = self.capture.take();
+        let active_playback = self.playback.take();
+        let pending_capture = self.pending_capture.take();
+        let pending_playback = self.pending_playback.take();
+
+        // Unwind capture and playback concurrently so an active microphone stops immediately
+        // even if speaker startup is still pending, and every pending opener is joined and
+        // stopped deterministically before teardown completes.
+        let stop_capture = async move {
+            if let Some(cap) = active_capture {
+                cap.stop_and_join().await;
+            }
+            if let Some(task) = pending_capture
+                && let Ok(Some(Ok((cap, mut rx, _)))) = task.await
+            {
+                rx.close();
+                cap.stop_and_join().await;
+            }
+        };
+        let stop_playback = async move {
+            if let Some(play) = active_playback {
+                play.stop_and_join().await;
+            }
+            if let Some(task) = pending_playback
+                && let Ok(Some(Ok((play, _)))) = task.await
+            {
+                play.stop_and_join().await;
+            }
+        };
+        tokio::join!(stop_capture, stop_playback);
+    }
+}
+
+impl Drop for SessionAudio {
+    fn drop(&mut self) {
+        self.signal_stop();
+    }
+}
+
+fn start_session_audio_with<C, P, Fc, Fp>(
+    enable_capture: bool,
+    enable_playback: bool,
+    inbound_audio: Option<InboundAudioReceiver>,
+    clear_watcher: watch::Receiver<u64>,
+    open_capture: Fc,
+    open_playback: Fp,
+) -> SessionAudio
+where
+    C: AudioCaptureControl,
+    P: AudioPlaybackControl,
+    Fc: FnOnce(
+            Arc<std::sync::atomic::AtomicBool>,
+        ) -> std::result::Result<
+            (C, mpsc::Receiver<EncodedAudioFrame>, opendyv_platform::AudioStreamFormat),
+            PlatformError,
+        > + Send
+        + 'static,
+    Fp: FnOnce(
+            Arc<std::sync::atomic::AtomicBool>,
+        ) -> std::result::Result<(P, opendyv_platform::AudioStreamFormat), PlatformError>
+        + Send
+        + 'static,
+{
+    if !enable_capture && !enable_playback {
+        drop(inbound_audio);
+        return SessionAudio::disabled();
+    }
+
+    let startup_aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let pending_capture = if enable_capture {
+        let capture_aborted = Arc::clone(&startup_aborted);
+        Some(tokio::task::spawn_blocking(move || match open_capture(Arc::clone(&capture_aborted)) {
+            Ok((mut stream, rx, fmt)) => {
+                if capture_aborted.load(std::sync::atomic::Ordering::Acquire) {
+                    stream.stop();
+                    return None;
+                }
+                Some(Ok((AudioCaptureHandle::new(stream), rx, fmt)))
+            }
+            Err(err) => Some(Err(err)),
+        }))
+    } else {
+        None
+    };
+
+    let pending_playback = if enable_playback {
+        inbound_audio.map(|inbound_rx| {
+            let playback_aborted = Arc::clone(&startup_aborted);
+            tokio::spawn(async move {
+                let open_aborted = Arc::clone(&playback_aborted);
+                let opened = tokio::task::spawn_blocking(move || match open_playback(Arc::clone(&open_aborted)) {
+                    Ok((mut sink, fmt)) => {
+                        if open_aborted.load(std::sync::atomic::Ordering::Acquire) {
+                            sink.stop();
+                            return None;
+                        }
+                        Some(Ok((sink, fmt)))
+                    }
+                    Err(err) => Some(Err(err)),
+                })
+                .await;
+
+                match opened {
+                    Ok(Some(Ok((mut sink, fmt)))) => {
+                        if playback_aborted.load(std::sync::atomic::Ordering::Acquire) {
+                            let _ = tokio::task::spawn_blocking(move || sink.stop()).await;
+                            return None;
+                        }
+                        Some(Ok((AudioPlaybackHandle::spawn(sink, inbound_rx, clear_watcher), fmt)))
+                    }
+                    Ok(Some(Err(err))) => Some(Err(err)),
+                    Ok(None) | Err(_) => None,
+                }
+            })
+        })
+    } else {
+        drop(inbound_audio);
+        None
+    };
+
+    let (tx, rx) = mpsc::channel(1);
+    drop(tx);
+    SessionAudio {
+        capture: None,
+        capture_rx: rx,
+        capture_open: false,
+        playback: None,
+        pending_capture,
+        pending_playback,
+        startup_aborted,
     }
 }
 
@@ -1888,6 +2436,7 @@ const MAX_DRAIN_EVENTS: usize = MAX_PENDING_EVENTS * 8;
 async fn drain_ready_transport_events<S: SessionTransport>(
     session: &mut S,
     config: &EventLoopConfig,
+    audio_playback: Option<&AudioPlaybackHandle>,
     batch_seq_tracker: &mut BatchSeqTracker,
     stream_tracker: &mut CommandStreamTracker,
     pending_events: &mut PendingEvents,
@@ -1960,6 +2509,12 @@ async fn drain_ready_transport_events<S: SessionTransport>(
                         }
                     }
                 }
+            }
+            Some(ServerEvent::AudioClear {}) => {
+                if let Some(playback) = audio_playback {
+                    playback.notify_clear(session.audio_clear_epoch());
+                }
+                debug!("Cleared audio playback buffer on server audio_clear");
             }
             Some(other) => {
                 pending_events.push_event(other);
@@ -2038,7 +2593,12 @@ fn format_server_error(code: Option<&str>, message: Option<&str>, redactor: &Tok
     anyhow!("Skydive server error ({safe_code}): {safe_msg}")
 }
 
-async fn handle_stdin_line<S: SessionTransport>(session: &S, overlay: &OverlayState, line: StdinLine) -> bool {
+async fn handle_stdin_line<S: SessionTransport>(
+    session: &S,
+    overlay: &OverlayState,
+    audio_playback: Option<&AudioPlaybackHandle>,
+    line: StdinLine,
+) -> bool {
     let trimmed = line.text.trim();
     if trimmed.is_empty() {
         return false;
@@ -2049,6 +2609,15 @@ async fn handle_stdin_line<S: SessionTransport>(session: &S, overlay: &OverlaySt
     if trimmed == "/clear" {
         overlay.clear();
         let _ = session.send_event(&ClientEvent::AnnotationsClear {}).await;
+        return false;
+    }
+    if trimmed == "/audio-clear" {
+        if let Err(err) = session.clear_audio().await {
+            warn!("Failed to send audio_clear: {err}");
+        }
+        if let Some(playback) = audio_playback {
+            playback.notify_clear(session.audio_clear_epoch());
+        }
         return false;
     }
     if let Err(err) = session.send_text(trimmed.to_string()).await {
@@ -2134,6 +2703,135 @@ fn confirm_cancelled_in_tracker(
     stream_tracker.is_cancelled(command_id) || approved_confirm_ids.iter().any(|cid| stream_tracker.is_cancelled(cid))
 }
 
+enum MediaItem {
+    Video(Option<EncodedVideoFrame>),
+    Audio(Option<EncodedAudioFrame>),
+}
+
+/// Polls outbound video and microphone audio fairly (round-robin alternation) so a continuously
+/// ready screen-capture stream cannot starve audio startup installation or microphone frames,
+/// while letting the outer `biased;` `select!` keep shutdown, disconnect, stdin, and server
+/// events prioritized above media. Cancel-safe for use inside `tokio::select!`.
+async fn next_media_item(
+    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+    video_open: bool,
+    audio: &mut SessionAudio,
+    prefer_audio: &mut bool,
+) -> MediaItem {
+    let audio_active = audio.has_activity();
+    match (video_open, audio_active) {
+        (true, true) => {
+            if *prefer_audio {
+                tokio::select! {
+                    biased;
+                    maybe_audio = audio.next_activity() => {
+                        *prefer_audio = false;
+                        MediaItem::Audio(maybe_audio)
+                    }
+                    maybe_frame = frame_rx.recv() => {
+                        *prefer_audio = true;
+                        MediaItem::Video(maybe_frame)
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    maybe_frame = frame_rx.recv() => {
+                        *prefer_audio = true;
+                        MediaItem::Video(maybe_frame)
+                    }
+                    maybe_audio = audio.next_activity() => {
+                        *prefer_audio = false;
+                        MediaItem::Audio(maybe_audio)
+                    }
+                }
+            }
+        }
+        (true, false) => MediaItem::Video(frame_rx.recv().await),
+        (false, true) => MediaItem::Audio(audio.next_activity().await),
+        (false, false) => std::future::pending().await,
+    }
+}
+
+enum AudioPushOutcome {
+    Continue,
+    Exit,
+}
+
+/// Sends one encoded Opus frame onto the WebRTC audio track while remaining responsive to
+/// Ctrl-C shutdown, transport disconnect, and stdin (`/quit`, `/exit`, `/audio-clear`).
+/// When `cancel_on_stdin_input` is true (during interactive confirmation), any other stdin line
+/// is deferred into `deferred_stdin` and immediately cancels a stalled audio write so the
+/// confirmation reply is processed without waiting on WebRTC backpressure.
+#[allow(clippy::too_many_arguments)]
+async fn push_audio_frame_cancellable<S, F>(
+    session: &S,
+    frame: EncodedAudioFrame,
+    audio: &SessionAudio,
+    transport_closed: &mut watch::Receiver<bool>,
+    stdin_rx: &mut mpsc::Receiver<StdinLine>,
+    stdin_open: &mut bool,
+    deferred_stdin: &mut VecDeque<StdinLine>,
+    cancel_on_stdin_input: bool,
+    mut shutdown: Pin<&mut F>,
+) -> AudioPushOutcome
+where
+    S: SessionTransport,
+    F: Future<Output = ()>,
+{
+    let push_fut = session.push_audio_frame(frame);
+    tokio::pin!(push_fut);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                info!("Shutting down Skydive session while audio frame write is pending");
+                return AudioPushOutcome::Exit;
+            }
+            _ = wait_for_closed(transport_closed) => {
+                println!("Session transport closed.");
+                return AudioPushOutcome::Exit;
+            }
+            maybe_line = stdin_rx.recv(), if *stdin_open => {
+                match maybe_line {
+                    Some(line) if line.text.trim() == "/quit" || line.text.trim() == "/exit" => {
+                        info!("Exiting Skydive session on {} while audio frame write is pending", line.text.trim());
+                        return AudioPushOutcome::Exit;
+                    }
+                    Some(line) if line.text.trim() == "/audio-clear" => {
+                        if let Err(err) = session.clear_audio().await {
+                            warn!("Failed to send audio_clear while audio frame write is pending: {err}");
+                        }
+                        audio.notify_clear(session.audio_clear_epoch());
+                    }
+                    Some(line) => {
+                        if deferred_stdin.len() < MAX_PENDING_STDIN {
+                            deferred_stdin.push_back(line);
+                        } else {
+                            warn!("Dropping deferred stdin line while audio frame write is pending");
+                        }
+                        if cancel_on_stdin_input {
+                            return AudioPushOutcome::Continue;
+                        }
+                    }
+                    None => {
+                        *stdin_open = false;
+                        if cancel_on_stdin_input {
+                            return AudioPushOutcome::Continue;
+                        }
+                    }
+                }
+            }
+            res = &mut push_fut => {
+                if let Err(err) = res {
+                    warn!("Failed to push Opus audio frame: {err}");
+                }
+                return AudioPushOutcome::Continue;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_confirmation<S, F>(
     session: &mut S,
@@ -2143,6 +2841,7 @@ async fn wait_for_confirmation<S, F>(
     remaining_in_batch: &[ReadyUpdate],
     next_confirm_seq: &mut u64,
     config: &EventLoopConfig,
+    audio: &mut SessionAudio,
     transport_closed: &mut watch::Receiver<bool>,
     batch_seq_tracker: &mut BatchSeqTracker,
     stream_tracker: &mut CommandStreamTracker,
@@ -2160,7 +2859,16 @@ where
     // Drain any transport events that arrived during pre-prompt input release or right
     // before entering --dry-run approval so safety denials, terminal controls, and stream
     // cancellations (for this confirm or an earlier approved confirm) take effect first.
-    match drain_ready_transport_events(session, config, batch_seq_tracker, stream_tracker, pending_events).await {
+    match drain_ready_transport_events(
+        session,
+        config,
+        audio.playback(),
+        batch_seq_tracker,
+        stream_tracker,
+        pending_events,
+    )
+    .await
+    {
         DrainOutcome::Exit { terminal_batch, fatal_error } => {
             return ConfirmDecision::ExitSession { terminal_batch, fatal_error };
         }
@@ -2213,6 +2921,13 @@ where
                     info!("Exiting Skydive session on queued {trimmed} before confirmation prompt");
                     return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
                 }
+                if trimmed == "/audio-clear" {
+                    if let Err(err) = session.clear_audio().await {
+                        warn!("Failed to send audio_clear before confirmation prompt: {err}");
+                    }
+                    audio.notify_clear(session.audio_clear_epoch());
+                    continue;
+                }
                 debug!("Discarded buffered stdin line collected before confirmation prompt");
             }
             Err(mpsc::error::TryRecvError::Empty) => break,
@@ -2236,7 +2951,77 @@ where
         let _ = observer.send(challenge.clone());
     }
 
+    let mut prefer_audio = false;
+    let mut deferred_confirm_stdin: VecDeque<StdinLine> = VecDeque::new();
     loop {
+        if let Some(line) = deferred_confirm_stdin.pop_front() {
+            let trimmed = line.text.trim();
+            if trimmed == "/quit" || trimmed == "/exit" {
+                info!("Exiting Skydive session on {trimmed} during confirmation prompt");
+                return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
+            }
+            if trimmed == "/audio-clear" {
+                if let Err(err) = session.clear_audio().await {
+                    warn!("Failed to send audio_clear during confirmation prompt: {err}");
+                }
+                audio.notify_clear(session.audio_clear_epoch());
+                continue;
+            }
+            if line.received_at < prompted_at {
+                debug!(confirm_seq, "Ignored stale stdin line captured before confirmation prompt");
+                continue;
+            }
+            match parse_confirm_answer(trimmed, &challenge) {
+                Some(true) => {
+                    match drain_ready_transport_events(
+                        session,
+                        config,
+                        audio.playback(),
+                        batch_seq_tracker,
+                        stream_tracker,
+                        pending_events,
+                    )
+                    .await
+                    {
+                        DrainOutcome::Exit { terminal_batch, fatal_error } => {
+                            return ConfirmDecision::ExitSession { terminal_batch, fatal_error };
+                        }
+                        DrainOutcome::Continue { safety_blocked: true } => {
+                            info!(confirm_seq, "Safety outcome cancelled confirmation before approval");
+                            return ConfirmDecision::Cancelled { safety_blocked: true };
+                        }
+                        DrainOutcome::Continue { safety_blocked: false } => {
+                            if pending_events.has_safety_denial() {
+                                info!(confirm_seq, "Queued safety denial cancelled confirmation before approval");
+                                return ConfirmDecision::Cancelled { safety_blocked: true };
+                            }
+                            if pending_events.has_terminal_session_event() {
+                                return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
+                            }
+                            if (!command_id.is_empty() && stream_tracker.is_cancelled(command_id))
+                                || pending_events.has_control_cancelling_confirm(stream_tracker)
+                            {
+                                info!(confirm_seq, "Server cancellation arrived before approval committed");
+                                return ConfirmDecision::Cancelled { safety_blocked: false };
+                            }
+                            return ConfirmDecision::Approved;
+                        }
+                    }
+                }
+                Some(false) => {
+                    return ConfirmDecision::Denied { reason: "confirmation denied by user" };
+                }
+                None => {
+                    print!("Reply 'y {challenge}' (approve), 'n' (deny), or '/quit' to exit: ");
+                    let _ = std::io::stdout().flush();
+                }
+            }
+            continue;
+        }
+        if !*stdin_open {
+            warn!(confirm_seq, "Denying confirmation request: stdin closed");
+            return ConfirmDecision::Denied { reason: "confirmation denied: stdin closed" };
+        }
         tokio::select! {
             biased;
             _ = &mut shutdown => {
@@ -2255,6 +3040,13 @@ where
                             info!("Exiting Skydive session on {trimmed} during confirmation prompt");
                             return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
                         }
+                        if trimmed == "/audio-clear" {
+                            if let Err(err) = session.clear_audio().await {
+                                warn!("Failed to send audio_clear during confirmation prompt: {err}");
+                            }
+                            audio.notify_clear(session.audio_clear_epoch());
+                            continue;
+                        }
                         if line.received_at < prompted_at {
                             debug!(confirm_seq, "Ignored stale stdin line captured before confirmation prompt");
                             continue;
@@ -2267,6 +3059,7 @@ where
                                 match drain_ready_transport_events(
                                     session,
                                     config,
+                                    audio.playback(),
                                     batch_seq_tracker,
                                     stream_tracker,
                                     pending_events,
@@ -2372,6 +3165,7 @@ where
                             }
                             IngestedBatch::Ready { batch, .. } => {
                                 if batch.first_terminal_index(stream_tracker).is_some() {
+                                    audio.signal_stop();
                                     info!("Exiting Skydive session on Stop/Hangup during confirmation prompt");
                                     return ConfirmDecision::ExitSession {
                                         terminal_batch: Some(batch),
@@ -2394,21 +3188,45 @@ where
                             }
                         }
                     }
+                    Some(ServerEvent::AudioClear {}) => {
+                        audio.notify_clear(session.audio_clear_epoch());
+                        debug!("Cleared audio playback buffer on server audio_clear during confirmation");
+                    }
                     Some(other_ev) => {
                         pending_events.push_event(other_ev);
                     }
                 }
             }
-            maybe_frame = frame_rx.recv(), if *video_open => {
-                match maybe_frame {
-                    Some(frame) => {
+            media = next_media_item(frame_rx, *video_open, audio, &mut prefer_audio), if *video_open || audio.has_activity() => {
+                match media {
+                    MediaItem::Video(Some(frame)) => {
                         if let Err(err) = session.push_video_frame(frame).await {
                             warn!("Failed to push H.264 frame: {err}");
                         }
                     }
-                    None => {
+                    MediaItem::Video(None) => {
                         *video_open = false;
                     }
+                    MediaItem::Audio(Some(frame)) => {
+                        if matches!(
+                            push_audio_frame_cancellable(
+                                session,
+                                frame,
+                                audio,
+                                transport_closed,
+                                stdin_rx,
+                                stdin_open,
+                                &mut deferred_confirm_stdin,
+                                true,
+                                shutdown.as_mut(),
+                            )
+                            .await,
+                            AudioPushOutcome::Exit
+                        ) {
+                            return ConfirmDecision::ExitSession { terminal_batch: None, fatal_error: None };
+                        }
+                    }
+                    MediaItem::Audio(None) => {}
                 }
             }
         }
@@ -2473,10 +3291,12 @@ fn drain_teardown_diagnostics<S: SessionTransport>(
     fatal_err
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn teardown_session<S, E>(
     session: &mut S,
     executor: &E,
     capture: Option<CaptureHandle>,
+    mut audio: SessionAudio,
     stdin_rx: &mut mpsc::Receiver<StdinLine>,
     stdin_handle: Option<StdinHandle>,
     redactor: &TokenRedactor,
@@ -2486,11 +3306,19 @@ where
     S: SessionTransport,
     E: CommandRunner,
 {
-    // Signal background threads immediately so capture portal prompts and idle stdin begin
-    // unwinding in parallel with input release and WebRTC peer closure.
+    // Signal background threads and audio tasks immediately so capture portal prompts, active
+    // audio streams, pending audio opens, and idle stdin begin unwinding in parallel with input
+    // release and peer close.
     if let Some(ref capture) = capture {
         capture.signal_stop();
     }
+    audio.signal_stop();
+    // Unwind active and ready-but-uninstalled audio streams immediately in parallel with input
+    // release, peer close, and screen capture teardown so a ready microphone never stays open
+    // while `executor.shutdown()` or `session.close()` is pending.
+    let audio_teardown = tokio::spawn(async move {
+        audio.stop_and_join().await;
+    });
     if let Err(err) = executor.shutdown().await {
         warn!("Failed to release held inputs during session teardown: {err}");
     }
@@ -2500,6 +3328,7 @@ where
     if let Some(capture) = capture {
         capture.stop_and_join().await;
     }
+    let _ = audio_teardown.await;
     stdin_rx.close();
     if let Some(stdin_handle) = stdin_handle {
         stdin_handle.stop_and_join().await;
@@ -2520,12 +3349,46 @@ async fn emit_startup_timing<S: SessionTransport>(session: &S, config: &mut Even
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_event_loop_with_config<S, E, F>(
     session: &mut S,
     executor: &E,
     overlay: &OverlayState,
     capture: Option<CaptureHandle>,
+    stdin_handle: Option<StdinHandle>,
+    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+    stdin_rx: &mut mpsc::Receiver<StdinLine>,
+    config: EventLoopConfig,
+    shutdown: F,
+) -> Result<()>
+where
+    S: SessionTransport,
+    E: CommandRunner,
+    F: Future<Output = ()>,
+{
+    run_event_loop_with_audio(
+        session,
+        executor,
+        overlay,
+        capture,
+        SessionAudio::disabled(),
+        stdin_handle,
+        frame_rx,
+        stdin_rx,
+        config,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_event_loop_with_audio<S, E, F>(
+    session: &mut S,
+    executor: &E,
+    overlay: &OverlayState,
+    capture: Option<CaptureHandle>,
+    mut audio: SessionAudio,
     stdin_handle: Option<StdinHandle>,
     frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
     stdin_rx: &mut mpsc::Receiver<StdinLine>,
@@ -2547,6 +3410,7 @@ where
     let mut next_command_seq: u64 = 0;
     let mut stdin_open = true;
     let mut video_open = true;
+    let mut prefer_audio = false;
     let mut exit_result: Result<()> = Ok(());
 
     emit_startup_timing(session, &mut config).await;
@@ -2557,7 +3421,7 @@ where
             break;
         }
         if let Some(line) = pending_stdin.pop_front() {
-            if handle_stdin_line(session, overlay, line).await {
+            if handle_stdin_line(session, overlay, audio.playback(), line).await {
                 break;
             }
             continue;
@@ -2579,7 +3443,7 @@ where
                 maybe_line = stdin_rx.recv(), if stdin_open => {
                     match maybe_line {
                         Some(line) => {
-                            if handle_stdin_line(session, overlay, line).await {
+                            if handle_stdin_line(session, overlay, audio.playback(), line).await {
                                 break;
                             }
                         }
@@ -2617,16 +3481,36 @@ where
                         other => QueuedEvent::Other(other),
                     }
                 }
-                maybe_frame = frame_rx.recv(), if video_open => {
-                    match maybe_frame {
-                        Some(frame) => {
+                media = next_media_item(frame_rx, video_open, &mut audio, &mut prefer_audio), if video_open || audio.has_activity() => {
+                    match media {
+                        MediaItem::Video(Some(frame)) => {
                             if let Err(err) = session.push_video_frame(frame).await {
                                 warn!("Failed to push H.264 frame: {err}");
                             }
                         }
-                        None => {
+                        MediaItem::Video(None) => {
                             video_open = false;
                         }
+                        MediaItem::Audio(Some(frame)) => {
+                            if matches!(
+                                push_audio_frame_cancellable(
+                                    session,
+                                    frame,
+                                    &audio,
+                                    &mut transport_closed,
+                                    stdin_rx,
+                                    &mut stdin_open,
+                                    &mut pending_stdin,
+                                    false,
+                                    shutdown.as_mut(),
+                                )
+                                .await,
+                                AudioPushOutcome::Exit
+                            ) {
+                                break;
+                            }
+                        }
+                        MediaItem::Audio(None) => {}
                     }
                     continue;
                 }
@@ -2659,6 +3543,7 @@ where
                     match drain_ready_transport_events(
                         session,
                         &config,
+                        audio.playback(),
                         &mut batch_seq_tracker,
                         &mut stream_tracker,
                         &mut pending_events,
@@ -2719,6 +3604,7 @@ where
                         match drain_ready_transport_events(
                             session,
                             &config,
+                            audio.playback(),
                             &mut batch_seq_tracker,
                             &mut stream_tracker,
                             &mut pending_events,
@@ -2749,6 +3635,7 @@ where
                             match drain_ready_transport_events(
                                 session,
                                 &config,
+                                audio.playback(),
                                 &mut batch_seq_tracker,
                                 &mut stream_tracker,
                                 &mut pending_events,
@@ -2842,6 +3729,11 @@ where
                     let start_at = Instant::now();
                     let mut cancelled_active = false;
                     let mut owned_input_cancelled = false;
+                    if is_terminal {
+                        // Halt microphone capture and playback immediately upon accepting a
+                        // terminal Stop/Hangup before awaiting input cleanup or acknowledgement.
+                        audio.signal_stop();
+                    }
                     let res = if cmd.kind == CommandKind::Confirm {
                         // Release any held keys/buttons before prompting so held modifiers cannot
                         // interfere with entering the confirmation challenge or alter guarded input.
@@ -2854,6 +3746,7 @@ where
                             match drain_ready_transport_events(
                                 session,
                                 &config,
+                                audio.playback(),
                                 &mut batch_seq_tracker,
                                 &mut stream_tracker,
                                 &mut pending_events,
@@ -2889,6 +3782,7 @@ where
                                 remaining,
                                 &mut next_confirm_seq,
                                 &config,
+                                &mut audio,
                                 &mut transport_closed,
                                 &mut batch_seq_tracker,
                                 &mut stream_tracker,
@@ -2922,6 +3816,7 @@ where
                                     match drain_ready_transport_events(
                                         session,
                                         &config,
+                                        audio.playback(),
                                         &mut batch_seq_tracker,
                                         &mut stream_tracker,
                                         &mut pending_events,
@@ -2966,6 +3861,7 @@ where
                                     match drain_ready_transport_events(
                                         session,
                                         &config,
+                                        audio.playback(),
                                         &mut batch_seq_tracker,
                                         &mut stream_tracker,
                                         &mut pending_events,
@@ -3061,6 +3957,12 @@ where
                                                 should_exit = true;
                                                 skip_send_results = true;
                                                 break None;
+                                            }
+                                            Some(line) if line.text.trim() == "/audio-clear" => {
+                                                if let Err(err) = session.clear_audio().await {
+                                                    warn!("Failed to send audio_clear during command execution: {err}");
+                                                }
+                                                audio.notify_clear(session.audio_clear_epoch());
                                             }
                                             Some(line) => {
                                                 if pending_stdin.len() < MAX_PENDING_STDIN {
@@ -3177,6 +4079,7 @@ where
                                                     }
                                                     IngestedBatch::Ready { batch: in_batch, cancelled_ids } => {
                                                         if in_batch.first_terminal_index(&stream_tracker).is_some() {
+                                                            audio.signal_stop();
                                                             info!("Exiting Skydive session on Stop/Hangup batch during active command");
                                                             cancel_tx.send_replace(true);
                                                             settle_future = true;
@@ -3218,9 +4121,38 @@ where
                                                     }
                                                 }
                                             }
+                                            Some(ServerEvent::AudioClear {}) => {
+                                                audio.notify_clear(session.audio_clear_epoch());
+                                                debug!("Cleared audio playback buffer on server audio_clear during command execution");
+                                            }
                                             Some(other_ev) => {
                                                 pending_events.push_event(other_ev);
                                             }
+                                        }
+                                    }
+                                    maybe_audio = audio.next_activity(), if audio.has_activity() => {
+                                        if let Some(frame) = maybe_audio
+                                            && matches!(
+                                                push_audio_frame_cancellable(
+                                                    session,
+                                                    frame,
+                                                    &audio,
+                                                    &mut transport_closed,
+                                                    stdin_rx,
+                                                    &mut stdin_open,
+                                                    &mut pending_stdin,
+                                                    false,
+                                                    shutdown.as_mut(),
+                                                )
+                                                .await,
+                                                AudioPushOutcome::Exit
+                                            )
+                                        {
+                                            cancel_tx.send_replace(true);
+                                            settle_future = true;
+                                            should_exit = true;
+                                            skip_send_results = true;
+                                            break None;
                                         }
                                     }
                                 }
@@ -3243,6 +4175,7 @@ where
                                 match drain_ready_transport_events(
                                     session,
                                     &config,
+                                    audio.playback(),
                                     &mut batch_seq_tracker,
                                     &mut stream_tracker,
                                     &mut pending_events,
@@ -3365,6 +4298,7 @@ where
                     match drain_ready_transport_events(
                         session,
                         &config,
+                        audio.playback(),
                         &mut batch_seq_tracker,
                         &mut stream_tracker,
                         &mut pending_events,
@@ -3404,6 +4338,10 @@ where
                 exit_result = Err(err);
                 break;
             }
+            QueuedEvent::Other(ServerEvent::AudioClear {}) => {
+                audio.notify_clear(session.audio_clear_epoch());
+                debug!("Cleared audio playback buffer on server audio_clear");
+            }
             QueuedEvent::Other(ServerEvent::SessionClosed { reason, message }) => {
                 println!("[closed {:?}] {:?}", reason, config.redactor.redact_opt(message.as_deref()));
                 break;
@@ -3418,6 +4356,7 @@ where
         session,
         executor,
         capture,
+        audio,
         stdin_rx,
         stdin_handle,
         &config.redactor,
@@ -3432,6 +4371,7 @@ where
     exit_result
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_managed_session<S, E, F>(
     session: &mut S,
@@ -3439,6 +4379,41 @@ async fn run_managed_session<S, E, F>(
     overlay: &OverlayState,
     initial_prompt: Option<String>,
     capture: Option<CaptureHandle>,
+    stdin_handle: Option<StdinHandle>,
+    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+    stdin_rx: &mut mpsc::Receiver<StdinLine>,
+    config: EventLoopConfig,
+    shutdown: F,
+) -> Result<()>
+where
+    S: SessionTransport,
+    E: CommandRunner,
+    F: Future<Output = ()>,
+{
+    run_managed_session_with_audio(
+        session,
+        executor,
+        overlay,
+        initial_prompt,
+        capture,
+        SessionAudio::disabled(),
+        stdin_handle,
+        frame_rx,
+        stdin_rx,
+        config,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_managed_session_with_audio<S, E, F>(
+    session: &mut S,
+    executor: &E,
+    overlay: &OverlayState,
+    initial_prompt: Option<String>,
+    capture: Option<CaptureHandle>,
+    audio: SessionAudio,
     stdin_handle: Option<StdinHandle>,
     frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
     stdin_rx: &mut mpsc::Receiver<StdinLine>,
@@ -3460,12 +4435,23 @@ where
     };
 
     if let Err(err) = send_res {
-        teardown_session(session, executor, capture, stdin_rx, stdin_handle, &config.redactor, None).await;
+        teardown_session(session, executor, capture, audio, stdin_rx, stdin_handle, &config.redactor, None).await;
         return Err(err);
     }
 
-    run_event_loop_with_config(session, executor, overlay, capture, stdin_handle, frame_rx, stdin_rx, config, shutdown)
-        .await
+    run_event_loop_with_audio(
+        session,
+        executor,
+        overlay,
+        capture,
+        audio,
+        stdin_handle,
+        frame_rx,
+        stdin_rx,
+        config,
+        shutdown,
+    )
+    .await
 }
 
 pub async fn run_session(opts: RunOptions) -> Result<()> {
@@ -3515,7 +4501,7 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
         peer,
         model: target.model,
         reasoning_effort: opts.reasoning_effort,
-        enable_audio: true,
+        enable_audio: !opts.no_audio,
         enable_ink: true,
         enable_inspect: true,
         ..Default::default()
@@ -3561,6 +4547,47 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
         None
     };
 
+    let negotiated_audio = session.negotiated_audio();
+    if opts.no_audio {
+        info!("Audio disabled (--no-audio); skipping audio devices and WebRTC audio track");
+    } else if !negotiated_audio.send && !negotiated_audio.recv {
+        info!("Remote SDP answer rejected audio; skipping audio capture and playback devices");
+    } else {
+        if !negotiated_audio.send {
+            info!("Remote SDP answer does not accept outbound audio; skipping microphone capture");
+        }
+        if !negotiated_audio.recv {
+            info!("Remote SDP answer does not offer inbound audio; skipping speaker playback");
+        }
+    }
+
+    let clear_epoch_atomic = session.audio_clear_epoch_atomic();
+    let audio = start_session_audio_with(
+        !opts.no_audio && negotiated_audio.send,
+        !opts.no_audio && negotiated_audio.recv,
+        session.take_audio_receiver(),
+        session.audio_clear_watcher(),
+        move |cancel| {
+            AudioCaptureStream::start_default_cancellable(cancel).map(|(stream, rx)| {
+                let format = stream.format().clone();
+                (stream, rx, format)
+            })
+        },
+        move |cancel| {
+            AudioPlaybackSink::start_cancellable(
+                opendyv_platform::AudioPlaybackConfig {
+                    external_clear_epoch: Some(clear_epoch_atomic),
+                    ..opendyv_platform::AudioPlaybackConfig::default()
+                },
+                cancel,
+            )
+            .map(|sink| {
+                let format = sink.format().clone();
+                (sink, format)
+            })
+        },
+    );
+
     let interactive_stdin = std::io::stdin().is_terminal();
     let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinLine>(16);
     let stdin_handle = match StdinHandle::spawn_stdio(stdin_tx) {
@@ -3583,12 +4610,13 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
         confirm_observer: None,
     };
 
-    run_managed_session(
+    run_managed_session_with_audio(
         &mut session,
         &executor,
         &overlay,
         opts.initial_prompt,
         capture,
+        audio,
         stdin_handle,
         &mut frame_rx,
         &mut stdin_rx,
@@ -3617,13 +4645,18 @@ mod tests {
     struct FakeSession {
         events: mpsc::Receiver<ServerEvent>,
         closed_rx: watch::Receiver<bool>,
+        audio_clear_tx: watch::Sender<u64>,
         sent_results: Mutex<Vec<(Option<u64>, Vec<CommandExecutionResult>)>>,
         sent_nacks: Mutex<Vec<(Option<u64>, String)>>,
         sent_events: Mutex<Vec<ClientEvent>>,
         sent_texts: Mutex<Vec<String>>,
+        sent_audio: Mutex<Vec<EncodedAudioFrame>>,
         disconnect_diagnostics: Mutex<VecDeque<ServerEvent>>,
         results_count_tx: watch::Sender<usize>,
         events_count_tx: watch::Sender<usize>,
+        audio_count_tx: watch::Sender<usize>,
+        audio_send_entered_tx: Mutex<Option<oneshot::Sender<()>>>,
+        audio_send_release_rx: Mutex<Option<oneshot::Receiver<()>>>,
         fail_send_text: AtomicBool,
         close_calls: AtomicUsize,
     }
@@ -3631,19 +4664,26 @@ mod tests {
     impl FakeSession {
         fn new(events: mpsc::Receiver<ServerEvent>) -> (Self, watch::Sender<bool>) {
             let (closed_tx, closed_rx) = watch::channel(false);
+            let (audio_clear_tx, _) = watch::channel(0);
             let (results_count_tx, _) = watch::channel(0);
             let (events_count_tx, _) = watch::channel(0);
+            let (audio_count_tx, _) = watch::channel(0);
             (
                 Self {
                     events,
                     closed_rx,
+                    audio_clear_tx,
                     sent_results: Mutex::new(Vec::new()),
                     sent_nacks: Mutex::new(Vec::new()),
                     sent_events: Mutex::new(Vec::new()),
                     sent_texts: Mutex::new(Vec::new()),
+                    sent_audio: Mutex::new(Vec::new()),
                     disconnect_diagnostics: Mutex::new(VecDeque::new()),
                     results_count_tx,
                     events_count_tx,
+                    audio_count_tx,
+                    audio_send_entered_tx: Mutex::new(None),
+                    audio_send_release_rx: Mutex::new(None),
                     fail_send_text: AtomicBool::new(false),
                     close_calls: AtomicUsize::new(0),
                 },
@@ -3657,6 +4697,14 @@ mod tests {
 
         fn events_watcher(&self) -> watch::Receiver<usize> {
             self.events_count_tx.subscribe()
+        }
+
+        fn audio_watcher(&self) -> watch::Receiver<usize> {
+            self.audio_count_tx.subscribe()
+        }
+
+        fn audio_clear_watcher(&self) -> watch::Receiver<u64> {
+            self.audio_clear_tx.subscribe()
         }
     }
 
@@ -3678,7 +4726,11 @@ mod tests {
 
     impl SessionTransport for FakeSession {
         async fn next_event(&mut self) -> Option<ServerEvent> {
-            self.events.recv().await
+            let ev = self.events.recv().await;
+            if matches!(ev, Some(ServerEvent::AudioClear {})) {
+                self.audio_clear_tx.send_modify(|epoch| *epoch = epoch.saturating_add(1));
+            }
+            ev
         }
 
         fn try_next_disconnect_diagnostic(&mut self) -> Option<ServerEvent> {
@@ -3691,6 +4743,32 @@ mod tests {
 
         async fn push_video_frame(&self, _frame: EncodedVideoFrame) -> Result<()> {
             Ok(())
+        }
+
+        async fn push_audio_frame(&self, frame: EncodedAudioFrame) -> Result<()> {
+            if let Some(tx) = self.audio_send_entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let gate = self.audio_send_release_rx.lock().unwrap().take();
+            if let Some(rx) = gate {
+                let _ = rx.await;
+            }
+            let len = {
+                let mut guard = self.sent_audio.lock().unwrap();
+                guard.push(frame);
+                guard.len()
+            };
+            self.audio_count_tx.send_replace(len);
+            Ok(())
+        }
+
+        async fn clear_audio(&self) -> Result<()> {
+            self.audio_clear_tx.send_modify(|epoch| *epoch = epoch.saturating_add(1));
+            self.send_event(&ClientEvent::AudioClear {}).await
+        }
+
+        fn audio_clear_epoch(&self) -> u64 {
+            *self.audio_clear_tx.borrow()
         }
 
         async fn send_text(&self, text: String) -> Result<()> {
@@ -6863,6 +7941,7 @@ mod tests {
                 &[],
                 &mut next_confirm_seq,
                 &EventLoopConfig { dry_run: true, interactive_stdin: false, ..Default::default() },
+                &mut SessionAudio::disabled(),
                 &mut transport_closed,
                 &mut batch_seq_tracker,
                 &mut stream_tracker,
@@ -8165,5 +9244,1362 @@ mod tests {
         assert!(formatted.contains("OPENDYV_ACCOUNT_ID"), "{formatted}");
         assert!(!formatted.contains("synthetic-test-token"), "{formatted}");
         assert!(!formatted.contains("acct-synthetic"), "{formatted}");
+    }
+
+    struct FakeAudioCapture {
+        stop_calls: Arc<AtomicUsize>,
+        last_error: Option<String>,
+    }
+
+    impl AudioCaptureControl for FakeAudioCapture {
+        fn last_error(&self) -> Option<String> {
+            self.last_error.clone()
+        }
+
+        fn stop(&mut self) {
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct FakeAudioPlayback {
+        buffer: opendyv_platform::AudioPlaybackBuffer,
+        running: Arc<AtomicBool>,
+        last_error: Arc<Mutex<Option<String>>>,
+        pushed_packets: Arc<AtomicUsize>,
+        clear_calls: Arc<AtomicUsize>,
+        stop_calls: Arc<AtomicUsize>,
+        pushed_notify: watch::Sender<usize>,
+        clear_notify: watch::Sender<usize>,
+        stop_notify: watch::Sender<usize>,
+    }
+
+    struct FakeAudioPlaybackSpy {
+        buffer: opendyv_platform::AudioPlaybackBuffer,
+        running: Arc<AtomicBool>,
+        last_error: Arc<Mutex<Option<String>>>,
+        pushed_packets: Arc<AtomicUsize>,
+        clear_calls: Arc<AtomicUsize>,
+        stop_calls: Arc<AtomicUsize>,
+        pushed_rx: watch::Receiver<usize>,
+        clear_rx: watch::Receiver<usize>,
+        stop_rx: watch::Receiver<usize>,
+    }
+
+    impl FakeAudioPlayback {
+        fn new() -> (Self, FakeAudioPlaybackSpy) {
+            Self::with_clear_epoch(None)
+        }
+
+        fn with_clear_epoch(
+            external_clear_epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
+        ) -> (Self, FakeAudioPlaybackSpy) {
+            let buffer = opendyv_platform::AudioPlaybackBuffer::new_with_clear_epoch(
+                opendyv_platform::OPUS_SAMPLE_RATE,
+                opendyv_platform::OPUS_CHANNELS,
+                Duration::from_secs(2),
+                external_clear_epoch,
+            )
+            .unwrap();
+            let running = Arc::new(AtomicBool::new(true));
+            let last_error = Arc::new(Mutex::new(None));
+            let pushed_packets = Arc::new(AtomicUsize::new(0));
+            let clear_calls = Arc::new(AtomicUsize::new(0));
+            let stop_calls = Arc::new(AtomicUsize::new(0));
+            let (pushed_notify, pushed_rx) = watch::channel(0);
+            let (clear_notify, clear_rx) = watch::channel(0);
+            let (stop_notify, stop_rx) = watch::channel(0);
+
+            let spy = FakeAudioPlaybackSpy {
+                buffer: buffer.clone(),
+                running: Arc::clone(&running),
+                last_error: Arc::clone(&last_error),
+                pushed_packets: Arc::clone(&pushed_packets),
+                clear_calls: Arc::clone(&clear_calls),
+                stop_calls: Arc::clone(&stop_calls),
+                pushed_rx,
+                clear_rx,
+                stop_rx,
+            };
+            let sink = Self {
+                buffer,
+                running,
+                last_error,
+                pushed_packets,
+                clear_calls,
+                stop_calls,
+                pushed_notify,
+                clear_notify,
+                stop_notify,
+            };
+            (sink, spy)
+        }
+    }
+
+    impl AudioPlaybackControl for FakeAudioPlayback {
+        fn push_opus_for_epoch(
+            &self,
+            opus_packet: &[u8],
+            expected_clear_epoch: u64,
+        ) -> std::result::Result<usize, PlatformError> {
+            if !self.running.load(Ordering::Acquire) {
+                let err = self.last_error.lock().unwrap().clone().unwrap_or_else(|| "stopped".into());
+                return Err(PlatformError::Audio(err));
+            }
+            let samples = self.buffer.push_opus_for_epoch(opus_packet, expected_clear_epoch)?;
+            if samples > 0 {
+                let count = self.pushed_packets.fetch_add(1, Ordering::SeqCst) + 1;
+                self.pushed_notify.send_replace(count);
+            }
+            Ok(samples)
+        }
+
+        fn clear(&self) {
+            self.buffer.clear();
+            let count = self.clear_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.clear_notify.send_replace(count);
+        }
+
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::Acquire)
+        }
+
+        fn last_error(&self) -> Option<String> {
+            self.last_error.lock().unwrap().clone()
+        }
+
+        fn stop(&mut self) {
+            self.buffer.clear();
+            self.running.store(false, Ordering::Release);
+            let count = self.stop_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.stop_notify.send_replace(count);
+        }
+    }
+
+    #[tokio::test]
+    async fn start_session_audio_skips_device_open_when_disabled() {
+        let capture_opens = Arc::new(AtomicUsize::new(0));
+        let playback_opens = Arc::new(AtomicUsize::new(0));
+        let cap_counter = Arc::clone(&capture_opens);
+        let play_counter = Arc::clone(&playback_opens);
+        let (_clear_tx, clear_rx) = watch::channel(0u64);
+
+        let mut audio =
+            start_session_audio_with(
+                false,
+                false,
+                None,
+                clear_rx,
+                move |_cancel| -> std::result::Result<
+                    (FakeAudioCapture, mpsc::Receiver<EncodedAudioFrame>, opendyv_platform::AudioStreamFormat),
+                    PlatformError,
+                > {
+                    cap_counter.fetch_add(1, Ordering::SeqCst);
+                    Err(PlatformError::AudioUnavailable("must not be called".into()))
+                },
+                move |_cancel| -> std::result::Result<
+                    (FakeAudioPlayback, opendyv_platform::AudioStreamFormat),
+                    PlatformError,
+                > {
+                    play_counter.fetch_add(1, Ordering::SeqCst);
+                    Err(PlatformError::AudioUnavailable("must not be called".into()))
+                },
+            );
+
+        assert_eq!(capture_opens.load(Ordering::SeqCst), 0);
+        assert_eq!(playback_opens.load(Ordering::SeqCst), 0);
+        assert!(audio.capture.is_none());
+        assert!(audio.playback.is_none());
+        assert!(!audio.has_activity());
+        assert!(audio.capture_rx.recv().await.is_none());
+        audio.stop_and_join().await;
+    }
+
+    #[tokio::test]
+    async fn start_session_audio_respects_negotiated_directions() {
+        for (enable_capture, enable_playback) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut peer = opendyv_transceiver::TransceiverPeer::create(PeerConfig {
+                loopback_only: true,
+                enable_audio: true,
+                ..PeerConfig::default()
+            })
+            .await
+            .unwrap();
+            let inbound_audio = peer.take_audio_receiver();
+            let clear_rx = peer.audio_clear_watcher();
+
+            let capture_opens = Arc::new(AtomicUsize::new(0));
+            let capture_stops = Arc::new(AtomicUsize::new(0));
+            let playback_opens = Arc::new(AtomicUsize::new(0));
+            let (playback_sink, playback_spy) = FakeAudioPlayback::new();
+            let playback_slot = Arc::new(Mutex::new(Some(playback_sink)));
+
+            let cap_opens_bg = Arc::clone(&capture_opens);
+            let cap_stops_bg = Arc::clone(&capture_stops);
+            let play_opens_bg = Arc::clone(&playback_opens);
+            let play_slot_bg = Arc::clone(&playback_slot);
+
+            let mut audio = start_session_audio_with(
+                enable_capture,
+                enable_playback,
+                inbound_audio,
+                clear_rx,
+                move |_cancel| {
+                    cap_opens_bg.fetch_add(1, Ordering::SeqCst);
+                    let (_tx, rx) = mpsc::channel(4);
+                    Ok((
+                        FakeAudioCapture { stop_calls: cap_stops_bg, last_error: None },
+                        rx,
+                        opendyv_platform::AudioStreamFormat {
+                            sample_rate: 48_000,
+                            channels: 2,
+                            device_name: Some("fake-mic".into()),
+                        },
+                    ))
+                },
+                move |_cancel| {
+                    play_opens_bg.fetch_add(1, Ordering::SeqCst);
+                    let sink = play_slot_bg.lock().unwrap().take().unwrap();
+                    Ok((
+                        sink,
+                        opendyv_platform::AudioStreamFormat {
+                            sample_rate: 48_000,
+                            channels: 2,
+                            device_name: Some("fake-speaker".into()),
+                        },
+                    ))
+                },
+            );
+
+            // Wait for any enabled startup tasks to settle.
+            if let Some(task) = audio.pending_capture.take()
+                && let Ok(Some(Ok((cap, rx, _)))) = task.await
+            {
+                audio.capture = Some(cap);
+                audio.capture_rx = rx;
+                audio.capture_open = true;
+            }
+            if let Some(task) = audio.pending_playback.take()
+                && let Ok(Some(Ok((play, _)))) = task.await
+            {
+                audio.playback = Some(play);
+            }
+
+            assert_eq!(capture_opens.load(Ordering::SeqCst), usize::from(enable_capture));
+            assert_eq!(playback_opens.load(Ordering::SeqCst), usize::from(enable_playback));
+            assert_eq!(audio.capture.is_some(), enable_capture);
+            assert_eq!(audio.playback.is_some(), enable_playback);
+
+            let abort_flag_weak = Arc::downgrade(&audio.startup_aborted);
+            audio.stop_and_join().await;
+            assert!(
+                abort_flag_weak.upgrade().is_none(),
+                "startup_aborted Arc must not leak after audio startup/teardown"
+            );
+            assert_eq!(capture_stops.load(Ordering::SeqCst), usize::from(enable_capture));
+            assert_eq!(playback_spy.stop_calls.load(Ordering::SeqCst), usize::from(enable_playback));
+            peer.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn start_session_audio_degrades_gracefully_on_audio_unavailable() {
+        let mut peer = opendyv_transceiver::TransceiverPeer::create(PeerConfig {
+            loopback_only: true,
+            enable_audio: true,
+            ..PeerConfig::default()
+        })
+        .await
+        .unwrap();
+        let inbound_audio = peer.take_audio_receiver();
+        assert!(inbound_audio.is_some());
+        let clear_rx = peer.audio_clear_watcher();
+
+        let (_log_guard, log_buf) = LogCaptureGuard::start();
+        let mut audio = start_session_audio_with(
+            true,
+            true,
+            inbound_audio,
+            clear_rx,
+            |_cancel| -> std::result::Result<
+                (FakeAudioCapture, mpsc::Receiver<EncodedAudioFrame>, opendyv_platform::AudioStreamFormat),
+                PlatformError,
+            > { Err(PlatformError::AudioUnavailable("no headless input device".into())) },
+            |_cancel| -> std::result::Result<(FakeAudioPlayback, opendyv_platform::AudioStreamFormat), PlatformError> {
+                Err(PlatformError::AudioUnavailable("no headless output device".into()))
+            },
+        );
+        // Drive startup tasks to completion without blocking a session loop.
+        assert!(audio.next_activity().await.is_none());
+        let logs = log_buf.contents();
+
+        assert!(audio.capture.is_none());
+        assert!(audio.playback.is_none());
+        assert!(!audio.has_activity());
+        assert!(logs.contains("Microphone audio capture unavailable"), "{logs}");
+        assert!(logs.contains("Audio playback output unavailable"), "{logs}");
+        audio.stop_and_join().await;
+        peer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nonblocking_audio_startup_sends_prompt_streams_ready_mic_and_cancels_pending_playback() {
+        let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.3, 1).unwrap().pop().unwrap();
+        let (_ev_tx, ev_rx) = mpsc::channel(8);
+        let (mut session, closed_tx) = FakeSession::new(ev_rx);
+        let mut audio_rx = session.audio_watcher();
+
+        let mut dummy_peer = opendyv_transceiver::TransceiverPeer::create(PeerConfig {
+            loopback_only: true,
+            enable_audio: true,
+            ..PeerConfig::default()
+        })
+        .await
+        .unwrap();
+        let inbound_audio = dummy_peer.take_audio_receiver().unwrap();
+        let clear_rx = session.audio_clear_watcher();
+
+        let capture_stop_calls = Arc::new(AtomicUsize::new(0));
+        let (capture_stopped_tx, mut capture_stopped_rx) = watch::channel(0usize);
+        struct NotifyingCapture {
+            stop_calls: Arc<AtomicUsize>,
+            stop_tx: watch::Sender<usize>,
+        }
+        impl AudioCaptureControl for NotifyingCapture {
+            fn last_error(&self) -> Option<String> {
+                None
+            }
+            fn stop(&mut self) {
+                let n = self.stop_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                self.stop_tx.send_replace(n);
+            }
+        }
+
+        let (audio_cap_tx, audio_cap_rx) = mpsc::channel(8);
+        let cap_rx_slot = Arc::new(Mutex::new(Some(audio_cap_rx)));
+        let cap_stops_bg = Arc::clone(&capture_stop_calls);
+
+        let (playback_entered_tx, playback_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (playback_release_tx, playback_release_rx) = std::sync::mpsc::channel::<()>();
+        let (playback_sink, playback_spy) = FakeAudioPlayback::new();
+        let playback_slot = Arc::new(Mutex::new(Some(playback_sink)));
+
+        let playback_saw_cancel = Arc::new(AtomicBool::new(false));
+        let playback_saw_cancel_bg = Arc::clone(&playback_saw_cancel);
+        let audio = start_session_audio_with(
+            true,
+            true,
+            Some(inbound_audio),
+            clear_rx,
+            move |_cancel| {
+                let rx = cap_rx_slot.lock().unwrap().take().unwrap();
+                Ok((
+                    NotifyingCapture { stop_calls: cap_stops_bg, stop_tx: capture_stopped_tx },
+                    rx,
+                    opendyv_platform::AudioStreamFormat {
+                        sample_rate: 48_000,
+                        channels: 2,
+                        device_name: Some("fast-mic".into()),
+                    },
+                ))
+            },
+            move |cancel| {
+                let _ = playback_entered_tx.send(());
+                let _ = playback_release_rx.recv();
+                playback_saw_cancel_bg.store(cancel.load(Ordering::Acquire), Ordering::Release);
+                let sink = playback_slot.lock().unwrap().take().unwrap();
+                Ok((
+                    sink,
+                    opendyv_platform::AudioStreamFormat {
+                        sample_rate: 48_000,
+                        channels: 2,
+                        device_name: Some("slow-speaker".into()),
+                    },
+                ))
+            },
+        );
+
+        let executor = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let (_frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(8);
+
+        let driver = tokio::spawn(async move {
+            let res = run_managed_session_with_audio(
+                &mut session,
+                &executor,
+                &overlay,
+                Some("prompt before speaker ready".into()),
+                None,
+                audio,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                std::future::pending(),
+            )
+            .await;
+            (res, session.sent_texts.lock().unwrap().clone())
+        });
+
+        // Confirm the slow playback opener is actively blocked.
+        tokio::task::spawn_blocking(move || playback_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+            .await
+            .unwrap();
+
+        // While speaker startup is still blocked, the fast microphone installs and streams audio!
+        audio_cap_tx
+            .send(EncodedAudioFrame { opus: opus_frame, duration: opendyv_platform::OPUS_FRAME_DURATION })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), audio_rx.wait_for(|&n| n >= 1))
+            .await
+            .expect("fast mic did not stream while slow speaker was opening")
+            .unwrap();
+
+        // Transport disconnects while speaker startup is still blocked: active mic must stop
+        // immediately without waiting for the stalled speaker opener.
+        let _ = closed_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), capture_stopped_rx.wait_for(|&n| n >= 1))
+            .await
+            .expect("active mic did not stop promptly while speaker opener was blocked")
+            .unwrap();
+        assert_eq!(capture_stop_calls.load(Ordering::SeqCst), 1);
+
+        // Unblock the slow speaker opener; teardown must deterministically stop and join it.
+        let _ = playback_release_tx.send(());
+        let (res, sent_texts) = tokio::time::timeout(Duration::from_secs(5), driver).await.unwrap().unwrap();
+        assert!(res.is_ok(), "{res:?}");
+        assert!(
+            playback_saw_cancel.load(Ordering::Acquire),
+            "pending playback opener must receive session cancellation signal before activation"
+        );
+        assert_eq!(sent_texts, vec!["prompt before speaker ready".to_string()]);
+        assert_eq!(playback_spy.stop_calls.load(Ordering::SeqCst), 1);
+        assert!(!playback_spy.running.load(Ordering::Acquire));
+        dummy_peer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audio_clear_works_during_interactive_confirmation_without_rejecting_prompt() {
+        let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.3, 1).unwrap().pop().unwrap();
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let mut results_rx = session.results_watcher();
+        let mut events_rx = session.events_watcher();
+
+        let executor = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let (_frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+
+        let mut dummy_peer = opendyv_transceiver::TransceiverPeer::create(PeerConfig {
+            loopback_only: true,
+            enable_audio: true,
+            ..PeerConfig::default()
+        })
+        .await
+        .unwrap();
+        let inbound_audio = dummy_peer.take_audio_receiver().unwrap();
+        let (_audio_cap_tx, audio_cap_rx) = mpsc::channel(4);
+        let (playback_sink, mut playback_spy) = FakeAudioPlayback::new();
+        playback_sink.push_opus_for_epoch(&opus_frame, 0).unwrap();
+        assert!(playback_spy.buffer.buffered_samples() > 0);
+
+        let audio = SessionAudio::from_ready(
+            None,
+            audio_cap_rx,
+            Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, session.audio_clear_watcher())),
+        );
+
+        let (confirm_obs_tx, mut confirm_obs_rx) = mpsc::unbounded_channel();
+        let config = EventLoopConfig {
+            dry_run: false,
+            interactive_stdin: true,
+            confirm_observer: Some(confirm_obs_tx),
+            ..EventLoopConfig::default()
+        };
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![ready_update("confirm-1", parse_dsl_line("confirm Delete file?").unwrap())],
+            })
+            .await
+            .unwrap();
+
+        let ev_tx_bg = ev_tx.clone();
+        let mut clear_rx = playback_spy.clear_rx.clone();
+        tokio::spawn(async move {
+            let challenge = tokio::time::timeout(Duration::from_secs(5), confirm_obs_rx.recv())
+                .await
+                .expect("timed out waiting for confirm prompt")
+                .expect("confirm observer closed");
+
+            // `/audio-clear` must flush playback and send ClientEvent::AudioClear while keeping
+            // the confirmation prompt pending.
+            stdin_tx.send(StdinLine::now("/audio-clear")).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), events_rx.wait_for(|&n| n >= 1)).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), clear_rx.wait_for(|&n| n >= 1)).await.unwrap().unwrap();
+            assert_eq!(*results_rx.borrow(), 0, "confirmation must remain pending after /audio-clear");
+
+            // Now approve with the original challenge code.
+            stdin_tx.send(StdinLine::now(format!("y {challenge}"))).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), results_rx.wait_for(|&n| n >= 1)).await.unwrap().unwrap();
+            let _ = ev_tx_bg
+                .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                .await;
+        });
+
+        let res = run_event_loop_with_audio(
+            &mut session,
+            &executor,
+            &overlay,
+            None,
+            audio,
+            None,
+            &mut frame_rx,
+            &mut stdin_rx,
+            config,
+            std::future::pending(),
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        assert!(session.sent_events.lock().unwrap().iter().any(|e| matches!(e, ClientEvent::AudioClear {})));
+        assert_eq!(playback_spy.buffer.buffered_samples(), 0);
+        assert!(*playback_spy.clear_rx.borrow_and_update() >= 1);
+        {
+            let results = session.sent_results.lock().unwrap();
+            assert_eq!(results.len(), 1);
+            assert!(results[0].1[0].ok, "confirmation should succeed after /audio-clear");
+            assert_eq!(results[0].1[0].output.as_deref(), Some("confirmed"));
+        }
+        dummy_peer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_audio_round_trip_audio_clear_and_teardown_against_mock_peer() {
+        let client_opus = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.5, 4).unwrap();
+        let server_opus = opendyv_lab::mock::encode_synthetic_opus_tone(660.0, 0.4, 6).unwrap();
+
+        let peer = MockPeer::new();
+        let server =
+            MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+        let cfg = SessionConfig {
+            signaling_url: Some(server.signaling_url()),
+            enable_audio: true,
+            peer: PeerConfig { ice_servers: vec![], loopback_only: true, ..PeerConfig::default() },
+            session_created_timeout: Duration::from_secs(10),
+            ..SessionConfig::default()
+        };
+        let mut session = SkydiveSession::connect(&test_creds(), cfg).await.unwrap();
+        let inbound_audio = session.take_audio_receiver().expect("session should expose audio receiver");
+        let clear_rx = session.audio_clear_watcher();
+
+        let capture_stop_calls = Arc::new(AtomicUsize::new(0));
+        let (audio_cap_tx, audio_cap_rx) = mpsc::channel(16);
+        let (playback_sink, mut playback_spy) =
+            FakeAudioPlayback::with_clear_epoch(Some(session.audio_clear_epoch_atomic()));
+        let audio = SessionAudio::from_ready(
+            Some(AudioCaptureHandle::new(FakeAudioCapture {
+                stop_calls: Arc::clone(&capture_stop_calls),
+                last_error: None,
+            })),
+            audio_cap_rx,
+            Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, clear_rx)),
+        );
+
+        let executor = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let (_frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        let driver = tokio::spawn(async move {
+            run_managed_session_with_audio(
+                &mut session,
+                &executor,
+                &overlay,
+                None,
+                None,
+                audio,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        peer.wait_until(Duration::from_secs(10), |o| o.channel_opened).await.unwrap();
+
+        // 1. Outbound microphone Opus frames flow through runner -> SkydiveSession -> MockPeer.
+        for (idx, packet) in client_opus.iter().enumerate() {
+            audio_cap_tx
+                .send(EncodedAudioFrame { opus: packet.clone(), duration: opendyv_platform::OPUS_FRAME_DURATION })
+                .await
+                .unwrap();
+            peer.wait_until(Duration::from_secs(10), |o| {
+                o.audio.first().is_some_and(|a| a.frames + a.error_count > idx)
+            })
+            .await
+            .unwrap();
+        }
+        let obs = peer.observation();
+        assert_eq!(obs.audio.len(), 1);
+        assert_eq!(obs.audio[0].frames, client_opus.len());
+        assert!(obs.audio[0].errors.is_empty(), "{:?}", obs.audio[0].errors);
+
+        // 2. Inbound remote Opus frames flow through MockPeer -> SkydiveSession -> AudioPlaybackHandle.
+        peer.send_audio_frame(server_opus[0].clone(), opendyv_platform::OPUS_FRAME_DURATION).await.unwrap();
+        peer.send_audio_frame(server_opus[1].clone(), opendyv_platform::OPUS_FRAME_DURATION).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), playback_spy.pushed_rx.wait_for(|&n| n >= 2))
+            .await
+            .expect("timed out waiting for inbound Opus decode")
+            .unwrap();
+        assert!(playback_spy.buffer.buffered_samples() > 0);
+
+        // 3. Inbound ServerEvent::AudioClear flushes playback immediately and still allows post-clear audio.
+        let clears_before_server = playback_spy.clear_calls.load(Ordering::SeqCst);
+        peer.act(vec![PeerAction::audio_clear()]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), playback_spy.clear_rx.wait_for(|&n| n > clears_before_server))
+            .await
+            .expect("timed out waiting for server audio_clear flush")
+            .unwrap();
+        assert_eq!(playback_spy.buffer.buffered_samples(), 0);
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let pushed_before_post_server = playback_spy.pushed_packets.load(Ordering::SeqCst);
+        peer.send_audio_frame(server_opus[2].clone(), opendyv_platform::OPUS_FRAME_DURATION).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            playback_spy.pushed_rx.wait_for(|&n| n > pushed_before_post_server),
+        )
+        .await
+        .expect("post-server-clear audio did not decode")
+        .unwrap();
+        assert!(playback_spy.buffer.buffered_samples() > 0);
+
+        // 4. Local `/audio-clear` flushes playback immediately and sends ClientEvent::AudioClear to MockPeer.
+        let clears_before_local = playback_spy.clear_calls.load(Ordering::SeqCst);
+        stdin_tx.send(StdinLine::now("/audio-clear")).await.unwrap();
+        peer.wait_until(Duration::from_secs(10), |o| {
+            o.received.iter().any(|e| matches!(e, ClientEvent::AudioClear {}))
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), playback_spy.clear_rx.wait_for(|&n| n > clears_before_local))
+            .await
+            .expect("timed out waiting for local /audio-clear flush")
+            .unwrap();
+        assert_eq!(playback_spy.buffer.buffered_samples(), 0);
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let pushed_before_post_local = playback_spy.pushed_packets.load(Ordering::SeqCst);
+        peer.send_audio_frame(server_opus[3].clone(), opendyv_platform::OPUS_FRAME_DURATION).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            playback_spy.pushed_rx.wait_for(|&n| n > pushed_before_post_local),
+        )
+        .await
+        .expect("post-local-clear audio did not decode")
+        .unwrap();
+        assert!(playback_spy.buffer.buffered_samples() > 0);
+
+        // 5. Shutdown deterministically stops and joins both capture and playback streams.
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(10), driver).await.unwrap().unwrap().unwrap();
+        assert_eq!(capture_stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(playback_spy.stop_calls.load(Ordering::SeqCst), 1);
+        assert!(!playback_spy.running.load(Ordering::Acquire));
+        assert_eq!(playback_spy.buffer.buffered_samples(), 0);
+
+        peer.shutdown().await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audio_streams_stop_deterministically_on_all_exit_paths() {
+        enum ExitPath {
+            InitialPromptFailure,
+            ServerError,
+            TransportDisconnect,
+            QuitStdin,
+            CtrlC,
+        }
+
+        for path in [
+            ExitPath::InitialPromptFailure,
+            ExitPath::ServerError,
+            ExitPath::TransportDisconnect,
+            ExitPath::QuitStdin,
+            ExitPath::CtrlC,
+        ] {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (mut session, closed_tx) = FakeSession::new(ev_rx);
+            let executor = FakeRunner::default();
+            let overlay = OverlayState::new();
+            let (_frame_tx, mut frame_rx) = mpsc::channel(4);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+            let mut dummy_peer = opendyv_transceiver::TransceiverPeer::create(PeerConfig {
+                loopback_only: true,
+                enable_audio: true,
+                ..PeerConfig::default()
+            })
+            .await
+            .unwrap();
+            let inbound_audio = dummy_peer.take_audio_receiver().unwrap();
+            let capture_stop_calls = Arc::new(AtomicUsize::new(0));
+            let (_audio_cap_tx, audio_cap_rx) = mpsc::channel(4);
+            let (playback_sink, playback_spy) = FakeAudioPlayback::new();
+            let audio = SessionAudio::from_ready(
+                Some(AudioCaptureHandle::new(FakeAudioCapture {
+                    stop_calls: Arc::clone(&capture_stop_calls),
+                    last_error: None,
+                })),
+                audio_cap_rx,
+                Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, session.audio_clear_watcher())),
+            );
+
+            let initial_prompt = match path {
+                ExitPath::InitialPromptFailure => {
+                    session.fail_send_text.store(true, Ordering::SeqCst);
+                    Some("trigger failure".into())
+                }
+                _ => None,
+            };
+            match path {
+                ExitPath::InitialPromptFailure => {}
+                ExitPath::ServerError => {
+                    ev_tx
+                        .send(ServerEvent::Error { code: Some("fatal".into()), message: Some("boom".into()) })
+                        .await
+                        .unwrap();
+                }
+                ExitPath::TransportDisconnect => {
+                    let _ = closed_tx.send(true);
+                }
+                ExitPath::QuitStdin => {
+                    stdin_tx.send(StdinLine::now("/quit")).await.unwrap();
+                }
+                ExitPath::CtrlC => {
+                    let _ = shutdown_tx.send(());
+                }
+            }
+
+            let res = run_managed_session_with_audio(
+                &mut session,
+                &executor,
+                &overlay,
+                initial_prompt,
+                None,
+                audio,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await;
+
+            match path {
+                ExitPath::InitialPromptFailure | ExitPath::ServerError => assert!(res.is_err()),
+                ExitPath::TransportDisconnect | ExitPath::QuitStdin | ExitPath::CtrlC => {
+                    assert!(res.is_ok(), "{res:?}")
+                }
+            }
+            assert_eq!(capture_stop_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(playback_spy.stop_calls.load(Ordering::SeqCst), 1);
+            assert!(!playback_spy.running.load(Ordering::Acquire));
+            dummy_peer.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_streams_and_audio_clear_work_during_active_command() {
+        let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.3, 1).unwrap().pop().unwrap();
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let mut results_rx = session.results_watcher();
+        let mut events_rx = session.events_watcher();
+        let mut audio_rx = session.audio_watcher();
+
+        let executor = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let (_frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+
+        let mut dummy_peer = opendyv_transceiver::TransceiverPeer::create(PeerConfig {
+            loopback_only: true,
+            enable_audio: true,
+            ..PeerConfig::default()
+        })
+        .await
+        .unwrap();
+        let inbound_audio = dummy_peer.take_audio_receiver().unwrap();
+        let capture_stop_calls = Arc::new(AtomicUsize::new(0));
+        let (audio_cap_tx, audio_cap_rx) = mpsc::channel(8);
+        let (playback_sink, mut playback_spy) = FakeAudioPlayback::new();
+        // Pre-seed decoded audio into the playback buffer before the active command starts.
+        playback_sink.push_opus_for_epoch(&opus_frame, 0).unwrap();
+        assert!(playback_spy.buffer.buffered_samples() > 0);
+
+        let audio = SessionAudio::from_ready(
+            Some(AudioCaptureHandle::new(FakeAudioCapture {
+                stop_calls: Arc::clone(&capture_stop_calls),
+                last_error: None,
+            })),
+            audio_cap_rx,
+            Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, session.audio_clear_watcher())),
+        );
+
+        // Start a 300 ms Sleep command so we can exercise audio streaming and `/audio-clear` mid-command.
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![ready_update("sleep-1", parse_dsl_line("sleep 300").unwrap())],
+            })
+            .await
+            .unwrap();
+
+        let ev_tx_bg = ev_tx.clone();
+        let opus_for_bg = opus_frame.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            audio_cap_tx
+                .send(EncodedAudioFrame { opus: opus_for_bg, duration: opendyv_platform::OPUS_FRAME_DURATION })
+                .await
+                .unwrap();
+            stdin_tx.send(StdinLine::now("/audio-clear")).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(5), results_rx.wait_for(|&n| n >= 1)).await;
+            let _ = ev_tx_bg
+                .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                .await;
+        });
+
+        let res = run_event_loop_with_audio(
+            &mut session,
+            &executor,
+            &overlay,
+            None,
+            audio,
+            None,
+            &mut frame_rx,
+            &mut stdin_rx,
+            EventLoopConfig::default(),
+            std::future::pending(),
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+
+        // Outbound audio flowed during the Sleep command.
+        assert_eq!(*audio_rx.borrow_and_update(), 1);
+        // `/audio-clear` flushed playback and sent ClientEvent::AudioClear without cancelling Sleep.
+        assert!(*events_rx.borrow_and_update() >= 1);
+        assert!(session.sent_events.lock().unwrap().iter().any(|e| matches!(e, ClientEvent::AudioClear {})));
+        assert!(*playback_spy.clear_rx.borrow_and_update() >= 1);
+        assert_eq!(playback_spy.buffer.buffered_samples(), 0);
+        {
+            let results = session.sent_results.lock().unwrap();
+            assert_eq!(results.len(), 1);
+            assert!(results[0].1[0].ok, "Sleep command must complete ok after /audio-clear");
+        }
+        assert_eq!(capture_stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(playback_spy.stop_calls.load(Ordering::SeqCst), 1);
+
+        dummy_peer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_playback_device_error_stops_sink_without_failing_session() {
+        let server_opus = opendyv_lab::mock::encode_synthetic_opus_tone(500.0, 0.3, 1).unwrap().pop().unwrap();
+        let peer = MockPeer::new();
+        let server =
+            MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+        let cfg = SessionConfig {
+            signaling_url: Some(server.signaling_url()),
+            enable_audio: true,
+            peer: PeerConfig { ice_servers: vec![], loopback_only: true, ..PeerConfig::default() },
+            session_created_timeout: Duration::from_secs(10),
+            ..SessionConfig::default()
+        };
+        let mut session = SkydiveSession::connect(&test_creds(), cfg).await.unwrap();
+        let inbound_audio = session.take_audio_receiver().unwrap();
+        let clear_rx = session.audio_clear_watcher();
+
+        let (playback_sink, mut playback_spy) = FakeAudioPlayback::new();
+        // Simulate a runtime device disconnect before the inbound packet arrives.
+        *playback_spy.last_error.lock().unwrap() = Some("simulated unplugged output".into());
+        playback_spy.running.store(false, Ordering::Release);
+
+        let (_audio_cap_tx, audio_cap_rx) = mpsc::channel(4);
+        let audio = SessionAudio::from_ready(
+            None,
+            audio_cap_rx,
+            Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, clear_rx)),
+        );
+
+        let executor = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let (_frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+
+        let driver = tokio::spawn(async move {
+            run_managed_session_with_audio(
+                &mut session,
+                &executor,
+                &overlay,
+                None,
+                None,
+                audio,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                std::future::pending(),
+            )
+            .await
+        });
+
+        peer.wait_until(Duration::from_secs(10), |o| o.channel_opened).await.unwrap();
+        peer.send_audio_frame(server_opus, opendyv_platform::OPUS_FRAME_DURATION).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), playback_spy.stop_rx.wait_for(|&n| n >= 1))
+            .await
+            .expect("playback task did not stop cleanly on device error")
+            .unwrap();
+
+        // Session itself must still be healthy and handle prompts + `/quit`.
+        stdin_tx.send(StdinLine::now("still alive after audio error")).await.unwrap();
+        let received = peer.wait_for_received(1, Duration::from_secs(10)).await.unwrap();
+        assert!(
+            matches!(received, ClientEvent::InputTextAppend { text, .. } if text == "still alive after audio error")
+        );
+
+        stdin_tx.send(StdinLine::now("/quit")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), driver).await.unwrap().unwrap().unwrap();
+        peer.shutdown().await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn microphone_installs_and_streams_fairly_under_continuously_ready_video() {
+        let client_opus = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.4, 5).unwrap();
+        let (_ev_tx, ev_rx) = mpsc::channel(8);
+        let (mut session, closed_tx) = FakeSession::new(ev_rx);
+        let mut audio_rx = session.audio_watcher();
+        let clear_rx = session.audio_clear_watcher();
+
+        let (audio_cap_tx, audio_cap_rx) = mpsc::channel(16);
+        let cap_rx_slot = Arc::new(Mutex::new(Some(audio_cap_rx)));
+        let capture_stop_calls = Arc::new(AtomicUsize::new(0));
+        let cap_stops_bg = Arc::clone(&capture_stop_calls);
+
+        let audio = start_session_audio_with(
+            true,
+            false,
+            None,
+            clear_rx,
+            move |_cancel| {
+                let rx = cap_rx_slot.lock().unwrap().take().unwrap();
+                Ok((
+                    FakeAudioCapture { stop_calls: cap_stops_bg, last_error: None },
+                    rx,
+                    opendyv_platform::AudioStreamFormat {
+                        sample_rate: 48_000,
+                        channels: 2,
+                        device_name: Some("fair-mic".into()),
+                    },
+                ))
+            },
+            |_cancel| -> std::result::Result<(FakeAudioPlayback, opendyv_platform::AudioStreamFormat), PlatformError> {
+                unreachable!("playback disabled")
+            },
+        );
+
+        for packet in &client_opus {
+            audio_cap_tx
+                .send(EncodedAudioFrame { opus: packet.clone(), duration: opendyv_platform::OPUS_FRAME_DURATION })
+                .await
+                .unwrap();
+        }
+
+        // Keep `frame_rx` continuously saturated with ready video frames so a biased video-first
+        // select would starve audio startup installation and frame forwarding.
+        let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        let video_stop = Arc::new(AtomicBool::new(false));
+        let video_stop_bg = Arc::clone(&video_stop);
+        let video_flood = tokio::spawn(async move {
+            while !video_stop_bg.load(Ordering::Acquire) {
+                let frame = EncodedVideoFrame {
+                    annex_b: vec![0, 0, 0, 1, 0x65].into(),
+                    duration: Duration::from_millis(33),
+                    width: 64,
+                    height: 64,
+                    is_keyframe: true,
+                    captured_at: Instant::now(),
+                };
+                if frame_tx.send(frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let executor = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(8);
+
+        let driver = tokio::spawn(async move {
+            run_managed_session_with_audio(
+                &mut session,
+                &executor,
+                &overlay,
+                None,
+                None,
+                audio,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                std::future::pending(),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), audio_rx.wait_for(|&n| n >= client_opus.len()))
+            .await
+            .expect("microphone audio starved under continuously ready video stream")
+            .unwrap();
+
+        video_stop.store(true, Ordering::Release);
+        let _ = closed_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), driver).await.unwrap().unwrap().unwrap();
+        let _ = video_flood.await;
+        assert_eq!(capture_stop_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn ready_uninstalled_capture_stops_immediately_while_input_teardown_is_held_pending() {
+        struct SlowShutdownRunner {
+            entered_tx: Mutex<Option<oneshot::Sender<()>>>,
+            release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+        }
+        impl CommandRunner for SlowShutdownRunner {
+            async fn execute_cancellable(
+                &self,
+                command_id: &str,
+                _cmd: &CommandBody,
+                _cancellation: Option<&watch::Receiver<bool>>,
+            ) -> CommandExecutionResult {
+                CommandExecutionResult {
+                    command_id: command_id.to_string(),
+                    ok: true,
+                    error: None,
+                    output: None,
+                    timing: None,
+                }
+            }
+            async fn cancel_owned_input(&self) {}
+            async fn release_all(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), PlatformError> {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.release_rx.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                Ok(())
+            }
+        }
+
+        struct NotifyingCapture {
+            stop_calls: Arc<AtomicUsize>,
+            stop_tx: watch::Sender<usize>,
+        }
+        impl AudioCaptureControl for NotifyingCapture {
+            fn last_error(&self) -> Option<String> {
+                None
+            }
+            fn stop(&mut self) {
+                let n = self.stop_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                self.stop_tx.send_replace(n);
+            }
+        }
+
+        let (_ev_tx, ev_rx) = mpsc::channel(8);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let clear_rx = session.audio_clear_watcher();
+
+        let (audio_cap_tx, audio_cap_rx) = mpsc::channel(8);
+        let cap_rx_slot = Arc::new(Mutex::new(Some(audio_cap_rx)));
+        let capture_stop_calls = Arc::new(AtomicUsize::new(0));
+        let (capture_stopped_tx, mut capture_stopped_rx) = watch::channel(0usize);
+        let cap_stops_bg = Arc::clone(&capture_stop_calls);
+        let (opened_tx, opened_rx) = oneshot::channel::<()>();
+
+        let audio = start_session_audio_with(
+            true,
+            false,
+            None,
+            clear_rx,
+            move |_cancel| {
+                let rx = cap_rx_slot.lock().unwrap().take().unwrap();
+                let _ = opened_tx.send(());
+                Ok((
+                    NotifyingCapture { stop_calls: cap_stops_bg, stop_tx: capture_stopped_tx },
+                    rx,
+                    opendyv_platform::AudioStreamFormat {
+                        sample_rate: 48_000,
+                        channels: 2,
+                        device_name: Some("ready-uninstalled-mic".into()),
+                    },
+                ))
+            },
+            |_cancel| -> std::result::Result<(FakeAudioPlayback, opendyv_platform::AudioStreamFormat), PlatformError> {
+                unreachable!("playback disabled")
+            },
+        );
+
+        // Wait until the capture opener has finished and parked its live handle+receiver inside
+        // `pending_capture` BEFORE the event loop starts, then queue `/quit` so `/quit` wins the
+        // biased select before `next_activity()` can install the capture handle.
+        tokio::time::timeout(Duration::from_secs(5), opened_rx).await.unwrap().unwrap();
+        while !audio.pending_capture.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
+            tokio::task::yield_now().await;
+        }
+
+        let (shutdown_entered_tx, shutdown_entered_rx) = oneshot::channel();
+        let (shutdown_release_tx, shutdown_release_rx) = oneshot::channel();
+        let executor = SlowShutdownRunner {
+            entered_tx: Mutex::new(Some(shutdown_entered_tx)),
+            release_rx: Mutex::new(Some(shutdown_release_rx)),
+        };
+        let overlay = OverlayState::new();
+        let (_frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+        stdin_tx.send(StdinLine::now("/quit")).await.unwrap();
+
+        let driver = tokio::spawn(async move {
+            run_managed_session_with_audio(
+                &mut session,
+                &executor,
+                &overlay,
+                None,
+                None,
+                audio,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                std::future::pending(),
+            )
+            .await
+        });
+
+        // Hold `executor.shutdown()` pending and verify the ready-but-uninstalled microphone
+        // closes its real receiver and stops immediately without waiting for input teardown.
+        tokio::time::timeout(Duration::from_secs(5), shutdown_entered_rx).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), capture_stopped_rx.wait_for(|&n| n >= 1))
+            .await
+            .expect("ready-but-uninstalled mic did not stop while executor.shutdown() was held pending")
+            .unwrap();
+        assert!(audio_cap_tx.is_closed(), "real capture receiver must close immediately during teardown");
+        assert_eq!(capture_stop_calls.load(Ordering::SeqCst), 1);
+
+        let _ = shutdown_release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), driver).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_stop_halts_audio_forwarding_while_input_cleanup_is_held_pending() {
+        struct PendingStopRunner {
+            entered_tx: Mutex<Option<oneshot::Sender<()>>>,
+            release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+        }
+        impl CommandRunner for PendingStopRunner {
+            async fn execute_cancellable(
+                &self,
+                command_id: &str,
+                cmd: &CommandBody,
+                _cancellation: Option<&watch::Receiver<bool>>,
+            ) -> CommandExecutionResult {
+                if matches!(cmd.kind, CommandKind::Stop | CommandKind::Hangup) {
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = self.release_rx.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                CommandExecutionResult {
+                    command_id: command_id.to_string(),
+                    ok: true,
+                    error: None,
+                    output: None,
+                    timing: None,
+                }
+            }
+            async fn cancel_owned_input(&self) {}
+            async fn release_all(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+
+        let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.4, 1).unwrap().pop().unwrap();
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let audio_rx = session.audio_watcher();
+
+        let (audio_cap_tx, audio_cap_rx) = mpsc::channel(8);
+        let capture_stop_calls = Arc::new(AtomicUsize::new(0));
+        let audio = SessionAudio::from_ready(
+            Some(AudioCaptureHandle::new(FakeAudioCapture {
+                stop_calls: Arc::clone(&capture_stop_calls),
+                last_error: None,
+            })),
+            audio_cap_rx,
+            None,
+        );
+
+        let (stop_entered_tx, stop_entered_rx) = oneshot::channel();
+        let (stop_release_tx, stop_release_rx) = oneshot::channel();
+        let executor = PendingStopRunner {
+            entered_tx: Mutex::new(Some(stop_entered_tx)),
+            release_rx: Mutex::new(Some(stop_release_rx)),
+        };
+        let overlay = OverlayState::new();
+        let (_frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(8);
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![ready_update("stop-1", parse_dsl_line("stop").unwrap())],
+            })
+            .await
+            .unwrap();
+
+        let driver = tokio::spawn(async move {
+            run_managed_session_with_audio(
+                &mut session,
+                &executor,
+                &overlay,
+                None,
+                None,
+                audio,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                std::future::pending(),
+            )
+            .await
+        });
+
+        // Wait until terminal `Stop` is actively blocked inside input cleanup.
+        tokio::time::timeout(Duration::from_secs(5), stop_entered_rx).await.unwrap().unwrap();
+        assert!(audio_cap_tx.is_closed(), "Stop must close capture_rx immediately before input cleanup finishes");
+        assert!(
+            audio_cap_tx
+                .send(EncodedAudioFrame { opus: opus_frame, duration: opendyv_platform::OPUS_FRAME_DURATION })
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(*audio_rx.borrow(), 0, "no microphone audio frames may be sent after terminal Stop is accepted");
+
+        let _ = stop_release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), driver).await.unwrap().unwrap().unwrap();
+        assert_eq!(capture_stop_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_quit_and_disconnect_exit_promptly_while_audio_write_is_stalled() {
+        enum Trigger {
+            CtrlC,
+            QuitStdin,
+            Disconnect,
+        }
+
+        let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.4, 1).unwrap().pop().unwrap();
+        for trigger in [Trigger::CtrlC, Trigger::QuitStdin, Trigger::Disconnect] {
+            let (_ev_tx, ev_rx) = mpsc::channel(8);
+            let (mut session, closed_tx) = FakeSession::new(ev_rx);
+            let (send_entered_tx, send_entered_rx) = oneshot::channel();
+            let (_send_release_tx, send_release_rx) = oneshot::channel();
+            *session.audio_send_entered_tx.lock().unwrap() = Some(send_entered_tx);
+            *session.audio_send_release_rx.lock().unwrap() = Some(send_release_rx);
+
+            let (audio_cap_tx, audio_cap_rx) = mpsc::channel(8);
+            let capture_stop_calls = Arc::new(AtomicUsize::new(0));
+            let audio = SessionAudio::from_ready(
+                Some(AudioCaptureHandle::new(FakeAudioCapture {
+                    stop_calls: Arc::clone(&capture_stop_calls),
+                    last_error: None,
+                })),
+                audio_cap_rx,
+                None,
+            );
+            audio_cap_tx
+                .send(EncodedAudioFrame { opus: opus_frame.clone(), duration: opendyv_platform::OPUS_FRAME_DURATION })
+                .await
+                .unwrap();
+
+            let executor = FakeRunner::default();
+            let overlay = OverlayState::new();
+            let (_frame_tx, mut frame_rx) = mpsc::channel(4);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+            let driver = tokio::spawn(async move {
+                run_managed_session_with_audio(
+                    &mut session,
+                    &executor,
+                    &overlay,
+                    None,
+                    None,
+                    audio,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig::default(),
+                    async move {
+                        let _ = shutdown_rx.await;
+                    },
+                )
+                .await
+            });
+
+            // Wait until `push_audio_frame` is actively stalled on the unreleased gate.
+            tokio::time::timeout(Duration::from_secs(5), send_entered_rx).await.unwrap().unwrap();
+
+            match trigger {
+                Trigger::CtrlC => {
+                    let _ = shutdown_tx.send(());
+                }
+                Trigger::QuitStdin => {
+                    stdin_tx.send(StdinLine::now("/quit")).await.unwrap();
+                }
+                Trigger::Disconnect => {
+                    let _ = closed_tx.send(true);
+                }
+            }
+
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("session hung while audio write was stalled")
+                .unwrap()
+                .unwrap();
+            assert_eq!(capture_stop_calls.load(Ordering::SeqCst), 1);
+        }
     }
 }

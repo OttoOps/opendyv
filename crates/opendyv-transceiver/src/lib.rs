@@ -2,7 +2,9 @@ pub mod peer;
 pub mod session;
 pub mod signaling;
 
-pub use peer::{InboundAudioPacket, InboundAudioReceiver, PeerConfig, TransceiverPeer, loopback_candidates_only};
+pub use peer::{
+    InboundAudioPacket, InboundAudioReceiver, NegotiatedAudio, PeerConfig, TransceiverPeer, loopback_candidates_only,
+};
 pub use session::{SessionConfig, SessionEvent, SkydiveSession};
 pub use signaling::{SignalingClient, SignalingResponse, normalize_signaling_url};
 
@@ -26,6 +28,8 @@ pub enum TransceiverError {
     DataChannelClosed,
     #[error("WebRTC connection failed: {0}")]
     ConnectionFailed(String),
+    #[error("failed to send outbound audio frame: {0}")]
+    AudioSendFailed(&'static str),
     #[error("session.created ID ({received}) did not match WebRTC answer ({expected})")]
     SessionIdMismatch { expected: String, received: String },
 }

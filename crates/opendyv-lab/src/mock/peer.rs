@@ -1,35 +1,47 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use async_trait::async_trait;
+use bytes::Bytes;
 use opendyv_protocol::{
     ClientEvent, CloseReason, CommandUpdate, DATACHANNEL_ID, DATACHANNEL_LABEL, OfferRequest, ServerEvent,
 };
 use rtc::ice::mdns::MulticastDnsMode;
+use rtc::media::Sample;
+use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
+use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind};
+use rtc::sdp::SessionDescription;
 use serde_json::json;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit, RTCDataChannelMessage};
+use webrtc::media_stream::MediaStreamTrack;
+use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
     RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription, Registry, SettingEngineBuilder,
     register_default_interceptors,
 };
+use webrtc::rtp_transceiver::RtpSender;
 
 use opendyv_transceiver::loopback_candidates_only;
 
 use super::answer::{AnswerFuture, SdpAnswerer};
+use super::audio::{self, AudioObservation, MOCK_OPUS_CHANNELS, MOCK_OPUS_SAMPLE_RATE};
 use super::lock;
 use super::video::{self, VideoObservation};
 
 const ICE_GATHER_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_OPUS_PAYLOAD_TYPE: u8 = 111;
 
-/// One step a [`MockPeer`] takes on its data channel.
+/// One step a [`MockPeer`] takes on its data channel or outbound media tracks.
 #[derive(Debug, Clone)]
 pub enum PeerAction {
     /// Sends `session.created` with the peer's session ID.
@@ -37,6 +49,11 @@ pub enum PeerAction {
     Event(ServerEvent),
     /// Sends this text as it is, for events the protocol types cannot express.
     Raw(String),
+    /// Writes one Opus audio packet onto the peer's outbound audio track.
+    SendAudio {
+        opus: Bytes,
+        duration: Duration,
+    },
     /// Closes the peer connection, as a server that drops mid-session would.
     Disconnect,
 }
@@ -44,6 +61,14 @@ pub enum PeerAction {
 impl PeerAction {
     pub fn commands(batch_seq: u64, updates: Vec<CommandUpdate>) -> Self {
         Self::Event(ServerEvent::ComputerCommands { batch_seq: Some(batch_seq), updates })
+    }
+
+    pub fn audio_frame(opus: impl Into<Bytes>, duration: Duration) -> Self {
+        Self::SendAudio { opus: opus.into(), duration }
+    }
+
+    pub fn audio_clear() -> Self {
+        Self::Event(ServerEvent::AudioClear {})
     }
 
     pub fn error(code: &str, message: &str) -> Self {
@@ -60,6 +85,8 @@ impl PeerAction {
 pub struct PeerObservation {
     /// Answers that reached their caller.
     pub answered: usize,
+    /// Whether each answered offer negotiated an active `m=audio` media section.
+    pub offered_audio: Vec<bool>,
     pub channel_opened: bool,
     pub channel_closed: bool,
     pub connection_state: Option<RTCPeerConnectionState>,
@@ -70,6 +97,8 @@ pub struct PeerObservation {
     pub send_errors: Vec<String>,
     /// One entry per inbound video track, in the order the tracks arrived.
     pub video: Vec<VideoObservation>,
+    /// One entry per inbound audio track, in the order the tracks arrived.
+    pub audio: Vec<AudioObservation>,
 }
 
 struct PeerShared {
@@ -134,7 +163,7 @@ impl Claim {
         Self { shared: Arc::clone(shared), id, settled: false }
     }
 
-    fn promote(mut self) -> anyhow::Result<()> {
+    fn promote(mut self, offered_audio: bool) -> anyhow::Result<()> {
         self.settled = true;
         let mut connections = lock(&self.shared.connections);
         connections.claims.remove(&self.id);
@@ -142,7 +171,10 @@ impl Claim {
         connections.live.retain(|live| !live.inputs.is_closed());
         connections.live.push(connection);
         drop(connections);
-        self.shared.observed.send_modify(|o| o.answered += 1);
+        self.shared.observed.send_modify(|o| {
+            o.answered += 1;
+            o.offered_audio.push(offered_audio);
+        });
         Ok(())
     }
 }
@@ -236,7 +268,15 @@ impl PeerConnectionEventHandler for MockPeerEvents {
                 }
                 Active::new(&shared.active)
             };
-            video::watch_track(track, self.connection, shared.observed.clone(), active).await;
+            match track.kind().await {
+                RtpCodecKind::Video => {
+                    video::watch_track(track, self.connection, shared.observed.clone(), active).await;
+                }
+                RtpCodecKind::Audio => {
+                    audio::watch_track(track, self.connection, shared.observed.clone(), active).await;
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -298,6 +338,11 @@ impl MockPeer {
         sent.await.context("the mock peer connection has shut down")?.map_err(anyhow::Error::msg)
     }
 
+    /// Writes one Opus audio packet onto the newest ready connection's outbound audio track.
+    pub async fn send_audio_frame(&self, opus: impl Into<Bytes>, duration: Duration) -> anyhow::Result<()> {
+        self.act(vec![PeerAction::audio_frame(opus, duration)]).await
+    }
+
     pub fn observation(&self) -> PeerObservation {
         self.shared.observed.borrow().clone()
     }
@@ -335,7 +380,7 @@ impl MockPeer {
         let _ = self.shared.active.subscribe().wait_for(|n| *n == 0).await;
     }
 
-    async fn answer_offer(&self, offer: &OfferRequest, session_id: &str, claim: u64) -> anyhow::Result<String> {
+    async fn answer_offer(&self, offer: &OfferRequest, session_id: &str, claim: u64) -> anyhow::Result<(String, bool)> {
         let active = {
             let connections = lock(&self.shared.connections);
             anyhow::ensure!(!connections.shut_down, "the mock peer has shut down");
@@ -350,14 +395,23 @@ impl MockPeer {
         let dc_open = Arc::new(AtomicBool::new(false));
         let dc_task = AbortOnDrop(watch_data_channel(Arc::clone(&dc), inputs.clone(), Arc::clone(&dc_open)));
 
+        let offered_audio = offer_has_audio(&offer.transport.sdp);
         let remote = RTCSessionDescription::offer(loopback_candidates_only(&offer.transport.sdp)?)?;
         pc.get().pc.set_remote_description(remote).await?;
+        let pending_audio = if offered_audio { Some(attach_outbound_audio(&pc.get().pc, claim).await?) } else { None };
         let answer = pc.get().pc.create_answer(None).await?;
         let mut gathered = pc.get().gathering.subscribe();
         pc.get().pc.set_local_description(answer).await?;
         let _ =
             tokio::time::timeout(ICE_GATHER_TIMEOUT, gathered.wait_for(|s| *s == RTCIceGatheringState::Complete)).await;
         let sdp = pc.get().pc.local_description().await.context("the mock peer has no local description")?.sdp;
+        let outbound_audio = match pending_audio {
+            Some((track, sender, ssrc)) => {
+                let payload_type = negotiated_opus_payload_type(&sender).await.unwrap_or(DEFAULT_OPUS_PAYLOAD_TYPE);
+                Some(OutboundAudioTrack { track, _sender: sender, ssrc, payload_type })
+            }
+            None => None,
+        };
 
         let mut connections = lock(&self.shared.connections);
         anyhow::ensure!(!connections.shut_down, "the mock peer has shut down");
@@ -370,12 +424,13 @@ impl MockPeer {
             observed: self.shared.observed.clone(),
             pc,
             dc,
+            outbound_audio,
             ready,
             dc_task,
         };
         tokio::spawn(run_connection(Arc::downgrade(&self.shared), peer, rx, active));
         connections.provisional.insert(claim, connection);
-        Ok(sdp)
+        Ok((sdp, offered_audio))
     }
 }
 
@@ -389,8 +444,8 @@ impl SdpAnswerer for MockPeer {
             let claim = Claim::new(&peer.shared);
             let id = claim.id;
             let mut task = AbortOnDrop(tokio::spawn(async move { peer.answer_offer(&offer, &session_id, id).await }));
-            let sdp = (&mut task.0).await.context("the mock peer's answer task failed")??;
-            claim.promote()?;
+            let (sdp, offered_audio) = (&mut task.0).await.context("the mock peer's answer task failed")??;
+            claim.promote(offered_audio)?;
             Ok(sdp)
         })
     }
@@ -561,11 +616,71 @@ async fn run_connection(
     drop(active);
 }
 
+struct OutboundAudioTrack {
+    track: Arc<TrackLocalStaticSample>,
+    #[allow(dead_code)]
+    _sender: Arc<dyn RtpSender>,
+    ssrc: u32,
+    payload_type: u8,
+}
+
+fn offer_has_audio(sdp: &str) -> bool {
+    let Ok(parsed) = SessionDescription::unmarshal(&mut Cursor::new(sdp.as_bytes())) else {
+        return false;
+    };
+    parsed.media_descriptions.iter().any(|media| {
+        media.media_name.media.eq_ignore_ascii_case("audio")
+            && media.media_name.port.value != 0
+            && !media.attributes.iter().any(|attr| attr.key.eq_ignore_ascii_case("inactive"))
+    })
+}
+
+async fn attach_outbound_audio(
+    pc: &Arc<dyn PeerConnection>,
+    claim: u64,
+) -> anyhow::Result<(Arc<TrackLocalStaticSample>, Arc<dyn RtpSender>, u32)> {
+    let ssrc = 0x534B_5901u32.wrapping_add(claim as u32);
+    let opus_codec = RTCRtpCodec {
+        mime_type: MIME_TYPE_OPUS.to_owned(),
+        clock_rate: MOCK_OPUS_SAMPLE_RATE,
+        channels: MOCK_OPUS_CHANNELS as u16,
+        sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+        rtcp_feedback: vec![],
+    };
+    let track = Arc::new(TrackLocalStaticSample::new(
+        Instant::now(),
+        MediaStreamTrack::new(
+            "assistant".to_owned(),
+            "assistant-audio".to_owned(),
+            "assistant-audio".to_owned(),
+            RtpCodecKind::Audio,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(ssrc), ..Default::default() },
+                codec: opus_codec,
+                ..Default::default()
+            }],
+        ),
+    )?);
+    let sender = pc.add_track(Arc::clone(&track) as Arc<dyn TrackLocal>).await?;
+    Ok((track, sender, ssrc))
+}
+
+async fn negotiated_opus_payload_type(sender: &Arc<dyn RtpSender>) -> Option<u8> {
+    let params = sender.get_parameters().await.ok()?;
+    params
+        .rtp_parameters
+        .codecs
+        .iter()
+        .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_OPUS))
+        .map(|codec| codec.payload_type)
+}
+
 struct ConnectionPeer {
     session_id: String,
     observed: watch::Sender<PeerObservation>,
     pc: Arc<MockPeerHandle>,
     dc: Arc<dyn DataChannel>,
+    outbound_audio: Option<OutboundAudioTrack>,
     ready: Arc<AtomicBool>,
     #[allow(dead_code)]
     dc_task: AbortOnDrop<()>,
@@ -589,6 +704,18 @@ impl ConnectionPeer {
             }
             PeerAction::Event(event) => serde_json::to_string(event).map_err(|err| err.to_string())?,
             PeerAction::Raw(text) => text.clone(),
+            PeerAction::SendAudio { opus, duration } => {
+                let audio = self
+                    .outbound_audio
+                    .as_ref()
+                    .ok_or_else(|| "mock peer connection negotiated without audio".to_string())?;
+                return audio
+                    .track
+                    .sample_writer(audio.ssrc, audio.payload_type)
+                    .write_sample(&Sample { data: opus.clone(), duration: *duration, ..Sample::new(Instant::now()) })
+                    .await
+                    .map_err(|err| err.to_string());
+            }
             PeerAction::Disconnect => {
                 let _ = self.dc.close().await;
                 let res = self.pc.close().await.map_err(|err| err.to_string());

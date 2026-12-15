@@ -144,7 +144,8 @@ events.
    live session against `opendyv-lab`:
    - **Dry-run isolation (X11 and Wayland):** run the `opendyv` CLI binary
      through `opendyv exec --dry-run` for every DSL line and `opendyv run
-     --dry-run --no-video --no-ice-servers --no-discovery` against the local
+     --dry-run --no-video --no-audio --no-ice-servers --no-discovery` against
+     the local
      `MockServer`/`MockPeer` WebRTC peer for every structured desktop command.
      Confirm every call returns `ok: true` with output `"dry-run"` and zero
      synthetic input events reach `opendyv-lab`. On Wayland with

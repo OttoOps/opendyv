@@ -1,0 +1,181 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use opendyv_auth::{AuthSource, Credentials};
+use opendyv_lab::mock::{
+    AudioObservation, MOCK_OPUS_CHANNELS, MOCK_OPUS_FRAME_DURATION, MOCK_OPUS_FRAME_SAMPLES_PER_CHANNEL,
+    MOCK_OPUS_SAMPLE_RATE, MockConfig, MockPeer, MockServer, PeerAction, PeerObservation, encode_synthetic_opus_tone,
+};
+use opendyv_protocol::{ClientEvent, ServerEvent};
+use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession};
+use opus_pure::OpusDecoder;
+
+const WAIT: Duration = Duration::from_secs(15);
+
+fn creds() -> Credentials {
+    Credentials {
+        access_token: "synthetic-audio-token".into(),
+        account_id: Some("acct-synthetic".into()),
+        source: AuthSource::EnvVar,
+    }
+}
+
+fn session_config(signaling_url: String, enable_audio: bool) -> SessionConfig {
+    SessionConfig {
+        signaling_url: Some(signaling_url),
+        enable_audio,
+        peer: PeerConfig { ice_servers: vec![], loopback_only: true, ..PeerConfig::default() },
+        session_created_timeout: WAIT,
+        ..SessionConfig::default()
+    }
+}
+
+fn first_audio(observation: &PeerObservation) -> Option<&AudioObservation> {
+    observation.audio.first()
+}
+
+#[tokio::test]
+async fn outbound_and_inbound_opus_frames_round_trip_through_mock_peer() {
+    let client_frames = encode_synthetic_opus_tone(440.0, 0.5, 8).unwrap();
+    let server_frames = encode_synthetic_opus_tone(880.0, 0.4, 6).unwrap();
+
+    let peer = MockPeer::new();
+    let server =
+        MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..MockConfig::default() }).await.unwrap();
+    let mut session = SkydiveSession::connect(&creds(), session_config(server.signaling_url(), true)).await.unwrap();
+    assert!(session.audio_enabled());
+    let mut inbound_audio = session.take_audio_receiver().expect("audio receiver should be present");
+    assert!(session.take_audio_receiver().is_none());
+
+    let seen = peer.wait_until(WAIT, |o| o.channel_opened && o.answered == 1).await.unwrap();
+    assert_eq!(seen.offered_audio, vec![true]);
+
+    // 1. Client -> MockPeer outbound Opus delivery.
+    for (idx, opus) in client_frames.iter().enumerate() {
+        session.push_audio_frame(opus.clone(), MOCK_OPUS_FRAME_DURATION).await.unwrap();
+        peer.wait_until(WAIT, |o| first_audio(o).is_some_and(|a| a.frames + a.error_count > idx))
+            .await
+            .unwrap_or_else(|err| panic!("{err} after outbound audio frame {idx}: {:?}", peer.observation().audio));
+    }
+
+    let seen = peer.observation();
+    assert_eq!(seen.audio.len(), 1, "{:?}", seen.audio);
+    let audio = first_audio(&seen).unwrap();
+    assert!(audio.errors.is_empty(), "{:?}", audio.errors);
+    assert_eq!(audio.connection, 0);
+    assert!(audio.mime_type.eq_ignore_ascii_case("audio/opus"), "{}", audio.mime_type);
+    assert_eq!(audio.frames, client_frames.len());
+    assert_eq!(audio.decoded_samples_per_channel, client_frames.len() * MOCK_OPUS_FRAME_SAMPLES_PER_CHANNEL);
+    assert!(
+        audio.last_peak_amplitude.is_some_and(|peak| peak > 0.25),
+        "expected audible decoded sine peak, got {:?}",
+        audio.last_peak_amplitude
+    );
+    assert!(audio.last_rms.is_some_and(|rms| rms > 0.15), "expected audible RMS, got {:?}", audio.last_rms);
+
+    // 2. MockPeer -> Client inbound Opus delivery.
+    let mut decoder = OpusDecoder::new(MOCK_OPUS_SAMPLE_RATE as i32, MOCK_OPUS_CHANNELS).unwrap();
+    let mut pcm_buf = vec![0.0f32; 5_760 * MOCK_OPUS_CHANNELS];
+    for expected in &server_frames {
+        peer.send_audio_frame(expected.clone(), MOCK_OPUS_FRAME_DURATION).await.unwrap();
+        let received = tokio::time::timeout(WAIT, inbound_audio.recv())
+            .await
+            .expect("timed out waiting for inbound Opus frame from MockPeer")
+            .expect("inbound audio receiver closed unexpectedly");
+        assert_eq!(&received.opus, expected);
+        let decoded_samples = decoder.decode(&received.opus, 5_760, &mut pcm_buf).unwrap();
+        assert_eq!(decoded_samples, MOCK_OPUS_FRAME_SAMPLES_PER_CHANNEL);
+    }
+
+    // 3. Deterministic teardown closes the observed audio track cleanly.
+    session.close().await.unwrap();
+    let seen = peer.wait_until(WAIT, |o| o.channel_closed && first_audio(o).is_some_and(|a| a.closed)).await.unwrap();
+    assert!(first_audio(&seen).unwrap().errors.is_empty(), "{:?}", seen.audio);
+    assert!(tokio::time::timeout(WAIT, inbound_audio.recv()).await.unwrap().is_none());
+
+    peer.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn no_audio_session_negotiates_without_audio_track() {
+    let peer = MockPeer::new();
+    let server =
+        MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..MockConfig::default() }).await.unwrap();
+    let mut session = SkydiveSession::connect(&creds(), session_config(server.signaling_url(), false)).await.unwrap();
+
+    assert!(!session.audio_enabled());
+    assert!(session.take_audio_receiver().is_none());
+
+    let seen = peer.wait_until(WAIT, |o| o.channel_opened && o.answered == 1).await.unwrap();
+    assert_eq!(seen.offered_audio, vec![false]);
+    assert!(seen.audio.is_empty(), "expected no inbound audio track: {:?}", seen.audio);
+
+    let frame = encode_synthetic_opus_tone(440.0, 0.3, 1).unwrap().pop().unwrap();
+    let err = peer
+        .send_audio_frame(frame, MOCK_OPUS_FRAME_DURATION)
+        .await
+        .expect_err("sending audio on a --no-audio connection must fail");
+    assert!(err.to_string().contains("without audio"), "{err}");
+
+    session.send_text("headless text prompt").await.unwrap();
+    let received = peer.wait_for_received(1, WAIT).await.unwrap();
+    assert!(matches!(received, ClientEvent::InputTextAppend { text, .. } if text == "headless text prompt"));
+
+    session.close().await.unwrap();
+    peer.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn server_and_client_audio_clear_advance_epoch_and_filter_pre_clear_packets() {
+    let frames = encode_synthetic_opus_tone(520.0, 0.4, 6).unwrap();
+
+    let peer = MockPeer::new();
+    let server =
+        MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..MockConfig::default() }).await.unwrap();
+    let mut session = SkydiveSession::connect(&creds(), session_config(server.signaling_url(), true)).await.unwrap();
+    let mut inbound_audio = session.take_audio_receiver().unwrap();
+    let mut clear_watcher = session.audio_clear_watcher();
+    assert_eq!(*clear_watcher.borrow(), 0);
+
+    peer.wait_until(WAIT, |o| o.channel_opened).await.unwrap();
+
+    // Queue pre-clear frames without reading them yet, then send server audio_clear.
+    peer.send_audio_frame(frames[0].clone(), MOCK_OPUS_FRAME_DURATION).await.unwrap();
+    peer.send_audio_frame(frames[1].clone(), MOCK_OPUS_FRAME_DURATION).await.unwrap();
+    let first = tokio::time::timeout(WAIT, inbound_audio.recv()).await.unwrap().unwrap();
+    assert_eq!(first.clear_epoch, 0);
+
+    // Server issues audio_clear -> epoch advances to 1.
+    peer.act(vec![PeerAction::audio_clear()]).await.unwrap();
+    tokio::time::timeout(WAIT, clear_watcher.wait_for(|&e| e >= 1)).await.unwrap().unwrap();
+    let ev = tokio::time::timeout(WAIT, session.next_event()).await.unwrap().unwrap();
+    assert!(matches!(ev, ServerEvent::AudioClear {}), "{ev:?}");
+    inbound_audio.advance_min_clear_epoch(session.audio_clear_epoch());
+
+    // Wait briefly so the reader task observes the new epoch before the post-clear packet arrives.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    peer.send_audio_frame(frames[2].clone(), MOCK_OPUS_FRAME_DURATION).await.unwrap();
+    let after_server_clear = tokio::time::timeout(WAIT, inbound_audio.recv()).await.unwrap().unwrap();
+    assert_eq!(after_server_clear.opus, frames[2]);
+    assert!(after_server_clear.clear_epoch >= 1);
+
+    // Client initiates audio_clear -> epoch advances to 2 and ClientEvent::AudioClear reaches MockPeer.
+    session.clear_audio().await.unwrap();
+    tokio::time::timeout(WAIT, clear_watcher.wait_for(|&e| e >= 2)).await.unwrap().unwrap();
+    inbound_audio.advance_min_clear_epoch(session.audio_clear_epoch());
+
+    let seen_clear = peer.wait_for_received(1, WAIT).await.unwrap();
+    assert!(matches!(seen_clear, ClientEvent::AudioClear {}), "{seen_clear:?}");
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    peer.send_audio_frame(frames[3].clone(), MOCK_OPUS_FRAME_DURATION).await.unwrap();
+    let after_client_clear = tokio::time::timeout(WAIT, inbound_audio.recv()).await.unwrap().unwrap();
+    assert_eq!(after_client_clear.opus, frames[3]);
+    assert!(after_client_clear.clear_epoch >= 2);
+
+    session.close().await.unwrap();
+    peer.shutdown().await;
+    server.shutdown().await;
+}

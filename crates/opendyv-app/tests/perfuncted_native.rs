@@ -232,6 +232,7 @@ async fn run_session_regression(desktop: &Desktop, path: &OsStr, x11: bool) {
     cli.args([
         "run",
         "--no-video",
+        "--no-audio",
         "--no-ice-servers",
         "--signaling-url",
         &server.signaling_url(),

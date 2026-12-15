@@ -1567,6 +1567,7 @@ fn run_app_dry_run_session(
                 "run",
                 "--dry-run",
                 "--no-video",
+                "--no-audio",
                 "--no-ice-servers",
                 "--no-discovery",
                 "--signaling-url",

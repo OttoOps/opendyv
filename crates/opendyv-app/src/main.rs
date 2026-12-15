@@ -80,9 +80,12 @@ enum Commands {
         /// Do not execute real mouse/keyboard actions; log commands only
         #[arg(long)]
         dry_run: bool,
-        /// Disable screen capture/video stream (signaling & DataChannel only)
+        /// Disable screen capture/video stream (audio stays enabled unless --no-audio is also passed)
         #[arg(long)]
         no_video: bool,
+        /// Disable microphone capture, remote audio playback, and WebRTC audio track negotiation (combine with --dry-run on display-less headless hosts)
+        #[arg(long)]
+        no_audio: bool,
         /// Emit batched startup/command timing telemetry.report events over the DataChannel
         #[arg(long)]
         telemetry_report: bool,
@@ -179,6 +182,7 @@ async fn main() -> Result<()> {
             max_width,
             dry_run,
             no_video,
+            no_audio,
             telemetry_report,
             ice_servers,
             no_ice_servers,
@@ -194,6 +198,7 @@ async fn main() -> Result<()> {
                 max_width,
                 dry_run,
                 no_video,
+                no_audio,
                 send_telemetry_reports: telemetry_report,
                 ice_servers: ice_server_override(ice_servers, no_ice_servers),
             })
@@ -1112,9 +1117,19 @@ mod tests {
             "--no-discovery",
         ])
         .unwrap();
-        let Commands::Run { backend_url, no_discovery, .. } = cli.command else { panic!("not a run command") };
+        let Commands::Run { backend_url, no_discovery, no_audio, .. } = cli.command else {
+            panic!("not a run command")
+        };
         assert_eq!(backend_url.as_deref(), Some("http://127.0.0.1:9000/backend-api"));
         assert!(no_discovery);
+        assert!(!no_audio);
+    }
+
+    #[test]
+    fn run_parses_no_audio_flag() {
+        let cli = Cli::try_parse_from(["opendyv", "run", "--no-audio"]).unwrap();
+        let Commands::Run { no_audio, .. } = cli.command else { panic!("not a run command") };
+        assert!(no_audio);
     }
 
     #[test]
