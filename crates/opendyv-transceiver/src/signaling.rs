@@ -57,6 +57,8 @@ impl SignalingClient {
     fn prepare_session(&self, mut session: SkydiveAppBootstrap) -> SkydiveAppBootstrap {
         if self.uses_realtime_sd() {
             session.session_type = Some("skydive".into());
+            // On 2026-12-15, the live endpoint listed only "macos" and "windows" here.
+            // It rejected "linux" over the DataChannel before session.created.
             session.computer = Some(opendyv_protocol::bootstrap::Computer { platform: std::env::consts::OS.into() });
         }
         session
