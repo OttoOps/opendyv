@@ -26,7 +26,7 @@ const MAX_TEXT_BYTES: usize = 4096;
 const MAX_SCROLL_CLICKS: u32 = 120;
 const X11_LAYOUT_TIMEOUT: Duration = Duration::from_secs(2);
 
-type X11Layout = Arc<dyn Fn(String, u32) -> Result<X11InputSnapshot, PlatformError> + Send + Sync>;
+type X11Layout = Arc<dyn Fn(String, u32, Instant) -> Result<X11InputSnapshot, PlatformError> + Send + Sync>;
 
 pub(crate) struct Perfuncted {
     executable: PathBuf,
@@ -91,8 +91,8 @@ impl Perfuncted {
             modern: OnceCell::new(),
             selected_output: std::sync::OnceLock::new(),
             script: Mutex::new(None),
-            x11_layout: Arc::new(|display, output| {
-                crate::capture::x11_input_snapshot(&display, output, Instant::now() + X11_LAYOUT_TIMEOUT)
+            x11_layout: Arc::new(|display, output, deadline| {
+                crate::capture::x11_input_snapshot(&display, output, deadline)
             }),
             uinput: c"/dev/uinput",
         })
@@ -384,11 +384,13 @@ impl Perfuncted {
         let display = display.to_str().ok_or_else(|| input_error("X11 DISPLAY is not valid UTF-8"))?.to_owned();
         let layout = Arc::clone(&self.x11_layout);
         let output = selected.id;
-        let query = tokio::task::spawn_blocking(move || layout(display, output));
+        let deadline = Instant::now() + X11_LAYOUT_TIMEOUT;
+        let query = tokio::task::spawn_blocking(move || layout(display, output, deadline));
         let snapshot = tokio::select! {
             biased;
             _ = wait_for_command_cancellation(cancellation) => return Err(input_error("pf command cancelled")),
             _ = tokio::signal::ctrl_c() => return Err(input_error("pf command interrupted")),
+            _ = tokio::time::sleep_until(deadline.into()) => return Err(input_error("X11 output check timed out")),
             result = query => result.map_err(|_| input_error("X11 output check did not complete"))?,
         };
         let snapshot =
@@ -995,6 +997,7 @@ mod tests {
     struct FakePf {
         dir: PathBuf,
         layout: Arc<std::sync::Mutex<X11InputSnapshot>>,
+        queued: Arc<std::sync::Mutex<std::collections::VecDeque<X11InputSnapshot>>>,
         backend: Perfuncted,
     }
 
@@ -1013,13 +1016,12 @@ mod tests {
                  "scale": 1, "scale_numerator": 1, "scale_denominator": 1},
             ]);
             let script = format!(
-                "#!/bin/sh\nset -eu\ncd '{dir}'\ncase \"$1\" in\n\
+                "#!/bin/sh\nset -eu\ncd \"$(dirname \"$0\")\"\ncase \"$1\" in\n\
                  version) echo 'pf 2.3.1'; exit 0 ;;\n\
                  cursor) read -r x y < pos; printf '{cursor}\\n' \"$x\" \"$y\"; exit 0 ;;\n\
                  output) cat outputs.json; exit 0 ;;\n\
                  esac\nprintf '%s\\n' \"$*\" >> input\n\
                  if [ \"$1\" = move ]; then echo \"$3 $5\" > pos; fi\n",
-                dir = dir.display(),
             );
             let staged = dir.join("pf.tmp");
             std::fs::write(&staged, script).unwrap();
@@ -1030,6 +1032,8 @@ mod tests {
             std::fs::write(dir.join("outputs.json"), outputs.to_string()).unwrap();
             let layout = Arc::new(std::sync::Mutex::new(dual_head()));
             let live = Arc::clone(&layout);
+            let queued = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+            let next = Arc::clone(&queued);
             let backend = Perfuncted {
                 executable_id: FileIdentity::read(&executable).unwrap(),
                 executable,
@@ -1037,13 +1041,13 @@ mod tests {
                 modern: OnceCell::new(),
                 selected_output: std::sync::OnceLock::new(),
                 script: Mutex::new(None),
-                x11_layout: Arc::new(move |display, _| {
+                x11_layout: Arc::new(move |display, _, _| {
                     assert_eq!(display, ":fake");
-                    Ok(live.lock().unwrap().clone())
+                    Ok(next.lock().unwrap().pop_front().unwrap_or_else(|| live.lock().unwrap().clone()))
                 }),
                 uinput: c"/nonexistent/opendyv-test-uinput",
             };
-            Self { dir, layout, backend }
+            Self { dir, layout, queued, backend }
         }
 
         fn input(&self) -> Vec<String> {
@@ -1137,7 +1141,7 @@ mod tests {
         let scroll = r#"{"type":"scroll","dy":1}"#;
         pf.run(&selected, scroll).await.unwrap();
         assert_eq!(pf.input(), ["scroll down --clicks 1"]);
-        let mirrored = X11InputSnapshot { active_outputs: vec![10, 12], ..single };
+        let mirrored = X11InputSnapshot { active_outputs: vec![10, 12], ..single.clone() };
         for live in [X11InputSnapshot { crtc, ..dual_head() }, mirrored] {
             *pf.layout.lock().unwrap() = live;
             for json in [scroll, r#"{"type":"click"}"#] {
@@ -1148,6 +1152,12 @@ mod tests {
             }
         }
         assert_eq!(pf.input().len(), 1);
+        pf.queued.lock().unwrap().extend([single.clone(), X11InputSnapshot { crtc, ..dual_head() }]);
+        let Err(err) = pf.run(&selected, r#"{"type":"scroll","dx":1,"dy":1}"#).await else {
+            panic!("two-axis scroll ran its second axis after a second output appeared");
+        };
+        assert!(err.to_string().contains("exactly one output"), "{err}");
+        assert_eq!(pf.input(), ["scroll down --clicks 1", "scroll down --clicks 1"]);
     }
 
     #[tokio::test]
