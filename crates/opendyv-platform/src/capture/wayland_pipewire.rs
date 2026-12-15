@@ -459,6 +459,9 @@ pub(super) fn reconcile_portal_stream_display(
                 .into(),
         ));
     }
+    if !discovery.has_portal_layout() {
+        return Err(PlatformError::Capture("Cannot verify the native Wayland monitor layout".into()));
+    }
     if let Some(source_type) = stream.source_type
         && source_type != SOURCE_TYPE_MONITOR
     {
@@ -490,6 +493,9 @@ pub(super) fn reconcile_portal_stream_display(
     }
 
     let requested = resolve_capture_target(discovery, target, true)?;
+    if let CaptureTarget::Display(expected) = target {
+        verify_wayland_display_unchanged(expected, &requested)?;
+    }
 
     // Match in strict precedence tiers without mixing logical and scaled-physical coordinate spaces
     // in the same pass, so mixed-DPI multi-monitor layouts never become falsely ambiguous.
@@ -560,16 +566,7 @@ pub(super) fn reconcile_portal_stream_display(
         .or(matched_by_pos_and_size)
         .or(matched_by_pos)
         .or_else(|| {
-            // On a complete, authoritative single-monitor snapshot, accept either a completely bare
-            // stream (e.g. headless xdg-desktop-portal-wlr) OR a size-only stream whose size
-            // matches the full display (e.g. KDE Plasma 6.3 single-monitor share, which omits
-            // position and mapping_id). Incomplete hotplug snapshots (`!geometry_authoritative`)
-            // and partial regions are rejected.
-            if discovery.geometry_authoritative
-                && discovery.displays.len() == 1
-                && stream.mapping_id.is_none()
-                && stream.position.is_none()
-            {
+            if discovery.displays.len() == 1 && stream.mapping_id.is_none() && stream.position.is_none() {
                 let only = &discovery.displays[0];
                 match stream_size {
                     None => Some(only.clone()),
@@ -2548,6 +2545,44 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn fractional_stream_uses_complete_native_geometry_and_rejects_stale_targets() {
+        let discovery = crate::display::gnome_fractional_discovery();
+        let primary = discovery.primary_for_input_backend(crate::InputBackendKind::LinuxWaylandPortal).unwrap();
+        let target = CaptureTarget::Display(primary.clone());
+        let mut stream = PortalStreamInfo {
+            node_id: 42,
+            pipewire_serial: None,
+            position: None,
+            size: None,
+            source_type: Some(SOURCE_TYPE_MONITOR),
+            mapping_id: None,
+        };
+        for position in [None, Some((0, 0))] {
+            stream.position = position;
+            for size in [None, Some((3072, 1728)), Some((3840, 2160))] {
+                stream.size = size;
+                assert_eq!(
+                    reconcile_portal_stream_display(&discovery, &target, &stream).unwrap(),
+                    (primary.clone(), (3840, 2160))
+                );
+            }
+            for size in [(6144, 3456), (800, 600)] {
+                stream.size = Some(size);
+                assert!(reconcile_portal_stream_display(&discovery, &target, &stream).is_err());
+            }
+        }
+        stream.size = Some((3072, 1728));
+        stream.position = Some((1, 0));
+        assert!(reconcile_portal_stream_display(&discovery, &target, &stream).is_err());
+        stream.position = Some((0, 0));
+        let stale = CaptureTarget::Display(DisplayInfo { width: 3840, ..primary });
+        assert!(reconcile_portal_stream_display(&discovery, &stale, &stream).is_err());
+        let mut incomplete = discovery;
+        incomplete.wayland_hidpi_geometry_authoritative = false;
+        assert!(reconcile_portal_stream_display(&incomplete, &target, &stream).is_err());
     }
 
     #[test]

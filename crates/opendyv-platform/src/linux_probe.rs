@@ -300,6 +300,9 @@ fn evaluate_capture_readiness(
                     &mut remediation,
                     "Verify your Wayland compositor socket ($WAYLAND_DISPLAY / $XDG_RUNTIME_DIR), or run: opendyv run --no-video",
                 );
+            } else if !discovery.has_portal_layout() {
+                hard_issues.push("native Wayland monitor layout cannot be verified");
+                push_unique(&mut remediation, "Verify xdg-output geometry and the current display mode");
             }
 
             if !linux.portal.session_bus_available {
@@ -1381,6 +1384,24 @@ mod tests {
         assert!(readiness.input.remediation.is_empty());
         assert_eq!(readiness.audio.status, ReadinessStatus::Ready);
         assert!(readiness.audio.remediation.is_empty());
+
+        let fractional = crate::display::gnome_fractional_discovery();
+        let backend =
+            crate::input::select_input_backend(DisplayServer::Wayland, false, linux.portal.is_eis_ready(), true, true);
+        assert_eq!(backend, InputBackendKind::LinuxWaylandPortal);
+        let scaled = evaluate_platform_readiness(
+            DisplayServer::Wayland,
+            backend,
+            &fractional,
+            &sample_audio_both(),
+            Some(&linux),
+        );
+        assert_eq!(scaled, readiness);
+        assert_eq!(
+            evaluate_input_readiness(DisplayServer::Wayland, InputBackendKind::LinuxYdotool, &fractional, Some(&linux))
+                .status,
+            ReadinessStatus::Unavailable
+        );
 
         // Kernel PCM inventory without accessible /dev/snd nodes (e.g. container) must degrade audio.
         let mut container_audio = linux.clone();

@@ -63,9 +63,7 @@ pub struct DisplayDiscovery {
     /// `true` when the discovered layout is complete, verified against the active capture
     /// coordinate space, and authoritative for absolute input targeting.
     pub geometry_authoritative: bool,
-    /// `true` when Wayland output geometry itself (`xdg-output` + current mode) is authoritative
-    /// and matched the active XWayland primary, differing only by XWayland's physical-vs-logical
-    /// HiDPI scaling (safe for native Wayland Portal/EIS or origin-anchored HiDPI `ydotool`).
+    /// Native Wayland geometry verified despite a scaled XWayland primary.
     pub(crate) wayland_hidpi_geometry_authoritative: bool,
 }
 
@@ -105,20 +103,33 @@ impl DisplayDiscovery {
     /// Returns the primary display only when the discovered layout is complete and authoritative
     /// for the given `backend`.
     ///
-    /// Native Wayland backends (`LinuxWaylandPortal` and origin-anchored `LinuxYdotool`) operate
-    /// directly on Wayland outputs rather than XWayland, so a matched HiDPI XWayland
-    /// physical-vs-logical rectangle difference does not disqualify an otherwise authoritative
-    /// Wayland layout.
+    /// Portal/EIS uses native logical coordinates. Only integer HiDPI layouts can
+    /// also use the physical-coordinate fallback when XWayland disagrees.
     pub fn primary_for_input_backend(&self, backend: crate::InputBackendKind) -> Result<DisplayInfo, PlatformError> {
-        if self.has_authoritative_layout() {
+        if backend == crate::InputBackendKind::LinuxWaylandPortal {
+            if !self.has_portal_layout() {
+                return Err(PlatformError::Capture(
+                    "Wayland display layout is not authoritative for portal input".into(),
+                ));
+            }
             return self.primary_display();
         }
-        if self.wayland_hidpi_geometry_authoritative
-            && matches!(backend, crate::InputBackendKind::LinuxWaylandPortal | crate::InputBackendKind::LinuxYdotool)
+        if backend == crate::InputBackendKind::LinuxYdotool
+            && self.wayland_hidpi_geometry_authoritative
+            && self.has_portal_layout()
         {
-            return self.primary_display();
+            let primary = self.primary_display()?;
+            if primary.scale_factor.fract() == 0.0 {
+                return Ok(primary);
+            }
         }
         self.primary_for_input()
+    }
+
+    pub(crate) fn has_portal_layout(&self) -> bool {
+        self.coordinate_space == DisplayCoordinateSpace::Logical
+            && (self.geometry_authoritative || self.wayland_hidpi_geometry_authoritative)
+            && self.displays.iter().filter(|d| d.is_primary).count() == 1
     }
 
     /// Returns logical `(width, height)` for a display discovered in this snapshot.
@@ -340,28 +351,30 @@ fn apply_primary_hint(
     physical_sizes: &BTreeMap<u32, (u32, u32)>,
     hint: &PrimaryHint,
 ) -> Option<usize> {
-    let matched_idx = (!hint.name.trim().is_empty())
-        .then(|| displays.iter().position(|d| d.name == hint.name))
-        .flatten()
-        .or_else(|| {
-            unique_match(displays, |d| (d.x, d.y, d.width, d.height) == (hint.x, hint.y, hint.width, hint.height))
-        })
-        .or_else(|| {
-            // XWayland may expose physical pixel rectangles while Wayland reports logical dimensions.
-            unique_match(displays, |d| {
-                let (pw, ph) = physical_sizes
-                    .get(&d.id)
-                    .copied()
-                    .unwrap_or_else(|| d.physical_size_in(DisplayCoordinateSpace::Logical));
-                if (pw, ph) != (hint.width, hint.height) {
-                    return false;
-                }
-                let scale = d.effective_scale_factor();
-                let sx = (f64::from(d.x) * scale).round() as i32;
-                let sy = (f64::from(d.y) * scale).round() as i32;
-                (d.x, d.y) == (hint.x, hint.y) || (sx, sy) == (hint.x, hint.y)
-            })
-        })?;
+    let matched_idx = if displays.iter().any(|d| d.name == hint.name) {
+        unique_match(displays, |d| d.name == hint.name)
+    } else if hint.name.starts_with("XWAYLAND") || hint.name.is_empty() {
+        unique_match(displays, |d| (d.x, d.y, d.width, d.height) == (hint.x, hint.y, hint.width, hint.height)).or_else(
+            || {
+                // XWayland may expose physical pixel rectangles while Wayland reports logical dimensions.
+                unique_match(displays, |d| {
+                    let (pw, ph) = physical_sizes
+                        .get(&d.id)
+                        .copied()
+                        .unwrap_or_else(|| d.physical_size_in(DisplayCoordinateSpace::Logical));
+                    if (pw, ph) != (hint.width, hint.height) {
+                        return false;
+                    }
+                    let scale = d.effective_scale_factor();
+                    let sx = (f64::from(d.x) * scale).round() as i32;
+                    let sy = (f64::from(d.y) * scale).round() as i32;
+                    (d.x, d.y) == (hint.x, hint.y) || (sx, sy) == (hint.x, hint.y)
+                })
+            },
+        )
+    } else {
+        None
+    }?;
 
     for (idx, display) in displays.iter_mut().enumerate() {
         display.is_primary = idx == matched_idx;
@@ -370,74 +383,81 @@ fn apply_primary_hint(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn reconcile_xwayland_alignment(discovery: &mut DisplayDiscovery, x11_result: Result<DisplayDiscovery, PlatformError>) {
-    let x11_discovery = match x11_result {
-        Ok(x11_discovery) => x11_discovery,
-        Err(err) => {
-            tracing::warn!("Could not verify XWayland RandR primary ({err}); marking layout non-authoritative");
-            discovery.geometry_authoritative = false;
-            return;
+#[derive(Default)]
+struct LayoutWarning(Option<String>);
+
+#[cfg(any(target_os = "linux", test))]
+impl LayoutWarning {
+    fn update(&mut self, warning: Option<String>) -> Option<&str> {
+        if self.0 == warning {
+            return None;
         }
-    };
+        self.0 = warning;
+        self.0.as_deref()
+    }
+}
 
-    if !x11_discovery.geometry_authoritative || x11_discovery.displays.is_empty() {
-        tracing::warn!("XWayland RandR layout is non-authoritative or empty; marking Wayland layout non-authoritative");
-        discovery.geometry_authoritative = false;
-        return;
+#[cfg(target_os = "linux")]
+fn report_layout_warning(warning: Option<String>) {
+    static LAST: std::sync::Mutex<LayoutWarning> = std::sync::Mutex::new(LayoutWarning(None));
+    let changed = LAST.lock().unwrap_or_else(|e| e.into_inner()).update(warning).map(str::to_owned);
+    if let Some(message) = changed {
+        tracing::warn!("{message}");
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn reconcile_xwayland_alignment(
+    discovery: &mut DisplayDiscovery,
+    x11_result: Result<DisplayDiscovery, PlatformError>,
+    single_output_scale: Option<u32>,
+) -> Option<String> {
+    let complete = std::mem::take(&mut discovery.geometry_authoritative);
+    discovery.wayland_hidpi_geometry_authoritative = false;
+    let x11 = match x11_result {
+        Ok(x11) if x11.geometry_authoritative && !x11.displays.is_empty() => x11,
+        Ok(_) => return Some("XWayland RandR layout is non-authoritative or empty".into()),
+        Err(err) => return Some(format!("Could not verify XWayland RandR primary ({err})")),
+    };
+    let Some(primary) = unique_match(&x11.displays, |d| d.is_primary) else {
+        return Some("XWayland RandR has no unique primary".into());
+    };
+    let hint = PrimaryHint::from(&x11.displays[primary]);
+    let Some(idx) = apply_primary_hint(&mut discovery.displays, &discovery.physical_sizes, &hint) else {
+        return Some(format!("Could not match XWayland RandR primary {hint:?} to a unique Wayland output"));
+    };
+    let matched = &discovery.displays[idx];
+    let same_origin = (matched.x, matched.y) == (hint.x, hint.y);
+    let size = (hint.width, hint.height);
+    if same_origin && (matched.width, matched.height) == size {
+        discovery.geometry_authoritative = complete;
+        return None;
     }
 
-    let Ok(x11_primary) = x11_discovery.primary_display() else {
-        discovery.geometry_authoritative = false;
-        return;
-    };
-    let hint = PrimaryHint::from(&x11_primary);
-    let Some(matched_idx) = apply_primary_hint(&mut discovery.displays, &discovery.physical_sizes, &hint) else {
-        tracing::warn!(
-            "Could not match XWayland RandR primary {:?} to Wayland outputs; marking layout non-authoritative",
-            hint.name
-        );
-        discovery.geometry_authoritative = false;
-        return;
-    };
-
-    // Require an exact 1:1 rectangle match between the Wayland logical output and the active
-    // XWayland RandR primary before authorizing live input while $DISPLAY is active, so scaled
-    // XWayland coordinate mismatches cannot misplace clicks under either Enigo/xdo or ydotool.
-    let matched = &discovery.displays[matched_idx];
-    let rect_matches_xwayland =
-        (matched.x, matched.y, matched.width, matched.height) == (hint.x, hint.y, hint.width, hint.height);
-    if !rect_matches_xwayland {
-        // Verify that the XWayland rectangle actually corresponds to this Wayland output's
-        // physical pixel dimensions (with either matching logical origin or scaled origin).
-        // Reject same-connector-name matches with unrelated rectangles (e.g. a separate X server).
-        let (pw, ph) = discovery
-            .physical_sizes
-            .get(&matched.id)
-            .copied()
-            .unwrap_or_else(|| matched.physical_size_in(DisplayCoordinateSpace::Logical));
-        let scale = matched.effective_scale_factor();
-        let sx = (f64::from(matched.x) * scale).round() as i32;
-        let sy = (f64::from(matched.y) * scale).round() as i32;
-        let rect_explained_by_hidpi = (pw, ph) == (hint.width, hint.height)
-            && ((matched.x, matched.y) == (hint.x, hint.y) || (sx, sy) == (hint.x, hint.y));
-
-        tracing::warn!(
-            "Matched Wayland output {:?} logical rect ({},{} {}x{}) differs from XWayland rect ({},{} {}x{}) \
-             (hidpi_match={rect_explained_by_hidpi}); marking XWayland layout non-authoritative",
-            matched.name,
-            matched.x,
-            matched.y,
-            matched.width,
-            matched.height,
-            hint.x,
-            hint.y,
-            hint.width,
-            hint.height,
-        );
-        let was_authoritative = discovery.geometry_authoritative;
-        discovery.geometry_authoritative = false;
-        discovery.wayland_hidpi_geometry_authoritative = was_authoritative && rect_explained_by_hidpi;
-    }
+    let scale = matched.effective_scale_factor();
+    let scaled_origin = ((f64::from(matched.x) * scale).round() as i32, (f64::from(matched.y) * scale).round() as i32);
+    let physical = discovery.physical_size(matched);
+    let physical_match = physical == size && (same_origin || scaled_origin == (hint.x, hint.y));
+    let fractional_match = discovery.displays.len() == 1
+        && x11.displays.len() == 1
+        && matched.name == hint.name
+        && same_origin
+        && scale.fract() != 0.0
+        && single_output_scale.is_some_and(|integer| {
+            f64::from(integer) == scale.ceil()
+                && matched.width.checked_mul(integer) == Some(hint.width)
+                && matched.height.checked_mul(integer) == Some(hint.height)
+        });
+    discovery.wayland_hidpi_geometry_authoritative = complete && (physical_match || fractional_match);
+    Some(format!(
+        "Wayland output {:?} logical rect ({},{} {}x{}), mode {physical:?} differs from XWayland {hint:?}; XWayland input disabled (native HiDPI match={})",
+        matched.name,
+        matched.x,
+        matched.y,
+        matched.width,
+        matched.height,
+        discovery.wayland_hidpi_geometry_authoritative,
+    ))
 }
 
 fn has_distinct_origins(displays: &[DisplayInfo]) -> bool {
@@ -530,29 +550,25 @@ fn list_linux_displays() -> Result<DisplayDiscovery, PlatformError> {
     let deadline = std::time::Instant::now() + DISCOVERY_TIMEOUT;
     match crate::detect_display_server() {
         DisplayServer::Wayland => match wayland::list_wayland_displays(deadline) {
-            Ok((mut discovery, used_inherited_socket)) => {
-                // Keep primary selection and coordinate space aligned with XWayland when $DISPLAY
-                // is active. Never touch X11 if $DISPLAY is unset.
-                if !discovery.displays.is_empty() && has_nonempty_env("DISPLAY") {
-                    if used_inherited_socket {
-                        // xcap ignores WAYLAND_SOCKET and captures from $DISPLAY, which may point
-                        // at a separate X server even if primary rectangles happen to match.
-                        tracing::warn!(
-                            "Inherited WAYLAND_SOCKET active alongside $DISPLAY; marking layout non-authoritative"
-                        );
-                        discovery.geometry_authoritative = false;
-                    } else {
-                        let x11_result = x11::list_x11_displays(std::time::Instant::now() + DISCOVERY_TIMEOUT);
-                        reconcile_xwayland_alignment(&mut discovery, x11_result);
-                    }
-                }
+            Ok((outputs, used_inherited_socket)) => {
+                let (mut discovery, single_output_scale) = outputs.assemble();
+                let warning = if discovery.displays.is_empty() || !has_nonempty_env("DISPLAY") {
+                    None
+                } else if used_inherited_socket {
+                    discovery.geometry_authoritative = false;
+                    Some("Inherited WAYLAND_SOCKET active alongside $DISPLAY; marking layout non-authoritative".into())
+                } else {
+                    let x11_result = x11::list_x11_displays(std::time::Instant::now() + DISCOVERY_TIMEOUT);
+                    reconcile_xwayland_alignment(&mut discovery, x11_result, single_output_scale)
+                };
+                report_layout_warning(warning);
                 Ok(discovery)
             }
             Err(wayland_err) => {
                 if has_nonempty_env("DISPLAY") {
-                    tracing::warn!(
+                    report_layout_warning(Some(format!(
                         "Wayland display enumeration failed ({wayland_err}); falling back to X11 via $DISPLAY"
-                    );
+                    )));
                     // Give X11 fallback its own fresh timeout budget so a Wayland timeout does not
                     // starve a healthy X11 server.
                     let fallback_deadline = std::time::Instant::now() + DISCOVERY_TIMEOUT;
@@ -669,6 +685,28 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
+struct WaylandOutputs {
+    raw: Vec<RawWaylandOutput>,
+    has_unbound_live_outputs: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl WaylandOutputs {
+    fn assemble(self) -> (DisplayDiscovery, Option<u32>) {
+        let scale = match self.raw.as_slice() {
+            [output]
+                if non_empty(output.wl_name.as_deref()).or_else(|| non_empty(output.xdg_name.as_deref())).is_some() =>
+            {
+                output.wl_scale.and_then(|s| u32::try_from(s).ok())
+            }
+            _ => None,
+        };
+        (assemble_wayland_displays(self.raw, self.has_unbound_live_outputs), scale)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 struct AssembledWaylandOutput {
     display: DisplayInfo,
     authoritative: bool,
@@ -678,7 +716,6 @@ struct AssembledWaylandOutput {
 #[cfg(any(target_os = "linux", test))]
 fn assemble_wayland_displays(
     raw_outputs: impl IntoIterator<Item = RawWaylandOutput>,
-    primary_hint: Option<&PrimaryHint>,
     has_unbound_live_outputs: bool,
 ) -> DisplayDiscovery {
     let mut total_live_bound = 0usize;
@@ -703,11 +740,19 @@ fn assemble_wayland_displays(
         displays.push(entry.display);
     }
 
-    let geometry_authoritative = !has_unbound_live_outputs && all_converted && all_authoritative;
-
-    if primary_hint.and_then(|hint| apply_primary_hint(&mut displays, &physical_sizes, hint)).is_none() {
-        ensure_primary_display(&mut displays, geometry_authoritative);
-    }
+    let geometry_authoritative = !has_unbound_live_outputs
+        && all_converted
+        && all_authoritative
+        && (displays.len() == 1 || displays.iter().any(|d| (d.x, d.y) == (0, 0)))
+        && displays.iter().enumerate().all(|(i, a)| {
+            displays[i + 1..].iter().all(|b| {
+                i64::from(a.x) + i64::from(a.width) <= i64::from(b.x)
+                    || i64::from(b.x) + i64::from(b.width) <= i64::from(a.x)
+                    || i64::from(a.y) + i64::from(a.height) <= i64::from(b.y)
+                    || i64::from(b.y) + i64::from(b.height) <= i64::from(a.y)
+            })
+        });
+    ensure_primary_display(&mut displays, geometry_authoritative);
 
     DisplayDiscovery {
         displays,
@@ -1351,7 +1396,7 @@ mod wayland {
     use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
 
     use super::net_deadline::{UnixTarget, connect_unix_with_deadline, poll_fd_io};
-    use super::{DisplayDiscovery, RawWaylandOutput, assemble_wayland_displays};
+    use super::{RawWaylandOutput, WaylandOutputs};
     use crate::PlatformError;
 
     const MAX_TOPOLOGY_RETRIES: usize = 2;
@@ -1639,7 +1684,7 @@ mod wayland {
         state: &mut WaylandState,
         sync_seq: &mut u64,
         deadline: Instant,
-    ) -> Result<DisplayDiscovery, PlatformError> {
+    ) -> Result<WaylandOutputs, PlatformError> {
         let qh = queue.handle();
         state.outputs.clear();
 
@@ -1699,10 +1744,10 @@ mod wayland {
         }
         let _ = conn.flush();
 
-        Ok(assemble_wayland_displays(active_raw, None, has_unbound_live_outputs))
+        Ok(WaylandOutputs { raw: active_raw, has_unbound_live_outputs })
     }
 
-    pub(super) fn list_wayland_displays(deadline: Instant) -> Result<(DisplayDiscovery, bool), PlatformError> {
+    pub(super) fn list_wayland_displays(deadline: Instant) -> Result<(WaylandOutputs, bool), PlatformError> {
         // Match wayland-client's precedence: WAYLAND_SOCKET (or an already-adopted inherited
         // session) takes precedence over WAYLAND_DISPLAY, serialized under one mutex so concurrent
         // callers never double-adopt the raw FD and repeated probes reuse one wl_registry.
@@ -1743,13 +1788,52 @@ mod wayland {
     pub(super) fn list_wayland_displays_from_connection(
         conn: Connection,
         deadline: Instant,
-    ) -> Result<DisplayDiscovery, PlatformError> {
+    ) -> Result<WaylandOutputs, PlatformError> {
         let mut queue = conn.new_event_queue::<WaylandState>();
         let registry = conn.display().get_registry(&queue.handle(), ());
         let mut state = WaylandState::default();
         let mut sync_seq = 0u64;
         probe_registry_with_deadline(&conn, &mut queue, &registry, &mut state, &mut sync_seq, deadline)
     }
+}
+
+#[cfg(test)]
+fn gnome_output() -> RawWaylandOutput {
+    RawWaylandOutput {
+        id: 7,
+        wl_name: Some("HDMI-2".into()),
+        wl_scale: Some(2),
+        xdg_position: Some((0, 0)),
+        xdg_size: Some((3072, 1728)),
+        current_mode: Some((3840, 2160)),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+fn gnome_randr() -> DisplayDiscovery {
+    DisplayDiscovery::with_authority(
+        vec![DisplayInfo {
+            id: 10,
+            name: "HDMI-2".into(),
+            x: 0,
+            y: 0,
+            width: 6144,
+            height: 3456,
+            scale_factor: 1.0,
+            is_primary: true,
+        }],
+        DisplayCoordinateSpace::Physical,
+        true,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn gnome_fractional_discovery() -> DisplayDiscovery {
+    let outputs = WaylandOutputs { raw: vec![gnome_output()], has_unbound_live_outputs: false };
+    let (mut discovery, scale) = outputs.assemble();
+    reconcile_xwayland_alignment(&mut discovery, Ok(gnome_randr()), scale);
+    discovery
 }
 
 #[cfg(test)]
@@ -1901,7 +1985,7 @@ mod tests {
         rotated.xdg_position = Some((-720, 0));
         rotated.xdg_size = Some((720, 1280));
 
-        let discovery = assemble_wayland_displays([right_hidpi, rotated, fractional_exact], None, false);
+        let discovery = assemble_wayland_displays([right_hidpi, rotated, fractional_exact], false);
         assert_eq!(discovery.coordinate_space, DisplayCoordinateSpace::Logical);
         assert!(discovery.geometry_authoritative);
         assert!(discovery.has_authoritative_layout());
@@ -1952,7 +2036,7 @@ mod tests {
 
         let inactive = RawWaylandOutput::new(10);
 
-        let discovery = assemble_wayland_displays([rotated, inactive.clone(), fallback_only_mode.clone()], None, false);
+        let discovery = assemble_wayland_displays([rotated, inactive.clone(), fallback_only_mode.clone()], false);
         assert!(!discovery.geometry_authoritative);
         assert!(!discovery.has_authoritative_layout());
         assert!(discovery.primary_for_input().is_err());
@@ -1974,7 +2058,7 @@ mod tests {
         assert!(!displays[1].is_primary);
 
         // Even a lone output built from fallback_mode or without xdg-output is inventory-only.
-        let lone_estimated = assemble_wayland_displays([fallback_only_mode], None, false);
+        let lone_estimated = assemble_wayland_displays([fallback_only_mode], false);
         assert_eq!(lone_estimated.displays.len(), 1);
         assert!(!lone_estimated.geometry_authoritative);
         assert!(lone_estimated.primary_for_input().is_err());
@@ -1985,19 +2069,105 @@ mod tests {
         valid_lone.current_mode = Some((1280, 720));
         valid_lone.xdg_position = Some((0, 0));
         valid_lone.xdg_size = Some((1280, 720));
-        let collapsed = assemble_wayland_displays([valid_lone.clone(), inactive], None, false);
+        let collapsed = assemble_wayland_displays([valid_lone.clone(), inactive], false);
         assert_eq!(collapsed.displays.len(), 1);
         assert!(!collapsed.geometry_authoritative);
         assert!(collapsed.primary_for_input().is_err());
 
         // Single complete output with current_mode + xdg-output IS authoritative unless unbound outputs remain.
-        let complete = assemble_wayland_displays([valid_lone.clone()], None, false);
+        let complete = assemble_wayland_displays([valid_lone.clone()], false);
         assert!(complete.geometry_authoritative);
         assert_eq!(complete.primary_for_input().unwrap().name, "HEADLESS-1");
 
-        let incomplete = assemble_wayland_displays([valid_lone], None, true);
+        let incomplete = assemble_wayland_displays([valid_lone], true);
         assert!(!incomplete.geometry_authoritative);
         assert!(incomplete.primary_for_input().is_err());
+    }
+
+    #[test]
+    fn fractional_xwayland_allows_only_native_portal_input() {
+        use crate::InputBackendKind::*;
+        let discovery = gnome_fractional_discovery();
+        let primary = discovery.primary_for_input_backend(LinuxWaylandPortal).unwrap();
+        assert_eq!(primary.name, "HDMI-2");
+        assert_eq!(discovery.logical_size(&primary), (3072, 1728));
+        assert_eq!(discovery.physical_size(&primary), (3840, 2160));
+        assert_eq!(primary.scale_factor, 1.25);
+        assert!(discovery.primary_for_input().is_err());
+        for backend in [Enigo, LinuxPerfuncted, LinuxYdotool] {
+            assert!(discovery.primary_for_input_backend(backend).is_err());
+        }
+
+        let mut unscaled = gnome_output();
+        unscaled.xdg_size = unscaled.current_mode;
+        unscaled.wl_scale = Some(1);
+        let mut x11 = gnome_randr();
+        x11.displays[0].width = 3840;
+        x11.displays[0].height = 2160;
+        let mut discovery = assemble_wayland_displays([unscaled], false);
+        assert_eq!(reconcile_xwayland_alignment(&mut discovery, Ok(x11), Some(1)), None);
+        let primary = discovery.primary_for_input().unwrap();
+        for backend in [LinuxWaylandPortal, Enigo, LinuxPerfuncted, LinuxYdotool] {
+            assert_eq!(discovery.primary_for_input_backend(backend).unwrap(), primary);
+        }
+    }
+
+    #[test]
+    fn fractional_alignment_rejects_incomplete_ambiguous_and_unrelated_outputs() {
+        let reject = |raw, has_unbound_live_outputs, x11| {
+            let (mut discovery, scale) = WaylandOutputs { raw, has_unbound_live_outputs }.assemble();
+            reconcile_xwayland_alignment(&mut discovery, Ok(x11), scale);
+            assert!(discovery.primary_for_input_backend(crate::InputBackendKind::LinuxWaylandPortal).is_err());
+        };
+        for output in [
+            RawWaylandOutput { xdg_position: None, ..gnome_output() },
+            RawWaylandOutput { xdg_size: None, ..gnome_output() },
+            RawWaylandOutput { current_mode: None, fallback_mode: Some((3840, 2160)), ..gnome_output() },
+            RawWaylandOutput { wl_scale: Some(1), ..gnome_output() },
+        ] {
+            reject(vec![output], false, gnome_randr());
+        }
+        reject(vec![gnome_output()], true, gnome_randr());
+        let mirror = RawWaylandOutput { id: 8, wl_name: Some("DP-1".into()), ..gnome_output() };
+        let mut logical = gnome_randr();
+        logical.displays[0].width = 3072;
+        logical.displays[0].height = 1728;
+        reject(vec![gnome_output(), mirror], false, logical.clone());
+        let duplicate = RawWaylandOutput { id: 8, xdg_position: Some((3072, 0)), ..gnome_output() };
+        reject(vec![gnome_output(), duplicate], false, logical);
+        let mut extra = gnome_randr();
+        extra.displays.push(DisplayInfo {
+            id: 11,
+            name: "DP-1".into(),
+            x: 6144,
+            is_primary: false,
+            ..extra.displays[0].clone()
+        });
+        reject(vec![gnome_output()], false, extra);
+        for (name, x, width) in [("HDMI-1", 0, 6144), ("HDMI-2", 1, 6144), ("HDMI-2", 0, 6000)] {
+            let mut x11 = gnome_randr();
+            x11.displays[0].name = name.into();
+            x11.displays[0].x = x;
+            x11.displays[0].width = width;
+            reject(vec![gnome_output()], false, x11);
+        }
+    }
+
+    #[test]
+    fn layout_warning_tracks_changes_and_recovery() {
+        let frame = |width| {
+            let mut x11 = gnome_randr();
+            x11.displays[0].width = width;
+            let mut discovery = assemble_wayland_displays([gnome_output()], false);
+            reconcile_xwayland_alignment(&mut discovery, Ok(x11), Some(2))
+        };
+        let mut last = LayoutWarning::default();
+        assert!(last.update(frame(6144)).is_some());
+        assert!(last.update(frame(6144)).is_none());
+        assert!(last.update(frame(6143)).is_some());
+        assert!(last.update(frame(6143)).is_none());
+        assert!(last.update(None).is_none());
+        assert!(last.update(frame(6143)).is_some());
     }
 
     #[test]
@@ -2016,7 +2186,7 @@ mod tests {
         right.xdg_size = Some((1280, 720));
 
         // 1:1 matching RandR rect stays authoritative and selects DP-2.
-        let mut disc = assemble_wayland_displays([origin.clone(), right.clone()], None, false);
+        let mut disc = assemble_wayland_displays([origin.clone(), right.clone()], false);
         let x11_same_rect = DisplayDiscovery {
             displays: vec![DisplayInfo {
                 id: 10,
@@ -2033,13 +2203,13 @@ mod tests {
             geometry_authoritative: true,
             wayland_hidpi_geometry_authoritative: false,
         };
-        reconcile_xwayland_alignment(&mut disc, Ok(x11_same_rect));
+        reconcile_xwayland_alignment(&mut disc, Ok(x11_same_rect), None);
         assert!(disc.geometry_authoritative);
         assert_eq!(disc.primary_for_input().unwrap().name, "DP-2");
 
         // 2x physical XWayland rect (2560x1440) vs Wayland logical rect (1280x720) selects DP-2
         // for inventory but clears authority unconditionally until native Wayland capture/input match.
-        let mut disc_scaled = assemble_wayland_displays([origin.clone(), right.clone()], None, false);
+        let mut disc_scaled = assemble_wayland_displays([origin.clone(), right.clone()], false);
         let x11_phys_rect = DisplayDiscovery {
             displays: vec![DisplayInfo {
                 id: 10,
@@ -2056,7 +2226,7 @@ mod tests {
             geometry_authoritative: true,
             wayland_hidpi_geometry_authoritative: false,
         };
-        reconcile_xwayland_alignment(&mut disc_scaled, Ok(x11_phys_rect));
+        reconcile_xwayland_alignment(&mut disc_scaled, Ok(x11_phys_rect), None);
         assert_eq!(disc_scaled.primary_display().unwrap().name, "DP-2");
         assert!(!disc_scaled.geometry_authoritative);
         assert!(disc_scaled.primary_for_input().is_err());
@@ -2069,14 +2239,14 @@ mod tests {
         assert_eq!(disc_scaled.primary_for_input_backend(crate::InputBackendKind::LinuxYdotool).unwrap().name, "DP-2");
 
         // Failed XWayland discovery must clear authority rather than leaving an unverified guess.
-        let mut disc_err = assemble_wayland_displays([origin.clone(), right.clone()], None, false);
-        reconcile_xwayland_alignment(&mut disc_err, Err(PlatformError::Capture("XWayland timed out".into())));
+        let mut disc_err = assemble_wayland_displays([origin.clone(), right.clone()], false);
+        reconcile_xwayland_alignment(&mut disc_err, Err(PlatformError::Capture("XWayland timed out".into())), None);
         assert!(!disc_err.geometry_authoritative);
         assert!(disc_err.primary_for_input().is_err());
 
         // Same connector name (`DP-2`) on an unrelated X server rectangle (800x600 != physical 2560x1440)
         // must NOT receive native Wayland HiDPI authority.
-        let mut disc_fake_name = assemble_wayland_displays([origin.clone(), right.clone()], None, false);
+        let mut disc_fake_name = assemble_wayland_displays([origin.clone(), right.clone()], false);
         let x11_same_name_wrong_rect = DisplayDiscovery {
             displays: vec![DisplayInfo {
                 id: 10,
@@ -2093,12 +2263,12 @@ mod tests {
             geometry_authoritative: true,
             wayland_hidpi_geometry_authoritative: false,
         };
-        reconcile_xwayland_alignment(&mut disc_fake_name, Ok(x11_same_name_wrong_rect));
+        reconcile_xwayland_alignment(&mut disc_fake_name, Ok(x11_same_name_wrong_rect), None);
         assert!(!disc_fake_name.geometry_authoritative);
         assert!(disc_fake_name.primary_for_input_backend(crate::InputBackendKind::LinuxWaylandPortal).is_err());
 
         // Unmatched synthetic XWayland hint also clears authority.
-        let mut disc_unmatched = assemble_wayland_displays([origin, right], None, false);
+        let mut disc_unmatched = assemble_wayland_displays([origin, right], false);
         let x11_unmatched = DisplayDiscovery {
             displays: vec![DisplayInfo {
                 id: 10,
@@ -2115,7 +2285,7 @@ mod tests {
             geometry_authoritative: true,
             wayland_hidpi_geometry_authoritative: false,
         };
-        reconcile_xwayland_alignment(&mut disc_unmatched, Ok(x11_unmatched));
+        reconcile_xwayland_alignment(&mut disc_unmatched, Ok(x11_unmatched), None);
         assert!(!disc_unmatched.geometry_authoritative);
         assert!(disc_unmatched.primary_for_input_backend(crate::InputBackendKind::LinuxWaylandPortal).is_err());
     }
@@ -2331,7 +2501,7 @@ mod tests {
         state.live_outputs.insert(3, 4);
         assert!(state.has_unbound_live_outputs(&bound_ids));
 
-        let discovery = assemble_wayland_displays(state.take_active_outputs(), None, true);
+        let discovery = assemble_wayland_displays(state.take_active_outputs(), true);
         assert_eq!(discovery.displays.len(), 1);
         assert_eq!(discovery.primary_display().unwrap().name, "DP-2");
         assert!(!discovery.geometry_authoritative);

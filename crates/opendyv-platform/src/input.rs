@@ -1196,6 +1196,14 @@ impl Drop for DesktopCommandExecutor {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn ydotool_fallback_safe(display: &DisplayInfo, live: &crate::DisplayDiscovery) -> bool {
+    live.coordinate_space == crate::DisplayCoordinateSpace::Logical
+        && display.scale_factor.fract() == 0.0
+        && live.primary_for_input_backend(InputBackendKind::LinuxYdotool).as_ref().is_ok_and(|d| d == display)
+        && crate::ydotool::resolve_ydotool_point(display, 0.0, 0.0).is_ok()
+}
+
 fn build_backend_factory(
     backend: InputBackendKind,
     display: DisplayInfo,
@@ -1221,13 +1229,15 @@ fn build_backend_factory(
             #[cfg(target_os = "linux")]
             {
                 let factory: DriverFactory = Box::new(move |shutdown_flag| {
-                    match crate::wayland_portal::PortalEisDriver::connect(display, shutdown_flag) {
+                    match crate::wayland_portal::PortalEisDriver::connect(display.clone(), shutdown_flag) {
                         Ok(drv) => Ok((Box::new(drv) as Box<dyn InputDriver>, CoordMode::WaylandLogical)),
                         Err(err) => {
                             // Only fall back to ydotool when the portal backend definitively lacks
                             // EIS support (e.g. UnknownMethod/RequiresVersion) and a reachable
                             // ydotoold daemon exists; never bypass explicit user consent denial.
                             if err.unsupported_eis
+                                && crate::list_displays_detailed()
+                                    .is_ok_and(|live| ydotool_fallback_safe(&display, &live))
                                 && let Ok(ydotool) = crate::ydotool::YdotoolDriver::connect()
                             {
                                 warn!(
@@ -2886,6 +2896,23 @@ mod tests {
         let clear_ok = exec.execute_cancellable("clear-ok", &clear_cmd, Some(&active)).await;
         assert!(clear_ok.ok);
         assert!(overlay.snapshot().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_fallback_requires_current_ydotool_safe_geometry() {
+        let mut live = crate::display::gnome_fractional_discovery();
+        let display = live.primary_display().unwrap();
+        assert!(!ydotool_fallback_safe(&display, &live));
+        live.geometry_authoritative = true;
+        live.wayland_hidpi_geometry_authoritative = false;
+        assert!(!ydotool_fallback_safe(&display, &live));
+        live.displays[0] = test_display();
+        assert!(ydotool_fallback_safe(&test_display(), &live));
+        live.displays[0].id += 1;
+        assert!(!ydotool_fallback_safe(&test_display(), &live));
+        live.displays[0].scale_factor = 2.0;
+        assert!(!ydotool_fallback_safe(&live.displays[0], &live));
     }
 
     #[test]

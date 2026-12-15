@@ -445,6 +445,9 @@ impl EisClient {
         };
 
         client.setup_seats_and_devices(deadline)?;
+        if client.expected_display.scale_factor.fract() != 0.0 {
+            client.active_pinned_abs_pointer()?;
+        }
         Ok(client)
     }
 
@@ -603,8 +606,9 @@ impl EisClient {
         // 1. Prefer an exact region match for the selected display's logical rectangle.
         let exact: Vec<ei::Device> = abs_devices
             .iter()
-            .filter(|(_, data)| data.regions.iter().any(|r| r.matches_display_exact(&self.expected_display)))
-            .map(|(dev, _)| dev.clone())
+            .flat_map(|(dev, data)| {
+                data.regions.iter().filter(|r| r.matches_display_exact(&self.expected_display)).map(|_| dev.clone())
+            })
             .collect();
         if exact.len() == 1 {
             self.pinned_abs_pointer = exact.into_iter().next();
@@ -622,7 +626,10 @@ impl EisClient {
         // 2. Otherwise require a unique device whose advertised region fully covers the selected display.
         let covering: Vec<ei::Device> = abs_devices
             .iter()
-            .filter(|(_, data)| data.regions.iter().any(|r| r.covers_display(&self.expected_display)))
+            .filter(|(_, data)| {
+                self.expected_display.scale_factor.fract() == 0.0
+                    && data.regions.iter().any(|r| r.covers_display(&self.expected_display))
+            })
             .map(|(dev, _)| dev.clone())
             .collect();
         if covering.len() == 1 {
@@ -3319,6 +3326,40 @@ xkb_symbols "test" {
         std::thread::spawn(move || drop(exec)).join().unwrap();
         let events = server.finish();
         assert!(events.contains(&RecordedEisEvent::TextUtf8("hello!".into())));
+    }
+
+    #[tokio::test]
+    async fn fractional_eis_sends_logical_center_and_edges_only_to_a_unique_exact_region() {
+        let display = crate::display::gnome_fractional_discovery()
+            .primary_for_input_backend(InputBackendKind::LinuxWaylandPortal)
+            .unwrap();
+        let logical = (0, 0, 3072, 1728);
+        let (stream, server) = MockEisServer::spawn(false, false, vec![logical]);
+        let exec = eis_executor(stream, display.clone());
+        for command in ["move 0.5,0.5", "move 0,0", "move 1,1"] {
+            let result = exec.execute(command, &parse_dsl_line(command).unwrap()).await;
+            assert!(result.ok, "{:?}", result.error);
+        }
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+        assert_eq!(
+            input_events(server.finish()),
+            vec![
+                RecordedEisEvent::MotionAbs(1536.0, 864.0),
+                RecordedEisEvent::MotionAbs(0.0, 0.0),
+                RecordedEisEvent::MotionAbs(3071.0, 1727.0),
+            ]
+        );
+
+        for regions in
+            [vec![(0, 0, 3840, 2160)], vec![(0, 0, 6144, 3456)], vec![(3072, 0, 3072, 1728)], vec![logical, logical]]
+        {
+            let (stream, server) = MockEisServer::spawn(false, false, regions);
+            let exec = eis_executor(stream, display.clone());
+            assert!(!exec.execute("click", &parse_dsl_line("click left").unwrap()).await.ok);
+            assert!(!exec.execute("move", &parse_dsl_line("move 0.5,0.5").unwrap()).await.ok);
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+            assert!(input_events(server.finish()).is_empty());
+        }
     }
 
     #[tokio::test]
