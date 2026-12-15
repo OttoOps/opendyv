@@ -55,7 +55,15 @@ interactive desktop session over the DataChannel. When audio is enabled on a
 headless host with no usable audio input or output device, `opendyv` logs a
 warning and continues without the unavailable audio direction.
 
-- `PROMPT`: optional initial prompt sent as soon as `session.created` arrives.
+With video enabled, `opendyv` opens screen capture on the display it uses for
+input and encodes a test frame locally before connecting. If screen capture
+fails to start, the session never opens. A screen capture failure during the
+session ends the run.
+
+- `PROMPT`: optional initial prompt. With video enabled, the client waits for
+  `session.created` and a successful write of the first live video frame
+  before sending the prompt. With `--no-video`, it only waits for
+  `session.created`.
 - `--signaling-url <URL>` (env: `OPENDYV_SIGNALING_URL`): connect to this
   WebRTC SDP signaling endpoint and skip engine discovery. It takes precedence
   over `--backend-url` and `--no-discovery`, and the discovery origin checks do
@@ -75,16 +83,15 @@ warning and continues without the unavailable audio direction.
   `0` removes this cap, values below `16` count as `16`, and the H.264 level
   and encoder limits apply either way.
 - `--dry-run`: log incoming commands without executing real pointer or keyboard
-  actions.
+  actions. A dry run still captures a real display by default. On a headless
+  machine, use `--dry-run --no-video`.
 - `--no-video`: disable screen capture, so no frames are sent. The session
   still negotiates its video track, and audio remains enabled unless
   `--no-audio` is also passed. Pass `--no-video --no-audio` for signaling and
   DataChannel only.
 - `--no-audio`: disable microphone capture, remote audio playback, and WebRTC
-  audio track negotiation without opening any audio device. Useful for
-  text-only or headless Linux sessions (on display-less headless hosts without
-  X11 or Wayland, combine with `--dry-run` because live input injection requires
-  an active display and input backend).
+  audio track negotiation without opening any audio device. For a text-only
+  session without a display, use `--dry-run --no-video --no-audio`.
 - `--telemetry-report`: send batched startup and command timing as
   `telemetry.report` events over the DataChannel. Off by default.
 - `--ice-server <URL>`: repeatable `stun:host[:port]` URL replacing the default
@@ -106,6 +113,9 @@ line by line:
   blank lines, discards lines longer than 64 KiB in the Unix and Windows stdin
   readers, and logs an error without sending if the serialized DataChannel
   event exceeds 64 KiB.
+
+During video startup, `opendyv` queues up to 16 lines and drops extra lines
+with a warning. It still handles `/quit` and `/exit` when the queue is full.
 
 While a command is running, `/quit` and `/exit` request cancellation of the
 running command as soon as `opendyv` receives the line, give it up to 250 ms to

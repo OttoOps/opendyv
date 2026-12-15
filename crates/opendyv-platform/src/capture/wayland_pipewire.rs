@@ -2164,12 +2164,19 @@ impl WaylandPipeWireBackend {
         verify_wayland_display_unchanged(&self.bound_display, &live_display)
     }
 
-    fn wait_for_frame(&self, timeout: Duration) -> Result<Arc<DecodedRgbaFrame>, PlatformError> {
+    fn wait_for_frame(
+        &self,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Arc<DecodedRgbaFrame>, PlatformError> {
         let deadline = Instant::now() + timeout;
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().map_err(|_| PlatformError::Capture("PipeWire frame state lock poisoned".into()))?;
 
         loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(PlatformError::Capture("cancelled while waiting for a PipeWire frame".into()));
+            }
             match &guard.phase {
                 PipeWireStreamPhase::Stopped => {
                     return Err(PlatformError::Capture("Wayland PipeWire capture backend has been stopped".into()));
@@ -2199,7 +2206,7 @@ impl WaylandPipeWireBackend {
                 )));
             }
             let (next_guard, _) = cvar
-                .wait_timeout(guard, remaining)
+                .wait_timeout(guard, remaining.min(DBUS_WAIT_SLICE))
                 .map_err(|_| PlatformError::Capture("PipeWire frame condvar lock poisoned".into()))?;
             guard = next_guard;
         }
@@ -2229,8 +2236,8 @@ impl CaptureBackend for WaylandPipeWireBackend {
         Some(PipeWireStreamIdentity { producer_node_id, producer_serial, consumer_node_id })
     }
 
-    fn capture_rgba(&mut self) -> Result<CapturedFrame, PlatformError> {
-        let frame = self.wait_for_frame(PIPEWIRE_FRAME_WAIT_TIMEOUT)?;
+    fn capture_rgba(&mut self, cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError> {
+        let frame = self.wait_for_frame(PIPEWIRE_FRAME_WAIT_TIMEOUT, cancel)?;
         // Verify live Wayland output topology on every capture so an output move, resize, or
         // HiDPI change mid-session fails cleanly instead of misaligning input coordinates.
         self.verify_live_topology()?;
@@ -2331,7 +2338,7 @@ pub(super) fn open_wayland_backend(
     // Wait for the PipeWire stream to negotiate format and deliver its first frame so
     // `H264ScreenCapturer::dimensions()` matches the live stream immediately and startup failures
     // surface cleanly from `open_*()`.
-    let first_frame = match backend.wait_for_frame(PIPEWIRE_READY_TIMEOUT) {
+    let first_frame = match backend.wait_for_frame(PIPEWIRE_READY_TIMEOUT, cancel) {
         Ok(frame) => frame,
         Err(err) => {
             backend.stop();
@@ -2951,6 +2958,10 @@ mod tests {
             },
             bound_display: multi_monitor_discovery().displays[0].clone(),
         };
+
+        let cancelled = AtomicBool::new(true);
+        let err = backend.wait_for_frame(PIPEWIRE_READY_TIMEOUT, Some(&cancelled)).unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
 
         // Active stream with frame present passes synchronous portal poll.
         shared.0.lock().unwrap().on_frame(DecodedRgbaFrame { width: 2, height: 1, rgba: vec![7; 8] });

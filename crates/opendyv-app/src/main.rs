@@ -54,7 +54,7 @@ enum Commands {
     },
     /// Connect to Skydive over WebRTC and run a live interactive desktop session
     Run {
-        /// Optional initial prompt to send as soon as `session.created` arrives
+        /// Optional prompt sent after session creation and the first video write (unless video is off)
         prompt: Option<String>,
         /// Override Skydive signaling URL (defaults to https://chatgpt.com/realtime/sd); skips tbo/primary discovery
         #[arg(long, env = "OPENDYV_SIGNALING_URL")]
@@ -83,7 +83,7 @@ enum Commands {
         /// Disable screen capture/video stream (audio stays enabled unless --no-audio is also passed)
         #[arg(long)]
         no_video: bool,
-        /// Disable microphone capture, remote audio playback, and WebRTC audio track negotiation (combine with --dry-run on display-less headless hosts)
+        /// Disable microphone capture, remote audio playback, and WebRTC audio track negotiation (use --dry-run --no-video without a display)
         #[arg(long)]
         no_audio: bool,
         /// Emit batched startup/command timing telemetry.report events over the DataChannel

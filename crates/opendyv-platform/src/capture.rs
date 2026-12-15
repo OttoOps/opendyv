@@ -105,7 +105,7 @@ struct CapturedFrame {
 #[cfg(not(target_os = "windows"))]
 trait CaptureBackend: Send {
     fn backend_name(&self) -> &'static str;
-    fn capture_rgba(&mut self) -> Result<CapturedFrame, PlatformError>;
+    fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError>;
     fn stop(&mut self);
     fn source_frames_received(&self) -> Option<u64> {
         None
@@ -121,7 +121,7 @@ trait CaptureBackend: Send {
 #[cfg(target_os = "windows")]
 trait CaptureBackend {
     fn backend_name(&self) -> &'static str;
-    fn capture_rgba(&mut self) -> Result<CapturedFrame, PlatformError>;
+    fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError>;
     fn stop(&mut self);
     fn source_frames_received(&self) -> Option<u64> {
         None
@@ -342,13 +342,25 @@ impl H264ScreenCapturer {
     /// Captures one frame from the active backend, reconciles geometry/scaling, and encodes it to
     /// H.264 Annex-B.
     pub fn capture_and_encode(&mut self) -> Result<EncodedVideoFrame, PlatformError> {
+        self.capture_and_encode_cancellable(None)
+    }
+
+    pub fn request_keyframe(&mut self) {
+        self.encoder.force_intra_frame();
+        self.frames_since_reinit = 0;
+    }
+
+    pub fn capture_and_encode_cancellable(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<EncodedVideoFrame, PlatformError> {
         let captured_at = Instant::now();
         let frame = {
             let backend = self
                 .backend
                 .as_mut()
                 .ok_or_else(|| PlatformError::Capture("screen capture has been stopped".into()))?;
-            let frame = backend.capture_rgba()?;
+            let frame = backend.capture_rgba(cancel)?;
             self.backend_name = backend.backend_name();
             frame
         };
@@ -865,6 +877,7 @@ fn open_platform_backend_cancellable(
 #[cfg(not(target_os = "linux"))]
 mod xcap_backend {
     use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicBool;
 
     use xcap::Monitor;
 
@@ -915,7 +928,7 @@ mod xcap_backend {
             "xcap"
         }
 
-        fn capture_rgba(&mut self) -> Result<CapturedFrame, PlatformError> {
+        fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError> {
             let monitor = self
                 .monitor
                 .as_ref()
@@ -2292,7 +2305,7 @@ mod linux {
             if self.shm.is_some() { "x11-shm" } else { "x11-getimage" }
         }
 
-        fn capture_rgba(&mut self) -> Result<CapturedFrame, PlatformError> {
+        fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError> {
             self.deadline.set(Instant::now() + X11_CAPTURE_TIMEOUT);
 
             let (ts_before, _) = {
@@ -2590,7 +2603,7 @@ mod tests {
             "mock"
         }
 
-        fn capture_rgba(&mut self) -> Result<CapturedFrame, PlatformError> {
+        fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError> {
             self.frames.pop_front().unwrap_or_else(|| Err(PlatformError::Capture("mock backend exhausted".into())))
         }
 
@@ -2868,6 +2881,62 @@ mod tests {
             wayland_hidpi_geometry_authoritative: false,
         };
         assert!(matches!(resolve_capture_target(&empty, &CaptureTarget::Primary, true), Err(PlatformError::NoDisplay)));
+    }
+
+    #[test]
+    fn request_keyframe_emits_independently_decodable_idr_after_probe_frame() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let fps = 4;
+        let frames: Vec<_> = (0..10)
+            .map(|_| {
+                Ok(CapturedFrame {
+                    width: 320,
+                    height: 180,
+                    rgba: make_test_pattern_rgba(320, 180),
+                    updated_display: None,
+                })
+            })
+            .collect();
+        let display = DisplayInfo {
+            id: 1,
+            name: "Test-1".into(),
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 180,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let mut capturer = H264ScreenCapturer::from_opened(
+            OpenedBackend {
+                backend: Box::new(MockBackend::new(frames, Arc::clone(&stopped))),
+                display,
+                coordinate_space: DisplayCoordinateSpace::Physical,
+                initial_source_size: (320, 180),
+            },
+            320,
+            fps,
+        )
+        .unwrap();
+
+        let probe = capturer.capture_and_encode().unwrap();
+        assert!(probe.is_keyframe);
+        drop(probe);
+
+        capturer.request_keyframe();
+        let live_first = capturer.capture_and_encode().unwrap();
+        assert!(live_first.is_keyframe, "first transmitted frame after probe must be an IDR keyframe");
+        let nal = inspect_annex_b_frame(&live_first.annex_b);
+        assert!(nal.has_idr && nal.sps.is_some() && nal.has_pps, "first transmitted frame must carry SPS/PPS/IDR");
+
+        let mut fresh_decoder = Decoder::new().unwrap();
+        let decoded = fresh_decoder.decode(&live_first.annex_b).unwrap().expect("IDR must decode independently");
+        assert_eq!(decoded.dimensions(), (320, 180));
+
+        for step in 1..=8 {
+            let f = capturer.capture_and_encode().unwrap();
+            assert_eq!(f.is_keyframe, step == 8, "unexpected keyframe flag at post-activation step {step}");
+        }
     }
 
     #[test]

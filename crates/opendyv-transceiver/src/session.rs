@@ -68,7 +68,17 @@ pub struct SkydiveSession {
 impl SkydiveSession {
     /// Connects to Skydive's WebRTC transceiver, exchanges SDP offer/answer, waits for the
     /// pre-negotiated DataChannel (id=0), and confirms `session.created`.
-    pub async fn connect(creds: &Credentials, mut config: SessionConfig) -> Result<Self, TransceiverError> {
+    pub async fn connect(creds: &Credentials, config: SessionConfig) -> Result<Self, TransceiverError> {
+        Self::connect_cancellable(creds, config, std::future::pending())
+            .await?
+            .ok_or(TransceiverError::DataChannelClosed)
+    }
+
+    pub async fn connect_cancellable(
+        creds: &Credentials,
+        mut config: SessionConfig,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<Option<Self>, TransceiverError> {
         let mut peer_cfg = config.peer.clone();
         peer_cfg.enable_audio = config.enable_audio;
 
@@ -76,10 +86,13 @@ impl SkydiveSession {
         let mut peer = TransceiverPeer::create(peer_cfg.clone()).await?;
         let pending_event = peer.pending_event();
         let overflow_diagnostics = peer.overflow_diagnostics();
-        match Self::handshake(creds, config, &peer_cfg, &signaling, &mut peer, &pending_event, &overflow_diagnostics)
-            .await
-        {
-            Ok((session_id, startup_timing, events, inbound_audio, transport_closed)) => Ok(Self {
+        let result = tokio::select! {
+            biased;
+            _ = shutdown => None,
+            result = Self::handshake(creds, config, &peer_cfg, &signaling, &mut peer, &pending_event, &overflow_diagnostics) => Some(result),
+        };
+        match result {
+            Some(Ok((session_id, startup_timing, events, inbound_audio, transport_closed))) => Ok(Some(Self {
                 session_id,
                 startup_timing,
                 creds: creds.clone(),
@@ -89,10 +102,14 @@ impl SkydiveSession {
                 pending_event,
                 overflow_diagnostics,
                 transport_closed,
-            }),
-            Err(err) => {
+            })),
+            Some(Err(err)) => {
                 let _ = peer.close().await;
                 Err(err)
+            }
+            None => {
+                peer.close().await?;
+                Ok(None)
             }
         }
     }

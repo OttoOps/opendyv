@@ -24,6 +24,12 @@ With `--peer`, the mock peer:
 - prints frame, keyframe, size, and audio counts as they change, and prints a
   summary on Ctrl-C.
 
+Both examples below stream your screen to the mock. They require a real
+display and permission to share it, even with `--dry-run`. On a headless
+machine, replace `--dry-run` with `--dry-run --no-video` in either command.
+Add `--no-audio` to keep the microphone and speakers off. You can still
+exchange prompts and commands with the mock.
+
 `opendyv-mock` prints its backend base URL and signaling URL when it starts.
 Point `opendyv run` at the signaling URL. The examples use a synthetic token
 and clear `OPENDYV_ACCOUNT_ID`, so no real credential reaches the mock, which

@@ -3,12 +3,13 @@ use std::fmt;
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::pin::Pin;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, anyhow, bail};
-use tokio::sync::{mpsc, watch};
+use anyhow::{Context, Result, anyhow, bail};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -18,8 +19,8 @@ use opendyv_auth::{
 };
 use opendyv_platform::{
     AudioCaptureStream, AudioPlaybackSink, DesktopCommandExecutor, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame,
-    ExecutorConfig, H264ScreenCapturer, InputBackendKind, OverlayState, PlatformError, detect_display_server,
-    detect_input_backend, list_displays_detailed, primary_display,
+    ExecutorConfig, H264ScreenCapturer, OverlayState, PlatformError, detect_display_server, detect_input_backend,
+    list_displays_detailed, primary_display,
 };
 use opendyv_protocol::{
     ClientEvent, CommandBody, CommandExecutionResult, CommandKind, CommandTiming, CommandUpdate, CommandUpdateOp,
@@ -67,7 +68,8 @@ async fn resolve_session_target(
     no_discovery: bool,
     model: Option<String>,
 ) -> Result<ResolvedTarget> {
-    if signaling_url.is_some() {
+    if let Some(url) = &signaling_url {
+        opendyv_transceiver::normalize_signaling_url(url).map_err(|err| format_connect_error(&err, creds))?;
         return Ok(ResolvedTarget { signaling_url, model, discovered: false });
     }
     if no_discovery {
@@ -331,94 +333,188 @@ impl CommandRunner for DesktopCommandExecutor {
     }
 }
 
+trait ScreenCapturer {
+    fn frame(&mut self, cancel: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError>;
+    fn stop(&mut self);
+}
+
+struct SessionCapture {
+    video: H264ScreenCapturer,
+    display: DisplayInfo,
+}
+
+impl SessionCapture {
+    fn open(display: DisplayInfo, max_width: u32, fps: u32, cancel: &AtomicBool) -> Result<Self, PlatformError> {
+        let video = H264ScreenCapturer::open_display_cancellable(&display, max_width, fps, Some(cancel))?;
+        let mut capture = Self { video, display };
+        capture.frame(cancel)?;
+        capture.video.request_keyframe();
+        Ok(capture)
+    }
+
+    fn check_display(expected: &DisplayInfo, actual: &DisplayInfo) -> Result<(), PlatformError> {
+        if expected.id != actual.id
+            || expected.x != actual.x
+            || expected.y != actual.y
+            || expected.width != actual.width
+            || expected.height != actual.height
+            || expected.scale_factor != actual.scale_factor
+        {
+            return Err(PlatformError::Capture("display layout changed, restart the session".into()));
+        }
+        Ok(())
+    }
+}
+
+impl ScreenCapturer for SessionCapture {
+    fn frame(&mut self, cancel: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError> {
+        let frame = self.video.capture_and_encode_cancellable(Some(cancel))?;
+        Self::check_display(&self.display, self.video.display())?;
+        Ok(frame)
+    }
+
+    fn stop(&mut self) {
+        self.video.stop();
+    }
+}
+
+type CaptureJoin = Arc<Mutex<Option<JoinHandle<Result<()>>>>>;
+
 struct CaptureHandle {
-    stop: Arc<(Mutex<bool>, Condvar)>,
-    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
-    join: Option<JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+    wake: std::sync::mpsc::Sender<()>,
+    finished: watch::Receiver<()>,
+    join: CaptureJoin,
 }
 
 impl CaptureHandle {
-    fn spawn_loop<Init, Step>(
-        name: &str,
+    fn spawn<C: ScreenCapturer>(
         interval: Duration,
         frame_tx: mpsc::Sender<EncodedVideoFrame>,
-        init: Init,
-    ) -> Result<Self>
-    where
-        Init: FnOnce(Arc<std::sync::atomic::AtomicBool>) -> Option<Step> + Send + 'static,
-        Step: FnMut() -> Result<EncodedVideoFrame, PlatformError> + 'static,
-    {
-        let stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop);
-        let cancel_thread = Arc::clone(&cancel_flag);
-        let handle = thread::Builder::new().name(name.into()).spawn(move || {
-            let (lock, cvar) = &*stop_thread;
-            if *lock.lock().unwrap_or_else(|e| e.into_inner()) {
-                return;
-            }
-            let Some(mut step) = init(cancel_thread) else {
-                return;
-            };
-            loop {
-                if *lock.lock().unwrap_or_else(|e| e.into_inner()) {
-                    break;
+        open: impl FnOnce(&AtomicBool) -> Result<C, PlatformError> + Send + 'static,
+    ) -> Result<(Self, oneshot::Receiver<()>)> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let (wake, wake_rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready) = oneshot::channel();
+        let (lifetime, finished) = watch::channel(());
+        let handle = thread::Builder::new()
+            .name("opendyv-capture".into())
+            .spawn(move || {
+                if flag.load(Ordering::Acquire) {
+                    return Ok(());
                 }
-                let tick = Instant::now();
-                match step() {
-                    Ok(frame) => match frame_tx.try_send(frame) {
-                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
-                    },
-                    Err(err) => {
-                        warn!("Screen capture frame failed: {err}");
+                let mut capture =
+                    open(&flag).context("cannot start screen capture, check permissions or use --no-video")?;
+                let mut result = Ok(());
+                if ready_tx.send(()).is_ok() && wake_rx.recv().is_ok() {
+                    while !flag.load(Ordering::Acquire) {
+                        let tick = Instant::now();
+                        let frame = capture.frame(&flag);
+                        if flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match frame {
+                            Ok(frame) => match frame_tx.try_send(frame) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            },
+                            Err(err) => {
+                                result = Err(anyhow!("screen capture stopped: {err}"));
+                                break;
+                            }
+                        }
+                        if wake_rx.recv_timeout(interval.saturating_sub(tick.elapsed())).is_ok() {
+                            break;
+                        }
                     }
                 }
-                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !*stopped {
-                    let Some(rem) = interval.checked_sub(tick.elapsed()) else {
-                        break;
-                    };
-                    let (guard, timeout) = cvar.wait_timeout(stopped, rem).unwrap_or_else(|e| e.into_inner());
-                    stopped = guard;
-                    if timeout.timed_out() {
-                        break;
-                    }
-                }
-                if *stopped {
-                    break;
-                }
-            }
-        })?;
-        Ok(Self { stop, cancel_flag, join: Some(handle) })
+                drop(lifetime);
+                capture.stop();
+                result
+            })
+            .context("failed to spawn screen capture worker, retry with --no-video")?;
+        Ok((Self { cancel, wake, finished, join: Arc::new(Mutex::new(Some(handle))) }, ready))
+    }
+
+    fn start(&self) {
+        let _ = self.wake.send(());
     }
 
     fn signal_stop(&self) {
-        self.cancel_flag.store(true, std::sync::atomic::Ordering::Release);
-        let (lock, cvar) = &*self.stop;
-        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *stopped = true;
-        cvar.notify_all();
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.wake.send(());
     }
 
-    async fn stop_and_join(mut self) {
-        self.signal_stop();
-        if let Some(handle) = self.join.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = handle.join();
-            })
-            .await;
+    fn join(thread: &CaptureJoin) -> Result<()> {
+        let mut slot = thread.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.take() {
+            Some(handle) => handle.join().map_err(|_| anyhow!("screen capture worker panicked"))?,
+            None => Ok(()),
         }
+    }
+
+    async fn stop_and_join(self) -> Result<()> {
+        self.signal_stop();
+        let thread = Arc::clone(&self.join);
+        tokio::task::spawn_blocking(move || Self::join(&thread)).await?
     }
 }
 
 impl Drop for CaptureHandle {
     fn drop(&mut self) {
         self.signal_stop();
-        if let Some(handle) = self.join.take() {
-            join_thread_on_drop(handle);
+        let join = || {
+            let _ = Self::join(&self.join);
+        };
+        if tokio::runtime::Handle::try_current()
+            .is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(join);
+        } else {
+            join();
         }
     }
+}
+
+async fn connect_with_capture<S, C: ScreenCapturer, F: Future<Output = ()>>(
+    no_video: bool,
+    interval: Duration,
+    frame_tx: mpsc::Sender<EncodedVideoFrame>,
+    open: impl FnOnce(&AtomicBool) -> Result<C, PlatformError> + Send + 'static,
+    connect: impl AsyncFnOnce(Pin<&mut F>) -> Result<Option<S>>,
+    shutdown: F,
+) -> Result<Option<(S, Option<CaptureHandle>)>> {
+    tokio::pin!(shutdown);
+    let capture = if no_video {
+        drop(frame_tx);
+        None
+    } else {
+        let (worker, ready) = CaptureHandle::spawn(interval, frame_tx, open)?;
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                let _ = worker.stop_and_join().await;
+                return Ok(None);
+            }
+            result = ready => if result.is_err() {
+                worker.stop_and_join().await?;
+                bail!("screen capture exited before startup");
+            },
+        }
+        Some(worker)
+    };
+    let result = connect(shutdown.as_mut()).await;
+    if let Ok(Some(session)) = result {
+        if let Some(worker) = &capture {
+            worker.start();
+        }
+        return Ok(Some((session, capture)));
+    }
+    if let Some(worker) = capture {
+        worker.stop_and_join().await?;
+    }
+    result.map(|_| None)
 }
 
 fn join_thread_on_drop(handle: JoinHandle<()>) {
@@ -3181,9 +3277,10 @@ where
     if let Err(err) = session.close().await {
         warn!("Failed to close session during teardown: {err}");
     }
-    if let Some(capture) = capture {
-        capture.stop_and_join().await;
-    }
+    let capture_error = match capture {
+        Some(worker) => worker.stop_and_join().await.err(),
+        None => None,
+    };
     let _ = audio_teardown.await;
     stdin_rx.close();
     if let Some(stdin_handle) = stdin_handle {
@@ -3191,7 +3288,7 @@ where
     }
     // Drain disconnect diagnostics AFTER `session.close()` so WebRTC driver-staged errors and
     // session.closed events flushed during close are still surfaced and propagated.
-    drain_teardown_diagnostics(session, redactor, pending_events)
+    drain_teardown_diagnostics(session, redactor, pending_events).or(capture_error)
 }
 
 async fn emit_startup_timing<S: SessionTransport>(session: &S, config: &mut EventLoopConfig) {
@@ -3223,10 +3320,11 @@ where
     E: CommandRunner,
     F: Future<Output = ()>,
 {
-    run_event_loop_with_audio(
+    run_managed_session_with_audio(
         session,
         executor,
         overlay,
+        None,
         capture,
         SessionAudio::disabled(),
         stdin_handle,
@@ -3239,10 +3337,11 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_event_loop_with_audio<S, E, F>(
+async fn run_managed_session_with_audio<S, E, F>(
     session: &mut S,
     executor: &E,
     overlay: &OverlayState,
+    initial_prompt: Option<String>,
     capture: Option<CaptureHandle>,
     mut audio: SessionAudio,
     stdin_handle: Option<StdinHandle>,
@@ -3256,6 +3355,17 @@ where
     E: CommandRunner,
     F: Future<Output = ()>,
 {
+    let finished = capture.as_ref().map(|worker| worker.finished.clone());
+    let shutdown = async move {
+        if let Some(mut state) = finished {
+            tokio::select! {
+                _ = shutdown => {},
+                _ = state.changed() => {},
+            }
+        } else {
+            shutdown.await;
+        }
+    };
     tokio::pin!(shutdown);
     let mut transport_closed = session.closed_watcher();
     let mut pending_events = PendingEvents::new();
@@ -3267,11 +3377,88 @@ where
     let mut stdin_open = true;
     let mut video_open = true;
     let mut prefer_audio = false;
+    let started = {
+        let startup = async {
+            if capture.is_some() {
+                let Some(frame) = frame_rx.recv().await else { return Ok(false) };
+                session.push_video_frame(frame).await.map_err(|_| anyhow!("failed to send the first video frame"))?;
+            }
+            emit_startup_timing(session, &mut config).await;
+            if let Some(prompt) = initial_prompt {
+                if capture.is_some() {
+                    match drain_ready_transport_events(
+                        session,
+                        &config,
+                        &mut audio,
+                        &mut batch_seq_tracker,
+                        &mut stream_tracker,
+                        &mut pending_events,
+                    )
+                    .await
+                    {
+                        DrainOutcome::Continue { safety_blocked } => {
+                            if safety_blocked {
+                                pending_events.suppress_queued_commands();
+                            }
+                        }
+                        DrainOutcome::Exit { terminal_batch, fatal_error } => {
+                            if let Some(batch) = terminal_batch {
+                                acknowledge_terminal_batch(
+                                    session,
+                                    executor,
+                                    &mut stream_tracker,
+                                    &mut next_command_seq,
+                                    &config,
+                                    batch,
+                                )
+                                .await;
+                            }
+                            return fatal_error.map_or(Ok(false), Err);
+                        }
+                    }
+                }
+                println!("> {}", config.redactor.redact(&prompt));
+                session.send_text(prompt).await?;
+            }
+            Ok(true)
+        };
+        tokio::pin!(startup);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => break Ok(false),
+                _ = wait_for_closed(&mut transport_closed) => break Ok(false),
+                line = stdin_rx.recv(), if capture.is_some() && stdin_open => match line {
+                    None => stdin_open = false,
+                    Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => break Ok(false),
+                    Some(line) if pending_stdin.len() < MAX_PENDING_STDIN => pending_stdin.push_back(line),
+                    Some(_) => warn!("Dropping deferred stdin line during video startup"),
+                },
+                result = &mut startup => break result,
+            }
+        }
+    };
+
+    if !matches!(started, Ok(true)) {
+        let error = teardown_session(
+            session,
+            executor,
+            capture,
+            audio,
+            stdin_rx,
+            stdin_handle,
+            &config.redactor,
+            Some(&mut pending_events),
+        )
+        .await;
+        return started.and(error.map_or(Ok(()), Err));
+    }
+
     let mut exit_result: Result<()> = Ok(());
-
-    emit_startup_timing(session, &mut config).await;
-
     loop {
+        if capture.as_ref().is_some_and(|worker| worker.finished.has_changed().is_err()) {
+            break;
+        }
         if *transport_closed.borrow() {
             println!("Session transport closed.");
             break;
@@ -4227,54 +4414,6 @@ where
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_managed_session_with_audio<S, E, F>(
-    session: &mut S,
-    executor: &E,
-    overlay: &OverlayState,
-    initial_prompt: Option<String>,
-    capture: Option<CaptureHandle>,
-    audio: SessionAudio,
-    stdin_handle: Option<StdinHandle>,
-    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
-    stdin_rx: &mut mpsc::Receiver<StdinLine>,
-    mut config: EventLoopConfig,
-    shutdown: F,
-) -> Result<()>
-where
-    S: SessionTransport,
-    E: CommandRunner,
-    F: Future<Output = ()>,
-{
-    emit_startup_timing(session, &mut config).await;
-
-    let send_res = if let Some(prompt) = initial_prompt {
-        println!("> {}", config.redactor.redact(&prompt));
-        session.send_text(prompt).await
-    } else {
-        Ok(())
-    };
-
-    if let Err(err) = send_res {
-        teardown_session(session, executor, capture, audio, stdin_rx, stdin_handle, &config.redactor, None).await;
-        return Err(err);
-    }
-
-    run_event_loop_with_audio(
-        session,
-        executor,
-        overlay,
-        capture,
-        audio,
-        stdin_handle,
-        frame_rx,
-        stdin_rx,
-        config,
-        shutdown,
-    )
-    .await
-}
-
 pub async fn run_session(opts: RunOptions) -> Result<()> {
     let creds = resolve_credentials().await?;
     info!(auth_source = ?creds.source, has_account_id = creds.account_id.is_some(), "Authenticated ({creds})");
@@ -4284,7 +4423,7 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
             .await?;
 
     let detected_backend = (!opts.dry_run).then(|| detect_input_backend(detect_display_server()));
-    let primary = if opts.dry_run {
+    let primary = if opts.dry_run && opts.no_video {
         primary_display().unwrap_or(DisplayInfo {
             id: 0,
             name: "Primary".into(),
@@ -4295,15 +4434,16 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
             scale_factor: 1.0,
             is_primary: true,
         })
+    } else if let Some(backend) = detected_backend {
+        list_displays_detailed()?.primary_for_input_backend(backend)?
     } else {
-        list_displays_detailed()?.primary_for_input_backend(detected_backend.expect("checked non-dry-run"))?
+        primary_display().context("video requires a real display, use --no-video for a headless dry run")?
     };
     let overlay = Arc::new(OverlayState::new());
     let executor = DesktopCommandExecutor::new(
         ExecutorConfig { dry_run: opts.dry_run, display: primary.clone(), force_backend: detected_backend },
         Arc::clone(&overlay),
     )?;
-    let perfuncted = executor.backend() == InputBackendKind::LinuxPerfuncted;
 
     info!(
         display_width = primary.width,
@@ -4328,45 +4468,37 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
         ..Default::default()
     };
 
-    let mut session = SkydiveSession::connect(&creds, cfg).await.map_err(|err| format_connect_error(&err, &creds))?;
+    let (frame_tx, mut frame_rx) = mpsc::channel(4);
+    let fps = opts.fps.max(1);
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    tokio::pin!(shutdown);
+    let startup = connect_with_capture(
+        opts.no_video,
+        Duration::from_secs_f64(1.0 / f64::from(fps)),
+        frame_tx,
+        move |cancel| SessionCapture::open(primary, opts.max_width, fps, cancel),
+        async |shutdown| {
+            SkydiveSession::connect_cancellable(&creds, cfg, shutdown)
+                .await
+                .map_err(|err| format_connect_error(&err, &creds))
+        },
+        shutdown.as_mut(),
+    )
+    .await;
+    let (mut session, capture) = match startup {
+        Ok(Some(connected)) => connected,
+        other => {
+            if let Err(err) = executor.shutdown().await {
+                warn!("Failed to shut down input after interrupted startup: {err}");
+            }
+            return other.map(|_| ());
+        }
+    };
     let startup_timing = session.startup_timing.clone();
     let redactor = TokenRedactor::new(Some(creds.access_token.clone()));
     println!("Connected to Skydive session {}", creds.redact(&session.session_id));
-
-    // Spawn screen capture + H.264 encoder thread (if enabled).
-    let (frame_tx, mut frame_rx) = mpsc::channel(4);
-    let capture = if !opts.no_video {
-        let fps = opts.fps.max(1);
-        let max_width = opts.max_width;
-        let interval = Duration::from_secs_f64(1.0 / fps as f64);
-        match CaptureHandle::spawn_loop("opendyv-capture", interval, frame_tx, move |cancel_flag| {
-            let res = if perfuncted {
-                H264ScreenCapturer::open_display_cancellable(&primary, max_width, fps, Some(&cancel_flag))
-            } else {
-                H264ScreenCapturer::open_primary_cancellable(max_width, fps, Some(&cancel_flag))
-            };
-            match res {
-                Ok(mut capturer) => {
-                    let (w, h) = capturer.dimensions();
-                    info!(width = w, height = h, fps, "Started H.264 screen capture");
-                    Some(move || capturer.capture_and_encode())
-                }
-                Err(err) => {
-                    warn!("Screen capture unavailable ({err}); continuing without video stream");
-                    None
-                }
-            }
-        }) {
-            Ok(handle) => Some(handle),
-            Err(err) => {
-                warn!("Failed to spawn screen capture thread ({err}); continuing without video stream");
-                None
-            }
-        }
-    } else {
-        drop(frame_tx);
-        None
-    };
 
     let negotiated_audio = session.negotiated_audio();
     if opts.no_audio {
@@ -4442,9 +4574,7 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
         &mut frame_rx,
         &mut stdin_rx,
         loop_config,
-        async {
-            let _ = tokio::signal::ctrl_c().await;
-        },
+        shutdown,
     )
     .await
 }
@@ -4478,6 +4608,8 @@ mod tests {
         audio_count_tx: watch::Sender<usize>,
         audio_send_entered_tx: Mutex<Option<oneshot::Sender<()>>>,
         audio_send_release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+        writes: Mutex<Vec<&'static str>>,
+        fail_first_frame: bool,
         fail_send_text: AtomicBool,
         close_calls: AtomicUsize,
     }
@@ -4505,6 +4637,8 @@ mod tests {
                     audio_count_tx,
                     audio_send_entered_tx: Mutex::new(None),
                     audio_send_release_rx: Mutex::new(None),
+                    writes: Mutex::new(Vec::new()),
+                    fail_first_frame: false,
                     fail_send_text: AtomicBool::new(false),
                     close_calls: AtomicUsize::new(0),
                 },
@@ -4563,6 +4697,10 @@ mod tests {
         }
 
         async fn push_video_frame(&self, _frame: EncodedVideoFrame) -> Result<()> {
+            self.writes.lock().unwrap().push("video");
+            if self.fail_first_frame {
+                bail!("simulated video failure");
+            }
             Ok(())
         }
 
@@ -4595,6 +4733,7 @@ mod tests {
         }
 
         async fn send_text(&self, text: String) -> Result<()> {
+            self.writes.lock().unwrap().push("prompt");
             if self.fail_send_text.load(Ordering::SeqCst) {
                 anyhow::bail!("simulated send_text failure");
             }
@@ -4825,32 +4964,240 @@ mod tests {
         }
     }
 
-    fn spawn_slow_capture_probe(frame_tx: mpsc::Sender<EncodedVideoFrame>) -> (CaptureHandle, Arc<AtomicBool>) {
-        let exited = Arc::new(AtomicBool::new(false));
-        let exited_thread = Arc::clone(&exited);
-        struct ExitMark(Arc<AtomicBool>);
-        impl Drop for ExitMark {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
+    struct ProbeCapture {
+        finished: Arc<AtomicBool>,
+        stopped: bool,
+        fail: bool,
+    }
+
+    impl ProbeCapture {
+        fn new(finished: Arc<AtomicBool>) -> Self {
+            Self { finished, stopped: false, fail: false }
+        }
+    }
+
+    impl ScreenCapturer for ProbeCapture {
+        fn frame(&mut self, _: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError> {
+            if self.fail {
+                return Err(PlatformError::Capture("portal closed".into()));
+            }
+            Ok(EncodedVideoFrame {
+                annex_b: vec![0, 0, 0, 1, 0x67].into(),
+                width: 64,
+                height: 64,
+                is_keyframe: true,
+                captured_at: Instant::now(),
+                duration: Duration::from_millis(250),
+            })
+        }
+
+        fn stop(&mut self) {
+            self.stopped = true;
+        }
+    }
+
+    impl Drop for ProbeCapture {
+        fn drop(&mut self) {
+            self.finished.store(self.stopped, Ordering::Release);
+        }
+    }
+
+    async fn spawn_slow_capture_probe(frame_tx: mpsc::Sender<EncodedVideoFrame>) -> (CaptureHandle, Arc<AtomicBool>) {
+        let finished = Arc::new(AtomicBool::new(false));
+        let probe = ProbeCapture::new(Arc::clone(&finished));
+        let (handle, ready) = CaptureHandle::spawn(Duration::from_secs(30), frame_tx, move |_| Ok(probe)).unwrap();
+        ready.await.unwrap();
+        handle.start();
+        (handle, finished)
+    }
+
+    #[tokio::test]
+    async fn startup_requires_capture_before_connect_unless_no_video() {
+        for no_video in [true, false] {
+            let (frames, _rx) = mpsc::channel(1);
+            let connected = AtomicBool::new(false);
+            let result = connect_with_capture(
+                no_video,
+                Duration::from_secs(1),
+                frames,
+                move |_| {
+                    assert!(!no_video);
+                    Err::<ProbeCapture, _>(PlatformError::Capture("consent denied".into()))
+                },
+                async |_| {
+                    connected.store(true, Ordering::Release);
+                    Ok(Some(()))
+                },
+                std::future::pending(),
+            )
+            .await;
+            assert_eq!(connected.load(Ordering::Acquire), no_video);
+            if no_video {
+                assert!(matches!(result, Ok(Some(((), None)))));
+            } else {
+                let error = format!("{:#}", result.err().unwrap());
+                assert!(error.contains("consent denied") && error.contains("--no-video"), "{error}");
             }
         }
-        let mark = ExitMark(exited_thread);
-        let handle = CaptureHandle::spawn_loop("test-capture", Duration::from_secs(30), frame_tx, move |_cancel| {
-            let mark = mark;
-            Some(move || {
-                let _keep = &mark;
-                Ok(EncodedVideoFrame {
-                    annex_b: vec![0, 0, 0, 1, 0x67].into(),
-                    width: 64,
-                    height: 64,
-                    is_keyframe: true,
-                    captured_at: Instant::now(),
-                    duration: Duration::from_millis(250),
-                })
-            })
-        })
-        .unwrap();
-        (handle, exited)
+    }
+
+    #[tokio::test]
+    async fn capture_stays_idle_and_joins_on_connection_failure_or_shutdown() {
+        for fail in [true, false] {
+            let (frames, mut rx) = mpsc::channel(1);
+            let (stop, stopped) = oneshot::channel();
+            let finished = Arc::new(AtomicBool::new(false));
+            let probe = ProbeCapture::new(Arc::clone(&finished));
+            let result = connect_with_capture(
+                false,
+                Duration::from_secs(1),
+                frames,
+                move |_| Ok(probe),
+                async |cancel| {
+                    assert!(rx.is_empty());
+                    if fail {
+                        bail!("connect failed");
+                    }
+                    stop.send(()).unwrap();
+                    cancel.await;
+                    Ok(None::<()>)
+                },
+                async { stopped.await.unwrap() },
+            )
+            .await;
+            assert!(finished.load(Ordering::Acquire));
+            assert!(rx.recv().await.is_none());
+            if fail {
+                assert_eq!(result.err().unwrap().to_string(), "connect failed");
+            } else {
+                assert!(matches!(result, Ok(None)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_session_during_connect_joins_capture_on_current_thread_runtime() {
+        let (frames, _rx) = mpsc::channel(1);
+        let finished = Arc::new(AtomicBool::new(false));
+        let probe = ProbeCapture::new(Arc::clone(&finished));
+        let (started, connected) = oneshot::channel();
+        let mut startup = Box::pin(connect_with_capture(
+            false,
+            Duration::from_secs(1),
+            frames,
+            move |_| Ok(probe),
+            async |_| {
+                started.send(()).unwrap();
+                std::future::pending::<Result<Option<()>>>().await
+            },
+            std::future::pending(),
+        ));
+        tokio::select! {
+            _ = &mut startup => panic!("unexpected startup completion"),
+            result = connected => result.unwrap(),
+        }
+        drop(startup);
+        assert!(finished.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_join_still_waits_for_capture_to_stop() {
+        let (frame_tx, mut frames) = mpsc::channel(1);
+        let (capture, finished) = spawn_slow_capture_probe(frame_tx).await;
+        frames.recv().await.unwrap();
+        let mut join = Box::pin(capture.stop_and_join());
+        tokio::select! {
+            biased;
+            result = &mut join => result.unwrap(),
+            _ = std::future::ready(()) => {},
+        }
+        drop(join);
+        assert!(finished.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn local_quit_and_capture_failure_wake_the_runner_and_join_before_return() {
+        for (mode, queued) in
+            [("/quit", 0), ("/exit", 0), ("/quit", MAX_PENDING_STDIN), ("/exit", MAX_PENDING_STDIN + 1), ("failure", 0)]
+        {
+            let (frames, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(queued + 1);
+            let (_events_tx, events) = mpsc::channel(1);
+            let (mut session, _closed) = FakeSession::new(events);
+            let finished = Arc::new(AtomicBool::new(false));
+            let mut probe = ProbeCapture::new(Arc::clone(&finished));
+            probe.fail = mode == "failure";
+            let (_, capture) = connect_with_capture(
+                false,
+                Duration::from_secs(1),
+                frames,
+                move |_| Ok(probe),
+                async |_| Ok(Some(())),
+                std::future::pending(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if mode != "failure" {
+                frame_rx.recv().await.unwrap();
+                for _ in 0..queued {
+                    stdin_tx.send(StdinLine::now("deferred")).await.unwrap();
+                }
+                stdin_tx.send(StdinLine::now(mode)).await.unwrap();
+            }
+            let runner = FakeRunner::default();
+            let start = Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_managed_session(
+                    &mut session,
+                    &runner,
+                    &OverlayState::new(),
+                    Some("prompt".to_string()),
+                    capture,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig::default(),
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(finished.load(Ordering::Acquire), "{mode}");
+            assert_eq!(runner.release_calls.load(Ordering::Acquire), 1);
+            assert_eq!(session.close_calls.load(Ordering::Acquire), 1);
+            if mode == "failure" {
+                assert!(result.unwrap_err().to_string().contains("portal closed"));
+                assert!(session.sent_texts.lock().unwrap().is_empty());
+            } else {
+                result.unwrap();
+                assert!(session.writes.lock().unwrap().is_empty(), "{mode} after {queued} lines");
+                assert!(start.elapsed() < Duration::from_millis(200), "{mode} took {:?}", start.elapsed());
+            }
+        }
+    }
+
+    #[test]
+    fn session_capture_rejects_geometry_drift() {
+        let expected = DisplayInfo {
+            id: 2,
+            name: "test".into(),
+            x: -1280,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        SessionCapture::check_display(&expected, &expected).unwrap();
+        for changed in [
+            DisplayInfo { id: 3, ..expected.clone() },
+            DisplayInfo { x: 0, ..expected.clone() },
+            DisplayInfo { scale_factor: 2.0, ..expected.clone() },
+        ] {
+            assert!(SessionCapture::check_display(&expected, &changed).is_err());
+        }
     }
 
     fn synthetic_creds() -> Credentials {
@@ -4893,6 +5240,27 @@ mod tests {
         };
         let session = SkydiveSession::connect(&synthetic_creds(), session_cfg).await.unwrap();
         (server, peer, session)
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_session_created_closes_the_handshake_peer() {
+        let peer = MockPeer::with_open_script(vec![]);
+        let config = MockConfig { answerer: Arc::new(peer.clone()), ..MockConfig::default() };
+        let server = MockServer::start(config).await.unwrap();
+        let cfg = SessionConfig {
+            signaling_url: Some(server.signaling_url()),
+            peer: PeerConfig { ice_servers: vec![], loopback_only: true, ..PeerConfig::default() },
+            ..SessionConfig::default()
+        };
+        let result = SkydiveSession::connect_cancellable(&synthetic_creds(), cfg, async {
+            peer.wait_until(Duration::from_secs(10), |o| o.channel_opened).await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        peer.wait_until(Duration::from_secs(5), |o| o.channel_closed).await.unwrap();
+        peer.shutdown().await;
+        server.shutdown().await;
     }
 
     #[test]
@@ -6401,6 +6769,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_video_write_or_queued_close_suppresses_initial_and_queued_prompts() {
+        for fail_write in [true, false] {
+            let (events, rx) = mpsc::channel(1);
+            let (mut session, _closed) = FakeSession::new(rx);
+            session.fail_first_frame = fail_write;
+            if !fail_write {
+                events
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await
+                    .unwrap();
+            }
+            let (frame_tx, mut frames) = mpsc::channel(1);
+            let (capture, finished) = spawn_slow_capture_probe(frame_tx).await;
+            let (stdin, mut lines) = mpsc::channel(1);
+            stdin.send(StdinLine::now("second")).await.unwrap();
+            let mic_stops = Arc::new(AtomicUsize::new(0));
+            let mic = FakeAudioCapture { stop_calls: Arc::clone(&mic_stops), last_error: None };
+            let (_mic_tx, mic_rx) = mpsc::channel(1);
+            let audio = SessionAudio::from_ready(Some(AudioCaptureHandle::new(mic)), mic_rx, None);
+            let result = run_managed_session_with_audio(
+                &mut session,
+                &FakeRunner::default(),
+                &OverlayState::new(),
+                Some("first".into()),
+                Some(capture),
+                audio,
+                None,
+                &mut frames,
+                &mut lines,
+                EventLoopConfig::default(),
+                std::future::pending(),
+            )
+            .await;
+            if fail_write {
+                assert!(result.unwrap_err().to_string().contains("first video frame"));
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(*session.writes.lock().unwrap(), ["video"]);
+            assert!(finished.load(Ordering::Acquire));
+            assert_eq!(mic_stops.load(Ordering::Acquire), 1);
+            assert_eq!(session.close_calls.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn managed_session_tears_down_and_joins_capture_on_initial_prompt_error() {
         let (_ev_tx, ev_rx) = mpsc::channel(4);
         let (frame_tx, mut frame_rx) = mpsc::channel(4);
@@ -6409,9 +6823,7 @@ mod tests {
         session.fail_send_text.store(true, Ordering::SeqCst);
         let runner = FakeRunner::default();
         let overlay = OverlayState::new();
-        let (capture, capture_exited) = spawn_slow_capture_probe(frame_tx);
-
-        let _ = tokio::time::timeout(Duration::from_secs(2), frame_rx.recv()).await.unwrap().unwrap();
+        let (capture, capture_exited) = spawn_slow_capture_probe(frame_tx).await;
 
         let err = tokio::time::timeout(
             Duration::from_secs(2),
@@ -6433,6 +6845,7 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("simulated send_text failure"));
+        assert_eq!(*session.writes.lock().unwrap(), ["video", "prompt"]);
         assert!(capture_exited.load(Ordering::SeqCst), "capture thread must be joined before return");
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
         assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
@@ -6467,8 +6880,7 @@ mod tests {
             let executor = dry_run_executor(Arc::clone(&overlay));
             let (frame_tx, mut frame_rx) = mpsc::channel(4);
             let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-            let (capture, capture_exited) = spawn_slow_capture_probe(frame_tx);
-            let _ = tokio::time::timeout(WAIT, frame_rx.recv()).await.unwrap().unwrap();
+            let (capture, capture_exited) = spawn_slow_capture_probe(frame_tx).await;
 
             peer.act(vec![PeerAction::commands(
                 1,
@@ -6540,8 +6952,7 @@ mod tests {
             let executor = dry_run_executor(Arc::clone(&overlay));
             let (frame_tx, mut frame_rx) = mpsc::channel(4);
             let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-            let (capture, capture_exited) = spawn_slow_capture_probe(frame_tx);
-            let _ = tokio::time::timeout(WAIT, frame_rx.recv()).await.unwrap().unwrap();
+            let (capture, capture_exited) = spawn_slow_capture_probe(frame_tx).await;
             let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
 
             match mode {
@@ -8705,30 +9116,29 @@ mod tests {
     #[tokio::test]
     async fn capture_handle_stop_interrupts_blocking_initialization_promptly() {
         let (frame_tx, _frame_rx) = mpsc::channel(2);
-        let started_init = Arc::new(AtomicBool::new(false));
+        let (started, init) = oneshot::channel();
         let interrupted = Arc::new(AtomicBool::new(false));
-        let started_flag = Arc::clone(&started_init);
         let interrupted_flag = Arc::clone(&interrupted);
-
-        let capture = CaptureHandle::spawn_loop("init-cancel", Duration::from_secs(30), frame_tx, move |cancel| {
-            started_flag.store(true, Ordering::Release);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if cancel.load(Ordering::Acquire) {
-                interrupted_flag.store(true, Ordering::Release);
-            }
-            None::<fn() -> Result<EncodedVideoFrame, PlatformError>>
-        })
-        .unwrap();
-
-        while !started_init.load(Ordering::Acquire) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        tokio::time::timeout(Duration::from_secs(2), capture.stop_and_join())
+        let startup = connect_with_capture(
+            false,
+            Duration::from_secs(30),
+            frame_tx,
+            move |cancel| {
+                started.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                interrupted_flag.store(cancel.load(Ordering::Acquire), Ordering::Release);
+                Err::<ProbeCapture, _>(PlatformError::Capture("cancelled".into()))
+            },
+            async |_| -> Result<Option<()>> { panic!("cancelled capture must not connect") },
+            async { init.await.unwrap() },
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), startup)
             .await
-            .expect("CaptureHandle::stop_and_join must interrupt blocking init promptly");
+            .expect("stop must interrupt blocking init promptly");
+        assert!(matches!(result, Ok(None)));
         assert!(interrupted.load(Ordering::Acquire), "init closure must observe cancel flag");
     }
 
@@ -8864,6 +9274,14 @@ mod tests {
             account_id: Some("acct-synthetic".into()),
             source: opendyv_auth::AuthSource::EnvVar,
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_explicit_signaling_url_fails_during_target_resolution() {
+        let err = resolve_session_target(&synthetic_creds(), Some("invalid-url".into()), None, false, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid transceiver signaling URL"));
     }
 
     #[tokio::test]
@@ -9573,10 +9991,11 @@ mod tests {
                 .await;
         });
 
-        let res = run_event_loop_with_audio(
+        let res = run_managed_session_with_audio(
             &mut session,
             &executor,
             &overlay,
+            None,
             None,
             audio,
             None,
@@ -9906,10 +10325,11 @@ mod tests {
                 .await;
         });
 
-        let res = run_event_loop_with_audio(
+        let res = run_managed_session_with_audio(
             &mut session,
             &executor,
             &overlay,
+            None,
             None,
             audio,
             None,
