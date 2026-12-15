@@ -114,8 +114,9 @@ line by line:
   readers, and logs an error without sending if the serialized DataChannel
   event exceeds 64 KiB.
 
-During video startup, `opendyv` queues up to 16 lines and drops extra lines
-with a warning. It still handles `/quit` and `/exit` when the queue is full.
+While waiting for the first video frame, `opendyv` continues streaming audio
+if enabled and handles `/audio-clear`, `/quit` and `/exit` immediately. It
+queues up to 16 other lines and drops extra lines with a warning.
 
 While a command is running, `/quit` and `/exit` request cancellation of the
 running command as soon as `opendyv` receives the line, give it up to 250 ms to

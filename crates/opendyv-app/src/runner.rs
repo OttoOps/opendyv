@@ -3336,6 +3336,43 @@ where
     .await
 }
 
+async fn send_first_video_frame(
+    session: &impl SessionTransport,
+    overlay: &OverlayState,
+    audio: &mut SessionAudio,
+    frame_rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+    stdin_rx: &mut mpsc::Receiver<StdinLine>,
+    pending_stdin: &mut VecDeque<StdinLine>,
+) -> Result<bool> {
+    let write = async {
+        let Some(frame) = frame_rx.recv().await else { return Ok(false) };
+        session.push_video_frame(frame).await.map_err(|_| anyhow!("failed to send the first video frame"))?;
+        Ok(true)
+    };
+    tokio::pin!(write);
+    let mut stdin_open = true;
+    loop {
+        tokio::select! {
+            biased;
+            line = stdin_rx.recv(), if stdin_open => match line {
+                None => stdin_open = false,
+                Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => return Ok(false),
+                Some(line) if line.text.trim() == "/audio-clear" => {
+                    handle_stdin_line(session, overlay, audio.playback(), line).await;
+                }
+                Some(line) if pending_stdin.len() < MAX_PENDING_STDIN => pending_stdin.push_back(line),
+                Some(_) => warn!("Dropping deferred stdin line during video startup"),
+            },
+            result = &mut write => return result,
+            frame = audio.next_activity(), if audio.has_activity() => {
+                if let Some(frame) = frame {
+                    audio.start_write(session, frame);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_managed_session_with_audio<S, E, F>(
     session: &mut S,
@@ -3379,9 +3416,10 @@ where
     let mut prefer_audio = false;
     let started = {
         let startup = async {
-            if capture.is_some() {
-                let Some(frame) = frame_rx.recv().await else { return Ok(false) };
-                session.push_video_frame(frame).await.map_err(|_| anyhow!("failed to send the first video frame"))?;
+            if capture.is_some()
+                && !send_first_video_frame(session, overlay, &mut audio, frame_rx, stdin_rx, &mut pending_stdin).await?
+            {
+                return Ok(false);
             }
             emit_startup_timing(session, &mut config).await;
             if let Some(prompt) = initial_prompt {
@@ -3422,20 +3460,11 @@ where
             }
             Ok(true)
         };
-        tokio::pin!(startup);
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut shutdown => break Ok(false),
-                _ = wait_for_closed(&mut transport_closed) => break Ok(false),
-                line = stdin_rx.recv(), if capture.is_some() && stdin_open => match line {
-                    None => stdin_open = false,
-                    Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => break Ok(false),
-                    Some(line) if pending_stdin.len() < MAX_PENDING_STDIN => pending_stdin.push_back(line),
-                    Some(_) => warn!("Dropping deferred stdin line during video startup"),
-                },
-                result = &mut startup => break result,
-            }
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => Ok(false),
+            _ = wait_for_closed(&mut transport_closed) => Ok(false),
+            result = startup => result,
         }
     };
 
@@ -4610,6 +4639,7 @@ mod tests {
         audio_send_release_rx: Mutex<Option<oneshot::Receiver<()>>>,
         writes: Mutex<Vec<&'static str>>,
         fail_first_frame: bool,
+        stall_first_frame: bool,
         fail_send_text: AtomicBool,
         close_calls: AtomicUsize,
     }
@@ -4639,6 +4669,7 @@ mod tests {
                     audio_send_release_rx: Mutex::new(None),
                     writes: Mutex::new(Vec::new()),
                     fail_first_frame: false,
+                    stall_first_frame: false,
                     fail_send_text: AtomicBool::new(false),
                     close_calls: AtomicUsize::new(0),
                 },
@@ -4698,6 +4729,9 @@ mod tests {
 
         async fn push_video_frame(&self, _frame: EncodedVideoFrame) -> Result<()> {
             self.writes.lock().unwrap().push("video");
+            if self.stall_first_frame {
+                return std::future::pending().await;
+            }
             if self.fail_first_frame {
                 bail!("simulated video failure");
             }
@@ -6765,6 +6799,67 @@ mod tests {
             assert!(runner.executed.lock().unwrap().is_empty(), "evicted cancelled command must never execute");
             assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
             assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn video_startup_keeps_audio_and_clear_live_with_a_full_prompt_queue() {
+        for stall_write in [false, true] {
+            let (_events, rx) = mpsc::channel(1);
+            let (mut session, _closed) = FakeSession::new(rx);
+            session.stall_first_frame = stall_write;
+            let mut sent = session.audio_watcher();
+            let mut cleared = session.audio_clear_watcher();
+            let (frames, mut frame_rx) = mpsc::channel(1);
+            let (capture, finished) = spawn_slow_capture_probe(frames.clone()).await;
+            let first = frame_rx.recv().await.unwrap();
+            if stall_write {
+                frames.send(first).await.unwrap();
+            }
+            let (stdin, mut lines) = mpsc::channel(MAX_PENDING_STDIN + 1);
+            for _ in 0..MAX_PENDING_STDIN {
+                stdin.send(StdinLine::now("deferred")).await.unwrap();
+            }
+            stdin.send(StdinLine::now("/audio-clear")).await.unwrap();
+            let mic_stops = Arc::new(AtomicUsize::new(0));
+            let mic = FakeAudioCapture { stop_calls: Arc::clone(&mic_stops), last_error: None };
+            let (mic_tx, mic_rx) = mpsc::channel(1);
+            let audio = SessionAudio::from_ready(Some(AudioCaptureHandle::new(mic)), mic_rx, None);
+            let packets = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.3, 65).unwrap();
+            let shutdown = async {
+                for opus in packets {
+                    mic_tx
+                        .send(EncodedAudioFrame { opus, duration: opendyv_platform::OPUS_FRAME_DURATION })
+                        .await
+                        .unwrap();
+                }
+                sent.wait_for(|&count| count == 65).await.unwrap();
+                cleared.wait_for(|&epoch| epoch == 1).await.unwrap();
+            };
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_managed_session_with_audio(
+                    &mut session,
+                    &FakeRunner::default(),
+                    &OverlayState::new(),
+                    Some("initial".into()),
+                    Some(capture),
+                    audio,
+                    None,
+                    &mut frame_rx,
+                    &mut lines,
+                    EventLoopConfig::default(),
+                    shutdown,
+                ),
+            )
+            .await
+            .expect("microphone and /audio-clear must progress before video")
+            .unwrap();
+            assert!(session.sent_texts.lock().unwrap().is_empty());
+            assert_eq!(session.writes.lock().unwrap().len(), usize::from(stall_write));
+            assert!(matches!(&session.sent_events.lock().unwrap()[..], [ClientEvent::AudioClear {}]));
+            assert_eq!(mic_stops.load(Ordering::Acquire), 1);
+            assert!(finished.load(Ordering::Acquire));
         }
     }
 
