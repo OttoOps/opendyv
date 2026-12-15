@@ -144,6 +144,19 @@ pub struct ExpectedDaemon {
     log: PathBuf,
 }
 
+impl ExpectedDaemon {
+    pub fn interrupt(&self) -> Result<()> {
+        if self.pid <= 1 || wait_nohang(self.pid)?.is_some() {
+            bail!("{} exited before SIGINT", self.name);
+        }
+        // SAFETY: only the supervisor reaps this direct child, so its PID cannot be reused here.
+        if unsafe { libc::kill(self.pid, libc::SIGINT) } != 0 {
+            return Err(io::Error::last_os_error()).context("cannot interrupt supervised child");
+        }
+        Ok(())
+    }
+}
+
 struct Daemon {
     name: String,
     pid: i32,

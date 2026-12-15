@@ -368,24 +368,12 @@ impl ProbeSession {
         }
     }
 
-    pub fn execute_ok(&mut self, supervisor: &mut Supervisor, id: &str, cmd: CommandBody) -> Result<()> {
-        let res = self.execute(supervisor, id, cmd)?;
-        ensure!(res.ok, "command {id} failed: {:?}", res.error);
-        Ok(())
-    }
-
     pub fn execute_dsl(&mut self, supervisor: &mut Supervisor, id: &str, line: &str) -> Result<CommandExecutionResult> {
         match self.call(supervisor, &ProbeRequest::ExecuteDsl { id: id.to_owned(), line: line.to_owned() }, id)? {
             ProbeResponse::Result(res) => Ok(res),
             ProbeResponse::Error { message } => bail!("DSL parse error for {id} ({line:?}): {message}"),
             other => bail!("unexpected response for execute_dsl({id}): {other:?}"),
         }
-    }
-
-    pub fn execute_dsl_ok(&mut self, supervisor: &mut Supervisor, id: &str, line: &str) -> Result<()> {
-        let res = self.execute_dsl(supervisor, id, line)?;
-        ensure!(res.ok, "DSL command {id} ({line:?}) failed: {:?}", res.error);
-        Ok(())
     }
 
     pub fn release_all(&mut self, supervisor: &mut Supervisor) -> Result<()> {
@@ -436,6 +424,25 @@ impl ProbeSession {
     pub fn shutdown_and_finish(mut self, supervisor: &mut Supervisor) -> Result<()> {
         self.shutdown(supervisor)?;
         self.drop_and_finish(supervisor)
+    }
+}
+
+pub trait InputSession {
+    fn execute_ok(&mut self, supervisor: &mut Supervisor, id: &str, cmd: CommandBody) -> Result<()>;
+    fn execute_dsl_ok(&mut self, supervisor: &mut Supervisor, id: &str, line: &str) -> Result<()>;
+}
+
+impl InputSession for ProbeSession {
+    fn execute_ok(&mut self, supervisor: &mut Supervisor, id: &str, cmd: CommandBody) -> Result<()> {
+        let res = self.execute(supervisor, id, cmd)?;
+        ensure!(res.ok, "command {id} failed: {:?}", res.error);
+        Ok(())
+    }
+
+    fn execute_dsl_ok(&mut self, supervisor: &mut Supervisor, id: &str, line: &str) -> Result<()> {
+        let res = self.execute_dsl(supervisor, id, line)?;
+        ensure!(res.ok, "DSL command {id} ({line:?}) failed: {:?}", res.error);
+        Ok(())
     }
 }
 
@@ -910,7 +917,7 @@ fn verify_release_events(
     Ok(())
 }
 
-fn expect_all_released(
+pub fn expect_all_released(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
     timeout: Duration,
@@ -1085,6 +1092,26 @@ pub fn verify_full_input_suite(
         session.ready.executor_backend
     );
 
+    verify_input_commands(supervisor, log, &mut session, timeout, &label, say)?;
+    session.shutdown_and_finish(supervisor)?;
+    assert_no_trailing_events_via_barrier(
+        supervisor,
+        log,
+        timeout,
+        &format!("trailing events after {label} full suite"),
+        request_marker,
+    )?;
+    Ok(())
+}
+
+pub fn verify_input_commands(
+    supervisor: &mut Supervisor,
+    log: &mut LogTail,
+    session: &mut impl InputSession,
+    timeout: Duration,
+    label: &str,
+    say: &dyn Fn(&str),
+) -> Result<()> {
     // 1. Move (absolute pixel, absolute normalized, relative +/-, and DSL move).
     let mut move_px = CommandBody::empty(CommandKind::Move);
     move_px.x = Some(320.0);
@@ -1331,14 +1358,36 @@ pub fn verify_full_input_suite(
     verify_hotkey_events(&hk_cmd, "ControlLeft", "KeyZ", None, None, |m| m.ctrl && !m.shift && !m.alt)?;
     say(&format!("input ({label}): hotkey (shift+a, ctrl+c, cmd+z) verified"));
 
-    session.shutdown_and_finish(supervisor)?;
-    assert_no_trailing_events_via_barrier(
-        supervisor,
-        log,
-        timeout,
-        &format!("trailing events after {label} full suite"),
-        request_marker,
-    )?;
+    Ok(())
+}
+
+pub fn expect_shutdown_holds(supervisor: &mut Supervisor, log: &mut LogTail, timeout: Duration) -> Result<()> {
+    let events = collect_until(supervisor, log, timeout, "left button, Shift and Control held", |events| {
+        events.iter().any(|e| matches!(e, Event::Modifiers(Modifiers { shift: true, ctrl: true, .. })))
+            && events.iter().any(|e| matches!(e, Event::Key { code, pressed: true, .. } if code == "ControlLeft"))
+    })?;
+    verify_shutdown_holds(&events)
+}
+
+fn verify_shutdown_holds(events: &[Event]) -> Result<()> {
+    let mut keys = Vec::new();
+    let mut buttons = Vec::new();
+    let mut mods = None;
+    for event in events {
+        match event {
+            Event::Button { button, pressed, .. } => buttons.push((*button, *pressed)),
+            Event::Key { code, pressed: true, repeat: false, .. } => keys.push(code.as_str()),
+            Event::Modifiers(m) => mods = Some(*m),
+            Event::Presented { .. } => {}
+            other => bail!("unexpected event while holding input: {other:?}"),
+        }
+    }
+    ensure!(
+        buttons == [(Button::Left, true)]
+            && keys == ["ShiftLeft", "ControlLeft"]
+            && mods == Some(Modifiers { shift: true, ctrl: true, alt: false, super_key: false }),
+        "expected left button, Shift and Control held, got {events:?}"
+    );
     Ok(())
 }
 
@@ -2088,6 +2137,32 @@ mod tests {
         assert_no_synthetic_input(std::slice::from_ref(&presented), "ok").unwrap();
         let motion = Record { t_us: 2, event: Event::Motion { x: 10.0, y: 20.0 } };
         assert!(assert_no_synthetic_input(&[presented, motion], "fail").is_err());
+    }
+
+    #[test]
+    fn shutdown_requires_every_hold_to_survive_until_the_trigger_and_then_release() {
+        let key = |code: &str, pressed| Event::Key {
+            key: code.into(),
+            code: code.into(),
+            text: None,
+            pressed,
+            repeat: false,
+        };
+        let button = |pressed| Event::Button { button: Button::Left, pressed, x: Some(420.0), y: Some(310.0) };
+        let mods = |held| Event::Modifiers(Modifiers { shift: held, ctrl: held, alt: false, super_key: false });
+        let mut held = vec![button(true), key("ShiftLeft", true), key("ControlLeft", true), mods(true)];
+        verify_shutdown_holds(&held).unwrap();
+        assert!(verify_shutdown_holds(&held[1..]).is_err());
+        held.push(button(false));
+        assert!(verify_shutdown_holds(&held).is_err());
+        let released = [key("ControlLeft", false), key("ShiftLeft", false), mods(false), button(false)];
+        let verify = |events: &[Event]| verify_release_events(events, Button::Left, "ShiftLeft", "ControlLeft");
+        verify(&released).unwrap();
+        for i in 0..released.len() {
+            let mut missing = released.to_vec();
+            missing.remove(i);
+            assert!(verify(&missing).is_err());
+        }
     }
 
     #[test]

@@ -180,6 +180,18 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     ensure!(dry_run_conns == 0, "Wayland --dry-run opened {dry_run_conns} EIS socket connection(s), expected 0");
     (context.say)("dry-run (wayland EIS env): verified 0 connections opened to $LIBEI_SOCKET");
 
+    let baseline = video_nodes(supervisor, deadline(context.timeout)?)?;
+    let mut live_sessions = 0;
+    crate::e2e::verify_live(supervisor, context, &mut log, &mut wl_barrier, |sup, until| {
+        let remaining = || until.saturating_duration_since(Instant::now());
+        let (_, traces) = eis_bridge.sync_snapshot(sup, remaining())?;
+        sup.wait_for(remaining(), "live PipeWire video nodes to disappear", |sup, end| {
+            Ok(video_nodes(sup, end)?.is_subset(&baseline).then_some(()))
+        })?;
+        live_sessions += 1;
+        verify_eis_lifecycle_traces(&traces, live_sessions)
+    })?;
+
     // Full Wayland EIS command suite and teardown/cancellation release verified against opendyv-lab.
     input_verify::verify_full_input_suite(
         supervisor,
@@ -198,11 +210,11 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         context.say,
         &mut eis_barrier,
     )?;
-    // Expect 3 complete EIS v3 sessions (full suite, teardown release_all/cancel/shutdown, and Drop),
+    // Expect 3 more EIS v3 sessions (full suite, teardown release_all/cancel/shutdown, and Drop),
     // each transitioning both virtual devices in strict order through Created -> Ready ->
     // StartEmulating -> StopEmulating -> Closed followed by a single Disconnect.
     let (_, traces) = eis_bridge.sync_snapshot(supervisor, context.timeout)?;
-    verify_eis_lifecycle_traces(&traces, 3)?;
+    verify_eis_lifecycle_traces(&traces, live_sessions + 3)?;
     (context.say)(&format!(
         "input (wayland EIS v3 lifecycle): {} active sessions verified (each pointer+keyboard: Created->Ready->StartEmulating->StopEmulating->Closed + 1 Disconnect)",
         traces.len()
@@ -217,6 +229,22 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         "Wayland EIS is bridged in-lab via $LIBEI_SOCKET to wlroots virtual input and ydotool uses a scoped CLI stub over a real SOCK_DGRAM socket; kernel /dev/uinput delivery and interactive GNOME/KDE portal consent dialogs are not exercised",
     );
     Ok(())
+}
+
+fn video_nodes(supervisor: &mut Supervisor, until: Instant) -> Result<HashSet<u64>> {
+    let dump = supervisor.run("pw-dump", [] as [&str; 0], until)?;
+    let objects: Vec<Value> = serde_json::from_slice(&dump.stdout)?;
+    objects
+        .iter()
+        .filter(|obj| obj["type"] == "PipeWire:Interface:Node")
+        .map(|obj| &obj["info"]["props"])
+        .filter(|props| {
+            props["media.class"].as_str().is_some_and(|class| {
+                class.starts_with("Video/Source") || matches!(class, "Stream/Output/Video" | "Stream/Input/Video")
+            })
+        })
+        .map(|props| props["object.serial"].as_u64().context("missing PipeWire video node serial"))
+        .collect()
 }
 
 fn capture_screen(supervisor: &mut Supervisor, until: Instant, path: &Path) -> Result<Frame> {
