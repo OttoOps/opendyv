@@ -723,9 +723,9 @@ mod net_deadline {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     const MAX_IN_FLIGHT_BLOCKING_WORKERS: usize = 4;
     static IN_FLIGHT_BLOCKING_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -797,19 +797,39 @@ mod net_deadline {
     }
 
     pub(super) fn poll_fd_io(raw_fd: i32, events: i16, deadline: Instant) -> io::Result<()> {
+        poll_fd_io_cancellable(raw_fd, events, deadline, None)
+    }
+
+    pub(super) fn poll_fd_io_cancellable(
+        raw_fd: i32,
+        events: i16,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+    ) -> io::Result<()> {
+        const CANCEL_POLL_SLICE: Duration = Duration::from_millis(10);
         loop {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "operation cancelled"));
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline expired"));
             }
-            let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let wait = if cancelled.is_some() { remaining.min(CANCEL_POLL_SLICE) } else { remaining };
+            let timeout_ms = wait.as_millis().clamp(1, i32::MAX as u128) as i32;
             let mut pfd = libc::pollfd { fd: raw_fd, events, revents: 0 };
             // SAFETY: pfd points to a single initialized pollfd struct for the duration of poll.
             let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
             if rc > 0 {
+                if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "operation cancelled"));
+                }
                 return Ok(());
             }
             if rc == 0 {
+                if cancelled.is_some() && Instant::now() < deadline {
+                    continue;
+                }
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline expired"));
             }
             let err = io::Error::last_os_error();
@@ -903,6 +923,7 @@ pub(crate) mod x11 {
     use std::os::fd::AsRawFd;
     #[cfg(test)]
     use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -916,7 +937,7 @@ pub(crate) mod x11 {
     use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
     use x11rb::utils::RawFdContainer;
 
-    use super::net_deadline::{UnixTarget, connect_unix_with_deadline, poll_fd_io, run_with_deadline};
+    use super::net_deadline::{UnixTarget, connect_unix_with_deadline, poll_fd_io_cancellable, run_with_deadline};
     use super::{
         DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, ensure_primary_display, has_distinct_origins,
         sanitize_scale_factor,
@@ -945,12 +966,24 @@ pub(crate) mod x11 {
     pub(crate) struct DeadlineStream {
         inner: DefaultStream,
         deadline: SharedDeadline,
+        cancelled: Option<Arc<AtomicBool>>,
+        bytes_written: Arc<AtomicU64>,
     }
 
     impl DeadlineStream {
         #[cfg(test)]
         pub(crate) fn new(inner: DefaultStream, deadline: SharedDeadline) -> Self {
-            Self { inner, deadline }
+            Self { inner, deadline, cancelled: None, bytes_written: Arc::new(AtomicU64::new(0)) }
+        }
+
+        fn check_active(&self) -> io::Result<()> {
+            if self.cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "operation cancelled"));
+            }
+            if Instant::now() >= self.deadline.get() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline expired"));
+            }
+            Ok(())
         }
     }
 
@@ -963,19 +996,30 @@ pub(crate) mod x11 {
             if mode.writable() {
                 events |= libc::POLLOUT;
             }
-            poll_fd_io(self.inner.as_raw_fd(), events, self.deadline.get())
+            poll_fd_io_cancellable(self.inner.as_raw_fd(), events, self.deadline.get(), self.cancelled.as_deref())
         }
 
         fn read(&self, buf: &mut [u8], fd_storage: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+            self.check_active()?;
             self.inner.read(buf, fd_storage)
         }
 
         fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
-            self.inner.write(buf, fds)
+            self.check_active()?;
+            let written = self.inner.write(buf, fds)?;
+            if written > 0 {
+                self.bytes_written.fetch_add(written as u64, Ordering::Release);
+            }
+            Ok(written)
         }
 
         fn write_vectored(&self, bufs: &[IoSlice<'_>], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
-            self.inner.write_vectored(bufs, fds)
+            self.check_active()?;
+            let written = self.inner.write_vectored(bufs, fds)?;
+            if written > 0 {
+                self.bytes_written.fetch_add(written as u64, Ordering::Release);
+            }
+            Ok(written)
         }
     }
 
@@ -1050,6 +1094,18 @@ pub(crate) mod x11 {
         display: Option<&str>,
         deadline: Instant,
     ) -> Result<(RustConnection<DeadlineStream>, usize, SharedDeadline), PlatformError> {
+        let (conn, screen, shared_deadline, _) = connect_x11_to_cancellable(display, deadline, None)?;
+        Ok((conn, screen, shared_deadline))
+    }
+
+    pub(crate) fn connect_x11_to_cancellable(
+        display: Option<&str>,
+        deadline: Instant,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Result<(RustConnection<DeadlineStream>, usize, SharedDeadline, Arc<AtomicU64>), PlatformError> {
+        if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(PlatformError::Input("pf command cancelled".into()));
+        }
         let parsed = parse_display(display)
             .map_err(|e| PlatformError::Capture(format!("failed to parse $DISPLAY for X11 discovery: {e}")))?;
         let screen = usize::from(parsed.screen);
@@ -1061,10 +1117,16 @@ pub(crate) mod x11 {
                     let (auth_name, auth_data) = get_auth_with_deadline(family, address, parsed.display, deadline)
                         .map_err(|e| PlatformError::Capture(format!("X11 Xauthority lookup failed: {e}")))?;
                     let shared_deadline = SharedDeadline::new(deadline);
-                    let stream = DeadlineStream { inner, deadline: shared_deadline.clone() };
+                    let bytes_written = Arc::new(AtomicU64::new(0));
+                    let stream = DeadlineStream {
+                        inner,
+                        deadline: shared_deadline.clone(),
+                        cancelled: cancelled.clone(),
+                        bytes_written: Arc::clone(&bytes_written),
+                    };
                     let conn = RustConnection::connect_to_stream_with_auth_info(stream, screen, auth_name, auth_data)
                         .map_err(|e| PlatformError::Capture(format!("X11 connection handshake failed: {e}")))?;
-                    return Ok((conn, screen, shared_deadline));
+                    return Ok((conn, screen, shared_deadline, bytes_written));
                 }
                 Err(err) if err.kind() == io::ErrorKind::TimedOut => {
                     return Err(PlatformError::Capture(format!("timed out connecting to X11 server: {err}")));
@@ -1085,20 +1147,47 @@ pub(crate) mod x11 {
     }
 
     #[cfg(test)]
-    pub(super) fn list_x11_displays_from_unix_stream(
+    pub(crate) fn connect_x11_unix_stream(
         stream: UnixStream,
         screen_num: usize,
         deadline: Instant,
-    ) -> Result<DisplayDiscovery, PlatformError> {
+    ) -> Result<(RustConnection<DeadlineStream>, SharedDeadline, Arc<AtomicU64>), PlatformError> {
+        connect_x11_unix_stream_cancellable(stream, screen_num, deadline, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_x11_unix_stream_cancellable(
+        stream: UnixStream,
+        screen_num: usize,
+        deadline: Instant,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Result<(RustConnection<DeadlineStream>, SharedDeadline, Arc<AtomicU64>), PlatformError> {
         let (inner, _) = DefaultStream::from_unix_stream(stream)
             .map_err(|e| PlatformError::Capture(format!("X11 stream setup failed: {e}")))?;
+        let shared_deadline = SharedDeadline::new(deadline);
+        let bytes_written = Arc::new(AtomicU64::new(0));
         let conn = RustConnection::connect_to_stream_with_auth_info(
-            DeadlineStream { inner, deadline: SharedDeadline::new(deadline) },
+            DeadlineStream {
+                inner,
+                deadline: shared_deadline.clone(),
+                cancelled,
+                bytes_written: Arc::clone(&bytes_written),
+            },
             screen_num,
             Vec::new(),
             Vec::new(),
         )
         .map_err(|e| PlatformError::Capture(format!("X11 connection handshake failed: {e}")))?;
+        Ok((conn, shared_deadline, bytes_written))
+    }
+
+    #[cfg(test)]
+    pub(super) fn list_x11_displays_from_unix_stream(
+        stream: UnixStream,
+        screen_num: usize,
+        deadline: Instant,
+    ) -> Result<DisplayDiscovery, PlatformError> {
+        let (conn, _, _) = connect_x11_unix_stream(stream, screen_num, deadline)?;
         list_x11_displays_on_connection(&conn, screen_num)
     }
 

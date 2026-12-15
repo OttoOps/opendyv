@@ -17,6 +17,7 @@ The backend supports:
 - single, double, and triple clicks with coordinates,
 - left-button drags (and middle- and right-button drags on Perfuncted 2.3.1+),
 - in-place clicks (Perfuncted 2.3.1+),
+- scrolling on X11,
 - literal typing,
 - key presses and atomic hotkeys.
 
@@ -33,13 +34,19 @@ initialization and never launches `pf`.
 - Perfuncted 2.3.1 adds middle- and right-button drags and in-place clicks.
 - Scrolling and in-place clicks require a single unscaled output and a pointer
   inside that output. Coordinate-based input uses an unscaled selected display.
-- Before each X11 pointer dispatch to `pf`, `opendyv` re-reads the RandR layout
-  and the output's active CRTC. It stops before dispatching if the selected
-  output is gone, has a different output ID or name, has moved, has been
-  resized or rescaled, or no longer scans out the selected rectangle.
-- A two-axis scroll dispatches each axis separately, so a layout change between
-  axes can leave the first axis applied.
+- For pointer commands, `opendyv` grabs the X server, verifies the RandR layout
+  and active CRTC, and sends XTest events over the same connection. Keyboard
+  commands still use `pf`.
+- If the initial check finds a changed output identity, position, size, scale
+  or scanout, or an active or frozen pointer grab, the command sends no input.
+  A positioned click or drag can move the pointer before a later check stops
+  the button press. Each additional scroll tick requires unchanged topology
+  and a pointer inside the output. Completed ticks remain in effect.
 - Persistent X11 holds return an error; use an atomic drag or hotkey instead.
+
+The server grab serializes requests from ordinary X11 clients such as
+`xrandr`. Hardware input, hotplug events, clients exempt from server grabs
+and passive grabs activated by a button press can still affect delivery.
 
 ## Wayland behavior
 

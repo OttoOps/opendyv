@@ -160,8 +160,9 @@ cancellation failure for the interrupted item.
 On cancellation, `sleep` stops on every backend. On the worker-backed input
 backends, namely `enigo`, Wayland portal/EIS, and `ydotool`, long typing and
 scrolling run in small chunks so `opendyv` can stop between chunks. On
-Perfuncted, `opendyv` does not chunk typing or scrolling; instead, it cancels
-the active `pf` command or script wait and closes any held-input script.
+Perfuncted, `opendyv` checks for cancellation between X11 scroll ticks. For
+actions that use `pf`, it cancels the active command or script wait and
+closes any held-input script.
 Whenever `opendyv` handles a cancelled or revoked `confirm` or interrupts a
 running command, it tries to release held keys and buttons and logs a warning
 for any release error that reaches the session runner; internal backend

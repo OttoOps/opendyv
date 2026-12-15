@@ -728,8 +728,10 @@ impl DesktopCommandExecutor {
 
     pub async fn cancel_owned_input(&self) {
         #[cfg(target_os = "linux")]
-        if let Some(perfuncted) = &self.perfuncted {
-            perfuncted.cancel().await;
+        if let Some(perfuncted) = &self.perfuncted
+            && let Err(err) = perfuncted.cancel().await
+        {
+            warn!("Failed to cancel Perfuncted input cleanly: {err}");
         }
         let _ = self.release_worker_held(false).await;
     }
@@ -805,20 +807,24 @@ impl DesktopCommandExecutor {
     /// mouse button currently held by this executor without terminating backend initialization.
     pub async fn release_all(&self) -> Result<(), PlatformError> {
         #[cfg(target_os = "linux")]
-        if let Some(perfuncted) = &self.perfuncted {
-            perfuncted.cancel().await;
-        }
-        self.release_worker_held(false).await
+        let perfuncted_result =
+            if let Some(perfuncted) = &self.perfuncted { perfuncted.cancel().await } else { Ok(()) };
+        let worker_result = self.release_worker_held(false).await;
+        #[cfg(target_os = "linux")]
+        perfuncted_result?;
+        worker_result
     }
 
     /// Cancels any pending initialization (such as a Wayland portal consent prompt) and
     /// deterministically releases every held key and mouse button for session teardown.
     pub async fn shutdown(&self) -> Result<(), PlatformError> {
         #[cfg(target_os = "linux")]
-        if let Some(perfuncted) = &self.perfuncted {
-            perfuncted.cancel().await;
-        }
-        self.release_worker_held(true).await
+        let perfuncted_result =
+            if let Some(perfuncted) = &self.perfuncted { perfuncted.cancel().await } else { Ok(()) };
+        let worker_result = self.release_worker_held(true).await;
+        #[cfg(target_os = "linux")]
+        perfuncted_result?;
+        worker_result
     }
 
     async fn execute_inner(

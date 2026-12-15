@@ -547,7 +547,7 @@ async fn native_child() {
         // must not reach even the focused event window in that situation.
         let restricted = executor_on(false, DisplayInfo { width: 300, height: 300, ..x11_output() });
         let result = restricted.execute("wrong-output-scroll", &scroll).await;
-        assert!(!result.ok && result.error.unwrap().contains("pf output does not match the selected OpenDyv display"));
+        assert!(!result.ok && result.error.unwrap().contains("moved or changed"));
         check_events(&path, start, &[]);
 
         let live_output = x11_output();

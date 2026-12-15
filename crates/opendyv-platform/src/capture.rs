@@ -1011,15 +1011,21 @@ mod xcap_backend {
     }
 }
 
+#[cfg(all(target_os = "linux", test))]
+pub(crate) use linux::x11_dispatch_pointer_on_connection;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{X11InputSnapshot, x11_input_snapshot};
+pub(crate) use linux::{
+    X11DispatchError, X11InputSnapshot, X11VerifiedPointerAction, release_x11_button, x11_dispatch_pointer,
+};
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use x11rb::connection::Connection;
+    use x11rb::cookie::VoidCookie;
     use x11rb::errors::{ConnectionError, ReplyError};
     use x11rb::protocol::Event;
     use x11rb::protocol::randr;
@@ -1028,17 +1034,21 @@ mod linux {
     use x11rb::protocol::xproto::{
         self, AtomEnum, ChangeWindowAttributesAux, EventMask, ImageFormat, ImageOrder, VisualClass, Window,
     };
+    use x11rb::protocol::xtest;
     use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
 
     use super::{CaptureBackend, CaptureTarget, CapturedFrame, OpenedBackend, resolve_capture_target};
     use crate::display::x11::{
-        DeadlineStream, SharedDeadline, connect_x11_to, connect_x11_with_deadline, list_x11_displays_on_connection,
+        DeadlineStream, SharedDeadline, connect_x11_to, connect_x11_to_cancellable, connect_x11_with_deadline,
+        list_x11_displays_on_connection,
     };
     use crate::display::{DISCOVERY_TIMEOUT, DisplayDiscovery, DisplayInfo, has_nonempty_env};
     use crate::{DisplayServer, PlatformError};
 
     const X11_CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
     const X11_DETACH_TIMEOUT: Duration = Duration::from_millis(250);
+    const X11_RELEASE_CLEANUP_TIMEOUT: Duration = Duration::from_millis(150);
 
     pub(super) fn open_linux_backend_with_shm(
         target: &CaptureTarget,
@@ -1280,44 +1290,731 @@ mod linux {
         pub(crate) layout: DisplayDiscovery,
         pub(crate) crtc: Option<(i32, i32, u32, u32)>,
         pub(crate) active_outputs: Vec<u32>,
+        pub(crate) root_size: Option<(u32, u32)>,
     }
 
-    pub(crate) fn x11_input_snapshot(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum X11VerifiedPointerAction {
+        Move { x: i16, y: i16, verify_destination: bool },
+        Click { position: Option<(i16, i16)>, bounds: (i32, i32, i32, i32), button: u8, repeat: u8 },
+        Drag { from_x: i16, from_y: i16, to_x: i16, to_y: i16, button: u8 },
+        Scroll { bounds: (i32, i32, i32, i32), dy: i32, dx: i32 },
+    }
+
+    struct X11ServerGrab<'a> {
+        conn: &'a RustConnection<DeadlineStream>,
+        active: bool,
+    }
+
+    impl<'a> X11ServerGrab<'a> {
+        fn acquire(conn: &'a RustConnection<DeadlineStream>) -> Result<Self, PlatformError> {
+            let cookie = xproto::grab_server(conn)
+                .map_err(|e| PlatformError::Input(format!("X11 GrabServer send failed: {e}")))?;
+            // Checking the VoidCookie forces a round-trip and surfaces server-side
+            // access denials (such as BadAccess) before trusting any subsequent read.
+            cookie.check().map_err(|e| PlatformError::Input(format!("X11 GrabServer rejected: {e}")))?;
+            Ok(Self { conn, active: true })
+        }
+
+        /// Cleanly releases the server grab on a healthy connection with an empty write buffer.
+        /// Never called on timeout/transport errors so unsent buffered XTest requests are discarded
+        /// when the connection closes instead of being flushed ahead of UngrabServer.
+        fn release(mut self) -> Result<(), PlatformError> {
+            if self.active {
+                self.active = false;
+                xproto::ungrab_server(self.conn)
+                    .map_err(|e| PlatformError::Input(format!("X11 UngrabServer send failed: {e}")))?;
+                self.conn.flush().map_err(|e| PlatformError::Input(format!("X11 UngrabServer flush failed: {e}")))?;
+            }
+            Ok(())
+        }
+    }
+
+    fn fake_pointer_motion(
+        conn: &RustConnection<DeadlineStream>,
+        root: Window,
+        x: i16,
+        y: i16,
+    ) -> Result<VoidCookie<'_, RustConnection<DeadlineStream>>, PlatformError> {
+        xtest::fake_input(conn, xproto::MOTION_NOTIFY_EVENT, 0, x11rb::CURRENT_TIME, root, x, y, 0)
+            .map_err(|e| PlatformError::Input(format!("X11 XTest motion send failed: {e}")))
+    }
+
+    fn fake_pointer_button(
+        conn: &RustConnection<DeadlineStream>,
+        pressed: bool,
+        button: u8,
+    ) -> Result<VoidCookie<'_, RustConnection<DeadlineStream>>, PlatformError> {
+        let event_type = if pressed { xproto::BUTTON_PRESS_EVENT } else { xproto::BUTTON_RELEASE_EVENT };
+        xtest::fake_input(conn, event_type, button, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)
+            .map_err(|e| PlatformError::Input(format!("X11 XTest button send failed: {e}")))
+    }
+
+    enum CheckError {
+        Protocol(PlatformError),
+        Transport(PlatformError),
+    }
+
+    impl CheckError {
+        fn into_error(self) -> PlatformError {
+            match self {
+                Self::Protocol(err) | Self::Transport(err) => err,
+            }
+        }
+    }
+
+    fn check_xtest_cookies(
+        conn: &RustConnection<DeadlineStream>,
+        cookies: Vec<VoidCookie<'_, RustConnection<DeadlineStream>>>,
+    ) -> Result<(), CheckError> {
+        conn.sync().map_err(|e| CheckError::Transport(PlatformError::Input(format!("X11 XTest sync failed: {e}"))))?;
+        for cookie in cookies {
+            match cookie.check() {
+                Ok(()) => {}
+                Err(ReplyError::X11Error(err)) => {
+                    return Err(CheckError::Protocol(PlatformError::Input(format!(
+                        "X11 XTest pointer injection failed: {err:?}"
+                    ))));
+                }
+                Err(ReplyError::ConnectionError(err)) => {
+                    return Err(CheckError::Transport(PlatformError::Input(format!(
+                        "X11 XTest pointer injection failed: {err}"
+                    ))));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_pointer_position(
+        conn: &RustConnection<DeadlineStream>,
+        root: Window,
+        expected_x: i16,
+        expected_y: i16,
+        mismatch_message: &str,
+    ) -> Result<(), CheckError> {
+        let observed = xproto::query_pointer(conn, root)
+            .map_err(|e| CheckError::Transport(PlatformError::Input(format!("X11 QueryPointer send failed: {e}"))))?
+            .reply()
+            .map_err(|e| match e {
+                ReplyError::X11Error(err) => {
+                    CheckError::Protocol(PlatformError::Input(format!("X11 QueryPointer reply failed: {err:?}")))
+                }
+                ReplyError::ConnectionError(err) => {
+                    CheckError::Transport(PlatformError::Input(format!("X11 QueryPointer reply failed: {err}")))
+                }
+            })?;
+        if !observed.same_screen
+            || observed.root != root
+            || (observed.root_x, observed.root_y) != (expected_x, expected_y)
+        {
+            return Err(CheckError::Protocol(PlatformError::Input(mismatch_message.into())));
+        }
+        Ok(())
+    }
+
+    fn verify_pointer_in_bounds(
+        conn: &RustConnection<DeadlineStream>,
+        root: Window,
+        bounds: (i32, i32, i32, i32),
+    ) -> Result<(), CheckError> {
+        let observed = xproto::query_pointer(conn, root)
+            .map_err(|e| CheckError::Transport(PlatformError::Input(format!("X11 QueryPointer send failed: {e}"))))?
+            .reply()
+            .map_err(|e| match e {
+                ReplyError::X11Error(err) => {
+                    CheckError::Protocol(PlatformError::Input(format!("X11 QueryPointer reply failed: {err:?}")))
+                }
+                ReplyError::ConnectionError(err) => {
+                    CheckError::Transport(PlatformError::Input(format!("X11 QueryPointer reply failed: {err}")))
+                }
+            })?;
+        let (left, top, right, bottom) = bounds;
+        let px = i32::from(observed.root_x);
+        let py = i32::from(observed.root_y);
+        if !observed.same_screen
+            || observed.root != root
+            || !(left..=right).contains(&px)
+            || !(top..=bottom).contains(&py)
+        {
+            return Err(CheckError::Protocol(PlatformError::Input(
+                "X11 pointer is outside the selected display".into(),
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_pointer_ungrabbed(conn: &RustConnection<DeadlineStream>, root: Window) -> Result<(), CheckError> {
+        let grab = xproto::grab_pointer(
+            conn,
+            false,
+            root,
+            EventMask::NO_EVENT,
+            xproto::GrabMode::ASYNC,
+            xproto::GrabMode::ASYNC,
+            x11rb::NONE,
+            x11rb::NONE,
+            x11rb::CURRENT_TIME,
+        )
+        .map_err(|e| CheckError::Transport(PlatformError::Input(format!("X11 GrabPointer send failed: {e}"))))?
+        .reply()
+        .map_err(|e| match e {
+            ReplyError::X11Error(err) => {
+                CheckError::Protocol(PlatformError::Input(format!("X11 GrabPointer reply failed: {err:?}")))
+            }
+            ReplyError::ConnectionError(err) => {
+                CheckError::Transport(PlatformError::Input(format!("X11 GrabPointer reply failed: {err}")))
+            }
+        })?;
+        match grab.status {
+            xproto::GrabStatus::SUCCESS => {
+                xproto::ungrab_pointer(conn, x11rb::CURRENT_TIME)
+                    .map_err(|e| {
+                        CheckError::Transport(PlatformError::Input(format!("X11 UngrabPointer send failed: {e}")))
+                    })?
+                    .check()
+                    .map_err(|e| match e {
+                        ReplyError::X11Error(err) => {
+                            CheckError::Protocol(PlatformError::Input(format!("X11 UngrabPointer failed: {err:?}")))
+                        }
+                        ReplyError::ConnectionError(err) => {
+                            CheckError::Transport(PlatformError::Input(format!("X11 UngrabPointer failed: {err}")))
+                        }
+                    })?;
+                Ok(())
+            }
+            xproto::GrabStatus::FROZEN => Err(CheckError::Protocol(PlatformError::Input(
+                "X11 pointer is frozen by a synchronous grab; refusing delayed pointer input".into(),
+            ))),
+            status => Err(CheckError::Protocol(PlatformError::Input(format!(
+                "X11 pointer is grabbed by another client ({status:?}); refusing redirected or delayed pointer input"
+            )))),
+        }
+    }
+
+    fn verify_topology_unchanged_before_press(
+        conn: &RustConnection<DeadlineStream>,
+        root: Window,
+        expected: RandrTimestamps,
+        cancelled: &AtomicBool,
+    ) -> Result<(), CheckError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(CheckError::Protocol(PlatformError::Input("pf command cancelled".into())));
+        }
+        let current = query_randr_timestamps(conn, root).map_err(CheckError::Transport)?;
+        let saw_event = drain_topology_change_events(conn, root).map_err(CheckError::Transport)?;
+        if current != expected || saw_event {
+            return Err(CheckError::Protocol(PlatformError::Capture(
+                "X11 RandR configuration changed during the input check".into(),
+            )));
+        }
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct X11DispatchError {
+        pub(crate) error: PlatformError,
+        pub(crate) unreleased_button: Option<u8>,
+    }
+
+    fn send_checked_button_press_release(
+        conn: &RustConnection<DeadlineStream>,
+        button: u8,
+        bytes_written: &AtomicU64,
+        button_may_be_down: &mut Option<u8>,
+    ) -> Result<(), CheckError> {
+        let written_before = bytes_written.load(Ordering::Acquire);
+        let press = match fake_pointer_button(conn, true, button) {
+            Ok(cookie) => cookie,
+            Err(err) => {
+                if bytes_written.load(Ordering::Acquire) > written_before {
+                    *button_may_be_down = Some(button);
+                }
+                return Err(CheckError::Transport(err));
+            }
+        };
+        let release = match fake_pointer_button(conn, false, button) {
+            Ok(cookie) => cookie,
+            Err(err) => {
+                if bytes_written.load(Ordering::Acquire) > written_before {
+                    *button_may_be_down = Some(button);
+                }
+                return Err(CheckError::Transport(err));
+            }
+        };
+        if let Err(err) = conn.sync() {
+            if bytes_written.load(Ordering::Acquire) > written_before {
+                *button_may_be_down = Some(button);
+            }
+            return Err(CheckError::Transport(PlatformError::Input(format!("X11 XTest sync failed: {err}"))));
+        }
+        let press_err = match press.check() {
+            Ok(()) => None,
+            Err(ReplyError::X11Error(err)) => {
+                Some(CheckError::Protocol(PlatformError::Input(format!("X11 XTest pointer injection failed: {err:?}"))))
+            }
+            Err(ReplyError::ConnectionError(err)) => {
+                if bytes_written.load(Ordering::Acquire) > written_before {
+                    *button_may_be_down = Some(button);
+                }
+                return Err(CheckError::Transport(PlatformError::Input(format!(
+                    "X11 XTest pointer injection failed: {err}"
+                ))));
+            }
+        };
+        let press_ok = press_err.is_none();
+        match release.check() {
+            Ok(()) => {
+                if press_ok {
+                    *button_may_be_down = None;
+                }
+                if let Some(err) = press_err {
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Err(ReplyError::X11Error(err)) => {
+                if press_ok {
+                    *button_may_be_down = Some(button);
+                }
+                Err(press_err.unwrap_or_else(|| {
+                    CheckError::Protocol(PlatformError::Input(format!("X11 XTest pointer injection failed: {err:?}")))
+                }))
+            }
+            Err(ReplyError::ConnectionError(err)) => {
+                if press_ok || bytes_written.load(Ordering::Acquire) > written_before {
+                    *button_may_be_down = Some(button);
+                }
+                Err(press_err.unwrap_or_else(|| {
+                    CheckError::Transport(PlatformError::Input(format!("X11 XTest pointer injection failed: {err}")))
+                }))
+            }
+        }
+    }
+
+    fn inject_x11_pointer_action(
+        conn: &RustConnection<DeadlineStream>,
+        root: Window,
+        expected_ts: RandrTimestamps,
+        cancelled: &AtomicBool,
+        bytes_written: &AtomicU64,
+        action: X11VerifiedPointerAction,
+        button_may_be_down: &mut Option<u8>,
+    ) -> Result<(), CheckError> {
+        match action {
+            X11VerifiedPointerAction::Move { x, y, verify_destination } => {
+                let cookie = fake_pointer_motion(conn, root, x, y).map_err(CheckError::Transport)?;
+                check_xtest_cookies(conn, vec![cookie])?;
+                if verify_destination {
+                    verify_pointer_position(conn, root, x, y, "pf could not verify the X11 pointer destination")?;
+                }
+            }
+            X11VerifiedPointerAction::Click { position, bounds, button, repeat } => {
+                if let Some((x, y)) = position {
+                    let motion = fake_pointer_motion(conn, root, x, y).map_err(CheckError::Transport)?;
+                    check_xtest_cookies(conn, vec![motion])?;
+                }
+                for idx in 0..repeat {
+                    if let Some((x, y)) = position {
+                        // Re-check RandR topology BEFORE QueryPointer so QueryPointer runs
+                        // immediately before BUTTON_PRESS with no intervening round-trip.
+                        verify_topology_unchanged_before_press(conn, root, expected_ts, cancelled)?;
+                        verify_pointer_position(
+                            conn,
+                            root,
+                            x,
+                            y,
+                            "X11 pointer did not reach the requested click destination",
+                        )?;
+                        if drain_topology_change_events(conn, root).map_err(CheckError::Transport)? {
+                            return Err(CheckError::Protocol(PlatformError::Capture(
+                                "X11 RandR configuration changed during the input check".into(),
+                            )));
+                        }
+                    } else if idx > 0 {
+                        // Re-check RandR topology and pointer bounds before each repeated in-place
+                        // click after the prior click's round-trip.
+                        verify_topology_unchanged_before_press(conn, root, expected_ts, cancelled)?;
+                        verify_pointer_in_bounds(conn, root, bounds)?;
+                        if drain_topology_change_events(conn, root).map_err(CheckError::Transport)? {
+                            return Err(CheckError::Protocol(PlatformError::Capture(
+                                "X11 RandR configuration changed during the input check".into(),
+                            )));
+                        }
+                    }
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(CheckError::Protocol(PlatformError::Input("pf command cancelled".into())));
+                    }
+                    send_checked_button_press_release(conn, button, bytes_written, button_may_be_down)?;
+                }
+            }
+            X11VerifiedPointerAction::Drag { from_x, from_y, to_x, to_y, button } => {
+                let start_motion = fake_pointer_motion(conn, root, from_x, from_y).map_err(CheckError::Transport)?;
+                check_xtest_cookies(conn, vec![start_motion])?;
+                verify_topology_unchanged_before_press(conn, root, expected_ts, cancelled)?;
+                verify_pointer_position(
+                    conn,
+                    root,
+                    from_x,
+                    from_y,
+                    "X11 pointer did not reach the requested drag start",
+                )?;
+                if drain_topology_change_events(conn, root).map_err(CheckError::Transport)? {
+                    return Err(CheckError::Protocol(PlatformError::Capture(
+                        "X11 RandR configuration changed during the input check".into(),
+                    )));
+                }
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(CheckError::Protocol(PlatformError::Input("pf command cancelled".into())));
+                }
+                // Confirm BUTTON_PRESS under the server grab before sending destination motion so
+                // a server-rejected button never turns a drag into a standalone pointer move or
+                // leaves a bogus pending button release.
+                let written_before_press = bytes_written.load(Ordering::Acquire);
+                let press = match fake_pointer_button(conn, true, button) {
+                    Ok(cookie) => cookie,
+                    Err(err) => {
+                        if bytes_written.load(Ordering::Acquire) > written_before_press {
+                            *button_may_be_down = Some(button);
+                        }
+                        return Err(CheckError::Transport(err));
+                    }
+                };
+                match press.check() {
+                    Ok(()) => {
+                        *button_may_be_down = Some(button);
+                    }
+                    Err(ReplyError::X11Error(err)) => {
+                        return Err(CheckError::Protocol(PlatformError::Input(format!(
+                            "X11 XTest pointer injection failed: {err:?}"
+                        ))));
+                    }
+                    Err(ReplyError::ConnectionError(err)) => {
+                        if bytes_written.load(Ordering::Acquire) > written_before_press {
+                            *button_may_be_down = Some(button);
+                        }
+                        return Err(CheckError::Transport(PlatformError::Input(format!(
+                            "X11 XTest pointer injection failed: {err}"
+                        ))));
+                    }
+                }
+                let move_to = fake_pointer_motion(conn, root, to_x, to_y).map_err(CheckError::Transport)?;
+                let release = fake_pointer_button(conn, false, button).map_err(CheckError::Transport)?;
+                conn.sync()
+                    .map_err(|e| CheckError::Transport(PlatformError::Input(format!("X11 XTest sync failed: {e}"))))?;
+                let move_err = match move_to.check() {
+                    Ok(()) => None,
+                    Err(ReplyError::X11Error(err)) => Some(CheckError::Protocol(PlatformError::Input(format!(
+                        "X11 XTest pointer injection failed: {err:?}"
+                    )))),
+                    Err(ReplyError::ConnectionError(err)) => {
+                        return Err(CheckError::Transport(PlatformError::Input(format!(
+                            "X11 XTest pointer injection failed: {err}"
+                        ))));
+                    }
+                };
+                match release.check() {
+                    Ok(()) => {
+                        *button_may_be_down = None;
+                        if let Some(err) = move_err {
+                            return Err(err);
+                        }
+                    }
+                    Err(ReplyError::X11Error(err)) => {
+                        return Err(move_err.unwrap_or_else(|| {
+                            CheckError::Protocol(PlatformError::Input(format!(
+                                "X11 XTest pointer injection failed: {err:?}"
+                            )))
+                        }));
+                    }
+                    Err(ReplyError::ConnectionError(err)) => {
+                        return Err(CheckError::Transport(PlatformError::Input(format!(
+                            "X11 XTest pointer injection failed: {err}"
+                        ))));
+                    }
+                }
+            }
+            X11VerifiedPointerAction::Scroll { bounds, dy, dx } => {
+                let mut sent_tick = false;
+                for (amount, positive_button, negative_button) in [(dy, 5u8, 4u8), (dx, 7u8, 6u8)] {
+                    if amount == 0 {
+                        continue;
+                    }
+                    let button = if amount > 0 { positive_button } else { negative_button };
+                    for _ in 0..amount.unsigned_abs() {
+                        if sent_tick {
+                            // Re-check cancellation, RandR topology, and pointer bounds before
+                            // each subsequent scroll tick after the prior tick's round-trip.
+                            verify_topology_unchanged_before_press(conn, root, expected_ts, cancelled)?;
+                            verify_pointer_in_bounds(conn, root, bounds)?;
+                            if drain_topology_change_events(conn, root).map_err(CheckError::Transport)? {
+                                return Err(CheckError::Protocol(PlatformError::Capture(
+                                    "X11 RandR configuration changed during the input check".into(),
+                                )));
+                            }
+                        }
+                        if cancelled.load(Ordering::Acquire) {
+                            return Err(CheckError::Protocol(PlatformError::Input("pf command cancelled".into())));
+                        }
+                        send_checked_button_press_release(conn, button, bytes_written, button_may_be_down)?;
+                        sent_tick = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_x11_button(display: &str, button: u8) -> Result<(), PlatformError> {
+        let deadline = Instant::now() + X11_RELEASE_CLEANUP_TIMEOUT;
+        let (conn, _, _) = connect_x11_to(Some(display), deadline)?;
+        let cookie = fake_pointer_button(&conn, false, button)?;
+        cookie.check().map_err(|e| PlatformError::Input(format!("X11 XTest button release failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Synchronizes X11 RandR output/CRTC verification and XTest pointer injection inside one
+    /// checked `GrabServer`/`UngrabServer` boundary on a single X11 connection, serializing
+    /// ordinary X11 clients (`xrandr`, window managers, desktop daemons) against verification
+    /// and injection.
+    pub(crate) fn x11_dispatch_pointer<F>(
         display: &str,
         output: u32,
+        query_pointer: bool,
         deadline: Instant,
-    ) -> Result<X11InputSnapshot, PlatformError> {
-        let (conn, screen_num, _) = connect_x11_to(Some(display), deadline)?;
-        let root = conn.setup().roots.get(screen_num).ok_or(PlatformError::NoDisplay)?.root;
-        subscribe_topology_events(&conn, root, EventMask::PROPERTY_CHANGE)?;
-        let resources = randr::get_screen_resources_current(&conn, root)
-            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetScreenResourcesCurrent send failed: {e}")))?
+        cancelled: Arc<AtomicBool>,
+        validate: F,
+    ) -> Result<(), X11DispatchError>
+    where
+        F: FnOnce(&X11InputSnapshot, Option<(i32, i32)>) -> Result<X11VerifiedPointerAction, PlatformError>,
+    {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(X11DispatchError {
+                error: PlatformError::Input("pf command cancelled".into()),
+                unreleased_button: None,
+            });
+        }
+        let (conn, screen_num, _shared_deadline, bytes_written) =
+            connect_x11_to_cancellable(Some(display), deadline, Some(Arc::clone(&cancelled)))
+                .map_err(|error| X11DispatchError { error, unreleased_button: None })?;
+        let outcome = x11_dispatch_pointer_on_connection_inner(
+            &conn,
+            screen_num,
+            output,
+            query_pointer,
+            &cancelled,
+            &bytes_written,
+            validate,
+        );
+        // Drop the primary connection first so any unsent buffered requests are discarded and
+        // GrabServer is unconditionally released before any button-release recovery connects.
+        drop(conn);
+        match outcome {
+            Ok(()) => Ok(()),
+            Err((err, maybe_button)) => {
+                let Some(button) = maybe_button else {
+                    return Err(X11DispatchError { error: err, unreleased_button: None });
+                };
+                match release_x11_button(display, button) {
+                    Ok(()) => Err(X11DispatchError { error: err, unreleased_button: None }),
+                    Err(release_err) => Err(X11DispatchError {
+                        error: PlatformError::Input(format!(
+                            "{err}; failed to confirm release of X11 button {button}: {release_err}"
+                        )),
+                        unreleased_button: Some(button),
+                    }),
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn x11_dispatch_pointer_on_connection<F>(
+        conn: &RustConnection<DeadlineStream>,
+        screen_num: usize,
+        output: u32,
+        query_pointer: bool,
+        cancelled: &AtomicBool,
+        bytes_written: &AtomicU64,
+        validate: F,
+    ) -> Result<(), (PlatformError, Option<u8>)>
+    where
+        F: FnOnce(&X11InputSnapshot, Option<(i32, i32)>) -> Result<X11VerifiedPointerAction, PlatformError>,
+    {
+        x11_dispatch_pointer_on_connection_inner(
+            conn,
+            screen_num,
+            output,
+            query_pointer,
+            cancelled,
+            bytes_written,
+            validate,
+        )
+    }
+
+    fn x11_dispatch_pointer_on_connection_inner<F>(
+        conn: &RustConnection<DeadlineStream>,
+        screen_num: usize,
+        output: u32,
+        query_pointer: bool,
+        cancelled: &AtomicBool,
+        bytes_written: &AtomicU64,
+        validate: F,
+    ) -> Result<(), (PlatformError, Option<u8>)>
+    where
+        F: FnOnce(&X11InputSnapshot, Option<(i32, i32)>) -> Result<X11VerifiedPointerAction, PlatformError>,
+    {
+        if cancelled.load(Ordering::Acquire) {
+            return Err((PlatformError::Input("pf command cancelled".into()), None));
+        }
+        let root = conn.setup().roots.get(screen_num).ok_or((PlatformError::NoDisplay, None))?.root;
+        let xtest_version = xtest::get_version(conn, 2, 2)
+            .map_err(|e| (PlatformError::Input(format!("X11 XTest GetVersion send failed: {e}")), None))?
             .reply()
-            .map_err(|e| PlatformError::Capture(format!("X11 RandR GetScreenResourcesCurrent reply failed: {e}")))?;
-        let layout = list_x11_displays_on_connection(&conn, screen_num)?;
+            .map_err(|e| (PlatformError::Input(format!("X11 XTest GetVersion reply failed: {e}")), None))?;
+        if xtest_version.major_version < 2 {
+            return Err((
+                PlatformError::Input(format!(
+                    "X11 XTest extension version {}.{} is unsupported for synchronized pointer input",
+                    xtest_version.major_version, xtest_version.minor_version
+                )),
+                None,
+            ));
+        }
+        subscribe_topology_events(conn, root, EventMask::PROPERTY_CHANGE).map_err(|e| (e, None))?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err((PlatformError::Input("pf command cancelled".into()), None));
+        }
+
+        let grab = X11ServerGrab::acquire(conn).map_err(|e| (e, None))?;
+        // GrabServer::acquire already synced with the server; drain pre-grab topology events
+        // before reading the authoritative snapshot.
+        let _ = drain_topology_change_events(conn, root).map_err(|e| (e, None))?;
+
+        if let Err(err) = check_pointer_ungrabbed(conn, root) {
+            if matches!(err, CheckError::Protocol(_)) {
+                let _ = grab.release();
+            }
+            return Err((err.into_error(), None));
+        }
+
+        let resources = randr::get_screen_resources_current(conn, root)
+            .map_err(|e| {
+                (PlatformError::Capture(format!("X11 RandR GetScreenResourcesCurrent send failed: {e}")), None)
+            })?
+            .reply()
+            .map_err(|e| {
+                (PlatformError::Capture(format!("X11 RandR GetScreenResourcesCurrent reply failed: {e}")), None)
+            })?;
+        let root_geom = xproto::get_geometry(conn, root)
+            .map_err(|e| (PlatformError::Capture(format!("X11 GetGeometry send failed: {e}")), None))?
+            .reply()
+            .map_err(|e| (PlatformError::Capture(format!("X11 GetGeometry reply failed: {e}")), None))?;
+        let layout = list_x11_displays_on_connection(conn, screen_num).map_err(|e| (e, None))?;
         let mut active_outputs = Vec::new();
         let mut selected_connected = false;
         for &id in &resources.outputs {
-            let info = randr::get_output_info(&conn, id, resources.config_timestamp)
-                .map_err(|e| PlatformError::Capture(format!("X11 RandR GetOutputInfo send failed: {e}")))?
+            let info = randr::get_output_info(conn, id, resources.config_timestamp)
+                .map_err(|e| (PlatformError::Capture(format!("X11 RandR GetOutputInfo send failed: {e}")), None))?
                 .reply()
-                .map_err(|e| PlatformError::Capture(format!("X11 RandR GetOutputInfo reply failed: {e}")))?;
+                .map_err(|e| (PlatformError::Capture(format!("X11 RandR GetOutputInfo reply failed: {e}")), None))?;
+            if info.status != randr::SetConfig::SUCCESS {
+                let _ = grab.release();
+                return Err((
+                    PlatformError::Capture("X11 RandR configuration changed during the input check".into()),
+                    None,
+                ));
+            }
             if info.crtc != 0 {
                 active_outputs.push(id);
                 selected_connected |= id == output && info.connection == randr::Connection::CONNECTED;
             }
         }
         let crtc = if selected_connected && layout.displays.iter().any(|display| display.id == output) {
-            query_output_crtc_rect(&conn, output, resources.config_timestamp)?
+            query_output_crtc_rect(conn, output, resources.config_timestamp).map_err(|e| (e, None))?
         } else {
             None
         };
-        let changed = query_randr_timestamps(&conn, root)?
-            != RandrTimestamps { timestamp: resources.timestamp, config_timestamp: resources.config_timestamp };
-        if changed || drain_topology_change_events(&conn, root)? {
-            return Err(PlatformError::Capture("X11 RandR configuration changed during the input check".into()));
+        let expected_ts =
+            RandrTimestamps { timestamp: resources.timestamp, config_timestamp: resources.config_timestamp };
+        let changed = query_randr_timestamps(conn, root).map_err(|e| (e, None))? != expected_ts;
+        if changed || drain_topology_change_events(conn, root).map_err(|e| (e, None))? {
+            let _ = grab.release();
+            return Err((
+                PlatformError::Capture("X11 RandR configuration changed during the input check".into()),
+                None,
+            ));
         }
-        Ok(X11InputSnapshot { layout, crtc, active_outputs })
+        let pointer = if query_pointer {
+            let reply = xproto::query_pointer(conn, root)
+                .map_err(|e| (PlatformError::Input(format!("X11 QueryPointer send failed: {e}")), None))?
+                .reply()
+                .map_err(|e| (PlatformError::Input(format!("X11 QueryPointer reply failed: {e}")), None))?;
+            if drain_topology_change_events(conn, root).map_err(|e| (e, None))? {
+                let _ = grab.release();
+                return Err((
+                    PlatformError::Capture("X11 RandR configuration changed during the input check".into()),
+                    None,
+                ));
+            }
+            (reply.same_screen && reply.root == root).then_some((i32::from(reply.root_x), i32::from(reply.root_y)))
+        } else {
+            None
+        };
+
+        let snapshot = X11InputSnapshot {
+            layout,
+            crtc,
+            active_outputs,
+            root_size: Some((u32::from(root_geom.width), u32::from(root_geom.height))),
+        };
+        let verified = match validate(&snapshot, pointer) {
+            Ok(action) => action,
+            Err(err) => {
+                let _ = grab.release();
+                return Err((err, None));
+            }
+        };
+        if cancelled.load(Ordering::Acquire) {
+            let _ = grab.release();
+            return Err((PlatformError::Input("pf command cancelled".into()), None));
+        }
+
+        let mut button_may_be_down = None;
+        match inject_x11_pointer_action(
+            conn,
+            root,
+            expected_ts,
+            cancelled,
+            bytes_written,
+            verified,
+            &mut button_may_be_down,
+        ) {
+            Ok(()) => {
+                grab.release().map_err(|e| (e, None))?;
+                Ok(())
+            }
+            Err(CheckError::Protocol(err)) => {
+                // The connection is still healthy and synced (empty write buffer): release any
+                // button that may have been pressed and release GrabServer cleanly.
+                if let Some(button) = button_may_be_down
+                    && fake_pointer_button(conn, false, button)
+                        .and_then(|c| {
+                            c.check().map_err(|e| PlatformError::Input(format!("X11 button release failed: {e}")))
+                        })
+                        .is_ok()
+                {
+                    button_may_be_down = None;
+                }
+                let _ = grab.release();
+                Err((err, button_may_be_down))
+            }
+            Err(CheckError::Transport(err)) => {
+                // Never flush buffered unsent input on a transport/timeout error; dropping the
+                // connection discards x11rb's write buffer and drops GrabServer on the server.
+                Err((err, button_may_be_down))
+            }
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1381,6 +2078,9 @@ mod linux {
             .map_err(|e| PlatformError::Capture(format!("X11 RandR GetOutputInfo send failed: {e}")))?
             .reply()
             .map_err(|e| PlatformError::Capture(format!("X11 RandR GetOutputInfo reply failed: {e}")))?;
+        if out_info.status != randr::SetConfig::SUCCESS {
+            return Err(PlatformError::Capture("X11 RandR configuration changed during topology check".into()));
+        }
         if out_info.crtc == 0 {
             return Ok(None);
         }
@@ -1388,6 +2088,9 @@ mod linux {
             .map_err(|e| PlatformError::Capture(format!("X11 RandR GetCrtcInfo send failed: {e}")))?
             .reply()
             .map_err(|e| PlatformError::Capture(format!("X11 RandR GetCrtcInfo reply failed: {e}")))?;
+        if crtc_info.status != randr::SetConfig::SUCCESS {
+            return Err(PlatformError::Capture("X11 RandR configuration changed during topology check".into()));
+        }
         if !crtc_info.outputs.contains(&output) || crtc_info.width == 0 || crtc_info.height == 0 {
             return Ok(None);
         }
@@ -2560,5 +3263,1964 @@ mod tests {
         assert!(!is_identity_transform(&translated));
         let scaled = render::Transform { matrix11: 0x2_0000, ..identity };
         assert!(!is_identity_transform(&scaled));
+    }
+
+    #[cfg(target_os = "linux")]
+    mod x11_wire_tests {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use x11rb::connection::{Connection, RequestConnection};
+        use x11rb::protocol::{Event, randr, render, xproto, xtest};
+        use x11rb::wrapper::ConnectionExt;
+        use x11rb::x11_utils::Serialize;
+
+        use super::*;
+        use crate::display::x11::{
+            SharedDeadline, connect_x11_to, connect_x11_unix_stream, list_x11_displays_on_connection,
+        };
+        use crate::perfuncted::{X11PointerRequest, validate_x11_pointer_dispatch};
+
+        const ROOT_WINDOW: u32 = 0x100;
+        const RANDR_MAJOR: u8 = 140;
+        const RANDR_FIRST_EVENT: u8 = 89;
+        const XTEST_MAJOR: u8 = 132;
+
+        #[derive(Clone)]
+        struct MockOutput {
+            id: u32,
+            crtc: u32,
+            name: String,
+            x: i16,
+            y: i16,
+            width: u16,
+            height: u16,
+            primary: bool,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct RecordedFakeInput {
+            event_type: u8,
+            detail: u8,
+            root_x: i16,
+            root_y: i16,
+            while_grabbed: bool,
+        }
+
+        #[derive(Clone, Copy)]
+        enum DispatchFault {
+            None,
+            RejectGrabServer,
+            PointerGrabbed(xproto::GrabStatus),
+            ConfinePointerTo(i16, i16),
+            DriftPointerAfterFirstClick(i16, i16),
+            FailFirstButtonReleaseWithX11Error,
+            FailAllButtonReleasesWithX11Error,
+            RejectButton(u8),
+            CloseAfterButtonPress,
+            AdvanceTimestampOnSecondResources,
+            EmitRandrEventDuringVerify,
+            EmitConfigureNotifyDuringVerify,
+            EmitResourceManagerNotifyDuringVerify,
+            InvalidConfigTimeOnOutputInfo,
+            EmitPreGrabRandrEvent,
+            IgnorePointerMotion,
+        }
+
+        struct MockX11Config {
+            root_width: u16,
+            root_height: u16,
+            outputs: Arc<Mutex<Vec<MockOutput>>>,
+            pointer: (i16, i16),
+            fault: DispatchFault,
+            grab_sync: Option<Arc<(Mutex<bool>, Condvar)>>,
+            wait_for_ungrab: bool,
+            on_first_resources: Option<Arc<dyn Fn() + Send + Sync>>,
+            on_first_button_release: Option<Arc<dyn Fn() + Send + Sync>>,
+        }
+
+        impl MockX11Config {
+            fn simple(
+                root_width: u16,
+                root_height: u16,
+                outputs: Vec<MockOutput>,
+                pointer: (i16, i16),
+                fault: DispatchFault,
+            ) -> Self {
+                Self {
+                    root_width,
+                    root_height,
+                    outputs: Arc::new(Mutex::new(outputs)),
+                    pointer,
+                    fault,
+                    grab_sync: None,
+                    wait_for_ungrab: false,
+                    on_first_resources: None,
+                    on_first_button_release: None,
+                }
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct MockX11Trace {
+            grab_count: usize,
+            ungrab_count: usize,
+            currently_grabbed: bool,
+            fake_inputs: Vec<RecordedFakeInput>,
+            fake_input_hdmi_x: Vec<i16>,
+        }
+
+        fn write_error<S: Write>(stream: &mut S, code: u8, seq: u16, minor: u16, major: u8) {
+            let mut pkt = [0u8; 32];
+            pkt[0] = 0; // Error
+            pkt[1] = code;
+            pkt[2..4].copy_from_slice(&seq.to_ne_bytes());
+            pkt[8..10].copy_from_slice(&minor.to_ne_bytes());
+            pkt[10] = major;
+            let _ = stream.write_all(&pkt);
+        }
+
+        fn write_reply<S: Write>(stream: &mut S, mut bytes: Vec<u8>, seq: u16) {
+            if bytes.len() < 32 {
+                bytes.resize(32, 0);
+            }
+            while !bytes.len().is_multiple_of(4) {
+                bytes.push(0);
+            }
+            bytes[2..4].copy_from_slice(&seq.to_ne_bytes());
+            let extra_words = ((bytes.len() - 32) / 4) as u32;
+            bytes[4..8].copy_from_slice(&extra_words.to_ne_bytes());
+            let _ = stream.write_all(&bytes);
+        }
+
+        fn write_event<S: Write>(stream: &mut S, mut bytes: Vec<u8>) {
+            bytes.resize(32, 0);
+            let _ = stream.write_all(&bytes);
+        }
+
+        fn build_setup(root_width: u16, root_height: u16) -> Vec<u8> {
+            let setup = xproto::Setup {
+                status: 1,
+                protocol_major_version: 11,
+                protocol_minor_version: 0,
+                length: 0,
+                release_number: 1,
+                resource_id_base: 0x0040_0000,
+                resource_id_mask: 0x001f_ffff,
+                motion_buffer_size: 0,
+                maximum_request_length: u16::MAX,
+                image_byte_order: xproto::ImageOrder::LSB_FIRST,
+                bitmap_format_bit_order: xproto::ImageOrder::LSB_FIRST,
+                bitmap_format_scanline_unit: 32,
+                bitmap_format_scanline_pad: 32,
+                min_keycode: 8,
+                max_keycode: 255,
+                vendor: b"mock".to_vec(),
+                pixmap_formats: vec![xproto::Format { depth: 24, bits_per_pixel: 32, scanline_pad: 32 }],
+                roots: vec![xproto::Screen {
+                    root: ROOT_WINDOW,
+                    default_colormap: 0x20,
+                    white_pixel: 0x00ff_ffff,
+                    black_pixel: 0,
+                    current_input_masks: xproto::EventMask::NO_EVENT,
+                    width_in_pixels: root_width,
+                    height_in_pixels: root_height,
+                    width_in_millimeters: 400,
+                    height_in_millimeters: 300,
+                    min_installed_maps: 1,
+                    max_installed_maps: 1,
+                    root_visual: 0x21,
+                    backing_stores: xproto::BackingStore::NOT_USEFUL,
+                    save_unders: false,
+                    root_depth: 24,
+                    allowed_depths: vec![xproto::Depth {
+                        depth: 24,
+                        visuals: vec![xproto::Visualtype {
+                            visual_id: 0x21,
+                            class: xproto::VisualClass::TRUE_COLOR,
+                            bits_per_rgb_value: 8,
+                            colormap_entries: 256,
+                            red_mask: 0x00ff_0000,
+                            green_mask: 0x0000_ff00,
+                            blue_mask: 0x0000_00ff,
+                        }],
+                    }],
+                }],
+            };
+            let mut buf = setup.serialize();
+            let extra_words = ((buf.len() - 8) / 4) as u16;
+            buf[6..8].copy_from_slice(&extra_words.to_ne_bytes());
+            buf
+        }
+
+        fn spawn_mock_x11_server<S: Read + Write + Send + 'static>(
+            mut stream: S,
+            config: MockX11Config,
+            trace: Arc<Mutex<MockX11Trace>>,
+        ) -> thread::JoinHandle<()> {
+            thread::spawn(move || {
+                // Handshake: read 12-byte SetupRequest header + auth payload.
+                let mut hdr = [0u8; 12];
+                if stream.read_exact(&mut hdr).is_err() {
+                    return;
+                }
+                let auth_name_len = u16::from_ne_bytes([hdr[6], hdr[7]]) as usize;
+                let auth_data_len = u16::from_ne_bytes([hdr[8], hdr[9]]) as usize;
+                let pad = |n: usize| (4 - (n % 4)) % 4;
+                let mut skip = vec![0u8; auth_name_len + pad(auth_name_len) + auth_data_len + pad(auth_data_len)];
+                if !skip.is_empty() && stream.read_exact(&mut skip).is_err() {
+                    return;
+                }
+                if stream.write_all(&build_setup(config.root_width, config.root_height)).is_err() {
+                    return;
+                }
+
+                let mut seq: u16 = 0;
+                let mut pointer = config.pointer;
+                let mut resources_calls = 0usize;
+                let mut pre_grab_emitted = false;
+                let mut verify_event_emitted = false;
+                let mut failed_release_once = false;
+
+                loop {
+                    let mut req_hdr = [0u8; 4];
+                    if stream.read_exact(&mut req_hdr).is_err() {
+                        break;
+                    }
+                    let opcode = req_hdr[0];
+                    let minor = req_hdr[1];
+                    let length_words = u16::from_ne_bytes([req_hdr[2], req_hdr[3]]) as usize;
+                    let body_len = length_words.saturating_sub(1) * 4;
+                    let mut body = vec![0u8; body_len];
+                    if !body.is_empty() && stream.read_exact(&mut body).is_err() {
+                        break;
+                    }
+                    if config.wait_for_ungrab
+                        && let Some(sync) = &config.grab_sync
+                    {
+                        let (lock, cv) = &**sync;
+                        let mut grabbed = lock.lock().unwrap();
+                        while *grabbed {
+                            grabbed = cv.wait(grabbed).unwrap();
+                        }
+                    }
+                    seq = seq.wrapping_add(1);
+
+                    match opcode {
+                        // ChangeWindowAttributes
+                        2 => {
+                            if matches!(config.fault, DispatchFault::EmitPreGrabRandrEvent) && !pre_grab_emitted {
+                                pre_grab_emitted = true;
+                                let ev = randr::ScreenChangeNotifyEvent {
+                                    response_type: RANDR_FIRST_EVENT,
+                                    rotation: randr::Rotation::ROTATE0,
+                                    sequence: seq,
+                                    timestamp: 100,
+                                    config_timestamp: 100,
+                                    root: ROOT_WINDOW,
+                                    request_window: ROOT_WINDOW,
+                                    size_id: 0,
+                                    subpixel_order: render::SubPixel::UNKNOWN,
+                                    width: config.root_width,
+                                    height: config.root_height,
+                                    mwidth: 400,
+                                    mheight: 300,
+                                };
+                                write_event(&mut stream, ev.serialize().to_vec());
+                            }
+                        }
+                        // GetGeometry
+                        14 => {
+                            let reply = xproto::GetGeometryReply {
+                                depth: 24,
+                                sequence: seq,
+                                length: 0,
+                                root: ROOT_WINDOW,
+                                x: 0,
+                                y: 0,
+                                width: config.root_width,
+                                height: config.root_height,
+                                border_width: 0,
+                            };
+                            write_reply(&mut stream, reply.serialize().to_vec(), seq);
+                        }
+                        // GetProperty (RESOURCE_MANAGER -> absent => scale 1.0)
+                        20 => {
+                            let reply = xproto::GetPropertyReply {
+                                format: 0,
+                                sequence: seq,
+                                length: 0,
+                                type_: 0,
+                                bytes_after: 0,
+                                value_len: 0,
+                                value: Vec::new(),
+                            };
+                            write_reply(&mut stream, reply.serialize(), seq);
+                        }
+                        // GrabPointer
+                        26 => {
+                            let status = match config.fault {
+                                DispatchFault::PointerGrabbed(status) => status,
+                                _ => xproto::GrabStatus::SUCCESS,
+                            };
+                            let reply = xproto::GrabPointerReply { status, sequence: seq, length: 0 };
+                            write_reply(&mut stream, reply.serialize().to_vec(), seq);
+                        }
+                        // UngrabPointer
+                        27 => {}
+                        // GrabServer
+                        36 => {
+                            if matches!(config.fault, DispatchFault::RejectGrabServer) {
+                                // Error code 10 = BadAccess
+                                write_error(&mut stream, 10, seq, 0, 36);
+                            } else {
+                                if let Some(sync) = &config.grab_sync {
+                                    let (lock, cv) = &**sync;
+                                    let mut grabbed = lock.lock().unwrap();
+                                    *grabbed = true;
+                                    cv.notify_all();
+                                }
+                                let mut t = trace.lock().unwrap();
+                                t.grab_count += 1;
+                                t.currently_grabbed = true;
+                            }
+                        }
+                        // UngrabServer
+                        37 => {
+                            {
+                                let mut t = trace.lock().unwrap();
+                                t.ungrab_count += 1;
+                                t.currently_grabbed = false;
+                            }
+                            if let Some(sync) = &config.grab_sync {
+                                let (lock, cv) = &**sync;
+                                let mut grabbed = lock.lock().unwrap();
+                                *grabbed = false;
+                                cv.notify_all();
+                            }
+                        }
+                        // QueryPointer
+                        38 => {
+                            let reply = xproto::QueryPointerReply {
+                                same_screen: true,
+                                sequence: seq,
+                                length: 0,
+                                root: ROOT_WINDOW,
+                                child: 0,
+                                root_x: pointer.0,
+                                root_y: pointer.1,
+                                win_x: pointer.0,
+                                win_y: pointer.1,
+                                mask: xproto::KeyButMask::default(),
+                            };
+                            write_reply(&mut stream, reply.serialize().to_vec(), seq);
+                        }
+                        // GetInputFocus (used by conn.sync() and cookie.check())
+                        43 => {
+                            let reply = xproto::GetInputFocusReply {
+                                revert_to: xproto::InputFocus::POINTER_ROOT,
+                                sequence: seq,
+                                length: 0,
+                                focus: ROOT_WINDOW,
+                            };
+                            write_reply(&mut stream, reply.serialize().to_vec(), seq);
+                        }
+                        // QueryExtension
+                        98 => {
+                            let name_len = u16::from_ne_bytes([body[0], body[1]]) as usize;
+                            let name = &body[4..4 + name_len];
+                            let reply = match name {
+                                b"RANDR" => xproto::QueryExtensionReply {
+                                    sequence: seq,
+                                    length: 0,
+                                    present: true,
+                                    major_opcode: RANDR_MAJOR,
+                                    first_event: RANDR_FIRST_EVENT,
+                                    first_error: 147,
+                                },
+                                b"XTEST" => xproto::QueryExtensionReply {
+                                    sequence: seq,
+                                    length: 0,
+                                    present: true,
+                                    major_opcode: XTEST_MAJOR,
+                                    first_event: 0,
+                                    first_error: 0,
+                                },
+                                _ => xproto::QueryExtensionReply {
+                                    sequence: seq,
+                                    length: 0,
+                                    present: false,
+                                    major_opcode: 0,
+                                    first_event: 0,
+                                    first_error: 0,
+                                },
+                            };
+                            write_reply(&mut stream, reply.serialize().to_vec(), seq);
+                        }
+                        // RANDR extension
+                        RANDR_MAJOR => match minor {
+                            // SelectInput
+                            4 => {}
+                            // GetOutputInfo
+                            9 => {
+                                let output_id = u32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
+                                let outputs = config.outputs.lock().unwrap();
+                                let found = outputs.iter().find(|o| o.id == output_id);
+                                let status = if matches!(config.fault, DispatchFault::InvalidConfigTimeOnOutputInfo) {
+                                    randr::SetConfig::INVALID_CONFIG_TIME
+                                } else {
+                                    randr::SetConfig::SUCCESS
+                                };
+                                let (crtc, name) =
+                                    found.map(|o| (o.crtc, o.name.as_bytes().to_vec())).unwrap_or((0, Vec::new()));
+                                drop(outputs);
+                                let reply = randr::GetOutputInfoReply {
+                                    status,
+                                    sequence: seq,
+                                    length: 0,
+                                    timestamp: 100,
+                                    crtc,
+                                    mm_width: 400,
+                                    mm_height: 300,
+                                    connection: randr::Connection::CONNECTED,
+                                    subpixel_order: render::SubPixel::UNKNOWN,
+                                    crtcs: vec![crtc],
+                                    modes: Vec::new(),
+                                    num_preferred: 0,
+                                    clones: Vec::new(),
+                                    name,
+                                };
+                                write_reply(&mut stream, reply.serialize(), seq);
+                            }
+                            // GetCrtcInfo
+                            20 => {
+                                let crtc_id = u32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
+                                let outputs = config.outputs.lock().unwrap();
+                                let out = outputs.iter().find(|o| o.crtc == crtc_id).unwrap().clone();
+                                drop(outputs);
+                                let reply = randr::GetCrtcInfoReply {
+                                    status: randr::SetConfig::SUCCESS,
+                                    sequence: seq,
+                                    length: 0,
+                                    timestamp: 100,
+                                    x: out.x,
+                                    y: out.y,
+                                    width: out.width,
+                                    height: out.height,
+                                    mode: 1,
+                                    rotation: randr::Rotation::ROTATE0,
+                                    rotations: randr::Rotation::ROTATE0,
+                                    outputs: vec![out.id],
+                                    possible: vec![out.id],
+                                };
+                                write_reply(&mut stream, reply.serialize(), seq);
+                            }
+                            // SetCrtcConfig
+                            21 => {
+                                let crtc_id = u32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
+                                let new_x = i16::from_ne_bytes([body[12], body[13]]);
+                                let new_y = i16::from_ne_bytes([body[14], body[15]]);
+                                let mut outputs = config.outputs.lock().unwrap();
+                                if let Some(out) = outputs.iter_mut().find(|o| o.crtc == crtc_id) {
+                                    out.x = new_x;
+                                    out.y = new_y;
+                                }
+                                drop(outputs);
+                                let reply = randr::SetCrtcConfigReply {
+                                    status: randr::SetConfig::SUCCESS,
+                                    sequence: seq,
+                                    length: 0,
+                                    timestamp: 200,
+                                };
+                                write_reply(&mut stream, reply.serialize().to_vec(), seq);
+                            }
+                            // GetScreenResourcesCurrent
+                            25 => {
+                                resources_calls += 1;
+                                if resources_calls == 1
+                                    && let Some(hook) = &config.on_first_resources
+                                {
+                                    hook();
+                                }
+                                let ts = if resources_calls > 1
+                                    && matches!(config.fault, DispatchFault::AdvanceTimestampOnSecondResources)
+                                {
+                                    200
+                                } else {
+                                    100
+                                };
+                                if resources_calls == 1 && !verify_event_emitted {
+                                    verify_event_emitted = true;
+                                    match config.fault {
+                                        DispatchFault::EmitRandrEventDuringVerify => {
+                                            let ev = randr::ScreenChangeNotifyEvent {
+                                                response_type: RANDR_FIRST_EVENT,
+                                                rotation: randr::Rotation::ROTATE0,
+                                                sequence: seq,
+                                                timestamp: 101,
+                                                config_timestamp: 101,
+                                                root: ROOT_WINDOW,
+                                                request_window: ROOT_WINDOW,
+                                                size_id: 0,
+                                                subpixel_order: render::SubPixel::UNKNOWN,
+                                                width: config.root_width,
+                                                height: config.root_height,
+                                                mwidth: 400,
+                                                mheight: 300,
+                                            };
+                                            write_event(&mut stream, ev.serialize().to_vec());
+                                        }
+                                        DispatchFault::EmitConfigureNotifyDuringVerify => {
+                                            let ev = xproto::ConfigureNotifyEvent {
+                                                response_type: xproto::CONFIGURE_NOTIFY_EVENT,
+                                                sequence: seq,
+                                                event: ROOT_WINDOW,
+                                                window: ROOT_WINDOW,
+                                                above_sibling: 0,
+                                                x: 0,
+                                                y: 0,
+                                                width: config.root_width,
+                                                height: config.root_height,
+                                                border_width: 0,
+                                                override_redirect: false,
+                                            };
+                                            write_event(&mut stream, ev.serialize().to_vec());
+                                        }
+                                        DispatchFault::EmitResourceManagerNotifyDuringVerify => {
+                                            let ev = xproto::PropertyNotifyEvent {
+                                                response_type: xproto::PROPERTY_NOTIFY_EVENT,
+                                                sequence: seq,
+                                                window: ROOT_WINDOW,
+                                                atom: u32::from(xproto::AtomEnum::RESOURCE_MANAGER),
+                                                time: 101,
+                                                state: xproto::Property::NEW_VALUE,
+                                            };
+                                            write_event(&mut stream, ev.serialize().to_vec());
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                let outputs = config.outputs.lock().unwrap();
+                                let reply = randr::GetScreenResourcesCurrentReply {
+                                    sequence: seq,
+                                    length: 0,
+                                    timestamp: ts,
+                                    config_timestamp: ts,
+                                    crtcs: outputs.iter().map(|o| o.crtc).collect(),
+                                    outputs: outputs.iter().map(|o| o.id).collect(),
+                                    modes: Vec::new(),
+                                    names: Vec::new(),
+                                };
+                                drop(outputs);
+                                write_reply(&mut stream, reply.serialize(), seq);
+                            }
+                            // GetCrtcTransform
+                            27 => {
+                                let identity = render::Transform {
+                                    matrix11: 0x1_0000,
+                                    matrix12: 0,
+                                    matrix13: 0,
+                                    matrix21: 0,
+                                    matrix22: 0x1_0000,
+                                    matrix23: 0,
+                                    matrix31: 0,
+                                    matrix32: 0,
+                                    matrix33: 0x1_0000,
+                                };
+                                let reply = randr::GetCrtcTransformReply {
+                                    sequence: seq,
+                                    length: 0,
+                                    pending_transform: identity,
+                                    has_transforms: false,
+                                    current_transform: identity,
+                                    pending_filter_name: Vec::new(),
+                                    pending_params: Vec::new(),
+                                    current_filter_name: Vec::new(),
+                                    current_params: Vec::new(),
+                                };
+                                write_reply(&mut stream, reply.serialize(), seq);
+                            }
+                            // GetPanning
+                            28 => {
+                                let reply = randr::GetPanningReply {
+                                    status: randr::SetConfig::SUCCESS,
+                                    sequence: seq,
+                                    length: 0,
+                                    timestamp: 100,
+                                    left: 0,
+                                    top: 0,
+                                    width: 0,
+                                    height: 0,
+                                    track_left: 0,
+                                    track_top: 0,
+                                    track_width: 0,
+                                    track_height: 0,
+                                    border_left: 0,
+                                    border_top: 0,
+                                    border_right: 0,
+                                    border_bottom: 0,
+                                };
+                                write_reply(&mut stream, reply.serialize().to_vec(), seq);
+                            }
+                            // GetMonitors
+                            42 => {
+                                let outputs = config.outputs.lock().unwrap();
+                                let monitors = outputs
+                                    .iter()
+                                    .map(|o| randr::MonitorInfo {
+                                        name: o.id,
+                                        primary: o.primary,
+                                        automatic: true,
+                                        x: o.x,
+                                        y: o.y,
+                                        width: o.width,
+                                        height: o.height,
+                                        width_in_millimeters: 400,
+                                        height_in_millimeters: 300,
+                                        outputs: vec![o.id],
+                                    })
+                                    .collect();
+                                let n_outputs = outputs.len() as u32;
+                                drop(outputs);
+                                let reply = randr::GetMonitorsReply {
+                                    sequence: seq,
+                                    length: 0,
+                                    timestamp: 100,
+                                    n_outputs,
+                                    monitors,
+                                };
+                                write_reply(&mut stream, reply.serialize(), seq);
+                            }
+                            other => panic!("unexpected RANDR minor opcode {other}"),
+                        },
+                        // XTEST extension
+                        XTEST_MAJOR => match minor {
+                            // GetVersion
+                            0 => {
+                                let reply = xtest::GetVersionReply {
+                                    major_version: 2,
+                                    sequence: seq,
+                                    length: 0,
+                                    minor_version: 2,
+                                };
+                                write_reply(&mut stream, reply.serialize().to_vec(), seq);
+                            }
+                            // FakeInput
+                            2 => {
+                                let event_type = body[0];
+                                let detail = body[1];
+                                let root_x = i16::from_ne_bytes([body[20], body[21]]);
+                                let root_y = i16::from_ne_bytes([body[22], body[23]]);
+                                if matches!(config.fault, DispatchFault::RejectButton(rejected) if detail == rejected)
+                                    && matches!(event_type, xproto::BUTTON_PRESS_EVENT | xproto::BUTTON_RELEASE_EVENT)
+                                {
+                                    // Error code 2 = BadValue (e.g. unsupported horizontal wheel button)
+                                    write_error(&mut stream, 2, seq, 2, XTEST_MAJOR);
+                                    continue;
+                                }
+                                if event_type == xproto::BUTTON_RELEASE_EVENT
+                                    && (matches!(config.fault, DispatchFault::FailAllButtonReleasesWithX11Error)
+                                        || (matches!(config.fault, DispatchFault::FailFirstButtonReleaseWithX11Error)
+                                            && !failed_release_once))
+                                {
+                                    failed_release_once = true;
+                                    // Error code 2 = BadValue
+                                    write_error(&mut stream, 2, seq, 2, XTEST_MAJOR);
+                                    continue;
+                                }
+                                let hdmi_x =
+                                    config.outputs.lock().unwrap().iter().find(|o| o.id == 11).map_or(-1, |o| o.x);
+                                let mut t = trace.lock().unwrap();
+                                let while_grabbed = t.currently_grabbed;
+                                t.fake_inputs.push(RecordedFakeInput {
+                                    event_type,
+                                    detail,
+                                    root_x,
+                                    root_y,
+                                    while_grabbed,
+                                });
+                                t.fake_input_hdmi_x.push(hdmi_x);
+                                drop(t);
+                                if matches!(config.fault, DispatchFault::CloseAfterButtonPress)
+                                    && event_type == xproto::BUTTON_PRESS_EVENT
+                                {
+                                    break;
+                                }
+                                if event_type == xproto::MOTION_NOTIFY_EVENT {
+                                    match config.fault {
+                                        DispatchFault::IgnorePointerMotion => {}
+                                        DispatchFault::ConfinePointerTo(cx, cy) => pointer = (cx, cy),
+                                        _ => pointer = (root_x, root_y),
+                                    }
+                                } else if event_type == xproto::BUTTON_RELEASE_EVENT {
+                                    if let DispatchFault::DriftPointerAfterFirstClick(dx, dy) = config.fault {
+                                        pointer = (dx, dy);
+                                    }
+                                    if let Some(hook) = &config.on_first_button_release {
+                                        hook();
+                                    }
+                                }
+                            }
+                            other => panic!("unexpected XTEST minor opcode {other}"),
+                        },
+                        other => panic!("unexpected X11 opcode {other}"),
+                    }
+                }
+                // Connection closed: X server releases any held server grab on disconnect.
+                if !config.wait_for_ungrab
+                    && let Some(sync) = &config.grab_sync
+                {
+                    let (lock, cv) = &**sync;
+                    let mut grabbed = lock.lock().unwrap();
+                    if *grabbed {
+                        *grabbed = false;
+                        cv.notify_all();
+                    }
+                }
+            })
+        }
+
+        fn dual_outputs() -> Vec<MockOutput> {
+            vec![
+                MockOutput {
+                    id: 10,
+                    crtc: 100,
+                    name: "DP-1".into(),
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                    primary: true,
+                },
+                MockOutput {
+                    id: 11,
+                    crtc: 101,
+                    name: "HDMI-1".into(),
+                    x: 800,
+                    y: 0,
+                    width: 1024,
+                    height: 768,
+                    primary: false,
+                },
+            ]
+        }
+
+        fn bind_mock_x11_tcp() -> (TcpListener, String) {
+            // X11 TCP display N maps to TCP port 6000 + N.
+            loop {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                if port >= 6000 {
+                    return (listener, format!("127.0.0.1:{}", port - 6000));
+                }
+            }
+        }
+
+        fn run_wire_dispatch(
+            config: MockX11Config,
+            output_id: u32,
+            query_pointer: bool,
+            cancelled: &AtomicBool,
+            validate: impl FnOnce(
+                &X11InputSnapshot,
+                Option<(i32, i32)>,
+                &SharedDeadline,
+            ) -> Result<X11VerifiedPointerAction, PlatformError>,
+        ) -> (Result<(), (PlatformError, Option<u8>)>, MockX11Trace) {
+            let (client, server) = UnixStream::pair().unwrap();
+            let trace = Arc::new(Mutex::new(MockX11Trace::default()));
+            let handle = spawn_mock_x11_server(server, config, Arc::clone(&trace));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let (conn, shared_deadline, bytes_written) = connect_x11_unix_stream(client, 0, deadline).unwrap();
+            let result = x11_dispatch_pointer_on_connection(
+                &conn,
+                0,
+                output_id,
+                query_pointer,
+                cancelled,
+                &bytes_written,
+                |snap, ptr| validate(snap, ptr, &shared_deadline),
+            );
+            drop(conn);
+            handle.join().unwrap();
+            let trace = Arc::try_unwrap(trace).unwrap().into_inner().unwrap();
+            (result, trace)
+        }
+
+        fn selected_hdmi() -> DisplayInfo {
+            DisplayInfo {
+                id: 11,
+                name: "HDMI-1".into(),
+                x: 800,
+                y: 0,
+                width: 1024,
+                height: 768,
+                scale_factor: 1.0,
+                is_primary: false,
+            }
+        }
+
+        fn selected_dp1() -> DisplayInfo {
+            DisplayInfo {
+                id: 10,
+                name: "DP-1".into(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                scale_factor: 1.0,
+                is_primary: true,
+            }
+        }
+
+        #[test]
+        fn x11_pointer_dispatch_synchronizes_all_gestures_inside_server_grab() {
+            let cancelled = AtomicBool::new(false);
+            let hdmi = selected_hdmi();
+            let dp1 = selected_dp1();
+
+            // 1. Absolute move on secondary monitor through production validator.
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(1824, 768, dual_outputs(), (810, 20), DispatchFault::None),
+                hdmi.id,
+                false,
+                &cancelled,
+                |snap, ptr, _| {
+                    assert!(ptr.is_none());
+                    validate_x11_pointer_dispatch(snap, ptr, &hdmi, X11PointerRequest::MoveAbsolute { x: 805, y: 5 })
+                },
+            );
+            res.unwrap();
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+            assert_eq!(
+                trace.fake_inputs,
+                vec![RecordedFakeInput {
+                    event_type: xproto::MOTION_NOTIFY_EVENT,
+                    detail: 0,
+                    root_x: 805,
+                    root_y: 5,
+                    while_grabbed: true,
+                }]
+            );
+
+            // 2. Relative move queries live pointer and verifies destination inside the same grab.
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(1824, 768, dual_outputs(), (810, 20), DispatchFault::None),
+                hdmi.id,
+                true,
+                &cancelled,
+                |snap, ptr, _| {
+                    assert_eq!(ptr, Some((810, 20)));
+                    validate_x11_pointer_dispatch(snap, ptr, &hdmi, X11PointerRequest::MoveRelative { dx: 5, dy: 10 })
+                },
+            );
+            res.unwrap();
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+            assert_eq!(
+                trace.fake_inputs,
+                vec![RecordedFakeInput {
+                    event_type: xproto::MOTION_NOTIFY_EVENT,
+                    detail: 0,
+                    root_x: 815,
+                    root_y: 30,
+                    while_grabbed: true,
+                }]
+            );
+
+            // 3. Positioned double-click verifies motion destination before pressing.
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(1824, 768, dual_outputs(), (100, 100), DispatchFault::None),
+                hdmi.id,
+                false,
+                &cancelled,
+                |snap, ptr, _| {
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &hdmi,
+                        X11PointerRequest::ClickAt { x: 810, y: 20, button: 3, repeat: 2 },
+                    )
+                },
+            );
+            res.unwrap();
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+            assert!(trace.fake_inputs.iter().all(|ev| ev.while_grabbed));
+            assert_eq!(
+                trace.fake_inputs.iter().map(|ev| (ev.event_type, ev.detail, ev.root_x, ev.root_y)).collect::<Vec<_>>(),
+                vec![
+                    (xproto::MOTION_NOTIFY_EVENT, 0, 810, 20),
+                    (xproto::BUTTON_PRESS_EVENT, 3, 0, 0),
+                    (xproto::BUTTON_RELEASE_EVENT, 3, 0, 0),
+                    (xproto::BUTTON_PRESS_EVENT, 3, 0, 0),
+                    (xproto::BUTTON_RELEASE_EVENT, 3, 0, 0),
+                ]
+            );
+
+            // 4. Drag verifies start destination before pressing.
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(1824, 768, dual_outputs(), (100, 100), DispatchFault::None),
+                hdmi.id,
+                false,
+                &cancelled,
+                |snap, ptr, _| {
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &hdmi,
+                        X11PointerRequest::Drag { from_x: 810, from_y: 10, to_x: 820, to_y: 30, button: 1 },
+                    )
+                },
+            );
+            res.unwrap();
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+            assert!(trace.fake_inputs.iter().all(|ev| ev.while_grabbed));
+            assert_eq!(
+                trace.fake_inputs.iter().map(|ev| (ev.event_type, ev.detail, ev.root_x, ev.root_y)).collect::<Vec<_>>(),
+                vec![
+                    (xproto::MOTION_NOTIFY_EVENT, 0, 810, 10),
+                    (xproto::BUTTON_PRESS_EVENT, 1, 0, 0),
+                    (xproto::MOTION_NOTIFY_EVENT, 0, 820, 30),
+                    (xproto::BUTTON_RELEASE_EVENT, 1, 0, 0),
+                ]
+            );
+
+            // 5. Two-axis scroll runs atomically inside one GrabServer..UngrabServer.
+            let single = vec![dual_outputs().remove(0)];
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(800, 600, single, (100, 100), DispatchFault::None),
+                dp1.id,
+                true,
+                &cancelled,
+                |snap, ptr, _| {
+                    assert_eq!(ptr, Some((100, 100)));
+                    validate_x11_pointer_dispatch(snap, ptr, &dp1, X11PointerRequest::Scroll { dy: 1, dx: -2 })
+                },
+            );
+            res.unwrap();
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+            assert!(trace.fake_inputs.iter().all(|ev| ev.while_grabbed));
+            assert_eq!(
+                trace.fake_inputs.iter().map(|ev| (ev.event_type, ev.detail)).collect::<Vec<_>>(),
+                vec![
+                    (xproto::BUTTON_PRESS_EVENT, 5),
+                    (xproto::BUTTON_RELEASE_EVENT, 5),
+                    (xproto::BUTTON_PRESS_EVENT, 6),
+                    (xproto::BUTTON_RELEASE_EVENT, 6),
+                    (xproto::BUTTON_PRESS_EVENT, 6),
+                    (xproto::BUTTON_RELEASE_EVENT, 6),
+                ]
+            );
+        }
+
+        #[test]
+        fn x11_pointer_dispatch_rejects_dispatch_time_layout_changes_with_zero_xtest_input() {
+            let cancelled = AtomicBool::new(false);
+            let hdmi = selected_hdmi();
+
+            // S1: Rejected GrabServer (BadAccess) must abort with zero XTest requests.
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(1824, 768, dual_outputs(), (810, 20), DispatchFault::RejectGrabServer),
+                hdmi.id,
+                false,
+                &cancelled,
+                |snap, ptr, _| {
+                    validate_x11_pointer_dispatch(snap, ptr, &hdmi, X11PointerRequest::MoveAbsolute { x: 805, y: 5 })
+                },
+            );
+            let (err, maybe_button) = res.unwrap_err();
+            assert!(err.to_string().contains("GrabServer rejected"), "{err}");
+            assert!(maybe_button.is_none());
+            assert!(trace.fake_inputs.is_empty());
+            assert_eq!((trace.grab_count, trace.ungrab_count), (0, 0));
+
+            // S3: Active or frozen pointer grab must abort with zero XTest requests.
+            for (label, status, expected_msg) in [
+                ("frozen pointer grab", xproto::GrabStatus::FROZEN, "frozen"),
+                ("active pointer grab", xproto::GrabStatus::ALREADY_GRABBED, "grabbed by another client"),
+            ] {
+                let (res, trace) = run_wire_dispatch(
+                    MockX11Config::simple(1824, 768, dual_outputs(), (810, 20), DispatchFault::PointerGrabbed(status)),
+                    hdmi.id,
+                    false,
+                    &cancelled,
+                    |snap, ptr, _| {
+                        validate_x11_pointer_dispatch(
+                            snap,
+                            ptr,
+                            &hdmi,
+                            X11PointerRequest::ClickAt { x: 810, y: 20, button: 1, repeat: 1 },
+                        )
+                    },
+                );
+                let (err, maybe_button) = res.unwrap_err();
+                assert!(err.to_string().contains(expected_msg), "{label}: {err}");
+                assert!(maybe_button.is_none());
+                assert!(trace.fake_inputs.is_empty(), "{label}: sent {:?}", trace.fake_inputs);
+                assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false), "{label}");
+            }
+
+            // S2: Pointer confinement during positioned click and drag must abort before BUTTON_PRESS.
+            for (label, req, expected_msg) in [
+                (
+                    "confined click",
+                    X11PointerRequest::ClickAt { x: 810, y: 20, button: 1, repeat: 1 },
+                    "did not reach the requested click destination",
+                ),
+                (
+                    "confined drag",
+                    X11PointerRequest::Drag { from_x: 810, from_y: 10, to_x: 820, to_y: 30, button: 1 },
+                    "did not reach the requested drag start",
+                ),
+            ] {
+                let (res, trace) = run_wire_dispatch(
+                    MockX11Config::simple(
+                        1824,
+                        768,
+                        dual_outputs(),
+                        (119, 100),
+                        DispatchFault::ConfinePointerTo(119, 100),
+                    ),
+                    hdmi.id,
+                    false,
+                    &cancelled,
+                    |snap, ptr, _| validate_x11_pointer_dispatch(snap, ptr, &hdmi, req),
+                );
+                let (err, maybe_button) = res.unwrap_err();
+                assert!(err.to_string().contains(expected_msg), "{label}: {err}");
+                assert!(maybe_button.is_none());
+                assert!(
+                    trace.fake_inputs.iter().all(|ev| ev.event_type == xproto::MOTION_NOTIFY_EVENT),
+                    "{label}: button event sent despite confinement: {:?}",
+                    trace.fake_inputs
+                );
+                assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false), "{label}");
+            }
+
+            // Dispatch-time RandR / root topology faults must abort before any XTest request
+            // and always release GrabServer cleanly.
+            for (label, fault) in [
+                ("timestamp advanced mid-check", DispatchFault::AdvanceTimestampOnSecondResources),
+                ("RandR ScreenChangeNotify during verify", DispatchFault::EmitRandrEventDuringVerify),
+                ("root ConfigureNotify during verify", DispatchFault::EmitConfigureNotifyDuringVerify),
+                ("RESOURCE_MANAGER PropertyNotify during verify", DispatchFault::EmitResourceManagerNotifyDuringVerify),
+                ("INVALID_CONFIG_TIME on GetOutputInfo", DispatchFault::InvalidConfigTimeOnOutputInfo),
+            ] {
+                let (res, trace) = run_wire_dispatch(
+                    MockX11Config::simple(1824, 768, dual_outputs(), (810, 20), fault),
+                    hdmi.id,
+                    false,
+                    &cancelled,
+                    |snap, ptr, _| {
+                        validate_x11_pointer_dispatch(
+                            snap,
+                            ptr,
+                            &hdmi,
+                            X11PointerRequest::ClickAt { x: 810, y: 20, button: 1, repeat: 1 },
+                        )
+                    },
+                );
+                let (err, maybe_button) = res.expect_err(label);
+                assert!(err.to_string().contains("RandR configuration changed"), "{label}: {err}");
+                assert!(maybe_button.is_none());
+                assert!(trace.fake_inputs.is_empty(), "{label}: sent {:?}", trace.fake_inputs);
+                assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false), "{label}");
+            }
+
+            // Pre-grab RandR event (from before GrabServer) is drained after GrabServer check
+            // and does not spuriously fail an unchanged output.
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(1824, 768, dual_outputs(), (810, 20), DispatchFault::EmitPreGrabRandrEvent),
+                hdmi.id,
+                false,
+                &cancelled,
+                |snap, ptr, _| {
+                    validate_x11_pointer_dispatch(snap, ptr, &hdmi, X11PointerRequest::MoveAbsolute { x: 805, y: 5 })
+                },
+            );
+            res.unwrap();
+            assert_eq!(trace.fake_inputs.len(), 1);
+            assert!(trace.fake_inputs[0].while_grabbed);
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+
+            // S4: Expired deadline right before FakeInput must discard unsent writes instead of
+            // flushing them ahead of UngrabServer during cleanup.
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(1824, 768, dual_outputs(), (810, 20), DispatchFault::None),
+                hdmi.id,
+                false,
+                &cancelled,
+                |snap, ptr, shared_deadline| {
+                    let verified = validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &hdmi,
+                        X11PointerRequest::MoveAbsolute { x: 805, y: 5 },
+                    )?;
+                    shared_deadline.set(Instant::now() - Duration::from_secs(1));
+                    Ok(verified)
+                },
+            );
+            assert!(res.is_err(), "expired deadline must fail dispatch");
+            assert!(
+                trace.fake_inputs.is_empty(),
+                "unsent FakeInput was flushed after timeout: {:?}",
+                trace.fake_inputs
+            );
+            assert_eq!(trace.ungrab_count, 0, "dirty timeout path must close socket instead of flushing UngrabServer");
+
+            // S5: Protocol error on BUTTON_RELEASE triggers checked inline release so button is not left down.
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(
+                    1824,
+                    768,
+                    dual_outputs(),
+                    (100, 100),
+                    DispatchFault::FailFirstButtonReleaseWithX11Error,
+                ),
+                hdmi.id,
+                false,
+                &cancelled,
+                |snap, ptr, _| {
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &hdmi,
+                        X11PointerRequest::Drag { from_x: 810, from_y: 10, to_x: 820, to_y: 30, button: 1 },
+                    )
+                },
+            );
+            let (err, maybe_button) = res.unwrap_err();
+            assert!(err.to_string().contains("X11 XTest pointer injection failed"), "{err}");
+            assert!(maybe_button.is_none(), "inline release succeeded so no external recovery needed");
+            assert_eq!(
+                trace.fake_inputs.iter().map(|ev| (ev.event_type, ev.detail)).collect::<Vec<_>>(),
+                vec![
+                    (xproto::MOTION_NOTIFY_EVENT, 0),
+                    (xproto::BUTTON_PRESS_EVENT, 1),
+                    (xproto::MOTION_NOTIFY_EVENT, 0),
+                    (xproto::BUTTON_RELEASE_EVENT, 1),
+                ],
+                "recovery must emit a checked BUTTON_RELEASE after failed release"
+            );
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+
+            // Cancellation flipping right before XTest injection aborts with zero input and ungrabs.
+            let cancel_mid_dispatch = AtomicBool::new(false);
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(1824, 768, dual_outputs(), (810, 20), DispatchFault::None),
+                hdmi.id,
+                false,
+                &cancel_mid_dispatch,
+                |snap, ptr, _| {
+                    let verified = validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &hdmi,
+                        X11PointerRequest::MoveAbsolute { x: 805, y: 5 },
+                    )?;
+                    cancel_mid_dispatch.store(true, Ordering::SeqCst);
+                    Ok(verified)
+                },
+            );
+            assert!(res.unwrap_err().0.to_string().contains("cancelled"));
+            assert!(trace.fake_inputs.is_empty());
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+
+            // S8: Hardware pointer movement to another monitor between repeated clicks must
+            // abort before the second BUTTON_PRESS.
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(
+                    1824,
+                    768,
+                    dual_outputs(),
+                    (100, 100),
+                    DispatchFault::DriftPointerAfterFirstClick(100, 100),
+                ),
+                hdmi.id,
+                false,
+                &cancelled,
+                |snap, ptr, _| {
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &hdmi,
+                        X11PointerRequest::ClickAt { x: 810, y: 20, button: 1, repeat: 2 },
+                    )
+                },
+            );
+            let (err, maybe_button) = res.unwrap_err();
+            assert!(err.to_string().contains("did not reach the requested click destination"), "{err}");
+            assert!(maybe_button.is_none());
+            assert_eq!(
+                trace.fake_inputs.iter().map(|ev| (ev.event_type, ev.detail)).collect::<Vec<_>>(),
+                vec![
+                    (xproto::MOTION_NOTIFY_EVENT, 0),
+                    (xproto::BUTTON_PRESS_EVENT, 1),
+                    (xproto::BUTTON_RELEASE_EVENT, 1),
+                ],
+                "second click must abort before BUTTON_PRESS after pointer drifted off target"
+            );
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+
+            // S12: Hardware pointer drift outside the selected display between in-place click
+            // repeats or between two-axis scroll axes must abort before the next button press.
+            let dp1 = selected_dp1();
+            let single = vec![dual_outputs().remove(0)];
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(
+                    800,
+                    600,
+                    single.clone(),
+                    (100, 100),
+                    DispatchFault::DriftPointerAfterFirstClick(900, 100),
+                ),
+                dp1.id,
+                true,
+                &cancelled,
+                |snap, ptr, _| {
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &dp1,
+                        X11PointerRequest::ClickInPlace { button: 1, repeat: 2 },
+                    )
+                },
+            );
+            let (err, maybe_button) = res.unwrap_err();
+            assert!(err.to_string().contains("outside the selected display"), "{err}");
+            assert!(maybe_button.is_none());
+            assert_eq!(
+                trace.fake_inputs.iter().map(|ev| (ev.event_type, ev.detail)).collect::<Vec<_>>(),
+                vec![(xproto::BUTTON_PRESS_EVENT, 1), (xproto::BUTTON_RELEASE_EVENT, 1)],
+                "second in-place click must abort before BUTTON_PRESS after pointer left display"
+            );
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(
+                    800,
+                    600,
+                    single,
+                    (100, 100),
+                    DispatchFault::DriftPointerAfterFirstClick(900, 100),
+                ),
+                dp1.id,
+                true,
+                &cancelled,
+                |snap, ptr, _| {
+                    validate_x11_pointer_dispatch(snap, ptr, &dp1, X11PointerRequest::Scroll { dy: 1, dx: -2 })
+                },
+            );
+            let (err, maybe_button) = res.unwrap_err();
+            assert!(err.to_string().contains("outside the selected display"), "{err}");
+            assert!(maybe_button.is_none());
+            assert_eq!(
+                trace.fake_inputs.iter().map(|ev| (ev.event_type, ev.detail)).collect::<Vec<_>>(),
+                vec![(xproto::BUTTON_PRESS_EVENT, 5), (xproto::BUTTON_RELEASE_EVENT, 5)],
+                "second scroll axis must abort before BUTTON_PRESS after pointer left display"
+            );
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+
+            // S23: Server-rejected drag BUTTON_PRESS must abort before sending destination motion
+            // and must not mark the rejected button as held.
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(1824, 768, dual_outputs(), (100, 100), DispatchFault::RejectButton(3)),
+                hdmi.id,
+                false,
+                &cancelled,
+                |snap, ptr, _| {
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &hdmi,
+                        X11PointerRequest::Drag { from_x: 810, from_y: 10, to_x: 820, to_y: 30, button: 3 },
+                    )
+                },
+            );
+            let (err, maybe_button) = res.unwrap_err();
+            assert!(err.to_string().contains("X11 XTest pointer injection failed"), "{err}");
+            assert!(maybe_button.is_none(), "server-rejected drag press must not schedule button release");
+            assert_eq!(
+                trace.fake_inputs.iter().map(|ev| (ev.event_type, ev.root_x, ev.root_y)).collect::<Vec<_>>(),
+                vec![(xproto::MOTION_NOTIFY_EVENT, 810, 10)],
+                "rejected drag press must not move pointer to drop destination"
+            );
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+
+            // S24: Multi-tick scroll cancels between ticks after the first press/release pair.
+            let cancel_after_first_tick = Arc::new(AtomicBool::new(false));
+            let cancel_cb = Arc::clone(&cancel_after_first_tick);
+            let mut scroll_cfg =
+                MockX11Config::simple(800, 600, vec![dual_outputs().remove(0)], (100, 100), DispatchFault::None);
+            scroll_cfg.on_first_button_release = Some(Arc::new(move || {
+                cancel_cb.store(true, Ordering::SeqCst);
+            }));
+            let (res, trace) = run_wire_dispatch(scroll_cfg, dp1.id, true, &cancel_after_first_tick, |snap, ptr, _| {
+                validate_x11_pointer_dispatch(snap, ptr, &dp1, X11PointerRequest::Scroll { dy: 5, dx: 0 })
+            });
+            let (err, maybe_button) = res.unwrap_err();
+            assert!(err.to_string().contains("cancelled"), "{err}");
+            assert!(maybe_button.is_none());
+            assert_eq!(
+                trace.fake_inputs.iter().map(|ev| (ev.event_type, ev.detail)).collect::<Vec<_>>(),
+                vec![(xproto::BUTTON_PRESS_EVENT, 5), (xproto::BUTTON_RELEASE_EVENT, 5)],
+                "multi-tick scroll must stop after the first tick once cancelled"
+            );
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+
+            // Relative move destination verification catches a pointer that did not reach target.
+            let (res, trace) = run_wire_dispatch(
+                MockX11Config::simple(1824, 768, dual_outputs(), (810, 20), DispatchFault::IgnorePointerMotion),
+                hdmi.id,
+                true,
+                &cancelled,
+                |snap, ptr, _| {
+                    validate_x11_pointer_dispatch(snap, ptr, &hdmi, X11PointerRequest::MoveRelative { dx: 5, dy: 10 })
+                },
+            );
+            assert!(res.unwrap_err().0.to_string().contains("verify the X11 pointer destination"));
+            assert_eq!((trace.grab_count, trace.ungrab_count, trace.currently_grabbed), (1, 1, false));
+        }
+
+        #[test]
+        fn x11_rejected_horizontal_wheel_button_does_not_wedge_subsequent_pointer_input() {
+            // S22: If the X server rejects an unsupported horizontal wheel button (e.g. button 6
+            // on a 5-button XTest pointer) with BadValue, public `x11_dispatch_pointer` must NOT
+            // mark the button as possibly held or open a recovery release connection, and a
+            // subsequent valid pointer move must succeed cleanly.
+            let dp1 = selected_dp1();
+            let single = vec![dual_outputs().remove(0)];
+            let (listener, display) = bind_mock_x11_tcp();
+            let trace1 = Arc::new(Mutex::new(MockX11Trace::default()));
+            let trace2 = Arc::new(Mutex::new(MockX11Trace::default()));
+            let t1 = Arc::clone(&trace1);
+            let t2 = Arc::clone(&trace2);
+            let single_c1 = single.clone();
+            let server_thread = thread::spawn(move || {
+                // Connection 1: rejected horizontal scroll (button 6 -> BadValue).
+                let (s1, _) = listener.accept().unwrap();
+                let h1 = spawn_mock_x11_server(
+                    s1,
+                    MockX11Config::simple(800, 600, single_c1, (100, 100), DispatchFault::RejectButton(6)),
+                    t1,
+                );
+                // Connection 2: subsequent valid absolute move (proving no recovery connection ran
+                // in between and subsequent commands remain unblocked).
+                let (s2, _) = listener.accept().unwrap();
+                let h2 = spawn_mock_x11_server(
+                    s2,
+                    MockX11Config::simple(800, 600, single, (100, 100), DispatchFault::RejectButton(6)),
+                    t2,
+                );
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+
+            let scroll_err = x11_dispatch_pointer(
+                &display,
+                dp1.id,
+                true,
+                Instant::now() + Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+                |snap, ptr| validate_x11_pointer_dispatch(snap, ptr, &dp1, X11PointerRequest::Scroll { dy: 0, dx: -2 }),
+            )
+            .unwrap_err();
+            assert!(scroll_err.error.to_string().contains("X11 XTest pointer injection failed"), "{scroll_err:?}");
+            assert!(
+                scroll_err.unreleased_button.is_none(),
+                "rejected XTest button must not leave an unreleased_button: {scroll_err:?}"
+            );
+
+            x11_dispatch_pointer(
+                &display,
+                dp1.id,
+                false,
+                Instant::now() + Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+                |snap, ptr| {
+                    validate_x11_pointer_dispatch(snap, ptr, &dp1, X11PointerRequest::MoveAbsolute { x: 200, y: 150 })
+                },
+            )
+            .unwrap();
+            server_thread.join().unwrap();
+
+            assert!(trace1.lock().unwrap().fake_inputs.is_empty());
+            assert_eq!(
+                trace2.lock().unwrap().fake_inputs,
+                vec![RecordedFakeInput {
+                    event_type: xproto::MOTION_NOTIFY_EVENT,
+                    detail: 0,
+                    root_x: 200,
+                    root_y: 150,
+                    while_grabbed: true,
+                }]
+            );
+        }
+
+        #[test]
+        fn x11_public_dispatch_recovery_only_runs_when_press_bytes_were_written() {
+            let hdmi = selected_hdmi();
+
+            // Case 1 (S9 + S14): Deadline expires right after validating an in-place click (with
+            // `cancelled == false`) so `inject_x11_pointer_action` enters `fake_pointer_button`
+            // and fails at the pre-write `DeadlineStream::poll` transport boundary with zero press
+            // bytes written. Public `x11_dispatch_pointer` must NOT open a recovery connection or
+            // release button 1.
+            let dp1 = selected_dp1();
+            let single = vec![dual_outputs().remove(0)];
+            let (listener, display) = bind_mock_x11_tcp();
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let trace = Arc::new(Mutex::new(MockX11Trace::default()));
+            let accepted_srv = Arc::clone(&accepted);
+            let trace_srv = Arc::clone(&trace);
+            let server_thread = thread::spawn(move || {
+                listener.set_nonblocking(false).unwrap();
+                let (stream, _) = listener.accept().unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let h = spawn_mock_x11_server(
+                    stream,
+                    MockX11Config::simple(800, 600, single, (100, 100), DispatchFault::None),
+                    Arc::clone(&trace_srv),
+                );
+                h.join().unwrap();
+                // Verify no second recovery connection arrives within a short window.
+                listener.set_nonblocking(true).unwrap();
+                let wait_until = Instant::now() + Duration::from_millis(80);
+                while Instant::now() < wait_until {
+                    if let Ok((extra, _)) = listener.accept() {
+                        accepted_srv.fetch_add(1, Ordering::SeqCst);
+                        drop(extra);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let deadline = Instant::now() + Duration::from_millis(80);
+            let err = x11_dispatch_pointer(
+                &display,
+                dp1.id,
+                true,
+                deadline,
+                Arc::new(AtomicBool::new(false)),
+                |snap, ptr| {
+                    let verified = validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &dp1,
+                        X11PointerRequest::ClickInPlace { button: 1, repeat: 1 },
+                    )?;
+                    // Wait until deadline expires so the first press send hits the pre-write
+                    // DeadlineStream::poll timeout with zero bytes written rather than tripping
+                    // the outer cancellation check.
+                    while Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(verified)
+                },
+            )
+            .unwrap_err();
+            server_thread.join().unwrap();
+            assert!(
+                err.error.to_string().contains("X11 XTest button send failed")
+                    && err.error.to_string().contains("deadline expired"),
+                "expected pre-write transport timeout at XTest button send, got {err:?}"
+            );
+            assert!(err.unreleased_button.is_none());
+            assert_eq!(accepted.load(Ordering::SeqCst), 1, "must not open recovery connection when 0 press bytes sent");
+            assert!(trace.lock().unwrap().fake_inputs.is_empty());
+
+            // Case 2 (S9 + S5): Primary connection writes BUTTON_PRESS and then drops.
+            // Public `x11_dispatch_pointer` opens a recovery connection and confirms BUTTON_RELEASE.
+            let (listener, display) = bind_mock_x11_tcp();
+            let trace1 = Arc::new(Mutex::new(MockX11Trace::default()));
+            let trace2 = Arc::new(Mutex::new(MockX11Trace::default()));
+            let t1 = Arc::clone(&trace1);
+            let t2 = Arc::clone(&trace2);
+            let server_thread = thread::spawn(move || {
+                let (s1, _) = listener.accept().unwrap();
+                let h1 = spawn_mock_x11_server(
+                    s1,
+                    MockX11Config::simple(1824, 768, dual_outputs(), (100, 100), DispatchFault::CloseAfterButtonPress),
+                    t1,
+                );
+                let (s2, _) = listener.accept().unwrap();
+                let h2 = spawn_mock_x11_server(
+                    s2,
+                    MockX11Config::simple(1824, 768, dual_outputs(), (810, 20), DispatchFault::None),
+                    t2,
+                );
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+            let err = x11_dispatch_pointer(
+                &display,
+                hdmi.id,
+                false,
+                Instant::now() + Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+                |snap, ptr| {
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &hdmi,
+                        X11PointerRequest::ClickAt { x: 810, y: 20, button: 1, repeat: 1 },
+                    )
+                },
+            )
+            .unwrap_err();
+            server_thread.join().unwrap();
+            assert!(err.unreleased_button.is_none(), "recovery connection confirmed release: {err:?}");
+            assert_eq!(
+                trace2.lock().unwrap().fake_inputs.iter().map(|ev| (ev.event_type, ev.detail)).collect::<Vec<_>>(),
+                vec![(xproto::BUTTON_RELEASE_EVENT, 1)],
+                "recovery connection must send checked BUTTON_RELEASE"
+            );
+
+            // Case 3 (S5): Primary drops after BUTTON_PRESS AND recovery connection fails BUTTON_RELEASE.
+            // Public `x11_dispatch_pointer` surfaces the failure and returns unreleased_button = Some(1).
+            let (listener, display) = bind_mock_x11_tcp();
+            let trace1 = Arc::new(Mutex::new(MockX11Trace::default()));
+            let trace2 = Arc::new(Mutex::new(MockX11Trace::default()));
+            let t1 = Arc::clone(&trace1);
+            let t2 = Arc::clone(&trace2);
+            let server_thread = thread::spawn(move || {
+                let (s1, _) = listener.accept().unwrap();
+                let h1 = spawn_mock_x11_server(
+                    s1,
+                    MockX11Config::simple(1824, 768, dual_outputs(), (100, 100), DispatchFault::CloseAfterButtonPress),
+                    t1,
+                );
+                let (s2, _) = listener.accept().unwrap();
+                let h2 = spawn_mock_x11_server(
+                    s2,
+                    MockX11Config::simple(
+                        1824,
+                        768,
+                        dual_outputs(),
+                        (810, 20),
+                        DispatchFault::FailAllButtonReleasesWithX11Error,
+                    ),
+                    t2,
+                );
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+            let err = x11_dispatch_pointer(
+                &display,
+                hdmi.id,
+                false,
+                Instant::now() + Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+                |snap, ptr| {
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &hdmi,
+                        X11PointerRequest::ClickAt { x: 810, y: 20, button: 1, repeat: 1 },
+                    )
+                },
+            )
+            .unwrap_err();
+            server_thread.join().unwrap();
+            assert_eq!(err.unreleased_button, Some(1));
+            assert!(err.error.to_string().contains("failed to confirm release of X11 button 1"), "{err:?}");
+        }
+
+        #[test]
+        fn x11_two_client_randr_swap_is_serialized_around_grab_server_boundary() {
+            // S7: Two live X11 connections over a shared server. While Client 1 holds GrabServer
+            // via the public `x11_dispatch_pointer`, Client 2 opens a second `RustConnection` and
+            // sends a real `randr::set_crtc_config` request on the wire to move HDMI-1 from x=800
+            // to x=0. The server defers Client 2's request until Client 1's UngrabServer, so
+            // Client 1's XTest events run on x=800; Client 1's next dispatch observes x=0 via the
+            // production validator and rejects with zero XTest input.
+            let hdmi = selected_hdmi();
+            let outputs = Arc::new(Mutex::new(dual_outputs()));
+            let grab_sync = Arc::new((Mutex::new(false), Condvar::new()));
+            let (listener, display) = bind_mock_x11_tcp();
+
+            let (c2_go_tx, c2_go_rx) = std::sync::mpsc::channel();
+            let (c2_sent_tx, c2_sent_rx) = std::sync::mpsc::channel();
+            let (c2_done_tx, c2_done_rx) = std::sync::mpsc::channel();
+            let trace1 = Arc::new(Mutex::new(MockX11Trace::default()));
+            let trace2 = Arc::new(Mutex::new(MockX11Trace::default()));
+            let trace3 = Arc::new(Mutex::new(MockX11Trace::default()));
+
+            let trigger_c2 = Arc::new(Mutex::new(Some(move || {
+                let _ = c2_go_tx.send(());
+                c2_sent_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            })));
+
+            let outputs_srv = Arc::clone(&outputs);
+            let grab_sync_srv = Arc::clone(&grab_sync);
+            let t1 = Arc::clone(&trace1);
+            let t2 = Arc::clone(&trace2);
+            let t3 = Arc::clone(&trace3);
+            let hook_holder = Arc::clone(&trigger_c2);
+            let server_thread = thread::spawn(move || {
+                // Connection 1: Client 2 connects first (so RANDR QueryExtension completes before grab).
+                let (s2, _) = listener.accept().unwrap();
+                let h2 = spawn_mock_x11_server(
+                    s2,
+                    MockX11Config {
+                        root_width: 1824,
+                        root_height: 768,
+                        outputs: Arc::clone(&outputs_srv),
+                        pointer: (100, 100),
+                        fault: DispatchFault::None,
+                        grab_sync: Some(Arc::clone(&grab_sync_srv)),
+                        wait_for_ungrab: true,
+                        on_first_resources: None,
+                        on_first_button_release: None,
+                    },
+                    t2,
+                );
+                // Connection 2: Client 1 first dispatch (holds GrabServer, triggers Client 2 inside verify).
+                let (s1, _) = listener.accept().unwrap();
+                let h1 = spawn_mock_x11_server(
+                    s1,
+                    MockX11Config {
+                        root_width: 1824,
+                        root_height: 768,
+                        outputs: Arc::clone(&outputs_srv),
+                        pointer: (100, 100),
+                        fault: DispatchFault::None,
+                        grab_sync: Some(Arc::clone(&grab_sync_srv)),
+                        wait_for_ungrab: false,
+                        on_first_resources: Some(Arc::new(move || {
+                            if let Some(trigger) = hook_holder.lock().unwrap().take() {
+                                trigger();
+                            }
+                        })),
+                        on_first_button_release: None,
+                    },
+                    t1,
+                );
+                // Connection 3: Client 1 second dispatch after Client 2's RandR swap completed.
+                let (s3, _) = listener.accept().unwrap();
+                let h3 = spawn_mock_x11_server(
+                    s3,
+                    MockX11Config {
+                        root_width: 1824,
+                        root_height: 768,
+                        outputs: outputs_srv,
+                        pointer: (810, 20),
+                        fault: DispatchFault::None,
+                        grab_sync: None,
+                        wait_for_ungrab: false,
+                        on_first_resources: None,
+                        on_first_button_release: None,
+                    },
+                    t3,
+                );
+                h1.join().unwrap();
+                h2.join().unwrap();
+                h3.join().unwrap();
+            });
+
+            // Connect Client 2 and resolve the RANDR extension opcode before Client 1 grabs.
+            let (conn2, _, _) = connect_x11_to(Some(&display), Instant::now() + Duration::from_secs(2)).unwrap();
+            let _ = conn2.extension_information(randr::X11_EXTENSION_NAME).unwrap();
+            let c2_thread = thread::spawn(move || {
+                c2_go_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let c_dp1 =
+                    randr::set_crtc_config(&conn2, 100, 100, 100, 1024, 0, 1, randr::Rotation::ROTATE0, &[10]).unwrap();
+                let c_hdmi =
+                    randr::set_crtc_config(&conn2, 101, 100, 100, 0, 0, 1, randr::Rotation::ROTATE0, &[11]).unwrap();
+                conn2.flush().unwrap();
+                let _ = c2_sent_tx.send(());
+                assert_eq!(c_dp1.reply().unwrap().status, randr::SetConfig::SUCCESS);
+                assert_eq!(c_hdmi.reply().unwrap().status, randr::SetConfig::SUCCESS);
+                let _ = c2_done_tx.send(());
+            });
+
+            x11_dispatch_pointer(
+                &display,
+                hdmi.id,
+                false,
+                Instant::now() + Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+                |snap, ptr| {
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &hdmi,
+                        X11PointerRequest::ClickAt { x: 810, y: 20, button: 1, repeat: 1 },
+                    )
+                },
+            )
+            .unwrap();
+            c2_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            c2_thread.join().unwrap();
+
+            let err2 = x11_dispatch_pointer(
+                &display,
+                hdmi.id,
+                false,
+                Instant::now() + Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+                |snap, ptr| {
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &hdmi,
+                        X11PointerRequest::ClickAt { x: 810, y: 20, button: 1, repeat: 1 },
+                    )
+                },
+            )
+            .unwrap_err();
+            server_thread.join().unwrap();
+
+            let t1 = trace1.lock().unwrap();
+            assert_eq!((t1.grab_count, t1.ungrab_count, t1.currently_grabbed), (1, 1, false));
+            assert_eq!(t1.fake_inputs.len(), 3);
+            assert!(t1.fake_inputs.iter().all(|ev| ev.while_grabbed));
+            assert!(
+                t1.fake_input_hdmi_x.iter().all(|&x| x == 800),
+                "every XTest event in dispatch 1 must have run while HDMI-1 was still at x=800: {:?}",
+                t1.fake_input_hdmi_x
+            );
+
+            assert!(err2.error.to_string().contains("moved or changed"), "{err2:?}");
+            assert!(err2.unreleased_button.is_none());
+            let t3 = trace3.lock().unwrap();
+            assert!(t3.fake_inputs.is_empty());
+            assert_eq!((t3.grab_count, t3.ungrab_count, t3.currently_grabbed), (1, 1, false));
+        }
+
+        #[test]
+        #[ignore = "requires an isolated Xvfb display"]
+        fn x11_xvfb_two_client_randr_and_grab_regression() {
+            let display = std::env::var("OPENDYV_TEST_DISPLAY")
+                .or_else(|_| std::env::var("DISPLAY"))
+                .expect("set OPENDYV_TEST_DISPLAY or DISPLAY to an isolated Xvfb");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (conn2, screen_num, _) = connect_x11_to(Some(&display), deadline).unwrap();
+            let root = conn2.setup().roots[screen_num].root;
+            let layout = list_x11_displays_on_connection(&conn2, screen_num).unwrap();
+            let selected = layout.displays[0].clone();
+
+            // Map a full-screen observer window and a small 100x100 confinement window.
+            let observer = conn2.generate_id().unwrap();
+            xproto::create_window(
+                &conn2,
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                observer,
+                root,
+                0,
+                0,
+                selected.width as u16,
+                selected.height as u16,
+                0,
+                xproto::WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &xproto::CreateWindowAux::new()
+                    .event_mask(xproto::EventMask::BUTTON_PRESS | xproto::EventMask::BUTTON_RELEASE),
+            )
+            .unwrap();
+            xproto::map_window(&conn2, observer).unwrap();
+
+            let confine = conn2.generate_id().unwrap();
+            xproto::create_window(
+                &conn2,
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                confine,
+                observer,
+                0,
+                0,
+                100,
+                100,
+                0,
+                xproto::WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &xproto::CreateWindowAux::new()
+                    .event_mask(xproto::EventMask::BUTTON_PRESS | xproto::EventMask::BUTTON_RELEASE),
+            )
+            .unwrap();
+            xproto::map_window(&conn2, confine).unwrap();
+            conn2.sync().unwrap();
+
+            let drain_button_events = |conn: &x11rb::rust_connection::RustConnection<_>| {
+                let mut count = 0usize;
+                conn.sync().unwrap();
+                while let Some(ev) = conn.poll_for_event().unwrap() {
+                    if matches!(ev, Event::ButtonPress(_) | Event::ButtonRelease(_)) {
+                        count += 1;
+                    }
+                }
+                count
+            };
+            let _ = drain_button_events(&conn2);
+
+            // 1. Active synchronous pointer grab on Client 2 freezes pointer; Client 1 must reject
+            // with zero events delivered even after Client 2 thaws.
+            let grab = xproto::grab_pointer(
+                &conn2,
+                false,
+                observer,
+                xproto::EventMask::BUTTON_PRESS | xproto::EventMask::BUTTON_RELEASE,
+                xproto::GrabMode::SYNC,
+                xproto::GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+            assert_eq!(grab.status, xproto::GrabStatus::SUCCESS);
+            let err = x11_dispatch_pointer(
+                &display,
+                selected.id,
+                false,
+                Instant::now() + Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+                |snap, ptr| {
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &selected,
+                        X11PointerRequest::ClickAt { x: 250, y: 250, button: 1, repeat: 1 },
+                    )
+                },
+            )
+            .unwrap_err();
+            assert!(err.error.to_string().contains("grabbed") || err.error.to_string().contains("frozen"), "{err:?}");
+            xproto::allow_events(&conn2, xproto::Allow::REPLAY_POINTER, x11rb::CURRENT_TIME).unwrap();
+            xproto::ungrab_pointer(&conn2, x11rb::CURRENT_TIME).unwrap();
+            assert_eq!(drain_button_events(&conn2), 0, "frozen pointer must not receive delayed click after thaw");
+
+            // 2. Pointer confinement on Client 2 clamps motion to 100x100; Client 1 requesting
+            // a click at (300, 300) must abort before BUTTON_PRESS.
+            let grab = xproto::grab_pointer(
+                &conn2,
+                false,
+                confine,
+                xproto::EventMask::BUTTON_PRESS | xproto::EventMask::BUTTON_RELEASE,
+                xproto::GrabMode::ASYNC,
+                xproto::GrabMode::ASYNC,
+                confine,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+            assert_eq!(grab.status, xproto::GrabStatus::SUCCESS);
+            let err = x11_dispatch_pointer(
+                &display,
+                selected.id,
+                false,
+                Instant::now() + Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+                |snap, ptr| {
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &selected,
+                        X11PointerRequest::ClickAt { x: 300, y: 300, button: 1, repeat: 1 },
+                    )
+                },
+            )
+            .unwrap_err();
+            xproto::ungrab_pointer(&conn2, x11rb::CURRENT_TIME).unwrap();
+            assert!(
+                err.error.to_string().contains("grabbed") || err.error.to_string().contains("did not reach"),
+                "{err:?}"
+            );
+            assert_eq!(drain_button_events(&conn2), 0, "confined click must deliver zero button events");
+
+            // 3. Real two-client RandR monitor reconfiguration on live Xvfb: Client 2 connects
+            // ahead of time, then sends RRSetMonitor while Client 1 holds GrabServer, proving
+            // real Xorg serializes Client 2's RandR request around GrabServer and Client 1
+            // rejects subsequent dispatches against the stale DisplayInfo with zero button events.
+            let atom = xproto::intern_atom(&conn2, false, b"OPENDYV_SHIFTED").unwrap().reply().unwrap().atom;
+            let (c2, c2_scr, _) = connect_x11_to(Some(&display), Instant::now() + Duration::from_secs(5)).unwrap();
+            let c2_root = c2.setup().roots[c2_scr].root;
+            let _ = c2.extension_information(randr::X11_EXTENSION_NAME).unwrap();
+            let c2_selected = selected.clone();
+            let (c1_ready_tx, c1_ready_rx) = std::sync::mpsc::channel();
+            let (c2_flushed_tx, c2_flushed_rx) = std::sync::mpsc::channel();
+            let c2_handle = thread::spawn(move || {
+                c1_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let cookie = randr::set_monitor(
+                    &c2,
+                    c2_root,
+                    randr::MonitorInfo {
+                        name: atom,
+                        primary: true,
+                        automatic: false,
+                        x: 100,
+                        y: 0,
+                        width: (c2_selected.width as u16).saturating_sub(100),
+                        height: c2_selected.height as u16,
+                        width_in_millimeters: 200,
+                        height_in_millimeters: 150,
+                        outputs: vec![c2_selected.id],
+                    },
+                )
+                .unwrap();
+                c2.flush().unwrap();
+                let _ = c2_flushed_tx.send(());
+                cookie.check().unwrap();
+            });
+            let first = x11_dispatch_pointer(
+                &display,
+                selected.id,
+                false,
+                Instant::now() + Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+                |snap, ptr| {
+                    let _ = c1_ready_tx.send(());
+                    c2_flushed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &selected,
+                        X11PointerRequest::ClickAt { x: 250, y: 250, button: 1, repeat: 1 },
+                    )
+                },
+            );
+            c2_handle.join().unwrap();
+            // Dispatch 1 held GrabServer while Client 2 flushed RRSetMonitor, so real Xvfb
+            // deferred RRSetMonitor until UngrabServer and Dispatch 1 completed cleanly.
+            first.unwrap();
+            assert_eq!(drain_button_events(&conn2), 2, "click inside GrabServer must deliver press + release");
+
+            // Now RRSetMonitor has definitely landed: Client 1 MUST reject with zero button events.
+            let err = x11_dispatch_pointer(
+                &display,
+                selected.id,
+                false,
+                Instant::now() + Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+                |snap, ptr| {
+                    validate_x11_pointer_dispatch(
+                        snap,
+                        ptr,
+                        &selected,
+                        X11PointerRequest::ClickAt { x: 250, y: 250, button: 1, repeat: 1 },
+                    )
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.error.to_string().contains("no longer present")
+                    || err.error.to_string().contains("moved or changed"),
+                "{err:?}"
+            );
+            assert_eq!(drain_button_events(&conn2), 0, "stale layout after RRSetMonitor must deliver zero input");
+
+            if let Ok(c) = randr::delete_monitor(&conn2, root, atom) {
+                let _ = c.check();
+            }
+            let _ = xproto::destroy_window(&conn2, confine);
+            let _ = xproto::destroy_window(&conn2, observer);
+            let _ = conn2.sync();
+        }
     }
 }

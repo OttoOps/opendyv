@@ -4,15 +4,16 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use opendyv_protocol::{CommandBody, CommandKind};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Mutex, Notify, OnceCell};
 
-use crate::capture::X11InputSnapshot;
+use crate::capture::{X11DispatchError, X11InputSnapshot, X11VerifiedPointerAction};
 use crate::input::{CommandCancellation, wait_for_command_cancellation};
 use crate::{DisplayInfo, DisplayServer, PlatformError};
 
@@ -25,8 +26,78 @@ const MAX_RESPONSE_BYTES: u64 = 16 * 1024;
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_SCROLL_CLICKS: u32 = 120;
 const X11_LAYOUT_TIMEOUT: Duration = Duration::from_secs(2);
+const X11_CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_millis(200);
 
-type X11Layout = Arc<dyn Fn(String, u32, Instant) -> Result<X11InputSnapshot, PlatformError> + Send + Sync>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum X11PointerRequest {
+    MoveAbsolute { x: i16, y: i16 },
+    MoveRelative { dx: i32, dy: i32 },
+    ClickAt { x: i16, y: i16, button: u8, repeat: u8 },
+    ClickInPlace { button: u8, repeat: u8 },
+    Drag { from_x: i16, from_y: i16, to_x: i16, to_y: i16, button: u8 },
+    Scroll { dy: i32, dx: i32 },
+}
+
+impl X11PointerRequest {
+    fn single_output(self) -> bool {
+        matches!(self, Self::ClickInPlace { .. } | Self::Scroll { .. })
+    }
+
+    pub(crate) fn needs_pointer(self) -> bool {
+        matches!(self, Self::MoveRelative { .. } | Self::ClickInPlace { .. } | Self::Scroll { .. })
+    }
+}
+
+type X11PointerDispatch = Arc<
+    dyn Fn(String, DisplayInfo, X11PointerRequest, Instant, Arc<AtomicBool>) -> Result<(), X11DispatchError>
+        + Send
+        + Sync,
+>;
+type X11ButtonRelease = Arc<dyn Fn(String, u8) -> Result<(), PlatformError> + Send + Sync>;
+
+#[derive(Clone)]
+struct InflightX11Worker {
+    cancelled: Option<Arc<AtomicBool>>,
+    finished: Arc<AtomicBool>,
+    done: Arc<Notify>,
+}
+
+#[derive(Default)]
+struct X11WorkerState {
+    cancel_epoch: u64,
+    inflight: Option<InflightX11Worker>,
+}
+
+struct X11WorkerGuard {
+    state: Arc<std::sync::Mutex<X11WorkerState>>,
+    finished: Arc<AtomicBool>,
+    done: Arc<Notify>,
+}
+
+impl Drop for X11WorkerGuard {
+    fn drop(&mut self) {
+        self.finished.store(true, Ordering::Release);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.inflight.as_ref().is_some_and(|w| Arc::ptr_eq(&w.finished, &self.finished)) {
+            state.inflight = None;
+        }
+        drop(state);
+        self.done.notify_waiters();
+    }
+}
+
+struct CancelOnDrop {
+    cancelled: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+}
 
 pub(crate) struct Perfuncted {
     executable: PathBuf,
@@ -35,7 +106,13 @@ pub(crate) struct Perfuncted {
     modern: OnceCell<bool>,
     selected_output: std::sync::OnceLock<Output>,
     script: Mutex<Option<Script>>,
-    x11_layout: X11Layout,
+    x11_pointer: X11PointerDispatch,
+    x11_release: X11ButtonRelease,
+    x11_state: Arc<std::sync::Mutex<X11WorkerState>>,
+    pending_x11_button: Arc<std::sync::Mutex<Option<u8>>>,
+    cancel_notify: Notify,
+    #[cfg(test)]
+    before_x11_register: Option<(Arc<Notify>, Arc<Notify>)>,
     uinput: &'static CStr,
 }
 
@@ -91,14 +168,27 @@ impl Perfuncted {
             modern: OnceCell::new(),
             selected_output: std::sync::OnceLock::new(),
             script: Mutex::new(None),
-            x11_layout: Arc::new(|display, output, deadline| {
-                crate::capture::x11_input_snapshot(&display, output, deadline)
+            x11_pointer: Arc::new(|display, selected, request, deadline, cancelled| {
+                crate::capture::x11_dispatch_pointer(
+                    &display,
+                    selected.id,
+                    request.needs_pointer(),
+                    deadline,
+                    cancelled,
+                    |snapshot, pointer| validate_x11_pointer_dispatch(snapshot, pointer, &selected, request),
+                )
             }),
+            x11_release: Arc::new(|display, button| crate::capture::release_x11_button(&display, button)),
+            x11_state: Arc::new(std::sync::Mutex::new(X11WorkerState::default())),
+            pending_x11_button: Arc::new(std::sync::Mutex::new(None)),
+            cancel_notify: Notify::new(),
+            #[cfg(test)]
+            before_x11_register: None,
             uinput: c"/dev/uinput",
         })
     }
 
-    fn process(&self, args: &[String]) -> Result<Command, PlatformError> {
+    fn check_policy(&self) -> Result<(), PlatformError> {
         if FileIdentity::read(&self.executable) != Some(self.executable_id) {
             return Err(input_error("Perfuncted executable changed during the input session"));
         }
@@ -108,6 +198,11 @@ impl Perfuncted {
         if unsafe { libc::faccessat(libc::AT_FDCWD, self.uinput.as_ptr(), libc::W_OK, libc::AT_EACCESS) } == 0 {
             return Err(input_error("Perfuncted requires a session without writable /dev/uinput"));
         }
+        Ok(())
+    }
+
+    fn process(&self, args: &[String]) -> Result<Command, PlatformError> {
+        self.check_policy()?;
         let mut process = Command::new(&self.executable);
         process
             .args(args)
@@ -156,8 +251,9 @@ impl Perfuncted {
         invocation: Invocation,
         read_output: bool,
         cancellation: CommandCancellation<'_>,
+        start_epoch: u64,
     ) -> Result<Vec<u8>, PlatformError> {
-        if cancellation.is_some_and(|signal| *signal.borrow()) {
+        if cancellation.is_some_and(|signal| *signal.borrow()) || self.cancel_epoch() != start_epoch {
             return Err(input_error("pf command cancelled"));
         }
         let mut process = self.process(&invocation.args)?;
@@ -166,11 +262,18 @@ impl Perfuncted {
         } else {
             Stdio::null()
         });
-        let mut child = process.spawn().map_err(|err| input_error(format!("could not start pf: {err}")))?;
+        let mut child = {
+            let state = self.x11_state.lock().unwrap_or_else(|e| e.into_inner());
+            if cancellation.is_some_and(|signal| *signal.borrow()) || state.cancel_epoch != start_epoch {
+                return Err(input_error("pf command cancelled"));
+            }
+            process.spawn().map_err(|err| input_error(format!("could not start pf: {err}")))?
+        };
         let complete = tokio::time::timeout(COMMAND_TIMEOUT, exchange(&mut child, invocation.stdin.as_deref()));
         let failure = tokio::select! {
             biased;
             _ = wait_for_command_cancellation(cancellation) => "pf command cancelled",
+            _ = self.wait_for_cancel_epoch(start_epoch) => "pf command cancelled",
             signal = tokio::signal::ctrl_c() => {
                 if signal.is_ok() { "pf command interrupted" } else { "could not monitor pf for interruption" }
             }
@@ -193,11 +296,15 @@ impl Perfuncted {
         cmd: &CommandBody,
         cancellation: CommandCancellation<'_>,
     ) -> Result<Option<String>, PlatformError> {
+        let start_epoch = self.cancel_epoch();
         let mut state = self.script.lock().await;
+        if self.cancel_epoch() != start_epoch {
+            return Err(input_error("pf command cancelled"));
+        }
         // Own the child inside this future, so cancelling any in-flight action
         // drops the connection instead of restoring unconfirmed held state.
         let mut script = state.take();
-        match self.execute_ordered(display, cmd, &mut script, cancellation).await {
+        match self.execute_ordered(display, cmd, &mut script, cancellation, start_epoch).await {
             Ok(()) => {
                 *state = script;
                 Ok(None)
@@ -211,11 +318,123 @@ impl Perfuncted {
         }
     }
 
-    pub(crate) async fn cancel(&self) {
+    fn cancel_epoch(&self) -> u64 {
+        self.x11_state.lock().unwrap_or_else(|e| e.into_inner()).cancel_epoch
+    }
+
+    async fn wait_for_cancel_epoch(&self, start_epoch: u64) {
+        loop {
+            let notified = self.cancel_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.cancel_epoch() != start_epoch {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn signal_x11_inflight_cancel(&self) {
+        if let Some(worker) = self.x11_state.lock().unwrap_or_else(|e| e.into_inner()).inflight.as_ref()
+            && let Some(cancelled) = &worker.cancelled
+        {
+            cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    async fn settle_x11_inflight(&self, timeout: Duration) -> Result<(), PlatformError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let worker = self.x11_state.lock().unwrap_or_else(|e| e.into_inner()).inflight.clone();
+            let Some(worker) = worker else {
+                return Ok(());
+            };
+            if let Some(cancelled) = &worker.cancelled {
+                cancelled.store(true, Ordering::SeqCst);
+            }
+            let notified = worker.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if worker.finished.load(Ordering::Acquire) {
+                let mut state = self.x11_state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.inflight.as_ref().is_some_and(|w| Arc::ptr_eq(&w.finished, &worker.finished)) {
+                    state.inflight = None;
+                }
+                return Ok(());
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(input_error("in-flight X11 pointer worker did not settle before cleanup"));
+            };
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                if worker.finished.load(Ordering::Acquire) {
+                    continue;
+                }
+                return Err(input_error("in-flight X11 pointer worker did not settle before cleanup"));
+            }
+        }
+    }
+
+    async fn release_pending_x11_button(&self) -> Result<(), PlatformError> {
+        // Settle any in-flight dispatch or prior button-release retry first so a still-running
+        // retry completes (and clears `pending_x11_button` if it succeeds) instead of overlapping.
+        self.settle_x11_inflight(CLEANUP_TIMEOUT).await?;
+        let button = *self.pending_x11_button.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(button) = button else {
+            return Ok(());
+        };
+        let Target::X11(display) = &self.target else {
+            return Ok(());
+        };
+        let display = display.to_str().ok_or_else(|| input_error("X11 DISPLAY is not valid UTF-8"))?.to_owned();
+        let release = Arc::clone(&self.x11_release);
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
+        {
+            let mut state = self.x11_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.inflight =
+                Some(InflightX11Worker { cancelled: None, finished: Arc::clone(&finished), done: Arc::clone(&done) });
+        }
+        let worker_state = Arc::clone(&self.x11_state);
+        let worker_pending_button = Arc::clone(&self.pending_x11_button);
+        let task = tokio::task::spawn_blocking(move || {
+            let _guard = X11WorkerGuard { state: worker_state, finished, done };
+            let outcome = release(display, button);
+            if outcome.is_ok() {
+                let mut pending = worker_pending_button.lock().unwrap_or_else(|e| e.into_inner());
+                if *pending == Some(button) {
+                    *pending = None;
+                }
+            }
+            outcome
+        });
+        match tokio::time::timeout(CLEANUP_TIMEOUT, task).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(err))) => {
+                Err(input_error(format!("could not release previously held X11 mouse button {button}: {err}")))
+            }
+            Ok(Err(_)) => Err(input_error(format!("X11 release task for mouse button {button} did not complete"))),
+            Err(_) => Err(input_error(format!("timed out releasing previously held X11 mouse button {button}"))),
+        }
+    }
+
+    pub(crate) async fn cancel(&self) -> Result<(), PlatformError> {
+        // Bump cancel_epoch and signal any in-flight X11 dispatch atomically under `x11_state`
+        // before acquiring `self.script` so no dispatch can register or start after cancellation.
+        {
+            let mut state = self.x11_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.cancel_epoch = state.cancel_epoch.wrapping_add(1);
+            if let Some(worker) = state.inflight.as_ref()
+                && let Some(cancelled) = &worker.cancelled
+            {
+                cancelled.store(true, Ordering::SeqCst);
+            }
+        }
+        self.cancel_notify.notify_waiters();
         let mut state = self.script.lock().await;
         if let Some(script) = state.take() {
             let _ = script.close().await;
         }
+        self.release_pending_x11_button().await
     }
 
     async fn execute_ordered(
@@ -224,6 +443,7 @@ impl Perfuncted {
         cmd: &CommandBody,
         held: &mut Option<Script>,
         cancellation: CommandCancellation<'_>,
+        start_epoch: u64,
     ) -> Result<(), PlatformError> {
         if cmd.absolute == Some(true) && cmd.relative == Some(true) {
             return Err(input_error("absolute and relative input coordinates are mutually exclusive"));
@@ -239,12 +459,27 @@ impl Perfuncted {
                     script.held.pop();
                 }
             }
+            if matches!(self.target, Target::X11(_)) {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_command_cancellation(cancellation) => {
+                        self.signal_x11_inflight_cancel();
+                        return Err(input_error("pf command cancelled"));
+                    }
+                    _ = self.wait_for_cancel_epoch(start_epoch) => {
+                        return Err(input_error("pf command cancelled"));
+                    }
+                    res = self.release_pending_x11_button() => {
+                        res?;
+                    }
+                }
+            }
             return Ok(());
         }
         let modern = *self
             .modern
             .get_or_try_init(|| async {
-                let version = self.run(Invocation::new(&["version"]), true, cancellation).await?;
+                let version = self.run(Invocation::new(&["version"]), true, cancellation, start_epoch).await?;
                 modern_cli(&version)
             })
             .await?;
@@ -260,7 +495,7 @@ impl Perfuncted {
                 // command and --sync is unsupported on native virtual input.
                 return Err(input_error("the published Perfuncted CLI cannot confirm Wayland scroll delivery"));
             }
-            native_display = self.scoped_display(display, "wayland", cancellation).await?;
+            native_display = self.scoped_display(display, "wayland", cancellation, start_epoch).await?;
             if held.is_none() {
                 // Keep the native seat devices alive between commands. On a
                 // Sway seat without other devices, tearing the last device
@@ -283,38 +518,26 @@ impl Perfuncted {
         if let Some(script) = held {
             script.command(None, cancellation).await?;
         }
-        if cmd.kind == CommandKind::Move && cmd.relative == Some(true) {
-            if wayland {
-                let (dx, dy) = coordinates(cmd)?;
-                let (dx, dy) = (delta(dx)?, delta(dy)?);
-                if dx.unsigned_abs() >= display.width || dy.unsigned_abs() >= display.height {
-                    return Err(input_error("relative offset exceeds the selected Wayland output"));
-                }
-                let mut call = Invocation::new(&["move", "--verify=false"]);
-                call.coordinates("--dx", "--dy", dx, dy);
-                self.run(call, false, cancellation).await?;
-            } else {
-                self.move_relative(display, cmd, cancellation).await?;
+        if !wayland
+            && matches!(cmd.kind, CommandKind::Move | CommandKind::Click | CommandKind::Drag | CommandKind::Scroll)
+        {
+            if let Some(request) = plan_x11_pointer(display, cmd, modern)? {
+                self.dispatch_x11_pointer(display, request, cancellation, start_epoch).await?;
             }
+            return Ok(());
+        }
+        if cmd.kind == CommandKind::Move && cmd.relative == Some(true) {
+            let (dx, dy) = coordinates(cmd)?;
+            let (dx, dy) = (delta(dx)?, delta(dy)?);
+            if dx.unsigned_abs() >= display.width || dy.unsigned_abs() >= display.height {
+                return Err(input_error("relative offset exceeds the selected Wayland output"));
+            }
+            let mut call = Invocation::new(&["move", "--verify=false"]);
+            call.coordinates("--dx", "--dy", dx, dy);
+            self.run(call, false, cancellation, start_epoch).await?;
         } else {
             let invocations = plan(display, cmd, modern)?;
-            let pointer =
-                matches!(cmd.kind, CommandKind::Move | CommandKind::Click | CommandKind::Drag | CommandKind::Scroll);
-            let uses_current_pointer = matches!(cmd.kind, CommandKind::Scroll)
-                || (cmd.kind == CommandKind::Click && cmd.x.is_none() && cmd.y.is_none());
             for invocation in invocations {
-                if !wayland && uses_current_pointer {
-                    let scoped = self.scoped_display(display, "x11", cancellation).await?;
-                    let cursor = self.run(Invocation::new(&["cursor", "--json"]), true, cancellation).await?;
-                    let (x, y) = relative_x11_point(&cursor, 0, 0)?;
-                    let (left, top, right, bottom) = bounds(&scoped)?;
-                    if !(left..=right).contains(&x) || !(top..=bottom).contains(&y) {
-                        return Err(input_error("X11 pointer is outside the selected display"));
-                    }
-                }
-                if !wayland && pointer {
-                    self.verify_x11_output(display, uses_current_pointer, cancellation).await?;
-                }
                 match (held.as_mut().filter(|script| !script.held.is_empty()), invocation.args[0].as_str()) {
                     (Some(script), "key") => {
                         let keys = &invocation.args[2];
@@ -325,7 +548,7 @@ impl Perfuncted {
                         script.command(Some(&line), cancellation).await?;
                     }
                     _ => {
-                        self.run(invocation, false, cancellation).await?;
+                        self.run(invocation, false, cancellation, start_epoch).await?;
                     }
                 }
             }
@@ -360,8 +583,9 @@ impl Perfuncted {
         selected: &DisplayInfo,
         backend: &str,
         cancellation: CommandCancellation<'_>,
+        start_epoch: u64,
     ) -> Result<DisplayInfo, PlatformError> {
-        let info = self.run(Invocation::new(&["output", "list", "--json"]), true, cancellation).await?;
+        let info = self.run(Invocation::new(&["output", "list", "--json"]), true, cancellation, start_epoch).await?;
         let output = scoped_output(&info, selected, backend)?;
         if backend == "wayland" && self.selected_output.get_or_init(|| output.clone()) != &output {
             return Err(input_error("Perfuncted Wayland output changed during the input session"));
@@ -372,58 +596,113 @@ impl Perfuncted {
         Ok(display)
     }
 
-    async fn verify_x11_output(
+    async fn dispatch_x11_pointer(
         &self,
         selected: &DisplayInfo,
-        single_output: bool,
+        request: X11PointerRequest,
         cancellation: CommandCancellation<'_>,
+        start_epoch: u64,
     ) -> Result<(), PlatformError> {
+        if cancellation.is_some_and(|signal| *signal.borrow()) || self.cancel_epoch() != start_epoch {
+            return Err(input_error("pf command cancelled"));
+        }
+        self.check_policy()?;
         let Target::X11(display) = &self.target else {
-            return Err(input_error("X11 output verification requires an X11 session"));
+            return Err(input_error("X11 pointer dispatch requires an X11 session"));
         };
         let display = display.to_str().ok_or_else(|| input_error("X11 DISPLAY is not valid UTF-8"))?.to_owned();
-        let layout = Arc::clone(&self.x11_layout);
-        let output = selected.id;
-        let deadline = Instant::now() + X11_LAYOUT_TIMEOUT;
-        let query = tokio::task::spawn_blocking(move || layout(display, output, deadline));
-        let snapshot = tokio::select! {
+        // Never overlap a new X11 pointer command with an unsettled previous worker or a
+        // previously held mouse button whose release has not been confirmed. Race setup against
+        // both explicit cancellation and `Perfuncted::cancel()` (`cancel_epoch`) so cleanup can
+        // abort this command without starting fresh input while letting a release retry finish.
+        tokio::select! {
             biased;
-            _ = wait_for_command_cancellation(cancellation) => return Err(input_error("pf command cancelled")),
-            _ = tokio::signal::ctrl_c() => return Err(input_error("pf command interrupted")),
-            _ = tokio::time::sleep_until(deadline.into()) => return Err(input_error("X11 output check timed out")),
-            result = query => result.map_err(|_| input_error("X11 output check did not complete"))?,
+            _ = wait_for_command_cancellation(cancellation) => {
+                self.signal_x11_inflight_cancel();
+                return Err(input_error("pf command cancelled"));
+            }
+            _ = self.wait_for_cancel_epoch(start_epoch) => {
+                return Err(input_error("pf command cancelled"));
+            }
+            res = self.release_pending_x11_button() => {
+                res?;
+            }
+        }
+        #[cfg(test)]
+        if let Some((paused, resume)) = &self.before_x11_register {
+            let wait = resume.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
+            paused.notify_one();
+            wait.await;
+        }
+        let dispatch = Arc::clone(&self.x11_pointer);
+        let selected = selected.clone();
+        let deadline = Instant::now() + X11_LAYOUT_TIMEOUT;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
+        // Check `cancel_epoch` and register `inflight` under the same `x11_state` lock that
+        // `cancel()` acquires, eliminating any race between cancellation and worker startup.
+        {
+            let mut state = self.x11_state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.cancel_epoch != start_epoch || cancellation.is_some_and(|signal| *signal.borrow()) {
+                return Err(input_error("pf command cancelled"));
+            }
+            state.inflight = Some(InflightX11Worker {
+                cancelled: Some(Arc::clone(&cancelled)),
+                finished: Arc::clone(&finished),
+                done: Arc::clone(&done),
+            });
+        }
+        let mut cancel_guard = CancelOnDrop { cancelled: Arc::clone(&cancelled), armed: true };
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_state = Arc::clone(&self.x11_state);
+        let worker_pending_button = Arc::clone(&self.pending_x11_button);
+        let mut query = tokio::task::spawn_blocking(move || {
+            let _guard = X11WorkerGuard { state: worker_state, finished, done };
+            let outcome = dispatch(display, selected, request, deadline, worker_cancelled);
+            if let Err(X11DispatchError { unreleased_button: Some(button), .. }) = &outcome {
+                *worker_pending_button.lock().unwrap_or_else(|e| e.into_inner()) = Some(*button);
+            }
+            outcome
+        });
+        let failure = tokio::select! {
+            biased;
+            _ = wait_for_command_cancellation(cancellation) => "pf command cancelled",
+            _ = self.wait_for_cancel_epoch(start_epoch) => "pf command cancelled",
+            signal = tokio::signal::ctrl_c() => {
+                if signal.is_ok() {
+                    "pf command interrupted"
+                } else {
+                    "could not monitor X11 input for interruption"
+                }
+            }
+            _ = tokio::time::sleep_until(deadline.into()) => "X11 output check timed out",
+            result = &mut query => {
+                cancel_guard.armed = false;
+                let outcome = result.map_err(|_| input_error("X11 output check did not complete"))?;
+                return match outcome {
+                    Ok(()) => Ok(()),
+                    Err(X11DispatchError { error: PlatformError::Input(msg), .. }) => Err(PlatformError::Input(msg)),
+                    Err(X11DispatchError { error, .. }) => {
+                        Err(input_error(format!("could not verify the selected X11 output: {error}")))
+                    }
+                };
+            }
         };
-        let snapshot =
-            snapshot.map_err(|err| input_error(format!("could not verify the selected X11 output: {err}")))?;
-        live_x11_output(&snapshot, selected, single_output)
-    }
-
-    async fn move_relative(
-        &self,
-        display: &DisplayInfo,
-        cmd: &CommandBody,
-        cancellation: CommandCancellation<'_>,
-    ) -> Result<(), PlatformError> {
-        let (dx, dy) = coordinates(cmd)?;
-        let (dx, dy) = (delta(dx)?, delta(dy)?);
-        let (left, top, right, bottom) = bounds(display)?;
-
-        // pf 2.3.0's built-in relative move accepts only global logical
-        // coordinates. On X11 use an observed root-pixel position.
-        let cursor = self.run(Invocation::new(&["cursor", "--json"]), true, cancellation).await?;
-        let (x, y) = relative_x11_point(&cursor, dx, dy)?;
-        if !(left..=right).contains(&x) || !(top..=bottom).contains(&y) {
-            return Err(input_error("relative pointer destination is outside the selected display"));
+        // Signal cancellation immediately and wait within the runner's settle window for the
+        // blocking X11 worker (and its bounded 150ms button-release recovery) to exit. If it is
+        // still running past this budget, `x11_inflight` retains ownership so `Perfuncted::cancel`
+        // or the next command awaits settlement before acknowledging cancellation or injecting.
+        cancelled.store(true, Ordering::SeqCst);
+        cancel_guard.armed = false;
+        if let Ok(Ok(Err(X11DispatchError { error, unreleased_button: Some(button) }))) =
+            tokio::time::timeout(X11_CANCEL_SETTLE_TIMEOUT, query).await
+        {
+            return Err(input_error(format!("{failure}; X11 button {button} may still be held: {error}")));
         }
-        self.verify_x11_output(display, false, cancellation).await?;
-        let mut call = Invocation::new(&["move"]);
-        call.coordinates("--x", "--y", x, y);
-        self.run(call, false, cancellation).await?;
-        let observed = self.run(Invocation::new(&["cursor", "--json"]), true, cancellation).await?;
-        if relative_x11_point(&observed, 0, 0)? != (x, y) {
-            return Err(input_error("pf could not verify the X11 pointer destination"));
-        }
-        Ok(())
+        Err(input_error(failure))
     }
 }
 
@@ -548,10 +827,70 @@ fn live_x11_output(
     {
         return Err(input_error("the selected X11 output moved or changed since the session started"));
     }
+    if single_output && ((live.x, live.y) != (0, 0) || live.scale_factor != 1.0) {
+        return Err(input_error("unscoped pointer input requires an unscaled native output at the origin"));
+    }
     if snapshot.crtc != Some((live.x, live.y, live.width, live.height)) {
         return Err(input_error("the selected X11 output's active CRTC moved or does not match its RandR monitor"));
     }
+    if let Some((root_w, root_h)) = snapshot.root_size {
+        let x0 = i64::from(live.x);
+        let y0 = i64::from(live.y);
+        if x0 < 0
+            || y0 < 0
+            || x0 + i64::from(live.width) > i64::from(root_w)
+            || y0 + i64::from(live.height) > i64::from(root_h)
+        {
+            return Err(input_error("the selected X11 output extends outside the X11 root window"));
+        }
+    }
     Ok(())
+}
+
+pub(crate) fn validate_x11_pointer_dispatch(
+    snapshot: &X11InputSnapshot,
+    pointer: Option<(i32, i32)>,
+    selected: &DisplayInfo,
+    request: X11PointerRequest,
+) -> Result<X11VerifiedPointerAction, PlatformError> {
+    live_x11_output(snapshot, selected, request.single_output())?;
+    let (left, top, right, bottom) = bounds(selected)?;
+    match request {
+        X11PointerRequest::MoveAbsolute { x, y } => {
+            Ok(X11VerifiedPointerAction::Move { x, y, verify_destination: false })
+        }
+        X11PointerRequest::MoveRelative { dx, dy } => {
+            let (px, py) = pointer.ok_or_else(|| input_error("X11 pointer is outside the selected display"))?;
+            let (tx, ty) = offset_x11_point(px, py, dx, dy)?;
+            if !(left..=right).contains(&tx) || !(top..=bottom).contains(&ty) {
+                return Err(input_error("relative pointer destination is outside the selected display"));
+            }
+            Ok(X11VerifiedPointerAction::Move { x: tx as i16, y: ty as i16, verify_destination: true })
+        }
+        X11PointerRequest::ClickAt { x, y, button, repeat } => Ok(X11VerifiedPointerAction::Click {
+            position: Some((x, y)),
+            bounds: (left, top, right, bottom),
+            button,
+            repeat,
+        }),
+        X11PointerRequest::ClickInPlace { button, repeat } => {
+            let (px, py) = pointer.ok_or_else(|| input_error("X11 pointer is outside the selected display"))?;
+            if !(left..=right).contains(&px) || !(top..=bottom).contains(&py) {
+                return Err(input_error("X11 pointer is outside the selected display"));
+            }
+            Ok(X11VerifiedPointerAction::Click { position: None, bounds: (left, top, right, bottom), button, repeat })
+        }
+        X11PointerRequest::Drag { from_x, from_y, to_x, to_y, button } => {
+            Ok(X11VerifiedPointerAction::Drag { from_x, from_y, to_x, to_y, button })
+        }
+        X11PointerRequest::Scroll { dy, dx } => {
+            let (px, py) = pointer.ok_or_else(|| input_error("X11 pointer is outside the selected display"))?;
+            if !(left..=right).contains(&px) || !(top..=bottom).contains(&py) {
+                return Err(input_error("X11 pointer is outside the selected display"));
+            }
+            Ok(X11VerifiedPointerAction::Scroll { bounds: (left, top, right, bottom), dy, dx })
+        }
+    }
 }
 
 async fn exchange(child: &mut Child, text: Option<&str>) -> Result<Vec<u8>, PlatformError> {
@@ -588,38 +927,14 @@ async fn terminate(child: &mut Child) {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CursorObservation {
-    x: i32,
-    y: i32,
-    provider: String,
-    coordinate_space: CursorSpace,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CursorSpace {
-    kind: String,
-    scale_x: f64,
-    scale_y: f64,
-}
-
-fn relative_x11_point(reply: &[u8], dx: i32, dy: i32) -> Result<(i32, i32), PlatformError> {
-    let cursor: CursorObservation =
-        serde_json::from_slice(reply).map_err(|_| input_error("invalid pf cursor observation"))?;
-    let space = cursor.coordinate_space;
-    if cursor.provider != "x11-root" || space.kind != "x11-root-pixels" || (space.scale_x, space.scale_y) != (1.0, 1.0)
-    {
-        return Err(input_error("pf cursor coordinates are not X11 root pixels"));
-    }
+fn offset_x11_point(x: i32, y: i32, dx: i32, dy: i32) -> Result<(i32, i32), PlatformError> {
     let axis = |value: i32, delta: i32| {
         value
             .checked_add(delta)
             .filter(|&value| (0..=i16::MAX.into()).contains(&value))
             .ok_or_else(|| input_error("relative pointer destination is outside X11 coordinates"))
     };
-    Ok((axis(cursor.x, dx)?, axis(cursor.y, dy)?))
+    Ok((axis(x, dx)?, axis(y, dy)?))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -682,12 +997,105 @@ fn delta(value: f64) -> Result<i32, PlatformError> {
     Ok(value.round() as i32)
 }
 
-fn mouse_button(name: Option<&str>) -> Result<&'static str, PlatformError> {
+fn point_i16(display: &DisplayInfo, x: f64, y: f64) -> Result<(i16, i16), PlatformError> {
+    let (x, y) = point(display, x, y)?;
+    let x = i16::try_from(x).map_err(|_| input_error("selected display is outside the supported pointer range"))?;
+    let y = i16::try_from(y).map_err(|_| input_error("selected display is outside the supported pointer range"))?;
+    Ok((x, y))
+}
+
+fn click_repeat(action: Option<&str>) -> Result<u8, PlatformError> {
+    match action {
+        None | Some("single") | Some("click") => Ok(1),
+        Some("double") => Ok(2),
+        Some("triple") => Ok(3),
+        _ => Err(input_error("unsupported click action")),
+    }
+}
+
+fn mouse_button_number(name: Option<&str>) -> Result<u8, PlatformError> {
     match name.unwrap_or("left").to_ascii_lowercase().as_str() {
-        "left" => Ok("1"),
-        "middle" => Ok("2"),
-        "right" => Ok("3"),
+        "left" => Ok(1),
+        "middle" => Ok(2),
+        "right" => Ok(3),
         _ => Err(input_error("unsupported mouse button")),
+    }
+}
+
+fn mouse_button(name: Option<&str>) -> Result<&'static str, PlatformError> {
+    match mouse_button_number(name)? {
+        1 => Ok("1"),
+        2 => Ok("2"),
+        3 => Ok("3"),
+        _ => unreachable!(),
+    }
+}
+
+fn plan_x11_pointer(
+    display: &DisplayInfo,
+    cmd: &CommandBody,
+    modern: bool,
+) -> Result<Option<X11PointerRequest>, PlatformError> {
+    match cmd.kind {
+        CommandKind::Move => {
+            if cmd.relative == Some(true) {
+                let (dx, dy) = coordinates(cmd)?;
+                let (dx, dy) = (delta(dx)?, delta(dy)?);
+                bounds(display)?;
+                Ok(Some(X11PointerRequest::MoveRelative { dx, dy }))
+            } else {
+                let (x, y) = coordinates(cmd)?;
+                let (x, y) = point_i16(display, x, y)?;
+                Ok(Some(X11PointerRequest::MoveAbsolute { x, y }))
+            }
+        }
+        CommandKind::Click => {
+            if cmd.relative == Some(true) {
+                return Err(input_error("pf click requires absolute coordinates"));
+            }
+            let repeat = click_repeat(cmd.action.as_deref())?;
+            let button = mouse_button_number(cmd.button.as_deref())?;
+            if cmd.x.is_some() || cmd.y.is_some() {
+                let (x, y) = coordinates(cmd)?;
+                let (x, y) = point_i16(display, x, y)?;
+                Ok(Some(X11PointerRequest::ClickAt { x, y, button, repeat }))
+            } else if !modern {
+                Err(input_error("clicking at the current pointer requires pf 2.3.1 or newer"))
+            } else {
+                bounds(display)?;
+                Ok(Some(X11PointerRequest::ClickInPlace { button, repeat }))
+            }
+        }
+        CommandKind::Drag => {
+            let button = mouse_button_number(cmd.button.as_deref())?;
+            if cmd.relative == Some(true) {
+                return Err(input_error("pf drag requires absolute coordinates"));
+            }
+            if !modern && button != 1 {
+                return Err(input_error("middle- and right-button drag require pf 2.3.1 or newer"));
+            }
+            let from = cmd.from.ok_or_else(|| input_error("pf drag requires a starting point"))?;
+            let (tx, ty) = match cmd.to {
+                Some(to) => (to.x, to.y),
+                None => coordinates(cmd)?,
+            };
+            let (from_x, from_y) = point_i16(display, from.x, from.y)?;
+            let (to_x, to_y) = point_i16(display, tx, ty)?;
+            Ok(Some(X11PointerRequest::Drag { from_x, from_y, to_x, to_y, button }))
+        }
+        CommandKind::Scroll => {
+            let dx = delta(cmd.dx.unwrap_or(0.0))?;
+            let dy = delta(cmd.dy.unwrap_or(0.0))?;
+            if dx.unsigned_abs() > MAX_SCROLL_CLICKS || dy.unsigned_abs() > MAX_SCROLL_CLICKS {
+                return Err(input_error("pf scroll exceeds 120 clicks per axis"));
+            }
+            if dx == 0 && dy == 0 {
+                return Ok(None);
+            }
+            bounds(display)?;
+            Ok(Some(X11PointerRequest::Scroll { dy, dx }))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -898,12 +1306,11 @@ mod tests {
     }
 
     #[test]
-    fn relative_move_requires_an_x11_root_observation_and_signed_deltas() {
-        let cursor = br#"{"x":100,"y":50,"coordinateSpace":{"kind":"x11-root-pixels","scaleX":1,"scaleY":1},"provider":"x11-root"}"#;
-        assert_eq!(relative_x11_point(cursor, -25, 8).unwrap(), (75, 58));
-        assert!(relative_x11_point(cursor, -101, 8).is_err());
-        assert!(relative_x11_point(cursor, i32::MAX, 0).is_err());
-        assert!(relative_x11_point(br#"{"x":100,"y":50}"#, 1, 1).is_err());
+    fn relative_move_requires_valid_x11_root_coordinates_and_signed_deltas() {
+        assert_eq!(offset_x11_point(100, 50, -25, 8).unwrap(), (75, 58));
+        assert!(offset_x11_point(100, 50, -101, 8).is_err());
+        assert!(offset_x11_point(100, 50, i32::MAX, 0).is_err());
+        assert!(offset_x11_point(i32::from(i16::MAX), 0, 1, 0).is_err());
     }
 
     #[test]
@@ -988,7 +1395,21 @@ mod tests {
     fn snapshot(layout: DisplayDiscovery) -> X11InputSnapshot {
         let crtc = layout.displays.iter().find(|d| d.id == 11).map(|d| (d.x, d.y, d.width, d.height));
         let active_outputs = layout.displays.iter().map(|d| d.id).collect();
-        X11InputSnapshot { layout, crtc, active_outputs }
+        let root_w = layout
+            .displays
+            .iter()
+            .filter_map(|d| u32::try_from(d.x).ok().and_then(|x| x.checked_add(d.width)))
+            .max()
+            .unwrap_or(1920)
+            .max(1920);
+        let root_h = layout
+            .displays
+            .iter()
+            .filter_map(|d| u32::try_from(d.y).ok().and_then(|y| y.checked_add(d.height)))
+            .max()
+            .unwrap_or(1080)
+            .max(1080);
+        X11InputSnapshot { layout, crtc, active_outputs, root_size: Some((root_w, root_h)) }
     }
 
     fn dual_head() -> X11InputSnapshot {
@@ -998,7 +1419,8 @@ mod tests {
     struct FakePf {
         dir: PathBuf,
         layout: Arc<std::sync::Mutex<X11InputSnapshot>>,
-        queued: Arc<std::sync::Mutex<std::collections::VecDeque<X11InputSnapshot>>>,
+        cursor: Arc<std::sync::Mutex<Option<(i32, i32)>>>,
+        pointer_actions: Arc<std::sync::Mutex<Vec<X11VerifiedPointerAction>>>,
         backend: Perfuncted,
     }
 
@@ -1007,34 +1429,20 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("opendyv-pf-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir(&dir).unwrap();
-            let cursor = r#"{"x":%s,"y":%s,"coordinateSpace":{"kind":"x11-root-pixels","scaleX":1,"scaleY":1},"provider":"x11-root"}"#;
-            let outputs = serde_json::json!([
-                {"available": true, "backend": "x11", "name": "DP-1",
-                 "geometry": {"x": 0, "y": 0, "w": 800, "h": 600}, "resolution_w": 800, "resolution_h": 600,
-                 "scale": 1, "scale_numerator": 1, "scale_denominator": 1},
-                {"available": true, "backend": "x11", "name": "HDMI-1",
-                 "geometry": {"x": 800, "y": 0, "w": 1024, "h": 768}, "resolution_w": 1024, "resolution_h": 768,
-                 "scale": 1, "scale_numerator": 1, "scale_denominator": 1},
-            ]);
-            let script = format!(
-                "#!/bin/sh\nset -eu\ncd \"$(dirname \"$0\")\"\ncase \"$1\" in\n\
-                 version) echo 'pf 2.3.1'; exit 0 ;;\n\
-                 cursor) read -r x y < pos; printf '{cursor}\\n' \"$x\" \"$y\"; exit 0 ;;\n\
-                 output) cat outputs.json; exit 0 ;;\n\
-                 esac\nprintf '%s\\n' \"$*\" >> input\n\
-                 if [ \"$1\" = move ]; then echo \"$3 $5\" > pos; fi\n",
-            );
+            let script = "#!/bin/sh\nset -eu\ncd \"$(dirname \"$0\")\"\ncase \"$1\" in\n\
+                          version) echo 'pf 2.3.1'; exit 0 ;;\n\
+                          esac\nprintf '%s\\n' \"$*\" >> input\n";
             let staged = dir.join("pf.tmp");
             std::fs::write(&staged, script).unwrap();
             std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700)).unwrap();
             let executable = dir.join("pf");
             std::fs::rename(&staged, &executable).unwrap();
-            std::fs::write(dir.join("pos"), "810 10\n").unwrap();
-            std::fs::write(dir.join("outputs.json"), outputs.to_string()).unwrap();
             let layout = Arc::new(std::sync::Mutex::new(dual_head()));
             let live = Arc::clone(&layout);
-            let queued = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
-            let next = Arc::clone(&queued);
+            let cursor = Arc::new(std::sync::Mutex::new(Some((810, 10))));
+            let live_cursor = Arc::clone(&cursor);
+            let pointer_actions = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded_actions = Arc::clone(&pointer_actions);
             let backend = Perfuncted {
                 executable_id: FileIdentity::read(&executable).unwrap(),
                 executable,
@@ -1042,17 +1450,56 @@ mod tests {
                 modern: OnceCell::new(),
                 selected_output: std::sync::OnceLock::new(),
                 script: Mutex::new(None),
-                x11_layout: Arc::new(move |display, _, _| {
+                x11_pointer: Arc::new(move |display, selected, request, _, cancelled| {
                     assert_eq!(display, ":fake");
-                    Ok(next.lock().unwrap().pop_front().unwrap_or_else(|| live.lock().unwrap().clone()))
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(X11DispatchError {
+                            error: input_error("pf command cancelled"),
+                            unreleased_button: None,
+                        });
+                    }
+                    let snap = live.lock().unwrap().clone();
+                    let pointer = if request.needs_pointer() { *live_cursor.lock().unwrap() } else { None };
+                    let verified = validate_x11_pointer_dispatch(&snap, pointer, &selected, request)
+                        .map_err(|error| X11DispatchError { error, unreleased_button: None })?;
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(X11DispatchError {
+                            error: input_error("pf command cancelled"),
+                            unreleased_button: None,
+                        });
+                    }
+                    match verified {
+                        X11VerifiedPointerAction::Move { x, y, .. } => {
+                            *live_cursor.lock().unwrap() = Some((i32::from(x), i32::from(y)));
+                        }
+                        X11VerifiedPointerAction::Click { position: Some((x, y)), .. } => {
+                            *live_cursor.lock().unwrap() = Some((i32::from(x), i32::from(y)));
+                        }
+                        X11VerifiedPointerAction::Drag { to_x, to_y, .. } => {
+                            *live_cursor.lock().unwrap() = Some((i32::from(to_x), i32::from(to_y)));
+                        }
+                        X11VerifiedPointerAction::Click { position: None, .. }
+                        | X11VerifiedPointerAction::Scroll { .. } => {}
+                    }
+                    recorded_actions.lock().unwrap().push(verified);
+                    Ok(())
                 }),
+                x11_release: Arc::new(|_, _| Ok(())),
+                x11_state: Arc::new(std::sync::Mutex::new(X11WorkerState::default())),
+                pending_x11_button: Arc::new(std::sync::Mutex::new(None)),
+                cancel_notify: Notify::new(),
+                before_x11_register: None,
                 uinput: c"/nonexistent/opendyv-test-uinput",
             };
-            Self { dir, layout, queued, backend }
+            Self { dir, layout, cursor, pointer_actions, backend }
         }
 
-        fn input(&self) -> Vec<String> {
+        fn pf_input(&self) -> Vec<String> {
             std::fs::read_to_string(self.dir.join("input")).unwrap_or_default().lines().map(str::to_owned).collect()
+        }
+
+        fn x11_actions(&self) -> Vec<X11VerifiedPointerAction> {
+            self.pointer_actions.lock().unwrap().clone()
         }
 
         async fn run(&self, selected: &DisplayInfo, json: &str) -> Result<Option<String>, PlatformError> {
@@ -1081,18 +1528,28 @@ mod tests {
             pf.run(&selected, json).await.unwrap_or_else(|err| panic!("{json}: {err}"));
         }
         assert_eq!(
-            pf.input(),
+            pf.x11_actions(),
             [
-                "move --x 805 --y 5",
-                "move --x 810 --y 10",
-                "click --button 3 --repeat 1 --x 810 --y 20",
-                "drag --x1 810 --y1 10 --x2 820 --y2 30",
+                X11VerifiedPointerAction::Move { x: 805, y: 5, verify_destination: false },
+                X11VerifiedPointerAction::Move { x: 810, y: 10, verify_destination: true },
+                X11VerifiedPointerAction::Click {
+                    position: Some((810, 20)),
+                    bounds: (800, 0, 1823, 767),
+                    button: 3,
+                    repeat: 1,
+                },
+                X11VerifiedPointerAction::Drag { from_x: 810, from_y: 10, to_x: 820, to_y: 30, button: 1 },
             ]
         );
+        assert!(pf.pf_input().is_empty(), "X11 pointer gestures must not shell out to pf: {:?}", pf.pf_input());
         for json in [r#"{"type":"click"}"#, r#"{"type":"scroll","dy":1}"#] {
             assert!(pf.run(&selected, json).await.is_err(), "{json} used an unscoped pointer");
         }
-        assert_eq!(pf.input().len(), 4);
+        assert_eq!(pf.x11_actions().len(), 4);
+        // Keyboard paths remain routed through pf.
+        pf.run(&selected, r#"{"type":"text","text":"Hi"}"#).await.unwrap();
+        pf.run(&selected, r#"{"type":"hotkey","name":"ctrl+a"}"#).await.unwrap();
+        assert_eq!(pf.pf_input(), ["type --stdin", "key -- {ctrl+a}"]);
     }
 
     #[tokio::test]
@@ -1103,6 +1560,7 @@ mod tests {
         unverifiable.layout.geometry_authoritative = false;
         let fixed_monitor_moved_crtc = X11InputSnapshot { crtc: Some((1920, 0, 1024, 768)), ..dual_head() };
         let inactive_crtc = X11InputSnapshot { crtc: None, ..dual_head() };
+        let clipped_root = X11InputSnapshot { root_size: Some((1200, 768)), ..dual_head() };
         let two = |second| snapshot(layout(vec![monitor(10, "DP-1", 0, 800, 600), second]));
         let changes = [
             ("moved", two(monitor(11, "HDMI-1", 1920, 1024, 768)), "moved"),
@@ -1114,6 +1572,7 @@ mod tests {
             ("unverifiable", unverifiable, "not authoritative"),
             ("fixed monitor, moved CRTC", fixed_monitor_moved_crtc, "active CRTC"),
             ("inactive CRTC", inactive_crtc, "active CRTC"),
+            ("clipped root", clipped_root, "outside the X11 root window"),
         ];
         for (change, live, reason) in changes {
             *pf.layout.lock().unwrap() = live;
@@ -1124,7 +1583,8 @@ mod tests {
                 assert!(err.to_string().contains(reason), "{change} {json}: {err}");
             }
         }
-        assert!(pf.input().is_empty(), "{:?}", pf.input());
+        assert!(pf.x11_actions().is_empty(), "{:?}", pf.x11_actions());
+        assert!(pf.pf_input().is_empty(), "{:?}", pf.pf_input());
     }
 
     #[tokio::test]
@@ -1133,9 +1593,17 @@ mod tests {
         pf.backend.modern.set(true).unwrap();
         let (release, stalled) = std::sync::mpsc::channel::<()>();
         let stalled = std::sync::Mutex::new(stalled);
-        pf.backend.x11_layout = Arc::new(move |_, _, _| {
+        let saw_cancelled = Arc::new(AtomicBool::new(false));
+        let saw_cancelled_worker = Arc::clone(&saw_cancelled);
+        let recorded = Arc::clone(&pf.pointer_actions);
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, cancelled| {
             let _ = stalled.lock().unwrap().recv_timeout(X11_LAYOUT_TIMEOUT * 5);
-            Ok(dual_head())
+            if cancelled.load(Ordering::Acquire) {
+                saw_cancelled_worker.store(true, Ordering::SeqCst);
+                return Err(X11DispatchError { error: input_error("pf command cancelled"), unreleased_button: None });
+            }
+            recorded.lock().unwrap().push(X11VerifiedPointerAction::Move { x: 0, y: 0, verify_destination: false });
+            Ok(())
         });
         let selected = monitor(11, "HDMI-1", 800, 1024, 768);
         let started = Instant::now();
@@ -1146,41 +1614,402 @@ mod tests {
         };
         assert!(err.to_string().contains("X11 output check timed out"), "{err}");
         assert!(started.elapsed() < X11_LAYOUT_TIMEOUT * 2, "{:?}", started.elapsed());
-        assert!(pf.input().is_empty(), "{:?}", pf.input());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(saw_cancelled.load(Ordering::Acquire), "timed-out worker must observe cancellation");
+        assert!(pf.x11_actions().is_empty(), "{:?}", pf.x11_actions());
     }
 
     #[tokio::test]
-    async fn x11_current_pointer_rejects_an_output_added_after_the_pf_probe() {
-        let pf = FakePf::new("added");
+    async fn x11_dispatch_cancellation_prevents_pointer_injection() {
+        let mut pf = FakePf::new("cancel");
+        pf.backend.modern.set(true).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let recorded = Arc::clone(&pf.pointer_actions);
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, cancelled| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv_timeout(X11_LAYOUT_TIMEOUT);
+            if cancelled.load(Ordering::Acquire) {
+                return Err(X11DispatchError { error: input_error("pf command cancelled"), unreleased_button: None });
+            }
+            recorded.lock().unwrap().push(X11VerifiedPointerAction::Move { x: 0, y: 0, verify_destination: false });
+            Ok(())
+        });
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let cmd: CommandBody = serde_json::from_str(POINTER_GESTURES[2]).unwrap();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let exec = pf.backend.execute(&selected, &cmd, Some(&cancel_rx));
+        let canceller = async {
+            tokio::task::spawn_blocking(move || {
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            })
+            .await
+            .unwrap();
+            let _ = cancel_tx.send(true);
+        };
+        let (result, ()) = tokio::join!(exec, canceller);
+        drop(release_tx);
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(pf.x11_actions().is_empty(), "{:?}", pf.x11_actions());
+    }
+
+    #[tokio::test]
+    async fn x11_current_pointer_enforces_single_origin_output_and_atomic_two_axis_scroll() {
+        let pf = FakePf::new("single");
         let selected = monitor(10, "DP-1", 0, 800, 600);
-        let probe = serde_json::json!([{"available": true, "backend": "x11", "name": "DP-1",
-            "geometry": {"x": 0, "y": 0, "w": 800, "h": 600}, "resolution_w": 800, "resolution_h": 600,
-            "scale": 1, "scale_numerator": 1, "scale_denominator": 1}]);
-        std::fs::write(pf.dir.join("outputs.json"), probe.to_string()).unwrap();
-        std::fs::write(pf.dir.join("pos"), "10 10\n").unwrap();
+        *pf.cursor.lock().unwrap() = Some((10, 10));
         let crtc = Some((0, 0, 800, 600));
         let single = X11InputSnapshot { crtc, ..snapshot(layout(vec![selected.clone()])) };
         *pf.layout.lock().unwrap() = single.clone();
+
         let scroll = r#"{"type":"scroll","dy":1}"#;
         pf.run(&selected, scroll).await.unwrap();
-        assert_eq!(pf.input(), ["scroll down --clicks 1"]);
+        pf.run(&selected, r#"{"type":"scroll","dx":-2,"dy":1}"#).await.unwrap();
+        pf.run(&selected, r#"{"type":"click","button":"middle","action":"double"}"#).await.unwrap();
+        assert_eq!(
+            pf.x11_actions(),
+            [
+                X11VerifiedPointerAction::Scroll { bounds: (0, 0, 799, 599), dy: 1, dx: 0 },
+                X11VerifiedPointerAction::Scroll { bounds: (0, 0, 799, 599), dy: 1, dx: -2 },
+                X11VerifiedPointerAction::Click { position: None, bounds: (0, 0, 799, 599), button: 2, repeat: 2 },
+            ]
+        );
+
+        // Pointer outside the selected single display is rejected with zero input.
+        *pf.cursor.lock().unwrap() = Some((900, 10));
+        for json in [scroll, r#"{"type":"click"}"#] {
+            let Err(err) = pf.run(&selected, json).await else {
+                panic!("{json} ran while pointer was outside selected display");
+            };
+            assert!(err.to_string().contains("outside the selected display"), "{json}: {err}");
+        }
+        *pf.cursor.lock().unwrap() = Some((10, 10));
+
+        // A lone output not anchored at the origin is rejected for unscoped pointer input.
+        let shifted = monitor(10, "DP-1", 100, 800, 600);
+        *pf.layout.lock().unwrap() =
+            X11InputSnapshot { crtc: Some((100, 0, 800, 600)), ..snapshot(layout(vec![shifted.clone()])) };
+        *pf.cursor.lock().unwrap() = Some((150, 10));
+        for json in [scroll, r#"{"type":"click"}"#] {
+            let Err(err) = pf.run(&shifted, json).await else {
+                panic!("{json} ran on a non-origin output");
+            };
+            assert!(err.to_string().contains("at the origin"), "{json}: {err}");
+        }
+        *pf.cursor.lock().unwrap() = Some((10, 10));
+
+        // A second output or mirrored active output is rejected with zero input.
         let mirrored = X11InputSnapshot { active_outputs: vec![10, 12], ..single.clone() };
         for live in [X11InputSnapshot { crtc, ..dual_head() }, mirrored] {
             *pf.layout.lock().unwrap() = live;
-            for json in [scroll, r#"{"type":"click"}"#] {
+            for json in [scroll, r#"{"type":"click"}"#, r#"{"type":"scroll","dx":1,"dy":1}"#] {
                 let Err(err) = pf.run(&selected, json).await else {
                     panic!("{json} ran with a second output present");
                 };
                 assert!(err.to_string().contains("exactly one output"), "{json}: {err}");
             }
         }
-        assert_eq!(pf.input().len(), 1);
-        pf.queued.lock().unwrap().extend([single.clone(), X11InputSnapshot { crtc, ..dual_head() }]);
-        let Err(err) = pf.run(&selected, r#"{"type":"scroll","dx":1,"dy":1}"#).await else {
-            panic!("two-axis scroll ran its second axis after a second output appeared");
+        assert_eq!(pf.x11_actions().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn x11_unreleased_button_is_tracked_surfaced_and_retried_before_next_input() {
+        let mut pf = FakePf::new("unreleased");
+        pf.backend.modern.set(true).unwrap();
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch_calls_worker = Arc::clone(&dispatch_calls);
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, _| {
+            let n = dispatch_calls_worker.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return Err(X11DispatchError {
+                    error: input_error("X11 XTest sync failed; failed to confirm release of X11 button 1"),
+                    unreleased_button: Some(1),
+                });
+            }
+            Ok(())
+        });
+
+        let release_attempts = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let release_should_fail = Arc::new(AtomicBool::new(true));
+        let attempts_cb = Arc::clone(&release_attempts);
+        let fail_cb = Arc::clone(&release_should_fail);
+        pf.backend.x11_release = Arc::new(move |_, button| {
+            attempts_cb.lock().unwrap().push(button);
+            if fail_cb.load(Ordering::Acquire) {
+                return Err(input_error("fallback X11 connection refused"));
+            }
+            Ok(())
+        });
+
+        // Initial click fails with an unconfirmed button release.
+        let err = pf.run(&selected, POINTER_GESTURES[2]).await.unwrap_err();
+        assert!(err.to_string().contains("failed to confirm release of X11 button 1"), "{err}");
+
+        // While release still fails, cancel() surfaces the error and the next pointer command fails closed.
+        let err = pf.backend.cancel().await.unwrap_err();
+        assert!(err.to_string().contains("mouse button 1"), "{err}");
+        let err = pf.run(&selected, POINTER_GESTURES[0]).await.unwrap_err();
+        assert!(err.to_string().contains("mouse button 1"), "{err}");
+        assert_eq!(dispatch_calls.load(Ordering::SeqCst), 1, "must not start a new pointer command while button held");
+
+        // Once the server recovers, cancel() confirms release and subsequent commands succeed.
+        release_should_fail.store(false, Ordering::Release);
+        pf.backend.cancel().await.unwrap();
+        assert_eq!(*release_attempts.lock().unwrap(), [1, 1, 1]);
+        pf.run(&selected, POINTER_GESTURES[0]).await.unwrap();
+        assert_eq!(dispatch_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn x11_cancel_waits_for_slow_dropped_worker_to_settle_before_returning() {
+        let mut pf = FakePf::new("settle");
+        pf.backend.modern.set(true).unwrap();
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let worker_done_cb = Arc::clone(&worker_done);
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, cancelled| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            while !cancelled.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Simulate a slow cleanup outliving the runner's 250ms drop window.
+            std::thread::sleep(Duration::from_millis(120));
+            worker_done_cb.store(true, Ordering::Release);
+            Err(X11DispatchError { error: input_error("pf command cancelled"), unreleased_button: None })
+        });
+
+        let cmd: CommandBody = serde_json::from_str(POINTER_GESTURES[2]).unwrap();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        {
+            let exec = pf.backend.execute(&selected, &cmd, Some(&cancel_rx));
+            tokio::pin!(exec);
+            // Simulate runner dropping the command future after a short settle budget.
+            tokio::select! {
+                _ = &mut exec => panic!("expected slow worker to stay running past short drop window"),
+                _ = async {
+                    entered_rx.await.unwrap();
+                    let _ = cancel_tx.send(true);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } => {}
+            }
+        }
+        assert!(!worker_done.load(Ordering::Acquire), "worker should still be settling when future is dropped");
+
+        // Perfuncted::cancel() must block until the old worker completely exits.
+        pf.backend.cancel().await.unwrap();
+        assert!(worker_done.load(Ordering::Acquire), "cancel() returned before old X11 worker settled");
+    }
+
+    #[tokio::test]
+    async fn x11_dropped_release_retry_stays_tracked_and_prevents_overlapping_release() {
+        let mut pf = FakePf::new("retry-track");
+        pf.backend.modern.set(true).unwrap();
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        *pf.backend.pending_x11_button.lock().unwrap() = Some(1);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let unblock_rx = std::sync::Mutex::new(unblock_rx);
+        let release_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release_done = Arc::new(AtomicBool::new(false));
+        let release_calls_cb = Arc::clone(&release_calls);
+        let release_done_cb = Arc::clone(&release_done);
+        pf.backend.x11_release = Arc::new(move |_, button| {
+            assert_eq!(button, 1);
+            release_calls_cb.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = unblock_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+            release_done_cb.store(true, Ordering::Release);
+            Ok(())
+        });
+
+        // Start a command that attempts to retry the pending button release, then cancel it
+        // while the blocking release attempt is still in flight so `execute` returns promptly
+        // while `x11_inflight` retains ownership of the running release retry.
+        let cmd: CommandBody = serde_json::from_str(POINTER_GESTURES[0]).unwrap();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let exec = pf.backend.execute(&selected, &cmd, Some(&cancel_rx));
+        let canceller = async {
+            entered_rx.await.unwrap();
+            let _ = cancel_tx.send(true);
         };
-        assert!(err.to_string().contains("exactly one output"), "{err}");
-        assert_eq!(pf.input(), ["scroll down --clicks 1", "scroll down --clicks 1"]);
+        let (exec_res, ()) = tokio::join!(exec, canceller);
+        assert!(exec_res.unwrap_err().to_string().contains("cancelled"));
+        assert!(!release_done.load(Ordering::Acquire), "first release retry should still be running");
+        assert_eq!(release_calls.load(Ordering::SeqCst), 1);
+
+        // cancel() must wait for that exact first release retry instead of spawning a second one.
+        let cancel_fut = pf.backend.cancel();
+        let release_done_check = Arc::clone(&release_done);
+        let release_calls_check = Arc::clone(&release_calls);
+        let unblocker = async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(!release_done_check.load(Ordering::Acquire));
+            assert_eq!(release_calls_check.load(Ordering::SeqCst), 1, "must not overlap a second release retry");
+            let _ = unblock_tx.send(());
+        };
+        let (cancel_res, ()) = tokio::join!(cancel_fut, unblocker);
+        cancel_res.unwrap();
+        assert!(release_done.load(Ordering::Acquire), "cancel() returned before tracked release retry finished");
+        assert_eq!(release_calls.load(Ordering::SeqCst), 1, "first retry cleared pending button; no duplicate retry");
+        assert!(pf.backend.pending_x11_button.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn x11_concurrent_cancel_without_watch_receiver_aborts_dispatch_after_retry() {
+        let mut pf = FakePf::new("cancel-no-watch");
+        pf.backend.modern.set(true).unwrap();
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        *pf.backend.pending_x11_button.lock().unwrap() = Some(1);
+
+        let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch_calls_cb = Arc::clone(&dispatch_calls);
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, _| {
+            dispatch_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let unblock_rx = std::sync::Mutex::new(unblock_rx);
+        let release_done = Arc::new(AtomicBool::new(false));
+        let release_done_cb = Arc::clone(&release_done);
+        pf.backend.x11_release = Arc::new(move |_, button| {
+            assert_eq!(button, 1);
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = unblock_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+            release_done_cb.store(true, Ordering::Release);
+            Ok(())
+        });
+
+        // Public `execute` without a watch receiver blocks on the pending-button release retry;
+        // concurrent `cancel()` (`release_all()`) must abort the command while letting the retry
+        // complete, and the command must never launch a fresh pointer dispatch.
+        let cmd: CommandBody = serde_json::from_str(POINTER_GESTURES[0]).unwrap();
+        let exec = pf.backend.execute(&selected, &cmd, None);
+        let cancel_and_unblock = async {
+            entered_rx.await.unwrap();
+            let cancel_fut = pf.backend.cancel();
+            let unblocker = async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = unblock_tx.send(());
+            };
+            let (cancel_res, ()) = tokio::join!(cancel_fut, unblocker);
+            cancel_res
+        };
+        let (exec_res, cancel_res) = tokio::join!(exec, cancel_and_unblock);
+        assert!(exec_res.unwrap_err().to_string().contains("cancelled"));
+        cancel_res.unwrap();
+        assert!(release_done.load(Ordering::Acquire));
+        assert_eq!(
+            dispatch_calls.load(Ordering::SeqCst),
+            0,
+            "cancelled command must not start a fresh pointer dispatch after retry completes"
+        );
+        assert!(pf.backend.pending_x11_button.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn x11_cancel_before_worker_registration_prevents_dispatch() {
+        let mut pf = FakePf::new("cancel-before-reg");
+        pf.backend.modern.set(true).unwrap();
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch_calls_cb = Arc::clone(&dispatch_calls);
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, _| {
+            dispatch_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        let paused = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        pf.backend.before_x11_register = Some((Arc::clone(&paused), Arc::clone(&resume)));
+
+        // Pause dispatch immediately before acquiring `x11_state` to register the worker,
+        // run `cancel()` concurrently so it advances `cancel_epoch` under `x11_state`,
+        // then resume dispatch and verify the worker is never started.
+        let pf = Arc::new(pf);
+        let pf_exec = Arc::clone(&pf);
+        let selected_exec = selected.clone();
+        let cmd: CommandBody = serde_json::from_str(POINTER_GESTURES[0]).unwrap();
+        let wait_paused = paused.notified();
+        tokio::pin!(wait_paused);
+        wait_paused.as_mut().enable();
+        let exec_handle = tokio::spawn(async move { pf_exec.backend.execute(&selected_exec, &cmd, None).await });
+
+        wait_paused.await;
+        let pf_cancel = Arc::clone(&pf);
+        let cancel_handle = tokio::spawn(async move { pf_cancel.backend.cancel().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        resume.notify_one();
+
+        let exec_res = exec_handle.await.unwrap();
+        let cancel_res = cancel_handle.await.unwrap();
+        assert!(exec_res.unwrap_err().to_string().contains("cancelled"));
+        cancel_res.unwrap();
+        assert_eq!(dispatch_calls.load(Ordering::SeqCst), 0, "worker must never start after cancel_epoch advanced");
+    }
+
+    #[tokio::test]
+    async fn x11_cancel_interrupts_stalled_pf_version_probe_without_watch_receiver() {
+        let pf = FakePf::new("stalled-version");
+        let marker = pf.dir.join("version-started");
+        let slow_pf = format!(
+            "#!/bin/sh\nset -eu\nif [ \"$1\" = version ]; then touch '{}'; exec sleep 30; fi\nexit 0\n",
+            marker.display()
+        );
+        let staged = pf.dir.join("pf.slow");
+        std::fs::write(&staged, slow_pf).unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::rename(&staged, &pf.backend.executable).unwrap();
+        let mut pf = pf;
+        pf.backend.executable_id = FileIdentity::read(&pf.backend.executable).unwrap();
+
+        let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch_calls_cb = Arc::clone(&dispatch_calls);
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, _| {
+            dispatch_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let cmd: CommandBody = serde_json::from_str(POINTER_GESTURES[0]).unwrap();
+        let started = Instant::now();
+        let exec = pf.backend.execute(&selected, &cmd, None);
+        tokio::pin!(exec);
+        let marker_deadline = Instant::now() + Duration::from_secs(2);
+        let marker_wait = async {
+            while !marker.exists() {
+                assert!(Instant::now() < marker_deadline, "stalled pf version probe never started");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            res = &mut exec => panic!("expected pf version probe to stay stalled until cancelled, got {res:?}"),
+            () = marker_wait => {}
+        }
+        let (exec_res, cancel_res) = tokio::join!(exec, pf.backend.cancel());
+        assert!(exec_res.unwrap_err().to_string().contains("cancelled"));
+        cancel_res.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3), "cancel took too long: {:?}", started.elapsed());
+        assert_eq!(dispatch_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
