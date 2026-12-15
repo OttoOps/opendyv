@@ -662,6 +662,7 @@ pub(super) struct SharedPipeWireState {
     pub(super) ever_streamed: bool,
     pub(super) latest_frame: Option<Arc<DecodedRgbaFrame>>,
     pub(super) frame_seq: u64,
+    generation: u64,
     pub(super) portal_close_verified: bool,
     pub(super) producer_node_id: u32,
     pub(super) producer_serial: Option<String>,
@@ -676,11 +677,17 @@ impl SharedPipeWireState {
             ever_streamed: false,
             latest_frame: None,
             frame_seq: 0,
+            generation: 0,
             portal_close_verified: false,
             producer_node_id: 0,
             producer_serial: None,
             consumer_node_id: None,
         }
+    }
+
+    fn invalidate_frames(&mut self) {
+        self.latest_frame = None;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Applies a PipeWire stream state transition. Returns `true` when the PipeWire mainloop
@@ -691,11 +698,13 @@ impl SharedPipeWireState {
         }
         match next {
             StreamStateEvent::Connecting => {
+                self.invalidate_frames();
                 self.ever_connected = true;
                 self.phase = PipeWireStreamPhase::Connecting;
                 false
             }
             StreamStateEvent::Paused => {
+                self.invalidate_frames();
                 self.ever_connected = true;
                 self.phase = PipeWireStreamPhase::Paused;
                 false
@@ -725,12 +734,9 @@ impl SharedPipeWireState {
     }
 
     pub(super) fn on_frame(&mut self, frame: DecodedRgbaFrame) {
-        if matches!(self.phase, PipeWireStreamPhase::Stopped | PipeWireStreamPhase::Failed(_)) {
+        if self.phase != PipeWireStreamPhase::Streaming {
             return;
         }
-        self.ever_connected = true;
-        self.ever_streamed = true;
-        self.phase = PipeWireStreamPhase::Streaming;
         self.latest_frame = Some(Arc::new(frame));
         self.frame_seq = self.frame_seq.saturating_add(1);
     }
@@ -1514,6 +1520,43 @@ struct StreamFormatState {
     height: u32,
 }
 
+impl StreamFormatState {
+    fn set_format(
+        &mut self,
+        shared: &(Mutex<SharedPipeWireState>, Condvar),
+        param: Option<&Pod>,
+    ) -> Result<(), String> {
+        *self = Self::default();
+        if let Ok(mut guard) = shared.0.lock() {
+            guard.invalidate_frames();
+        }
+        shared.1.notify_all();
+
+        let Some(pod) = param else {
+            return Ok(());
+        };
+        if !matches!(parse_format(pod), Ok((MediaType::Video, MediaSubtype::Raw))) {
+            return Ok(());
+        }
+        let mut info = VideoInfoRaw::new();
+        if let Err(err) = info.parse(pod) {
+            tracing::warn!("Failed to parse PipeWire VideoInfoRaw format: {err}");
+            return Ok(());
+        }
+        let pix_fmt = SpaPixelFormat::from_spa(info.format())
+            .ok_or_else(|| format!("unsupported PipeWire video pixel format: {:?}", info.format()))?;
+        let rect = info.size();
+        if rect.width == 0 || rect.height == 0 {
+            tracing::warn!("Ignoring PipeWire VideoInfoRaw with zero size ({}x{})", rect.width, rect.height);
+            return Ok(());
+        }
+        self.format = Some(pix_fmt);
+        self.width = rect.width;
+        self.height = rect.height;
+        Ok(())
+    }
+}
+
 enum PwCommand {
     Quit,
     /// Synchronously drains queued D-Bus portal signals (`Session::Closed`, `NameOwnerChanged`,
@@ -1876,41 +1919,19 @@ fn run_pipewire_worker(
                 if id != ParamType::Format.as_raw() {
                     return;
                 }
-                let Some(pod) = param else {
-                    data.format = None;
-                    data.width = 0;
-                    data.height = 0;
-                    return;
-                };
-                let Ok((media_type, media_subtype)) = parse_format(pod) else {
-                    return;
-                };
-                if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
-                    return;
-                }
-                let mut info = VideoInfoRaw::new();
-                if let Err(err) = info.parse(pod) {
-                    tracing::warn!("Failed to parse PipeWire VideoInfoRaw format: {err}");
-                    return;
-                }
-                let Some(pix_fmt) = SpaPixelFormat::from_spa(info.format()) else {
+                if let Err(reason) = data.set_format(&shared_param, param) {
                     let (lock, cvar) = &*shared_param;
                     if let Ok(mut guard) = lock.lock() {
-                        guard.on_fatal_error(format!("unsupported PipeWire video pixel format: {:?}", info.format()));
+                        guard.on_fatal_error(reason);
                     }
                     cvar.notify_all();
                     should_quit_param.set(true);
                     mainloop_param.quit();
                     return;
-                };
-                let rect = info.size();
-                if rect.width == 0 || rect.height == 0 {
-                    tracing::warn!("Ignoring PipeWire VideoInfoRaw with zero size ({}x{})", rect.width, rect.height);
+                }
+                if data.format.is_none() {
                     return;
                 }
-                data.format = Some(pix_fmt);
-                data.width = rect.width;
-                data.height = rect.height;
 
                 if let (Ok(buf_bytes), Ok(crop_bytes)) = (build_buffers_param_pod(), build_meta_crop_param_pod())
                     && let (Some(buf_pod), Some(crop_pod)) =
@@ -2112,7 +2133,7 @@ struct WaylandPipeWireBackend {
 }
 
 impl WaylandPipeWireBackend {
-    fn check_shared_liveness(&self) -> Result<(), PlatformError> {
+    fn check_shared_liveness(&self) -> Result<u64, PlatformError> {
         let guard =
             self.shared.0.lock().map_err(|_| PlatformError::Capture("PipeWire frame state lock poisoned".into()))?;
         match &guard.phase {
@@ -2121,16 +2142,12 @@ impl WaylandPipeWireBackend {
             }
             PipeWireStreamPhase::Failed(msg) => Err(PlatformError::Capture(msg.clone())),
             PipeWireStreamPhase::Streaming | PipeWireStreamPhase::Connecting | PipeWireStreamPhase::Paused => {
-                if guard.latest_frame.is_none() {
-                    Err(PlatformError::Capture("Wayland PipeWire capture frame was cleared before delivery".into()))
-                } else {
-                    Ok(())
-                }
+                Ok(guard.generation)
             }
         }
     }
 
-    fn check_not_terminated(&self) -> Result<(), PlatformError> {
+    fn check_not_terminated(&self) -> Result<u64, PlatformError> {
         self.check_shared_liveness()?;
         if let Some(tx) = self.cmd_tx.as_ref() {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -2168,8 +2185,28 @@ impl WaylandPipeWireBackend {
         &self,
         timeout: Duration,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Arc<DecodedRgbaFrame>, PlatformError> {
+        mut verify_topology: impl FnMut() -> Result<(), PlatformError>,
+    ) -> Result<(u64, Arc<DecodedRgbaFrame>), PlatformError> {
         let deadline = Instant::now() + timeout;
+        loop {
+            let (generation, frame) = self.wait_for_buffer(deadline, cancel)?;
+            verify_topology()?;
+            if self.check_not_terminated()? == generation {
+                return Ok((generation, frame));
+            }
+            if Instant::now() >= deadline {
+                return Err(PlatformError::Capture(
+                    "timed out waiting for a stable Wayland PipeWire video frame".into(),
+                ));
+            }
+        }
+    }
+
+    fn wait_for_buffer(
+        &self,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(u64, Arc<DecodedRgbaFrame>), PlatformError> {
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().map_err(|_| PlatformError::Capture("PipeWire frame state lock poisoned".into()))?;
 
@@ -2186,7 +2223,7 @@ impl WaylandPipeWireBackend {
                 }
                 PipeWireStreamPhase::Streaming => {
                     if let Some(frame) = guard.latest_frame.as_ref() {
-                        return Ok(Arc::clone(frame));
+                        return Ok((guard.generation, Arc::clone(frame)));
                     }
                 }
                 PipeWireStreamPhase::Connecting | PipeWireStreamPhase::Paused => {}
@@ -2237,14 +2274,15 @@ impl CaptureBackend for WaylandPipeWireBackend {
     }
 
     fn capture_rgba(&mut self, cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError> {
-        let frame = self.wait_for_frame(PIPEWIRE_FRAME_WAIT_TIMEOUT, cancel)?;
-        // Verify live Wayland output topology on every capture so an output move, resize, or
-        // HiDPI change mid-session fails cleanly instead of misaligning input coordinates.
-        self.verify_live_topology()?;
-        // Recheck terminal state after the Wayland round trips so a `Session::Closed`, portal
-        // exit, stream error, or stop observed during topology discovery cannot deliver a frame.
-        self.check_not_terminated()?;
-        Ok(CapturedFrame { width: frame.width, height: frame.height, rgba: frame.rgba.clone(), updated_display: None })
+        let (generation, frame) =
+            self.wait_for_frame(PIPEWIRE_FRAME_WAIT_TIMEOUT, cancel, || self.verify_live_topology())?;
+        Ok(CapturedFrame {
+            width: frame.width,
+            height: frame.height,
+            rgba: frame.rgba.clone(),
+            updated_display: None,
+            generation,
+        })
     }
 
     fn stop(&mut self) {
@@ -2338,20 +2376,14 @@ pub(super) fn open_wayland_backend(
     // Wait for the PipeWire stream to negotiate format and deliver its first frame so
     // `H264ScreenCapturer::dimensions()` matches the live stream immediately and startup failures
     // surface cleanly from `open_*()`.
-    let first_frame = match backend.wait_for_frame(PIPEWIRE_READY_TIMEOUT, cancel) {
-        Ok(frame) => frame,
-        Err(err) => {
-            backend.stop();
-            return Err(err);
-        }
-    };
-
-    // Re-verify live Wayland output topology and portal/stream liveness after the first frame
-    // arrives to close the window between `Start` and stream activation.
-    if let Err(err) = backend.verify_live_topology().and_then(|()| backend.check_not_terminated()) {
-        backend.stop();
-        return Err(err);
-    }
+    let (_, first_frame) =
+        match backend.wait_for_frame(PIPEWIRE_READY_TIMEOUT, cancel, || backend.verify_live_topology()) {
+            Ok(frame) => frame,
+            Err(err) => {
+                backend.stop();
+                return Err(err);
+            }
+        };
 
     let initial_source_size = (
         u32::try_from(first_frame.width).unwrap_or(fallback_source_size.0),
@@ -2840,7 +2872,7 @@ mod tests {
         assert!(!state.on_stream_state(StreamStateEvent::Paused, None));
         assert_eq!(state.phase, PipeWireStreamPhase::Paused);
 
-        // Delivering a frame moves to Streaming and overwrites latest_frame in O(1) bounded slot.
+        assert!(!state.on_stream_state(StreamStateEvent::Streaming, None));
         state.on_frame(DecodedRgbaFrame { width: 2, height: 1, rgba: vec![1; 8] });
         assert_eq!(state.phase, PipeWireStreamPhase::Streaming);
         assert_eq!(state.frame_seq, 1);
@@ -2851,8 +2883,10 @@ mod tests {
         // Transient pause during renegotiation does not quit; resume restores Streaming.
         assert!(!state.on_stream_state(StreamStateEvent::Paused, None));
         assert_eq!(state.phase, PipeWireStreamPhase::Paused);
+        assert!(state.latest_frame.is_none());
         assert!(!state.on_stream_state(StreamStateEvent::Streaming, None));
         assert_eq!(state.phase, PipeWireStreamPhase::Streaming);
+        assert!(state.latest_frame.is_none());
 
         // Unconnected after streaming is terminal and clears cached frame.
         assert!(state.on_stream_state(StreamStateEvent::Unconnected, None));
@@ -2861,6 +2895,7 @@ mod tests {
 
         // Portal closed / fatal error is terminal and clears cached frame.
         let mut state2 = SharedPipeWireState::new();
+        state2.on_stream_state(StreamStateEvent::Streaming, None);
         state2.on_frame(DecodedRgbaFrame { width: 1, height: 1, rgba: vec![9; 4] });
         assert!(state2.on_fatal_error("portal closed".into()));
         assert!(matches!(state2.phase, PipeWireStreamPhase::Failed(_)));
@@ -2868,6 +2903,7 @@ mod tests {
 
         // Stop is terminal and rejects later frames.
         let mut state3 = SharedPipeWireState::new();
+        state3.on_stream_state(StreamStateEvent::Streaming, None);
         state3.on_frame(DecodedRgbaFrame { width: 1, height: 1, rgba: vec![9; 4] });
         state3.on_stop();
         assert_eq!(state3.phase, PipeWireStreamPhase::Stopped);
@@ -2909,10 +2945,126 @@ mod tests {
         assert!(validate_pipewire_producer_node(10, Some("Video/Source"), None, None, Some("99"), Some("88")).is_err());
     }
 
+    fn test_backend() -> WaylandPipeWireBackend {
+        WaylandPipeWireBackend {
+            shared: Arc::new((Mutex::new(SharedPipeWireState::new()), Condvar::new())),
+            cmd_tx: None,
+            worker: None,
+            target: CaptureTarget::Primary,
+            stream_info: PortalStreamInfo {
+                node_id: 10,
+                pipewire_serial: Some("99".into()),
+                position: Some((0, 0)),
+                size: Some((1920, 1080)),
+                source_type: Some(SOURCE_TYPE_MONITOR),
+                mapping_id: Some("DP-1".into()),
+            },
+            bound_display: multi_monitor_discovery().displays[0].clone(),
+        }
+    }
+
+    fn solid_frame(value: u8) -> DecodedRgbaFrame {
+        DecodedRgbaFrame { width: 32, height: 32, rgba: vec![value; 32 * 32 * 4] }
+    }
+
+    #[test]
+    fn resume_waits_for_a_new_buffer_but_static_streams_reuse_the_last_one() {
+        let backend = test_backend();
+        let read = || backend.wait_for_frame(Duration::from_millis(10), None, || Ok(()));
+        let (lock, _) = &*backend.shared;
+        {
+            let mut state = lock.lock().unwrap();
+            state.on_stream_state(StreamStateEvent::Streaming, None);
+            state.on_frame(solid_frame(1));
+        }
+        let (first, frame) = read().unwrap();
+        let (same, cached) = read().unwrap();
+        assert_eq!(first, same);
+        assert!(Arc::ptr_eq(&frame, &cached));
+        {
+            let mut state = lock.lock().unwrap();
+            state.on_stream_state(StreamStateEvent::Paused, None);
+            state.on_frame(solid_frame(2));
+            assert_eq!(state.phase, PipeWireStreamPhase::Paused);
+            state.on_stream_state(StreamStateEvent::Streaming, None);
+        }
+        assert!(read().unwrap_err().to_string().contains("timed out"));
+        assert_eq!(backend.source_frames_received(), Some(1));
+        lock.lock().unwrap().on_frame(solid_frame(3));
+        let (resumed, fresh) = read().unwrap();
+        assert_ne!(first, resumed);
+        assert_eq!(*fresh, solid_frame(3));
+        assert_eq!(backend.source_frames_received(), Some(2));
+    }
+
+    #[test]
+    fn pause_during_topology_check_retries_even_if_a_new_frame_is_already_cached() {
+        let backend = test_backend();
+        let (lock, _) = &*backend.shared;
+        {
+            let mut state = lock.lock().unwrap();
+            state.on_stream_state(StreamStateEvent::Streaming, None);
+            state.on_frame(solid_frame(1));
+        }
+        let mut checks = 0;
+        let (_, frame) = backend
+            .wait_for_frame(Duration::from_secs(1), None, || {
+                checks += 1;
+                if checks == 1 {
+                    let mut state = lock.lock().unwrap();
+                    state.on_stream_state(StreamStateEvent::Paused, None);
+                    state.on_stream_state(StreamStateEvent::Streaming, None);
+                    state.on_frame(solid_frame(2));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(checks, 2);
+        assert_eq!(*frame, solid_frame(2));
+    }
+
+    #[test]
+    fn same_size_format_change_and_format_loss_discard_cached_frames() {
+        let backend = test_backend();
+        let shared = &backend.shared;
+        let mut data = StreamFormatState { format: Some(SpaPixelFormat::Bgrx), width: 32, height: 32 };
+        let read = || backend.wait_for_frame(Duration::ZERO, None, || Ok(()));
+        shared.0.lock().unwrap().on_stream_state(StreamStateEvent::Streaming, None);
+        shared.0.lock().unwrap().on_frame(solid_frame(1));
+        let (before, _) = read().unwrap();
+
+        let bytes = serialize_pod_object(&Object {
+            type_: SpaTypes::ObjectParamFormat.as_raw(),
+            id: ParamType::Format.as_raw(),
+            properties: vec![
+                Property::new(FormatProperties::MediaType.as_raw(), Value::Id(Id(MediaType::Video.as_raw()))),
+                Property::new(FormatProperties::MediaSubtype.as_raw(), Value::Id(Id(MediaSubtype::Raw.as_raw()))),
+                Property::new(FormatProperties::VideoFormat.as_raw(), Value::Id(Id(VideoFormat::RGBA.as_raw()))),
+                Property::new(
+                    FormatProperties::VideoSize.as_raw(),
+                    Value::Rectangle(Rectangle { width: 32, height: 32 }),
+                ),
+            ],
+        })
+        .unwrap();
+        data.set_format(shared, Pod::from_bytes(&bytes)).unwrap();
+        assert_eq!((data.format, data.width, data.height), (Some(SpaPixelFormat::Rgba), 32, 32));
+        assert!(read().unwrap_err().to_string().contains("timed out"));
+        shared.0.lock().unwrap().on_frame(solid_frame(2));
+        let (after, frame) = read().unwrap();
+        assert_ne!(before, after);
+        assert_eq!(*frame, solid_frame(2));
+
+        data.set_format(shared, None).unwrap();
+        assert!(data.format.is_none());
+        assert!(read().unwrap_err().to_string().contains("timed out"));
+    }
+
     #[test]
     fn post_topology_liveness_check_drains_queued_revocation_synchronously() {
         PIPEWIRE_INIT.call_once(pw::init);
-        let shared = Arc::new((Mutex::new(SharedPipeWireState::new()), Condvar::new()));
+        let mut backend = test_backend();
+        let shared = Arc::clone(&backend.shared);
         let queued_revocation = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = pw::channel::channel::<PwCommand>();
 
@@ -2943,27 +3095,15 @@ mod tests {
             })
             .unwrap();
 
-        let mut backend = WaylandPipeWireBackend {
-            shared: Arc::clone(&shared),
-            cmd_tx: Some(cmd_tx),
-            worker: Some(worker),
-            target: CaptureTarget::Primary,
-            stream_info: PortalStreamInfo {
-                node_id: 10,
-                pipewire_serial: Some("99".into()),
-                position: Some((0, 0)),
-                size: Some((1920, 1080)),
-                source_type: Some(SOURCE_TYPE_MONITOR),
-                mapping_id: Some("DP-1".into()),
-            },
-            bound_display: multi_monitor_discovery().displays[0].clone(),
-        };
+        backend.cmd_tx = Some(cmd_tx);
+        backend.worker = Some(worker);
 
         let cancelled = AtomicBool::new(true);
-        let err = backend.wait_for_frame(PIPEWIRE_READY_TIMEOUT, Some(&cancelled)).unwrap_err();
+        let err = backend.wait_for_frame(PIPEWIRE_READY_TIMEOUT, Some(&cancelled), || Ok(())).unwrap_err();
         assert!(err.to_string().contains("cancelled"));
 
         // Active stream with frame present passes synchronous portal poll.
+        shared.0.lock().unwrap().on_stream_state(StreamStateEvent::Streaming, None);
         shared.0.lock().unwrap().on_frame(DecodedRgbaFrame { width: 2, height: 1, rgba: vec![7; 8] });
         backend.check_not_terminated().unwrap();
 

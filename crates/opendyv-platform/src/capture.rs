@@ -100,6 +100,7 @@ struct CapturedFrame {
     height: usize,
     rgba: Vec<u8>,
     updated_display: Option<DisplayInfo>,
+    generation: u64,
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -162,6 +163,7 @@ pub struct H264ScreenCapturer {
     fps: u32,
     frame_index: u64,
     frames_since_reinit: u64,
+    encoded_generation: Option<u64>,
     keyframe_interval: u64,
     last_source_frames_received: Option<u64>,
     teardown_verified: Option<bool>,
@@ -261,6 +263,7 @@ impl H264ScreenCapturer {
             fps,
             frame_index: 0,
             frames_since_reinit: 0,
+            encoded_generation: None,
             keyframe_interval,
             last_source_frames_received: None,
             teardown_verified: None,
@@ -394,6 +397,8 @@ impl H264ScreenCapturer {
             self.target_width = new_target_w;
             self.target_height = new_target_h;
             self.frames_since_reinit = 0;
+        } else if self.encoded_generation.is_some_and(|previous| previous != frame.generation) {
+            self.request_keyframe();
         }
 
         let scaled;
@@ -424,6 +429,7 @@ impl H264ScreenCapturer {
         }
 
         let is_keyframe = matches!(frame_type, FrameType::IDR | FrameType::I);
+        self.encoded_generation = Some(frame.generation);
         self.frame_index += 1;
         self.frames_since_reinit += 1;
 
@@ -944,7 +950,7 @@ mod xcap_backend {
             self.display = after.clone();
             let width = img.width() as usize;
             let height = img.height() as usize;
-            Ok(CapturedFrame { width, height, rgba: img.into_raw(), updated_display: Some(after) })
+            Ok(CapturedFrame { width, height, rgba: img.into_raw(), updated_display: Some(after), generation: 0 })
         }
 
         fn stop(&mut self) {
@@ -2409,6 +2415,7 @@ mod linux {
                 height: usize::from(self.rect.height),
                 rgba,
                 updated_display: Some(verified_display),
+                generation: 0,
             })
         }
 
@@ -2883,17 +2890,16 @@ mod tests {
         assert!(matches!(resolve_capture_target(&empty, &CaptureTarget::Primary, true), Err(PlatformError::NoDisplay)));
     }
 
-    #[test]
-    fn request_keyframe_emits_independently_decodable_idr_after_probe_frame() {
-        let stopped = Arc::new(AtomicBool::new(false));
-        let fps = 4;
-        let frames: Vec<_> = (0..10)
-            .map(|_| {
+    fn capturer_for_generations(generations: impl IntoIterator<Item = u64>) -> H264ScreenCapturer {
+        let frames = generations
+            .into_iter()
+            .map(|generation| {
                 Ok(CapturedFrame {
                     width: 320,
                     height: 180,
                     rgba: make_test_pattern_rgba(320, 180),
                     updated_display: None,
+                    generation,
                 })
             })
             .collect();
@@ -2907,30 +2913,46 @@ mod tests {
             scale_factor: 1.0,
             is_primary: true,
         };
-        let mut capturer = H264ScreenCapturer::from_opened(
+        H264ScreenCapturer::from_opened(
             OpenedBackend {
-                backend: Box::new(MockBackend::new(frames, Arc::clone(&stopped))),
+                backend: Box::new(MockBackend::new(frames, Arc::new(AtomicBool::new(false)))),
                 display,
                 coordinate_space: DisplayCoordinateSpace::Physical,
                 initial_source_size: (320, 180),
             },
             320,
-            fps,
+            4,
         )
-        .unwrap();
+        .unwrap()
+    }
 
+    #[test]
+    fn request_keyframe_emits_independently_decodable_idr_after_probe_frame() {
+        let mut capturer = capturer_for_generations([0; 10]);
         let probe = capturer.capture_and_encode().unwrap();
         assert!(probe.is_keyframe);
         drop(probe);
 
         capturer.request_keyframe();
-        let live_first = capturer.capture_and_encode().unwrap();
-        assert!(live_first.is_keyframe, "first transmitted frame after probe must be an IDR keyframe");
-        let nal = inspect_annex_b_frame(&live_first.annex_b);
+        assert_independent_idr_and_cadence(&mut capturer);
+    }
+
+    #[test]
+    fn new_generation_at_same_size_restarts_with_independently_decodable_idr() {
+        let mut capturer = capturer_for_generations([1, 1].into_iter().chain([3; 9]));
+        assert!(capturer.capture_and_encode().unwrap().is_keyframe);
+        assert!(!capturer.capture_and_encode().unwrap().is_keyframe);
+        assert_independent_idr_and_cadence(&mut capturer);
+    }
+
+    fn assert_independent_idr_and_cadence(capturer: &mut H264ScreenCapturer) {
+        let first = capturer.capture_and_encode().unwrap();
+        assert!(first.is_keyframe);
+        let nal = inspect_annex_b_frame(&first.annex_b);
         assert!(nal.has_idr && nal.sps.is_some() && nal.has_pps, "first transmitted frame must carry SPS/PPS/IDR");
 
         let mut fresh_decoder = Decoder::new().unwrap();
-        let decoded = fresh_decoder.decode(&live_first.annex_b).unwrap().expect("IDR must decode independently");
+        let decoded = fresh_decoder.decode(&first.annex_b).unwrap().expect("IDR must decode independently");
         assert_eq!(decoded.dimensions(), (320, 180));
 
         for step in 1..=8 {
@@ -2953,7 +2975,7 @@ mod tests {
         ];
         let frames: Vec<_> = scenes
             .into_iter()
-            .map(|rgba| Ok(CapturedFrame { width: 320, height: 180, rgba, updated_display: None }))
+            .map(|rgba| Ok(CapturedFrame { width: 320, height: 180, rgba, updated_display: None, generation: 0 }))
             .collect();
 
         let display = DisplayInfo {
@@ -3029,6 +3051,7 @@ mod tests {
                         height: 800,
                         rgba: make_test_pattern_rgba(1280, 800),
                         updated_display: None,
+                        generation: 0,
                     })],
                     Arc::new(AtomicBool::new(false)),
                 )),
@@ -3067,6 +3090,7 @@ mod tests {
                         height: 240,
                         rgba: make_test_pattern_rgba(3840, 240),
                         updated_display: None,
+                        generation: 0,
                     })],
                     Arc::new(AtomicBool::new(false)),
                 )),
@@ -3112,13 +3136,15 @@ mod tests {
                 height: 720,
                 rgba: make_test_pattern_rgba(1280, 720),
                 updated_display: None,
+                generation: 0,
             }),
-            Ok(CapturedFrame { width: 1280, height: 720, rgba: vec![0u8; 16], updated_display: None }),
+            Ok(CapturedFrame { width: 1280, height: 720, rgba: vec![0u8; 16], updated_display: None, generation: 0 }),
             Ok(CapturedFrame {
                 width: 400,
                 height: 300,
                 rgba: make_test_pattern_rgba(400, 300),
                 updated_display: Some(resized_display.clone()),
+                generation: 0,
             }),
         ];
 
