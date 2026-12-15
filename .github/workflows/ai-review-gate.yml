@@ -31,7 +31,7 @@ jobs:
         github.event.comment.user.login == 'coderabbitai[bot]' ||
         (startsWith(github.event.comment.body, '/ai-review skip') &&
          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       checks: read
@@ -49,7 +49,7 @@ jobs:
           RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          REVIEWER: ${{ vars.AI_REVIEWER || 'coderabbit' }}
+          REVIEWER: ${{ vars.AI_REVIEWER || 'heydeer' }}
           SKIP_COMMAND: ${{ github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ai-review skip') }}
         run: |
           set -euo pipefail
@@ -83,14 +83,41 @@ jobs:
             return 1
           }
           can_write() { [[ $1 == admin || $1 == maintain || $1 == write ]]; }
+          verify_skip_actor() {
+            local source=$1 login permission
+            if ! login=$(jq -er '
+              select(.actor.type == "User" and .performed_via_github_app == null)
+              | .actor.login | select(type == "string" and length > 0 and (endswith("[bot]") | not))
+            ' <<<"$2"); then
+              echo "No direct human actor for $source; skip ignored"
+              return 1
+            fi
+            if ! permission=$(permission_of "$login"); then
+              echo "Could not read the permission of @$login; $source ignored"
+              return 1
+            fi
+            if ! can_write "$permission"; then
+              echo "@$login has $permission permission; $source ignored"
+              return 1
+            fi
+            skip_by=$login
+          }
+          skip_comment_by() {
+            local comment
+            if ! comment=$(jq -e '
+              select(.sender.type == "User" and .sender.login == .comment.user.login)
+              | .comment | {actor: .user, performed_via_github_app}
+            ' "$GITHUB_EVENT_PATH"); then
+              echo "Could not verify the skip command came from the comment author; skip ignored"
+              return 1
+            fi
+            verify_skip_actor "/ai-review skip" "$comment"
+          }
           skip_label_by() {
-            local events last event login type app permission
-            label_by=
+            local events last event
             if ! events=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
               --jq '.[] | select((.event == "labeled" or .event == "unlabeled") and .label.name == "ai-review-skip")
-                    | {id, event, login: (.actor.login // ""), type: (.actor.type // ""),
-                       app: (if .performed_via_github_app == null then ""
-                             else .performed_via_github_app.slug // "unnamed" end)} | @json'); then
+                    | {id, event, actor, performed_via_github_app} | @json'); then
               echo "Could not read the label events of #$PR; ai-review-skip label ignored"
               return 1
             fi
@@ -104,40 +131,37 @@ jobs:
               echo "The ai-review-skip label on #$PR was removed after it was last added; label ignored"
               return 1
             fi
-            login=$(jq -r .login <<<"$last")
-            type=$(jq -r .type <<<"$last")
-            app=$(jq -r .app <<<"$last")
-            if [[ -z $login ]]; then
-              echo "The ai-review-skip label on #$PR has no known actor; label ignored"
-              return 1
-            fi
-            if [[ $type == Bot || $login == *'[bot]' ]]; then
-              echo "@$login is a bot and added the ai-review-skip label; label ignored"
-              return 1
-            fi
-            if [[ -n $app ]]; then
-              echo "@$login added the ai-review-skip label through the $app app; label ignored"
-              return 1
-            fi
-            if ! permission=$(permission_of "$login"); then
-              echo "Could not read the permission of @$login; ai-review-skip label ignored"
-              return 1
-            fi
-            if ! can_write "$permission"; then
-              echo "@$login has $permission permission, not write, and added the ai-review-skip label; label ignored"
-              return 1
-            fi
-            label_by=$login
+            verify_skip_actor "ai-review-skip label" "$last"
           }
           if [[ $skip == true ]] && skip_label_by; then
-            post success "Skipped by the ai-review-skip label from @$label_by"
+            post success "Skipped by the ai-review-skip label from @$skip_by"
             exit 0
           fi
-          if [[ $SKIP_COMMAND == true ]]; then post success "Skipped by a maintainer's /ai-review skip"; exit 0; fi
+          if [[ $SKIP_COMMAND == true ]] && skip_comment_by; then
+            post success "Skipped by /ai-review skip from @$skip_by"
+            exit 0
+          fi
           if [[ $author == "ottoops-release-bot[bot]" ]]; then post success "Release PR: no AI review needed"; exit 0; fi
 
           is_credit_or_rate_limited() {
             grep -Eiq '(not enough credits|out of credits|insufficient credits|credit limit|usage limit|quota|rate[- ]?limit|too many requests|throttl)' <<<"$1"
+          }
+          heydeer_throttled() {
+            jq -e '(.output.annotations_count // 0) == 0 and (.output.text // "") == ""' \
+              <<<"$4" >/dev/null || return 1
+            local title=${2,,} summary=${3,,}
+            local credits='not enough credits|out of credits|insufficient credits|credits exhausted'
+            local limit='(credit limit|usage limit|(review )?quota|rate[- ]?limit) (exhausted|exceeded|reached)'
+            local diagnostic="^(heydeer[: ]+)?($credits|$limit|(http 429[: ]+)?too many requests)[.!]?$"
+            if [[ $1 =~ ^(skipped|action_required)$ && $summary == *'<!-- heydeer:insufficient_credits -->'* ]]; then
+              return 0
+            fi
+            case $title in
+              ""|"heydeer review"|"heydeer review failed"|"review failed"|"review could not run"|\
+              "review skipped"|"review required"|"review canceled"|"review cancelled")
+                [[ $summary =~ $diagnostic ]] ;;
+              *) [[ $title =~ $diagnostic && ( -z $summary || $summary =~ $diagnostic ) ]] ;;
+            esac
           }
           is_first_party_pr() {
             local head_repo pr_author pr_type permission
@@ -157,20 +181,61 @@ jobs:
             can_write "$permission"
           }
           review_loop_rounds() {
-            local body line
-            body=$(jq -r '.body // ""' <<<"$pr")
-            line=$(awk '
-              /^[[:space:]]{0,3}(```|~~~)/ {
-                c = substr($0, match($0, /(`|~)/), 1)
-                if (fence == "") { fence = c; next }
-                if (fence == c) { fence = ""; next }
-              }
-              fence == "" { print }
-            ' <<<"$body" | sed 's/\r$//' | grep -E '^Reviewed with review-loop: [1-9][0-9]* rounds? with [^[:space:]]' | tail -n 1 || true)
-            if [[ -z $line ]]; then
-              return 1
+            if ! command -v cmark-gfm >/dev/null; then
+              sudo apt-get update -qq >&2 || return 1
+              sudo apt-get install -y -qq cmark-gfm >&2 || return 1
             fi
-            sed -E 's/^Reviewed with review-loop: ([1-9][0-9]*) rounds? with .*/\1/' <<<"$line"
+            jq -r '.body // ""' <<<"$pr" | python3 -c '
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+          from html.parser import HTMLParser
+
+          class InlineHTML(HTMLParser):
+              void = set("area base br col embed hr img input link meta param source track wbr".split())
+
+              def __init__(self):
+                  super().__init__()
+                  self.tags = []
+
+              def handle_starttag(self, tag, attrs):
+                  if tag not in self.void:
+                      self.tags.append(tag)
+
+              def handle_endtag(self, tag):
+                  if self.tags and self.tags[-1] == tag:
+                      self.tags.pop()
+
+          body = sys.stdin.buffer.read()
+          lines = re.split(rb"\r\n?|\n", body)
+          tree = ET.fromstring(subprocess.check_output(
+              ["cmark-gfm", "--extension", "table", "--extension", "strikethrough",
+               "--sourcepos", "--to", "xml"], input=body))
+          pattern = re.compile(r"^(Reviewed with review-loop: ([1-9][0-9]*) rounds? with )\S+")
+          rounds = None
+          for paragraph in tree.findall("./{*}paragraph"):
+              html = InlineHTML()
+              for node in paragraph:
+                  for element in node.iter():
+                      if element.tag.endswith("}html_inline"):
+                          html.feed(element.text or "")
+                  if html.tags or not node.tag.endswith("}text"):
+                      continue
+                  match = pattern.match(node.text or "")
+                  if not match:
+                      continue
+                  row, column, _, end_column = map(int, re.split("[:-]", node.attrib["sourcepos"]))
+                  line = lines[row - 1]
+                  if column != 1 or not line.startswith(match[1].encode()):
+                      continue
+                  if match.end() == len(node.text) and line[end_column:].strip():
+                      continue
+                  rounds = match[2]
+          if not rounds:
+              sys.exit(1)
+          print(rounds)
+          '
           }
           reviewer_hint() {
             case $1 in
@@ -265,7 +330,7 @@ jobs:
               set_result pending "HeyDeer is reviewing $short"
             elif [[ $conclusion == success ]]; then
               set_result pass "HeyDeer reviewed $short; resolve its threads to merge"
-            elif is_credit_or_rate_limited "$title $summary"; then
+            elif heydeer_throttled "$conclusion" "$title" "$summary" "$run"; then
               set_result throttled "HeyDeer credit/rate-limited on $short"
             elif [[ $conclusion =~ ^(cancelled|skipped)$ ]]; then
               set_result pending "HeyDeer review $conclusion on $short; comment @heydeer review to retry"

@@ -167,9 +167,14 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 actionlint                          # when you change a workflow
+bash .github/scripts/test_ai_review_gate.sh  # offline gate tests
 ```
 
 `cargo fmt --all` applies the formatting rather than just reporting it.
+
+The offline gate tests require Bash 4+, jq, Python 3.8+ and `cmark-gfm`
+0.29.0.gfm.13, the version Ubuntu 26.04 ships. Ubuntu 24.04 ships an older
+parser that treats some HTML comments as visible text.
 
 For documentation-only changes, check the examples and links, and say that no
 code tests were needed.
@@ -203,24 +208,30 @@ before they merged. When the reviewer is unavailable, a maintainer adds the
 `ai-review-skip` label to pass the check, or, on a pull request from a fork,
 comments `/ai-review skip`.
 
-The `ai-review-skip` label counts only when the person who added it last has
-write, maintain or admin permission on the repository and added it
-themselves. A label added by a bot or GitHub App, through a GitHub App acting
-for a person, or by anyone without write permission is ignored: the gate then
-decides as if the label were absent, so the release pull request exemption, a
-`/ai-review skip` comment and the reviewer's verdict still apply, and the run
-log says why the label was ignored.
+For either skip, the gate checks that the person who last added the label or
+posted the command has write, maintain or admin permission on the repository.
+Edit your own comment if you need to change it. The gate ignores edits by
+anyone else, actions by bots or through GitHub Apps, and skips whose author
+or permission it cannot verify. It logs why it ignored the skip and continues
+with the other checks.
 
 The repository variable `AI_REVIEWER` picks one reviewer or a comma-separated
 fallback chain (for example `heydeer,coderabbit` or
-`heydeer,coderabbit,codex,copilot`), defaulting to `coderabbit` when unset.
+`heydeer,coderabbit,codex,copilot`), defaulting to `heydeer` when unset.
 Any reviewer in the chain passing on the head commit passes `ai-review` as
 long as no reviewer in the chain rejected that commit. When every reviewer in
 the chain is verified as credit-limited or rate-limited on the head commit,
 the gate passes automatically for first-party same-repository pull requests
 whose description carries a `Reviewed with review-loop: <N> rounds with ...`
-line (`N >= 1`, outside fenced code blocks). External and fork pull requests
-never use this fallback.
+line with at least one round. Start the line in the first column of a
+top-level Markdown paragraph and write the reviewer name in plain text.
+The gate uses `cmark-gfm` to exclude code blocks, raw HTML blocks, comments
+and image descriptions.
+The runner installs `cmark-gfm` on demand. If it cannot parse the description,
+the status stays pending. A closing fence must use the same character at
+least as many times as the opening fence, with up to three leading spaces
+and only spaces or tabs after it. External and fork pull requests never use
+this fallback.
 
 - `heydeer`: [HeyDeer](https://heydeer.ai/) reviews pull requests that are
   ready for review, and again after each push, up to five automatic reviews per
@@ -228,20 +239,23 @@ never use this fallback.
   `@heydeer full review` the whole pull request. It skips pull requests from
   forks unless a maintainer asks it to review. It posts findings as a review
   with inline comments and reports on its `HeyDeer Review` check run. The
-  status passes when that check succeeds on the head commit and fails when it
-  fails; a skipped or cancelled review leaves it pending unless it reports
-  credit or rate-limit exhaustion and a fallback applies. It reads `AGENTS.md`
+  status passes when that check succeeds on the head commit. A failed check
+  blocks the pull request unless HeyDeer reports only an explicit service
+  limit, such as "Insufficient credits" or "Rate limit exceeded". A finding
+  about quota or rate limits still blocks the pull request. A skipped or
+  cancelled review leaves the status pending unless HeyDeer reports exhaustion
+  and a fallback applies. The gate also recognizes HeyDeer's insufficient
+  credits marker on skipped and action-required checks. HeyDeer reads `AGENTS.md`
   and `CLAUDE.md` from the pull request and `REVIEW.md` from `main`; its other
   settings are in the HeyDeer app.
-- `coderabbit`: [CodeRabbit](https://www.coderabbit.ai/) reviews pull requests
-  that are ready for review, and again after each push until it has reviewed
-  two commits, when it pauses; `@coderabbitai review` reviews the latest
-  commit. The status passes when CodeRabbit approves the head commit. Only
+- `coderabbit`: [CodeRabbit](https://www.coderabbit.ai/) automatic reviews
+  are off in `.coderabbit.yaml`. When `AI_REVIEWER` includes `coderabbit`,
+  comment `@coderabbitai review` to request a review of the latest commit.
+  The status passes when CodeRabbit approves the head commit. Only
   Major and Critical findings block: it requests changes for those and
   approves once its threads are resolved. Minor and Trivial findings are
   advisory. To have it review again from scratch, a member of the OttoOps
-  organization comments `@coderabbitai full review`. Its settings are in
-  `.coderabbit.yaml`.
+  organization comments `@coderabbitai full review`.
 - `codex`: [Codex code review](https://learn.chatgpt.com/docs/third-party/github)
   comments with P0 and P1 findings and keeps a summary comment that records
   which commit it reviewed. The status passes once that review of the head
@@ -250,7 +264,7 @@ never use this fallback.
   posts its review as `copilot-pull-request-reviewer[bot]`. The status passes
   once that review of the head commit is submitted.
 
-Switching reviewers also means turning automatic reviews on for the new one
+To switch automatic reviews, turn them on for the new reviewer
 (`reviews.auto_review.enabled` in `.coderabbit.yaml`, Codex code review in the
 Codex settings, or the review schedule in HeyDeer) and off for the old one.
 Every reviewer's inline comments are review conversations, so resolve each one,
