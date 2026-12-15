@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  echo "usage: lab/smoke x11|wayland [opendyv-lab-smoke options]" >&2
+  exit 2
+}
+
+[ $# -ge 1 ] || usage
+case "$1" in
+  x11|wayland) ;;
+  *) usage ;;
+esac
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$root"
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY SWAYSOCK DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS XDG_RUNTIME_DIR
+cancel_build() {
+  trap '' INT TERM HUP
+  kill -TERM %+ 2>/dev/null || true
+  sleep 1
+  kill -KILL %+ 2>/dev/null || true
+  wait || true
+  exit "$1"
+}
+metadata=$(mktemp)
+trap 'rm -f "$metadata"' EXIT
+trap 'cancel_build 130' INT
+trap 'cancel_build 143' TERM
+trap 'cancel_build 129' HUP
+set -m
+cargo build --locked --quiet -p opendyv-lab --bin opendyv-lab --bin opendyv-lab-smoke &
+wait "$!"
+cargo metadata --locked --format-version 1 --no-deps >"$metadata" &
+wait "$!"
+set +m
+target=$(sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' "$metadata")
+rm -f "$metadata"
+trap - EXIT INT TERM HUP
+exec "$target/debug/opendyv-lab-smoke" "$@"

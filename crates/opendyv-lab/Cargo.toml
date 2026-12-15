@@ -16,6 +16,10 @@ path = "src/main.rs"
 name = "opendyv-mock"
 path = "src/bin/opendyv-mock.rs"
 
+[[bin]]
+name = "opendyv-lab-smoke"
+path = "src/bin/opendyv-lab-smoke/main.rs"
+
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
@@ -34,3 +38,9 @@ winit.workspace = true
 opendyv-auth = { path = "../opendyv-auth" }
 opendyv-transceiver = { path = "../opendyv-transceiver" }
 reqwest.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+wayland-client.workspace = true
+wayland-protocols-misc.workspace = true
+wayland-protocols-wlr.workspace = true

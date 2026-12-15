@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  echo "usage: lab/container x11|wayland [opendyv-lab-smoke options]" >&2
+  echo "       lab/container shell" >&2
+  exit 2
+}
+
+[ $# -ge 1 ] || usage
+case "$1" in
+  x11|wayland) command=(lab/smoke "$@") ;;
+  shell) command=(bash) ;;
+  *) usage ;;
+esac
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+engine=${CONTAINER_ENGINE:-$(command -v docker || command -v podman || true)}
+[ -n "$engine" ] || { echo "lab/container needs docker or podman" >&2; exit 1; }
+image=${OPENDYV_LAB_IMAGE:-opendyv-lab:local}
+cache=${OPENDYV_LAB_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/opendyv-lab}
+
+context=$(mktemp -d)
+trap 'rm -rf "$context"' EXIT
+mkdir -p "$context/lab" "$context/.cargo-lane"
+cp "$root/lab/Containerfile" "$root/lab/install-deps.sh" "$context/lab/"
+cp "$root/.cargo-lane/golden-setup.sh" "$context/.cargo-lane/"
+uid=$(id -u)
+gid=$(id -g)
+namespace=()
+if [ "${engine##*/}" = podman ]; then
+  namespace=(--userns=keep-id)
+fi
+"$engine" build --quiet --iidfile "$context/image-id" \
+  --build-arg "LAB_UID=$uid" --build-arg "LAB_GID=$gid" \
+  --tag "$image" --file "$context/lab/Containerfile" "$context" >/dev/null
+image_id=$(<"$context/image-id")
+rm -rf "$context"
+trap - EXIT
+
+mkdir -p "$cache/cargo" "$cache/target" "$cache/runs"
+tty=()
+[ -t 0 ] && [ "${command[0]}" = bash ] && tty=(--interactive --tty)
+echo "lab/container: work directories are kept under $cache/runs (/runs in the container)" >&2
+exec "$engine" run --rm --init "${tty[@]}" \
+  "${namespace[@]}" --user "$uid:$gid" \
+  --volume "$root:/src:ro" \
+  --volume "$cache/cargo:/cache/cargo" \
+  --volume "$cache/target:/cache/target" \
+  --volume "$cache/runs:/runs" \
+  --env TMPDIR=/runs \
+  --env CARGO_HOME=/cache/cargo \
+  --env CARGO_TARGET_DIR=/cache/target \
+  --workdir /src \
+  "$image_id" "${command[@]}"

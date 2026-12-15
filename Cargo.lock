@@ -3442,6 +3442,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "opendyv-auth",
  "opendyv-protocol",
  "opendyv-transceiver",
@@ -3450,6 +3451,9 @@ dependencies = [
  "serde_json",
  "softbuffer",
  "tokio",
+ "wayland-client",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr 0.3.12",
  "winit",
 ]
 

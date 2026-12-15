@@ -55,6 +55,7 @@ cargo run -- gui
 - **Input injection**:
   - **X11**: Uses XTest directly via `enigo`.
   - **Wayland**: Auto-detects `ydotool` (backed by `/dev/uinput`). Start `ydotoold` with access to `/dev/uinput` for synthetic pointer/keyboard events on compositors that restrict Wayland input protocols.
+- **Validation lab**: `lab/container x11` and `lab/container wayland` check capture and input against the `opendyv-lab` target in a private Xvfb or headless sway session. See [docs/validation-lab.md](docs/validation-lab.md).
 
 ### Windows
 - Screen capture uses DXGI (`xcap`), input uses Win32 `SendInput` (`enigo`), audio uses WASAPI (`cpal`).

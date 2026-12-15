@@ -1,0 +1,177 @@
+# Validation lab
+
+The validation lab runs `opendyv-lab`, the fiducial target window, inside a
+private X11 or headless Wayland session and checks that a capture of the
+screen matches the fiducial grid pixel for pixel, and that injected pointer,
+wheel and key events reach the window and show up in its JSONL log. Both
+sessions run beside the desktop you are logged in to without touching it, so
+you can run them on your workstation as well as in CI.
+
+## Run the smoke tests
+
+Run either command as a non-root user with Docker or rootless Podman.
+
+```sh
+lab/container x11
+lab/container wayland
+```
+
+The first run builds the `opendyv-lab:local` image from `lab/Containerfile`
+and compiles the `opendyv-lab` crate inside it, and later runs reuse both. The
+Cargo registry, the build output and the kept work directories live under
+`~/.cache/opendyv-lab`, or `$OPENDYV_LAB_CACHE` when it is set. The container
+mounts the repository read-only and runs as your user. It gets no display
+socket, no session bus and no runtime directory from the host, and it has its
+own network namespace, so the abstract X11 sockets of your desktop are out of
+reach. `CONTAINER_ENGINE` picks `docker` or `podman` when both are installed.
+The image supplies a passwd entry for your UID so D-Bus can identify the
+caller. Rootless Podman uses `--userns=keep-id` to preserve ownership of the
+cache. `lab/container shell` opens a shell in the same image.
+
+On Ubuntu 24.04, which is the container's base image, you can run the tests
+without a container:
+
+```sh
+lab/install-deps.sh
+lab/smoke x11
+lab/smoke wayland
+```
+
+`lab/install-deps.sh` installs the workspace build packages from
+`.cargo-lane/golden-setup.sh` and then the lab's runtime packages with
+`sudo apt-get`. `lab/smoke` builds the `opendyv-lab` binaries with
+`cargo build --locked` and runs `opendyv-lab-smoke`. A plain `ubuntu-latest`
+GitHub runner takes the same two steps.
+
+## What each session provides
+
+| | X11 | Wayland |
+| --- | --- | --- |
+| Display server | Xvfb on the first free display, 1280x720, depth 24 | sway 1.9, headless backend, pixman renderer, output `HEADLESS-1` at 1280x720 scale 1 |
+| Window manager | openbox | sway, with no bar, no borders and Xwayland off |
+| Capture | `xwd -root`, read as XWD | `grim -t ppm` over wlr-screencopy |
+| Input | XTEST through `xdotool` | a wlroots virtual pointer and virtual keyboard that the smoke runner holds open |
+| Session services | none | private D-Bus session bus, PipeWire, WirePlumber, `xdg-desktop-portal` with `xdg-desktop-portal-wlr` |
+
+The Wayland session uses sway because sway draws nothing above a fullscreen
+window when no bar is configured. Weston's desktop shell keeps its panel above
+fullscreen windows at scale 2, which breaks the pixel check. The runner
+configures the portal backend to share `HEADLESS-1` without a chooser dialog.
+
+The runner keeps one virtual pointer and one virtual keyboard open for the
+whole Wayland session, because short-lived tools such as `wlrctl` add and
+remove a device on every call. The seat then gains and loses its pointer
+before the lab window binds a `wl_pointer`, so the window never sees the
+events.
+
+## What the smoke test checks
+
+`opendyv-lab-smoke x11` and `opendyv-lab-smoke wayland` run the same steps:
+
+1. Start the session and wait until it is ready. For X11 that means Xvfb
+   reports its display and openbox sets `_NET_SUPPORTING_WM_CHECK`. For
+   Wayland it means sway reports `HEADLESS-1` at 1280x720 and the portal
+   answers for `org.freedesktop.portal.ScreenCast`.
+2. Start `opendyv-lab --backend x11|wayland --log <new path>` and wait for its
+   `presented` record at 1280x720 and scale 1.
+3. Wait until the window has focus and covers the output at 0,0. Check
+   `_NET_WM_STATE_FULLSCREEN` on X11 or `fullscreen_mode` on sway, since a
+   maximized window can have the same dimensions.
+4. Capture the screen and compare every pixel with
+   `opendyv_lab::fiducial::Pattern::color_at`. The runner captures again
+   until the frame matches or the step times out. A failure names the count
+   of wrong pixels and the first five, with expected and found colors.
+5. Inject input and read each log line with
+   `opendyv_lab::record::Record::parse_line`. A line that does not parse fails
+   the run. The runner expects:
+   - the pointer at (200, 150),
+   - a left press and release at (200, 150),
+   - one wheel step up logged as one `scroll` record, `unit` line, `dy` 1,
+   - `a` pressed and released, with code `KeyA` and text `a`,
+   - Shift+a logged as Shift held, `A` with text `A`, and Shift released.
+6. Stop every process the session started and confirm that none is left.
+
+The output has one line per step and ends with `PASS <session>`,
+`FAIL <session>: <reason>` or `INTERRUPTED <session>`. Lines that start with
+`GAP` name behavior the run did not check.
+
+If the reader stops draining a pipe, the runner skips progress lines that
+would block. It retries the final line for up to 250 ms and checks for
+interrupts on each attempt. Use the exit code if the pipe stays full.
+The runner removes the work directory only after it decides the exit code
+is zero and you haven't passed `--keep`. Failures and interrupts keep it.
+
+```text
+wayland: capture (grim, wlr-screencopy): 921600/921600 pixels match the fiducial
+wayland: input (wlroots virtual pointer and keyboard): one wheel step up logged one scroll
+wayland: cleanup: 8 process(es) stopped, none left
+PASS wayland in 0.7 s
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | every check passed and no process was left |
+| 1 | a check failed, a tool is missing, or a process outlived the session |
+| 130, 143, 129 | the run was stopped by SIGINT, SIGTERM or SIGHUP |
+
+`opendyv-lab-smoke --help` lists the options. `--timeout <seconds>` sets the
+wait for each step, 20 by default. `--keep` keeps the work directory after a
+pass. `--lab-bin <path>` tests another `opendyv-lab` binary.
+
+## Isolation and cleanup
+
+The runner creates a work directory, `opendyv-lab-smoke-<session>-<time>-<pid>`
+under `$TMPDIR`, with mode 0700. It removes the directory after a pass and
+keeps it after a failure or an interrupt. The directory holds the JSONL log,
+the capture, each process's log and the output of every tool call.
+
+Every child process starts with an empty environment plus these variables:
+
+- `PATH` and `LANG=C.UTF-8`,
+- `HOME` and the `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` and
+  `XDG_STATE_HOME` directories inside the work directory,
+- `XDG_RUNTIME_DIR`, a separate private directory under `/tmp` so long paths in
+  `TMPDIR` do not exceed the Unix socket path limit,
+- `DBUS_SESSION_BUS_ADDRESS`, pointing at a socket in that runtime directory,
+- `DBUS_SYSTEM_BUS_ADDRESS`, pointing to an unused path in that directory
+  so a service cannot fall back to the host system bus,
+- `DISPLAY` and a fresh `XAUTHORITY` for X11, or `WAYLAND_DISPLAY`, `SWAYSOCK` and
+  `XDG_CURRENT_DESKTOP=sway` for Wayland, all naming the lab's own session.
+
+No child sees your `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, session bus or
+runtime directory. Xvfb takes the first free display number through
+`-displayfd`, so it never reuses the display of a running X server. The runner
+creates a per-run cookie for Xvfb and its clients, then removes it with the
+runtime directory even when you keep the logs. WirePlumber
+gets a configuration that turns off its ALSA, Bluetooth, V4L2 and libcamera
+monitors, so the lab's PipeWire does not open the host's sound or camera
+devices.
+
+The runner starts each tool or daemon in a separate process group and sets
+`PR_SET_PDEATHSIG` to SIGKILL. It runs as a child subreaper, so when a daemon
+exits, the runner adopts its children, including services that D-Bus started.
+
+On success, failure, Ctrl-C, SIGTERM or SIGHUP, the runner checks each PID
+from `/proc` with `waitpid` and signals only its own live children. It sends
+SIGTERM for the first three seconds, then SIGKILL for up to three more,
+including to children it adopts during cleanup. The run fails if `waitpid`
+cannot confirm that the runner has no children left. A separate thread
+handles Wayland input so a stalled compositor cannot block cleanup.
+
+## Known gaps
+
+- The Wayland session has no Xwayland. The version of `xcap` in `Cargo.lock`
+  uses XCB to enumerate monitors, so `opendyv` cannot discover a monitor
+  here. The lab compares pixels from `grim` over wlr-screencopy. It queries
+  the portal's ScreenCast version but never opens a PipeWire stream.
+- Wayland input goes through the wlroots virtual pointer and virtual keyboard.
+  The `ydotool` path through `/dev/uinput` that `opendyv` uses on compositors
+  that block virtual input needs root or a `uinput` group, which neither the
+  container nor a stock runner has.
+- The sessions run at scale 1 only, with one output.
+- Only sway is covered on Wayland. GNOME, KDE and Weston are not.
+- The runner's virtual keyboard keymap holds only `a` and Shift, so the
+  Wayland run covers those two keys.
+- No test shows that the WirePlumber override keeps the host's devices
+  closed. In the container, WirePlumber lists no ALSA device even with its
+  defaults, so the two setups look the same there.
