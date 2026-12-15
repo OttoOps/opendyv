@@ -79,7 +79,6 @@ before anything is sent to it:
 - The session's status lines, error messages, and confirmation prompts replace
   the access token with `<redacted>` and escape terminal control characters.
   They do not promise to redact the account ID.
-- Parsed in-memory values stay intact.
 - Other output, including `opendyv doctor` (which prints your account ID) and
   logs at `RUST_LOG=debug`, carries no such promise. Read it before you share
   it.
