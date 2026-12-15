@@ -6,11 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
-use opendyv_auth::{Credentials, resolve_credentials};
+use opendyv_auth::{
+    AuthError, BackendClient, BackendHttpDiagnostic, Credentials, EngineDiscovery, resolve_credentials,
+    sanitize_diagnostic_text, validate_discovered_signaling_url,
+};
 use opendyv_platform::{
     DesktopCommandExecutor, DisplayInfo, EncodedVideoFrame, ExecutorConfig, H264ScreenCapturer, InputBackendKind,
     OverlayState, PlatformError, detect_display_server, detect_input_backend, list_displays_detailed, primary_display,
@@ -19,7 +22,7 @@ use opendyv_protocol::{
     ClientEvent, CloseReason, CommandBody, CommandExecutionResult, CommandKind, CommandUpdate, CommandUpdateOp,
     ReasoningEffort, SafetyOutcome, ServerEvent,
 };
-use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession};
+use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession, TransceiverError};
 
 const MAX_PENDING_EVENTS: usize = 64;
 const MAX_PENDING_DIAGNOSTICS: usize = 64;
@@ -30,6 +33,8 @@ const MAX_PERFUNCTED_DEFERRED_EVENTS: usize = 256;
 pub struct RunOptions {
     pub initial_prompt: Option<String>,
     pub signaling_url: Option<String>,
+    pub backend_url: Option<String>,
+    pub no_discovery: bool,
     pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub fps: u32,
@@ -37,6 +42,117 @@ pub struct RunOptions {
     pub dry_run: bool,
     pub no_video: bool,
     pub ice_servers: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedTarget {
+    signaling_url: Option<String>,
+    model: Option<String>,
+    discovered: bool,
+}
+
+async fn resolve_session_target(
+    creds: &Credentials,
+    signaling_url: Option<String>,
+    backend_url: Option<&str>,
+    no_discovery: bool,
+    model: Option<String>,
+) -> Result<ResolvedTarget> {
+    if signaling_url.is_some() {
+        return Ok(ResolvedTarget { signaling_url, model, discovered: false });
+    }
+    if no_discovery {
+        info!("Skipping tbo/primary discovery (--no-discovery); using default signaling URL");
+        return Ok(ResolvedTarget { signaling_url: None, model, discovered: false });
+    }
+
+    let client = match backend_url {
+        Some(base) => BackendClient::with_base_url(base)?,
+        None => BackendClient::new()?,
+    };
+    info!("Discovering Skydive engine from {}", client.tbo_primary_url());
+    let result = client.fetch_tbo_primary(creds).await;
+    apply_discovery_result(result, backend_url.is_some(), &client, model, creds)
+}
+
+fn apply_discovery_result(
+    result: Result<EngineDiscovery, AuthError>,
+    has_explicit_backend_url: bool,
+    client: &BackendClient,
+    explicit_model: Option<String>,
+    creds: &Credentials,
+) -> Result<ResolvedTarget> {
+    let tbo_url = client.tbo_primary_url();
+    match result {
+        Ok(engine) => {
+            let model = match (explicit_model, engine.default_model) {
+                (Some(explicit), _) => Some(explicit),
+                (None, Some(discovered)) => {
+                    info!(
+                        "Using default model from tbo/primary: {}",
+                        sanitize_diagnostic_text(&creds.redact(&discovered))
+                    );
+                    Some(discovered)
+                }
+                (None, None) => None,
+            };
+
+            match engine.primary_url {
+                Some(primary_url) => match validate_discovered_signaling_url(&primary_url, tbo_url) {
+                    Err(reason) => {
+                        bail!("tbo/primary returned a rejected signaling URL: {}", creds.redact(&reason));
+                    }
+                    Ok(origin) => {
+                        info!(
+                            "Discovered signaling origin from tbo/primary: {}",
+                            sanitize_diagnostic_text(&creds.redact(&origin))
+                        );
+                        Ok(ResolvedTarget { signaling_url: Some(primary_url), model, discovered: true })
+                    }
+                },
+                None if has_explicit_backend_url => {
+                    bail!(
+                        "tbo/primary at {tbo_url} returned no primary signaling URL; refusing to fall back to the default production signaling URL while --backend-url is set. Pass --signaling-url or --no-discovery to connect directly."
+                    );
+                }
+                None => {
+                    warn!("tbo/primary returned no primary signaling URL; falling back to default signaling URL");
+                    Ok(ResolvedTarget { signaling_url: None, model, discovered: true })
+                }
+            }
+        }
+        Err(err) => {
+            if let Some(diag) = err.http_diagnostic()
+                && diag.is_actionable_rejection()
+            {
+                bail!(
+                    "tbo/primary discovery failed: {} (pass --signaling-url or --no-discovery to bypass discovery)",
+                    creds.redact(&diag.to_string())
+                );
+            }
+            if has_explicit_backend_url {
+                bail!(
+                    "tbo/primary discovery failed at {tbo_url}: {} (pass --signaling-url or --no-discovery to connect directly)",
+                    creds.redact(&err.to_string())
+                );
+            }
+            warn!(
+                "tbo/primary discovery failed ({}); falling back to default signaling URL (pass --no-discovery to skip discovery)",
+                creds.redact(&err.to_string())
+            );
+            Ok(ResolvedTarget { signaling_url: None, model: explicit_model, discovered: false })
+        }
+    }
+}
+
+fn format_connect_error(err: &TransceiverError, creds: &Credentials) -> anyhow::Error {
+    if let TransceiverError::SignalingRejected { status, body } = err {
+        let diag = BackendHttpDiagnostic::from_http_redacted(creds, *status, body);
+        if diag.is_actionable_rejection() {
+            return anyhow!("signaling rejected the session: {diag}");
+        }
+    }
+    anyhow!("{}", creds.redact(&err.to_string()))
 }
 
 trait SessionTransport {
@@ -871,7 +987,11 @@ where
 
 pub async fn run_session(opts: RunOptions) -> Result<()> {
     let creds = resolve_credentials().await?;
-    info!("Authenticated via {:?} (account_id={:?})", creds.source, creds.account_id);
+    info!("Authenticated ({creds})");
+
+    let target =
+        resolve_session_target(&creds, opts.signaling_url, opts.backend_url.as_deref(), opts.no_discovery, opts.model)
+            .await?;
 
     let detected_backend = (!opts.dry_run).then(|| detect_input_backend(detect_display_server()));
     let primary = if opts.dry_run {
@@ -908,9 +1028,9 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
         peer.ice_servers = ice_servers;
     }
     let cfg = SessionConfig {
-        signaling_url: opts.signaling_url,
+        signaling_url: target.signaling_url,
         peer,
-        model: opts.model,
+        model: target.model,
         reasoning_effort: opts.reasoning_effort,
         enable_audio: true,
         enable_ink: true,
@@ -918,7 +1038,7 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
         ..Default::default()
     };
 
-    let mut session = SkydiveSession::connect(&creds, cfg).await?;
+    let mut session = SkydiveSession::connect(&creds, cfg).await.map_err(|err| format_connect_error(&err, &creds))?;
     println!("Connected to Skydive session {}", creds.redact(&session.session_id));
 
     // Spawn screen capture + H.264 encoder thread (if enabled).
@@ -5315,5 +5435,191 @@ mod tests {
         }
         assert_eq!(total, 1051);
         assert!(saw_hangup);
+    }
+
+    fn test_creds() -> Credentials {
+        Credentials {
+            access_token: "synthetic-test-token".into(),
+            account_id: Some("acct-synthetic".into()),
+            source: opendyv_auth::AuthSource::EnvVar,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_session_target_uses_tbo_primary_and_respects_overrides() {
+        use opendyv_lab::mock::{MockConfig, MockServer, TBO_PRIMARY_PATH};
+
+        let server = MockServer::start(MockConfig::default()).await.unwrap();
+        let creds = test_creds();
+
+        // Discovers URL and default model when --signaling-url and --model are unset.
+        let discovered =
+            resolve_session_target(&creds, None, Some(&server.backend_base_url()), false, None).await.unwrap();
+        assert!(discovered.discovered);
+        assert_eq!(
+            opendyv_transceiver::normalize_signaling_url(discovered.signaling_url.as_deref().unwrap())
+                .unwrap()
+                .as_str(),
+            server.signaling_url()
+        );
+        assert_eq!(discovered.model.as_deref(), Some("synthetic-model"));
+        assert_eq!(server.requests_to(TBO_PRIMARY_PATH).len(), 1);
+
+        // Keeps explicit --model while still using discovered primary URL.
+        let with_model =
+            resolve_session_target(&creds, None, Some(&server.backend_base_url()), false, Some("explicit-m".into()))
+                .await
+                .unwrap();
+        assert_eq!(with_model.model.as_deref(), Some("explicit-m"));
+        assert_eq!(server.requests_to(TBO_PRIMARY_PATH).len(), 2);
+
+        // --no-discovery skips tbo/primary even when --backend-url is set.
+        let bypassed =
+            resolve_session_target(&creds, None, Some(&server.backend_base_url()), true, None).await.unwrap();
+        assert!(!bypassed.discovered);
+        assert_eq!(bypassed.signaling_url, None);
+        assert_eq!(bypassed.model, None);
+        assert_eq!(server.requests_to(TBO_PRIMARY_PATH).len(), 2);
+
+        // Explicit --signaling-url skips tbo/primary even when --backend-url is set.
+        let direct =
+            resolve_session_target(&creds, Some(server.signaling_url()), Some(&server.backend_base_url()), false, None)
+                .await
+                .unwrap();
+        assert!(!direct.discovered);
+        assert_eq!(direct.signaling_url.as_deref(), Some(server.signaling_url().as_str()));
+        assert_eq!(server.requests_to(TBO_PRIMARY_PATH).len(), 2);
+
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn discovery_fails_fast_on_401_403_429_and_redacts_secrets() {
+        let creds = test_creds();
+        let prod_client = BackendClient::new().unwrap();
+        for (status, expected_snippet) in
+            [(401, "opendyv auth login"), (403, "OPENDYV_ACCOUNT_ID"), (429, "Wait before retrying")]
+        {
+            let err = apply_discovery_result(
+                Err(AuthError::Http {
+                    status,
+                    body: creds.redact_body(br#"{"error":{"message":"rejected synthetic-test-token acct-synthetic"}}"#),
+                }),
+                false,
+                &prod_client,
+                None,
+                &creds,
+            )
+            .unwrap_err();
+            let shown = err.to_string();
+            assert!(shown.contains(&status.to_string()), "{shown}");
+            assert!(shown.contains(expected_snippet), "{shown}");
+            assert!(shown.contains("--no-discovery"), "{shown}");
+            assert!(!shown.contains("synthetic-test-token"), "leaked token: {shown}");
+            assert!(!shown.contains("acct-synthetic"), "leaked account_id: {shown}");
+        }
+    }
+
+    #[test]
+    fn discovery_fallback_and_url_security_boundaries() {
+        let creds = test_creds();
+        let prod_client = BackendClient::new().unwrap();
+        let local_client = BackendClient::with_base_url("http://127.0.0.1:9000/backend-api").unwrap();
+
+        // Default backend falls back to default signaling URL on 500 or missing primary_url.
+        let fallback_500 = apply_discovery_result(
+            Err(AuthError::Http { status: 500, body: r#"{"error":{"message":"upstream"}}"#.into() }),
+            false,
+            &prod_client,
+            Some("keep-model".into()),
+            &creds,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_500,
+            ResolvedTarget { signaling_url: None, model: Some("keep-model".into()), discovered: false }
+        );
+
+        let fallback_missing_url = apply_discovery_result(
+            Ok(EngineDiscovery {
+                raw: serde_json::json!({"model": "discovered-default"}),
+                primary_url: None,
+                default_model: Some("discovered-default".into()),
+            }),
+            false,
+            &prod_client,
+            None,
+            &creds,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_missing_url,
+            ResolvedTarget { signaling_url: None, model: Some("discovered-default".into()), discovered: true }
+        );
+
+        // Explicit --backend-url refuses silent fallback to production on 500 or missing URL.
+        assert!(
+            apply_discovery_result(
+                Err(AuthError::Http { status: 500, body: "{}".into() }),
+                true,
+                &local_client,
+                None,
+                &creds,
+            )
+            .is_err()
+        );
+        assert!(
+            apply_discovery_result(
+                Ok(EngineDiscovery { raw: serde_json::json!({}), primary_url: None, default_model: None }),
+                true,
+                &local_client,
+                None,
+                &creds,
+            )
+            .is_err()
+        );
+
+        // Non-loopback backend cannot redirect credentials to plain http:// or an unapproved HTTPS origin.
+        let downgrade = apply_discovery_result(
+            Ok(EngineDiscovery {
+                raw: serde_json::json!({"url": "http://127.0.0.1:9000/realtime/sd"}),
+                primary_url: Some("http://127.0.0.1:9000/realtime/sd".into()),
+                default_model: None,
+            }),
+            false,
+            &prod_client,
+            None,
+            &creds,
+        )
+        .unwrap_err();
+        assert!(downgrade.to_string().contains("non-HTTPS"), "{downgrade}");
+
+        let unapproved_https = apply_discovery_result(
+            Ok(EngineDiscovery {
+                raw: serde_json::json!({"url": "https://evil.example/realtime/sd"}),
+                primary_url: Some("https://evil.example/realtime/sd".into()),
+                default_model: None,
+            }),
+            false,
+            &prod_client,
+            None,
+            &creds,
+        )
+        .unwrap_err();
+        assert!(unapproved_https.to_string().contains("not allowed"), "{unapproved_https}");
+    }
+
+    #[test]
+    fn connect_error_formats_signaling_401_403_429_without_leaking_credentials() {
+        let creds = test_creds();
+        let err = TransceiverError::SignalingRejected {
+            status: 403,
+            body: r#"{"error":{"message":"entitlement missing for \u0073ynthetic-test-token acct-synthetic"}}"#.into(),
+        };
+        let formatted = format_connect_error(&err, &creds).to_string();
+        assert!(formatted.contains("403 Forbidden"), "{formatted}");
+        assert!(formatted.contains("OPENDYV_ACCOUNT_ID"), "{formatted}");
+        assert!(!formatted.contains("synthetic-test-token"), "{formatted}");
+        assert!(!formatted.contains("acct-synthetic"), "{formatted}");
     }
 }

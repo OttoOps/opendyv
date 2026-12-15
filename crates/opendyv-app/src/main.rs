@@ -1,13 +1,18 @@
 mod gui;
 mod runner;
 
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::sync::Arc;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
-use opendyv_auth::{AuthError, BackendClient, resolve_credentials, start_codex_login};
+use opendyv_auth::{
+    AuthError, BackendClient, BackendErrorKind, Credentials, EngineDiscovery, UsageSummary, format_backend_error,
+    resolve_credentials, sanitize_diagnostic_text, start_codex_login, validate_discovered_signaling_url,
+};
 use opendyv_platform::{
     DesktopCommandExecutor, ExecutorConfig, OverlayState, collect_diagnostics, detect_display_server,
     detect_input_backend, list_displays_detailed, primary_display,
@@ -49,10 +54,16 @@ enum Commands {
     Run {
         /// Optional initial prompt to send as soon as `session.created` arrives
         prompt: Option<String>,
-        /// Override Skydive signaling URL (defaults to https://chatgpt.com/realtime/sd)
+        /// Override Skydive signaling URL (defaults to https://chatgpt.com/realtime/sd); skips tbo/primary discovery
         #[arg(long, env = "OPENDYV_SIGNALING_URL")]
         signaling_url: Option<String>,
-        /// Optional model override
+        /// Override the backend base URL for tbo/primary discovery (defaults to https://chatgpt.com/backend-api); plain http:// only for loopback
+        #[arg(long, env = "OPENDYV_BACKEND_URL", value_name = "URL")]
+        backend_url: Option<String>,
+        /// Skip tbo/primary backend discovery and connect directly to the signaling URL
+        #[arg(long)]
+        no_discovery: bool,
+        /// Optional model override (overrides default model from tbo/primary discovery)
         #[arg(long)]
         model: Option<String>,
         /// Reasoning effort (none, xlow, low, medium, high, xhigh, max)
@@ -117,6 +128,8 @@ async fn main() -> Result<()> {
         Commands::Run {
             prompt,
             signaling_url,
+            backend_url,
+            no_discovery,
             model,
             reasoning,
             fps,
@@ -130,6 +143,8 @@ async fn main() -> Result<()> {
             run_session(RunOptions {
                 initial_prompt: prompt,
                 signaling_url,
+                backend_url,
+                no_discovery,
                 model,
                 reasoning_effort: effort,
                 fps,
@@ -231,7 +246,7 @@ async fn cmd_auth_status() -> Result<()> {
 
 fn auth_status_error(err: &AuthError) -> String {
     match err {
-        AuthError::LegacyOverride(_) => err.to_string(),
+        AuthError::LegacyOverride(_) | AuthError::TokenExpired(_) => err.to_string(),
         _ => format!("Not signed in: {err}\nRun `opendyv auth login` or `codex login` to authenticate."),
     }
 }
@@ -271,6 +286,11 @@ fn ice_server_override(ice_servers: Vec<String>, no_ice_servers: bool) -> Option
     }
 }
 
+struct TboProbeSummary {
+    has_valid_primary: bool,
+    error_kind: Option<BackendErrorKind>,
+}
+
 async fn cmd_probe(backend_url: Option<&str>) -> Result<()> {
     let client = match backend_url {
         Some(base) => BackendClient::with_base_url(base)?,
@@ -278,28 +298,203 @@ async fn cmd_probe(backend_url: Option<&str>) -> Result<()> {
     };
     let creds = resolve_credentials().await?;
     println!("Probing Skydive backend endpoints at {} and {}...", client.tbo_primary_url(), client.usage_url());
-    match client.fetch_tbo_primary(&creds).await {
+    let _ = std::io::stdout().flush();
+
+    let tbo_result = client.fetch_tbo_primary(&creds).await;
+    let (tbo_section, tbo_summary) = format_tbo_primary_section(&client, tbo_result, &creds)?;
+    print!("{tbo_section}");
+    let _ = std::io::stdout().flush();
+
+    let usage_result = client.fetch_usage(&creds).await;
+    let usage_section = format_usage_section(usage_result, &tbo_summary, &creds);
+    print!("{usage_section}");
+    let _ = std::io::stdout().flush();
+    Ok(())
+}
+
+fn format_tbo_primary_section(
+    client: &BackendClient,
+    tbo_result: Result<EngineDiscovery, AuthError>,
+    creds: &Credentials,
+) -> Result<(String, TboProbeSummary)> {
+    let mut out = String::new();
+    let error_kind = tbo_result.as_ref().err().and_then(AuthError::http_diagnostic).map(|d| d.kind);
+    let mut has_valid_primary = false;
+
+    match tbo_result {
         Ok(engine) => {
-            println!("tbo/primary OK:");
+            let _ = writeln!(out, "tbo/primary OK:");
+            let primary_url_display = engine
+                .primary_url
+                .as_deref()
+                .map(|u| sanitize_diagnostic_text(&creds.redact(u)))
+                .unwrap_or_else(|| "(none)".into());
+            let default_model = engine
+                .default_model
+                .as_deref()
+                .map(|m| sanitize_diagnostic_text(&creds.redact(m)))
+                .unwrap_or_else(|| "(none)".into());
+            let _ = writeln!(out, "  Primary URL   : {primary_url_display}");
+            let _ = writeln!(out, "  Default model : {default_model}");
+
+            match engine.primary_url.as_deref() {
+                Some(url) => match validate_discovered_signaling_url(url, client.tbo_primary_url()) {
+                    Ok(_) => {
+                        has_valid_primary = true;
+                    }
+                    Err(reason) => {
+                        let _ =
+                            writeln!(out, "  Discovery warning: {}", sanitize_diagnostic_text(&creds.redact(&reason)));
+                    }
+                },
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "  Entitlement hint: tbo/primary returned no primary signaling URL; your account may not have an assigned Skydive engine (use --signaling-url or --no-discovery to connect directly)."
+                    );
+                }
+            }
+
             let mut raw = engine.raw;
             creds.redact_json(&mut raw);
-            println!("{}", creds.redact(&serde_json::to_string_pretty(&raw)?));
+            let _ = writeln!(out, "{}", creds.redact(&serde_json::to_string_pretty(&raw)?));
         }
         Err(err) => {
-            println!("tbo/primary error: {err}");
+            let _ = writeln!(out, "{}", format_backend_error("tbo/primary", &err, creds));
         }
     }
-    match client.fetch_usage(&creds).await {
+
+    Ok((out, TboProbeSummary { has_valid_primary, error_kind }))
+}
+
+fn format_usage_section(
+    usage_result: Result<UsageSummary, AuthError>,
+    tbo_summary: &TboProbeSummary,
+    creds: &Credentials,
+) -> String {
+    let mut out = String::new();
+    match usage_result {
         Ok(usage) => {
-            let plan = usage.plan_type.as_deref().map(|plan| creds.redact(plan));
-            let summary = format!("plan={plan:?}, rate_limit_reached={:?}", usage.rate_limit_reached);
-            println!("wham/usage OK ({})", creds.redact(&summary));
+            let plan_display = usage
+                .plan_type
+                .as_deref()
+                .map(|p| sanitize_diagnostic_text(&creds.redact(p)))
+                .unwrap_or_else(|| "(unknown)".into());
+            let rate_status = format_rate_limit_status(&usage);
+
+            let _ = writeln!(out, "wham/usage OK:");
+            let _ = writeln!(out, "  Plan          : {plan_display}");
+            let _ = writeln!(out, "  Rate limit    : {rate_status}");
+            if let Some(credits) = format_credits_status(&usage) {
+                let _ = writeln!(out, "  Credits       : {credits}");
+            }
+
+            if usage.is_rate_limited() {
+                if let Some(secs) = usage.reset_after_seconds() {
+                    let _ = writeln!(
+                        out,
+                        "  Rate-limit hint: Usage rate limit is currently reached (resets in {secs}s); wait before starting a Skydive session."
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  Rate-limit hint: Usage rate limit is currently reached; wait before starting a Skydive session."
+                    );
+                }
+            }
+
+            if let Some(hint) =
+                entitlement_hint(&usage, &plan_display, tbo_summary.has_valid_primary, tbo_summary.error_kind)
+            {
+                let _ = writeln!(out, "  Entitlement hint: {hint}");
+            }
         }
         Err(err) => {
-            println!("wham/usage error: {err}");
+            let _ = writeln!(out, "{}", format_backend_error("wham/usage", &err, creds));
         }
     }
-    Ok(())
+    out
+}
+
+#[cfg(test)]
+fn format_probe_report(
+    client: &BackendClient,
+    tbo_result: Result<EngineDiscovery, AuthError>,
+    usage_result: Result<UsageSummary, AuthError>,
+    creds: &Credentials,
+) -> Result<String> {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Probing Skydive backend endpoints at {} and {}...",
+        client.tbo_primary_url(),
+        client.usage_url()
+    );
+    let (tbo_section, summary) = format_tbo_primary_section(client, tbo_result, creds)?;
+    out.push_str(&tbo_section);
+    out.push_str(&format_usage_section(usage_result, &summary, creds));
+    Ok(out)
+}
+
+fn format_rate_limit_status(usage: &UsageSummary) -> String {
+    let base = if usage.rate_limit_reached == Some(true) {
+        "reached"
+    } else if usage.rate_limit_allowed() == Some(false) {
+        "blocked (allowed=false)"
+    } else if usage.rate_limit_reached == Some(false) || usage.rate_limit_allowed() == Some(true) {
+        "ok"
+    } else {
+        "unknown"
+    };
+
+    let mut details = Vec::new();
+    if let Some(used) = usage.primary_used_percent() {
+        details.push(format!("used={used}%"));
+    }
+    if let Some(reset) = usage.reset_after_seconds() {
+        details.push(format!("resets in {reset}s"));
+    }
+    if details.is_empty() { base.to_string() } else { format!("{base} ({})", details.join(", ")) }
+}
+
+fn format_credits_status(usage: &UsageSummary) -> Option<&'static str> {
+    if usage.unlimited_credits() == Some(true) {
+        Some("unlimited")
+    } else {
+        match usage.has_credits() {
+            Some(true) => Some("available"),
+            Some(false) => Some("none"),
+            None => None,
+        }
+    }
+}
+
+fn entitlement_hint(
+    usage: &UsageSummary,
+    plan_display: &str,
+    tbo_has_primary: bool,
+    tbo_error_kind: Option<BackendErrorKind>,
+) -> Option<String> {
+    if tbo_error_kind == Some(BackendErrorKind::Unauthorized) {
+        return None;
+    }
+    if usage.plan_type.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("free")) {
+        return Some(
+            "Plan is 'free'; Skydive access generally requires an eligible paid ChatGPT plan or workspace.".into(),
+        );
+    }
+    if tbo_error_kind == Some(BackendErrorKind::Forbidden) {
+        return Some(format!(
+            "Account authenticated on plan '{plan_display}', but tbo/primary returned 403 Forbidden; verify Skydive entitlement for this plan/workspace or check OPENDYV_ACCOUNT_ID."
+        ));
+    }
+    if tbo_has_primary && usage.is_within_rate_limit() {
+        return Some(format!("Plan '{plan_display}' has an assigned Skydive engine and usage is within rate limits."));
+    }
+    if tbo_has_primary && !usage.is_rate_limited() {
+        return Some(format!("Plan '{plan_display}' has an assigned Skydive engine (rate-limit status not reported)."));
+    }
+    None
 }
 
 fn parse_reasoning(s: &str) -> Option<ReasoningEffort> {
@@ -326,6 +521,11 @@ mod tests {
         let migration = AuthError::LegacyOverride("MYDIVE_ACCOUNT_ID to OPENDYV_ACCOUNT_ID");
         assert_eq!(auth_status_error(&migration), migration.to_string());
         assert!(auth_status_error(&AuthError::NotSignedIn("no tokens".into())).contains("opendyv auth login"));
+
+        let expired = AuthError::TokenExpired("OAuth access token expired.".into());
+        let shown = auth_status_error(&expired);
+        assert_eq!(shown, expired.to_string());
+        assert_eq!(shown.matches("opendyv auth login").count(), 1, "{shown}");
     }
 
     fn run_ice(args: &[&str]) -> Option<Vec<String>> {
@@ -393,5 +593,128 @@ mod tests {
             Cli::try_parse_from(["opendyv", "probe", "--backend-url", "http://127.0.0.1:9000/backend-api"]).unwrap();
         let Commands::Probe { backend_url } = cli.command else { panic!("not a probe command") };
         assert_eq!(backend_url.as_deref(), Some("http://127.0.0.1:9000/backend-api"));
+    }
+
+    #[test]
+    fn run_parses_backend_url_and_no_discovery_flags() {
+        let cli = Cli::try_parse_from([
+            "opendyv",
+            "run",
+            "--backend-url",
+            "http://127.0.0.1:9000/backend-api",
+            "--no-discovery",
+        ])
+        .unwrap();
+        let Commands::Run { backend_url, no_discovery, .. } = cli.command else { panic!("not a run command") };
+        assert_eq!(backend_url.as_deref(), Some("http://127.0.0.1:9000/backend-api"));
+        assert!(no_discovery);
+    }
+
+    #[test]
+    fn probe_report_surfaces_plan_rate_limit_and_entitlement_hints_without_leaking_secrets() {
+        let creds = Credentials {
+            access_token: "synthetic-secret-token".into(),
+            account_id: Some("acct-synthetic".into()),
+            source: opendyv_auth::AuthSource::EnvVar,
+        };
+
+        let client = BackendClient::with_base_url("http://127.0.0.1:9000/backend-api").unwrap();
+
+        let engine = EngineDiscovery {
+            raw: serde_json::json!({
+                "url": "http+skydive-v1://127.0.0.1:9000/realtime/sd",
+                "model": "synthetic-model",
+                "echo": "synthetic-secret-token acct-synthetic"
+            }),
+            primary_url: Some("http+skydive-v1://127.0.0.1:9000/realtime/sd".into()),
+            default_model: Some("synthetic-model".into()),
+        };
+        let usage = UsageSummary {
+            raw: serde_json::json!({
+                "plan_type": "pro",
+                "rate_limit": {
+                    "limit_reached": true,
+                    "primary_window": { "used_percent": 100, "reset_after_seconds": 300 }
+                },
+                "credits": { "has_credits": true, "unlimited": false }
+            }),
+            plan_type: Some("pro".into()),
+            rate_limit_reached: Some(true),
+        };
+        let report = format_probe_report(&client, Ok(engine), Ok(usage), &creds).unwrap();
+        assert!(report.contains("Primary URL   : http+skydive-v1://127.0.0.1:9000/realtime/sd"), "{report}");
+        assert!(report.contains("Default model : synthetic-model"), "{report}");
+        assert!(report.contains("Plan          : pro"), "{report}");
+        assert!(report.contains("Rate limit    : reached (used=100%, resets in 300s)"), "{report}");
+        assert!(report.contains("Credits       : available"), "{report}");
+        assert!(report.contains("Rate-limit hint:"), "{report}");
+        assert!(!report.contains("synthetic-secret-token"), "leaked token: {report}");
+        assert!(!report.contains("acct-synthetic"), "leaked account_id: {report}");
+
+        let forbidden_report = format_probe_report(
+            &client,
+            Err(AuthError::Http { status: 403, body: r#"{"error":{"message":"account mismatch"}}"#.into() }),
+            Ok(UsageSummary {
+                raw: serde_json::json!({ "plan_type": "plus", "rate_limit": { "limit_reached": false } }),
+                plan_type: Some("plus".into()),
+                rate_limit_reached: Some(false),
+            }),
+            &creds,
+        )
+        .unwrap();
+        assert!(forbidden_report.contains("403 Forbidden"), "{forbidden_report}");
+        assert!(forbidden_report.contains("Entitlement hint:"), "{forbidden_report}");
+        assert!(forbidden_report.contains("OPENDYV_ACCOUNT_ID"), "{forbidden_report}");
+
+        let free_report = format_probe_report(
+            &client,
+            Ok(EngineDiscovery { raw: serde_json::json!({}), primary_url: None, default_model: None }),
+            Ok(UsageSummary {
+                raw: serde_json::json!({ "plan_type": "free\x1b[31m", "rate_limit": { "limit_reached": false } }),
+                plan_type: Some("free\x1b[31m".into()),
+                rate_limit_reached: Some(false),
+            }),
+            &creds,
+        )
+        .unwrap();
+        assert!(free_report.contains("tbo/primary returned no primary signaling URL"), "{free_report}");
+        assert!(!free_report.contains('\x1b'), "ANSI escape was not stripped: {free_report:?}");
+
+        let unknown_usage_report = format_probe_report(
+            &client,
+            Ok(EngineDiscovery {
+                raw: serde_json::json!({ "url": "http+skydive-v1://127.0.0.1:9000/realtime/sd" }),
+                primary_url: Some("http+skydive-v1://127.0.0.1:9000/realtime/sd".into()),
+                default_model: None,
+            }),
+            Ok(UsageSummary {
+                raw: serde_json::json!({ "plan_type": "pro" }),
+                plan_type: Some("pro".into()),
+                rate_limit_reached: None,
+            }),
+            &creds,
+        )
+        .unwrap();
+        assert!(unknown_usage_report.contains("Rate limit    : unknown"), "{unknown_usage_report}");
+        assert!(!unknown_usage_report.contains("within rate limits"), "{unknown_usage_report}");
+        assert!(unknown_usage_report.contains("rate-limit status not reported"), "{unknown_usage_report}");
+
+        let bad_url_report = format_probe_report(
+            &client,
+            Ok(EngineDiscovery {
+                raw: serde_json::json!({ "url": "https://evil.example/realtime/sd" }),
+                primary_url: Some("https://evil.example/realtime/sd".into()),
+                default_model: None,
+            }),
+            Ok(UsageSummary {
+                raw: serde_json::json!({ "plan_type": "pro", "rate_limit": { "limit_reached": false } }),
+                plan_type: Some("pro".into()),
+                rate_limit_reached: Some(false),
+            }),
+            &creds,
+        )
+        .unwrap();
+        assert!(bad_url_report.contains("Discovery warning:"), "{bad_url_report}");
+        assert!(!bad_url_report.contains("assigned Skydive engine"), "{bad_url_report}");
     }
 }

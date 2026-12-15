@@ -5,7 +5,11 @@ pub mod target;
 use std::fmt;
 use std::time::Duration;
 
-pub use backend::{BackendClient, EngineDiscovery, UsageSummary};
+pub use backend::{
+    BackendClient, BackendErrorKind, BackendHttpDiagnostic, DEFAULT_BACKEND_TIMEOUT, EngineDiscovery,
+    MAX_BACKEND_RESPONSE_BYTES, UsageSummary, format_backend_error, sanitize_diagnostic_text,
+    validate_discovered_signaling_url,
+};
 pub use codex::{
     AuthSource, DEFAULT_EXPIRY_LEEWAY, TokenFreshness, inspect_token_freshness, inspect_token_freshness_at,
     resolve_credentials, resolve_from_auth_file, start_codex_login,
@@ -22,15 +26,38 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    /// Replaces the access token in already-decoded text bound for output or logs.
+    /// Replaces the access token (and account ID, if present) in already-decoded text bound for output or logs.
     pub fn redact(&self, text: &str) -> String {
-        if self.access_token.is_empty() { text.to_string() } else { text.replace(&self.access_token, "<redacted>") }
+        let mut secrets: [&str; 2] = [self.access_token.as_str(), self.account_id.as_deref().unwrap_or("")];
+        if secrets[1].len() > secrets[0].len() {
+            secrets.swap(0, 1);
+        }
+        let active: Vec<&str> = secrets.into_iter().filter(|s| !s.is_empty()).collect();
+        if active.is_empty() || !active.iter().any(|s| text.contains(s)) {
+            return text.to_string();
+        }
+        if active.len() == 1 {
+            return text.replace(active[0], "<redacted>");
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while !rest.is_empty() {
+            if let Some(&matched) = active.iter().find(|&&secret| rest.starts_with(secret)) {
+                out.push_str("<redacted>");
+                rest = &rest[matched.len()..];
+            } else {
+                let ch = rest.chars().next().expect("non-empty str");
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        out
     }
 
     /// Redacts decoded JSON keys and string values in place, so serializing the result cannot re-escape a
-    /// token past the redactor.
+    /// token or account ID past the redactor.
     pub fn redact_json(&self, value: &mut serde_json::Value) {
-        if self.access_token.is_empty() {
+        if self.access_token.is_empty() && self.account_id.as_deref().unwrap_or("").is_empty() {
             return;
         }
         match value {
@@ -122,7 +149,7 @@ pub enum AuthError {
     AppServer(String),
     #[error("refused backend target: {0}")]
     InvalidTarget(#[from] TargetError),
-    #[error("HTTP error ({status}): {body}")]
+    #[error("{}", crate::backend::BackendHttpDiagnostic::from_http(*status, body))]
     Http { status: u16, body: String },
     #[error("network error: {0}")]
     Network(#[from] reqwest::Error),
@@ -130,6 +157,16 @@ pub enum AuthError {
     Io(#[from] std::io::Error),
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl AuthError {
+    /// Returns structured diagnostic metadata when this error is an HTTP failure from the backend.
+    pub fn http_diagnostic(&self) -> Option<BackendHttpDiagnostic> {
+        match self {
+            Self::Http { status, body } => Some(BackendHttpDiagnostic::from_http(*status, body)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -206,5 +243,30 @@ mod tests {
         let mis_display = format!("{mispopulated}");
         assert!(!mis_debug.contains(&jwt), "Debug leaked mispopulated account_id: {mis_debug}");
         assert!(!mis_display.contains(&jwt), "Display leaked mispopulated account_id: {mis_display}");
+    }
+
+    #[test]
+    fn redacts_account_id_and_overlapping_secrets_without_corrupting_placeholder() {
+        let creds = Credentials {
+            access_token: "tok-prefix-acct-synthetic".into(),
+            account_id: Some("acct-synthetic".into()),
+            source: AuthSource::EnvVar,
+        };
+        assert_eq!(
+            creds.redact("token=tok-prefix-acct-synthetic account=acct-synthetic"),
+            "token=<redacted> account=<redacted>"
+        );
+        assert_eq!(
+            creds.redact_body(br#"{"acct":"acct-synthetic","tok":"\u0074ok-prefix-acct-synthetic"}"#),
+            r#"{"acct":"<redacted>","tok":"<redacted>"}"#
+        );
+
+        // Even if a secret is a substring of "<redacted>", single-pass replacement must not re-match placeholder text.
+        let tricky = Credentials {
+            access_token: "synthetic-token".into(),
+            account_id: Some("red".into()),
+            source: AuthSource::EnvVar,
+        };
+        assert_eq!(tricky.redact("a synthetic-token b red c"), "a <redacted> b <redacted> c");
     }
 }

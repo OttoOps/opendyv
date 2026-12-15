@@ -91,20 +91,26 @@ impl SignalingClient {
             headers.insert(HeaderName::from_static("x-skydive-preview"), val);
         }
 
-        debug!("Posting Skydive WebRTC offer ({} bytes) to {}", payload.len(), self.endpoint);
+        let origin = creds.redact(&self.endpoint.origin().ascii_serialization());
+        debug!("Posting Skydive WebRTC offer ({} bytes) to {origin}", payload.len());
 
-        let resp = self.http.post(self.endpoint.clone()).headers(headers).body(payload).send().await?;
+        let resp = self
+            .http
+            .post(self.endpoint.clone())
+            .headers(headers)
+            .body(payload)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         let status = resp.status();
         let cache_expires_at =
             resp.headers().get("openai-cache-expires-at").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
         if !status.is_success() {
-            return Err(TransceiverError::SignalingRejected {
-                status: status.as_u16(),
-                body: creds.read_error_body(resp).await?,
-            });
+            let body = creds.read_error_body(resp).await.unwrap_or_else(|_| "<error body unreadable>".to_string());
+            return Err(TransceiverError::SignalingRejected { status: status.as_u16(), body });
         }
-        let body = resp.bytes().await?;
+        let body = resp.bytes().await.map_err(reqwest::Error::without_url)?;
 
         let answer: AnswerResponse = serde_json::from_slice(&body).map_err(|e| {
             TransceiverError::InvalidAnswer(format!(
@@ -179,5 +185,52 @@ mod tests {
             Err(TransceiverError::InvalidUrl(msg)) if msg.contains("loopback")
         ));
         assert!(normalize_signaling_url("ws://127.0.0.1/realtime/sd").is_err());
+    }
+
+    #[tokio::test]
+    async fn truncated_error_body_preserves_signaling_http_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/realtime/sd", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1 << 16];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let response = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"error\":";
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+        let creds = Credentials {
+            access_token: "synthetic-test-token".into(),
+            account_id: None,
+            source: opendyv_auth::AuthSource::EnvVar,
+        };
+        let client = SignalingClient::new(Some(&endpoint), None).unwrap();
+        let err = client.exchange_offer(&creds, SkydiveAppBootstrap::default(), "v=0".into()).await.unwrap_err();
+        server.await.unwrap();
+        assert!(
+            matches!(err, TransceiverError::SignalingRejected { status: 403, ref body } if body == "<error body unreadable>"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn transport_error_strips_signaling_url_secrets() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let endpoint = format!("http://{addr}/realtime/sd/synthetic-path-secret?sig=synthetic-query-secret");
+        let creds = Credentials {
+            access_token: "synthetic-test-token".into(),
+            account_id: None,
+            source: opendyv_auth::AuthSource::EnvVar,
+        };
+        let client = SignalingClient::new(Some(&endpoint), None).unwrap();
+        let err = client.exchange_offer(&creds, SkydiveAppBootstrap::default(), "v=0".into()).await.unwrap_err();
+        let shown = err.to_string();
+        assert!(matches!(err, TransceiverError::Network(_)), "{shown}");
+        assert!(!shown.contains("synthetic-path-secret"), "leaked URL path: {shown}");
+        assert!(!shown.contains("synthetic-query-secret"), "leaked URL query: {shown}");
     }
 }
