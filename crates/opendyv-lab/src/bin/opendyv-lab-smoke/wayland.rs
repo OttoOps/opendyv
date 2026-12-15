@@ -180,13 +180,13 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     ensure!(dry_run_conns == 0, "Wayland --dry-run opened {dry_run_conns} EIS socket connection(s), expected 0");
     (context.say)("dry-run (wayland EIS env): verified 0 connections opened to $LIBEI_SOCKET");
 
-    let baseline = video_nodes(supervisor, deadline(context.timeout)?)?;
+    let baseline = supervisor.wait_for(context.timeout, "initial PipeWire video snapshot", video_nodes)?;
     let mut live_sessions = 0;
     crate::e2e::verify_live(supervisor, context, &mut log, &mut wl_barrier, |sup, until| {
         let remaining = || until.saturating_duration_since(Instant::now());
         let (_, traces) = eis_bridge.sync_snapshot(sup, remaining())?;
         sup.wait_for(remaining(), "live PipeWire video nodes to disappear", |sup, end| {
-            Ok(video_nodes(sup, end)?.is_subset(&baseline).then_some(()))
+            Ok(video_nodes(sup, end)?.filter(|nodes| nodes.is_subset(&baseline)))
         })?;
         live_sessions += 1;
         verify_eis_lifecycle_traces(&traces, live_sessions)
@@ -231,9 +231,14 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     Ok(())
 }
 
-fn video_nodes(supervisor: &mut Supervisor, until: Instant) -> Result<HashSet<u64>> {
-    let dump = supervisor.run("pw-dump", [] as [&str; 0], until)?;
-    let objects: Vec<Value> = serde_json::from_slice(&dump.stdout)?;
+fn video_nodes(supervisor: &mut Supervisor, until: Instant) -> Result<Option<HashSet<u64>>> {
+    let dump = supervisor.run("pw-dump", ["-N"], until)?;
+    parse_video_nodes(&dump.stdout)
+}
+
+fn parse_video_nodes(dump: &[u8]) -> Result<Option<HashSet<u64>>> {
+    // PipeWire 1.0.x can emit partial JSON when nodes disappear mid-snapshot.
+    let Ok(objects) = serde_json::from_slice::<Vec<Value>>(dump) else { return Ok(None) };
     objects
         .iter()
         .filter(|obj| obj["type"] == "PipeWire:Interface:Node")
@@ -243,8 +248,12 @@ fn video_nodes(supervisor: &mut Supervisor, until: Instant) -> Result<HashSet<u6
                 class.starts_with("Video/Source") || matches!(class, "Stream/Output/Video" | "Stream/Input/Video")
             })
         })
-        .map(|props| props["object.serial"].as_u64().context("missing PipeWire video node serial"))
-        .collect()
+        .map(|props| {
+            let serial = &props["object.serial"];
+            serial.as_u64().or_else(|| serial.as_str()?.parse().ok()).context("missing PipeWire video node serial")
+        })
+        .collect::<Result<_>>()
+        .map(Some)
 }
 
 fn capture_screen(supervisor: &mut Supervisor, until: Instant, path: &Path) -> Result<Frame> {
@@ -1934,6 +1943,14 @@ fn serve_eis_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_pipewire_snapshots_cannot_confirm_teardown() {
+        assert_eq!(parse_video_nodes(br#"[{"type":"PipeWire:Interface:Node","#).unwrap(), None);
+        let active = br#"[{"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Video/Source","object.serial":42}}}]"#;
+        assert_eq!(parse_video_nodes(active).unwrap(), Some(HashSet::from([42])));
+        assert_eq!(parse_video_nodes(br#"[{"type":"PipeWire:Interface:Core"}]"#).unwrap(), Some(HashSet::new()));
+    }
 
     #[test]
     fn silent_compositor_cannot_block_registry_timeout() {

@@ -171,10 +171,8 @@ fn ready(id: &str, command: CommandBody) -> CommandUpdate {
     }
 }
 
-fn overlay_updates() -> Result<Vec<CommandUpdate>> {
-    let mut updates = overlay_commands().iter().map(update).collect::<serde_json::Result<Vec<_>>>()?;
-    updates.push(ready("clear", CommandBody::empty(CommandKind::ClearAnnotations)));
-    Ok(updates)
+fn drawing_updates() -> serde_json::Result<Vec<CommandUpdate>> {
+    overlay_commands().iter().map(update).collect()
 }
 
 fn results_complete(seen: &PeerObservation, start: usize, ids: &[String]) -> Result<bool> {
@@ -260,7 +258,8 @@ fn dry_run(supervisor: &mut Supervisor, context: &Context, env: &[(&str, &str)],
     let wait = context.timeout;
     let mut updates: Vec<_> = all_desktop_input_commands().into_iter().map(|(id, cmd)| ready(id, cmd)).collect();
     if video {
-        updates.extend(overlay_updates()?);
+        updates.extend(drawing_updates()?);
+        updates.push(ready("clear", CommandBody::empty(CommandKind::ClearAnnotations)));
     }
     let mut ids: Vec<_> = updates.iter().map(|u| u.id.clone()).collect();
     let peer = MockPeer::with_open_script(vec![PeerAction::SessionCreated, PeerAction::commands(1, updates)]);
@@ -414,7 +413,10 @@ pub fn verify_live(
             let mut session = LiveSession { runtime, peer, wait, batch: 0, ids: Vec::new() };
             if scenario == Scenario::Live {
                 input_verify::verify_input_commands(supervisor, log, &mut session, wait, "live", context.say)?;
-                session.commands(supervisor, overlay_updates()?)?;
+                session.commands(supervisor, drawing_updates()?)?;
+                verify_frame(supervisor, context, peer)?;
+                assert_no_trailing_events_via_barrier(supervisor, log, wait, "live drawings", request_marker)?;
+                session.execute_ok(supervisor, "clear", CommandBody::empty(CommandKind::ClearAnnotations))?;
             } else {
                 let holds = [("button", "hold left"), ("shift", "hold shift"), ("control", "hold ctrl")];
                 let updates =
