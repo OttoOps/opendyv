@@ -10,12 +10,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 use opendyv_auth::{
-    AuthError, BackendClient, BackendErrorKind, Credentials, EngineDiscovery, UsageSummary, format_backend_error,
-    resolve_credentials, sanitize_diagnostic_text, start_codex_login, validate_discovered_signaling_url,
+    AuthError, AuthSource, BackendClient, BackendErrorKind, Credentials, EngineDiscovery, TokenFreshness, UsageSummary,
+    format_backend_error, resolve_credentials, resolve_from_auth_file, sanitize_diagnostic_text, start_codex_login,
+    validate_discovered_signaling_url,
 };
 use opendyv_platform::{
-    DesktopCommandExecutor, ExecutorConfig, OverlayState, collect_diagnostics, detect_display_server,
-    detect_input_backend, list_displays_detailed, primary_display,
+    DesktopCommandExecutor, ExecutorConfig, LinuxCapabilities, OverlayState, PlatformDiagnostics, ReadinessCheck,
+    ReadinessStatus, collect_diagnostics, detect_display_server, detect_input_backend, list_displays_detailed,
+    primary_display,
 };
 use opendyv_protocol::{ReasoningEffort, parse_dsl_line};
 
@@ -233,44 +235,498 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn cmd_doctor(as_json: bool) -> Result<()> {
-    let diag = collect_diagnostics();
-    let auth_status = match resolve_credentials().await {
-        Ok(creds) => serde_json::json!({
-            "authenticated": true,
-            "account_id": creds.account_id,
-            "source": format!("{:?}", creds.source),
-        }),
-        Err(err) => serde_json::json!({
-            "authenticated": false,
-            "error": err.to_string(),
-        }),
+struct DoctorAuthReport {
+    authenticated: bool,
+    account_id_present: bool,
+    source: Option<&'static str>,
+    freshness: Option<TokenFreshness>,
+    status: ReadinessStatus,
+    summary: String,
+    error: Option<String>,
+    remediation: Vec<String>,
+}
+
+impl DoctorAuthReport {
+    fn to_readiness_check(&self) -> ReadinessCheck {
+        ReadinessCheck { status: self.status, summary: self.summary.clone(), remediation: self.remediation.clone() }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "authenticated": self.authenticated,
+            "account_id_present": self.account_id_present,
+            "source": self.source,
+            "freshness": self.freshness,
+            "status": self.status,
+            "summary": self.summary,
+            "error": self.error,
+            "remediation": self.remediation,
+        })
+    }
+}
+
+struct DoctorReadiness {
+    overall: ReadinessStatus,
+    capture: ReadinessCheck,
+    input: ReadinessCheck,
+    audio: ReadinessCheck,
+    auth: ReadinessCheck,
+}
+
+impl DoctorReadiness {
+    fn from_parts(platform: &PlatformDiagnostics, auth: &DoctorAuthReport) -> Self {
+        let capture = platform.readiness.capture.clone();
+        let input = platform.readiness.input.clone();
+        let audio = platform.readiness.audio.clone();
+        let auth_check = auth.to_readiness_check();
+        let overall = compute_overall_readiness(&capture, &input, &audio, &auth_check);
+        Self { overall, capture, input, audio, auth: auth_check }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "overall": self.overall,
+            "capture": self.capture,
+            "input": self.input,
+            "audio": self.audio,
+            "auth": self.auth,
+        })
+    }
+}
+
+struct DoctorReport {
+    platform: PlatformDiagnostics,
+    auth: DoctorAuthReport,
+    readiness: DoctorReadiness,
+}
+
+impl DoctorReport {
+    fn new(platform: PlatformDiagnostics, auth: DoctorAuthReport) -> Self {
+        let readiness = DoctorReadiness::from_parts(&platform, &auth);
+        Self { platform, auth, readiness }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "platform": self.platform,
+            "auth": self.auth.to_json(),
+            "readiness": self.readiness.to_json(),
+        })
+    }
+}
+
+fn auth_source_name(source: &AuthSource) -> &'static str {
+    match source {
+        AuthSource::EnvVar => "env_var",
+        AuthSource::CodexAuthFile(_) => "codex_auth_file",
+        AuthSource::CodexAppServer(_) => "codex_app_server",
+    }
+}
+
+fn compute_overall_readiness(
+    capture: &ReadinessCheck,
+    input: &ReadinessCheck,
+    audio: &ReadinessCheck,
+    auth: &ReadinessCheck,
+) -> ReadinessStatus {
+    if matches!(capture.status, ReadinessStatus::Unavailable)
+        || matches!(input.status, ReadinessStatus::Unavailable)
+        || matches!(auth.status, ReadinessStatus::Unavailable)
+    {
+        ReadinessStatus::Unavailable
+    } else if matches!(capture.status, ReadinessStatus::Degraded)
+        || matches!(input.status, ReadinessStatus::Degraded)
+        || matches!(auth.status, ReadinessStatus::Degraded)
+        || !matches!(audio.status, ReadinessStatus::Ready)
+    {
+        ReadinessStatus::Degraded
+    } else {
+        ReadinessStatus::Ready
+    }
+}
+
+fn sanitize_auth_error_text(raw: &str, env_token: Option<&str>, env_account_id: Option<&str>) -> String {
+    let redacted = if env_token.is_some() || env_account_id.is_some() {
+        let dummy = Credentials {
+            access_token: env_token.unwrap_or_default().to_string(),
+            account_id: env_account_id.map(str::to_string),
+            source: AuthSource::EnvVar,
+        };
+        dummy.redact(raw)
+    } else {
+        raw.to_string()
+    };
+    sanitize_diagnostic_text(&redacted)
+}
+
+fn evaluate_doctor_auth(
+    result: Result<Credentials, AuthError>,
+    codex_cli_found: bool,
+    now_unix: Option<i64>,
+    env_token: Option<&str>,
+    env_account_id: Option<&str>,
+) -> DoctorAuthReport {
+    match result {
+        Ok(creds) => {
+            let source = auth_source_name(&creds.source);
+            let account_id_present = creds.account_id.is_some();
+            let freshness = match now_unix {
+                Some(now) => creds.freshness_at(now, opendyv_auth::DEFAULT_EXPIRY_LEEWAY),
+                None => creds.freshness(),
+            };
+            let is_env = matches!(creds.source, AuthSource::EnvVar);
+
+            let (authenticated, status, summary, remediation) = match &freshness {
+                TokenFreshness::Valid { .. } => {
+                    (true, ReadinessStatus::Ready, format!("Authenticated via {source} ({freshness})"), Vec::new())
+                }
+                TokenFreshness::NearExpiry { .. } => {
+                    let hint = if is_env {
+                        "Refresh OPENDYV_ACCESS_TOKEN or unset it and run: opendyv auth login".into()
+                    } else {
+                        "Refresh credentials: opendyv auth status (or re-authenticate: opendyv auth login)".into()
+                    };
+                    (true, ReadinessStatus::Degraded, format!("Authenticated via {source} ({freshness})"), vec![hint])
+                }
+                TokenFreshness::Expired { .. } => {
+                    let hint = if is_env {
+                        "Replace expired OPENDYV_ACCESS_TOKEN or unset it and run: opendyv auth login".into()
+                    } else {
+                        "Refresh or re-authenticate: opendyv auth status (or opendyv auth login / codex login)".into()
+                    };
+                    (
+                        false,
+                        ReadinessStatus::Unavailable,
+                        format!("Credentials from {source} are {freshness}"),
+                        vec![hint],
+                    )
+                }
+                TokenFreshness::Malformed => {
+                    let hint = if is_env {
+                        "Check OPENDYV_ACCESS_TOKEN or unset it and run: opendyv auth login".into()
+                    } else {
+                        "Re-authenticate: opendyv auth login (or codex login)".into()
+                    };
+                    (
+                        false,
+                        ReadinessStatus::Unavailable,
+                        format!("Credentials from {source} contain a malformed JWT"),
+                        vec![hint],
+                    )
+                }
+                TokenFreshness::MissingExpiry => (
+                    true,
+                    ReadinessStatus::Degraded,
+                    format!("Authenticated via {source} ({freshness})"),
+                    vec!["Verify live token validity: opendyv probe".into()],
+                ),
+                TokenFreshness::NonJwt => (
+                    true,
+                    ReadinessStatus::Degraded,
+                    format!("Authenticated via {source} ({freshness}; expiry cannot be verified locally)"),
+                    vec!["Verify live token validity: opendyv probe".into()],
+                ),
+            };
+
+            DoctorAuthReport {
+                authenticated,
+                account_id_present,
+                source: Some(source),
+                freshness: Some(freshness),
+                status,
+                summary,
+                error: None,
+                remediation,
+            }
+        }
+        Err(err) => {
+            let sanitized_err = sanitize_auth_error_text(&err.to_string(), env_token, env_account_id);
+            let (summary, remediation) = match &err {
+                AuthError::LegacyOverride(rename) => (
+                    "Legacy MYDIVE_* environment variables detected".into(),
+                    vec![format!("Rename {rename} or unset the legacy MYDIVE_* variables")],
+                ),
+                AuthError::TokenExpired(_) => {
+                    ("OAuth token expired".into(), vec!["Re-authenticate: opendyv auth login (or codex login)".into()])
+                }
+                AuthError::CodexNotFound => (
+                    "Codex CLI not found".into(),
+                    vec!["Install the codex CLI or set CODEX_CLI_PATH, then run: opendyv auth login".into()],
+                ),
+                AuthError::NotSignedIn(_) if codex_cli_found => (
+                    "Not signed in locally (no auth.json found; codex CLI detected)".into(),
+                    vec![
+                        "Check Codex keyring/app-server session: opendyv auth status".into(),
+                        "Or sign in: opendyv auth login".into(),
+                    ],
+                ),
+                _ => (
+                    "Not signed in to ChatGPT/Codex".into(),
+                    vec!["Sign in: opendyv auth login (or codex login / set OPENDYV_ACCESS_TOKEN)".into()],
+                ),
+            };
+
+            DoctorAuthReport {
+                authenticated: false,
+                account_id_present: false,
+                source: None,
+                freshness: None,
+                status: ReadinessStatus::Unavailable,
+                summary,
+                error: Some(sanitized_err),
+                remediation,
+            }
+        }
+    }
+}
+
+/// Inspects local authentication state non-mutatingly for `opendyv doctor` without spawning
+/// `codex app-server`, acquiring refresh locks, or triggering network token rotation.
+async fn inspect_doctor_auth() -> DoctorAuthReport {
+    let env_token = std::env::var("OPENDYV_ACCESS_TOKEN").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let env_account_id =
+        std::env::var("OPENDYV_ACCOUNT_ID").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let has_legacy_override =
+        std::env::var_os("MYDIVE_ACCESS_TOKEN").is_some() || std::env::var_os("MYDIVE_ACCOUNT_ID").is_some();
+    let codex_cli_found = opendyv_auth::codex::locate_codex_cli().is_some();
+
+    let result = if env_token.is_some() || has_legacy_override {
+        // Pure in-memory resolution when env token or legacy MYDIVE_* guard applies.
+        resolve_credentials().await
+    } else if let Some(path) = opendyv_auth::codex::codex_auth_json_path() {
+        match resolve_from_auth_file(&path) {
+            Ok(creds) => Ok(creds),
+            Err(AuthError::Io(io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                Err(AuthError::NotSignedIn("No local Codex auth.json found.".into()))
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        Err(AuthError::NotSignedIn("No local Codex auth.json directory found.".into()))
     };
 
+    evaluate_doctor_auth(result, codex_cli_found, None, env_token.as_deref(), env_account_id.as_deref())
+}
+
+fn format_linux_probes_human(out: &mut String, linux: &LinuxCapabilities) {
+    let _ = writeln!(out, "  Linux probes   :");
+    let session_type = linux.session.xdg_session_type.as_deref().unwrap_or("(unset)");
+    let _ = writeln!(
+        out,
+        "    Session      : XDG_SESSION_TYPE={session_type} (WAYLAND_DISPLAY={}, DISPLAY={})",
+        if linux.session.wayland_display_set { "set" } else { "unset" },
+        if linux.session.x11_display_set { "set" } else { "unset" },
+    );
+
+    let portal_bus_state = if !linux.portal.session_bus_available {
+        "unavailable"
+    } else if linux.portal.portal_service_running {
+        "available (org.freedesktop.portal.Desktop running)"
+    } else if linux.portal.portal_service_activatable {
+        "available (org.freedesktop.portal.Desktop activatable, not running)"
+    } else {
+        "available (org.freedesktop.portal.Desktop not found)"
+    };
+    let _ = writeln!(out, "    Portal bus   : {portal_bus_state}");
+
+    let screencast_state = if linux.portal.screencast.present {
+        let ver = linux.portal.screencast.version.map(|v| format!("v{v}")).unwrap_or_else(|| "v?".into());
+        let mon = match linux.portal.screencast.supports_monitor_source {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        };
+        format!("present ({ver}, monitor={mon})")
+    } else {
+        "absent".into()
+    };
+    let _ = writeln!(out, "    ScreenCast   : {screencast_state}");
+
+    let remote_desktop_state = if linux.portal.remote_desktop.present {
+        let ver = linux.portal.remote_desktop.version.map(|v| format!("v{v}")).unwrap_or_else(|| "v?".into());
+        let eis = if linux.portal.remote_desktop.supports_eis { "yes" } else { "no" };
+        let dev = match linux.portal.remote_desktop.supports_pointer_and_keyboard {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        };
+        if linux.portal.libei_socket_reachable {
+            format!("present ({ver}, eis={eis}, pointer+keyboard={dev}, $LIBEI_SOCKET=reachable)")
+        } else {
+            format!("present ({ver}, eis={eis}, pointer+keyboard={dev})")
+        }
+    } else if linux.portal.libei_socket_reachable {
+        "absent ($LIBEI_SOCKET=reachable)".into()
+    } else {
+        "absent".into()
+    };
+    let _ = writeln!(out, "    RemoteDesktop: {remote_desktop_state}");
+
+    let pipewire_state = if linux.pipewire.socket_reachable {
+        "socket reachable"
+    } else if linux.pipewire.socket_present {
+        "socket present (unreachable/stale)"
+    } else {
+        "socket not found"
+    };
+    let _ = writeln!(out, "    PipeWire     : {pipewire_state}");
+
+    let x11_state = if !linux.x11.display_set {
+        "DISPLAY unset".into()
+    } else if !linux.x11.server_reachable {
+        "server unreachable".into()
+    } else {
+        format!(
+            "server reachable (XTEST={}, MIT-SHM={})",
+            if linux.x11.xtest_available { "yes" } else { "no" },
+            if linux.x11.mit_shm_available { "yes" } else { "no" },
+        )
+    };
+    let _ = writeln!(out, "    X11          : {x11_state}");
+
+    let ydotoold_state = if linux.ydotool.socket_reachable {
+        "reachable"
+    } else if linux.ydotool.socket_present {
+        "stale"
+    } else {
+        "not found"
+    };
+    let cli_state = match linux.ydotool.cli_compatible {
+        Some(true) => "1.x",
+        Some(false) => "incompatible",
+        None => "untested",
+    };
+    let uinput_state = if !linux.ydotool.uinput.exists {
+        "missing"
+    } else if linux.ydotool.uinput.writable && linux.ydotool.uinput.readable {
+        "rw"
+    } else if linux.ydotool.uinput.writable {
+        "w"
+    } else if linux.ydotool.uinput.readable {
+        "ro"
+    } else {
+        "no-access"
+    };
+    let _ = writeln!(
+        out,
+        "    ydotool      : binary={}, ydotoold={ydotoold_state}, cli={cli_state}, /dev/uinput={uinput_state}",
+        if linux.ydotool.binary_found { "yes" } else { "no" },
+    );
+
+    if linux.perfuncted.selected {
+        let _ = writeln!(
+            out,
+            "    Perfuncted   : selected (pf={})",
+            if linux.perfuncted.binary_found { "found" } else { "missing" }
+        );
+    }
+}
+
+fn format_doctor_report_human(report: &DoctorReport) -> String {
+    let diag = &report.platform;
+    let mut out = String::new();
+
+    let _ = writeln!(out, "opendyv doctor ({}/{})", diag.os, diag.arch);
+    let _ = writeln!(out, "  Display server : {:?}", diag.display_server);
+    let _ = writeln!(out, "  Coordinates    : {:?}", diag.display_coordinate_space);
+    let _ = writeln!(out, "  Input backend  : {:?}", diag.input_backend);
+    let _ = writeln!(out, "  Displays       : {}", diag.displays.len());
+    for d in &diag.displays {
+        let _ = writeln!(
+            out,
+            "    - [{}] {} ({}x{} @ {},{} scale={} primary={})",
+            d.id,
+            sanitize_diagnostic_text(&d.name),
+            d.width,
+            d.height,
+            d.x,
+            d.y,
+            d.scale_factor,
+            d.is_primary
+        );
+    }
+    let audio_inputs = diag.audio_devices.iter().filter(|d| d.is_input).count();
+    let audio_outputs = diag.audio_devices.iter().filter(|d| !d.is_input).count();
+    let _ =
+        writeln!(out, "  Audio devices  : {} ({audio_inputs} input, {audio_outputs} output)", diag.audio_devices.len());
+
+    if let Some(ref linux) = diag.linux {
+        format_linux_probes_human(&mut out, linux);
+    }
+
+    if let Some(source) = report.auth.source {
+        let acct = if report.auth.account_id_present { "present" } else { "none" };
+        let freshness = report.auth.freshness.as_ref().map_or_else(|| "unknown".into(), ToString::to_string);
+        let state = if report.auth.authenticated { "authenticated" } else { "not ready" };
+        let _ = writeln!(out, "  Auth           : {state} (source={source}, account_id={acct}, freshness={freshness})");
+    } else if let Some(ref err) = report.auth.error {
+        let _ = writeln!(out, "  Auth           : not authenticated ({err})");
+    } else {
+        let _ = writeln!(out, "  Auth           : not authenticated");
+    }
+
+    let _ = writeln!(out, "  Readiness      :");
+    let _ = writeln!(out, "    Overall      : {}", report.readiness.overall.as_label());
+    let _ = writeln!(
+        out,
+        "    Capture      : [{}] {}",
+        report.readiness.capture.status.as_label(),
+        report.readiness.capture.summary
+    );
+    let _ = writeln!(
+        out,
+        "    Input        : [{}] {}",
+        report.readiness.input.status.as_label(),
+        report.readiness.input.summary
+    );
+    let _ = writeln!(
+        out,
+        "    Audio        : [{}] {}",
+        report.readiness.audio.status.as_label(),
+        report.readiness.audio.summary
+    );
+    let _ = writeln!(
+        out,
+        "    Auth         : [{}] {}",
+        report.readiness.auth.status.as_label(),
+        report.readiness.auth.summary
+    );
+
+    let mut hints = Vec::new();
+    for check in [&report.readiness.capture, &report.readiness.input, &report.readiness.audio, &report.readiness.auth] {
+        for hint in &check.remediation {
+            if !hints.iter().any(|existing: &String| existing == hint) {
+                hints.push(hint.clone());
+            }
+        }
+    }
+    if !hints.is_empty() {
+        let _ = writeln!(out, "  Remediation    :");
+        for hint in &hints {
+            let _ = writeln!(out, "    - {hint}");
+        }
+    }
+
+    for note in &diag.notes {
+        let _ = writeln!(out, "  Note           : {note}");
+    }
+
+    out
+}
+
+async fn cmd_doctor(as_json: bool) -> Result<()> {
+    let (diag, auth) = tokio::join!(
+        async { tokio::task::spawn_blocking(collect_diagnostics).await.unwrap_or_else(|_| collect_diagnostics()) },
+        inspect_doctor_auth(),
+    );
+    let report = DoctorReport::new(diag, auth);
+
     if as_json {
-        let out = serde_json::json!({
-            "platform": diag,
-            "auth": auth_status,
-        });
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        println!("{}", serde_json::to_string_pretty(&report.to_json())?);
         return Ok(());
     }
 
-    println!("opendyv doctor ({}/{})", diag.os, diag.arch);
-    println!("  Display server : {:?}", diag.display_server);
-    println!("  Input backend  : {:?}", diag.input_backend);
-    println!("  Displays       : {}", diag.displays.len());
-    for d in &diag.displays {
-        println!(
-            "    - [{}] {} ({}x{} @ {},{} scale={} primary={})",
-            d.id, d.name, d.width, d.height, d.x, d.y, d.scale_factor, d.is_primary
-        );
-    }
-    println!("  Audio devices  : {}", diag.audio_devices.len());
-    println!("  Auth           : {}", auth_status);
-    for note in &diag.notes {
-        println!("  Note           : {note}");
-    }
+    print!("{}", format_doctor_report_human(&report));
     Ok(())
 }
 
@@ -788,5 +1244,273 @@ mod tests {
         let cli = Cli::try_parse_from(["opendyv", "run", "--telemetry-report"]).unwrap();
         let Commands::Run { telemetry_report, .. } = cli.command else { panic!("not a run command") };
         assert!(telemetry_report);
+    }
+
+    fn synthetic_jwt(payload_json: &str) -> String {
+        fn b64url(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            for chunk in bytes.chunks(3) {
+                let b0 = u32::from(chunk[0]);
+                let b1 = chunk.get(1).copied().map_or(0, u32::from);
+                let b2 = chunk.get(2).copied().map_or(0, u32::from);
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+                out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+                }
+                if chunk.len() > 2 {
+                    out.push(TABLE[(n & 0x3f) as usize] as char);
+                }
+            }
+            out
+        }
+        let header = b64url(br#"{"alg":"none","typ":"JWT"}"#);
+        let payload = b64url(payload_json.as_bytes());
+        let sig = b64url(b"synthetic_sig_value");
+        format!("{header}.{payload}.{sig}")
+    }
+
+    fn simulated_platform_diag(
+        display_server: opendyv_platform::DisplayServer,
+        input_backend: opendyv_platform::InputBackendKind,
+        displays: Vec<opendyv_platform::DisplayInfo>,
+        audio_devices: Vec<opendyv_platform::AudioDeviceSummary>,
+        linux: LinuxCapabilities,
+    ) -> PlatformDiagnostics {
+        let readiness = opendyv_platform::evaluate_platform_readiness(
+            display_server,
+            input_backend,
+            &displays,
+            &audio_devices,
+            Some(&linux),
+        );
+        PlatformDiagnostics {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            display_server,
+            display_coordinate_space: opendyv_platform::DisplayCoordinateSpace::for_display_server(display_server),
+            input_backend,
+            displays,
+            audio_devices,
+            linux: Some(linux),
+            readiness,
+            notes: Vec::new(),
+        }
+    }
+
+    fn sample_display() -> opendyv_platform::DisplayInfo {
+        opendyv_platform::DisplayInfo {
+            id: 1,
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary: true,
+        }
+    }
+
+    fn sample_audio() -> Vec<opendyv_platform::AudioDeviceSummary> {
+        vec![
+            opendyv_platform::AudioDeviceSummary { name: "Mic".into(), is_input: true, is_default: true },
+            opendyv_platform::AudioDeviceSummary { name: "Speaker".into(), is_input: false, is_default: true },
+        ]
+    }
+
+    #[test]
+    fn doctor_report_wayland_ready_never_exposes_tokens_account_id_claims_or_paths() {
+        let jwt = synthetic_jwt(r#"{"exp":2000003600,"secret":"synthetic-claim-secret"}"#);
+        let creds = Credentials {
+            access_token: jwt.clone(),
+            account_id: Some("acct-synthetic-private".into()),
+            source: AuthSource::CodexAuthFile(std::path::PathBuf::from("/home/private-user/.codex/auth.json")),
+        };
+        let auth = evaluate_doctor_auth(Ok(creds), true, Some(2_000_000_000), None, None);
+
+        let linux = LinuxCapabilities {
+            session: opendyv_platform::LinuxSessionProbe {
+                xdg_session_type: Some("wayland".into()),
+                wayland_display_set: true,
+                x11_display_set: false,
+            },
+            portal: opendyv_platform::LinuxPortalProbe {
+                session_bus_available: true,
+                portal_service_running: true,
+                portal_service_activatable: true,
+                screencast: opendyv_platform::PortalScreenCastProbe {
+                    present: true,
+                    version: Some(4),
+                    supports_monitor_source: Some(true),
+                },
+                remote_desktop: opendyv_platform::PortalRemoteDesktopProbe {
+                    present: true,
+                    version: Some(2),
+                    supports_eis: true,
+                    supports_pointer_and_keyboard: Some(true),
+                },
+                libei_socket_reachable: false,
+            },
+            pipewire: opendyv_platform::LinuxPipeWireProbe { socket_present: true, socket_reachable: true },
+            x11: opendyv_platform::LinuxX11Probe::default(),
+            ydotool: opendyv_platform::LinuxYdotoolProbe::default(),
+            perfuncted: opendyv_platform::LinuxPerfunctedProbe::default(),
+        };
+        let diag = simulated_platform_diag(
+            opendyv_platform::DisplayServer::Wayland,
+            opendyv_platform::InputBackendKind::LinuxWaylandPortal,
+            vec![sample_display()],
+            sample_audio(),
+            linux,
+        );
+
+        let report = DoctorReport::new(diag, auth);
+        let json_val = report.to_json();
+        let json_str = serde_json::to_string_pretty(&json_val).unwrap();
+        let human = format_doctor_report_human(&report);
+
+        assert_eq!(json_val["readiness"]["overall"], serde_json::json!("ready"));
+        assert_eq!(json_val["readiness"]["capture"]["status"], serde_json::json!("ready"));
+        assert_eq!(json_val["readiness"]["input"]["status"], serde_json::json!("ready"));
+        assert_eq!(json_val["readiness"]["audio"]["status"], serde_json::json!("ready"));
+        assert_eq!(json_val["readiness"]["auth"]["status"], serde_json::json!("ready"));
+        assert_eq!(json_val["auth"]["authenticated"], serde_json::json!(true));
+        assert_eq!(json_val["auth"]["account_id_present"], serde_json::json!(true));
+        assert!(json_val["auth"].get("account_id").is_none());
+        assert_eq!(json_val["auth"]["source"], serde_json::json!("codex_auth_file"));
+        assert_eq!(json_val["auth"]["freshness"]["status"], serde_json::json!("valid"));
+        assert_eq!(json_val["auth"]["freshness"]["expires_at_unix"], serde_json::json!(2_000_003_600));
+        assert_eq!(json_val["auth"]["freshness"]["seconds_remaining"], serde_json::json!(3_600));
+
+        assert!(human.contains("Overall      : READY"), "{human}");
+        assert!(!human.contains("Remediation"), "ready report should omit remediation: {human}");
+
+        for rendered in [&json_str, &human] {
+            assert!(!rendered.contains(&jwt), "leaked JWT: {rendered}");
+            assert!(!rendered.contains("synthetic-claim-secret"), "leaked claim: {rendered}");
+            assert!(!rendered.contains("synthetic_sig_value"), "leaked signature: {rendered}");
+            assert!(!rendered.contains("acct-synthetic-private"), "leaked account_id: {rendered}");
+            assert!(!rendered.contains("private-user"), "leaked filesystem path: {rendered}");
+        }
+    }
+
+    #[test]
+    fn doctor_auth_freshness_variants_and_error_redaction() {
+        let now = 2_000_000_000i64;
+
+        let near_creds = Credentials {
+            access_token: synthetic_jwt(r#"{"exp":2000000120}"#),
+            account_id: None,
+            source: AuthSource::CodexAuthFile(std::path::PathBuf::from("/tmp/auth.json")),
+        };
+        let near = evaluate_doctor_auth(Ok(near_creds), true, Some(now), None, None);
+        assert!(near.authenticated);
+        assert_eq!(near.status, ReadinessStatus::Degraded);
+        assert!(matches!(near.freshness, Some(TokenFreshness::NearExpiry { .. })));
+        assert!(near.remediation.iter().any(|h| h.contains("opendyv auth")));
+
+        let expired_creds = Credentials {
+            access_token: synthetic_jwt(r#"{"exp":1999999900}"#),
+            account_id: Some("acct-expired".into()),
+            source: AuthSource::EnvVar,
+        };
+        let expired = evaluate_doctor_auth(Ok(expired_creds), false, Some(now), None, None);
+        assert!(!expired.authenticated);
+        assert_eq!(expired.status, ReadinessStatus::Unavailable);
+        assert!(matches!(expired.freshness, Some(TokenFreshness::Expired { .. })));
+        assert!(expired.remediation.iter().any(|h| h.contains("OPENDYV_ACCESS_TOKEN")));
+
+        let malformed_creds = Credentials {
+            access_token: "hdr.!!!not-base64!!!.sig".into(),
+            account_id: None,
+            source: AuthSource::EnvVar,
+        };
+        let malformed = evaluate_doctor_auth(Ok(malformed_creds), false, Some(now), None, None);
+        assert!(!malformed.authenticated);
+        assert_eq!(malformed.status, ReadinessStatus::Unavailable);
+        assert_eq!(malformed.freshness, Some(TokenFreshness::Malformed));
+
+        let non_jwt_creds =
+            Credentials { access_token: "opaque-synthetic-token".into(), account_id: None, source: AuthSource::EnvVar };
+        let non_jwt = evaluate_doctor_auth(Ok(non_jwt_creds), false, Some(now), None, None);
+        assert!(non_jwt.authenticated);
+        assert_eq!(non_jwt.status, ReadinessStatus::Degraded);
+        assert_eq!(non_jwt.freshness, Some(TokenFreshness::NonJwt));
+        assert!(non_jwt.remediation.iter().any(|h| h.contains("opendyv probe")));
+
+        let leaked_err = AuthError::NotSignedIn("bad secret-env-tok acct-env-id \x1b[31m".into());
+        let err_report =
+            evaluate_doctor_auth(Err(leaked_err), true, Some(now), Some("secret-env-tok"), Some("acct-env-id"));
+        assert!(!err_report.authenticated);
+        assert_eq!(err_report.status, ReadinessStatus::Unavailable);
+        let err_text = err_report.error.as_deref().unwrap();
+        assert!(!err_text.contains("secret-env-tok"), "{err_text}");
+        assert!(!err_text.contains("acct-env-id"), "{err_text}");
+        assert!(!err_text.contains('\x1b'), "{err_text:?}");
+        assert!(err_report.remediation.iter().any(|h| h.contains("opendyv auth status")));
+    }
+
+    #[test]
+    fn doctor_human_report_includes_remediation_for_x11_missing_xtest_and_headless() {
+        let valid_auth = evaluate_doctor_auth(
+            Ok(Credentials {
+                access_token: synthetic_jwt(r#"{"exp":2000003600}"#),
+                account_id: None,
+                source: AuthSource::EnvVar,
+            }),
+            false,
+            Some(2_000_000_000),
+            None,
+            None,
+        );
+
+        let x11_linux = LinuxCapabilities {
+            session: opendyv_platform::LinuxSessionProbe {
+                xdg_session_type: Some("x11".into()),
+                wayland_display_set: false,
+                x11_display_set: true,
+            },
+            x11: opendyv_platform::LinuxX11Probe {
+                display_set: true,
+                server_reachable: true,
+                xtest_available: false,
+                mit_shm_available: true,
+            },
+            ..LinuxCapabilities::default()
+        };
+        let x11_diag = simulated_platform_diag(
+            opendyv_platform::DisplayServer::X11,
+            opendyv_platform::InputBackendKind::Enigo,
+            vec![sample_display()],
+            sample_audio(),
+            x11_linux,
+        );
+        let x11_report = DoctorReport::new(x11_diag, valid_auth);
+        assert_eq!(x11_report.readiness.overall, ReadinessStatus::Unavailable);
+        let x11_human = format_doctor_report_human(&x11_report);
+        assert!(x11_human.contains("XTEST=no, MIT-SHM=yes"), "{x11_human}");
+        assert!(x11_human.contains("xdpyinfo | grep -i xtest"), "{x11_human}");
+
+        let headless_auth = evaluate_doctor_auth(
+            Err(AuthError::LegacyOverride("MYDIVE_ACCESS_TOKEN to OPENDYV_ACCESS_TOKEN")),
+            false,
+            Some(2_000_000_000),
+            None,
+            None,
+        );
+        let headless_diag = simulated_platform_diag(
+            opendyv_platform::DisplayServer::Headless,
+            opendyv_platform::InputBackendKind::DryRun,
+            Vec::new(),
+            Vec::new(),
+            LinuxCapabilities::default(),
+        );
+        let headless_report = DoctorReport::new(headless_diag, headless_auth);
+        let headless_human = format_doctor_report_human(&headless_report);
+        assert!(headless_human.contains("Overall      : UNAVAILABLE"), "{headless_human}");
+        assert!(headless_human.contains("opendyv run --no-video --dry-run"), "{headless_human}");
+        assert!(headless_human.contains("MYDIVE_ACCESS_TOKEN to OPENDYV_ACCESS_TOKEN"), "{headless_human}");
     }
 }

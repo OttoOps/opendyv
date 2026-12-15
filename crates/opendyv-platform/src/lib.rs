@@ -4,6 +4,7 @@ pub mod display;
 pub mod input;
 #[cfg(any(target_os = "linux", test))]
 mod linux_evdev;
+pub mod linux_probe;
 pub mod overlay;
 #[cfg(target_os = "linux")]
 mod perfuncted;
@@ -23,6 +24,11 @@ pub use display::{
     DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, list_displays, list_displays_detailed, primary_display,
 };
 pub use input::{DesktopCommandExecutor, ExecutorConfig, InputBackendKind, detect_input_backend};
+pub use linux_probe::{
+    LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe, LinuxSessionProbe, LinuxUinputProbe,
+    LinuxX11Probe, LinuxYdotoolProbe, PlatformReadiness, PortalRemoteDesktopProbe, PortalScreenCastProbe,
+    ReadinessCheck, ReadinessStatus, evaluate_platform_readiness,
+};
 pub use overlay::{OverlayDrawable, OverlayState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +50,9 @@ pub struct PlatformDiagnostics {
     pub input_backend: InputBackendKind,
     pub displays: Vec<DisplayInfo>,
     pub audio_devices: Vec<AudioDeviceSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linux: Option<LinuxCapabilities>,
+    pub readiness: PlatformReadiness,
     pub notes: Vec<String>,
 }
 
@@ -142,12 +151,28 @@ fn diagnostics_notes(display_server: DisplayServer, input_backend: InputBackendK
 
 pub fn collect_diagnostics() -> PlatformDiagnostics {
     let display_server = detect_display_server();
-    let input_backend = input::detect_input_backend(display_server);
+    #[cfg(target_os = "linux")]
+    let (linux, input_backend) = {
+        let caps = linux_probe::probe_linux_capabilities();
+        let backend = input::select_input_backend(
+            display_server,
+            caps.perfuncted.selected,
+            caps.portal.is_eis_ready(),
+            caps.ydotool.cli_compatible == Some(true),
+            caps.ydotool.socket_reachable,
+        );
+        (Some(caps), backend)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (linux, input_backend) = (None, input::detect_input_backend(display_server));
+
     let (displays, display_coordinate_space) = match list_displays_detailed() {
         Ok(discovery) => (discovery.displays, discovery.coordinate_space),
         Err(_) => (Vec::new(), DisplayCoordinateSpace::for_display_server(display_server)),
     };
     let audio_devices = probe_audio_devices();
+    let readiness =
+        evaluate_platform_readiness(display_server, input_backend, &displays, &audio_devices, linux.as_ref());
     let notes = diagnostics_notes(display_server, input_backend);
 
     PlatformDiagnostics {
@@ -158,6 +183,8 @@ pub fn collect_diagnostics() -> PlatformDiagnostics {
         input_backend,
         displays,
         audio_devices,
+        linux,
+        readiness,
         notes,
     }
 }

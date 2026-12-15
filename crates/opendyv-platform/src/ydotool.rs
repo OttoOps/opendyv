@@ -150,11 +150,16 @@ pub(crate) fn ydotool_mousemove_help_is_compatible(output: &str) -> bool {
 const YDOTOOL_HELP_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[cfg(target_os = "linux")]
-fn find_executable_on_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_executable_on_path(name: &str) -> Option<PathBuf> {
+    find_executable_on_path_in(name, std::env::var_os("PATH").as_deref())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn find_executable_on_path_in(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
+    let path = path_env?;
+    for dir in std::env::split_paths(path) {
         let candidate = dir.join(name);
         if let Ok(meta) = std::fs::metadata(&candidate)
             && meta.is_file()

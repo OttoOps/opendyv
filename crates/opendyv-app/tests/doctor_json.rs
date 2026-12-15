@@ -1,29 +1,95 @@
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("failed to create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn synthetic_jwt(payload_json: &str) -> String {
+    fn b64url(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = chunk.get(1).copied().map_or(0, u32::from);
+            let b2 = chunk.get(2).copied().map_or(0, u32::from);
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 0x3f) as usize] as char);
+            }
+        }
+        out
+    }
+    let header = b64url(br#"{"alg":"none","typ":"JWT"}"#);
+    let payload = b64url(payload_json.as_bytes());
+    let sig = b64url(b"synthetic_doctor_sig");
+    format!("{header}.{payload}.{sig}")
+}
+
+fn isolated_doctor_cmd(temp: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_opendyv"));
+    cmd.env("PATH", "")
+        .env("HOME", temp)
+        .env("XDG_RUNTIME_DIR", temp)
+        .env("RUST_LOG", "warn")
+        .env_remove("XDG_SESSION_TYPE")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("PIPEWIRE_REMOTE")
+        .env_remove("PIPEWIRE_RUNTIME_DIR")
+        .env_remove("YDOTOOL_SOCKET")
+        .env_remove("LIBEI_SOCKET")
+        .env_remove("OPENDYV_INPUT_BACKEND")
+        .env_remove("OPENDYV_ACCESS_TOKEN")
+        .env_remove("OPENDYV_ACCOUNT_ID")
+        .env_remove("MYDIVE_ACCESS_TOKEN")
+        .env_remove("MYDIVE_ACCOUNT_ID")
+        .env_remove("CODEX_HOME")
+        .env_remove("CODEX_CLI_PATH");
+    cmd
+}
 
 #[test]
 fn doctor_json_emits_single_json_object_on_stdout_when_wayland_falls_back() {
-    let bin = env!("CARGO_BIN_EXE_opendyv");
-    let temp = std::env::temp_dir().join(format!("opendyv-doctor-json-test-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&temp);
+    let temp = TempDirGuard::new("opendyv-doctor-json-test");
 
-    let output = Command::new(bin)
+    let output = isolated_doctor_cmd(temp.path())
         .args(["doctor", "--json"])
-        .env("PATH", "")
-        .env("HOME", &temp)
-        .env("XDG_RUNTIME_DIR", &temp)
         .env("XDG_SESSION_TYPE", "wayland")
         .env("WAYLAND_DISPLAY", "nonexistent-wayland-socket")
         .env("DISPLAY", ":99999")
-        .env("RUST_LOG", "warn")
         .env("OPENDYV_ACCESS_TOKEN", "test-synthetic-token")
         .env("OPENDYV_ACCOUNT_ID", "acct-synthetic")
-        .env_remove("WAYLAND_SOCKET")
-        .env_remove("CODEX_HOME")
-        .env_remove("CODEX_CLI_PATH")
         .output()
         .expect("failed to execute opendyv doctor --json");
-
-    let _ = std::fs::remove_dir_all(&temp);
 
     assert!(
         output.status.success(),
@@ -33,7 +99,12 @@ fn doctor_json_emits_single_json_object_on_stdout_when_wayland_falls_back() {
     );
 
     let stdout = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stdout.contains("test-synthetic-token"), "doctor JSON must never print the access token");
+    assert!(!stdout.contains("acct-synthetic"), "doctor JSON must never print the raw account_id");
+    assert!(!stderr.contains("test-synthetic-token"), "doctor stderr must never print the access token");
+    assert!(!stderr.contains("acct-synthetic"), "doctor stderr must never print the raw account_id");
+
     let parsed: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("stdout is not a single valid JSON object: {e}\n{stdout}"));
     assert!(parsed.get("platform").is_some(), "missing platform field in doctor JSON: {parsed}");
@@ -42,14 +113,220 @@ fn doctor_json_emits_single_json_object_on_stdout_when_wayland_falls_back() {
         "missing display_coordinate_space in doctor JSON: {parsed}"
     );
     assert_eq!(parsed["auth"]["authenticated"], serde_json::json!(true));
-    assert_eq!(parsed["auth"]["account_id"], serde_json::json!("acct-synthetic"));
+    assert_eq!(parsed["auth"]["account_id_present"], serde_json::json!(true));
+    assert!(parsed["auth"].get("account_id").is_none(), "raw account_id field must be omitted: {parsed}");
+    assert_eq!(parsed["auth"]["source"], serde_json::json!("env_var"));
+    assert_eq!(parsed["auth"]["freshness"]["status"], serde_json::json!("non_jwt"));
+    assert_eq!(parsed["readiness"]["auth"]["status"], serde_json::json!("degraded"));
+    assert!(parsed["readiness"]["capture"]["status"].is_string(), "missing capture readiness: {parsed}");
+    assert!(parsed["readiness"]["input"]["status"].is_string(), "missing input readiness: {parsed}");
+    assert!(parsed["readiness"]["audio"]["status"].is_string(), "missing audio readiness: {parsed}");
 
     #[cfg(target_os = "linux")]
     {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(parsed["platform"]["display_server"], serde_json::json!("wayland"));
+        assert_eq!(parsed["platform"]["linux"]["session"]["xdg_session_type"], serde_json::json!("wayland"));
+        assert_eq!(parsed["platform"]["linux"]["session"]["wayland_display_set"], serde_json::json!(true));
+        assert_eq!(parsed["platform"]["linux"]["portal"]["session_bus_available"], serde_json::json!(false));
+        assert_eq!(parsed["platform"]["linux"]["pipewire"]["socket_reachable"], serde_json::json!(false));
+        assert_eq!(parsed["platform"]["linux"]["x11"]["display_set"], serde_json::json!(true));
+        assert_eq!(parsed["platform"]["linux"]["x11"]["server_reachable"], serde_json::json!(false));
         assert!(
             stderr.contains("Wayland display enumeration failed"),
             "expected Wayland fallback warning on stderr, got: {stderr}"
         );
     }
+}
+
+#[test]
+fn doctor_json_reports_valid_and_expired_auth_json_freshness_without_leaking_secrets_or_mutating_file() {
+    let temp = TempDirGuard::new("opendyv-doctor-auth-freshness");
+    let codex_dir = temp.path().join("codex-home-private-marker");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let auth_path = codex_dir.join("auth.json");
+
+    let valid_jwt = synthetic_jwt(r#"{"exp":4102444800,"secret":"synthetic-valid-jwt-secret"}"#);
+    let valid_body = serde_json::json!({
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "access_token": valid_jwt,
+            "account_id": "acct-synthetic-file-secret",
+            "refresh_token": "refresh-synthetic-secret"
+        }
+    })
+    .to_string();
+    std::fs::write(&auth_path, &valid_body).unwrap();
+
+    let output = isolated_doctor_cmd(temp.path())
+        .args(["doctor", "--json"])
+        .env("CODEX_HOME", &codex_dir)
+        .output()
+        .expect("failed to execute opendyv doctor --json");
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+
+    let stdout = String::from_utf8(output.stdout).expect("stdout UTF-8");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["auth"]["authenticated"], serde_json::json!(true));
+    assert_eq!(parsed["auth"]["account_id_present"], serde_json::json!(true));
+    assert!(parsed["auth"].get("account_id").is_none());
+    assert_eq!(parsed["auth"]["source"], serde_json::json!("codex_auth_file"));
+    assert_eq!(parsed["auth"]["freshness"]["status"], serde_json::json!("valid"));
+    assert_eq!(parsed["auth"]["freshness"]["expires_at_unix"], serde_json::json!(4_102_444_800i64));
+    assert_eq!(parsed["readiness"]["auth"]["status"], serde_json::json!("ready"));
+
+    for text in [stdout.as_str(), stderr.as_ref()] {
+        assert!(!text.contains(&valid_jwt), "leaked valid JWT: {text}");
+        assert!(!text.contains("synthetic-valid-jwt-secret"), "leaked JWT claim: {text}");
+        assert!(!text.contains("synthetic_doctor_sig"), "leaked JWT sig: {text}");
+        assert!(!text.contains("acct-synthetic-file-secret"), "leaked account_id: {text}");
+        assert!(!text.contains("refresh-synthetic-secret"), "leaked refresh_token: {text}");
+        assert!(!text.contains("codex-home-private-marker"), "leaked CODEX_HOME path: {text}");
+    }
+
+    // Overwrite auth.json with an expired JWT and verify doctor reports expired without mutating auth.json.
+    let expired_jwt = synthetic_jwt(r#"{"exp":1000000000,"secret":"synthetic-expired-jwt-secret"}"#);
+    let expired_body = serde_json::json!({
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "access_token": expired_jwt,
+            "account_id": "acct-synthetic-expired"
+        }
+    })
+    .to_string();
+    std::fs::write(&auth_path, &expired_body).unwrap();
+
+    let expired_output = isolated_doctor_cmd(temp.path())
+        .args(["doctor", "--json"])
+        .env("CODEX_HOME", &codex_dir)
+        .output()
+        .expect("failed to execute opendyv doctor --json for expired token");
+    assert!(expired_output.status.success(), "stderr: {}", String::from_utf8_lossy(&expired_output.stderr));
+
+    let expired_stdout = String::from_utf8(expired_output.stdout).expect("stdout UTF-8");
+    let expired_parsed: serde_json::Value = serde_json::from_str(&expired_stdout).unwrap();
+    assert_eq!(expired_parsed["auth"]["authenticated"], serde_json::json!(false));
+    assert_eq!(expired_parsed["auth"]["source"], serde_json::json!("codex_auth_file"));
+    assert_eq!(expired_parsed["auth"]["freshness"]["status"], serde_json::json!("expired"));
+    assert_eq!(expired_parsed["readiness"]["auth"]["status"], serde_json::json!("unavailable"));
+    assert!(
+        expired_parsed["auth"]["remediation"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str().is_some_and(|s| s.contains("opendyv auth")))),
+        "expected auth remediation hint: {expired_parsed}"
+    );
+    assert!(!expired_stdout.contains(&expired_jwt));
+    assert!(!expired_stdout.contains("synthetic-expired-jwt-secret"));
+    assert!(!expired_stdout.contains("acct-synthetic-expired"));
+    assert_eq!(
+        std::fs::read_to_string(&auth_path).unwrap(),
+        expired_body,
+        "opendyv doctor must never mutate auth.json"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_probes_simulated_linux_wayland_x11_and_headless_states_offline() {
+    use std::os::unix::net::{UnixDatagram, UnixListener};
+
+    let temp = TempDirGuard::new("opendyv-doctor-linux-states");
+    let valid_jwt = synthetic_jwt(r#"{"exp":4102444800}"#);
+
+    // 1. Simulated Wayland with reachable PipeWire stream socket and reachable ydotoold DGRAM socket.
+    let _pw_listener = UnixListener::bind(temp.path().join("pipewire-0")).expect("bind fake pipewire socket");
+    let _ydotoold_sock =
+        UnixDatagram::bind(temp.path().join(".ydotool_socket")).expect("bind fake ydotoold dgram socket");
+
+    let wayland_json_out = isolated_doctor_cmd(temp.path())
+        .args(["doctor", "--json"])
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("WAYLAND_DISPLAY", "nonexistent-wayland")
+        .env("OPENDYV_ACCESS_TOKEN", &valid_jwt)
+        .env("OPENDYV_ACCOUNT_ID", "acct-wayland-secret")
+        .output()
+        .expect("doctor --json wayland");
+    assert!(wayland_json_out.status.success());
+    let wayland_stdout = String::from_utf8(wayland_json_out.stdout).unwrap();
+    let wayland_parsed: serde_json::Value = serde_json::from_str(&wayland_stdout).unwrap();
+    assert_eq!(wayland_parsed["platform"]["display_server"], serde_json::json!("wayland"));
+    assert_eq!(wayland_parsed["platform"]["linux"]["pipewire"]["socket_present"], serde_json::json!(true));
+    assert_eq!(wayland_parsed["platform"]["linux"]["pipewire"]["socket_reachable"], serde_json::json!(true));
+    assert_eq!(wayland_parsed["platform"]["linux"]["ydotool"]["socket_present"], serde_json::json!(true));
+    assert_eq!(wayland_parsed["platform"]["linux"]["ydotool"]["socket_reachable"], serde_json::json!(true));
+    assert_eq!(wayland_parsed["platform"]["linux"]["portal"]["session_bus_available"], serde_json::json!(false));
+    assert_eq!(wayland_parsed["platform"]["linux"]["x11"]["display_set"], serde_json::json!(false));
+    assert!(!wayland_stdout.contains("acct-wayland-secret"));
+    assert!(!wayland_stdout.contains(&valid_jwt));
+
+    let wayland_human_out = isolated_doctor_cmd(temp.path())
+        .args(["doctor"])
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("WAYLAND_DISPLAY", "nonexistent-wayland")
+        .env("OPENDYV_ACCESS_TOKEN", &valid_jwt)
+        .env("OPENDYV_ACCOUNT_ID", "acct-wayland-secret")
+        .output()
+        .expect("doctor human wayland");
+    assert!(wayland_human_out.status.success());
+    let wayland_human = String::from_utf8(wayland_human_out.stdout).unwrap();
+    assert!(wayland_human.contains("Linux probes"), "{wayland_human}");
+    assert!(wayland_human.contains("PipeWire     : socket reachable"), "{wayland_human}");
+    assert!(wayland_human.contains("ydotoold=reachable"), "{wayland_human}");
+    assert!(wayland_human.contains("Remediation"), "{wayland_human}");
+    assert!(wayland_human.contains("opendyv run --dry-run"), "{wayland_human}");
+    assert!(!wayland_human.contains("acct-wayland-secret"), "leaked account_id in human output: {wayland_human}");
+    assert!(!wayland_human.contains(&valid_jwt), "leaked JWT in human output: {wayland_human}");
+
+    // 2. Simulated X11 with unreachable DISPLAY.
+    let x11_json_out = isolated_doctor_cmd(temp.path())
+        .args(["doctor", "--json"])
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("DISPLAY", ":99999")
+        .env("OPENDYV_ACCESS_TOKEN", &valid_jwt)
+        .output()
+        .expect("doctor --json x11");
+    assert!(x11_json_out.status.success());
+    let x11_parsed: serde_json::Value = serde_json::from_slice(&x11_json_out.stdout).unwrap();
+    assert_eq!(x11_parsed["platform"]["display_server"], serde_json::json!("x11"));
+    assert_eq!(x11_parsed["platform"]["linux"]["x11"]["display_set"], serde_json::json!(true));
+    assert_eq!(x11_parsed["platform"]["linux"]["x11"]["server_reachable"], serde_json::json!(false));
+    assert_eq!(x11_parsed["platform"]["linux"]["x11"]["xtest_available"], serde_json::json!(false));
+    assert_eq!(x11_parsed["readiness"]["capture"]["status"], serde_json::json!("unavailable"));
+    assert_eq!(x11_parsed["readiness"]["input"]["status"], serde_json::json!("unavailable"));
+
+    let x11_human_out = isolated_doctor_cmd(temp.path())
+        .args(["doctor"])
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("DISPLAY", ":99999")
+        .env("OPENDYV_ACCESS_TOKEN", &valid_jwt)
+        .output()
+        .expect("doctor human x11");
+    assert!(x11_human_out.status.success());
+    let x11_human = String::from_utf8(x11_human_out.stdout).unwrap();
+    assert!(x11_human.contains("X11          : server unreachable"), "{x11_human}");
+    assert!(x11_human.contains("echo \"$DISPLAY\" && xauth list"), "{x11_human}");
+
+    // 3. Simulated Headless session.
+    let headless_json_out = isolated_doctor_cmd(temp.path())
+        .args(["doctor", "--json"])
+        .env("OPENDYV_ACCESS_TOKEN", &valid_jwt)
+        .output()
+        .expect("doctor --json headless");
+    assert!(headless_json_out.status.success());
+    let headless_parsed: serde_json::Value = serde_json::from_slice(&headless_json_out.stdout).unwrap();
+    assert_eq!(headless_parsed["platform"]["display_server"], serde_json::json!("headless"));
+    assert_eq!(headless_parsed["readiness"]["overall"], serde_json::json!("unavailable"));
+    assert_eq!(headless_parsed["readiness"]["capture"]["status"], serde_json::json!("unavailable"));
+    assert_eq!(headless_parsed["readiness"]["input"]["status"], serde_json::json!("unavailable"));
+    assert_eq!(headless_parsed["readiness"]["auth"]["status"], serde_json::json!("ready"));
+
+    let headless_human_out = isolated_doctor_cmd(temp.path())
+        .args(["doctor"])
+        .env("OPENDYV_ACCESS_TOKEN", &valid_jwt)
+        .output()
+        .expect("doctor human headless");
+    assert!(headless_human_out.status.success());
+    let headless_human = String::from_utf8(headless_human_out.stdout).unwrap();
+    assert!(headless_human.contains("Overall      : UNAVAILABLE"), "{headless_human}");
+    assert!(headless_human.contains("opendyv run --no-video --dry-run"), "{headless_human}");
 }

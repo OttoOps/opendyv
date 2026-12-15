@@ -920,6 +920,13 @@ pub(crate) mod x11 {
         deadline: SharedDeadline,
     }
 
+    impl DeadlineStream {
+        #[cfg(test)]
+        pub(crate) fn new(inner: DefaultStream, deadline: SharedDeadline) -> Self {
+            Self { inner, deadline }
+        }
+    }
+
     impl Stream for DeadlineStream {
         fn poll(&self, mode: PollMode) -> io::Result<()> {
             let mut events: i16 = 0;
