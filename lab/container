@@ -3,7 +3,8 @@ set -euo pipefail
 
 usage() {
   echo "usage: lab/container x11|wayland [opendyv-lab-smoke options]" >&2
-  echo "       lab/container shell" >&2
+  echo "       lab/container build|shell" >&2
+  echo "       lab/container cargo [args...]" >&2
   exit 2
 }
 
@@ -11,6 +12,8 @@ usage() {
 case "$1" in
   x11|wayland) command=(lab/smoke "$@") ;;
   shell) command=(bash) ;;
+  cargo) command=("$@") ;;
+  build) command=() ;;
   *) usage ;;
 esac
 
@@ -20,24 +23,31 @@ engine=${CONTAINER_ENGINE:-$(command -v docker || command -v podman || true)}
 image=${OPENDYV_LAB_IMAGE:-opendyv-lab:local}
 cache=${OPENDYV_LAB_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/opendyv-lab}
 
-context=$(mktemp -d)
-trap 'rm -rf "$context"' EXIT
-mkdir -p "$context/lab" "$context/.cargo-lane"
-cp "$root/lab/Containerfile" "$root/lab/install-deps.sh" "$context/lab/"
-cp "$root/.cargo-lane/golden-setup.sh" "$context/.cargo-lane/"
 uid=$(id -u)
 gid=$(id -g)
+image_id=${OPENDYV_LAB_IMAGE_ID:-}
+if [ -z "$image_id" ] || [ "$1" = build ]; then
+  context=$(mktemp -d)
+  trap 'rm -rf "$context"' EXIT
+  mkdir -p "$context/lab" "$context/.cargo-lane"
+  cp "$root/lab/Containerfile" "$root/lab/install-deps.sh" "$context/lab/"
+  cp "$root/.cargo-lane/golden-setup.sh" "$context/.cargo-lane/"
+  "$engine" build --quiet --iidfile "$context/image-id" \
+    --build-arg "LAB_UID=$uid" --build-arg "LAB_GID=$gid" \
+    --tag "$image" --file "$context/lab/Containerfile" "$context" >/dev/null
+  image_id=$(<"$context/image-id")
+  rm -rf "$context"
+  trap - EXIT
+fi
+if [ "$1" = build ]; then
+  echo "$image_id"
+  exit 0
+fi
+
 namespace=()
 if [ "${engine##*/}" = podman ]; then
   namespace=(--userns=keep-id)
 fi
-"$engine" build --quiet --iidfile "$context/image-id" \
-  --build-arg "LAB_UID=$uid" --build-arg "LAB_GID=$gid" \
-  --tag "$image" --file "$context/lab/Containerfile" "$context" >/dev/null
-image_id=$(<"$context/image-id")
-rm -rf "$context"
-trap - EXIT
-
 mkdir -p "$cache/cargo" "$cache/target" "$cache/runs"
 tty=()
 [ -t 0 ] && [ "${command[0]}" = bash ] && tty=(--interactive --tty)
@@ -48,6 +58,8 @@ exec "$engine" run --rm --init "${tty[@]}" \
   --volume "$cache/cargo:/cache/cargo" \
   --volume "$cache/target:/cache/target" \
   --volume "$cache/runs:/runs" \
+  --env CARGO_TERM_COLOR --env CARGO_INCREMENTAL \
+  --env CARGO_PROFILE_DEV_DEBUG --env CARGO_PROFILE_TEST_DEBUG \
   --env TMPDIR=/runs \
   --env CARGO_HOME=/cache/cargo \
   --env CARGO_TARGET_DIR=/cache/target \

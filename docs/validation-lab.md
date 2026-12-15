@@ -42,25 +42,42 @@ lab/smoke wayland
 `sudo apt-get`. `lab/smoke` builds the app, target and runner with
 `cargo build --locked`. It uses Python 3 to read the executable paths from
 Cargo's JSON output, so a configured build target selects the matching
-binaries. The CI job runs these same commands on `ubuntu-latest`.
+binaries.
 
 ## Continuous integration
 
-The `lab-smoke` job (`lab smoke (ubuntu-latest)`) in
-`.github/workflows/ci.yml` runs both sessions on `ubuntu-latest` as the
-ordinary runner user:
+Both the Linux platform check and lab smoke run on standard `ubuntu-latest`
+runners using the same Ubuntu 24.04 image. To run a platform command locally
+in that environment, use e.g. `lab/container cargo test --workspace --locked`.
+
+The `publish-image` job in `.github/workflows/ci.yml` publishes
+`ghcr.io/ottoops/opendyv-lab` from `main`. The tag includes a hash of
+`lab/Containerfile`, `lab/install-deps.sh` and `.cargo-lane/golden-setup.sh`,
+plus the runner UID and GID for D-Bus and bind mount ownership. A push
+builds missing tags. The Monday refresh and a manual CI run on `main`
+rebuild the image even when the inputs are unchanged, picking up Ubuntu
+and stable Rust updates.
+
+Pull requests and merge groups have read-only package access. If the tag
+is missing or inaccessible, each job builds from its checkout without
+publishing. This also tests dependency changes before merge. Each job
+reuses its selected image ID for all commands. `Swatinem/rust-cache`
+includes that ID in its cache key and caches the Cargo registry and build
+output under `lab-cache/`. The platform job uploads
+`lab-cache/target/release/opendyv` as `opendyv-linux-x86_64`.
+
+The `lab-smoke` job runs as the ordinary runner user.
 
 - It is gated by the `changes` job's `code` output. On pull requests and
   merge groups, path and release-bump filtering runs it whenever code,
   build scripts, lab files, or `.github/workflows/ci.yml` change and skips
   it on docs-only changes and pure release version bumps. Pushes to `main`
   and manual dispatches always set `code=true` and run the job.
-- It installs the lab build and runtime packages with `lab/install-deps.sh`,
-  caches Cargo artifacts with `Swatinem/rust-cache`, and runs `lab/smoke x11`
-  followed by `lab/smoke wayland` with `TMPDIR` set to `${{ runner.temp }}`.
+- It runs `lab/container x11` followed by `lab/container wayland`. The
+  30-minute timeout allows for a cold image build and an empty Cargo cache.
 - Smoke output streams directly through the runner's log pipe to the job log
   rather than a regular file. If either session fails, the job fails and
-  uploads any kept `${{ runner.temp }}/opendyv-lab-smoke-*` directory as an
+  uploads any kept `lab-cache/runs/opendyv-lab-smoke-*` directory as an
   artifact for debugging.
 - The required `check` aggregate job depends on both `platform` and
   `lab-smoke`, so a failure in either session fails `check`, while

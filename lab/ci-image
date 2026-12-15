@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+inputs=(lab/Containerfile lab/install-deps.sh .cargo-lane/golden-setup.sh)
+hash=$(sha256sum "${inputs[@]}" | sha256sum | cut -d' ' -f1)
+OPENDYV_LAB_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-lab:$hash-$(id -u)-$(id -g)"
+export OPENDYV_LAB_IMAGE
+
+DOCKER_CONFIG=$(mktemp -d)
+export DOCKER_CONFIG
+trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+if ! docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"; then
+  [[ $1 == prepare ]] || exit 1
+  echo "::warning::Trying an anonymous pull after GHCR login failed"
+fi
+unset GH_TOKEN
+
+case "$1" in
+  publish)
+    if [[ $GITHUB_EVENT_NAME == push ]] && docker buildx imagetools inspect "$OPENDYV_LAB_IMAGE" >/dev/null; then
+      echo "Already published $OPENDYV_LAB_IMAGE"
+      exit 0
+    fi
+    lab/container build
+    docker push "$OPENDYV_LAB_IMAGE"
+    ;;
+  prepare)
+    if docker pull "$OPENDYV_LAB_IMAGE"; then
+      image_id=$(docker image inspect --format '{{.Id}}' "$OPENDYV_LAB_IMAGE")
+    else
+      echo "::warning::Building $OPENDYV_LAB_IMAGE locally because it could not be pulled"
+      image_id=$(lab/container build)
+    fi
+    {
+      echo "OPENDYV_LAB_IMAGE_ID=$image_id"
+      echo "OPENDYV_LAB_CACHE=$GITHUB_WORKSPACE/lab-cache"
+      echo "CARGO_HOME=$GITHUB_WORKSPACE/lab-cache/cargo"
+    } >> "$GITHUB_ENV"
+    ;;
+  *) exit 2 ;;
+esac
