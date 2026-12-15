@@ -55,9 +55,15 @@ before rewriting a shared contribution branch. Keep the original authors and
 their signoffs, and never sign for someone else. Published `main` history is
 not rewritten.
 
-**Before merge.** The DCO check must pass alongside CI. It checks that every
-commit in the PR has a `Signed-off-by` matching its author's email; bot commits
-are exempt. Commits made in GitHub's web editor require a signoff too.
+**Before merge.** The DCO check must pass alongside CI. Each commit you
+author needs a `Signed-off-by` trailer that matches your author email, including
+merge commits and commits you make in GitHub's web editor. Use
+`git merge --signoff` when you create a merge commit.
+
+The check exempts a bot commit only when GitHub identifies the author as a bot
+and verifies the commit signature. During a `merge_group` run, it also exempts
+verified merges that GitHub creates as `web-flow` for the merge queue. If GitHub
+can't confirm an exemption, the commit needs a matching signoff.
 
 ## How changes land
 
