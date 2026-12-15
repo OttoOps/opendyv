@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/OttoOps/opendyv/compare/v0.11.0...v0.12.0) - 2026-12-15
+
+### Added
+
+- *(app)* run live sessions in the GUI
+- *(app)* preview overlay annotations
+
+### Fixed
+
+- address all HeyDeer review findings on wire schemas
+- tolerate live label style and prefixed command_type
+- align Skydive command, result, and memory wire schemas
+- preserve rectangle and label coordinates
+- *(app)* keep startup controls responsive
+- *(app)* keep audio live during video startup
+- *(app)* bind and join session capture
+- address CodeRabbit key-list and point/axis validation
+- send event_id and source in input.text.append
+- match live Skydive bootstrap and dcid schema
+- negotiate the live Skydive channel in-band
+- report macos platform on live linux
+- *(platform)* bound ydotool held-input release
+
+### Other
+
+- note live session platform limits
+
 ## [0.11.0](https://github.com/OttoOps/opendyv/compare/v0.10.0...v0.11.0) - 2026-12-15
 
 ### Added
