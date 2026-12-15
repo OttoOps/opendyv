@@ -1,0 +1,12 @@
+[book]
+title = "opendyv"
+authors = ["Paul Otto"]
+language = "en"
+src = "src"
+
+[build]
+create-missing = false
+
+[output.html]
+site-url = "/opendyv/"
+git-repository-url = "https://github.com/OttoOps/opendyv"
