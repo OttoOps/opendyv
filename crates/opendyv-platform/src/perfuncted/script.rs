@@ -7,10 +7,17 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 
-use super::{CLEANUP_TIMEOUT, COMMAND_TIMEOUT, MAX_RESPONSE_BYTES, PlatformError, input_error, terminate};
+use super::{CLEANUP_TIMEOUT, COMMAND_TIMEOUT, MAX_RESPONSE_BYTES, Perfuncted, PlatformError, input_error, terminate};
 use crate::input::{CommandCancellation, wait_for_command_cancellation};
 
 pub(super) const ARGS: &[&str] = &["run", "-", "--input-only"];
+
+#[derive(Clone, Copy)]
+pub(super) struct Cancellation<'a> {
+    pub(super) session: &'a Perfuncted,
+    pub(super) start_epoch: u64,
+    pub(super) signal: CommandCancellation<'a>,
+}
 
 pub(super) struct Script {
     child: Child,
@@ -34,11 +41,12 @@ impl Script {
     pub(super) async fn command(
         &mut self,
         line: Option<&str>,
-        cancellation: CommandCancellation<'_>,
+        cancellation: Cancellation<'_>,
     ) -> Result<(), PlatformError> {
         let reply = tokio::select! {
             biased;
-            _ = wait_for_command_cancellation(cancellation) => Err(input_error("pf script cancelled")),
+            _ = wait_for_command_cancellation(cancellation.signal) => Err(input_error("pf script cancelled")),
+            _ = cancellation.session.wait_for_cancel_epoch(cancellation.start_epoch) => Err(input_error("pf script cancelled")),
             _ = tokio::signal::ctrl_c() => Err(input_error("pf script interrupted")),
             result = tokio::time::timeout(COMMAND_TIMEOUT, self.exchange(line)) => {
                 result.map_err(|_| input_error("pf script timed out"))?

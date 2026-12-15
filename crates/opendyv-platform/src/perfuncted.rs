@@ -258,6 +258,19 @@ impl Perfuncted {
         Ok(process)
     }
 
+    fn spawn_if_active<T>(
+        &self,
+        cancellation: CommandCancellation<'_>,
+        start_epoch: u64,
+        spawn: impl FnOnce() -> Result<T, PlatformError>,
+    ) -> Result<T, PlatformError> {
+        let state = self.x11_state.lock().unwrap_or_else(|e| e.into_inner());
+        if cancellation.is_some_and(|signal| *signal.borrow()) || state.cancel_epoch != start_epoch {
+            return Err(input_error("pf command cancelled"));
+        }
+        spawn()
+    }
+
     async fn run(
         &self,
         invocation: Invocation,
@@ -274,13 +287,9 @@ impl Perfuncted {
         } else {
             Stdio::null()
         });
-        let mut child = {
-            let state = self.x11_state.lock().unwrap_or_else(|e| e.into_inner());
-            if cancellation.is_some_and(|signal| *signal.borrow()) || state.cancel_epoch != start_epoch {
-                return Err(input_error("pf command cancelled"));
-            }
-            process.spawn().map_err(|err| input_error(format!("could not start pf: {err}")))?
-        };
+        let mut child = self.spawn_if_active(cancellation, start_epoch, || {
+            process.spawn().map_err(|err| input_error(format!("could not start pf: {err}")))
+        })?;
         let complete = tokio::time::timeout(COMMAND_TIMEOUT, exchange(&mut child, invocation.stdin.as_deref()));
         let failure = tokio::select! {
             biased;
@@ -458,6 +467,7 @@ impl Perfuncted {
         if cmd.absolute == Some(true) && cmd.relative == Some(true) {
             return Err(input_error("absolute and relative input coordinates are mutually exclusive"));
         }
+        let script_cancel = script::Cancellation { session: self, start_epoch, signal: cancellation };
         if cmd.kind == CommandKind::Release {
             if cmd.key.is_some() || cmd.button.is_some() {
                 return Err(input_error("release takes no operands and releases all held keys"));
@@ -465,7 +475,7 @@ impl Perfuncted {
             if let Some(script) = held {
                 while let Some(key) = script.held.last() {
                     let line = format!("key \"{{{key} up}}\"");
-                    script.command(Some(&line), cancellation).await?;
+                    script.command(Some(&line), script_cancel).await?;
                     script.held.pop();
                 }
             }
@@ -511,9 +521,8 @@ impl Perfuncted {
                 // Sway seat without other devices, tearing the last device
                 // down between one-shots can drop clicks during reacquisition.
                 let process = self.process(&Invocation::new(script::ARGS).args)?;
-                let mut script = Script::spawn(process)?;
-                script.command(None, cancellation).await?;
-                *held = Some(script);
+                let script = self.spawn_if_active(cancellation, start_epoch, || Script::spawn(process))?;
+                held.insert(script).command(None, script_cancel).await?;
             }
             &native_display
         } else {
@@ -523,10 +532,10 @@ impl Perfuncted {
             if !wayland {
                 return Err(input_error("Perfuncted cannot guarantee release of X11 holds after disconnect"));
             }
-            return Self::hold(cmd, held.as_mut().expect("native Wayland script initialized"), cancellation).await;
+            return Self::hold(cmd, held.as_mut().expect("native Wayland script initialized"), script_cancel).await;
         }
         if let Some(script) = held {
-            script.command(None, cancellation).await?;
+            script.command(None, script_cancel).await?;
         }
         if !wayland
             && matches!(cmd.kind, CommandKind::Move | CommandKind::Click | CommandKind::Drag | CommandKind::Scroll)
@@ -551,11 +560,11 @@ impl Perfuncted {
                 match (held.as_mut().filter(|script| !script.held.is_empty()), invocation.args[0].as_str()) {
                     (Some(script), "key") => {
                         let keys = &invocation.args[2];
-                        script.command(Some(&format!("key \"{keys}\"")), cancellation).await?;
+                        script.command(Some(&format!("key \"{keys}\"")), script_cancel).await?;
                     }
                     (Some(script), "type") => {
                         let line = script::text_command(invocation.stdin.as_deref().unwrap_or_default())?;
-                        script.command(Some(&line), cancellation).await?;
+                        script.command(Some(&line), script_cancel).await?;
                     }
                     _ => {
                         self.run(invocation, false, cancellation, start_epoch).await?;
@@ -564,7 +573,7 @@ impl Perfuncted {
             }
         }
         if let Some(script) = held {
-            script.command(None, cancellation).await?;
+            script.command(None, script_cancel).await?;
         }
         Ok(())
     }
@@ -572,7 +581,7 @@ impl Perfuncted {
     async fn hold(
         cmd: &CommandBody,
         script: &mut Script,
-        cancellation: CommandCancellation<'_>,
+        cancellation: script::Cancellation<'_>,
     ) -> Result<(), PlatformError> {
         let name = cmd.key.as_deref().unwrap_or_default();
         if cmd.button.is_some() || mouse_button(Some(name.trim())).is_ok() {
@@ -1957,6 +1966,57 @@ mod tests {
         assert!(exec_res.unwrap_err().to_string().contains("cancelled"));
         cancel_res.unwrap();
         assert_eq!(dispatch_calls.load(Ordering::SeqCst), 0, "worker must never start after cancel_epoch advanced");
+    }
+
+    #[tokio::test]
+    async fn wayland_cancel_interrupts_hold_before_key_down_without_watch_receiver() {
+        let mut pf = FakePf::new("wayland-stalled-hold");
+        let path = pf.dir.join("wayland");
+        let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        pf.backend.target = Target::Wayland(path.clone(), socket_identity(&path).unwrap());
+        std::fs::write(&pf.backend.executable, r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$1" in
+  version) echo 'pf 2.3.1' ;;
+  output) echo '[{"name":"test","backend":"wayland","available":true,"geometry":{"x":0,"y":0,"w":800,"h":600},"resolution_w":800,"resolution_h":600,"scale":1,"scale_numerator":1,"scale_denominator":1}]' ;;
+  run)
+    read -r init
+    test "$init" = info
+    echo '{"capabilities":{"input":{"supported":true,"backend":"*input.WlVirtualBackend","operations":["keyboard","pointer","click","scroll","drag"]}}
+}'
+    read -r check
+    test "$check" = info
+    touch waiting
+    cat > input
+    touch closed ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+        pf.backend.executable_id = FileIdentity::read(&pf.backend.executable).unwrap();
+        let selected = monitor(1, "test", 0, 800, 600);
+        let mut cmd = CommandBody::empty(CommandKind::Hold);
+        cmd.key = Some("shift".into());
+        let exec = pf.backend.execute(&selected, &cmd, None);
+        tokio::pin!(exec);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                res = &mut exec => panic!("hold finished before cancellation: {res:?}"),
+                () = async {
+                    while !pf.dir.join("waiting").exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+            let (result, cleanup) = tokio::join!(exec, pf.backend.cancel());
+            assert!(result.unwrap_err().to_string().contains("cancelled"));
+            cleanup.unwrap();
+        })
+        .await
+        .expect("cleanup must interrupt the pending script reply");
+        assert!(pf.dir.join("closed").exists());
+        assert!(pf.pf_input().is_empty(), "cleanup must prevent the key-down record");
+        assert!(pf.backend.script.lock().await.is_none());
     }
 
     #[tokio::test]
