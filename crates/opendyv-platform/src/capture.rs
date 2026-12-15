@@ -936,7 +936,7 @@ mod linux {
     use x11rb::protocol::render;
     use x11rb::protocol::shm;
     use x11rb::protocol::xproto::{
-        self, ChangeWindowAttributesAux, EventMask, ImageFormat, ImageOrder, VisualClass, Window,
+        self, AtomEnum, ChangeWindowAttributesAux, EventMask, ImageFormat, ImageOrder, VisualClass, Window,
     };
     use x11rb::rust_connection::RustConnection;
 
@@ -1212,23 +1212,25 @@ mod linux {
     ) -> Result<X11InputSnapshot, PlatformError> {
         let (conn, screen_num, _) = connect_x11_to(Some(display), deadline)?;
         let root = conn.setup().roots.get(screen_num).ok_or(PlatformError::NoDisplay)?.root;
-        subscribe_topology_events(&conn, root)?;
+        subscribe_topology_events(&conn, root, EventMask::PROPERTY_CHANGE)?;
         let resources = randr::get_screen_resources_current(&conn, root)
             .map_err(|e| PlatformError::Capture(format!("X11 RandR GetScreenResourcesCurrent send failed: {e}")))?
             .reply()
             .map_err(|e| PlatformError::Capture(format!("X11 RandR GetScreenResourcesCurrent reply failed: {e}")))?;
         let layout = list_x11_displays_on_connection(&conn, screen_num)?;
         let mut active_outputs = Vec::new();
+        let mut selected_connected = false;
         for &id in &resources.outputs {
             let info = randr::get_output_info(&conn, id, resources.config_timestamp)
                 .map_err(|e| PlatformError::Capture(format!("X11 RandR GetOutputInfo send failed: {e}")))?
                 .reply()
                 .map_err(|e| PlatformError::Capture(format!("X11 RandR GetOutputInfo reply failed: {e}")))?;
-            if info.connection == randr::Connection::CONNECTED && info.crtc != 0 {
+            if info.crtc != 0 {
                 active_outputs.push(id);
+                selected_connected |= id == output && info.connection == randr::Connection::CONNECTED;
             }
         }
-        let crtc = if active_outputs.contains(&output) && layout.displays.iter().any(|display| display.id == output) {
+        let crtc = if selected_connected && layout.displays.iter().any(|display| display.id == output) {
             query_output_crtc_rect(&conn, output, resources.config_timestamp)?
         } else {
             None
@@ -1351,6 +1353,9 @@ mod linux {
             match event {
                 Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => saw_change = true,
                 Event::ConfigureNotify(ev) if ev.window == root => saw_change = true,
+                Event::PropertyNotify(ev) if ev.window == root && ev.atom == u32::from(AtomEnum::RESOURCE_MANAGER) => {
+                    saw_change = true
+                }
                 _ => {}
             }
         }
@@ -1703,7 +1708,11 @@ mod linux {
     }
 
     // SetMonitor and DeleteMonitor emit root ConfigureNotify without advancing RandR timestamps.
-    fn subscribe_topology_events(conn: &RustConnection<DeadlineStream>, root: Window) -> Result<(), PlatformError> {
+    fn subscribe_topology_events(
+        conn: &RustConnection<DeadlineStream>,
+        root: Window,
+        extra: EventMask,
+    ) -> Result<(), PlatformError> {
         randr::select_input(
             conn,
             root,
@@ -1715,7 +1724,7 @@ mod linux {
         xproto::change_window_attributes(
             conn,
             root,
-            &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY | extra),
         )
         .map_err(|e| PlatformError::Capture(format!("X11 root StructureNotify subscribe send failed: {e}")))?
         .check()
@@ -1727,7 +1736,7 @@ mod linux {
         let deadline_instant = Instant::now() + DISCOVERY_TIMEOUT;
         let (conn, screen_num, shared_deadline) = connect_x11_with_deadline(deadline_instant)?;
         let (root, root_w, root_h, layout) = resolve_x11_pixel_layout(&conn, screen_num)?;
-        subscribe_topology_events(&conn, root)?;
+        subscribe_topology_events(&conn, root, EventMask::NO_EVENT)?;
         let bound_timestamps = query_randr_timestamps(&conn, root)?;
         let discovery = list_x11_displays_on_connection(&conn, screen_num)?;
         if !discovery.geometry_authoritative {
