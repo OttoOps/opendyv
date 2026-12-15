@@ -1126,6 +1126,24 @@ mod tests {
         assert!(pf.input().is_empty(), "{:?}", pf.input());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn x11_check_times_out_while_the_layout_query_is_stalled() {
+        let mut pf = FakePf::new("stalled");
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let stalled = std::sync::Mutex::new(stalled);
+        pf.backend.x11_layout = Arc::new(move |_, _, _| {
+            let _ = stalled.lock().unwrap().recv();
+            Ok(dual_head())
+        });
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let Err(err) = pf.run(&selected, POINTER_GESTURES[2]).await else {
+            panic!("click ran without a completed X11 check");
+        };
+        drop(release);
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(pf.input().is_empty(), "{:?}", pf.input());
+    }
+
     #[tokio::test]
     async fn x11_current_pointer_rejects_an_output_added_after_the_pf_probe() {
         let pf = FakePf::new("added");
