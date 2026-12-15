@@ -9,6 +9,14 @@ on:
       - Cargo.toml
       - Cargo.lock
       - crates/**
+      - README.md
+      - LICENSE
+      - NOTICE
+      - assets/icon.svg
+      - docs/protocol.md
+      - .github/CONTRIBUTING.md
+      - .github/SECURITY.md
+      - .github/CODE_OF_CONDUCT.md
       - .github/scripts/is_release_bump.py
       - .github/scripts/changelog_notes.py
   workflow_dispatch:
@@ -130,8 +138,11 @@ jobs:
         env:
           COPYFILE_DISABLE: "1"
         run: |
-          mkdir -p "dist/$ARCHIVE"
+          mkdir -p "dist/$ARCHIVE"/{docs,assets,.github}
           cp "$BIN" README.md LICENSE NOTICE "dist/$ARCHIVE/"
+          cp docs/protocol.md "dist/$ARCHIVE/docs/"
+          cp assets/icon.svg "dist/$ARCHIVE/assets/"
+          cp .github/{CONTRIBUTING,SECURITY,CODE_OF_CONDUCT}.md "dist/$ARCHIVE/.github/"
           cd dist
           case "$TARGET" in
             *-windows-*) 7z a -tzip "$ARCHIVE.zip" "$ARCHIVE" ;;

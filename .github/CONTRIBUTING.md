@@ -122,9 +122,9 @@ the triage labels.
 
 ## Development setup
 
-**Requirements.** Use Linux, Windows or macOS, Git, and a stable Rust toolchain
-supporting edition 2024. CI runs formatting, clippy, workspace tests, and
-release builds on Linux, Windows, and macOS. To change workflows, also install
+**Requirements.** Use Linux, Windows or macOS, Git, and stable Rust 1.89 or
+later. CI checks formatting, runs Clippy and the workspace tests, and builds
+the release binary. To change workflows, also install
 [actionlint](https://github.com/rhysd/actionlint).
 
 On Debian/Ubuntu Linux, install the native libraries required for Wayland, X11,
@@ -164,7 +164,7 @@ Run the checks CI runs, from the repository root:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 actionlint                          # when you change a workflow
 ```

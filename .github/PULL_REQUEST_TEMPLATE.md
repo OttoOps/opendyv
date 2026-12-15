@@ -6,7 +6,7 @@
 
 ## Validation
 
-<!-- List the commands you ran and their results (cargo fmt --all -- --check, cargo clippy --workspace --all-targets -- -D warnings, cargo test --workspace --locked). Mention which OS / display server (Linux Wayland/X11, Windows, macOS) you tested on. For docs, describe the checks you made. -->
+<!-- List the commands you ran and their results (cargo fmt --all -- --check, cargo clippy --workspace --all-targets --locked -- -D warnings, cargo test --workspace --locked). Mention which OS / display server (Linux Wayland/X11, Windows, macOS) you tested on. For docs, describe the checks you made. -->
 
 ## Compatibility
 

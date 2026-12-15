@@ -2,12 +2,10 @@
 
 ## Supported code
 
-opendyv is a prototype with no tagged releases yet. We investigate
-suspected vulnerabilities in the current `main` branch. Include the commit you
-tested so we can identify the affected code.
+We investigate suspected vulnerabilities on the current `main` branch.
+Include the tag or commit you tested so we can identify the affected code.
 
-There is no maintained release series or backport commitment. When releases
-exist, this section will name the versions that receive security fixes.
+We do not maintain a release series or promise to backport security fixes.
 
 ## Report a vulnerability privately
 
