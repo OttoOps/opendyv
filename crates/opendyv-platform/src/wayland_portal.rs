@@ -31,7 +31,7 @@ use xkbcommon::xkb;
 
 use crate::PlatformError;
 use crate::display::DisplayInfo;
-use crate::input::{InputDriver, InvalidatedHolds};
+use crate::input::{InputDriver, InvalidatedHolds, check_cancelled};
 use crate::linux_evdev::{EvdevKey, KEY_LEFTSHIFT, evdev_button_code, evdev_for_key};
 
 const PORTAL_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
@@ -383,6 +383,8 @@ pub(crate) struct EisClient {
     sequence: u32,
     shift_held: bool,
     shift_release_pending: bool,
+    #[cfg(test)]
+    cancel_after_flush: Option<(usize, tokio::sync::watch::Sender<bool>)>,
 }
 
 // SAFETY: `EisClient` is exclusively owned and driven on the dedicated `opendyv-input` worker
@@ -431,6 +433,8 @@ impl EisClient {
             sequence: 1,
             shift_held: false,
             shift_release_pending: false,
+            #[cfg(test)]
+            cancel_after_flush: None,
         };
 
         client.setup_seats_and_devices(deadline)?;
@@ -450,31 +454,52 @@ impl EisClient {
         seq
     }
 
-    /// Flushes buffered EIS requests within a bounded deadline.
-    ///
-    /// Retries on `EAGAIN`/`WouldBlock`/`EINTR` by waiting for `POLLOUT`. If delivery still fails
-    /// or times out, marks the transport failed so neither future commands nor `Drop` can flush
-    /// stale unsent bytes after focus changes.
+    fn wait_writable(&mut self, deadline: Instant, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+        let ready = poll_fd_events_cancellable(self.context.as_raw_fd(), libc::POLLOUT, deadline, is_cancelled)
+            .inspect_err(|_| self.transport_failed = true)?;
+        check_cancelled(&|| !ready || is_cancelled())
+    }
+
+    // reis cannot retract a queued request. Wait before encoding input so ordinary cancellation
+    // leaves the connection reusable. Abandon a partial write rather than replay it on the next command.
+    fn before_input(&mut self, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+        self.wait_writable(Instant::now() + EIS_FLUSH_TIMEOUT, is_cancelled)
+    }
+
     fn flush(&mut self) -> Result<(), PlatformError> {
+        self.flush_input(&|| false)
+    }
+
+    fn flush_input(&mut self, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+        self.flush_pending(is_cancelled).inspect_err(|_| self.transport_failed = true)?;
+        #[cfg(test)]
+        if let Some((remaining, sender)) = &mut self.cancel_after_flush {
+            *remaining -= 1;
+            if *remaining == 0 {
+                sender.send_replace(true);
+                self.cancel_after_flush = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_pending(&mut self, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
         let deadline = Instant::now() + EIS_FLUSH_TIMEOUT;
-        loop {
-            match self.context.flush() {
-                Ok(()) => return Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    if let Err(poll_err) = poll_fd_events(self.context.as_raw_fd(), libc::POLLOUT, deadline) {
-                        self.transport_failed = true;
-                        return Err(PlatformError::Input(format!(
-                            "EIS socket flush timed out ({poll_err}); closing connection to prevent stale input"
-                        )));
-                    }
-                }
-                Err(err) => {
-                    self.transport_failed = true;
-                    return Err(PlatformError::Input(format!(
-                        "failed to flush EIS socket ({err}); closing connection to prevent stale input"
-                    )));
-                }
+        while !self.try_flush()? {
+            self.wait_writable(deadline, is_cancelled)?;
+        }
+        Ok(())
+    }
+
+    fn try_flush(&mut self) -> Result<bool, PlatformError> {
+        match self.context.flush() {
+            Ok(()) => Ok(true),
+            Err(err) if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => Ok(false),
+            Err(err) => {
+                self.transport_failed = true;
+                Err(PlatformError::Input(format!(
+                    "failed to flush EIS socket ({err}); closing connection to prevent stale input"
+                )))
             }
         }
     }
@@ -519,7 +544,7 @@ impl EisClient {
         // Start emulating on every resumed virtual device.
         self.start_resumed_devices()?;
         self.flush()?;
-        self.drain_incoming_nonblocking()?;
+        self.drain_incoming_nonblocking(&|| false)?;
         self.check_connected()?;
 
         if self.devices.is_empty() {
@@ -597,7 +622,7 @@ impl EisClient {
         self.flush()?;
 
         loop {
-            self.drain_incoming_nonblocking()?;
+            self.drain_incoming_nonblocking(&|| false)?;
             self.check_connected()?;
             if self.pending_syncs.get(&cb).copied().unwrap_or(false) {
                 self.pending_syncs.remove(&cb);
@@ -611,19 +636,21 @@ impl EisClient {
         }
     }
 
-    fn drain_incoming_nonblocking(&mut self) -> Result<(), PlatformError> {
+    fn drain_incoming_nonblocking(&mut self, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+        self.check_connected()?;
         // First drain any events already buffered in `reis` from an earlier read (e.g. handshake).
-        self.drain_buffered_events()?;
+        self.drain_buffered_events(is_cancelled)?;
         if self.disconnect.is_some() || self.transport_failed {
             return Ok(());
         }
         loop {
+            check_cancelled(is_cancelled)?;
             // NOTE: `reis::ei::Context::read()` returns `Ok(0)` on `EAGAIN`/`EWOULDBLOCK` and
             // `Err(ErrorKind::UnexpectedEof)` on actual EOF.
             match self.context.read() {
                 Ok(0) => break,
                 Ok(_) => {
-                    self.drain_buffered_events()?;
+                    self.drain_buffered_events(is_cancelled)?;
                     if self.disconnect.is_some() || self.transport_failed {
                         break;
                     }
@@ -631,7 +658,7 @@ impl EisClient {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                    self.drain_buffered_events()?;
+                    self.drain_buffered_events(is_cancelled)?;
                     if self.disconnect.is_some() {
                         break;
                     }
@@ -647,7 +674,7 @@ impl EisClient {
         Ok(())
     }
 
-    fn drain_buffered_events(&mut self) -> Result<(), PlatformError> {
+    fn drain_buffered_events(&mut self, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
         while let Some(result) = self.context.pending_event() {
             let event = match result {
                 PendingRequestResult::Request(event) => event,
@@ -661,8 +688,20 @@ impl EisClient {
                 }
             };
             self.handle_event(event)?;
+            check_cancelled(is_cancelled)?;
         }
         Ok(())
+    }
+
+    fn flush_control(&mut self) -> Result<(), PlatformError> {
+        if self.setup_complete {
+            // Hold invalidation runs without a command predicate. Defer blocked control replies
+            // until prepare_for_input can wait for them cancellably.
+            self.try_flush()?;
+            Ok(())
+        } else {
+            self.flush()
+        }
     }
 
     fn handle_event(&mut self, event: ei::Event) -> Result<(), PlatformError> {
@@ -692,7 +731,7 @@ impl EisClient {
                 }
                 ei::connection::Event::Ping { ping } if ping.is_alive() => {
                     ping.done(0);
-                    let _ = self.flush();
+                    self.flush_control()?;
                 }
                 _ => {}
             },
@@ -738,7 +777,7 @@ impl EisClient {
                         }
                     }
                     if should_flush {
-                        let _ = self.flush();
+                        self.flush_control()?;
                     }
                 }
                 ei::seat::Event::Device { device } => {
@@ -800,7 +839,7 @@ impl EisClient {
                     // before the server resumes the device.
                     if device.is_alive() && device.version() >= 3 {
                         device.ready();
-                        let _ = self.flush();
+                        self.flush_control()?;
                     }
                 }
                 ei::device::Event::Resumed { serial } => {
@@ -905,11 +944,12 @@ impl EisClient {
         Ok(())
     }
 
-    fn prepare_for_input(&mut self) -> Result<(), PlatformError> {
-        self.drain_incoming_nonblocking()?;
+    fn prepare_for_input(&mut self, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+        check_cancelled(is_cancelled)?;
+        self.drain_incoming_nonblocking(is_cancelled)?;
         self.check_connected()?;
         self.start_resumed_devices()?;
-        Ok(())
+        self.flush_pending(is_cancelled)
     }
 
     fn active_device_with<T: ReisInterface>(&self) -> Option<(ei::Device, T, Vec<DeviceRegion>)> {
@@ -1027,6 +1067,37 @@ impl EisClient {
         KEY_LEFTSHIFT
     }
 
+    fn click_mapped_key(
+        &mut self,
+        device: &ei::Device,
+        keyboard: &ei::Keyboard,
+        mapped: EvdevKey,
+        shift_code: u32,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        self.before_input(is_cancelled)?;
+        let wrap_shift = mapped.needs_shift && !self.shift_held;
+        if wrap_shift {
+            self.emit_key_frame(device, keyboard, shift_code, ei::keyboard::KeyState::Press);
+            self.flush_input(is_cancelled)?;
+            if let Err(err) = self.before_input(is_cancelled) {
+                if !self.transport_failed {
+                    self.emit_key_frame(device, keyboard, shift_code, ei::keyboard::KeyState::Released);
+                    self.flush()?;
+                    self.shift_release_pending = true;
+                }
+                return Err(err);
+            }
+        }
+        self.emit_key_frame(device, keyboard, mapped.code, ei::keyboard::KeyState::Press);
+        self.emit_key_frame(device, keyboard, mapped.code, ei::keyboard::KeyState::Released);
+        if wrap_shift {
+            self.emit_key_frame(device, keyboard, shift_code, ei::keyboard::KeyState::Released);
+            self.shift_release_pending = true;
+        }
+        self.flush_input(is_cancelled)
+    }
+
     fn emit_key_frame(&self, device: &ei::Device, keyboard: &ei::Keyboard, code: u32, state: ei::keyboard::KeyState) {
         keyboard.key(code, state);
         device.frame(self.last_serial, monotonic_micros());
@@ -1062,7 +1133,17 @@ impl Drop for EisClient {
 
 impl InputDriver for EisClient {
     fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> Result<(), PlatformError> {
-        self.prepare_for_input()?;
+        self.move_mouse_cancellable(x, y, coordinate, &|| false)
+    }
+
+    fn move_mouse_cancellable(
+        &mut self,
+        x: i32,
+        y: i32,
+        coordinate: Coordinate,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        self.prepare_for_input(is_cancelled)?;
         match coordinate {
             Coordinate::Abs => {
                 let (device, ptr_abs, regions) = self.active_pinned_abs_pointer()?;
@@ -1076,9 +1157,10 @@ impl InputDriver for EisClient {
                         "absolute EIS pointer coordinate ({x}, {y}) is outside all advertised device regions"
                     )));
                 }
+                self.before_input(is_cancelled)?;
                 ptr_abs.motion_absolute(x as f32, y as f32);
                 device.frame(self.last_serial, monotonic_micros());
-                self.flush()
+                self.flush_input(is_cancelled)
             }
             Coordinate::Rel => {
                 let (device, ptr_rel, _) = self
@@ -1087,9 +1169,10 @@ impl InputDriver for EisClient {
                 if !ptr_rel.is_alive() {
                     return Err(PlatformError::Input("EIS relative pointer interface is no longer alive".into()));
                 }
+                self.before_input(is_cancelled)?;
                 ptr_rel.motion_relative(x as f32, y as f32);
                 device.frame(self.last_serial, monotonic_micros());
-                self.flush()
+                self.flush_input(is_cancelled)
             }
         }
     }
@@ -1099,7 +1182,16 @@ impl InputDriver for EisClient {
     }
 
     fn button(&mut self, button: Button, direction: Direction) -> Result<(), PlatformError> {
-        self.prepare_for_input()?;
+        self.button_cancellable(button, direction, &|| false)
+    }
+
+    fn button_cancellable(
+        &mut self,
+        button: Button,
+        direction: Direction,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        self.prepare_for_input(is_cancelled)?;
         if direction == Direction::Release
             && let Some((rec_dev, rec_btn, rec_code)) = self.pressed_buttons.remove(&button)
         {
@@ -1133,9 +1225,10 @@ impl InputDriver for EisClient {
 
         match direction {
             Direction::Press => {
+                self.before_input(is_cancelled)?;
                 btn_iface.button(code, ei::button::ButtonState::Press);
                 device.frame(self.last_serial, monotonic_micros());
-                self.flush()?;
+                self.flush_input(is_cancelled)?;
                 self.pressed_buttons.insert(button, (device, btn_iface, code));
                 // Clear any stale pause invalidation for this button so a fresh hold created
                 // after a pause+resume cannot be erased on the next `take_invalidated_holds()`.
@@ -1148,20 +1241,31 @@ impl InputDriver for EisClient {
                 self.flush()
             }
             Direction::Click => {
+                self.before_input(is_cancelled)?;
                 btn_iface.button(code, ei::button::ButtonState::Press);
                 device.frame(self.last_serial, monotonic_micros());
                 btn_iface.button(code, ei::button::ButtonState::Released);
                 device.frame(self.last_serial, monotonic_micros());
-                self.flush()
+                self.flush_input(is_cancelled)
             }
         }
     }
 
     fn scroll(&mut self, length: i32, axis: Axis) -> Result<(), PlatformError> {
+        self.scroll_cancellable(length, axis, &|| false)
+    }
+
+    fn scroll_cancellable(
+        &mut self,
+        length: i32,
+        axis: Axis,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        check_cancelled(is_cancelled)?;
         if length == 0 {
             return Ok(());
         }
-        self.prepare_for_input()?;
+        self.prepare_for_input(is_cancelled)?;
         let (device, scroll_iface, _) = self
             .active_device_with::<ei::Scroll>()
             .ok_or_else(|| PlatformError::Input("no active EIS scroll device available".into()))?;
@@ -1169,17 +1273,26 @@ impl InputDriver for EisClient {
             return Err(PlatformError::Input("EIS scroll interface is no longer alive".into()));
         }
         // EIS `scroll_discrete` uses 120 units per wheel click (+y = down, +x = right).
-        let delta_120 = length.saturating_mul(120);
+        let delta_120 = length.signum() * 120;
         let (dx, dy) = match axis {
             Axis::Horizontal => (delta_120, 0),
             Axis::Vertical => (0, delta_120),
         };
-        scroll_iface.scroll_discrete(dx, dy);
-        device.frame(self.last_serial, monotonic_micros());
-        self.flush()
+        for _ in 0..length.unsigned_abs() {
+            self.before_input(is_cancelled)?;
+            scroll_iface.scroll_discrete(dx, dy);
+            device.frame(self.last_serial, monotonic_micros());
+            self.flush_input(is_cancelled)?;
+        }
+        Ok(())
     }
 
     fn validate_text(&self, text: &str) -> Result<(), PlatformError> {
+        self.validate_text_cancellable(text, &|| false)
+    }
+
+    fn validate_text_cancellable(&self, text: &str, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+        check_cancelled(is_cancelled)?;
         if text.contains('\0') {
             return Err(PlatformError::Input("text command cannot contain NUL bytes".into()));
         }
@@ -1188,6 +1301,7 @@ impl InputDriver for EisClient {
         }
         if let Some((_, keyboard, _)) = self.active_device_with::<ei::Keyboard>() {
             for ch in text.chars() {
+                check_cancelled(is_cancelled)?;
                 let key = char_to_enigo_key(ch);
                 self.resolve_key_for_keyboard(&keyboard, key, true)?;
             }
@@ -1196,20 +1310,26 @@ impl InputDriver for EisClient {
     }
 
     fn text(&mut self, text: &str) -> Result<(), PlatformError> {
+        self.text_cancellable(text, &|| false)
+    }
+
+    fn text_cancellable(&mut self, text: &str, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+        check_cancelled(is_cancelled)?;
         if text.is_empty() {
             return Ok(());
         }
         if text.contains('\0') {
             return Err(PlatformError::Input("text command cannot contain NUL bytes".into()));
         }
-        self.prepare_for_input()?;
+        self.prepare_for_input(is_cancelled)?;
 
         if let Some((device, text_iface, _)) = self.active_device_with::<ei::Text>()
             && text_iface.is_alive()
         {
+            self.before_input(is_cancelled)?;
             text_iface.utf8(text);
             device.frame(self.last_serial, monotonic_micros());
-            return self.flush();
+            return self.flush_input(is_cancelled);
         }
 
         let (device, keyboard, _) = self
@@ -1222,26 +1342,28 @@ impl InputDriver for EisClient {
         // Validate every character upfront so an unmappable character never types a partial prefix.
         let mut planned = Vec::with_capacity(text.chars().count());
         for ch in text.chars() {
+            check_cancelled(is_cancelled)?;
             planned.push(self.resolve_key_for_keyboard(&keyboard, char_to_enigo_key(ch), true)?);
         }
 
         let shift_code = self.shift_evdev_for_keyboard(&keyboard);
         for mapped in planned {
-            let wrap_shift = mapped.needs_shift && !self.shift_held;
-            if wrap_shift {
-                self.emit_key_frame(&device, &keyboard, shift_code, ei::keyboard::KeyState::Press);
-            }
-            self.emit_key_frame(&device, &keyboard, mapped.code, ei::keyboard::KeyState::Press);
-            self.emit_key_frame(&device, &keyboard, mapped.code, ei::keyboard::KeyState::Released);
-            if wrap_shift {
-                self.emit_key_frame(&device, &keyboard, shift_code, ei::keyboard::KeyState::Released);
-            }
+            self.click_mapped_key(&device, &keyboard, mapped, shift_code, is_cancelled)?;
         }
-        self.flush()
+        Ok(())
     }
 
     fn key(&mut self, key: Key, direction: Direction) -> Result<(), PlatformError> {
-        self.prepare_for_input()?;
+        self.key_cancellable(key, direction, &|| false)
+    }
+
+    fn key_cancellable(
+        &mut self,
+        key: Key,
+        direction: Direction,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        self.prepare_for_input(is_cancelled)?;
         let is_shift_key = matches!(key, Key::Shift | Key::LShift | Key::RShift);
 
         // Release must emit the exact `(device, keyboard, evdev_code)` recorded at press time so a
@@ -1291,8 +1413,9 @@ impl InputDriver for EisClient {
                         "cannot hold shifted key {key:?} directly on Wayland EIS; hold 'shift' separately"
                     )));
                 }
+                self.before_input(is_cancelled)?;
                 self.emit_key_frame(&device, &keyboard, mapped.code, ei::keyboard::KeyState::Press);
-                self.flush()?;
+                self.flush_input(is_cancelled)?;
                 self.pressed_keys.insert(key, (device, keyboard, mapped.code));
                 // Clear any stale pause invalidation for this key so a fresh hold created after
                 // pause+resume cannot be erased on the next `take_invalidated_holds()`.
@@ -1313,16 +1436,7 @@ impl InputDriver for EisClient {
                 Ok(())
             }
             Direction::Click => {
-                let wrap_shift = mapped.needs_shift && !self.shift_held;
-                if wrap_shift {
-                    self.emit_key_frame(&device, &keyboard, shift_code, ei::keyboard::KeyState::Press);
-                }
-                self.emit_key_frame(&device, &keyboard, mapped.code, ei::keyboard::KeyState::Press);
-                self.emit_key_frame(&device, &keyboard, mapped.code, ei::keyboard::KeyState::Released);
-                if wrap_shift {
-                    self.emit_key_frame(&device, &keyboard, shift_code, ei::keyboard::KeyState::Released);
-                }
-                self.flush()?;
+                self.click_mapped_key(&device, &keyboard, mapped, shift_code, is_cancelled)?;
                 if is_shift_key {
                     self.shift_held = false;
                 }
@@ -1346,7 +1460,7 @@ impl InputDriver for EisClient {
     }
 
     fn take_invalidated_holds(&mut self) -> InvalidatedHolds {
-        let _ = self.drain_incoming_nonblocking();
+        let _ = self.drain_incoming_nonblocking(&|| false);
         std::mem::take(&mut self.invalidated_holds)
     }
 }
@@ -1457,7 +1571,17 @@ impl PortalEisDriver {
 
 impl InputDriver for PortalEisDriver {
     fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> Result<(), PlatformError> {
-        let res = self.eis_mut()?.move_mouse(x, y, coordinate);
+        self.move_mouse_cancellable(x, y, coordinate, &|| false)
+    }
+
+    fn move_mouse_cancellable(
+        &mut self,
+        x: i32,
+        y: i32,
+        coordinate: Coordinate,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        let res = self.eis_mut()?.move_mouse_cancellable(x, y, coordinate, is_cancelled);
         self.teardown_if_transport_failed();
         res
     }
@@ -1467,29 +1591,64 @@ impl InputDriver for PortalEisDriver {
     }
 
     fn button(&mut self, button: Button, direction: Direction) -> Result<(), PlatformError> {
-        let res = self.eis_mut()?.button(button, direction);
+        self.button_cancellable(button, direction, &|| false)
+    }
+
+    fn button_cancellable(
+        &mut self,
+        button: Button,
+        direction: Direction,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        let res = self.eis_mut()?.button_cancellable(button, direction, is_cancelled);
         self.teardown_if_transport_failed();
         res
     }
 
     fn scroll(&mut self, length: i32, axis: Axis) -> Result<(), PlatformError> {
-        let res = self.eis_mut()?.scroll(length, axis);
+        self.scroll_cancellable(length, axis, &|| false)
+    }
+
+    fn scroll_cancellable(
+        &mut self,
+        length: i32,
+        axis: Axis,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        let res = self.eis_mut()?.scroll_cancellable(length, axis, is_cancelled);
         self.teardown_if_transport_failed();
         res
     }
 
     fn validate_text(&self, text: &str) -> Result<(), PlatformError> {
-        self.eis_ref()?.validate_text(text)
+        self.validate_text_cancellable(text, &|| false)
+    }
+
+    fn validate_text_cancellable(&self, text: &str, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+        self.eis_ref()?.validate_text_cancellable(text, is_cancelled)
     }
 
     fn text(&mut self, text: &str) -> Result<(), PlatformError> {
-        let res = self.eis_mut()?.text(text);
+        self.text_cancellable(text, &|| false)
+    }
+
+    fn text_cancellable(&mut self, text: &str, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+        let res = self.eis_mut()?.text_cancellable(text, is_cancelled);
         self.teardown_if_transport_failed();
         res
     }
 
     fn key(&mut self, key: Key, direction: Direction) -> Result<(), PlatformError> {
-        let res = self.eis_mut()?.key(key, direction);
+        self.key_cancellable(key, direction, &|| false)
+    }
+
+    fn key_cancellable(
+        &mut self,
+        key: Key,
+        direction: Direction,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        let res = self.eis_mut()?.key_cancellable(key, direction, is_cancelled);
         self.teardown_if_transport_failed();
         res
     }
@@ -1719,20 +1878,32 @@ fn handshake_with_deadline(
 }
 
 fn poll_fd_events(raw_fd: i32, events: libc::c_short, deadline: Instant) -> Result<(), PlatformError> {
+    poll_fd_events_cancellable(raw_fd, events, deadline, &|| false).map(|_| ())
+}
+
+fn poll_fd_events_cancellable(
+    raw_fd: i32,
+    events: libc::c_short,
+    deadline: Instant,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<bool, PlatformError> {
     loop {
+        if is_cancelled() {
+            return Ok(false);
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(PlatformError::Input("EIS I/O timed out".into()));
         }
-        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let timeout_ms = remaining.as_millis().clamp(1, 10) as i32;
         let mut pfd = libc::pollfd { fd: raw_fd, events, revents: 0 };
         // SAFETY: `pfd` points to a single initialized `pollfd` struct for the duration of `poll`.
         let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if rc > 0 {
-            return Ok(());
+            return Ok(true);
         }
         if rc == 0 {
-            return Err(PlatformError::Input("EIS I/O timed out".into()));
+            continue;
         }
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::Interrupted {
@@ -1901,7 +2072,7 @@ mod tests {
     use crate::display::DisplayInfo;
     use crate::input::{CoordMode, DesktopCommandExecutor, DriverFactory, ExecutorConfig, InputBackendKind};
     use crate::linux_evdev::{
-        BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, KEY_A, KEY_DELETE, KEY_EQUAL, KEY_LEFTCTRL, KEY_LEFTSHIFT,
+        BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, KEY_A, KEY_DELETE, KEY_ENTER, KEY_EQUAL, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_TAB,
     };
     use crate::overlay::OverlayState;
 
@@ -1995,6 +2166,7 @@ xkb_symbols "test" {
     }
 
     enum ServerAction {
+        BlockReads(mpsc::Sender<()>, mpsc::Receiver<()>),
         PauseAll,
         PauseKeyboardOnly,
         AddAndPauseSecondaryButtonPointer,
@@ -2110,6 +2282,10 @@ xkb_symbols "test" {
                 loop {
                     while let Ok(action) = actions_rx.try_recv() {
                         match action {
+                            ServerAction::BlockReads(ready, resume) => {
+                                ready.send(()).unwrap();
+                                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                            }
                             ServerAction::PauseAll => {
                                 for dev in &active_devices {
                                     dev.paused();
@@ -2324,10 +2500,20 @@ xkb_symbols "test" {
     }
 
     fn eis_executor(stream: UnixStream, display: DisplayInfo) -> DesktopCommandExecutor {
+        eis_executor_with_cancel(stream, display, None)
+    }
+
+    fn eis_executor_with_cancel(
+        stream: UnixStream,
+        display: DisplayInfo,
+        cancel_after_flush: Option<(usize, tokio::sync::watch::Sender<bool>)>,
+    ) -> DesktopCommandExecutor {
         let display_for_eis = display.clone();
         let factory: DriverFactory = Box::new(move |_| {
-            EisClient::from_stream(stream, display_for_eis, Duration::from_secs(5))
-                .map(|c| (Box::new(c) as Box<dyn InputDriver>, CoordMode::WaylandLogical))
+            let mut eis = EisClient::from_stream(stream, display_for_eis, EIS_SETUP_TIMEOUT)?;
+            eis.cancel_after_flush = cancel_after_flush;
+            let driver = PortalEisDriver { eis: Some(eis), portal: None, just_torn_down: false };
+            Ok((Box::new(driver) as Box<dyn InputDriver>, CoordMode::WaylandLogical))
         });
         DesktopCommandExecutor::new_with_driver_factory(
             ExecutorConfig { dry_run: false, display, force_backend: Some(InputBackendKind::LinuxWaylandPortal) },
@@ -2336,6 +2522,159 @@ xkb_symbols "test" {
             CoordMode::WaylandLogical,
         )
         .unwrap()
+    }
+
+    fn input_events(events: Vec<RecordedEisEvent>) -> Vec<RecordedEisEvent> {
+        events
+            .into_iter()
+            .filter(|e| {
+                !matches!(
+                    e,
+                    RecordedEisEvent::DeviceReady
+                        | RecordedEisEvent::StartEmulating
+                        | RecordedEisEvent::StopEmulating
+                        | RecordedEisEvent::Disconnect
+                )
+            })
+            .collect()
+    }
+
+    async fn assert_cancelled_input(command: CommandBody, after: usize, mut expected: Vec<RecordedEisEvent>) {
+        let (stream, server) = MockEisServer::spawn(false, false, vec![(100, 50, 1920, 1080)]);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let exec = eis_executor_with_cancel(stream, wayland_display(), Some((after, tx)));
+        let result = exec.execute_cancellable("cancel", &command, Some(&rx)).await;
+        assert!(!result.ok);
+        assert!(result.error.unwrap().contains("cancelled"));
+        assert!(exec.execute("next", &parse_dsl_line("press a").unwrap()).await.ok);
+        exec.release_all().await.unwrap();
+        drop(exec);
+        expected.extend([RecordedEisEvent::Key(KEY_A, true), RecordedEisEvent::Key(KEY_A, false)]);
+        let events = server.finish();
+        assert_eq!(events.last(), Some(&RecordedEisEvent::Disconnect));
+        assert_eq!(input_events(events), expected);
+    }
+
+    #[tokio::test]
+    async fn cancel_drag_after_press_releases_button_without_destination_motion() {
+        let mut drag = CommandBody::empty(CommandKind::Drag);
+        drag.from = Some(CommandPoint { x: 10.0, y: 20.0 });
+        drag.to = Some(CommandPoint { x: 40.0, y: 60.0 });
+        assert_cancelled_input(
+            drag,
+            2,
+            vec![
+                RecordedEisEvent::MotionAbs(110.0, 70.0),
+                RecordedEisEvent::Button(BTN_LEFT, true),
+                RecordedEisEvent::Button(BTN_LEFT, false),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cancel_scroll_inside_chunk_skips_remaining_ticks_and_axis() {
+        assert_cancelled_input(
+            parse_dsl_line("scroll -1200,240").unwrap(),
+            2,
+            vec![RecordedEisEvent::ScrollDiscrete(0, -120); 2],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cancel_fallback_text_after_controls_unwinds_temporary_shift() {
+        let mut cmd = CommandBody::empty(CommandKind::Text);
+        cmd.text = Some("a\t\nAend".into());
+        assert_cancelled_input(
+            cmd,
+            4,
+            vec![
+                RecordedEisEvent::Key(KEY_A, true),
+                RecordedEisEvent::Key(KEY_A, false),
+                RecordedEisEvent::Key(KEY_TAB, true),
+                RecordedEisEvent::Key(KEY_TAB, false),
+                RecordedEisEvent::Key(KEY_ENTER, true),
+                RecordedEisEvent::Key(KEY_ENTER, false),
+                RecordedEisEvent::Key(KEY_LEFTSHIFT, true),
+                RecordedEisEvent::Key(KEY_LEFTSHIFT, false),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cancel_shifted_hotkey_releases_synthetic_shift_then_held_control() {
+        assert_cancelled_input(
+            parse_dsl_line("hotkey ctrl+plus").unwrap(),
+            2,
+            vec![
+                RecordedEisEvent::Key(KEY_LEFTCTRL, true),
+                RecordedEisEvent::Key(KEY_LEFTSHIFT, true),
+                RecordedEisEvent::Key(KEY_LEFTSHIFT, false),
+                RecordedEisEvent::Key(KEY_LEFTCTRL, false),
+            ],
+        )
+        .await;
+    }
+
+    #[test]
+    fn cancellation_interrupts_keyboard_validation_before_unreachable_character() {
+        let (stream, server) = MockEisServer::spawn(false, true, vec![(100, 50, 1920, 1080)]);
+        let eis = EisClient::from_stream(stream, wayland_display(), EIS_SETUP_TIMEOUT).unwrap();
+        let driver = PortalEisDriver { eis: Some(eis), portal: None, just_torn_down: false };
+        let checks = std::cell::Cell::new(0);
+        let err = driver
+            .validate_text_cancellable("aaaa@", &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 3
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert!(driver.validate_text("aaaa@").unwrap_err().to_string().contains("not reachable"));
+        drop(driver);
+        assert!(input_events(server.finish()).is_empty());
+    }
+
+    #[test]
+    fn failed_socket_invalidates_all_holds_once() {
+        let (stream, server) = MockEisServer::spawn(false, false, vec![(100, 50, 1920, 1080)]);
+        let socket = stream.try_clone().unwrap();
+        let eis = EisClient::from_stream(stream, wayland_display(), EIS_SETUP_TIMEOUT).unwrap();
+        let mut driver = PortalEisDriver { eis: Some(eis), portal: None, just_torn_down: false };
+        driver.key(Key::Control, Direction::Press).unwrap();
+        socket.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(driver.scroll_cancellable(1, Axis::Vertical, &|| false).is_err());
+        assert!(driver.take_invalidated_holds().all);
+        assert!(!driver.take_invalidated_holds().all);
+        assert!(driver.text("a").unwrap_err().to_string().contains("earlier I/O failure"));
+        server.finish();
+    }
+
+    #[test]
+    fn cancel_while_socket_is_full_keeps_session_without_replaying_input() {
+        let (stream, server) = MockEisServer::spawn(false, false, vec![(100, 50, 1920, 1080)]);
+        let mut eis = EisClient::from_stream(stream, wayland_display(), EIS_SETUP_TIMEOUT).unwrap();
+        let (ready, blocked) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        server.actions_tx.send(ServerAction::BlockReads(ready, wait)).unwrap();
+        blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+        loop {
+            eis.connection.sync(1);
+            if !eis.try_flush().unwrap() {
+                break;
+            }
+        }
+        let mut driver = PortalEisDriver { eis: Some(eis), portal: None, just_torn_down: false };
+        let start = Instant::now();
+        let err =
+            driver.scroll_cancellable(3, Axis::Vertical, &|| start.elapsed() >= Duration::from_millis(20)).unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert!(start.elapsed() < EIS_FLUSH_TIMEOUT / 2);
+        resume.send(()).unwrap();
+        driver.scroll(1, Axis::Horizontal).unwrap();
+        drop(driver);
+        assert_eq!(input_events(server.finish()), [RecordedEisEvent::ScrollDiscrete(120, 0)]);
     }
 
     #[test]
@@ -2412,18 +2751,7 @@ xkb_symbols "test" {
         assert!(events.contains(&RecordedEisEvent::StopEmulating));
         assert_eq!(events.last(), Some(&RecordedEisEvent::Disconnect));
 
-        let input_events: Vec<RecordedEisEvent> = events
-            .into_iter()
-            .filter(|e| {
-                !matches!(
-                    e,
-                    RecordedEisEvent::DeviceReady
-                        | RecordedEisEvent::StartEmulating
-                        | RecordedEisEvent::StopEmulating
-                        | RecordedEisEvent::Disconnect
-                )
-            })
-            .collect();
+        let input_events = input_events(events);
 
         assert_eq!(
             input_events,
@@ -2441,7 +2769,8 @@ xkb_symbols "test" {
                 RecordedEisEvent::MotionAbs(140.0, 110.0),
                 RecordedEisEvent::Button(BTN_MIDDLE, false),
                 RecordedEisEvent::ScrollDiscrete(0, -120),
-                RecordedEisEvent::ScrollDiscrete(240, 0),
+                RecordedEisEvent::ScrollDiscrete(120, 0),
+                RecordedEisEvent::ScrollDiscrete(120, 0),
                 // "aA+z" -> a (30), Shift+a (30), Shift+= (13), z (32)
                 RecordedEisEvent::Key(KEY_A, true),
                 RecordedEisEvent::Key(KEY_A, false),
