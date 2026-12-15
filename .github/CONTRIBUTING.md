@@ -60,10 +60,14 @@ author needs a `Signed-off-by` trailer that matches your author email, including
 merge commits and commits you make in GitHub's web editor. Use
 `git merge --signoff` when you create a merge commit.
 
-The check exempts a bot commit only when GitHub identifies the author as a bot
-and verifies the commit signature. During a `merge_group` run, it also exempts
-verified merges that GitHub creates as `web-flow` for the merge queue. If GitHub
-can't confirm an exemption, the commit needs a matching signoff.
+For a bot exemption, GitHub must verify the signature and identify the author
+as a bot. The committer must be the same bot or GitHub's `web-flow` account.
+
+During a `merge_group` run, the check also exempts verified merge commits that
+GitHub creates as `web-flow` on the queue's first-parent chain. This exemption
+requires the queue's merge-commit strategy. It doesn't cover squash or rebase
+commits. If GitHub can't confirm an exemption, the commit needs a matching
+signoff.
 
 ## How changes land
 

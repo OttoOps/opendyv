@@ -15,11 +15,21 @@ if [[ $GITHUB_EVENT_NAME == merge_group ]]; then
   queue_merges=$(git rev-list --first-parent --merges "$BASE..$HEAD")
 fi
 
+has_signoff() {
+  local email=$1 signer identity='^[^<>]*<([^<>]+)>[[:space:]]*$'
+  while IFS= read -r signer; do
+    if [[ $signer =~ $identity && ${BASH_REMATCH[1],,} == "${email,,}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 fail=0
 for sha in $commits; do
   email=$(git log -1 --format=%ae "$sha")
-  trailers=$(git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "$sha")
-  if [[ -n $email ]] && grep -qiF "<$email>" <<<"$trailers"; then
+  trailers=$(git log -1 --format='%(trailers:key=Signed-off-by,valueonly,unfold)' "$sha")
+  if has_signoff "$email" <<<"$trailers"; then
     echo "ok      $sha"
     continue
   fi
@@ -31,8 +41,11 @@ for sha in $commits; do
   if ! metadata=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha"); then
     echo "::error::$sha has no matching Signed-off-by and GitHub could not confirm an exemption"
   elif jq -e --arg sha "$sha" --argjson queue "$queue_merge" '
+    def same_bot:
+      .committer.type == "Bot" and (.author.id | type) == "number" and .committer.id == .author.id;
+    (.committer.login == "web-flow") as $github |
     .sha == $sha and .commit.verification.verified == true and
-    (.author.type == "Bot" or ($queue and .committer.login == "web-flow"))
+    ((.author.type == "Bot" and ($github or same_bot)) or ($queue and $github))
   ' <<<"$metadata" >/dev/null; then
     echo "exempt  $sha"
     continue
