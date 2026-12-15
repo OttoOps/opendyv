@@ -9,10 +9,8 @@ use anyhow::{Context as _, Result, bail};
 
 use crate::capture::parse_xwd;
 use crate::expect::{Injector, LogTail};
-use crate::supervisor::{Supervisor, check_interrupt};
+use crate::supervisor::{Supervisor, check_interrupt, deadline};
 use crate::{Context, HEIGHT, WIDTH, check_capture, expect};
-
-const TOOL: Duration = Duration::from_secs(10);
 
 pub const TOOLS: &[&str] = &["Xvfb", "openbox", "xprop", "xdpyinfo", "xwininfo", "xwd", "xdotool"];
 
@@ -20,15 +18,15 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let display = start_xvfb(supervisor, context)?;
     supervisor.set_env("DISPLAY", &display);
     supervisor.set_env("XDG_SESSION_TYPE", "x11");
-    let xtest = supervisor.run("xdpyinfo", ["-ext", "XTEST"], TOOL)?.stdout_text();
+    let xtest = supervisor.run("xdpyinfo", ["-ext", "XTEST"], deadline(context.timeout)?)?.stdout_text();
     if !xtest.lines().any(|line| line.starts_with("XTEST version")) {
         bail!("the X server has no XTEST extension, so input cannot be injected");
     }
     (context.say)(&format!("session: Xvfb on {display} at {WIDTH}x{HEIGHT}x24 with XTEST"));
 
     supervisor.start("openbox", "openbox", ["--sm-disable"])?;
-    supervisor.wait_for(context.timeout, "openbox to manage the screen", |supervisor| {
-        let output = supervisor.try_run("xprop", ["-root", "_NET_SUPPORTING_WM_CHECK"], TOOL)?;
+    supervisor.wait_for(context.timeout, "openbox to manage the screen", |supervisor, until| {
+        let output = supervisor.try_run("xprop", ["-root", "_NET_SUPPORTING_WM_CHECK"], until)?;
         Ok(output.stdout_text().contains("window id #").then_some(()))
     })?;
     (context.say)("session: openbox manages the screen");
@@ -43,27 +41,28 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let presented = expect::presented(supervisor, &mut log, context.timeout, (WIDTH, HEIGHT))?;
     (context.say)(&format!("opendyv-lab presented {WIDTH}x{HEIGHT} at scale 1 after {} ms", presented.t_us / 1000));
 
-    let window = supervisor.wait_for(context.timeout, "the lab window to be focused and fullscreen", |supervisor| {
-        let focus = supervisor.try_run("xdotool", ["getwindowfocus"], TOOL)?;
-        let Ok(id) = focus.stdout_text().trim().parse::<u64>() else { return Ok(None) };
-        let info = supervisor.try_run("xwininfo", ["-id", &id.to_string()], TOOL)?.stdout_text();
-        let state = supervisor.try_run("xprop", ["-id", &id.to_string(), "_NET_WM_STATE"], TOOL)?;
-        Ok((state.success() && fullscreen_lab_window(&info, &state.stdout_text())).then_some(id))
-    })?;
+    let window =
+        supervisor.wait_for(context.timeout, "the lab window to be focused and fullscreen", |supervisor, until| {
+            let focus = supervisor.try_run("xdotool", ["getwindowfocus"], until)?;
+            let Ok(id) = focus.stdout_text().trim().parse::<u64>() else { return Ok(None) };
+            let info = supervisor.try_run("xwininfo", ["-id", &id.to_string()], until)?.stdout_text();
+            let state = supervisor.try_run("xprop", ["-id", &id.to_string(), "_NET_WM_STATE"], until)?;
+            Ok((state.success() && fullscreen_lab_window(&info, &state.stdout_text())).then_some(id))
+        })?;
     (context.say)(&format!("window {window:#x} \"opendyv-lab\" is focused at 0,0 {WIDTH}x{HEIGHT}"));
 
     let capture = supervisor.dir().join("capture-x11.xwd");
-    let comparison = check_capture(supervisor, context, &capture, |supervisor| {
+    let comparison = check_capture(supervisor, context, &capture, |supervisor, until| {
         supervisor.run(
             "xwd",
             [OsStr::new("-root"), OsStr::new("-silent"), OsStr::new("-out"), capture.as_os_str()],
-            TOOL,
+            until,
         )?;
         parse_xwd(&std::fs::read(&capture)?)
     })?;
     (context.say)(&format!("capture (xwd -root): {comparison}"));
 
-    expect::input_round(supervisor, &mut log, &mut Xdotool, context.timeout, context.say)
+    expect::input_round(supervisor, &mut log, &mut Xdotool(context.timeout), context.timeout, context.say)
 }
 
 fn start_xvfb(supervisor: &mut Supervisor, context: &Context) -> Result<String> {
@@ -101,7 +100,7 @@ fn start_xvfb(supervisor: &mut Supervisor, context: &Context) -> Result<String> 
     drop(write_end);
     let mut reader = File::from(read_end);
     let mut text = String::new();
-    supervisor.wait_for(context.timeout, "Xvfb to report its display", |_| {
+    supervisor.wait_for(context.timeout, "Xvfb to report its display", |_, _| {
         check_interrupt()?;
         let mut chunk = [0; 16];
         match reader.read(&mut chunk) {
@@ -129,11 +128,11 @@ fn fullscreen_lab_window(xwininfo: &str, state: &str) -> bool {
         && field("Height:") == Some(i64::from(HEIGHT))
 }
 
-struct Xdotool;
+struct Xdotool(Duration);
 
 impl Xdotool {
-    fn send(supervisor: &mut Supervisor, args: &[&str]) -> Result<()> {
-        supervisor.run("xdotool", args, TOOL).map(drop)
+    fn send(&self, supervisor: &mut Supervisor, args: &[&str]) -> Result<()> {
+        supervisor.run("xdotool", args, deadline(self.0)?).map(drop)
     }
 }
 
@@ -143,23 +142,23 @@ impl Injector for Xdotool {
     }
 
     fn pointer_to(&mut self, supervisor: &mut Supervisor, x: f64, y: f64) -> Result<()> {
-        Self::send(supervisor, &["mousemove", &(x as i32).to_string(), &(y as i32).to_string()])
+        self.send(supervisor, &["mousemove", &(x as i32).to_string(), &(y as i32).to_string()])
     }
 
     fn click_left(&mut self, supervisor: &mut Supervisor) -> Result<()> {
-        Self::send(supervisor, &["click", "1"])
+        self.send(supervisor, &["click", "1"])
     }
 
     fn wheel_up(&mut self, supervisor: &mut Supervisor) -> Result<()> {
-        Self::send(supervisor, &["click", "4"])
+        self.send(supervisor, &["click", "4"])
     }
 
     fn tap_a(&mut self, supervisor: &mut Supervisor) -> Result<()> {
-        Self::send(supervisor, &["key", "a"])
+        self.send(supervisor, &["key", "a"])
     }
 
     fn shift_tap_a(&mut self, supervisor: &mut Supervisor) -> Result<()> {
-        Self::send(supervisor, &["key", "shift+a"])
+        self.send(supervisor, &["key", "shift+a"])
     }
 }
 

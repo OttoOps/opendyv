@@ -9,6 +9,36 @@ mod wayland;
 #[cfg(target_os = "linux")]
 mod x11;
 
+#[cfg(all(test, target_os = "linux"))]
+struct TestDir(std::path::PathBuf);
+
+#[cfg(all(test, target_os = "linux"))]
+impl TestDir {
+    fn new() -> Self {
+        let mut template = *b"/tmp/odv-test-XXXXXX\0";
+        // SAFETY: mkdtemp replaces the six trailing Xs in this writable, NUL-terminated template.
+        let path = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+        assert!(!path.is_null(), "mkdtemp: {}", std::io::Error::last_os_error());
+        Self(std::str::from_utf8(&template[..template.len() - 1]).unwrap().into())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 fn main() -> std::process::ExitCode {
     eprintln!("opendyv-lab-smoke runs only on Linux");
@@ -100,19 +130,29 @@ mod linux {
         supervisor: &mut Supervisor,
         context: &Context,
         saved_at: &Path,
-        mut grab: impl FnMut(&mut Supervisor) -> Result<Frame>,
+        mut grab: impl FnMut(&mut Supervisor, Instant) -> Result<Frame>,
     ) -> Result<Comparison> {
         let pattern = Pattern::new(WIDTH, HEIGHT).expect("the lab size is larger than the grid");
-        let deadline = Instant::now() + context.timeout;
+        let deadline = supervisor::deadline(context.timeout)?;
+        let mut mismatch = None;
         loop {
-            let comparison = compare(&grab(supervisor)?, &pattern)?;
+            supervisor::check_interrupt()?;
+            supervisor.check_daemons()?;
+            if Instant::now() >= deadline {
+                if let Some(comparison) = mismatch {
+                    bail!("the capture does not show the fiducial: {comparison} (saved at {})", saved_at.display());
+                }
+                bail!("timed out waiting for the fiducial");
+            }
+            let comparison = compare(&grab(supervisor, deadline)?, &pattern)?;
             if comparison.matches() {
+                if Instant::now() >= deadline {
+                    bail!("timed out comparing the fiducial");
+                }
                 return Ok(comparison);
             }
-            if Instant::now() >= deadline {
-                bail!("the capture does not show the fiducial: {comparison} (saved at {})", saved_at.display());
-            }
-            pause(CAPTURE_RETRY)?;
+            mismatch = Some(comparison);
+            pause(CAPTURE_RETRY.min(deadline.saturating_duration_since(Instant::now())))?;
         }
     }
 

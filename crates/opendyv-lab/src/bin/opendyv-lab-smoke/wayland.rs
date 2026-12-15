@@ -24,7 +24,6 @@ use crate::expect::{Injector, LogTail};
 use crate::supervisor::Supervisor;
 use crate::{Context, HEIGHT, WIDTH, check_capture, expect};
 
-const TOOL: Duration = Duration::from_secs(10);
 const PORTAL_TOOL: Duration = Duration::from_secs(30);
 const OUTPUT: &str = "HEADLESS-1";
 const KEY_A: u32 = 30;
@@ -68,13 +67,13 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         &[("WLR_BACKENDS", "headless"), ("WLR_LIBINPUT_NO_DEVICES", "1"), ("WLR_RENDERER", "pixman")],
         None,
     )?;
-    let (display, ipc) = supervisor.wait_for(context.timeout, "sway's Wayland and IPC sockets", |_| {
+    let (display, ipc) = supervisor.wait_for(context.timeout, "sway's Wayland and IPC sockets", |_, _| {
         Ok(find_socket(&runtime, is_wayland_socket).zip(find_socket(&runtime, is_sway_ipc)))
     })?;
     supervisor.set_env("WAYLAND_DISPLAY", &display);
     supervisor.set_env("SWAYSOCK", runtime.join(&ipc));
-    supervisor.wait_for(context.timeout, "the headless output at 1280x720", |supervisor| {
-        let output = supervisor.try_run("swaymsg", ["--raw", "--type", "get_outputs"], TOOL.min(context.timeout))?;
+    supervisor.wait_for(context.timeout, "the headless output at 1280x720", |supervisor, until| {
+        let output = supervisor.try_run("swaymsg", ["--raw", "--type", "get_outputs"], until)?;
         Ok((output.success() && output_ready(&output.stdout)).then_some(()))
     })?;
     (context.say)(&format!("session: sway (headless, pixman) on {display}, output {OUTPUT} {WIDTH}x{HEIGHT} scale 1"));
@@ -94,19 +93,15 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let presented = expect::presented(supervisor, &mut log, context.timeout, (WIDTH, HEIGHT))?;
     (context.say)(&format!("opendyv-lab presented {WIDTH}x{HEIGHT} at scale 1 after {} ms", presented.t_us / 1000));
 
-    supervisor.wait_for(context.timeout, "the lab window to be focused and fullscreen", |supervisor| {
-        let tree = supervisor.try_run("swaymsg", ["--raw", "--type", "get_tree"], TOOL.min(context.timeout))?;
+    supervisor.wait_for(context.timeout, "the lab window to be focused and fullscreen", |supervisor, until| {
+        let tree = supervisor.try_run("swaymsg", ["--raw", "--type", "get_tree"], until)?;
         Ok((tree.success() && focused_fullscreen_lab(&tree.stdout)).then_some(()))
     })?;
     (context.say)(&format!("window \"opendyv-lab\" is focused and fullscreen at 0,0 {WIDTH}x{HEIGHT}"));
 
     let capture = supervisor.dir().join("capture-wayland.ppm");
-    let comparison = check_capture(supervisor, context, &capture, |supervisor| {
-        supervisor.run(
-            "grim",
-            [OsStr::new("-t"), OsStr::new("ppm"), capture.as_os_str()],
-            TOOL.min(context.timeout),
-        )?;
+    let comparison = check_capture(supervisor, context, &capture, |supervisor, until| {
+        supervisor.run("grim", [OsStr::new("-t"), OsStr::new("ppm"), capture.as_os_str()], until)?;
         parse_ppm(&fs::read(&capture)?)
     })?;
     (context.say)(&format!("capture (grim, wlr-screencopy): {comparison}"));
@@ -155,11 +150,11 @@ fn start_portal_stack(
         "dbus-daemon",
         ["--session", "--nofork", "--nopidfile", "--nosyslog", address.as_str()],
     )?;
-    supervisor.wait_for(context.timeout, "the session bus socket", |_| Ok(is_socket(&bus).then_some(())))?;
+    supervisor.wait_for(context.timeout, "the session bus socket", |_, _| Ok(is_socket(&bus).then_some(())))?;
 
     supervisor.start("pipewire", "pipewire", std::iter::empty::<&str>())?;
     let pipewire = runtime.join("pipewire-0");
-    supervisor.wait_for(context.timeout, "the PipeWire socket", |_| Ok(is_socket(&pipewire).then_some(())))?;
+    supervisor.wait_for(context.timeout, "the PipeWire socket", |_, _| Ok(is_socket(&pipewire).then_some(())))?;
     keep_wireplumber_off_devices(config_home)?;
     supervisor.start("wireplumber", "wireplumber", std::iter::empty::<&str>())?;
 
@@ -175,7 +170,7 @@ fn start_portal_stack(
             "string:org.freedesktop.portal.ScreenCast",
             "string:version",
         ],
-        PORTAL_TOOL.min(context.timeout),
+        crate::supervisor::deadline(PORTAL_TOOL.min(context.timeout))?,
     )?;
     let version = reply.stdout_text().split_whitespace().last().unwrap_or_default().to_owned();
     (context.say)(&format!(
@@ -400,7 +395,7 @@ impl InputWorker {
     }
 
     fn wait(&self, supervisor: &mut Supervisor) -> Result<()> {
-        supervisor.wait_for(self.timeout, "the Wayland input reply", |_| match self.replies.try_recv() {
+        supervisor.wait_for(self.timeout, "the Wayland input reply", |_, _| match self.replies.try_recv() {
             Ok(result) => result.map(Some),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => anyhow::bail!("Wayland input worker stopped"),
@@ -445,14 +440,13 @@ mod tests {
 
     #[test]
     fn silent_compositor_cannot_block_registry_timeout() {
-        let dir = std::env::temp_dir().join(format!("odv-silent-{}", std::process::id()));
+        let dir = crate::TestDir::new();
         let mut supervisor = Supervisor::new(&dir, Default::default()).unwrap();
         let socket = dir.join("wayland-0");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let error = InputWorker::connect(&mut supervisor, socket, Duration::from_millis(100)).err().unwrap();
         assert!(error.to_string().contains("timed out"), "{error:#}");
         drop(listener);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

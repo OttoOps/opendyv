@@ -6,6 +6,7 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 bash "$root/.cargo-lane/golden-setup.sh"
 
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+  python3 \
   xvfb \
   openbox \
   x11-apps \

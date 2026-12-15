@@ -23,18 +23,33 @@ cancel_build() {
   wait || true
   exit "$1"
 }
-metadata=$(mktemp)
-trap 'rm -f "$metadata"' EXIT
+artifacts=$(mktemp)
+trap 'rm -f "$artifacts"' EXIT
 trap 'cancel_build 130' INT
 trap 'cancel_build 143' TERM
 trap 'cancel_build 129' HUP
 set -m
-cargo build --locked --quiet -p opendyv-lab --bin opendyv-lab --bin opendyv-lab-smoke &
-wait "$!"
-cargo metadata --locked --format-version 1 --no-deps >"$metadata" &
+cargo build --locked --quiet --message-format=json-render-diagnostics \
+  -p opendyv-lab --bin opendyv-lab --bin opendyv-lab-smoke >"$artifacts" &
 wait "$!"
 set +m
-target=$(sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' "$metadata")
-rm -f "$metadata"
+runner=$(python3 -I - "$artifacts" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+binaries = set()
+with open(sys.argv[1], encoding="utf-8") as messages:
+    for line in messages:
+        message = json.loads(line)
+        if message["reason"] == "compiler-artifact" and message["executable"]:
+            binaries.add(Path(message["executable"]))
+runners = [path for path in binaries if path.name == "opendyv-lab-smoke"]
+if len(runners) != 1 or runners[0].with_name("opendyv-lab") not in binaries:
+    sys.exit("expected one matching opendyv-lab and opendyv-lab-smoke pair from Cargo")
+print(runners[0])
+PY
+)
+rm -f "$artifacts"
 trap - EXIT INT TERM HUP
-exec "$target/debug/opendyv-lab-smoke" "$@"
+exec "$runner" "$@"

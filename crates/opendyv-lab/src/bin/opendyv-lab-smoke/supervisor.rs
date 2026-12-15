@@ -91,8 +91,12 @@ pub fn check_interrupt() -> Result<()> {
     }
 }
 
+pub fn deadline(timeout: Duration) -> Result<Instant> {
+    Instant::now().checked_add(timeout).context("timeout exceeds the monotonic clock range")
+}
+
 pub fn pause(duration: Duration) -> Result<()> {
-    let deadline = Instant::now() + duration;
+    let deadline = deadline(duration)?;
     while Instant::now() < deadline {
         check_interrupt()?;
         thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
@@ -155,7 +159,7 @@ pub struct Supervisor {
 
 impl Supervisor {
     pub fn new(dir: &Path, env: BTreeMap<OsString, OsString>) -> Result<Self> {
-        fs::create_dir_all(dir.join("logs")).context("cannot create the log directory")?;
+        fs::create_dir(dir.join("logs")).context("cannot create the log directory")?;
         Ok(Self {
             dir: dir.to_owned(),
             env,
@@ -256,25 +260,28 @@ impl Supervisor {
         Ok(pid)
     }
 
-    pub fn run<I, S>(&mut self, program: &str, args: I, timeout: Duration) -> Result<ToolOutput>
+    pub fn run<I, S>(&mut self, program: &str, args: I, deadline: Instant) -> Result<ToolOutput>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self.try_run(program, args, timeout)?;
+        let output = self.try_run(program, args, deadline)?;
         if output.success() {
             return Ok(output);
         }
         bail!("{program} failed ({}): {}", describe_status(output.status), output.stderr.trim())
     }
 
-    pub fn try_run<I, S>(&mut self, program: &str, args: I, timeout: Duration) -> Result<ToolOutput>
+    pub fn try_run<I, S>(&mut self, program: &str, args: I, deadline: Instant) -> Result<ToolOutput>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
         check_interrupt()?;
         self.active = true;
+        if Instant::now() >= deadline {
+            bail!("timed out before starting {program}");
+        }
         self.tools_run += 1;
         let base = self.dir.join("logs").join(format!("tool-{:03}-{program}", self.tools_run));
         let (out_path, err_path) = (base.with_extension("out"), base.with_extension("err"));
@@ -286,25 +293,28 @@ impl Supervisor {
             .with_context(|| format!("cannot run {program}"))?;
         let pid = child.id() as i32;
         drop(child);
-        let deadline = Instant::now() + timeout;
         let status = loop {
-            if let Some(status) = wait_nohang(pid)? {
-                break status;
-            }
-            let stop = check_interrupt().err().or_else(|| {
-                (Instant::now() >= deadline).then(|| anyhow!("{program} did not finish within {timeout:?}"))
-            });
+            let stop = check_interrupt()
+                .err()
+                .or_else(|| (Instant::now() >= deadline).then(|| anyhow!("timed out waiting for {program}")));
             if let Some(error) = stop {
                 signal_child(pid, libc::SIGKILL);
                 return Err(error);
             }
-            thread::sleep(Duration::from_millis(5));
+            if let Some(status) = wait_nohang(pid)? {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())));
         };
-        Ok(ToolOutput {
+        let output = ToolOutput {
             status,
             stdout: fs::read(&out_path)?,
             stderr: String::from_utf8_lossy(&fs::read(&err_path)?).into_owned(),
-        })
+        };
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for {program}");
+        }
+        Ok(output)
     }
 
     pub fn check_daemons(&mut self) -> Result<()> {
@@ -330,19 +340,25 @@ impl Supervisor {
         &mut self,
         timeout: Duration,
         what: &str,
-        mut poll: impl FnMut(&mut Self) -> Result<Option<T>>,
+        mut poll: impl FnMut(&mut Self, Instant) -> Result<Option<T>>,
     ) -> Result<T> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            check_interrupt()?;
-            self.check_daemons()?;
-            if let Some(value) = poll(self)? {
-                return Ok(value);
-            }
+        let deadline = deadline(timeout)?;
+        let check_time = || {
             if Instant::now() >= deadline {
                 bail!("timed out after {timeout:?} waiting for {what}");
             }
-            thread::sleep(POLL);
+            Ok(())
+        };
+        loop {
+            check_interrupt()?;
+            self.check_daemons()?;
+            check_time()?;
+            let value = poll(self, deadline)?;
+            check_time()?;
+            if let Some(value) = value {
+                return Ok(value);
+            }
+            thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
     }
 
@@ -453,11 +469,37 @@ mod tests {
     static PROCESSES: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn scratch_directories_are_private_and_logs_cannot_be_reused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::TestDir::new();
+        let path = dir.to_path_buf();
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        fs::create_dir(dir.join("logs")).unwrap();
+        assert!(Supervisor::new(&dir, BTreeMap::new()).is_err());
+        drop(dir);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn late_poll_success_is_rejected() {
+        let dir = crate::TestDir::new();
+        let mut supervisor = Supervisor::new(&dir, BTreeMap::new()).unwrap();
+        let error = supervisor
+            .wait_for(Duration::from_millis(10), "a slow poll", |_, until| {
+                thread::sleep(until.saturating_duration_since(Instant::now()));
+                Ok(Some(()))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+    }
+
+    #[test]
     fn shutdown_stops_children_and_the_grandchildren_they_orphan() {
         let _serial = PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // SAFETY: PR_SET_CHILD_SUBREAPER takes an integer flag and touches no memory.
         assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) }, 0);
-        let dir = std::env::temp_dir().join(format!("opendyv-lab-smoke-test-{}", std::process::id()));
+        let dir = crate::TestDir::new();
         let env = BTreeMap::from([("PATH".into(), std::env::var_os("PATH").unwrap_or_default())]);
         let mut supervisor = Supervisor::new(&dir, env).unwrap();
         supervisor
@@ -465,7 +507,7 @@ mod tests {
             .unwrap();
         supervisor.start("plain", "sleep", ["300"]).unwrap();
         supervisor
-            .wait_for(Duration::from_secs(5), "the grandchildren", |_| {
+            .wait_for(Duration::from_secs(5), "the grandchildren", |_, _| {
                 Ok(tail(&dir.join("logs/shell.log"), 1).contains("ready").then_some(()))
             })
             .unwrap();
@@ -474,38 +516,37 @@ mod tests {
         assert!(cleanup.stopped >= 4, "{cleanup}");
         assert!(direct_children().is_empty());
         assert!(cleanup.killed.len() >= 3);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_daemon_that_dies_is_reported_with_its_log() {
         let _serial = PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = std::env::temp_dir().join(format!("opendyv-lab-smoke-test-dies-{}", std::process::id()));
+        let dir = crate::TestDir::new();
         let env = BTreeMap::from([("PATH".into(), std::env::var_os("PATH").unwrap_or_default())]);
         let mut supervisor = Supervisor::new(&dir, env).unwrap();
         supervisor.start("doomed", "sh", ["-c", "echo going down; exit 3"]).unwrap();
-        let error = supervisor.wait_for(Duration::from_secs(5), "nothing", |_| Ok(None::<()>)).unwrap_err().to_string();
+        let error =
+            supervisor.wait_for(Duration::from_secs(5), "nothing", |_, _| Ok(None::<()>)).unwrap_err().to_string();
         assert!(error.contains("doomed exited early (exit code 3)"), "{error}");
         assert!(error.contains("going down"), "{error}");
         supervisor.shutdown();
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn tools_see_only_the_given_environment() {
         let _serial = PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = std::env::temp_dir().join(format!("opendyv-lab-smoke-test-env-{}", std::process::id()));
+        let dir = crate::TestDir::new();
         let env = BTreeMap::from([
             ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
             ("DISPLAY".into(), ":4242".into()),
         ]);
         let mut supervisor = Supervisor::new(&dir, env).unwrap();
-        let output = supervisor.run("env", std::iter::empty::<&str>(), Duration::from_secs(5)).unwrap();
+        let output =
+            supervisor.run("env", std::iter::empty::<&str>(), deadline(Duration::from_secs(5)).unwrap()).unwrap();
         let mut names: Vec<String> =
             output.stdout_text().lines().filter_map(|line| line.split_once('=')).map(|(k, _)| k.to_owned()).collect();
         names.sort();
         assert_eq!(names, ["DISPLAY", "PATH"]);
         assert!(output.stdout_text().contains("DISPLAY=:4242"));
-        fs::remove_dir_all(dir).unwrap();
     }
 }

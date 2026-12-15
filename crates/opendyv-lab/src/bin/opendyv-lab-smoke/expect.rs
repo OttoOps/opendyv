@@ -52,9 +52,9 @@ impl LogTail {
         supervisor: &mut Supervisor,
         timeout: Duration,
         what: &str,
-        matches: impl Fn(&Event) -> bool,
+        mut matches: impl FnMut(&Event) -> bool,
     ) -> Result<Record> {
-        supervisor.wait_for(timeout, what, |_| {
+        supervisor.wait_for(timeout, what, |_, _| {
             self.read_new()?;
             while let Some(record) = self.pending.pop_front() {
                 if matches(&record.event) {
@@ -152,8 +152,18 @@ pub fn input_round(
     injector.shift_tap_a(supervisor)?;
     log.wait(supervisor, timeout, "shift held", |event| shift(event, true))?;
     log.wait(supervisor, timeout, "key A pressed with shift", |event| key(event, "A", true))?;
-    log.wait(supervisor, timeout, "shift released", |event| shift(event, false))?;
+    chord_released(supervisor, log, timeout)?;
     say(&format!("input ({via}): shift+a gave A"));
+    Ok(())
+}
+
+fn chord_released(supervisor: &mut Supervisor, log: &mut LogTail, timeout: Duration) -> Result<()> {
+    let (mut shift_up, mut a_up) = (false, false);
+    log.wait(supervisor, timeout, "KeyA and Shift released", |event| {
+        shift_up |= shift(event, false);
+        a_up |= matches!(event, Event::Key { code, pressed: false, repeat: false, .. } if code == "KeyA");
+        shift_up && a_up
+    })?;
     Ok(())
 }
 
@@ -176,7 +186,7 @@ fn check_wheel(supervisor: &mut Supervisor, log: &mut LogTail, timeout: Duration
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::fs::{self, OpenOptions};
+    use std::fs::OpenOptions;
     use std::io::Write;
 
     use super::*;
@@ -185,16 +195,31 @@ mod tests {
         OpenOptions::new().create(true).append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
     }
 
-    fn setup(name: &str) -> (PathBuf, Supervisor, LogTail) {
-        let dir = std::env::temp_dir().join(format!("opendyv-lab-smoke-expect-{name}-{}", std::process::id()));
+    fn setup() -> (crate::TestDir, Supervisor, LogTail) {
+        let dir = crate::TestDir::new();
         let supervisor = Supervisor::new(&dir, BTreeMap::new()).unwrap();
         let log = LogTail::new(&dir.join("lab.jsonl"));
         (dir, supervisor, log)
     }
 
     #[test]
+    fn the_chord_needs_both_releases_in_either_order() {
+        let (dir, mut supervisor, mut log) = setup();
+        let path = dir.join("lab.jsonl");
+        let shift = r#"{"t_us":1,"kind":"modifiers","shift":false,"ctrl":false,"alt":false,"super":false}"#;
+        let key = r#"{"t_us":1,"kind":"key","code":"KeyA","key":"a","pressed":false,"repeat":false,"text":null}"#;
+        append(&path, &format!("{shift}\n"));
+        let error = chord_released(&mut supervisor, &mut log, Duration::from_millis(30)).unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        for (first, second) in [(key, shift), (shift, key)] {
+            append(&path, &format!("{first}\n{second}\n"));
+            chord_released(&mut supervisor, &mut log, Duration::from_secs(1)).unwrap();
+        }
+    }
+
+    #[test]
     fn a_wrong_scroll_before_the_expected_one_fails() {
-        let (dir, mut supervisor, mut log) = setup("wheel");
+        let (dir, mut supervisor, mut log) = setup();
         for dy in [-1, 1] {
             append(
                 &dir.join("lab.jsonl"),
@@ -206,12 +231,11 @@ mod tests {
         }
         let error = check_wheel(&mut supervisor, &mut log, Duration::from_secs(1)).unwrap_err();
         assert!(error.to_string().contains("2 scroll records"), "{error:#}");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn records_split_across_writes_are_read_whole() {
-        let (dir, mut supervisor, mut log) = setup("split");
+        let (dir, mut supervisor, mut log) = setup();
         let path = dir.join("lab.jsonl");
         assert!(log.drain(&mut supervisor).unwrap().is_empty());
         append(&path, r#"{"t_us":1,"kind":"motion","x":1.0,"#);
@@ -219,21 +243,19 @@ mod tests {
         append(&path, "\"y\":2.0}\n{\"t_us\":2,\"kind\":\"presented\",\"width\":1280,\"height\":720,\"scale\":1.0}\n");
         let record = presented(&mut supervisor, &mut log, Duration::from_secs(1), (1280, 720)).unwrap();
         assert_eq!(record.t_us, 2);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_line_that_is_not_a_record_fails_the_wait() {
-        let (dir, mut supervisor, mut log) = setup("bad");
+        let (dir, mut supervisor, mut log) = setup();
         append(&dir.join("lab.jsonl"), "{\"kind\":\"motion\"}\n");
         let error = log.wait(&mut supervisor, Duration::from_secs(1), "anything", |_| true).unwrap_err();
         assert!(format!("{error:#}").contains("line 1"), "{error:#}");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_presented_record_at_the_wrong_size_or_scale_fails() {
-        let (dir, mut supervisor, mut log) = setup("size");
+        let (dir, mut supervisor, mut log) = setup();
         append(
             &dir.join("lab.jsonl"),
             "{\"t_us\":2,\"kind\":\"presented\",\"width\":1920,\"height\":1080,\"scale\":1.0}\n",
@@ -246,15 +268,13 @@ mod tests {
         );
         let error = presented(&mut supervisor, &mut log, Duration::from_secs(1), (1280, 720)).unwrap_err();
         assert!(error.to_string().contains("scale 2"));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_missing_record_times_out_with_what_was_awaited() {
-        let (dir, mut supervisor, mut log) = setup("timeout");
+        let (_dir, mut supervisor, mut log) = setup();
         let error = log.wait(&mut supervisor, Duration::from_millis(50), "key a pressed", |_| true).unwrap_err();
         assert!(error.to_string().contains("waiting for key a pressed"));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

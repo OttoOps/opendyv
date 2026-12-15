@@ -39,9 +39,10 @@ lab/smoke wayland
 
 `lab/install-deps.sh` installs the workspace build packages from
 `.cargo-lane/golden-setup.sh` and then the lab's runtime packages with
-`sudo apt-get`. `lab/smoke` builds the `opendyv-lab` binaries with
-`cargo build --locked` and runs `opendyv-lab-smoke`. A plain `ubuntu-latest`
-GitHub runner takes the same two steps.
+`sudo apt-get`. `lab/smoke` builds the target and runner with
+`cargo build --locked`. It uses Python 3 to read the executable paths from
+Cargo's JSON output, so a configured build target selects the matching
+binaries. A plain `ubuntu-latest` GitHub runner takes the same two steps.
 
 ## What each session provides
 
@@ -88,7 +89,8 @@ events.
    - a left press and release at (200, 150),
    - one wheel step up logged as one `scroll` record, `unit` line, `dy` 1,
    - `a` pressed and released, with code `KeyA` and text `a`,
-   - Shift+a logged as Shift held, `A` with text `A`, and Shift released.
+   - Shift+a logged as Shift held, `A` with text `A`, then both `KeyA` and
+     Shift released in either order.
 6. Stop every process the session started and confirm that none is left.
 
 The output has one line per step and ends with `PASS <session>`,
@@ -115,7 +117,9 @@ PASS wayland in 0.7 s
 | 130, 143, 129 | the run was stopped by SIGINT, SIGTERM or SIGHUP |
 
 `opendyv-lab-smoke --help` lists the options. `--timeout <seconds>` sets the
-wait for each step, 20 by default. `--keep` keeps the work directory after a
+wait for each step, 20 by default. The commands in a readiness check share
+one deadline. All capture attempts and comparisons share another.
+`--keep` keeps the work directory after a
 pass. `--lab-bin <path>` tests another `opendyv-lab` binary.
 
 ## Isolation and cleanup
