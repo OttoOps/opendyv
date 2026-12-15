@@ -1445,21 +1445,26 @@ mod linux {
         Ok(())
     }
 
-    fn check_pointer_ungrabbed(conn: &RustConnection<DeadlineStream>, root: Window) -> Result<(), CheckError> {
-        let grab = xproto::grab_pointer(
+    pub(super) fn grab_pointer_for_probe(
+        conn: &RustConnection<DeadlineStream>,
+        root: Window,
+    ) -> Result<xproto::GrabPointerReply, ReplyError> {
+        xproto::grab_pointer(
             conn,
             false,
             root,
             EventMask::NO_EVENT,
-            xproto::GrabMode::ASYNC,
+            xproto::GrabMode::SYNC,
             xproto::GrabMode::ASYNC,
             x11rb::NONE,
             x11rb::NONE,
             x11rb::CURRENT_TIME,
-        )
-        .map_err(|e| CheckError::Transport(PlatformError::Input(format!("X11 GrabPointer send failed: {e}"))))?
+        )?
         .reply()
-        .map_err(|e| match e {
+    }
+
+    fn check_pointer_ungrabbed(conn: &RustConnection<DeadlineStream>, root: Window) -> Result<(), CheckError> {
+        let grab = grab_pointer_for_probe(conn, root).map_err(|e| match e {
             ReplyError::X11Error(err) => {
                 CheckError::Protocol(PlatformError::Input(format!("X11 GrabPointer reply failed: {err:?}")))
             }
@@ -3980,9 +3985,31 @@ mod tests {
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 let port = listener.local_addr().unwrap().port();
                 if port >= 6000 {
+                    listener.set_nonblocking(true).unwrap();
                     return (listener, format!("127.0.0.1:{}", port - 6000));
                 }
             }
+        }
+
+        fn accept_mock_client(listener: &TcpListener, timeout: Duration) -> Option<TcpStream> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => return Some(stream),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return None;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(err) => panic!("mock X11 accept failed: {err}"),
+                }
+            }
+        }
+
+        #[track_caller]
+        fn expect_mock_client(listener: &TcpListener) -> TcpStream {
+            accept_mock_client(listener, Duration::from_secs(3)).expect("timed out waiting for a mock X11 connection")
         }
 
         fn run_wire_dispatch(
@@ -4636,13 +4663,13 @@ mod tests {
             let t2 = Arc::clone(&trace2);
             let single_c1 = single.clone();
             let server_thread = thread::spawn(move || {
-                let (s1, _) = listener.accept().unwrap();
+                let s1 = expect_mock_client(&listener);
                 let h1 = spawn_mock_x11_server(
                     s1,
                     MockX11Config::simple(800, 600, single_c1, (100, 100), DispatchFault::RejectButton(6)),
                     t1,
                 );
-                let (s2, _) = listener.accept().unwrap();
+                let s2 = expect_mock_client(&listener);
                 let h2 = spawn_mock_x11_server(
                     s2,
                     MockX11Config::simple(800, 600, single, (100, 100), DispatchFault::RejectButton(6)),
@@ -4700,30 +4727,20 @@ mod tests {
             let dp1 = selected_dp1();
             let single = vec![dual_outputs().remove(0)];
             let (listener, display) = bind_mock_x11_tcp();
-            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let trace = Arc::new(Mutex::new(MockX11Trace::default()));
-            let accepted_srv = Arc::clone(&accepted);
             let trace_srv = Arc::clone(&trace);
             let server_thread = thread::spawn(move || {
-                listener.set_nonblocking(false).unwrap();
-                let (stream, _) = listener.accept().unwrap();
-                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let stream = expect_mock_client(&listener);
                 let h = spawn_mock_x11_server(
                     stream,
                     MockX11Config::simple(800, 600, single, (100, 100), DispatchFault::None),
-                    Arc::clone(&trace_srv),
+                    trace_srv,
                 );
                 h.join().unwrap();
-                listener.set_nonblocking(true).unwrap();
-                let wait_until = Instant::now() + Duration::from_millis(80);
-                while Instant::now() < wait_until {
-                    if let Ok((extra, _)) = listener.accept() {
-                        accepted_srv.fetch_add(1, Ordering::SeqCst);
-                        drop(extra);
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
+                assert!(
+                    accept_mock_client(&listener, Duration::from_millis(80)).is_none(),
+                    "must not open a recovery connection when no press bytes were sent"
+                );
             });
             let deadline = Instant::now() + Duration::from_millis(80);
             let err = x11_dispatch_pointer(
@@ -4753,7 +4770,6 @@ mod tests {
                 "expected pre-write transport timeout at XTest button send, got {err:?}"
             );
             assert!(err.unreleased_button.is_none());
-            assert_eq!(accepted.load(Ordering::SeqCst), 1, "must not open recovery connection when 0 press bytes sent");
             assert!(trace.lock().unwrap().fake_inputs.is_empty());
 
             let (listener, display) = bind_mock_x11_tcp();
@@ -4762,13 +4778,13 @@ mod tests {
             let t1 = Arc::clone(&trace1);
             let t2 = Arc::clone(&trace2);
             let server_thread = thread::spawn(move || {
-                let (s1, _) = listener.accept().unwrap();
+                let s1 = expect_mock_client(&listener);
                 let h1 = spawn_mock_x11_server(
                     s1,
                     MockX11Config::simple(1824, 768, dual_outputs(), (100, 100), DispatchFault::CloseAfterButtonPress),
                     t1,
                 );
-                let (s2, _) = listener.accept().unwrap();
+                let s2 = expect_mock_client(&listener);
                 let h2 = spawn_mock_x11_server(
                     s2,
                     MockX11Config::simple(1824, 768, dual_outputs(), (810, 20), DispatchFault::None),
@@ -4807,13 +4823,13 @@ mod tests {
             let t1 = Arc::clone(&trace1);
             let t2 = Arc::clone(&trace2);
             let server_thread = thread::spawn(move || {
-                let (s1, _) = listener.accept().unwrap();
+                let s1 = expect_mock_client(&listener);
                 let h1 = spawn_mock_x11_server(
                     s1,
                     MockX11Config::simple(1824, 768, dual_outputs(), (100, 100), DispatchFault::CloseAfterButtonPress),
                     t1,
                 );
-                let (s2, _) = listener.accept().unwrap();
+                let s2 = expect_mock_client(&listener);
                 let h2 = spawn_mock_x11_server(
                     s2,
                     MockX11Config::simple(
@@ -4875,7 +4891,7 @@ mod tests {
             let t3 = Arc::clone(&trace3);
             let hook_holder = Arc::clone(&trigger_c2);
             let server_thread = thread::spawn(move || {
-                let (s2, _) = listener.accept().unwrap();
+                let s2 = expect_mock_client(&listener);
                 let h2 = spawn_mock_x11_server(
                     s2,
                     MockX11Config {
@@ -4891,7 +4907,7 @@ mod tests {
                     },
                     t2,
                 );
-                let (s1, _) = listener.accept().unwrap();
+                let s1 = expect_mock_client(&listener);
                 let h1 = spawn_mock_x11_server(
                     s1,
                     MockX11Config {
@@ -4911,7 +4927,7 @@ mod tests {
                     },
                     t1,
                 );
-                let (s3, _) = listener.accept().unwrap();
+                let s3 = expect_mock_client(&listener);
                 let h3 = spawn_mock_x11_server(
                     s3,
                     MockX11Config {
@@ -5005,8 +5021,9 @@ mod tests {
         #[ignore = "requires an isolated Xvfb display"]
         fn x11_xvfb_two_client_randr_and_grab_regression() {
             let display = std::env::var("OPENDYV_TEST_DISPLAY")
-                .or_else(|_| std::env::var("DISPLAY"))
-                .expect("set OPENDYV_TEST_DISPLAY or DISPLAY to an isolated Xvfb");
+                .ok()
+                .filter(|display| !display.trim().is_empty())
+                .expect("set OPENDYV_TEST_DISPLAY to an isolated Xvfb");
             let deadline = Instant::now() + Duration::from_secs(5);
             let (conn2, screen_num, _) = connect_x11_to(Some(&display), deadline).unwrap();
             let root = conn2.setup().roots[screen_num].root;
@@ -5063,6 +5080,21 @@ mod tests {
                 count
             };
             let _ = drain_button_events(&conn2);
+
+            let (probe, _, _) = connect_x11_to(Some(&display), deadline).unwrap();
+            xproto::warp_pointer(&conn2, x11rb::NONE, root, 0, 0, 0, 0, 250, 250).unwrap().check().unwrap();
+            let grab = linux::grab_pointer_for_probe(&probe, root).unwrap();
+            assert_eq!(grab.status, xproto::GrabStatus::SUCCESS);
+            for event in [xproto::BUTTON_PRESS_EVENT, xproto::BUTTON_RELEASE_EVENT] {
+                xtest::fake_input(&conn2, event, 1, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+            }
+            assert_eq!(drain_button_events(&conn2), 0);
+            xproto::ungrab_pointer(&probe, x11rb::CURRENT_TIME).unwrap().check().unwrap();
+            assert_eq!(drain_button_events(&conn2), 2, "the probe must preserve a concurrent click");
+            drop(probe);
 
             let grab = xproto::grab_pointer(
                 &conn2,
