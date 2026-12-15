@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/OttoOps/opendyv/compare/v0.4.0...v0.5.0) - 2026-12-15
+
+### Added
+
+- brand opendyv with an open cloud and cursor
+
 ## [0.4.0](https://github.com/OttoOps/opendyv/compare/v0.3.0...v0.4.0) - 2026-12-15
 
 ### Added
