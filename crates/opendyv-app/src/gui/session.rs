@@ -324,7 +324,8 @@ mod tests {
         };
         assert_eq!(results.len(), 3);
         assert!(results.iter().all(|r| r.ok), "{results:?}");
-        assert_eq!(results[1].output.as_deref(), Some("dry-run"));
+        assert_eq!(results[1].command_id, "move");
+        assert_eq!(results[1].output, None);
         session.poll(&ctx);
         assert_eq!(session.view.status, "Inspecting <redacted>");
         assert_eq!(session.view.safety.trim(), "Allowed <redacted>");

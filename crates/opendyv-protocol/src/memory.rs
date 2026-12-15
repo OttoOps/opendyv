@@ -1,4 +1,56 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn deserialize_string_or_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Str(String),
+        Int(i64),
+        Uint(u64),
+        Float(f64),
+    }
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Str(s) => s,
+        Value::Int(n) => n.to_string(),
+        Value::Uint(n) => n.to_string(),
+        Value::Float(f) => f.to_string(),
+    })
+}
+
+fn deserialize_opt_string_or_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Str(String),
+        Int(i64),
+        Uint(u64),
+        Float(f64),
+    }
+    Ok(Option::<Value>::deserialize(deserializer)?.map(|v| match v {
+        Value::Str(s) => s,
+        Value::Int(n) => n.to_string(),
+        Value::Uint(n) => n.to_string(),
+        Value::Float(f) => f.to_string(),
+    }))
+}
+
+fn deserialize_vec_string_or_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Str(String),
+        Int(i64),
+        Uint(u64),
+    }
+    Ok(Vec::<Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|v| match v {
+            Value::Str(s) => s,
+            Value::Int(n) => n.to_string(),
+            Value::Uint(n) => n.to_string(),
+        })
+        .collect())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskStateCheckpoint {
@@ -26,12 +78,16 @@ pub struct HistorySession {
 pub enum HistoryAttachmentMediaType {
     Jpeg,
     Wav,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryAttachment {
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub id: String,
     pub media_type: HistoryAttachmentMediaType,
+    #[serde(default)]
     pub byte_count: u64,
 }
 
@@ -46,16 +102,20 @@ pub enum HistoryItemKind {
     Observation,
     ImageHeader,
     SystemPrompt,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryItem {
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub id: String,
     pub kind: HistoryItemKind,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_string_or_number")]
     pub task_ids: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub created: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_string_or_number")]
     pub expires_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
@@ -100,6 +160,7 @@ pub struct HistoryPageRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskStateTask {
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub id: String,
     #[serde(default)]
     pub title: String,
@@ -117,12 +178,15 @@ pub struct TaskStateTask {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskStateFile {
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub id: String,
-    pub ciphertext: String,
-    pub revision: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner_task_id: Option<String>,
     #[serde(default)]
+    pub ciphertext: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_string_or_number")]
+    pub owner_task_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_vec_string_or_number")]
     pub referenced_task_ids: Vec<String>,
     #[serde(default)]
     pub referenced_item_ids: Vec<String>,
@@ -146,7 +210,9 @@ pub struct TaskStateSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskStateMutation {
+    #[serde(default)]
     pub update_id: String,
+    #[serde(default)]
     pub base_revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_event_id: Option<String>,
@@ -154,7 +220,7 @@ pub struct TaskStateMutation {
     pub next_task_id: Option<u64>,
     #[serde(default)]
     pub upsert_tasks: Vec<TaskStateTask>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_string_or_number")]
     pub delete_task_ids: Vec<String>,
     #[serde(default)]
     pub upsert_files: Vec<TaskStateFile>,

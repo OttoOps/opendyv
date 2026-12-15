@@ -2009,12 +2009,12 @@ fn fits_wire_limit(event: &ClientEvent) -> bool {
     event.to_wire_bytes().is_ok()
 }
 
-fn fit_single_result(batch_seq: Option<u64>, mut res: CommandExecutionResult) -> Option<CommandExecutionResult> {
-    if fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: vec![res.clone()] }) {
+fn fit_single_result(_batch_seq: Option<u64>, mut res: CommandExecutionResult) -> Option<CommandExecutionResult> {
+    if fits_wire_limit(&ClientEvent::command_results(vec![res.clone()])) {
         return Some(res);
     }
     res.timing = None;
-    if fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: vec![res.clone()] }) {
+    if fits_wire_limit(&ClientEvent::command_results(vec![res.clone()])) {
         return Some(res);
     }
     if let Some(output) = res.output.as_deref() {
@@ -2023,13 +2023,13 @@ fn fit_single_result(batch_seq: Option<u64>, mut res: CommandExecutionResult) ->
     if let Some(err) = res.error.as_deref() {
         res.error = Some(truncate_utf8(err, 1024));
     }
-    if fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: vec![res.clone()] }) {
+    if fits_wire_limit(&ClientEvent::command_results(vec![res.clone()])) {
         return Some(res);
     }
     // Try status-only acknowledgement (preserving `ok` without optional output/error) before NACKing.
     res.output = None;
     res.error = None;
-    fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: vec![res.clone()] }).then_some(res)
+    fits_wire_limit(&ClientEvent::command_results(vec![res.clone()])).then_some(res)
 }
 
 fn partition_command_results(
@@ -2039,14 +2039,14 @@ fn partition_command_results(
     if results.is_empty() {
         return Vec::new();
     }
-    if fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: results.clone() }) {
+    if fits_wire_limit(&ClientEvent::command_results(results.clone())) {
         return vec![results];
     }
     // Strip optional per-command timings first so the whole batch can stay in one wire frame.
     for res in &mut results {
         res.timing = None;
     }
-    if fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: results.clone() }) {
+    if fits_wire_limit(&ClientEvent::command_results(results.clone())) {
         return vec![results];
     }
     // Otherwise pack into bounded chunks that each fit within MAX_EVENT_BYTES.
@@ -2057,7 +2057,7 @@ fn partition_command_results(
             continue;
         };
         current.push(fitted);
-        if !fits_wire_limit(&ClientEvent::ComputerCommandResults { batch_seq, results: current.clone() }) {
+        if !fits_wire_limit(&ClientEvent::command_results(current.clone())) {
             let last = current.pop().expect("just pushed");
             if !current.is_empty() {
                 chunks.push(std::mem::take(&mut current));
@@ -4924,7 +4924,7 @@ mod tests {
             batch_seq: Option<u64>,
             results: Vec<CommandExecutionResult>,
         ) -> Result<()> {
-            let _ = ClientEvent::ComputerCommandResults { batch_seq, results: results.clone() }.to_wire_bytes()?;
+            let _ = ClientEvent::command_results(results.clone()).to_wire_bytes()?;
             let len = {
                 let mut guard = self.sent_results.lock().unwrap();
                 guard.push((batch_seq, results));
@@ -6724,14 +6724,14 @@ mod tests {
 
     #[test]
     fn status_only_fallback_preserves_acknowledgement_near_wire_limit() {
-        // Construct a single Inspect result whose command_id + output exceeds 65,536 bytes,
+        // Construct a single result whose command_id + JSON object output exceeds 65,536 bytes,
         // while status-only (output=None, error=None) fits cleanly within MAX_EVENT_BYTES.
-        let huge_id = "x".repeat(65_430);
+        let huge_id = "x".repeat(65_350);
         let res = CommandExecutionResult {
             command_id: huge_id.clone(),
             ok: true,
             error: None,
-            output: Some("display=1920x1080 os=linux".into()),
+            output: Some(format!(r#"{{"detail":"{}"}}"#, "y".repeat(200))),
             timing: Some(CommandTiming {
                 command_id: huge_id,
                 input_video_capture_ntp_ms: None,
@@ -6746,11 +6746,7 @@ mod tests {
         assert!(chunks[0][0].ok);
         assert!(chunks[0][0].output.is_none());
         assert!(chunks[0][0].error.is_none());
-        assert!(
-            ClientEvent::ComputerCommandResults { batch_seq: Some(1), results: chunks[0].clone() }
-                .to_wire_bytes()
-                .is_ok()
-        );
+        assert!(ClientEvent::command_results(chunks[0].clone()).to_wire_bytes().is_ok());
     }
 
     #[cfg(unix)]
@@ -7218,14 +7214,13 @@ mod tests {
                 .received
                 .iter()
                 .find_map(|ev| match ev {
-                    ClientEvent::ComputerCommandResults { batch_seq, results } => Some((*batch_seq, results)),
+                    ClientEvent::ComputerCommandResults { results, .. } => Some(results),
                     _ => None,
                 })
                 .expect("expected computer.command.results");
-            assert_eq!(results.0, Some(1));
-            assert_eq!(results.1.len(), 2);
-            assert_eq!(results.1[1].command_id, "c2");
-            assert!(results.1[1].ok);
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[1].command_id, "c2");
+            assert!(results[1].ok);
 
             peer.shutdown().await;
             server.shutdown().await;
@@ -9473,9 +9468,7 @@ mod tests {
         let peer_cancel = peer.clone();
         tokio::spawn(async move {
             let _ = peer_cancel
-                .wait_until(WAIT, |o| {
-                    o.received.iter().any(|e| matches!(e, ClientEvent::ComputerInputNack { batch_seq: Some(1), .. }))
-                })
+                .wait_until(WAIT, |o| o.received.iter().any(|e| matches!(e, ClientEvent::ComputerInputNack { .. })))
                 .await;
             tokio::time::sleep(Duration::from_millis(40)).await;
             let _ = peer_cancel
@@ -9486,9 +9479,13 @@ mod tests {
                 .await;
             let _ = peer_cancel
                 .wait_until(WAIT, |o| {
-                    o.received
-                        .iter()
-                        .any(|e| matches!(e, ClientEvent::ComputerCommandResults { batch_seq: Some(3), .. }))
+                    o.received.iter().any(|e| {
+                        matches!(
+                            e,
+                            ClientEvent::ComputerCommandResults { results, .. }
+                                if results.iter().any(|r| r.command_id == "cc1")
+                        )
+                    })
                 })
                 .await;
             let _ = peer_cancel.act(vec![PeerAction::session_closed(CloseReason::ServerClosed, "finished")]).await;
@@ -9522,13 +9519,19 @@ mod tests {
 
         let seen = peer
             .wait_until(WAIT, |o| {
-                o.received.iter().any(|e| matches!(e, ClientEvent::ComputerCommandResults { batch_seq: Some(3), .. }))
+                o.received.iter().any(|e| {
+                    matches!(
+                        e,
+                        ClientEvent::ComputerCommandResults { results, .. }
+                            if results.iter().any(|r| r.command_id == "cc1")
+                    )
+                })
             })
             .await
             .unwrap();
 
         assert!(
-            seen.received.iter().any(|e| matches!(e, ClientEvent::ComputerInputNack { batch_seq: Some(1), .. })),
+            seen.received.iter().any(|e| matches!(e, ClientEvent::ComputerInputNack { .. })),
             "expected nack for duplicate batch_seq 1: {:?}",
             seen.received
         );
@@ -9536,14 +9539,18 @@ mod tests {
             .received
             .iter()
             .find_map(|e| match e {
-                ClientEvent::ComputerCommandResults { batch_seq: Some(2), results } => Some(results),
+                ClientEvent::ComputerCommandResults { results, .. }
+                    if results.iter().any(|r| r.command_id == "cf1") =>
+                {
+                    Some(results)
+                }
                 _ => None,
             })
             .expect("expected results for batch 2");
         assert_eq!(batch2.len(), 1);
         assert_eq!(batch2[0].command_id, "cf1");
         assert!(!batch2[0].ok);
-        assert_eq!(batch2[0].output.as_deref(), Some("confirmation_cancelled"));
+        assert!(batch2[0].error.is_some());
 
         assert!(
             seen.received.iter().any(|e| matches!(e, ClientEvent::TelemetryReport(_))),

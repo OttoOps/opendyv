@@ -332,12 +332,11 @@ fn runner_update(id: &str, dsl: Option<&str>) -> CommandUpdate {
     }
 }
 
-async fn check_results(peer: &MockPeer, index: usize, seq: u64, expected: &[(&str, bool)]) {
+async fn check_results(peer: &MockPeer, index: usize, _seq: u64, expected: &[(&str, bool)]) {
     let event = peer.wait_for_received(index, Duration::from_secs(3)).await.unwrap();
-    let ClientEvent::ComputerCommandResults { batch_seq, results } = event else {
+    let ClientEvent::ComputerCommandResults { results, .. } = event else {
         panic!("expected command results, got {event:?}");
     };
-    assert_eq!(batch_seq, Some(seq));
     let actual: Vec<_> = results.iter().map(|result| (result.command_id.as_str(), result.ok)).collect();
     assert_eq!(actual, expected, "{results:?}");
 }

@@ -287,14 +287,14 @@ impl SkydiveSession {
 
     pub async fn send_command_results(
         &self,
-        batch_seq: Option<u64>,
+        _batch_seq: Option<u64>,
         results: Vec<CommandExecutionResult>,
     ) -> Result<(), TransceiverError> {
-        self.peer.send_event(&ClientEvent::ComputerCommandResults { batch_seq, results }).await
+        self.peer.send_event(&ClientEvent::command_results(results)).await
     }
 
-    pub async fn send_nack(&self, batch_seq: Option<u64>, reason: impl Into<String>) -> Result<(), TransceiverError> {
-        self.peer.send_event(&ClientEvent::ComputerInputNack { batch_seq, reason: reason.into() }).await
+    pub async fn send_nack(&self, _batch_seq: Option<u64>, reason: impl Into<String>) -> Result<(), TransceiverError> {
+        self.peer.send_event(&ClientEvent::input_nack(reason)).await
     }
 
     pub async fn clear_audio(&self) -> Result<(), TransceiverError> {

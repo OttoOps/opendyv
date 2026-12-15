@@ -101,23 +101,20 @@ async fn cli_run_exits_cleanly_on_stop_disconnect_and_quit_against_mock_peer() {
         assert!(stderr.contains("command_timing"), "expected command_timing log in stderr: {stderr}");
 
         let seen = peer
-            .wait_until(WAIT, |o| {
-                o.received.iter().any(|e| matches!(e, ClientEvent::ComputerCommandResults { batch_seq: Some(1), .. }))
-            })
+            .wait_until(WAIT, |o| o.received.iter().any(|e| matches!(e, ClientEvent::ComputerCommandResults { .. })))
             .await
             .unwrap();
         let results = seen
             .received
             .iter()
             .find_map(|e| match e {
-                ClientEvent::ComputerCommandResults { batch_seq: Some(1), results } => Some(results),
+                ClientEvent::ComputerCommandResults { results, .. } => Some(results),
                 _ => None,
             })
             .unwrap();
         assert_eq!(results.len(), 2);
         assert_eq!(results[1].command_id, "c2");
         assert!(results[1].ok);
-        assert!(results[1].timing.is_some());
 
         peer.shutdown().await;
         server.shutdown().await;

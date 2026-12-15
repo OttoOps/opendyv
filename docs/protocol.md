@@ -90,30 +90,29 @@ Extracted directly from `SkydiveTransceiver.LocalPeer` (`0x100bd5478` and `0x100
 | --- | --- |
 | `session.created` | Confirms session ID matches WebRTC answer and signals readiness |
 | `input.accepted` | Confirms receipt of client input / submission |
-| `computer.commands` | Batch of desktop/drawing/task commands (`updates[]` with `begin`/`delta`/`ready`/`cancelled`) |
+| `computer.commands` | Batch of desktop/drawing/task commands (`batch_seq`, `updates[]` with `command_id` and `op`: `begin`/`delta`/`ready`/`cancelled`; `command.type` is `"computer.<kind>"`) |
 | `computer.label.updated` | Status/label text update (`label_id`, `title`) |
 | `computer.safety.started` | Safety/guardian check started (`check_id`) |
 | `computer.safety.finished` | Safety/guardian outcome (`check_id`, `outcome`: `allowed`/`blocked`/`cancelled`/`unavailable`, `explanation`) |
 | `computer.inspect.started` | Desktop/UI inspection started |
 | `tool.call` | Tool invocation (`call_id`, payload) |
-| `telemetry.frame` | Inference token & frame timing metrics |
-| `memory.update` / `memory.update.chunk` | Sealed task/history state mutations |
+| `telemetry.frame` | Inference token & frame timing metrics (`frame_id`, `input_video_capture_ntp_ms`, `metrics`, optional `frame_token_totals`) |
+| `memory.update` | Sealed task/history state mutations (inline `update` or chunked `chunk`) |
 | `memory.history.request` | Server requests paginated local history |
 | `memory.attachment.request` / `.chunk` / `.unavailable` | Sealed attachment transfer |
 | `audio_clear` | Interrupt/clear queued assistant audio playback |
-| `error` | Protocol or service error (`code`, `message`) |
+| `error` | Protocol or service error (`code`, `message`, optional `param`) |
 | `session.closed` | Session termination (`reason`: `client_closed`/`expired`/`protocol_error`/`server_closed`) |
 
 ### Client -> Server
 | `type` | Purpose |
 | --- | --- |
 | `input.text.append` | Send user prompt/message (`event_id`, `source: "typed"`, `text`, optional `submission_id`) |
-| `computer.command.results` | Report executed command outcomes (`batch_seq`, `results[]`, timings) |
-| `computer.input.nack` | Reject stale/conflicting command batch |
-| `tool.result.submit` | Submit tool execution result (`call_id`, output) |
-| `annotations.clear` | Clear active overlay drawings |
-| `audio_clear` | Interrupt/clear queued assistant audio playback |
-| `telemetry.report` | Batched client startup/command/guardian telemetry |
+| `computer.command.results` | Report executed command outcomes (`event_id`, `results[]` with `command_id`/`status`/optional `code`/optional JSON-object `output`, optional `held_modifiers`) |
+| `computer.input.nack` | Reject stale/conflicting command batch (`event_id`, `nack`, optional `held_modifiers`) |
+| `tool.result.submit` | Submit tool execution result (`event_id`, `call_id`, `status`, `output`) |
+| `audio_clear` | Interrupt/clear queued assistant audio playback (`{"type":"audio_clear"}`) |
+| `telemetry.report` | Batched client startup/command/guardian telemetry (`event_id`, `records[]`) |
 
 ## 5. Desktop & Drawing Commands (`Command.Kind`)
 

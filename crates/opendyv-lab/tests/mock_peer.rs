@@ -159,8 +159,8 @@ async fn scripted_commands_answer_a_prompt_and_results_reach_the_peer() {
     let seen = lab.peer.wait_until(WAIT, |o| o.received.len() >= 6).await.unwrap();
     assert_eq!(input_text(&seen.received[0]), "move the pointer");
     match &seen.received[1] {
-        ClientEvent::ComputerCommandResults { batch_seq, results } => {
-            assert_eq!(*batch_seq, Some(7));
+        ClientEvent::ComputerCommandResults { event_id, results, .. } => {
+            assert!(!event_id.is_empty());
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].command_id, "cmd-1");
             assert!(results[0].ok);
@@ -168,7 +168,7 @@ async fn scripted_commands_answer_a_prompt_and_results_reach_the_peer() {
         other => panic!("expected computer.command.results, got {other:?}"),
     }
     assert!(
-        matches!(&seen.received[2], ClientEvent::ComputerInputNack { batch_seq: Some(8), reason } if reason == "synthetic nack"),
+        matches!(&seen.received[2], ClientEvent::ComputerInputNack { event_id, reason, .. } if !event_id.is_empty() && reason == "synthetic nack"),
         "{:?}",
         seen.received[2]
     );
