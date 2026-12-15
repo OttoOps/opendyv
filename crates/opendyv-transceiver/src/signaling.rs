@@ -57,9 +57,11 @@ impl SignalingClient {
     fn prepare_session(&self, mut session: SkydiveAppBootstrap) -> SkydiveAppBootstrap {
         if self.uses_realtime_sd() {
             session.session_type = Some("skydive".into());
-            // On 2026-12-15, the live endpoint listed only "macos" and "windows" here.
-            // It rejected "linux" over the DataChannel before session.created.
-            session.computer = Some(opendyv_protocol::bootstrap::Computer { platform: std::env::consts::OS.into() });
+            // On 2026-12-15, the live endpoint accepted only "macos" and "windows" here
+            // and rejected "linux" over the DataChannel before session.created.
+            // Report "macos" for now on Linux until the endpoint accepts "linux".
+            let platform = live_computer_platform(std::env::consts::OS);
+            session.computer = Some(opendyv_protocol::bootstrap::Computer { platform: platform.into() });
         }
         session
     }
@@ -150,16 +152,28 @@ impl SignalingClient {
     }
 }
 
+fn live_computer_platform(os: &str) -> &str {
+    match os {
+        "linux" => "macos",
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn realtime_bootstrap_identifies_the_actual_platform_only_on_the_live_endpoint() {
+    fn realtime_bootstrap_sets_supported_platform_only_on_the_live_endpoint() {
+        let expected_platform = live_computer_platform(std::env::consts::OS);
+        assert_eq!(live_computer_platform("linux"), "macos");
+        assert_eq!(live_computer_platform("macos"), "macos");
+        assert_eq!(live_computer_platform("windows"), "windows");
+
         for url in [None, Some("https+skydive-v1://chatgpt.com/realtime/sd?x=1")] {
             let client = SignalingClient::new(url, None).unwrap();
             let wire = serde_json::to_value(client.prepare_session(SkydiveAppBootstrap::default())).unwrap();
-            assert_eq!(wire, serde_json::json!({"type":"skydive","computer":{"platform":std::env::consts::OS}}));
+            assert_eq!(wire, serde_json::json!({"type":"skydive","computer":{"platform":expected_platform}}));
         }
         let lab = SignalingClient::new(Some("http://127.0.0.1/realtime/sd"), None).unwrap();
         let wire = serde_json::to_value(lab.prepare_session(SkydiveAppBootstrap::default())).unwrap();

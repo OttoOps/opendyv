@@ -32,7 +32,7 @@ Skydive authenticates via the local Codex CLI / ChatGPT OAuth session:
     {
       "session": {
         "type": "skydive",
-        "computer": { "platform": "linux" },
+        "computer": { "platform": "macos" },
         "model": "...",
         "messages": [],
         "context": "...",
@@ -49,7 +49,7 @@ Skydive authenticates via the local Codex CLI / ChatGPT OAuth session:
       }
     }
     ```
-- The default endpoint requires `session.type` and `session.computer.platform`. The client reports its build target. The example shows a Linux request, which the service rejected during live testing. Alternate endpoints retain the original bootstrap.
+- The default endpoint requires `session.type` and `session.computer.platform` (currently `"macos"` or `"windows"`). Because the live endpoint rejected `"linux"` during testing on 2026-12-15, Linux builds report `"macos"` for now; macOS and Windows report their build target. Alternate endpoints retain the original bootstrap.
 - **HTTP Response** (`200 OK`):
   ```json
   {

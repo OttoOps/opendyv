@@ -6,11 +6,12 @@ any command for more detail, and read that log before you share it.
 
 ## Live session rejected before `session.created`
 
-On December 15, 2026, the default Skydive endpoint rejected Linux with
+On December 15, 2026, the default Skydive endpoint accepted only `"macos"` and
+`"windows"` for `session.computer.platform`, rejecting `"linux"` with
 `Invalid value for session.computer.platform. Supported values are macos, windows.`
-This happens after WebRTC connects and before any desktop commands run.
-Changing Wayland permissions or switching to X11 cannot resolve that rejection.
-Use the [mock server](mock-server.md) to test the Linux client offline.
+Linux builds currently report `"macos"` as a temporary workaround; if the
+endpoint changes its accepted values again, use the [mock server](mock-server.md)
+to test the client offline.
 
 The same endpoint rejected offers without an audio media section with HTTP 400.
 `--no-audio` intentionally omits that section and remains suitable for the lab.
