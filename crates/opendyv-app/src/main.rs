@@ -37,7 +37,11 @@ enum Commands {
         action: Option<AuthAction>,
     },
     /// Probe OpenAI Skydive backend endpoints (`tbo/primary` and `wham/usage`)
-    Probe,
+    Probe {
+        /// Override the backend base URL (defaults to https://chatgpt.com/backend-api); plain http:// only for loopback
+        #[arg(long, env = "OPENDYV_BACKEND_URL", value_name = "URL")]
+        backend_url: Option<String>,
+    },
     /// Connect to Skydive over WebRTC and run a live interactive desktop session
     Run {
         /// Optional initial prompt to send as soon as `session.created` arrives
@@ -63,6 +67,12 @@ enum Commands {
         /// Disable screen capture/video stream (signaling & DataChannel only)
         #[arg(long)]
         no_video: bool,
+        /// STUN server URL (stun:host:port), repeatable; replaces the default stun:stun.l.google.com:19302
+        #[arg(long = "ice-server", value_name = "URL", value_parser = parse_stun_url)]
+        ice_servers: Vec<String>,
+        /// Use no ICE servers: host candidates only, loopback included, for offline local use
+        #[arg(long, conflicts_with = "ice_servers")]
+        no_ice_servers: bool,
     },
     /// Launch the cross-platform floating Skydive launcher & overlay UI
     Gui {
@@ -100,8 +110,19 @@ async fn main() -> Result<()> {
                 cmd_auth_status().await?;
             }
         },
-        Commands::Probe => cmd_probe().await?,
-        Commands::Run { prompt, signaling_url, model, reasoning, fps, max_width, dry_run, no_video } => {
+        Commands::Probe { backend_url } => cmd_probe(backend_url.as_deref()).await?,
+        Commands::Run {
+            prompt,
+            signaling_url,
+            model,
+            reasoning,
+            fps,
+            max_width,
+            dry_run,
+            no_video,
+            ice_servers,
+            no_ice_servers,
+        } => {
             let effort = parse_reasoning(&reasoning);
             run_session(RunOptions {
                 initial_prompt: prompt,
@@ -112,6 +133,7 @@ async fn main() -> Result<()> {
                 max_width,
                 dry_run,
                 no_video,
+                ice_servers: ice_server_override(ice_servers, no_ice_servers),
             })
             .await?;
         }
@@ -196,14 +218,54 @@ async fn cmd_auth_status() -> Result<()> {
     Ok(())
 }
 
-async fn cmd_probe() -> Result<()> {
+fn parse_stun_url(raw: &str) -> Result<String, String> {
+    let host_port = raw.split_once(':').filter(|(scheme, _)| scheme.eq_ignore_ascii_case("stun")).map(|(_, rest)| rest);
+    match host_port {
+        Some(rest) if is_host_port(rest) => Ok(raw.to_string()),
+        _ => Err("only stun:host[:port] URLs are supported (TURN needs credentials opendyv cannot pass yet)".into()),
+    }
+}
+
+fn is_host_port(rest: &str) -> bool {
+    let (host_ok, port) = match rest.strip_prefix('[') {
+        Some(bracketed) => match bracketed.split_once(']') {
+            Some((v6, "")) => (v6.parse::<std::net::Ipv6Addr>().is_ok(), None),
+            Some((v6, tail)) => {
+                (v6.parse::<std::net::Ipv6Addr>().is_ok() && tail.starts_with(':'), tail.strip_prefix(':'))
+            }
+            None => return false,
+        },
+        None => {
+            let (host, port) = rest.split_once(':').map_or((rest, None), |(h, p)| (h, Some(p)));
+            (!host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'), port)
+        }
+    };
+    host_ok && port.is_none_or(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n != 0))
+}
+
+fn ice_server_override(ice_servers: Vec<String>, no_ice_servers: bool) -> Option<Vec<String>> {
+    if no_ice_servers {
+        Some(Vec::new())
+    } else if ice_servers.is_empty() {
+        None
+    } else {
+        Some(ice_servers)
+    }
+}
+
+async fn cmd_probe(backend_url: Option<&str>) -> Result<()> {
+    let client = match backend_url {
+        Some(base) => BackendClient::with_base_url(base)?,
+        None => BackendClient::new()?,
+    };
     let creds = resolve_credentials().await?;
-    let client = BackendClient::new()?;
-    println!("Probing Skydive backend endpoints...");
+    println!("Probing Skydive backend endpoints at {} and {}...", client.tbo_primary_url(), client.usage_url());
     match client.fetch_tbo_primary(&creds).await {
         Ok(engine) => {
             println!("tbo/primary OK:");
-            println!("{}", serde_json::to_string_pretty(&engine.raw)?);
+            let mut raw = engine.raw;
+            creds.redact_json(&mut raw);
+            println!("{}", creds.redact(&serde_json::to_string_pretty(&raw)?));
         }
         Err(err) => {
             println!("tbo/primary error: {err}");
@@ -211,7 +273,9 @@ async fn cmd_probe() -> Result<()> {
     }
     match client.fetch_usage(&creds).await {
         Ok(usage) => {
-            println!("wham/usage OK (plan={:?}, rate_limit_reached={:?})", usage.plan_type, usage.rate_limit_reached);
+            let plan = usage.plan_type.as_deref().map(|plan| creds.redact(plan));
+            let summary = format!("plan={plan:?}, rate_limit_reached={:?}", usage.rate_limit_reached);
+            println!("wham/usage OK ({})", creds.redact(&summary));
         }
         Err(err) => {
             println!("wham/usage error: {err}");
@@ -232,5 +296,77 @@ fn parse_reasoning(s: &str) -> Option<ReasoningEffort> {
         "3xhigh" => Some(ReasoningEffort::ThreeXHigh),
         "max" => Some(ReasoningEffort::Max),
         _ => Some(ReasoningEffort::Medium),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_ice(args: &[&str]) -> Option<Vec<String>> {
+        let cli = Cli::try_parse_from([&["opendyv", "run"], args].concat()).unwrap();
+        let Commands::Run { ice_servers, no_ice_servers, .. } = cli.command else { panic!("not a run command") };
+        ice_server_override(ice_servers, no_ice_servers)
+    }
+
+    #[test]
+    fn run_keeps_default_ice_servers_without_flags() {
+        assert_eq!(run_ice(&[]), None);
+    }
+
+    #[test]
+    fn run_takes_repeated_ice_servers() {
+        assert_eq!(
+            run_ice(&["--ice-server", "stun:127.0.0.1:3478", "--ice-server", "stun:[::1]:3478"]),
+            Some(vec!["stun:127.0.0.1:3478".to_string(), "stun:[::1]:3478".to_string()])
+        );
+    }
+
+    #[test]
+    fn ice_server_accepts_stun_host_and_port_forms() {
+        for url in ["stun:relay.example.test", "stun:127.0.0.1:3478", "stun:[::1]:3478", "stun:[::1]"] {
+            assert_eq!(parse_stun_url(url).as_deref(), Ok(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn run_takes_no_ice_servers() {
+        assert_eq!(run_ice(&["--no-ice-servers"]), Some(vec![]));
+    }
+
+    #[test]
+    fn no_ice_servers_conflicts_with_ice_server() {
+        let err = Cli::try_parse_from(["opendyv", "run", "--no-ice-servers", "--ice-server", "stun:127.0.0.1:3478"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn ice_server_must_be_stun() {
+        for url in [
+            "turn:127.0.0.1:3478",
+            "turns:relay.example.test",
+            "stuns:relay.example.test",
+            "stun:",
+            "stun:relay.example.test?transport=tcp",
+            "stun:user@relay.example.test",
+            "stun:relay.example.test:70000",
+            "stun:relay.example.test:",
+            "stun:[::1",
+            "stun:[not-v6]:3478",
+            "stun:a:b:c",
+            "stun:relay.example.test:+3478",
+        ] {
+            let err = Cli::try_parse_from(["opendyv", "run", "--ice-server", url]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{url}");
+        }
+    }
+
+    #[test]
+    fn probe_takes_backend_url() {
+        let cli =
+            Cli::try_parse_from(["opendyv", "probe", "--backend-url", "http://127.0.0.1:9000/backend-api"]).unwrap();
+        let Commands::Probe { backend_url } = cli.command else { panic!("not a probe command") };
+        assert_eq!(backend_url.as_deref(), Some("http://127.0.0.1:9000/backend-api"));
     }
 }

@@ -13,10 +13,12 @@ Skydive authenticates via the local Codex CLI / ChatGPT OAuth session:
      - Headers: `Authorization: Bearer <token>`, `ChatGPT-Account-ID: <account_id>`, `Accept: application/json`, `OAI-Client-Version: <version>`, `X-OpenAI-Product-Sku: <sku>`
    - `GET https://chatgpt.com/backend-api/wham/usage`
      - Headers: `Authorization: Bearer <token>`, `ChatGPT-Account-ID: <account_id>`
+   - opendyv derives both endpoints from the base `https://chatgpt.com/backend-api`. `opendyv probe --backend-url <base>` (or `OPENDYV_BACKEND_URL`) and `BackendClient::with_base_url` replace that base, so requests go to `<base>/tbo/primary` and `<base>/wham/usage`.
 
 ## 2. WebRTC Signaling (`SkydiveTransceiver`)
 
 - **Default signaling URL**: `https://chatgpt.com/realtime/sd` (internal scheme `https+skydive-v1://chatgpt.com/realtime/sd`; local/alternate path `/v1/connect`).
+- **Credential-bearing targets**: Every backend and signaling request carries the bearer token, so opendyv never follows a redirect. It accepts an `https://` URL for any host and a plain `http://` URL only for a loopback host (`127.0.0.0/8`, `::1`, `localhost`), and requests to a loopback host bypass any configured proxy, with `localhost` pinned to `127.0.0.1` and `::1`. Response text that opendyv prints or logs (`probe` output, session ids, the debug answer log) has the access token replaced with `<redacted>`, and parsed values stay unchanged. An HTTP error body is shown only when it is JSON of at most 64 KiB, decoded and redacted; any other error body is withheld, a malformed answer is reported by error position, and a rejected SDP answer is reported without its content.
 - **HTTP Request**:
   - Method: `POST`
   - Headers:
@@ -62,6 +64,7 @@ Extracted directly from `SkydiveTransceiver.LocalPeer` (`0x100bd5478` and `0x100
 - **DataChannel**:
   - **Pre-negotiated**: `negotiated = true`, `id = 0`, `ordered = true`, `label = ""` (empty string).
   - Message size limit: 65,536 bytes (`64 KiB`) UTF-8 JSON.
+- **ICE servers**: opendyv defaults to `stun:stun.l.google.com:19302`. `opendyv run --ice-server stun:<host>[:<port>]` (repeatable, STUN only) replaces it. `--no-ice-servers` (`PeerConfig.ice_servers = vec![]`) uses none and gathers host candidates only, loopback included, for offline local use.
 
 ## 4. DataChannel JSON Events (`SkydiveAppEvent`)
 

@@ -63,6 +63,7 @@ impl SkydiveSession {
         let mut peer_cfg = config.peer.clone();
         peer_cfg.enable_audio = config.enable_audio;
 
+        let signaling = SignalingClient::new(config.signaling_url.as_deref(), config.preview_header)?;
         let mut peer = TransceiverPeer::create(peer_cfg.clone()).await?;
         let mut events = peer.take_event_receiver().ok_or(TransceiverError::DataChannelClosed)?;
 
@@ -81,12 +82,13 @@ impl SkydiveSession {
             ..Default::default()
         };
 
-        let signaling = SignalingClient::new(config.signaling_url.as_deref(), config.preview_header)?;
         let offer_sent = Instant::now();
         let resp = signaling.exchange_offer(creds, bootstrap, offer_sdp).await?;
         let expected_id = resp.answer.session.id.clone();
 
-        peer.apply_answer_sdp(resp.answer.transport.sdp).await?;
+        peer.apply_answer_sdp(resp.answer.transport.sdp)
+            .await
+            .map_err(|_| TransceiverError::InvalidAnswer("WebRTC stack rejected the SDP answer".into()))?;
         peer.wait_for_data_channel_open(peer_cfg.channel_open_timeout).await?;
         let channel_opened = Instant::now();
         let offer_to_dc_ms = channel_opened.duration_since(offer_sent).as_millis() as u64;
@@ -99,8 +101,8 @@ impl SkydiveSession {
                         && id != expected_id
                     {
                         return Err(TransceiverError::SessionIdMismatch {
-                            expected: expected_id.clone(),
-                            received: id.to_string(),
+                            expected: creds.redact(&expected_id),
+                            received: creds.redact(id),
                         });
                     }
                     return Ok(ev);
@@ -120,7 +122,9 @@ impl SkydiveSession {
         let dc_to_created_ms = channel_opened.elapsed().as_millis() as u64;
         info!(
             "Skydive session {} ready (offer->dc={}ms, dc->created={}ms)",
-            expected_id, offer_to_dc_ms, dc_to_created_ms
+            creds.redact(&expected_id),
+            offer_to_dc_ms,
+            dc_to_created_ms
         );
 
         Ok(Self {

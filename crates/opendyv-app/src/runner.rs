@@ -11,7 +11,7 @@ use opendyv_platform::{
     DesktopCommandExecutor, DisplayInfo, ExecutorConfig, H264ScreenCapturer, OverlayState, primary_display,
 };
 use opendyv_protocol::{CommandUpdateOp, ReasoningEffort, ServerEvent};
-use opendyv_transceiver::{SessionConfig, SkydiveSession};
+use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession};
 
 pub struct RunOptions {
     pub initial_prompt: Option<String>,
@@ -22,6 +22,7 @@ pub struct RunOptions {
     pub max_width: u32,
     pub dry_run: bool,
     pub no_video: bool,
+    pub ice_servers: Option<Vec<String>>,
 }
 
 pub async fn run_session(opts: RunOptions) -> Result<()> {
@@ -52,8 +53,13 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
         executor.backend()
     );
 
+    let mut peer = PeerConfig::default();
+    if let Some(ice_servers) = opts.ice_servers {
+        peer.ice_servers = ice_servers;
+    }
     let cfg = SessionConfig {
         signaling_url: opts.signaling_url,
+        peer,
         model: opts.model,
         reasoning_effort: opts.reasoning_effort,
         enable_audio: true,
@@ -63,7 +69,7 @@ pub async fn run_session(opts: RunOptions) -> Result<()> {
     };
 
     let mut session = SkydiveSession::connect(&creds, cfg).await?;
-    println!("Connected to Skydive session {}", session.session_id);
+    println!("Connected to Skydive session {}", creds.redact(&session.session_id));
 
     // Spawn screen capture + H.264 encoder thread (if enabled).
     let (frame_tx, mut frame_rx) = mpsc::channel(4);

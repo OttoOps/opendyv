@@ -2,7 +2,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, Header
 use tracing::debug;
 use url::Url;
 
-use opendyv_auth::{Credentials, backend::skydive_user_agent};
+use opendyv_auth::{Credentials, backend::skydive_user_agent, check_credential_target, credential_http_client};
 use opendyv_protocol::{
     AnswerResponse, DEFAULT_SIGNALING_URL, MAX_BOOTSTRAP_BYTES, MAX_OFFER_BYTES, OfferRequest, OfferTransport,
     ProtocolError, SkydiveAppBootstrap,
@@ -16,7 +16,8 @@ pub struct SignalingResponse {
     pub cache_expires_at: Option<String>,
 }
 
-/// Normalizes `https+skydive-v1://...` into a standard `https://...` URL.
+/// Normalizes `https+skydive-v1://...` into a standard `https://...` URL. A plain `http://` endpoint must
+/// name a loopback host, because the offer carries the bearer token.
 pub fn normalize_signaling_url(raw: &str) -> Result<Url, TransceiverError> {
     let trimmed = raw.trim();
     let rewritten = if let Some(rest) = trimmed.strip_prefix("https+skydive-v1://") {
@@ -27,10 +28,8 @@ pub fn normalize_signaling_url(raw: &str) -> Result<Url, TransceiverError> {
         trimmed.to_string()
     };
     let parsed = Url::parse(&rewritten).map_err(|e| TransceiverError::InvalidUrl(e.to_string()))?;
-    match parsed.scheme() {
-        "https" | "http" => Ok(parsed),
-        other => Err(TransceiverError::InvalidUrl(format!("unsupported scheme: {other}"))),
-    }
+    check_credential_target(&parsed).map_err(|e| TransceiverError::InvalidUrl(e.to_string()))?;
+    Ok(parsed)
 }
 
 pub struct SignalingClient {
@@ -43,8 +42,7 @@ pub struct SignalingClient {
 impl SignalingClient {
     pub fn new(endpoint: Option<&str>, preview_header: Option<String>) -> Result<Self, TransceiverError> {
         let endpoint = normalize_signaling_url(endpoint.unwrap_or(DEFAULT_SIGNALING_URL))?;
-        // Mirror `SignalingRedirectRejector` in SkydiveTransceiver: never follow redirects with auth headers.
-        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+        let http = credential_http_client(&endpoint)?;
         Ok(Self { http, endpoint, preview_header, user_agent: skydive_user_agent() })
     }
 
@@ -100,23 +98,31 @@ impl SignalingClient {
         let status = resp.status();
         let cache_expires_at =
             resp.headers().get("openai-cache-expires-at").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
-        let text = resp.text().await?;
-
         if !status.is_success() {
-            return Err(TransceiverError::SignalingRejected { status: status.as_u16(), body: text });
+            return Err(TransceiverError::SignalingRejected {
+                status: status.as_u16(),
+                body: creds.read_error_body(resp).await?,
+            });
         }
+        let body = resp.bytes().await?;
 
-        let answer: AnswerResponse =
-            serde_json::from_str(&text).map_err(|e| TransceiverError::InvalidAnswer(format!("{e}: {text}")))?;
+        let answer: AnswerResponse = serde_json::from_slice(&body).map_err(|e| {
+            TransceiverError::InvalidAnswer(format!(
+                "{:?} error in answer JSON at line {} column {}",
+                e.classify(),
+                e.line(),
+                e.column()
+            ))
+        })?;
         if answer.transport.sdp.trim().is_empty() {
             return Err(TransceiverError::InvalidAnswer("empty SDP in WebRTC answer".into()));
         }
 
         debug!(
             "Received Skydive WebRTC answer session_id={} ({} bytes SDP):\n{}",
-            answer.session.id,
+            creds.redact(&answer.session.id),
             answer.transport.sdp.len(),
-            answer.transport.sdp
+            creds.redact(&answer.transport.sdp)
         );
 
         Ok(SignalingResponse { answer, cache_expires_at })
@@ -131,5 +137,47 @@ mod tests {
     fn normalizes_skydive_scheme() {
         let u = normalize_signaling_url("https+skydive-v1://chatgpt.com/realtime/sd").unwrap();
         assert_eq!(u.as_str(), "https://chatgpt.com/realtime/sd");
+    }
+
+    #[tokio::test]
+    async fn malformed_answer_error_omits_echoed_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/realtime/sd", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1 << 16];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let body = r#"{"session":"synthetic-test-token","transport":{"type":"answer","sdp":"v=0"}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let creds = Credentials {
+            access_token: "synthetic-test-token".into(),
+            account_id: None,
+            source: opendyv_auth::AuthSource::EnvVar,
+        };
+        let client = SignalingClient::new(Some(&endpoint), None).unwrap();
+        let err = client.exchange_offer(&creds, SkydiveAppBootstrap::default(), "v=0".into()).await.unwrap_err();
+        server.await.unwrap();
+        let shown = err.to_string();
+        assert!(matches!(err, TransceiverError::InvalidAnswer(_)), "{shown}");
+        assert!(!shown.contains("synthetic-test-token"), "{shown}");
+    }
+
+    #[test]
+    fn accepts_plain_http_only_for_loopback() {
+        let u = normalize_signaling_url("http+skydive-v1://127.0.0.1:9000/realtime/sd").unwrap();
+        assert_eq!(u.as_str(), "http://127.0.0.1:9000/realtime/sd");
+        assert!(normalize_signaling_url("http://localhost:9000/realtime/sd").is_ok());
+        assert!(matches!(
+            normalize_signaling_url("http://chatgpt.com/realtime/sd"),
+            Err(TransceiverError::InvalidUrl(msg)) if msg.contains("loopback")
+        ));
+        assert!(normalize_signaling_url("ws://127.0.0.1/realtime/sd").is_err());
     }
 }

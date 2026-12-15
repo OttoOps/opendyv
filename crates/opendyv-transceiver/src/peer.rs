@@ -7,6 +7,7 @@ use tracing::{debug, info, warn};
 use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine};
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
@@ -92,7 +93,14 @@ impl TransceiverPeer {
         let mut registry = Registry::new();
         registry = register_default_interceptors(registry, &mut m)?;
 
-        let api = APIBuilder::new().with_media_engine(m).with_interceptor_registry(registry).build();
+        let mut settings = SettingEngine::default();
+        settings.set_include_loopback_candidate(config.ice_servers.is_empty());
+
+        let api = APIBuilder::new()
+            .with_media_engine(m)
+            .with_interceptor_registry(registry)
+            .with_setting_engine(settings)
+            .build();
 
         let rtc_config = RTCConfiguration {
             ice_servers: if config.ice_servers.is_empty() {
@@ -242,5 +250,21 @@ impl TransceiverPeer {
         let _ = self.dc.close().await;
         self.pc.close().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn peer_builds_and_offers_with_no_ice_servers() {
+        let config = PeerConfig { ice_servers: vec![], ..PeerConfig::default() };
+        let peer = TransceiverPeer::create(config).await.unwrap();
+        let sdp = peer.create_offer_sdp(Duration::from_secs(2)).await.unwrap();
+        assert!(sdp.contains("m=video"), "{sdp}");
+        assert!(sdp.lines().any(|l| l.contains(" 127.0.0.1 ") && l.contains("typ host")), "{sdp}");
+        assert!(!sdp.contains("typ srflx"), "{sdp}");
+        peer.close().await.unwrap();
     }
 }
