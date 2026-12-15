@@ -3,7 +3,7 @@ use std::io::{self, BufWriter, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use clap::{Parser, ValueEnum};
@@ -31,6 +31,9 @@ struct Args {
 
     #[arg(long, value_enum, default_value_t = Backend::Auto, help = "Display server to connect to")]
     backend: Backend,
+
+    #[arg(long, default_value_t = 0, help = "Optional periodic redraw interval in milliseconds (0 disables)")]
+    redraw_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -60,11 +63,14 @@ struct Lab {
     presented: Option<(u32, u32)>,
     modifiers: Option<Modifiers>,
     wheel_buttons: WheelButtons,
+    redraw_interval: Option<Duration>,
+    next_redraw: Option<Instant>,
     failure: Option<anyhow::Error>,
 }
 
 impl Lab {
     fn new(args: &Args) -> Self {
+        let redraw_interval = (args.redraw_ms > 0).then(|| Duration::from_millis(args.redraw_ms));
         Self {
             windowed: args.windowed,
             started: Instant::now(),
@@ -80,6 +86,8 @@ impl Lab {
             presented: None,
             modifiers: None,
             wheel_buttons: WheelButtons::default(),
+            redraw_interval,
+            next_redraw: redraw_interval.map(|d| Instant::now() + d),
             failure: None,
         }
     }
@@ -234,6 +242,16 @@ impl ApplicationHandler for Lab {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(error) = self.log.flush() {
             self.fail(event_loop, anyhow::Error::new(error).context("cannot flush input log"));
+            return;
+        }
+        if let (Some(interval), Some(graphics)) = (self.redraw_interval, self.graphics.as_ref()) {
+            let now = Instant::now();
+            let due = self.next_redraw.get_or_insert_with(|| now + interval);
+            if now >= *due {
+                graphics.window.request_redraw();
+                *due = now + interval;
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(*due));
         }
     }
 }

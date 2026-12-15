@@ -12,7 +12,7 @@ use dbus::message::MatchRule;
 use pipewire as pw;
 use pw::properties::properties;
 use pw::spa::buffer::meta::{MetaHeader, MetaHeaderFlags, MetaVideoCrop};
-use pw::spa::buffer::{ChunkFlags, DataType};
+use pw::spa::buffer::{ChunkFlags, DataFlags, DataType};
 use pw::spa::param::ParamType;
 use pw::spa::param::format::{FormatProperties, MediaSubtype, MediaType};
 use pw::spa::param::format_utils::parse_format;
@@ -1409,6 +1409,91 @@ fn build_meta_crop_param_pod() -> Result<Vec<u8>, PlatformError> {
     serialize_pod_object(&obj)
 }
 
+/// RAII read-only `mmap` view of a PipeWire `SPA_DATA_MemFd` plane.
+///
+/// PipeWire 1.4+ maps `MemFd` buffers under `PW_STREAM_FLAG_MAP_BUFFERS` using the producer's
+/// `spa_data.flags`. Portals that leave `SPA_DATA_FLAG_READABLE` unset (including
+/// `xdg-desktop-portal-wlr` 0.7/0.8) receive a `PROT_NONE` mapping from PipeWire whose raw pointer
+/// is non-null and triggers `SIGSEGV` (`SEGV_ACCERR`) on read. When `READABLE` is not set (or no
+/// mapping is attached), we validate the backing file size with `fstat` and map the fd `PROT_READ`
+/// ourselves for the duration of frame decoding.
+struct MappedMemFd {
+    ptr: *mut libc::c_void,
+    map_len: usize,
+    offset_in_map: usize,
+    data_len: usize,
+}
+
+impl MappedMemFd {
+    fn map_readonly(fd: libc::c_int, map_offset: u32, max_size: u32) -> Result<Self, PlatformError> {
+        if fd < 0 {
+            return Err(PlatformError::Capture(format!("PipeWire MemFd plane has invalid fd {fd}")));
+        }
+        let data_len = usize::try_from(max_size)
+            .map_err(|_| PlatformError::Capture(format!("PipeWire MemFd maxsize {max_size} exceeds usize")))?;
+        if data_len == 0 {
+            return Err(PlatformError::Capture("PipeWire MemFd plane has zero maxsize".into()));
+        }
+        let offset = u64::from(map_offset);
+        let required_end = offset.checked_add(u64::from(max_size)).ok_or_else(|| {
+            PlatformError::Capture(format!(
+                "PipeWire MemFd range overflow (mapoffset={map_offset}, maxsize={max_size})"
+            ))
+        })?;
+
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fstat` writes into our stack-allocated `libc::stat` for `fd`.
+        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(PlatformError::Capture(format!("fstat failed on PipeWire MemFd {fd}: {err}")));
+        }
+        let file_size = u64::try_from(stat.st_size).unwrap_or(0);
+        if file_size < required_end {
+            return Err(PlatformError::Capture(format!(
+                "PipeWire MemFd {fd} backing size {file_size} is smaller than required range {offset}..{required_end}"
+            )));
+        }
+
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and returns the system page size.
+        let page_size_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = u64::try_from(page_size_raw).ok().filter(|&p| p > 0).unwrap_or(4096);
+        let offset_in_map_u64 = offset % page_size;
+        let aligned_offset = offset - offset_in_map_u64;
+        let offset_in_map = usize::try_from(offset_in_map_u64)
+            .map_err(|_| PlatformError::Capture("PipeWire MemFd page offset exceeds usize".into()))?;
+        let map_len = data_len
+            .checked_add(offset_in_map)
+            .ok_or_else(|| PlatformError::Capture("PipeWire MemFd mmap length overflow".into()))?;
+        let off_t = libc::off_t::try_from(aligned_offset)
+            .map_err(|_| PlatformError::Capture("PipeWire MemFd aligned offset exceeds off_t".into()))?;
+
+        // SAFETY: `fd` is validated >= 0 with backing size >= `aligned_offset + map_len`, and
+        // `aligned_offset` is page-aligned. The returned mapping is unmapped in `Drop`.
+        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ, libc::MAP_SHARED, fd, off_t) };
+        if ptr == libc::MAP_FAILED {
+            let err = std::io::Error::last_os_error();
+            return Err(PlatformError::Capture(format!("mmap(PROT_READ) failed on PipeWire MemFd {fd}: {err}")));
+        }
+
+        Ok(Self { ptr, map_len, offset_in_map, data_len })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is a valid `PROT_READ` mapping of `self.map_len` bytes, and
+        // `self.offset_in_map + self.data_len == self.map_len` with backing file size verified.
+        unsafe { std::slice::from_raw_parts((self.ptr as *const u8).add(self.offset_in_map), self.data_len) }
+    }
+}
+
+impl Drop for MappedMemFd {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.map_len` come directly from a successful `libc::mmap`.
+        unsafe {
+            let _ = libc::munmap(self.ptr, self.map_len);
+        }
+    }
+}
+
 #[derive(Default)]
 struct StreamFormatState {
     format: Option<SpaPixelFormat>,
@@ -1871,12 +1956,46 @@ fn run_pipewire_worker(
                 let size = chunk.size();
                 let stride = chunk.stride();
                 let data_type = plane.type_();
+                let data_flags = plane.flags();
 
-                let Some(slice) = plane.data() else {
-                    tracing::warn!(
-                        "PipeWire video buffer has no CPU-mapped data slice (type={data_type:?}, size={size}); skipping frame"
-                    );
-                    return;
+                let owned_mmap;
+                let slice: &[u8] = match data_type {
+                    DataType::MemPtr => match plane.data() {
+                        Some(slice) => slice,
+                        None => {
+                            tracing::warn!(
+                                "PipeWire MemPtr video buffer has null data pointer (size={size}); skipping frame"
+                            );
+                            return;
+                        }
+                    },
+                    DataType::MemFd => {
+                        if data_flags.contains(DataFlags::READABLE)
+                            && let Some(slice) = plane.data()
+                        {
+                            slice
+                        } else {
+                            let raw = plane.as_raw();
+                            match MappedMemFd::map_readonly(plane.fd(), raw.mapoffset, raw.maxsize) {
+                                Ok(mapped) => {
+                                    owned_mmap = mapped;
+                                    owned_mmap.as_slice()
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Failed to map PipeWire MemFd video buffer (flags={data_flags:?}): {err}; skipping frame"
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        tracing::warn!(
+                            "PipeWire video buffer uses non-CPU data type {other:?} (flags={data_flags:?}, size={size}); skipping frame"
+                        );
+                        return;
+                    }
                 };
 
                 match decode_spa_video_frame_to_rgba(
@@ -2922,5 +3041,29 @@ mod tests {
         );
         // Prevent PortalSession::Drop from trying to call Close on the mock peer.
         session.closed_by_us = true;
+    }
+
+    #[test]
+    fn mapped_memfd_handles_unaligned_offset_and_rejects_truncated_backing_file() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+
+        // SAFETY: `memfd_create` creates a private anonymous in-memory fd owned by `File`.
+        let raw_fd = unsafe { libc::memfd_create(c"opendyv-pw-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(raw_fd >= 0, "memfd_create failed");
+        let mut file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+        let mut payload = vec![0xAAu8; 4100];
+        payload[4096..4100].copy_from_slice(&[10, 20, 30, 40]);
+        file.write_all(&payload).unwrap();
+
+        // Page-crossing unaligned offset (4093..4100) maps cleanly and returns exact slice.
+        let mapped = MappedMemFd::map_readonly(file.as_raw_fd(), 4093, 7).unwrap();
+        assert_eq!(mapped.as_slice(), &[0xAA, 0xAA, 0xAA, 10, 20, 30, 40]);
+        drop(mapped);
+
+        // Oversized range past backing file size is rejected before mmap (prevents SIGBUS).
+        assert!(MappedMemFd::map_readonly(file.as_raw_fd(), 4096, 8).is_err());
+        assert!(MappedMemFd::map_readonly(-1, 0, 4).is_err());
+        assert!(MappedMemFd::map_readonly(file.as_raw_fd(), 0, 0).is_err());
     }
 }

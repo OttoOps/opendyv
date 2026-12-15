@@ -121,7 +121,14 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     supervisor.start(
         "opendyv-lab",
         context.lab_bin,
-        [OsStr::new("--backend"), OsStr::new("wayland"), OsStr::new("--log"), log_path.as_os_str()],
+        [
+            OsStr::new("--backend"),
+            OsStr::new("wayland"),
+            OsStr::new("--redraw-ms"),
+            OsStr::new("50"),
+            OsStr::new("--log"),
+            log_path.as_os_str(),
+        ],
     )?;
     let presented = expect::presented(supervisor, &mut log, context.timeout, (WIDTH, HEIGHT))?;
     (context.say)(&format!("opendyv-lab presented {WIDTH}x{HEIGHT} at scale 1 after {} ms", presented.t_us / 1000));
