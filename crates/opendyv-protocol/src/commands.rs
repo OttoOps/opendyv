@@ -47,7 +47,7 @@ fn deserialize_opt_point_lenient<'de, D: Deserializer<'de>>(deserializer: D) -> 
             return Ok(Some(pt));
         }
     }
-    Ok(None)
+    Err(serde::de::Error::custom("invalid command point"))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -450,7 +450,15 @@ impl<'de> Deserialize<'de> for CommandBody {
             None => (None, None, None),
         };
         let inferred_rel = x_rel.or(y_rel);
-        let inferred_abs = if inferred_rel.is_some() { None } else { x_abs.or(y_abs) };
+        let inferred_abs = x_abs.or(y_abs);
+        if inferred_rel.is_some() && inferred_abs.is_some() {
+            return Err(serde::de::Error::custom("x and y must use the same coordinate mode"));
+        }
+        if (inferred_rel.is_some() && (raw.relative == Some(false) || raw.absolute == Some(true)))
+            || (inferred_abs.is_some() && (raw.absolute == Some(false) || raw.relative == Some(true)))
+        {
+            return Err(serde::de::Error::custom("coordinate flags conflict with axis mode"));
+        }
         let absolute = raw.absolute.or(inferred_abs);
         let relative = raw.relative.or(inferred_rel);
 
@@ -853,5 +861,27 @@ mod tests {
         assert_eq!(label.text.as_deref(), Some("hi"));
         assert_eq!(label.style.as_ref().unwrap().fill.as_deref(), Some("true"));
         assert_eq!(label.style.as_ref().unwrap().width, None);
+
+        assert!(
+            serde_json::from_str::<CommandBody>(r#"{"type":"drag","from":{"x":"bad","y":20},"to":[30,40]}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<CommandBody>(
+                r#"{"type":"computer.click","x":{"absolute":100},"y":{"relative":10}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<CommandBody>(
+                r#"{"type":"computer.move","relative":false,"x":{"relative":10},"y":{"relative":10}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<CommandBody>(
+                r#"{"type":"computer.move","absolute":true,"x":{"relative":10},"y":{"relative":10}}"#
+            )
+            .is_err()
+        );
     }
 }

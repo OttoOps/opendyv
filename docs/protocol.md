@@ -42,7 +42,7 @@ Skydive authenticates via the local Codex CLI / ChatGPT OAuth session:
             "client_action_freshness": true
           },
           "keyboard": {
-            "keys": ["f1", "...", "f20", "help"],
+            "keys": ["f1", "...", "f12"],
             "symbolic_hotkeys": []
           },
           "drawing": {

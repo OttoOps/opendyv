@@ -82,8 +82,7 @@ pub struct ComputerKeyboard {
 
 impl ComputerKeyboard {
     pub fn standard(enable_symbolic_hotkeys: bool) -> Self {
-        let mut keys: Vec<String> = (1..=20).map(|n| format!("f{n}")).collect();
-        keys.push("help".into());
+        let keys: Vec<String> = (1..=12).map(|n| format!("f{n}")).collect();
         let symbolic_hotkeys =
             if enable_symbolic_hotkeys { vec!["space_left".into(), "space_right".into()] } else { Vec::new() };
         Self { keys, symbolic_hotkeys }
@@ -196,9 +195,9 @@ mod tests {
         );
         assert_eq!(wire["session"]["computer"]["previews"], serde_json::json!(["label_text"]));
         assert_eq!(wire["session"]["computer"]["inspect"], true);
-        assert_eq!(wire["session"]["computer"]["keyboard"]["keys"].as_array().unwrap().len(), 21);
+        assert_eq!(wire["session"]["computer"]["keyboard"]["keys"].as_array().unwrap().len(), 12);
         assert_eq!(wire["session"]["computer"]["keyboard"]["keys"][0], "f1");
-        assert_eq!(wire["session"]["computer"]["keyboard"]["keys"][20], "help");
+        assert_eq!(wire["session"]["computer"]["keyboard"]["keys"][11], "f12");
         assert_eq!(wire["session"]["computer"]["keyboard"]["symbolic_hotkeys"], serde_json::json!([]));
         assert_eq!(wire["transport"], serde_json::json!({"type": "webrtc", "dcid": 0, "sdp": "v=0\r\n"}));
         assert!(wire["session"].get("reasoning_effort").is_none());
