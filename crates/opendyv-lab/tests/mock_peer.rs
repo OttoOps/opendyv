@@ -339,6 +339,44 @@ async fn peer_shutdown_closes_the_transport_and_refuses_later_offers() {
 }
 
 #[tokio::test]
+async fn act_reaches_the_newest_session_still_open() {
+    let lab = Lab::start(MockPeer::new()).await;
+    let mut first = lab.connect().await.unwrap();
+    let second = lab.connect().await.unwrap();
+
+    second.close().await.unwrap();
+    lab.peer.wait_until(WAIT, |o| o.channel_closed).await.unwrap();
+    lab.peer.act(vec![PeerAction::error("synthetic_marker", "to the first session")]).await.unwrap();
+
+    assert!(
+        matches!(next_event(&mut first).await, ServerEvent::Error { code: Some(code), .. } if code == "synthetic_marker")
+    );
+    first.close().await.unwrap();
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn act_skips_a_session_still_connecting() {
+    let lab = Lab::start(MockPeer::new()).await;
+    let mut first = lab.connect().await.unwrap();
+    let connecting =
+        TransceiverPeer::create(PeerConfig { loopback_only: true, ..PeerConfig::default() }).await.unwrap();
+    let sdp = connecting.create_offer_sdp(WAIT).await.unwrap();
+    let offer = OfferRequest { session: SkydiveAppBootstrap::default(), transport: OfferTransport::offer(sdp) };
+    lab.peer.answer(&offer, DEFAULT_SESSION_ID).await.unwrap();
+    assert_eq!(lab.peer.observation().answered, 2);
+
+    lab.peer.act(vec![PeerAction::error("synthetic_marker", "to the open session")]).await.unwrap();
+
+    assert!(
+        matches!(next_event(&mut first).await, ServerEvent::Error { code: Some(code), .. } if code == "synthetic_marker")
+    );
+    connecting.close().await.unwrap();
+    first.close().await.unwrap();
+    lab.shutdown().await;
+}
+
+#[tokio::test]
 async fn shutdown_does_not_wait_on_an_answer_its_caller_stopped_polling() {
     let client = TransceiverPeer::create(PeerConfig { loopback_only: true, ..PeerConfig::default() }).await.unwrap();
     let sdp = client.create_offer_sdp(WAIT).await.unwrap();

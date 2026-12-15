@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -29,6 +31,7 @@ use opendyv_transceiver::loopback_candidates_only;
 
 use super::answer::{AnswerFuture, SdpAnswerer};
 use super::lock;
+use super::video::{self, VideoObservation};
 
 const ICE_GATHER_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -71,6 +74,8 @@ pub struct PeerObservation {
     pub unparsed: Vec<String>,
     /// Sends the peer attempted that the data channel refused.
     pub send_errors: Vec<String>,
+    /// One entry per inbound video track, in the order the tracks arrived.
+    pub video: Vec<VideoObservation>,
 }
 
 struct PeerShared {
@@ -140,6 +145,7 @@ impl Claim {
         let mut connections = lock(&self.shared.connections);
         connections.claims.remove(&self.id);
         let connection = connections.provisional.remove(&self.id).context("the mock peer has shut down")?;
+        connections.live.retain(|live| !live.inputs.is_closed());
         connections.live.push(connection);
         drop(connections);
         self.shared.observed.send_modify(|o| o.answered += 1);
@@ -162,6 +168,17 @@ impl Drop for Claim {
 
 struct Connection {
     inputs: mpsc::UnboundedSender<Input>,
+    /// Set once the open script has run, and cleared when the connection closes.
+    ready: Arc<AtomicBool>,
+    dc: Weak<RTCDataChannel>,
+}
+
+impl Connection {
+    fn is_ready(&self) -> bool {
+        !self.inputs.is_closed()
+            && self.ready.load(Ordering::Acquire)
+            && self.dc.upgrade().is_some_and(|dc| dc.ready_state() == RTCDataChannelState::Open)
+    }
 }
 
 impl Drop for PeerShared {
@@ -217,14 +234,20 @@ impl MockPeer {
         lock(&self.shared.replies).push_back(actions);
     }
 
-    /// Runs `actions` now on the newest connection and waits until they were sent. Fails on the first
-    /// action the data channel refuses, without running the rest.
+    /// Runs `actions` now on the newest connection that has run its open script and is still open, and waits until
+    /// they were sent. Fails on the first action the data channel refuses, without running the rest.
     pub async fn act(&self, actions: Vec<PeerAction>) -> anyhow::Result<()> {
-        let inputs = lock(&self.shared.connections)
-            .live
-            .last()
-            .map(|connection| connection.inputs.clone())
-            .context("the mock peer has no live connection")?;
+        let inputs = {
+            let mut connections = lock(&self.shared.connections);
+            connections.live.retain(|live| !live.inputs.is_closed());
+            connections
+                .live
+                .iter()
+                .rev()
+                .find(|connection| connection.is_ready())
+                .map(|connection| connection.inputs.clone())
+                .context("the mock peer has no live connection")?
+        };
         let (done, sent) = oneshot::channel();
         inputs.send(Input::Act(actions, done)).ok().context("the mock peer connection has shut down")?;
         sent.await.context("the mock peer connection has shut down")?.map_err(anyhow::Error::msg)
@@ -232,6 +255,11 @@ impl MockPeer {
 
     pub fn observation(&self) -> PeerObservation {
         self.shared.observed.borrow().clone()
+    }
+
+    /// A receiver of the newest observation. It may skip changes that happen between two reads.
+    pub fn subscribe(&self) -> watch::Receiver<PeerObservation> {
+        self.shared.observed.subscribe()
     }
 
     /// Waits until `condition` holds for what the peer has observed, and returns that observation.
@@ -270,6 +298,7 @@ impl MockPeer {
         };
         let (inputs, rx) = mpsc::unbounded_channel();
         let pc = PendingPeer { peer: Some((new_peer_connection(&inputs).await?, active)), runtime: Handle::current() };
+        watch_tracks(pc.get(), claim, Arc::downgrade(&self.shared));
         let dc = pc.get().create_data_channel(DATACHANNEL_LABEL, Some(data_channel_init())).await?;
         watch_data_channel(&dc, &inputs);
 
@@ -285,10 +314,17 @@ impl MockPeer {
         anyhow::ensure!(!connections.shut_down, "the mock peer has shut down");
         anyhow::ensure!(connections.claims.contains(&claim), "the caller abandoned the answer");
         let (pc, active) = pc.commit();
-        let peer =
-            ConnectionPeer { session_id: session_id.to_string(), observed: self.shared.observed.clone(), pc, dc };
+        let ready = Arc::new(AtomicBool::new(false));
+        let connection = Connection { inputs, ready: Arc::clone(&ready), dc: Arc::downgrade(&dc) };
+        let peer = ConnectionPeer {
+            session_id: session_id.to_string(),
+            observed: self.shared.observed.clone(),
+            pc,
+            dc,
+            ready,
+        };
         tokio::spawn(run_connection(Arc::downgrade(&self.shared), peer, rx, active));
-        connections.provisional.insert(claim, Connection { inputs });
+        connections.provisional.insert(claim, connection);
         Ok(sdp)
     }
 }
@@ -376,6 +412,22 @@ async fn new_peer_connection(inputs: &mpsc::UnboundedSender<Input>) -> anyhow::R
     Ok(pc)
 }
 
+/// Receives each inbound track until the connection closes. A track that arrives once `shutdown` has begun is
+/// ignored, so `shutdown` never returns while a track it did not count is still starting.
+fn watch_tracks(pc: &RTCPeerConnection, connection: u64, shared: Weak<PeerShared>) {
+    pc.on_track(Box::new(move |track, _, _| {
+        if let Some(shared) = shared.upgrade() {
+            let connections = lock(&shared.connections);
+            if !connections.shut_down {
+                let active = Active::new(&shared.active);
+                drop(connections);
+                video::watch_track(track, connection, shared.observed.clone(), active);
+            }
+        }
+        Box::pin(async {})
+    }));
+}
+
 fn watch_data_channel(dc: &RTCDataChannel, inputs: &mpsc::UnboundedSender<Input>) {
     let opened = inputs.clone();
     dc.on_open(Box::new(move || {
@@ -407,6 +459,7 @@ async fn run_connection(
             Input::Open => {
                 peer.observed.send_modify(|o| o.channel_opened = true);
                 let _ = peer.run(&open_script).await;
+                peer.ready.store(true, Ordering::Release);
             }
             Input::Message(message) => {
                 let text = String::from_utf8_lossy(&message.data).into_owned();
@@ -424,14 +477,21 @@ async fn run_connection(
                     let _ = peer.run(&actions).await;
                 }
             }
-            Input::Closed => peer.observed.send_modify(|o| o.channel_closed = true),
-            Input::State(state) => peer.observed.send_modify(|o| o.connection_state = Some(state)),
+            Input::Closed => break,
+            Input::State(state) => {
+                peer.observed.send_modify(|o| o.connection_state = Some(state));
+                if matches!(state, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) {
+                    break;
+                }
+            }
             Input::Act(actions, done) => {
                 let _ = done.send(peer.run(&actions).await);
             }
             Input::Shutdown => break,
         }
     }
+    peer.ready.store(false, Ordering::Release);
+    inputs.close();
     let _ = peer.dc.close().await;
     let _ = peer.pc.close().await;
     let state = peer.pc.connection_state();
@@ -447,6 +507,7 @@ struct ConnectionPeer {
     observed: watch::Sender<PeerObservation>,
     pc: Arc<RTCPeerConnection>,
     dc: Arc<RTCDataChannel>,
+    ready: Arc<AtomicBool>,
 }
 
 impl ConnectionPeer {

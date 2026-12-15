@@ -3477,6 +3477,7 @@ dependencies = [
  "opendyv-auth",
  "opendyv-protocol",
  "opendyv-transceiver",
+ "openh264",
  "reqwest",
  "serde",
  "serde_json",
