@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "delivery": {
+    "steps": [
+      {
+        "id": "merge",
+        "kind": "builtin",
+        "gate": "never",
+        "scope": "pr"
+      }
+    ]
+  }
+}
