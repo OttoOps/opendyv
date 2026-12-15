@@ -1,11 +1,17 @@
-# All crates share `workspace.package.version`, so they form one version
-# group: a `feat` in any crate bumps the minor version of the whole
-# workspace. Every crate reads its current version from the shared `vX.Y.Z`
-# tags, but only `opendyv-app` creates the tag, and its root CHANGELOG.md
-# collects the commits of every crate.
+# All shipped crates share `workspace.package.version`, so they form one
+# version group: a `feat` in any shipped crate bumps the minor version of the
+# whole workspace. Every shipped crate reads its current version from the
+# shared `vX.Y.Z` tags, only `opendyv-app` creates the tag, and its root
+# CHANGELOG.md collects commits from the shipped crates.
+#
+# Workspace defaults keep `release = false` and `git_only = false` so internal
+# crates (such as `opendyv-lab`) are opt-in: release-plz checks out the latest
+# matching tag for every `git_only` crate, which fails when a new crate did not
+# exist at that tag.
 
 [workspace]
-git_only = true
+release = false
+git_only = false
 git_tag_name = "v{{ version }}"
 git_tag_enable = false
 git_release_enable = false
@@ -18,6 +24,8 @@ pr_labels = ["release"]
 
 [[package]]
 name = "opendyv-app"
+release = true
+git_only = true
 version_group = "opendyv"
 git_tag_enable = true
 changelog_update = true
@@ -27,25 +35,28 @@ changelog_include = [
   "opendyv-auth",
   "opendyv-transceiver",
   "opendyv-platform",
-  "opendyv-lab",
 ]
 
 [[package]]
 name = "opendyv-protocol"
+release = true
+git_only = true
 version_group = "opendyv"
 
 [[package]]
 name = "opendyv-auth"
+release = true
+git_only = true
 version_group = "opendyv"
 
 [[package]]
 name = "opendyv-transceiver"
+release = true
+git_only = true
 version_group = "opendyv"
 
 [[package]]
 name = "opendyv-platform"
-version_group = "opendyv"
-
-[[package]]
-name = "opendyv-lab"
+release = true
+git_only = true
 version_group = "opendyv"
