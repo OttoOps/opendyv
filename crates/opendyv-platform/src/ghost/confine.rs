@@ -204,6 +204,7 @@ fn restrict(ruleset: RawFd, filter: &[libc::sock_filter]) -> io::Result<()> {
 }
 
 /// Landlock does not cover metadata, so a seccomp filter refuses the calls that change it on any file.
+/// Some filesystem ioctls change metadata without the write direction bit, so whole ioctl families are refused.
 mod filter {
     use anyhow::{Result, bail};
 
@@ -216,10 +217,8 @@ mod filter {
     const ARCH: u32 = 4;
     const ARG1_LOW: u32 = 24;
     const X32: u32 = 0x4000_0000;
-    const IOC_WRITE: u32 = 0x4000_0000;
     const IOC_TYPE: u32 = 0xff00;
-    const FS_TYPES: [u32; 3] = [0x6600, 0x5800, 0x7600];
-    const BTRFS_TYPE: u32 = 0x9400;
+    const FILESYSTEM_IOCTLS: [u32; 8] = [0x6600, 0x5800, 0x7600, 0x9400, 0xf500, 0x7200, 0xbc00, 0x6f00];
 
     #[cfg(target_arch = "x86_64")]
     const AUDIT_ARCH: Option<u32> = Some(0xC000_003E);
@@ -288,14 +287,10 @@ mod filter {
         body.extend([
             (JEQ, libc::SYS_ioctl as u32, To::Next, To::Allow),
             (LOAD, ARG1_LOW, To::Next, To::Next),
-            (AND, IOC_WRITE | IOC_TYPE, To::Next, To::Next),
-        ]);
-        body.extend(FS_TYPES.map(|kind| (JEQ, IOC_WRITE | kind, To::Deny, To::Next)));
-        body.extend([
-            (LOAD, ARG1_LOW, To::Next, To::Next),
             (AND, IOC_TYPE, To::Next, To::Next),
-            (JEQ, BTRFS_TYPE, To::Deny, To::Allow),
         ]);
+        body.extend(FILESYSTEM_IOCTLS.map(|kind| (JEQ, kind, To::Deny, To::Next)));
+        body.last_mut().unwrap().3 = To::Allow;
         let end = body.len();
         let offset = |at: usize, to: To| -> u8 {
             let target = match to {
@@ -410,6 +405,8 @@ mod tests {
         let ruleset = Ruleset::new(&[], &[]).unwrap();
         let (fd, filter) = (ruleset.0.as_raw_fd(), filter::program().unwrap());
         let file = fs::File::open(&outside).unwrap();
+        fs::create_dir(base.path().join("empty")).unwrap();
+        let dir = fs::File::open(base.path().join("empty")).unwrap();
         let errors = std::thread::spawn(move || {
             restrict(fd, &filter).unwrap();
             let raw = file.as_raw_fd();
@@ -420,6 +417,7 @@ mod tests {
             let mut flags: libc::c_long = 0;
             let mut params = [0u8; 120];
             let mut fsx = [0u8; 28];
+            let mut policy = [0u8; 12];
             // SAFETY: every call gets a valid descriptor, a valid C string or a valid out buffer.
             unsafe {
                 [
@@ -435,13 +433,16 @@ mod tests {
                     errno(libc::ioctl(raw, 0x4008_6602, &mut flags).into()),
                     errno(libc::ioctl(raw, 0x401c_5820, fsx.as_mut_ptr()).into()),
                     errno(libc::ioctl(raw, 0x4004_9409, raw).into()),
+                    errno(libc::ioctl(dir.as_raw_fd(), 0x800c_6613, policy.as_mut_ptr()).into()),
+                    errno(libc::ioctl(raw, 0x8008_6601, &mut flags).into()),
+                    errno(libc::ioctl(raw, 0x4004_7211, &mut flags).into()),
                 ]
             }
         })
         .join()
         .unwrap();
         drop(ruleset);
-        assert_eq!(errors, [Some(libc::EPERM); 12]);
+        assert_eq!(errors, [Some(libc::EPERM); 15]);
         let after = fs::metadata(&outside).unwrap();
         assert_eq!(after.permissions(), before.permissions());
         assert_eq!(after.modified().unwrap(), before.modified().unwrap());
