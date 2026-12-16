@@ -400,6 +400,12 @@ impl EventLoopConfig {
         }
     }
 
+    fn cancel_remaining(&self, stream: &mut CommandStreamTracker, remaining: &[ReadyUpdate]) {
+        for item in remaining {
+            self.cancelled(stream.next_command_seq(), &item.update);
+        }
+    }
+
     fn command(&self, seq: u64, kind: &CommandKind, result: &CommandExecutionResult) {
         self.command_result(seq, kind, result);
         let detail = match result.output.as_deref() {
@@ -3335,7 +3341,7 @@ async fn acknowledge_terminal_batch<S, E>(
     executor: &E,
     stream_tracker: &mut CommandStreamTracker,
     config: &EventLoopConfig,
-    batch: ReadyBatch,
+    mut batch: ReadyBatch,
 ) where
     S: SessionTransport,
     E: CommandRunner,
@@ -3343,7 +3349,7 @@ async fn acknowledge_terminal_batch<S, E>(
     let Some(idx) = batch.first_terminal_index(stream_tracker) else {
         return;
     };
-    let item = &batch.updates[idx];
+    let item = batch.updates.remove(idx);
     let Some(cmd) = item.update.command.as_ref() else {
         return;
     };
@@ -3375,6 +3381,7 @@ async fn acknowledge_terminal_batch<S, E>(
         records.push(record);
     }
     send_batch_reports(session, batch.batch_seq, vec![res], records, true, None, config).await;
+    config.cancel_remaining(stream_tracker, &batch.updates);
 }
 
 fn remaining_batch_cancels_confirm(remaining: &[ReadyUpdate], tracker: &CommandStreamTracker) -> bool {
@@ -4026,7 +4033,7 @@ where
         };
 
         match queued {
-            QueuedEvent::ReadyBatch(batch) => {
+            QueuedEvent::ReadyBatch(mut batch) => {
                 let batch_seq = batch.batch_seq;
                 let received_at = batch.received_at;
                 let received_ntp_ms = batch.received_ntp_ms;
@@ -4038,6 +4045,7 @@ where
                 let mut batch_failed = false;
                 let mut terminal_executed = false;
                 let mut task_finish_seq = None;
+                let mut handled = 0;
 
                 for (idx, item) in batch.updates.iter().enumerate() {
                     let u = &item.update;
@@ -4059,6 +4067,7 @@ where
                             break;
                         }
                     }
+                    handled = idx + 1;
                     let cancelled_confirm =
                         item.cancelled_confirm || (cmd.kind == CommandKind::Confirm && busy.stream.is_cancelled(&u.id));
                     let capture_ntp_ms = if cancelled_confirm {
@@ -4220,11 +4229,12 @@ where
                 busy.discard_stdin = false;
                 if matches!(busy.exit, Some(SessionExit::Local)) {
                     busy.drain().await;
-                    if matches!(busy.exit, Some(SessionExit::Local))
-                        && batch.first_terminal_index(busy.stream).is_some()
-                    {
-                        busy.exit = Some(SessionExit::Terminal(batch));
-                    }
+                }
+                if matches!(busy.exit, Some(SessionExit::Local)) && batch.first_terminal_index(busy.stream).is_some() {
+                    batch.updates.drain(..handled);
+                    busy.exit = Some(SessionExit::Terminal(batch));
+                } else {
+                    config.cancel_remaining(busy.stream, &batch.updates[handled..]);
                 }
                 let should_exit = busy.exit.is_some() || terminal_executed;
                 if should_exit {
@@ -4290,6 +4300,11 @@ where
         Some(SessionExit::Fatal(err)) => Err(err),
         _ => started.map(|_| ()),
     };
+    for (event, _) in &pending_events.queue {
+        if let QueuedEvent::ReadyBatch(batch) = event {
+            config.cancel_remaining(&mut stream_tracker, &batch.updates);
+        }
+    }
     let teardown_err =
         teardown_session(session, executor, capture, audio, stdin_rx, stdin_handle, &config, &mut pending_events).await;
     let result = exit_result.and(teardown_err.map_or(Ok(()), Err));
@@ -8217,7 +8232,7 @@ pub(crate) mod tests {
                 })
             }));
             tx.try_send(commands(
-                1,
+                0,
                 vec![
                     ready_update("earlier", CommandBody::empty(CommandKind::Confirm)),
                     ready_update("stream", CommandBody::empty(CommandKind::Confirm)),
@@ -8225,6 +8240,7 @@ pub(crate) mod tests {
                 ],
             ))
             .unwrap();
+            tx.try_send(commands(1, vec![ready_update("queued", CommandBody::empty(CommandKind::Press))])).unwrap();
             let (stop, stopped) = oneshot::channel();
             let drive = async {
                 let mut answer = prompts.recv().await.unwrap();
@@ -8264,19 +8280,35 @@ pub(crate) mod tests {
                 .unwrap_or_else(|_| panic!("hung on {trigger}"));
             assert_eq!(result.is_err(), trigger == "error");
             assert!(!runner.executed_ids.lock().unwrap().iter().any(|id| id == "guarded"));
-            let mut cancelled = false;
+            let mut cancelled = Vec::new();
             let mut explicit_close = false;
             while let Ok(event) = events.try_recv() {
                 match event {
-                    SessionEvent::CommandResult { command_id, ok, .. } if command_id == "stream" => {
+                    SessionEvent::CommandResult { seq, command_id, ok, .. }
+                        if matches!(command_id.as_str(), "stream" | "guarded" | "queued") =>
+                    {
                         assert!(!ok, "{trigger}");
-                        cancelled = true;
+                        cancelled.push((seq, command_id));
                     }
                     SessionEvent::SessionClosed { .. } => explicit_close = true,
                     _ => {}
                 }
             }
-            assert!(cancelled, "{trigger}");
+            assert_eq!(
+                cancelled.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>(),
+                ["stream", "guarded", "queued"],
+                "{trigger}"
+            );
+            assert!(cancelled.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            assert!(
+                session
+                    .sent_results
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|(_, results)| results)
+                    .all(|r| r.command_id != "queued" && (r.command_id != "guarded" || trigger == "safety"))
+            );
             if matches!(trigger, "transport" | "close") {
                 assert_eq!(explicit_close, trigger == "close");
             }
@@ -8404,7 +8436,16 @@ pub(crate) mod tests {
             events.try_send(commands(1, vec![ready_update("work", CommandBody::empty(CommandKind::Inspect))])).unwrap();
             let driver = async {
                 runner.started.notified().await;
-                events.try_send(commands(2, vec![ready_update("end", CommandBody::empty(terminal))])).unwrap();
+                events
+                    .try_send(commands(
+                        2,
+                        vec![
+                            ready_update("before", CommandBody::empty(CommandKind::Click)),
+                            ready_update("end", CommandBody::empty(terminal)),
+                            ready_update("after", CommandBody::empty(CommandKind::Press)),
+                        ],
+                    ))
+                    .unwrap();
                 stdin.try_send(StdinLine::now("/quit")).unwrap();
                 events.try_send(ServerEvent::Error { code: Some("first".into()), message: None }).unwrap();
                 events.try_send(ServerEvent::Error { code: Some("second".into()), message: None }).unwrap();
@@ -8412,7 +8453,18 @@ pub(crate) mod tests {
                 runner.finish.notify_one();
             };
             let overlay = OverlayState::new();
-            let run = run_event_loop(&mut session, &runner, &overlay, &mut frames, &mut lines, std::future::pending());
+            let (config, mut observed) = observed_config();
+            let run = run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                &mut frames,
+                &mut lines,
+                config,
+                std::future::pending(),
+            );
             let err = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(run, driver) })
                 .await
                 .unwrap()
@@ -8420,6 +8472,16 @@ pub(crate) mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("first"), "{err}");
             assert_eq!(*runner.inner.executed_ids.lock().unwrap(), ["work", "end"]);
+            let results: Vec<_> = std::iter::from_fn(|| observed.try_recv().ok())
+                .filter_map(|event| match event {
+                    SessionEvent::CommandResult { command_id, ok, .. } => Some((command_id, ok)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                results,
+                [("work".into(), true), ("end".into(), true), ("before".into(), false), ("after".into(), false)]
+            );
             let sent = session.sent_results.lock().unwrap();
             assert_eq!(sent.len(), 2);
             for (i, id) in ["work", "end"].iter().enumerate() {
