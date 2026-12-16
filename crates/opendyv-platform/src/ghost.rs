@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 #[doc(hidden)]
 pub mod bridge;
 #[cfg(target_os = "linux")]
+mod confine;
+#[cfg(target_os = "linux")]
 mod launch;
 #[cfg(target_os = "linux")]
 mod supervisor;
@@ -70,6 +72,18 @@ impl GhostTarget {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use supervisor::WriterPause;
+
+#[cfg(not(target_os = "linux"))]
+pub struct WriterPause;
+
+/// Live input for a ghost desktop. Dropping it releases held keys and buttons.
+pub struct GhostInput {
+    #[cfg(target_os = "linux")]
+    _bridge: bridge::EisBridge,
+}
+
 pub struct GhostDesktop {
     target: GhostTarget,
     #[cfg(target_os = "linux")]
@@ -97,6 +111,15 @@ impl GhostDesktop {
     pub fn start(_: u32, _: u32, _: bool) -> Result<Self, PlatformError> {
         Err(unsupported())
     }
+    pub fn start_confined(_: u32, _: u32, _: &Path) -> Result<Self, PlatformError> {
+        Err(unsupported())
+    }
+    pub fn open_input(&self) -> Result<GhostInput, PlatformError> {
+        Err(unsupported())
+    }
+    pub fn pause_writers(&self) -> Result<WriterPause, PlatformError> {
+        Err(unsupported())
+    }
     pub fn launch(&mut self, _: &[String]) -> Result<(), PlatformError> {
         Err(unsupported())
     }
@@ -108,26 +131,48 @@ impl GhostDesktop {
 #[cfg(target_os = "linux")]
 impl GhostDesktop {
     pub fn start(width: u32, height: u32, dry_run: bool) -> Result<Self, PlatformError> {
-        Self::start_inner(width, height, dry_run).map_err(ghost_error)
+        Self::start_inner(width, height, dry_run, None).map_err(ghost_error)
     }
 
-    fn start_inner(width: u32, height: u32, dry_run: bool) -> anyhow::Result<Self> {
+    /// Starts a ghost whose processes can write only below `workspace` and the ghost's private directory.
+    /// Fails when the kernel cannot enforce that. Input stays closed until `open_input`.
+    pub fn start_confined(width: u32, height: u32, workspace: &Path) -> Result<Self, PlatformError> {
+        Self::start_inner(width, height, true, Some(workspace)).map_err(ghost_error)
+    }
+
+    fn start_inner(width: u32, height: u32, dry_run: bool, writable: Option<&Path>) -> anyhow::Result<Self> {
         let probe = crate::probe_ghost_readiness();
         anyhow::ensure!(probe.check.status == crate::ReadinessStatus::Ready, "{}", probe.check.summary);
-        let (supervisor, target) = supervisor::Supervisor::start(width, height)?;
-        let bridge = if dry_run {
-            None
-        } else {
-            let worker = bridge::InputWorker::connect(
-                &mut bridge::Timeout,
-                target.wayland.clone(),
-                target.wayland.parent().unwrap().into(),
-                (width, height),
-                std::time::Duration::from_secs(5),
-            )?;
-            Some(worker.start_bridge(target.eis.clone())?)
-        };
-        Ok(Self { target, bridge, supervisor })
+        let (supervisor, target) = supervisor::Supervisor::start(width, height, writable)?;
+        let mut this = Self { target, bridge: None, supervisor };
+        if !dry_run {
+            this.bridge = Some(this.bridge()?);
+        }
+        Ok(this)
+    }
+
+    fn bridge(&self) -> anyhow::Result<bridge::EisBridge> {
+        let worker = bridge::InputWorker::connect(
+            &mut bridge::Timeout,
+            self.target.wayland.clone(),
+            self.runtime_dir().into(),
+            (self.target.display.width, self.target.display.height),
+            std::time::Duration::from_secs(5),
+        )?;
+        worker.start_bridge(self.target.eis.clone())
+    }
+
+    /// Opens the EIS bridge at `target().eis_socket()`. Only one input can be open at a time.
+    pub fn open_input(&self) -> Result<GhostInput, PlatformError> {
+        if self.bridge.is_some() {
+            return Err(PlatformError::Ghost("ghost input is already open".into()));
+        }
+        self.bridge().map(|bridge| GhostInput { _bridge: bridge }).map_err(ghost_error)
+    }
+
+    /// Stops every process in the ghost and returns once all of them have stopped.
+    pub fn pause_writers(&self) -> Result<WriterPause, PlatformError> {
+        self.supervisor.pause().map_err(ghost_error)
     }
 
     pub fn launch(&mut self, argv: &[String]) -> Result<(), PlatformError> {
@@ -151,7 +196,7 @@ mod tests {
     use super::*;
     use crate::{DesktopCommandExecutor, InputBackendKind, OverlayState};
     use opendyv_protocol::{CommandBody, CommandKind};
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[tokio::test]
     async fn dry_run_leaves_the_listener_empty_and_missing_eis_fails_closed() {
@@ -192,6 +237,85 @@ mod tests {
         let result = live.execute("move", &command).await;
         assert!(!result.ok);
         assert!(result.error.unwrap().contains("ghost EIS connection failed"));
+    }
+
+    fn wait_until(mut check: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !check() {
+            assert!(std::time::Instant::now() < deadline, "ghost test timed out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn confined_ghost_writes_only_its_workspace_and_pauses_every_writer() {
+        if crate::probe_ghost_readiness().check.status != crate::ReadinessStatus::Ready
+            || crate::ydotool::find_executable_on_path("setsid").is_none()
+        {
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let (workspace, outside) = (base.path().join("workspace"), base.path().join("outside"));
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        confine::ABI_OVERRIDE.with(|abi| abi.set(Some(2)));
+        let refused = GhostDesktop::start_confined(480, 320, &workspace).err().unwrap().to_string();
+        confine::ABI_OVERRIDE.with(|abi| abi.set(None));
+        assert!(refused.contains("confinement is unavailable"), "{refused}");
+        let mut ghost = GhostDesktop::start_confined(480, 320, &workspace).unwrap();
+        let runtime = ghost.runtime_dir().to_owned();
+        assert!(!ghost.target().eis_socket().exists());
+        let home = std::env::var("HOME").unwrap();
+        let app = base.path().join("firefox");
+        std::fs::write(
+            &app,
+            r#"#!/bin/sh
+echo branch > "$4/inside"
+echo leak > "$5/outside"
+echo leak > "$EXPECTED_HOME/opendyv-ghost-leak"
+echo private > "$HOME/private" && printf '%s\n%s\n%s' "$HOME" "$TMPDIR" "$PWD" > "$4/env"
+setsid -f sh -c 'n=0; while :; do n=$((n+1)); echo $n > "$0/counter"; sleep 0.01; done' "$4"
+exec sleep 60
+"#
+            .replace("$EXPECTED_HOME", &home),
+        )
+        .unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let args = [&app, &workspace, &outside].map(|path| path.display().to_string());
+        ghost.launch(&args).unwrap();
+        wait_until(|| {
+            std::fs::read_to_string(workspace.join("counter")).is_ok_and(|n| n.trim().parse::<u32>().is_ok())
+        });
+        wait_until(|| workspace.join("env").exists());
+        assert_eq!(std::fs::read_to_string(workspace.join("inside")).unwrap(), "branch\n");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(!std::path::Path::new(&home).join("opendyv-ghost-leak").exists());
+        let env = std::fs::read_to_string(workspace.join("env")).unwrap();
+        let workspace_real = workspace.canonicalize().unwrap();
+        let expected = [runtime.join("home"), runtime.join("tmp"), workspace_real];
+        assert_eq!(env.lines().map(std::path::PathBuf::from).collect::<Vec<_>>(), expected);
+        assert_eq!(std::fs::read_to_string(runtime.join("home/private")).unwrap(), "private\n");
+        let count = || std::fs::read_to_string(workspace.join("counter")).unwrap();
+        for _ in 0..2 {
+            let pause = ghost.pause_writers().unwrap();
+            let frozen = count();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            assert_eq!(count(), frozen);
+            drop(pause);
+            wait_until(|| count() != frozen);
+        }
+        let input = ghost.open_input().unwrap();
+        assert!(ghost.target().eis_socket().exists());
+        assert!(ghost.open_input().is_err());
+        drop(input);
+        assert!(!ghost.target().eis_socket().exists());
+        drop(ghost.open_input().unwrap());
+        let _paused = ghost.pause_writers().unwrap();
+        ghost.stop().unwrap();
+        assert!(!runtime.exists());
+        let last = count();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(count(), last);
     }
 
     #[tokio::test]

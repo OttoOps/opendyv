@@ -22,36 +22,42 @@ struct Identity {
     scope: Option<String>,
 }
 
-fn process(pid: u32) -> io::Result<(u32, u64, bool)> {
+fn stat(pid: u32) -> io::Result<(u8, u32, u64)> {
     let stat = fs::read(format!("/proc/{pid}/stat"))?;
     // The comm field can contain spaces, closing parentheses and non-UTF8 bytes.
     let tail = stat.rsplit(|byte| *byte == b')').next().unwrap_or_default();
     let mut fields = str::from_utf8(tail).map_err(io::Error::other)?.split_ascii_whitespace();
-    let zombie = fields.next() == Some("Z");
+    let state = fields.next().and_then(|field| field.bytes().next()).unwrap_or_default();
     let parent = fields.next().unwrap_or_default().parse().map_err(io::Error::other)?;
     let start = fields.nth(17).unwrap_or_default().parse().map_err(io::Error::other)?;
-    Ok((parent, start, zombie))
+    Ok((state, parent, start))
 }
 
-fn signal(pid: u32, matches: impl FnOnce(u32, u64) -> bool, sig: i32) -> Result<bool> {
-    // Pin the process before checking its ancestry or start time to exclude PID reuse.
+fn process(pid: u32) -> io::Result<(u32, u64, bool)> {
+    let (state, parent, start) = stat(pid)?;
+    Ok((parent, start, state == b'Z'))
+}
+
+/// Pins a live process whose parent and start time pass `matches`, so later signals cannot reach a reused PID.
+fn pin(pid: u32, matches: impl FnOnce(u32, u64) -> bool) -> Result<Option<(OwnedFd, u8, u64)>> {
     let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
     if raw < 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(false);
+            return Ok(None);
         }
         return Err(err.into());
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let (parent, start, zombie) = match process(pid) {
+    let (state, parent, start) = match stat(pid) {
         Ok(value) => value,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    if zombie || !matches(parent, start) {
-        return Ok(false);
-    }
+    Ok((state != b'Z' && state != b'X' && matches(parent, start)).then_some((fd, state, start)))
+}
+
+fn send(fd: &OwnedFd, sig: i32) -> Result<()> {
     if unsafe {
         libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), 0)
     } < 0
@@ -61,7 +67,80 @@ fn signal(pid: u32, matches: impl FnOnce(u32, u64) -> bool, sig: i32) -> Result<
             return Err(err.into());
         }
     }
+    Ok(())
+}
+
+fn signal(pid: u32, matches: impl FnOnce(u32, u64) -> bool, sig: i32) -> Result<bool> {
+    let Some((fd, _, _)) = pin(pid, matches)? else {
+        return Ok(false);
+    };
+    send(&fd, sig)?;
     Ok(true)
+}
+
+fn children(pid: u32) -> Result<Vec<u32>> {
+    let tasks = match fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(tasks) => tasks,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut result = Vec::new();
+    for task in tasks {
+        match fs::read_to_string(task?.path().join("children")) {
+            Ok(list) => {
+                for child in list.split_whitespace() {
+                    result.push(child.parse()?);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(result)
+}
+
+pub struct WriterPause(Vec<OwnedFd>);
+
+impl Drop for WriterPause {
+    fn drop(&mut self) {
+        for fd in &self.0 {
+            if let Err(err) = send(fd, libc::SIGCONT) {
+                tracing::warn!("cannot resume ghost process: {err}");
+            }
+        }
+    }
+}
+
+impl WriterPause {
+    fn stop_descendants(root: u32) -> Result<Self> {
+        let mut pause = Self(Vec::new());
+        let mut stopped = std::collections::HashSet::new();
+        let until = Instant::now() + TIMEOUT;
+        loop {
+            let mut settled = true;
+            let mut parents = vec![root];
+            while let Some(parent) = parents.pop() {
+                for child in children(parent)? {
+                    let Some((fd, state, start)) = pin(child, |actual, _| actual == parent)? else {
+                        continue;
+                    };
+                    parents.push(child);
+                    if !matches!(state, b'T' | b't') {
+                        settled = false;
+                    }
+                    if !matches!(state, b'T' | b't') && stopped.insert((child, start)) {
+                        send(&fd, libc::SIGSTOP)?;
+                        pause.0.push(fd);
+                    }
+                }
+            }
+            if settled {
+                return Ok(pause);
+            }
+            ensure!(Instant::now() < until, "ghost applications did not pause");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 fn systemctl(args: &[&str]) -> bool {
@@ -219,6 +298,7 @@ fn scrub(command: &mut Command) {
 pub(super) struct Supervisor {
     dir: PathBuf,
     _lock: File,
+    confine: Option<(super::confine::Ruleset, PathBuf)>,
     child: Option<Child>,
     identity: Option<Identity>,
     channel: Option<BufReader<UnixStream>>,
@@ -226,23 +306,34 @@ pub(super) struct Supervisor {
 }
 
 impl Supervisor {
-    pub fn start(width: u32, height: u32) -> Result<(Self, GhostTarget)> {
+    pub fn start(width: u32, height: u32, writable: Option<&Path>) -> Result<(Self, GhostTarget)> {
         ensure!(
             (16..=8192).contains(&width) && (16..=8192).contains(&height) && width * height <= 16_777_216,
             "invalid ghost dimensions"
         );
         let root = runtime_root()?;
         let (dir, lock) = reserve(&root)?;
-        let mut this = Self { dir, _lock: lock, child: None, identity: None, channel: None, stopped: false };
+        let mut this =
+            Self { dir, _lock: lock, confine: None, child: None, identity: None, channel: None, stopped: false };
         let dir = &this.dir;
         ensure!(
             dir.to_str().is_some_and(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)))
                 && dir.as_os_str().len() < 72,
             "unsupported ghost runtime path"
         );
-        for sub in ["config", "data", "cache", "state"] {
+        for sub in ["config", "data", "cache", "state", "home", "tmp"] {
             fs::create_dir(dir.join(sub))?;
         }
+        if let Some(workspace) = writable {
+            let workspace = workspace.canonicalize().context("cannot resolve the ghost workspace")?;
+            ensure!(workspace.is_dir(), "ghost workspace is not a directory");
+            ensure!(
+                !dir.starts_with(&workspace) && !workspace.starts_with(dir),
+                "ghost workspace overlaps the ghost runtime directory"
+            );
+            this.confine = Some((super::confine::Ruleset::new(&[dir, &workspace])?, workspace));
+        }
+        let dir = &this.dir;
         fs::write(
             dir.join("sway.conf"),
             format!(
@@ -250,8 +341,10 @@ impl Supervisor {
             ),
         )?;
         fs::write(dir.join("supervisor.sh"), include_str!("supervisor.sh"))?;
-        let scope = (crate::probe_ghost_readiness().systemd_run && systemctl(&["show", "--property=Version"]))
-            .then(|| scope_name(dir));
+        let scope = (this.confine.is_none()
+            && crate::probe_ghost_readiness().systemd_run
+            && systemctl(&["show", "--property=Version"]))
+        .then(|| scope_name(dir));
         this.spawn(scope)?;
         let target = this.wait_for_display(width, height)?;
         Ok((this, target))
@@ -269,20 +362,23 @@ impl Supervisor {
         let (control, remote) = UnixStream::pair()?;
         control.set_read_timeout(Some(TIMEOUT))?;
         control.set_write_timeout(Some(TIMEOUT))?;
+        command.arg(self.dir.join("supervisor.sh")).arg(&self.dir);
+        if let Some((_, workspace)) = &self.confine {
+            command.arg("confined").current_dir(workspace);
+        }
         command
-            .arg(self.dir.join("supervisor.sh"))
-            .arg(&self.dir)
             .stdin(OwnedFd::from(remote.try_clone()?))
             .stdout(OwnedFd::from(remote))
             .stderr(Stdio::null())
             .process_group(0);
+        let confine = self.confine.as_ref().map(|(ruleset, _)| ruleset.fd());
         // Only the dedicated child adopts orphaned descendants. Never change the GUI's reaping policy.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                Ok(())
+                confine.map_or(Ok(()), super::confine::enforce)
             });
         }
         let child = command.spawn()?;
@@ -363,6 +459,12 @@ impl Supervisor {
         }
         response.trim().parse::<u32>().context("ghost session ended before launch")?;
         Ok(())
+    }
+
+    pub fn pause(&self) -> Result<WriterPause> {
+        ensure!(!self.stopped, "ghost desktop stopped");
+        let identity = self.identity.as_ref().context("ghost supervisor unavailable")?;
+        WriterPause::stop_descendants(identity.pid)
     }
 
     pub fn stop(&mut self) -> Result<()> {

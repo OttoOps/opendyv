@@ -32,7 +32,7 @@ pub use display::{
     DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, list_displays, list_displays_detailed, primary_display,
     same_session_display,
 };
-pub use ghost::{GhostDesktop, GhostFrame, GhostPreview, GhostTarget};
+pub use ghost::{GhostDesktop, GhostFrame, GhostInput, GhostPreview, GhostTarget, WriterPause};
 pub use input::{DesktopCommandExecutor, ExecutorConfig, InputBackendKind, detect_input_backend};
 pub use linux_probe::{
     GhostReadiness, LinuxAudioProbe, LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe,
