@@ -411,7 +411,7 @@ esac
             (release(&tar(&[("opendyv", GOOD), ("opendyv", GOOD)])), "duplicate"),
             (package(&format!("{GOOD}rm \"$0\" && ln -s /dev/null \"$0\"")), "staged executable changed"),
             (package(&format!("{GOOD}echo changed > \"$0\"")), "staged executable changed"),
-            (package("broken"), "cannot run extracted"),
+            (package("#!/nonexistent/interpreter\n"), "cannot run extracted"),
             (package("#!/bin/sh\necho opendyv 1.0.0"), "failed --version"),
             (package(&format!("{GOOD}echo private")), "failed --version"),
             (package(&format!("{GOOD}exit 1")), "failed --version"),
