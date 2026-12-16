@@ -26,6 +26,8 @@ use crate::input_verify::{self, InputSession, all_desktop_input_commands, assert
 use crate::supervisor::{Supervisor, ToolOutput, deadline, describe_status, process_group_empty};
 use crate::{Context, H264_CELL_TOLERANCE, HEIGHT, WIDTH};
 
+pub mod mcp;
+
 fn synthetic_token() -> Result<String> {
     let exp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 3600;
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
@@ -53,6 +55,10 @@ pub fn doctor(supervisor: &mut Supervisor, context: &Context, session: DisplaySe
     let output = cli(supervisor, context, &["doctor", "--json"], &synthetic_token()?)?;
     ensure!(output.success(), "doctor failed ({}): {}", describe_status(output.status), output.stderr);
     let report: Value = serde_json::from_slice(&output.stdout).context("invalid doctor JSON")?;
+    verify_doctor(context, session, &report)
+}
+
+fn verify_doctor(context: &Context, session: DisplayServer, report: &Value) -> Result<()> {
     let platform = &report["platform"];
     let (display, space, backend) = match session {
         DisplayServer::X11 => {
@@ -263,7 +269,7 @@ fn dry_run(supervisor: &mut Supervisor, context: &Context, env: &[(&str, &str)],
     }
     let mut ids: Vec<_> = updates.iter().map(|u| u.id.clone()).collect();
     let peer = MockPeer::with_open_script(vec![PeerAction::SessionCreated, PeerAction::commands(1, updates)]);
-    with_mock(wait, peer, |runtime, server, peer, token| {
+    with_mock(wait, peer, None, |runtime, server, peer, token| {
         let mut run_env = env.to_vec();
         run_env.push(("OPENDYV_ACCESS_TOKEN", token));
         let mut args = vec!["run", "--dry-run", "--no-audio", "--no-ice-servers"];
@@ -304,6 +310,7 @@ fn dry_run(supervisor: &mut Supervisor, context: &Context, env: &[(&str, &str)],
 fn with_mock<T>(
     wait: Duration,
     peer: MockPeer,
+    account: Option<&str>,
     run: impl FnOnce(&Runtime, &MockServer, &MockPeer, &str) -> Result<T>,
 ) -> Result<T> {
     let token = synthetic_token()?;
@@ -311,6 +318,7 @@ fn with_mock<T>(
     let server = runtime.block_on(MockServer::start(MockConfig {
         answerer: Arc::new(peer.clone()),
         expected_token: Some(token.clone()),
+        expected_account_id: account.map(str::to_owned),
         ..Default::default()
     }))?;
     let outcome = run(&runtime, &server, &peer, &token);
@@ -364,6 +372,10 @@ impl LiveSession<'_> {
 
     fn commands(&mut self, supervisor: &mut Supervisor, updates: Vec<CommandUpdate>) -> Result<()> {
         self.send_commands(updates)?;
+        self.wait_results(supervisor)
+    }
+
+    fn wait_results(&self, supervisor: &mut Supervisor) -> Result<()> {
         supervisor.wait_for(self.wait, "live command results", |_, _| {
             Ok(results_complete(&self.peer.observation(), 0, &self.ids)?.then_some(()))
         })
@@ -399,7 +411,7 @@ pub fn verify_live(
     let wait = context.timeout;
     for scenario in [Scenario::Live, Scenario::Stop, Scenario::Hangup, Scenario::SessionClosed, Scenario::Sigint] {
         let name = format!("opendyv-e2e-{scenario:?}");
-        with_mock(wait, MockPeer::new(), |runtime, server, peer, token| {
+        with_mock(wait, MockPeer::new(), None, |runtime, server, peer, token| {
             let pid = supervisor.start_with(
                 &name,
                 context.app_bin,

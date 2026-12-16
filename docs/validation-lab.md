@@ -3,7 +3,7 @@
 The lab runs the compiled `opendyv` client against a local mock Skydive
 backend and WebRTC peer. It starts a private X11 desktop with Xvfb and
 Openbox or a headless Wayland desktop with Sway, PipeWire, a ScreenCast
-portal and an in-lab EIS server. Both run the same five
+portal and an in-lab EIS server. Both run the same six
 [end-to-end scenarios](#automated-end-to-end-scenarios) without a Skydive
 account. The [native Ubuntu checklist](#native-ubuntu-desktop-smoke-checklist)
 requires a separate pass on each desktop.
@@ -120,8 +120,8 @@ events.
 Both `lab/smoke` commands and their `lab/container` equivalents run these
 checks. The runner supplies a synthetic token and fails the test if the
 token appears in `doctor` or `probe` output or in the `run` logs. It points
-`probe` and `run` at the mock with `--backend-url` and passes
-`--no-ice-servers` to `run` so WebRTC uses only host candidates.
+`probe`, `run` and `mcp` at the mock with `--backend-url` and passes
+`--no-ice-servers` to `run` and `mcp` so WebRTC uses only host candidates.
 
 1. **`opendyv doctor --json`** must report Linux, one primary 1280x720
    display and ready capture, input and authentication. The runner checks
@@ -159,6 +159,14 @@ token appears in `doctor` or `probe` output or in the `run` logs. It points
    track, DataChannel and peer connection without a decode or connection
    failure. On Wayland the runner also checks for EIS disconnects and
    waits for the session's PipeWire video nodes to disappear.
+6. **`opendyv mcp`** runs a live `skydive_task` over stdio after
+   `opendyv_doctor` reports readiness. The lab client approves the mock's
+   `confirm` through `elicitation/create`, then checks the target log for
+   a pointer move, a left click and the A key. The peer must receive the
+   prompt and matching H.264 frames with audio off by default. The runner
+   checks progress, command counts and shutdown after `task.finish` and
+   EOF. It rejects screen images in MCP messages and checks every message
+   and the stderr log for the synthetic token and account ID.
 
 ## GUI, capture and input checks
 
@@ -351,7 +359,7 @@ handles Wayland input so a stalled compositor cannot block cleanup.
 ## Limits of the lab
 
 - The mock accepts synthetic credentials and offers without audio. The
-  five scenarios do not test a real account, microphone or speakers.
+  six scenarios do not test a real account, microphone or speakers.
   The default Skydive endpoint rejected offers without audio with HTTP 400
   during testing on 2026-12-15. Linux builds currently report `macos` in
   `session.computer.platform` because that endpoint rejected `linux`.
@@ -360,7 +368,7 @@ handles Wayland input so a stalled compositor cannot block cleanup.
   That skips interactive GNOME or KDE consent and compositor EIS setup.
   The `ydotool` stub tests the CLI and socket contract. It cannot verify
   kernel input delivery through a real `ydotoold` and `/dev/uinput`.
-- The five scenarios use one output at scale 1. Separate probes cover X11
+- The six scenarios use one output at scale 1. Separate probes cover X11
   capture at high DPI and Wayland display discovery with a second scaled
   output. They do not verify live control across mixed-DPI monitors.
 - The container exposes no ALSA devices even with WirePlumber's defaults,

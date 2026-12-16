@@ -542,7 +542,13 @@ fn verify_move_events(events: &[Event], ex: f64, ey: f64) -> Result<()> {
     Ok(())
 }
 
-fn expect_move(supervisor: &mut Supervisor, log: &mut LogTail, timeout: Duration, ex: f64, ey: f64) -> Result<()> {
+pub(crate) fn expect_move(
+    supervisor: &mut Supervisor,
+    log: &mut LogTail,
+    timeout: Duration,
+    ex: f64,
+    ey: f64,
+) -> Result<()> {
     let events = collect_until(supervisor, log, timeout, &format!("pointer at ({ex}, {ey})"), |evs| {
         evs.last().is_some_and(
             |ev| matches!(ev, Event::Enter { x, y } | Event::Motion { x, y } if is_near(*x, ex) && is_near(*y, ey)),
@@ -576,7 +582,7 @@ fn verify_click_events(events: &[Event], expected_button: Button, ex: f64, ey: f
     Ok(())
 }
 
-fn expect_click(
+pub(crate) fn expect_click(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
     timeout: Duration,
@@ -752,7 +758,7 @@ fn verify_key_tap_events(
     Ok(())
 }
 
-fn expect_key_tap(
+pub(crate) fn expect_key_tap(
     supervisor: &mut Supervisor,
     log: &mut LogTail,
     timeout: Duration,

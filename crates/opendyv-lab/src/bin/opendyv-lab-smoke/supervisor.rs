@@ -274,15 +274,34 @@ impl Supervisor {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let command = self.command(program.as_ref(), args, extra_env, handed_fd);
+        self.start_daemon(name, command, None)
+    }
+
+    pub fn start_piped(
+        &mut self,
+        name: &str,
+        program: impl AsRef<OsStr>,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<(i32, io::PipeWriter, io::PipeReader)> {
+        let (stdin, input) = io::pipe()?;
+        let (output, stdout) = io::pipe()?;
+        let mut command = self.command(program.as_ref(), args, extra_env, None);
+        command.stdin(stdin);
+        let pid = self.start_daemon(name, command, Some(stdout.into()))?;
+        Ok((pid, input, output))
+    }
+
+    fn start_daemon(&mut self, name: &str, mut command: Command, stdout: Option<Stdio>) -> Result<i32> {
         check_interrupt()?;
         let log = self.dir.join("logs").join(format!("{name}.log"));
         let file = File::create(&log).with_context(|| format!("cannot create {}", log.display()))?;
-        let child = self
-            .command(program.as_ref(), args, extra_env, handed_fd)
-            .stdout(file.try_clone()?)
-            .stderr(file)
-            .spawn()
-            .with_context(|| format!("cannot start {name}"))?;
+        let stdout = match stdout {
+            Some(pipe) => pipe,
+            None => file.try_clone()?.into(),
+        };
+        let child = command.stdout(stdout).stderr(file).spawn().with_context(|| format!("cannot start {name}"))?;
         let pid = child.id() as i32;
         drop(child);
         self.active = true;

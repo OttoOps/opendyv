@@ -163,7 +163,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         eis_bridge.drain_input(sup, context.timeout)?;
         wl_barrier(sup, marker_id)
     };
-    crate::e2e::verify_live(supervisor, context, &mut log, &mut live_barrier, |sup, until| {
+    let mut after_exit = |sup: &mut Supervisor, until: Instant| {
         let remaining = || until.saturating_duration_since(Instant::now());
         let (_, traces) = eis_bridge.sync_snapshot(sup, remaining())?;
         sup.wait_for(remaining(), "live PipeWire video nodes to disappear", |sup, end| {
@@ -171,7 +171,9 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         })?;
         live_sessions += 1;
         verify_eis_lifecycle_traces(&traces, live_sessions)
-    })?;
+    };
+    crate::e2e::verify_live(supervisor, context, &mut log, &mut live_barrier, &mut after_exit)?;
+    crate::e2e::mcp::verify(supervisor, context, DisplayServer::Wayland, &mut log, &mut live_barrier, after_exit)?;
 
     // Full Wayland EIS command suite and teardown/cancellation release verified against opendyv-lab.
     input_verify::verify_full_input_suite(

@@ -104,6 +104,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     crate::e2e::doctor(supervisor, context, DisplayServer::X11)?;
     crate::e2e::verify(supervisor, context, &mut log, &mut x11_barrier)?;
     crate::e2e::verify_live(supervisor, context, &mut log, &mut x11_barrier, |_, _| Ok(()))?;
+    crate::e2e::mcp::verify(supervisor, context, DisplayServer::X11, &mut log, &mut x11_barrier, |_, _| Ok(()))?;
     input_verify::verify_full_input_suite(
         supervisor,
         &mut log,
