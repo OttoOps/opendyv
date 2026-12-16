@@ -48,7 +48,12 @@ pub use privacy::{
     PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope,
     SensitiveAppPreset, Shield, WindowIdentity,
 };
-pub use window_tracking::{WindowTrackingCapability, probe_window_tracking};
+pub use window_tracking::{
+    FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason, ResolveContext,
+    ShownWorkspace, SnapshotError, WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshot,
+    WindowSnapshotPublisher, WindowSourceUnavailable, WindowTracker, WindowTrackingCapability, WindowType,
+    is_auth_prompt_window, is_notification_window, is_own_process, probe_window_tracking,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
