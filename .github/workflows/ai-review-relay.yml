@@ -9,7 +9,9 @@ permissions: {}
 
 jobs:
   gate:
-    if: github.event.workflow_run.head_repository.full_name != github.repository
+    if: >-
+      contains(fromJSON('["pull_request","pull_request_review"]'), github.event.workflow_run.event) &&
+      github.event.workflow_run.conclusion != 'success'
     uses: ./.github/workflows/ai-review-gate.yml
     permissions:
       checks: read
