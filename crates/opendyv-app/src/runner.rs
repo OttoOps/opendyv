@@ -23,7 +23,7 @@ use opendyv_auth::{
 use opendyv_platform::{
     AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot, DesktopCommandExecutor,
     DisplayDiscovery, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, GhostDesktop, GhostPreview,
-    GhostTarget, H264ScreenCapturer, InputBackendKind, OverlayState, PlatformError, detect_display_server,
+    GhostTarget, H264ScreenCapturer, InputBackendKind, OverlayState, PictureSize, PlatformError, detect_display_server,
     detect_input_backend, list_displays_detailed,
 };
 use opendyv_protocol::{
@@ -527,7 +527,7 @@ impl SessionTransport for SkydiveSession {
     }
 }
 
-trait CommandRunner {
+trait CommandRunner: Sync {
     fn execute_cancellable(
         &self,
         command_id: &str,
@@ -539,6 +539,7 @@ trait CommandRunner {
     fn shutdown(&self) -> impl Future<Output = Result<(), PlatformError>> {
         self.release_all()
     }
+    fn set_picture_size(&self, _picture: PictureSize) {}
 }
 
 impl CommandRunner for DesktopCommandExecutor {
@@ -561,6 +562,10 @@ impl CommandRunner for DesktopCommandExecutor {
 
     async fn shutdown(&self) -> Result<(), PlatformError> {
         DesktopCommandExecutor::shutdown(self).await
+    }
+
+    fn set_picture_size(&self, picture: PictureSize) {
+        DesktopCommandExecutor::set_picture_size(self, picture);
     }
 }
 
@@ -3430,15 +3435,17 @@ struct SessionVideo<'a> {
     pending_write: Option<Pin<Box<dyn Future<Output = Result<()>> + Send>>>,
     open: bool,
     prefer_audio: bool,
+    shown: &'a (dyn Fn(PictureSize) + Sync),
 }
 
 impl<'a> SessionVideo<'a> {
-    fn new(frames: &'a mut mpsc::Receiver<EncodedVideoFrame>) -> Self {
-        Self { frames, pending_write: None, open: true, prefer_audio: false }
+    fn new(frames: &'a mut mpsc::Receiver<EncodedVideoFrame>, shown: &'a (dyn Fn(PictureSize) + Sync)) -> Self {
+        Self { frames, pending_write: None, open: true, prefer_audio: false, shown }
     }
 
     fn start_write(&mut self, session: &impl SessionTransport, frame: EncodedVideoFrame) {
         debug_assert!(self.pending_write.is_none());
+        (self.shown)(PictureSize { width: frame.width, height: frame.height });
         self.pending_write = Some(Box::pin(session.push_video_frame(frame)));
     }
 
@@ -3883,7 +3890,8 @@ where
     let mut stdin_open = true;
     let mut batch_seq_tracker = BatchSeqTracker::default();
     let mut stream_tracker = CommandStreamTracker::default();
-    let mut video = SessionVideo::new(frame_rx);
+    let shown = |picture| executor.set_picture_size(picture);
+    let mut video = SessionVideo::new(frame_rx, &shown);
     let mut busy = BusySession {
         session,
         config: &config,
@@ -4984,6 +4992,8 @@ pub(crate) mod tests {
         release_calls: AtomicUsize,
         cancel_owned_calls: AtomicUsize,
         cancel_signals_observed: AtomicUsize,
+        picture: Mutex<Option<PictureSize>>,
+        executed_pictures: Mutex<Vec<Option<PictureSize>>>,
     }
 
     impl CommandRunner for FakeRunner {
@@ -4995,6 +5005,7 @@ pub(crate) mod tests {
         ) -> CommandExecutionResult {
             self.executed.lock().unwrap().push(cmd.kind.clone());
             self.executed_ids.lock().unwrap().push(command_id.to_string());
+            self.executed_pictures.lock().unwrap().push(*self.picture.lock().unwrap());
             if cmd.kind == CommandKind::Sleep {
                 let sleep = tokio::time::sleep(Duration::from_millis(cmd.ms.unwrap_or(50)));
                 if let Some(cancel) = cancellation {
@@ -5035,6 +5046,10 @@ pub(crate) mod tests {
                 return Err(PlatformError::Input("simulated release failure".into()));
             }
             Ok(())
+        }
+
+        fn set_picture_size(&self, picture: PictureSize) {
+            *self.picture.lock().unwrap() = Some(picture);
         }
     }
 
@@ -7269,6 +7284,56 @@ pub(crate) mod tests {
                 assert!(!runner.executed.lock().unwrap().contains(&CommandKind::Click));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn pointer_commands_run_against_the_last_picture_sent() {
+        let (events, rx) = mpsc::channel(1);
+        let (mut session, _closed) = FakeSession::new(rx);
+        let mut results = session.results_watcher();
+        let mut sent = session.sent_video.subscribe();
+        let (frames, mut frame_rx) = mpsc::channel(1);
+        let (_stdin, mut lines) = mpsc::channel(1);
+        let runner = FakeRunner::default();
+        let controls = async {
+            events
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![ready_update("before", parse_dsl_line("move 165,77").unwrap())],
+                })
+                .await
+                .unwrap();
+            results.changed().await.unwrap();
+            frames.send(EncodedVideoFrame { width: 1280, height: 720, ..numbered_frame(1) }).await.unwrap();
+            sent.wait_for(|ids| ids.len() == 1).await.unwrap();
+            events
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(2),
+                    updates: vec![ready_update("after", parse_dsl_line("move 165,77").unwrap())],
+                })
+                .await
+                .unwrap();
+            results.changed().await.unwrap();
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &OverlayState::new(),
+                None,
+                None,
+                &mut frame_rx,
+                &mut lines,
+                EventLoopConfig::default(),
+                controls,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(*runner.executed_ids.lock().unwrap(), ["before", "after"]);
+        assert_eq!(*runner.executed_pictures.lock().unwrap(), [None, Some(PictureSize { width: 1280, height: 720 })]);
     }
 
     #[tokio::test]
@@ -9730,7 +9795,7 @@ pub(crate) mod tests {
             let mut batch_seq_tracker = BatchSeqTracker::default();
             let mut stream_tracker = CommandStreamTracker::default();
             let mut pending_events = PendingEvents::new();
-            let mut video = SessionVideo::new(&mut frame_rx);
+            let mut video = SessionVideo::new(&mut frame_rx, &|_| {});
             let mut stdin_open = false;
             let shutdown = std::future::pending::<()>();
             tokio::pin!(shutdown);

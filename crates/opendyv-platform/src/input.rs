@@ -13,7 +13,7 @@ use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, Command
 
 #[cfg(target_os = "linux")]
 use crate::display::DisplayWarnings;
-use crate::display::{DisplayCoordinateSpace, DisplayInfo};
+use crate::display::{DisplayCoordinateSpace, DisplayInfo, PictureSize};
 use crate::overlay::{OverlayError, OverlayOutcome, OverlayState, point_summary};
 use crate::{DisplayServer, PlatformError, detect_display_server};
 
@@ -941,6 +941,7 @@ pub struct DesktopCommandExecutor {
     #[cfg(target_os = "linux")]
     perfuncted: Option<crate::perfuncted::Perfuncted>,
     overlay: Arc<OverlayState>,
+    picture: Mutex<Option<PictureSize>>,
 }
 
 impl DesktopCommandExecutor {
@@ -1056,11 +1057,18 @@ impl DesktopCommandExecutor {
             #[cfg(target_os = "linux")]
             perfuncted,
             overlay,
+            picture: Mutex::new(None),
         })
     }
 
     pub fn backend(&self) -> InputBackendKind {
         self.backend
+    }
+
+    /// Makes pointer commands address pixels of the `picture` the session last sent, instead of
+    /// native display units.
+    pub fn set_picture_size(&self, picture: PictureSize) {
+        *self.picture.lock().unwrap_or_else(|e| e.into_inner()) = Some(picture);
     }
 
     pub async fn cancel_owned_input(&self) {
@@ -1296,6 +1304,10 @@ impl DesktopCommandExecutor {
                     .into(),
             ));
         }
+
+        let picture = *self.picture.lock().unwrap_or_else(|e| e.into_inner());
+        let mapped = picture.and_then(|picture| picture_command(cmd, &self.config.display, picture));
+        let cmd = mapped.as_ref().unwrap_or(cmd);
 
         #[cfg(target_os = "linux")]
         if let Some(perfuncted) = &self.perfuncted {
@@ -1782,6 +1794,25 @@ fn check_x11_i16_coord(x: i32, y: i32, x11_i16_bounds: bool) -> Result<(i32, i32
         return Err(PlatformError::Input(format!("coordinate ({x}, {y}) out of X11 i16 range")));
     }
     Ok((x, y))
+}
+
+fn picture_command(cmd: &CommandBody, display: &DisplayInfo, picture: PictureSize) -> Option<CommandBody> {
+    if !matches!(cmd.kind, CommandKind::Move | CommandKind::Click | CommandKind::Drag) {
+        return None;
+    }
+    let mut mapped = cmd.clone();
+    if let (Some(x), Some(y)) = (cmd.x, cmd.y) {
+        let (x, y) = if cmd.relative == Some(true) {
+            display.picture_offset(x, y, picture)
+        } else {
+            display.picture_point(x, y, picture)
+        };
+        (mapped.x, mapped.y) = (Some(x), Some(y));
+    }
+    for point in [&mut mapped.from, &mut mapped.to].into_iter().flatten() {
+        (point.x, point.y) = display.picture_point(point.x, point.y, picture);
+    }
+    Some(mapped)
 }
 
 fn resolve_point_checked(
@@ -2274,6 +2305,86 @@ mod tests {
             assert!(!reconnect().unwrap().has_portal_layout());
             assert_eq!(count(), 3);
         });
+    }
+
+    const PICTURE: PictureSize = PictureSize { width: 1280, height: 720 };
+
+    fn uhd_layout() -> Arc<Mutex<DisplayDiscovery>> {
+        Arc::new(Mutex::new(DisplayDiscovery::with_authority(
+            vec![DisplayInfo { x: 0, y: 0, width: 3840, height: 2160, ..test_display() }],
+            DisplayCoordinateSpace::Physical,
+            true,
+        )))
+    }
+
+    fn moves(state: &Mutex<MockDriverState>) -> Vec<(i32, i32, Coordinate)> {
+        let events = state.lock().unwrap().events.clone();
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                DriverEvent::Move { x, y, coord } => Some((x, y, coord)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn logical_pointer_lands_under_the_picture_pixel() {
+        let gnome = Arc::new(Mutex::new(crate::display::gnome_fractional_discovery()));
+        let (portal, state) = live_executor(&gnome, CoordMode::WaylandLogical);
+        portal.set_picture_size(PICTURE);
+        for line in ["move 165,77", "move 390,172"] {
+            assert!(portal.execute(line, &parse_dsl_line(line).unwrap()).await.ok);
+        }
+        assert_eq!(moves(&state), [(396, 185, Coordinate::Abs), (936, 413, Coordinate::Abs)]);
+
+        let display = DisplayInfo { x: 0, y: 0, scale_factor: 2.0, ..test_display() };
+        let mut integer = DisplayDiscovery::with_authority(vec![display], DisplayCoordinateSpace::Logical, false);
+        integer.wayland_hidpi_geometry_authoritative = true;
+        let (ydotool, state) = live_executor(&Arc::new(Mutex::new(integer)), CoordMode::WaylandYdotoolPhysical);
+        ydotool.set_picture_size(PICTURE);
+        assert!(ydotool.execute("move", &parse_dsl_line("move 165,77").unwrap()).await.ok);
+        assert_eq!(moves(&state), [(495, 231, Coordinate::Abs)]);
+    }
+
+    #[tokio::test]
+    async fn physical_pointer_lands_under_the_picture_pixel() {
+        let (exec, state) = live_executor(&uhd_layout(), CoordMode::X11I16);
+        let motion = parse_dsl_line("move 165,77").unwrap();
+        assert!(exec.execute("native", &motion).await.ok);
+        exec.set_picture_size(PICTURE);
+        assert!(exec.execute("picture", &motion).await.ok);
+        assert_eq!(moves(&state), [(165, 77, Coordinate::Abs), (495, 231, Coordinate::Abs)]);
+    }
+
+    #[tokio::test]
+    async fn picture_pixels_scale_offsets_and_drags_but_not_normalized_points() {
+        let (exec, state) = live_executor(&uhd_layout(), CoordMode::X11I16);
+        exec.set_picture_size(PICTURE);
+        let mut offset = CommandBody::empty(CommandKind::Move);
+        (offset.x, offset.y, offset.relative) = (Some(10.0), Some(-20.0), Some(true));
+        let mut drag = CommandBody::empty(CommandKind::Drag);
+        drag.from = Some(CommandPoint { x: 0.0, y: 360.0 });
+        drag.to = Some(CommandPoint { x: 2000.0, y: -5.0 });
+        for (id, cmd) in [
+            ("center", parse_dsl_line("move 0.5,0.5").unwrap()),
+            ("offset", offset),
+            ("click", parse_dsl_line("click 640,360").unwrap()),
+            ("drag", drag),
+        ] {
+            assert!(exec.execute(id, &cmd).await.ok, "{id}");
+        }
+        assert_eq!(
+            moves(&state),
+            [
+                (1920, 1080, Coordinate::Abs),
+                (30, -60, Coordinate::Rel),
+                (1920, 1080, Coordinate::Abs),
+                (0, 1080, Coordinate::Abs),
+                (3839, 0, Coordinate::Abs),
+            ]
+        );
     }
 
     #[cfg(target_os = "linux")]
