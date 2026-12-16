@@ -391,11 +391,39 @@ stream on their own. The service cannot lift it.
   snapshot.
 - `PrivacyHealth` holds the runtime flags: the fail-closed reason,
   `protect_epoch`, and the epoch of the last keyframe the send path wrote.
-- `ProtectedSet::resolve(policy, snapshot, lens, display)` is a pure
-  function in `opendyv-platform`. It returns the protected rectangles in
-  desktop coordinates, each with a reason code, or `Unavailable` when the
-  policy needs a source it lacks. The masker and the input gate both call
-  it, so they cannot disagree about what is protected.
+- `ProtectedSet::resolve(policy, snapshot, context)` is a pure function
+  in `opendyv-platform`. The context carries the current time, the
+  snapshot age limit, the known-window set the unknown-window shield
+  checks, and the workspaces and displays the session excludes. It
+  returns the protected rectangles in desktop coordinates, each with a
+  reason code and a label, and the protection it decided for every window
+  in the snapshot, so the gate can check a focused window that has no
+  rectangle.
+  When the policy needs a source it lacks, it returns `Unavailable`
+  instead. The masker and the input gate both call it, so they cannot
+  disagree about what is protected. #183 adds region masks to its inputs
+  and #187 adds the lens.
+- A protected window's rectangles are its full bounds less the parts that
+  shown windows above it cover, counting only the windows the tracker
+  marks `is_opaque`. A translucent window, or one the tracker cannot vouch
+  for, covers nothing, so the mask spans the whole protected window
+  beneath it.
+- A window inherits protection from the windows it is transient for, and
+  a popup also from any window of its process, through every level of
+  that ownership. In allowlist mode the reverse holds as well: a transient
+  window or popup that reaches an allowed owner, and no protected one, is
+  shown, so the menus and dialogs of an allowed app stay usable. The
+  unknown-window shield treats such a window as covered by its owner's
+  allow rule.
+- A window on an excluded display is protected, and so is the display's
+  whole area. The tracker's display match decides which display a window
+  is on; a window without one counts as on every excluded display it
+  overlaps.
+- The resolver lists as pending every new window the unknown-window
+  shield masks, unless a deny rule or preset, an excluded workspace or
+  display, the self mask or the notification shield holds it or one of
+  its owners, since an approval could not show it. A new window held back
+  only by the allowlist, its own or its owners', is listed.
 - `FrameMask` is what the masker published for its last encoded frame: the
   policy revision, the protection epoch, the snapshot serial, the encoded
   rectangles and their desktop footprint.
@@ -756,7 +784,7 @@ as it was and returns the lock that refused it.
 | Boundary | Data contract | Failure semantics |
 | --- | --- | --- |
 | Policy (#182): store, CLI and GUI to `PrivacyPolicyHandle`, and the handle to every consumer | `PrivacyPolicyState` with `revision`, the effective `PrivacyPolicy` and its locks. `update(edit, origin)` returns the new revision or the lock that refused it. | A bad preferences file stops startup with an actionable error. A refused edit changes nothing, and readers never see a partial edit. |
-| Window tracker (#184): to the resolver, masker, gate, picker and lens | `WindowSnapshot { serial, taken_at, capability, windows, focused }`. Each `WindowInfo` has desktop bounds including frame extents, stacking order, identity, focus and visibility, popup, notification and auth-prompt flags, and `is_self`. | A query error or timeout publishes a failed state, and consumers that need it fail closed. Never an empty `Full` snapshot. `Unavailable` at startup stops a session that needs it, before signaling. |
+| Window tracker (#184): to the resolver, masker, gate, picker and lens | `WindowSnapshot { serial, taken_at, capability, windows, focused }`. Each `WindowInfo` has desktop bounds including frame extents, stacking order, identity, focus and visibility, popup, notification and auth-prompt flags, `is_self`, and `is_opaque`, which a tracker sets only when nothing beneath the window can show through it. | A query error or timeout publishes a failed state, and consumers that need it fail closed. Never an empty `Full` snapshot. `Unavailable` at startup stops a session that needs it, before signaling. |
 | Masker (#183): `H264ScreenCapturer` to the transport, gate and UI | Encoded input inside every protected rectangle depends on the policy alone. `FrameMask` after each frame. IDRs per the rule above. The enforced protection epoch on every `EncodedVideoFrame`, and the send path drops frames from an older epoch. | A source failure gives curtain IDRs and sets the fail-closed flag. A masker fault returns `PlatformError::Capture` and encodes nothing. |
 | Shields (#185): AT-SPI, the secret scanner and the lock monitor to the resolver, and AT-SPI to the gate | Timestamped rectangle sets with a kind, `is_focused_node_password()`, and the lock state. | With a shield on, an unreachable source stops startup, and mid-session gives fail-closed frames until it recovers or the user turns the shield off. After an unlock the curtain stays up until the user resumes locally. Matched text never leaves the scanner, including in errors and logs. |
 | Input gate (#186): executor to the runner and the wire | One decision per command before any driver call, with the codes above, and a re-check before each event where delivery is not atomic. Held input released on every refusal. Dry runs gated. | An error while deciding refuses the command. A failed release refuses every command except `release` until a release succeeds. |
