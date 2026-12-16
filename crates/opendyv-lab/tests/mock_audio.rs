@@ -53,7 +53,10 @@ async fn capture_levels_and_local_writes_match_decoded_silence_and_mono_tone() {
             .collect();
         for chunk in mono.chunks(295) {
             for frame in pipeline.push_interleaved_f32(chunk).unwrap() {
-                session.push_audio_frame(frame.opus, frame.duration).await.unwrap();
+                session
+                    .push_audio_frame_with_gap(frame.opus, frame.duration, frame.prev_dropped_packets)
+                    .await
+                    .unwrap();
             }
         }
         let input = pipeline.diagnostics();
@@ -62,6 +65,7 @@ async fn capture_levels_and_local_writes_match_decoded_silence_and_mono_tone() {
         assert_eq!((input.captured_frames, input.silent_frames, input.non_silent_frames), (total, 8, total - 8));
         assert_eq!((input.encoded_packets, input.encode_failures), (total, 0));
         assert_eq!(send.successful_writes, input.encoded_packets);
+        assert_eq!(send.canceled_writes, 0);
         assert_eq!((send.disabled_sends, send.unaccepted_sends, send.write_failures), (0, 0, 0));
         let seen = peer
             .wait_until(WAIT, |o| first_audio(o).is_some_and(|a| a.frames + a.error_count >= total as usize))
@@ -189,6 +193,9 @@ async fn no_audio_session_negotiates_without_audio_track() {
     session.close().await.unwrap();
     assert!(peer.observation().audio.is_empty());
     assert_eq!(session.audio_send_diagnostics(), send);
+    assert!(session.push_audio_frame(bytes::Bytes::from_static(&[0xf8]), MOCK_OPUS_FRAME_DURATION).await.is_err());
+    let closed = session.audio_send_diagnostics();
+    assert_eq!((closed.disabled_sends, closed.write_failures, closed.canceled_writes), (1, 1, 0));
     peer.shutdown().await;
     server.shutdown().await;
 }

@@ -121,6 +121,7 @@ pub struct AudioSendDiagnostics {
     pub negotiated: NegotiatedAudio,
     pub successful_writes: u64,
     pub write_failures: u64,
+    pub canceled_writes: u64,
     pub disabled_sends: u64,
     pub unaccepted_sends: u64,
 }
@@ -130,6 +131,7 @@ struct AudioSendCounters {
     negotiated: AtomicU8,
     successful_writes: AtomicU64,
     write_failures: AtomicU64,
+    canceled_writes: AtomicU64,
     disabled_sends: AtomicU64,
     unaccepted_sends: AtomicU64,
 }
@@ -137,6 +139,27 @@ struct AudioSendCounters {
 impl AudioSendCounters {
     fn direction(&self) -> NegotiatedAudio {
         NegotiatedAudio::from_bits(self.negotiated.load(Ordering::Acquire))
+    }
+}
+
+struct PendingAudioWrite {
+    counters: Arc<AudioSendCounters>,
+    finished: bool,
+}
+
+impl PendingAudioWrite {
+    async fn run(mut self, write: impl Future<Output = Result<(), TransceiverError>>) -> Result<(), TransceiverError> {
+        let outcome = write.await;
+        self.finished = true;
+        outcome
+    }
+}
+
+impl Drop for PendingAudioWrite {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.counters.canceled_writes.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1061,6 +1084,7 @@ impl TransceiverPeer {
             negotiated: self.negotiated_audio(),
             successful_writes: self.audio_send.successful_writes.load(Ordering::Relaxed),
             write_failures: self.audio_send.write_failures.load(Ordering::Relaxed),
+            canceled_writes: self.audio_send.canceled_writes.load(Ordering::Relaxed),
             disabled_sends: self.audio_send.disabled_sends.load(Ordering::Relaxed),
             unaccepted_sends: self.audio_send.unaccepted_sends.load(Ordering::Relaxed),
         }
@@ -1125,6 +1149,15 @@ impl TransceiverPeer {
         opus_packet: Bytes,
         duration: Duration,
     ) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<> {
+        self.write_opus_frame_with_gap(opus_packet, duration, 0)
+    }
+
+    pub(crate) fn write_opus_frame_with_gap(
+        &self,
+        opus_packet: Bytes,
+        duration: Duration,
+        prev_dropped_packets: u16,
+    ) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<> {
         let audio = self
             .audio
             .as_ref()
@@ -1132,16 +1165,17 @@ impl TransceiverPeer {
         let lifecycle = Arc::clone(&self.lifecycle);
         let disconnected = Arc::clone(&self.disconnected);
         let counters = Arc::clone(&self.audio_send);
-        async move {
-            let Some((track, ssrc, payload_type)) = audio else {
-                counters.disabled_sends.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            };
+        let pending = PendingAudioWrite { counters: Arc::clone(&counters), finished: false };
+        pending.run(async move {
             let closed = || lifecycle.borrow().is_terminated() || *disconnected.borrow();
             if closed() {
                 counters.write_failures.fetch_add(1, Ordering::Relaxed);
                 return Err(TransceiverError::AudioSendFailed("WebRTC transport closed"));
             }
+            let Some((track, ssrc, payload_type)) = audio else {
+                counters.disabled_sends.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            };
             if !counters.direction().send {
                 counters.unaccepted_sends.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
@@ -1150,9 +1184,18 @@ impl TransceiverPeer {
                 counters.write_failures.fetch_add(1, Ordering::Relaxed);
                 return Err(TransceiverError::AudioSendFailed("empty Opus packet"));
             }
+            if prev_dropped_packets > 0 && duration > Duration::from_millis(120) {
+                counters.write_failures.fetch_add(1, Ordering::Relaxed);
+                return Err(TransceiverError::AudioSendFailed("invalid Opus frame duration"));
+            }
             track
                 .sample_writer(ssrc, payload_type)
-                .write_sample(&Sample { data: opus_packet, duration, ..Sample::new(Instant::now()) })
+                .write_sample(&Sample {
+                    data: opus_packet,
+                    duration,
+                    prev_dropped_packets,
+                    ..Sample::new(Instant::now())
+                })
                 .await
                 .map_err(|_| {
                     counters.write_failures.fetch_add(1, Ordering::Relaxed);
@@ -1164,7 +1207,7 @@ impl TransceiverPeer {
                 })?;
             counters.successful_writes.fetch_add(1, Ordering::Relaxed);
             Ok(())
-        }
+        })
     }
 
     pub async fn close(&self) -> Result<(), TransceiverError> {
@@ -3281,15 +3324,23 @@ m=audio 9 UDP/TLS/RTP/SAVPF 109 101\r\na=rtpmap:109 opus/48000/2\r\na=rtpmap:101
             Bytes::from_static(&[0xF8, 0x04, 0x05, 0x06]),
             Bytes::from_static(&[0xF8, 0x07, 0x08, 0x09]),
         ];
-        for payload in &client_payloads {
-            client.write_opus_frame(payload.clone(), Duration::from_millis(20)).await.unwrap();
+        for (index, payload) in client_payloads.iter().enumerate() {
+            client
+                .write_opus_frame_with_gap(payload.clone(), Duration::from_millis(20), u16::from(index == 1))
+                .await
+                .unwrap();
         }
-        for expected in &client_payloads {
+        let mut previous_timestamp = None;
+        for (index, expected) in client_payloads.iter().enumerate() {
             let received = tokio::time::timeout(Duration::from_secs(5), remote_audio_rx.recv())
                 .await
                 .expect("timed out waiting for outbound Opus packet on remote peer")
                 .expect("remote inbound audio channel closed early");
             assert_eq!(&received.opus, expected);
+            if let Some(previous) = previous_timestamp {
+                assert_eq!(received.timestamp.wrapping_sub(previous), if index == 1 { 1920 } else { 960 });
+            }
+            previous_timestamp = Some(received.timestamp);
         }
 
         client.audio.as_ref().unwrap().track.unbind().await;
@@ -4114,6 +4165,21 @@ a=rtpmap:112 opus/48000/2\r\n";
     }
 
     #[tokio::test]
+    async fn dropping_a_polled_audio_write_counts_one_cancellation() {
+        let counters = Arc::new(AudioSendCounters::default());
+        let pending = PendingAudioWrite { counters: Arc::clone(&counters), finished: false };
+        let mut write = Box::pin(pending.run(std::future::pending()));
+        tokio::select! {
+            biased;
+            _ = &mut write => panic!("write should be pending"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(counters.canceled_writes.load(Ordering::Relaxed), 0);
+        drop(write);
+        assert_eq!(counters.canceled_writes.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn write_opus_frame_error_after_close_omits_audio_payload_bytes() {
         let peer =
             TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: true, ..PeerConfig::default() })
@@ -4129,6 +4195,7 @@ a=rtpmap:112 opus/48000/2\r\n";
         let err = peer.write_opus_frame(canary, Duration::from_millis(20)).await.unwrap_err();
         let stats = peer.audio_send_diagnostics();
         assert_eq!((stats.successful_writes, stats.write_failures, stats.unaccepted_sends), (0, 1, 1));
+        assert_eq!(stats.canceled_writes, 1);
         assert!(!format!("{stats:?}").contains("CANARY"));
         let display = format!("{err}");
         let debug = format!("{err:?}");

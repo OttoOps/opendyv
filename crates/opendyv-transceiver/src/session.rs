@@ -328,6 +328,16 @@ impl SkydiveSession {
         self.peer.write_opus_frame(opus_packet, duration)
     }
 
+    /// Preserves the RTP timestamp gap for missing frames of the same duration.
+    pub fn push_audio_frame_with_gap(
+        &self,
+        opus_packet: Bytes,
+        duration: Duration,
+        prev_dropped_packets: u16,
+    ) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<> {
+        self.peer.write_opus_frame_with_gap(opus_packet, duration, prev_dropped_packets)
+    }
+
     pub async fn close(&self) -> Result<(), TransceiverError> {
         self.peer.close().await
     }

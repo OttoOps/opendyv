@@ -79,6 +79,14 @@ pub struct AudioStreamFormat {
 pub struct EncodedAudioFrame {
     pub opus: Bytes,
     pub duration: Duration,
+    /// Complete 20 ms frames lost to encoding or channel backpressure before this packet.
+    pub prev_dropped_packets: u16,
+}
+
+impl EncodedAudioFrame {
+    pub fn new(opus: Bytes) -> Self {
+        Self { opus, duration: OPUS_FRAME_DURATION, prev_dropped_packets: 0 }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -630,10 +638,7 @@ impl OpusAudioEncoder {
             .encoder
             .encode(&self.sanitized_frame, OPUS_FRAME_SAMPLES_PER_CHANNEL, &mut self.encode_buf)
             .map_err(|err| PlatformError::Audio(format!("Opus encode failed: {err}")))?;
-        Ok(EncodedAudioFrame {
-            opus: Bytes::copy_from_slice(&self.encode_buf[..encoded_len]),
-            duration: OPUS_FRAME_DURATION,
-        })
+        Ok(EncodedAudioFrame::new(Bytes::copy_from_slice(&self.encode_buf[..encoded_len])))
     }
 
     pub fn reset(&mut self) -> Result<(), PlatformError> {
@@ -745,10 +750,10 @@ pub struct AudioCaptureDiagnostics {
     pub last_callback_age: Option<Duration>,
     /// Device-rate sample frames before queueing, including dropped chunks.
     pub input_sample_frames: u64,
-    /// Chunks lost to lock contention or eviction from the bounded callback queue.
+    /// Chunks lost to contention, eviction or shutdown before processing.
     pub callback_drops: u64,
     pub frames: AudioFrameDiagnostics,
-    /// Encoded packets rejected by a full or closed output channel.
+    /// Encoded packets rejected by the output channel or discarded by the session at shutdown.
     pub channel_drops: u64,
 }
 
@@ -761,6 +766,7 @@ pub struct AudioCapturePipeline<E = OpusAudioEncoder> {
     resampled_scratch: Vec<f32>,
     pending_pcm: Vec<f32>,
     diagnostics: AudioFrameDiagnostics,
+    pending_gap: u16,
 }
 
 impl AudioCapturePipeline<OpusAudioEncoder> {
@@ -781,6 +787,7 @@ impl<E> AudioCapturePipeline<E> {
             resampled_scratch: Vec::new(),
             pending_pcm: Vec::with_capacity(OPUS_FRAME_INTERLEAVED_SAMPLES * 2),
             diagnostics: AudioFrameDiagnostics::default(),
+            pending_gap: 0,
         })
     }
 
@@ -828,12 +835,14 @@ impl<E: FrameEncoder> AudioCapturePipeline<E> {
         for pcm in chunks {
             self.diagnostics.record_input(pcm);
             match self.encoder.encode_frame(pcm) {
-                Ok(frame) => {
+                Ok(mut frame) => {
+                    frame.prev_dropped_packets = std::mem::take(&mut self.pending_gap);
                     self.diagnostics.encoded_packets += 1;
                     frames.push(frame);
                 }
                 Err(err) => {
                     self.diagnostics.encode_failures += 1;
+                    self.pending_gap = self.pending_gap.saturating_add(1);
                     let _ = self.encoder.reset();
                     last_error = Some(err);
                 }
@@ -850,6 +859,7 @@ impl<E: FrameEncoder> AudioCapturePipeline<E> {
     }
 
     pub fn reset(&mut self) -> Result<(), PlatformError> {
+        self.pending_gap = 0;
         self.pending_pcm.clear();
         self.resampler.reset();
         self.encoder.reset()
@@ -1479,6 +1489,7 @@ impl CaptureSignal {
         }
         if let Ok(mut queue) = self.queue.try_lock() {
             if queue.stopped || self.is_cancelled() {
+                self.callback_drops.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             if queue.chunks.len() >= CAPTURE_CALLBACK_QUEUE_LIMIT {
@@ -1497,7 +1508,12 @@ impl CaptureSignal {
         if queue.last_error.is_none() {
             queue.last_error = Some(message);
         }
+        self.stop_queue(&mut queue);
+    }
+
+    fn stop_queue(&self, queue: &mut CaptureQueue) {
         queue.stopped = true;
+        self.callback_drops.fetch_add(queue.chunks.len() as u64, Ordering::Relaxed);
         queue.chunks.clear();
         self.running.store(false, Ordering::Release);
         self.condvar.notify_all();
@@ -1519,10 +1535,7 @@ impl CaptureSignal {
 
     fn stop(&self) {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        queue.stopped = true;
-        queue.chunks.clear();
-        self.running.store(false, Ordering::Release);
-        self.condvar.notify_all();
+        self.stop_queue(&mut queue);
     }
 
     /// Publishes stream readiness while holding `self.queue`, serialized with `stop()` / `fail()`.
@@ -1704,6 +1717,7 @@ impl AudioCaptureStream {
                 }
                 worker_signal.finish_startup();
 
+                let mut channel_gap = 0_u16;
                 'capture: loop {
                     if frame_tx.is_closed() || worker_signal.is_cancelled() {
                         debug!("Outbound audio capture stopped or receiver dropped; stopping microphone stream");
@@ -1735,10 +1749,12 @@ impl AudioCaptureStream {
                     match result {
                         Ok(frames) => {
                             let mut frames = frames.into_iter();
-                            while let Some(frame) = frames.next() {
+                            while let Some(mut frame) = frames.next() {
+                                frame.prev_dropped_packets = frame.prev_dropped_packets.saturating_add(channel_gap);
                                 match frame_tx.try_send(frame) {
-                                    Ok(()) => {}
-                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                    Ok(()) => channel_gap = 0,
+                                    Err(mpsc::error::TrySendError::Full(frame)) => {
+                                        channel_gap = frame.prev_dropped_packets.saturating_add(1);
                                         worker_signal.channel_drops.fetch_add(1, Ordering::Relaxed);
                                         debug!("Outbound audio capture queue full; dropping Opus frame");
                                     }
@@ -1758,8 +1774,8 @@ impl AudioCaptureStream {
                     }
                 }
 
+                worker_signal.stop();
                 drop(stream);
-                worker_signal.running.store(false, Ordering::Release);
             })
             .map_err(|err| PlatformError::Audio(format!("failed to spawn audio capture thread: {err}")))?;
 
@@ -5795,7 +5811,7 @@ mod tests {
                 if self.0 == 2 {
                     return Err(PlatformError::Audio("injected failure".into()));
                 }
-                Ok(EncodedAudioFrame { opus: Bytes::from(vec![self.0]), duration: OPUS_FRAME_DURATION })
+                Ok(EncodedAudioFrame::new(Bytes::from(vec![self.0])))
             }
 
             fn reset(&mut self) -> Result<(), PlatformError> {
@@ -5806,6 +5822,7 @@ mod tests {
         let mut pipeline = AudioCapturePipeline::with_encoder(OPUS_SAMPLE_RATE, 2, FailSecond(0)).unwrap();
         let frames = pipeline.push_stereo_f32(&vec![0.5; OPUS_FRAME_INTERLEAVED_SAMPLES * 3]).unwrap();
         assert_eq!(frames.iter().map(|f| f.opus[0]).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!((frames[0].prev_dropped_packets, frames[1].prev_dropped_packets), (0, 1));
         let stats = pipeline.diagnostics();
         assert_eq!((stats.captured_frames, stats.encoded_packets, stats.encode_failures), (3, 2, 1));
     }
@@ -6078,6 +6095,9 @@ mod tests {
         assert_eq!(stats.callback_drops, 2);
         assert_eq!(stats.frames, AudioFrameDiagnostics::default());
         assert_eq!(signal.queue.lock().unwrap().chunks.len(), CAPTURE_CALLBACK_QUEUE_LIMIT);
+        signal.fail("input stopped".into());
+        signal.stop();
+        assert_eq!(signal.diagnostics().callback_drops, stats.callbacks - 1);
     }
 
     #[test]
@@ -6111,13 +6131,20 @@ mod tests {
         assert!(!format!("{stats:?}").contains("device-canary"));
         let age = stats.last_callback_age.unwrap();
         assert!(wait_until(Duration::from_secs(1), || capture.diagnostics().last_callback_age.unwrap() > age));
+        assert_eq!(rx.blocking_recv().unwrap().prev_dropped_packets, 0);
+        assert!(wait_until(Duration::from_secs(2), || {
+            let before = capture.diagnostics().callback_drops;
+            capture.signal.push_callback_chunk(vec![0.0; OPUS_FRAME_INTERLEAVED_SAMPLES]);
+            capture.diagnostics().callback_drops == before
+        }));
+        assert!(wait_until(Duration::from_secs(2), || !rx.is_empty()));
         capture.stop();
         capture.signal.push_callback_chunk(vec![0.0; OPUS_FRAME_INTERLEAVED_SAMPLES]);
         let stopped = capture.diagnostics();
-        assert_eq!(stopped.frames, frames);
-        assert_eq!(stopped.callbacks, 1);
+        assert_eq!(stopped.frames.encoded_packets, 3);
+        assert_eq!(stopped.callbacks - stopped.callback_drops, 2);
         assert_eq!(stopped.channel_drops, 1);
-        assert!(rx.blocking_recv().is_some());
+        assert_eq!(rx.blocking_recv().unwrap().prev_dropped_packets, 1);
         assert!(rx.blocking_recv().is_none());
     }
 

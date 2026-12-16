@@ -18,9 +18,9 @@ use opendyv_auth::{
     sanitize_diagnostic_text, validate_discovered_signaling_url,
 };
 use opendyv_platform::{
-    AudioCaptureStream, AudioPlaybackSink, DesktopCommandExecutor, DisplayDiscovery, DisplayInfo, EncodedAudioFrame,
-    EncodedVideoFrame, ExecutorConfig, H264ScreenCapturer, InputBackendKind, OverlayState, PlatformError,
-    detect_display_server, detect_input_backend, list_displays_detailed,
+    AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, DesktopCommandExecutor, DisplayDiscovery,
+    DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, H264ScreenCapturer, InputBackendKind,
+    OverlayState, PlatformError, detect_display_server, detect_input_backend, list_displays_detailed,
 };
 use opendyv_protocol::{
     ClientEvent, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming, CommandUpdate,
@@ -331,7 +331,8 @@ impl SessionTransport for SkydiveSession {
     }
 
     fn push_audio_frame(&self, frame: EncodedAudioFrame) -> impl Future<Output = Result<()>> + Send + 'static {
-        let write = SkydiveSession::push_audio_frame(self, frame.opus, frame.duration);
+        let write =
+            SkydiveSession::push_audio_frame_with_gap(self, frame.opus, frame.duration, frame.prev_dropped_packets);
         async move { write.await.map_err(Into::into) }
     }
 
@@ -599,11 +600,18 @@ fn join_thread_on_drop(handle: JoinHandle<()>) {
 }
 
 trait AudioCaptureControl: Send + Sync + 'static {
+    fn diagnostics(&self) -> AudioCaptureDiagnostics {
+        AudioCaptureDiagnostics::default()
+    }
     fn last_error(&self) -> Option<String>;
     fn stop(&mut self);
 }
 
 impl AudioCaptureControl for AudioCaptureStream {
+    fn diagnostics(&self) -> AudioCaptureDiagnostics {
+        AudioCaptureStream::diagnostics(self)
+    }
+
     fn last_error(&self) -> Option<String> {
         AudioCaptureStream::last_error(self)
     }
@@ -626,13 +634,17 @@ impl AudioCaptureHandle {
         self.stream.as_ref().and_then(|s| s.last_error())
     }
 
-    async fn stop_and_join(mut self) {
-        if let Some(mut stream) = self.stream.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-                stream.stop();
-            })
-            .await;
-        }
+    async fn stop_and_join(mut self, rx: &mut mpsc::Receiver<EncodedAudioFrame>) -> Option<AudioCaptureDiagnostics> {
+        rx.close();
+        let mut stream = self.stream.take()?;
+        let mut stats = tokio::task::spawn_blocking(move || {
+            stream.stop();
+            stream.diagnostics()
+        })
+        .await
+        .ok()?;
+        stats.channel_drops += rx.len() as u64;
+        Some(stats)
     }
 }
 
@@ -1012,7 +1024,7 @@ impl SessionAudio {
         }
     }
 
-    async fn stop_and_join(mut self) {
+    async fn stop_and_join(mut self) -> Option<AudioCaptureDiagnostics> {
         self.signal_stop();
         let active_capture = self.capture.take();
         let active_playback = self.playback.take();
@@ -1022,16 +1034,17 @@ impl SessionAudio {
         // Unwind capture and playback concurrently so an active microphone stops immediately
         // even if speaker startup is still pending, and every pending opener is joined and
         // stopped deterministically before teardown completes.
+        let active_rx = &mut self.capture_rx;
         let stop_capture = async move {
             if let Some(cap) = active_capture {
-                cap.stop_and_join().await;
+                return cap.stop_and_join(active_rx).await;
             }
             if let Some(task) = pending_capture
                 && let Ok(Some(Ok((cap, mut rx, _)))) = task.await
             {
-                rx.close();
-                cap.stop_and_join().await;
+                return cap.stop_and_join(&mut rx).await;
             }
+            None
         };
         let stop_playback = async move {
             if let Some(play) = active_playback {
@@ -1043,7 +1056,7 @@ impl SessionAudio {
                 play.stop_and_join().await;
             }
         };
-        tokio::join!(stop_capture, stop_playback);
+        tokio::join!(stop_capture, stop_playback).0
     }
 }
 
@@ -6749,10 +6762,7 @@ pub(crate) mod tests {
             let packets = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.3, 65).unwrap();
             let shutdown = async {
                 for opus in packets {
-                    mic_tx
-                        .send(EncodedAudioFrame { opus, duration: opendyv_platform::OPUS_FRAME_DURATION })
-                        .await
-                        .unwrap();
+                    mic_tx.send(EncodedAudioFrame::new(opus)).await.unwrap();
                 }
                 sent.wait_for(|&count| count == 65).await.unwrap();
                 cleared.wait_for(|&epoch| epoch == 1).await.unwrap();
@@ -10070,6 +10080,50 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn audio_teardown_counts_buffered_packets_and_cancels_the_pending_write() {
+        struct Capture(AudioCaptureDiagnostics);
+        impl AudioCaptureControl for Capture {
+            fn diagnostics(&self) -> AudioCaptureDiagnostics {
+                self.0
+            }
+            fn last_error(&self) -> Option<String> {
+                None
+            }
+            fn stop(&mut self) {}
+        }
+
+        let peer = MockPeer::new();
+        let server =
+            MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+        let cfg = SessionConfig {
+            signaling_url: Some(server.signaling_url()),
+            enable_audio: true,
+            peer: PeerConfig { ice_servers: vec![], loopback_only: true, ..PeerConfig::default() },
+            ..SessionConfig::default()
+        };
+        let session = SkydiveSession::connect(&test_creds(), cfg).await.unwrap();
+        let (tx, rx) = mpsc::channel(2);
+        let mut pipeline = opendyv_platform::AudioCapturePipeline::new(48_000, 1).unwrap();
+        for frame in pipeline.push_interleaved_f32(&[0.0; 1920]).unwrap() {
+            tx.try_send(frame).unwrap();
+        }
+        let capture = Capture(AudioCaptureDiagnostics { frames: pipeline.diagnostics(), ..Default::default() });
+        let mut audio = SessionAudio::from_ready(Some(AudioCaptureHandle::new(capture)), rx, None);
+        let first = audio.next_activity().await.unwrap();
+        audio.start_write(&session, first);
+        audio.signal_stop();
+        let stats = audio.stop_and_join().await.unwrap();
+        let send = session.audio_send_diagnostics();
+        assert_eq!((stats.channel_drops, send.canceled_writes), (1, 1));
+        assert_eq!(stats.frames.encoded_packets, stats.channel_drops + send.canceled_writes);
+        assert_eq!(send.successful_writes, 0);
+        session.close().await.unwrap();
+        peer.shutdown().await;
+        assert!(peer.observation().audio.is_empty());
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn start_session_audio_degrades_gracefully_on_audio_unavailable() {
         let peer = MockPeer::new();
         let server =
@@ -10226,10 +10280,7 @@ pub(crate) mod tests {
             .unwrap();
 
         // While speaker startup is still blocked, the fast microphone installs and streams audio!
-        audio_cap_tx
-            .send(EncodedAudioFrame { opus: opus_frame, duration: opendyv_platform::OPUS_FRAME_DURATION })
-            .await
-            .unwrap();
+        audio_cap_tx.send(EncodedAudioFrame::new(opus_frame)).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), audio_rx.wait_for(|&n| n >= 1))
             .await
             .expect("fast mic did not stream while slow speaker was opening")
@@ -10417,10 +10468,7 @@ pub(crate) mod tests {
 
         // 1. Outbound microphone Opus frames flow through runner -> SkydiveSession -> MockPeer.
         for (idx, packet) in client_opus.iter().enumerate() {
-            audio_cap_tx
-                .send(EncodedAudioFrame { opus: packet.clone(), duration: opendyv_platform::OPUS_FRAME_DURATION })
-                .await
-                .unwrap();
+            audio_cap_tx.send(EncodedAudioFrame::new(packet.clone())).await.unwrap();
             peer.wait_until(Duration::from_secs(10), |o| {
                 o.audio.first().is_some_and(|a| a.frames + a.error_count > idx)
             })
@@ -10724,10 +10772,7 @@ pub(crate) mod tests {
         let opus_for_bg = opus_frame.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
-            audio_cap_tx
-                .send(EncodedAudioFrame { opus: opus_for_bg, duration: opendyv_platform::OPUS_FRAME_DURATION })
-                .await
-                .unwrap();
+            audio_cap_tx.send(EncodedAudioFrame::new(opus_for_bg)).await.unwrap();
             stdin_tx.send(StdinLine::now("/audio-clear")).await.unwrap();
             let _ = tokio::time::timeout(Duration::from_secs(5), results_rx.wait_for(|&n| n >= 1)).await;
             let _ = ev_tx_bg
@@ -10876,10 +10921,7 @@ pub(crate) mod tests {
         );
 
         for packet in &client_opus {
-            audio_cap_tx
-                .send(EncodedAudioFrame { opus: packet.clone(), duration: opendyv_platform::OPUS_FRAME_DURATION })
-                .await
-                .unwrap();
+            audio_cap_tx.send(EncodedAudioFrame::new(packet.clone())).await.unwrap();
         }
 
         // Keep `frame_rx` continuously saturated with ready video frames so a biased video-first
@@ -11179,12 +11221,7 @@ pub(crate) mod tests {
         // Wait until terminal `Stop` is actively blocked inside input cleanup.
         tokio::time::timeout(Duration::from_secs(5), stop_entered_rx).await.unwrap().unwrap();
         assert!(audio_cap_tx.is_closed(), "Stop must close capture_rx immediately before input cleanup finishes");
-        assert!(
-            audio_cap_tx
-                .send(EncodedAudioFrame { opus: opus_frame, duration: opendyv_platform::OPUS_FRAME_DURATION })
-                .await
-                .is_err()
-        );
+        assert!(audio_cap_tx.send(EncodedAudioFrame::new(opus_frame)).await.is_err());
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(*audio_rx.borrow(), 0, "no microphone audio frames may be sent after terminal Stop is accepted");
 
@@ -11222,10 +11259,7 @@ pub(crate) mod tests {
                 audio_cap_rx,
                 None,
             );
-            audio_cap_tx
-                .send(EncodedAudioFrame { opus: opus_frame.clone(), duration: opendyv_platform::OPUS_FRAME_DURATION })
-                .await
-                .unwrap();
+            audio_cap_tx.send(EncodedAudioFrame::new(opus_frame.clone())).await.unwrap();
 
             if matches!(trigger, Trigger::Safety) {
                 ev_tx
