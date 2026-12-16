@@ -9,10 +9,10 @@ Built by reverse-engineering the macOS-exclusive `Skydive.app`
 extracted specification.
 
 Status: early prototype (`0.x`), so CLI flags, crate APIs and internal wire
-adapters may still change. Linux is the development target: CI builds and
-tests it, and runs GUI, capture and input smoke tests on X11 and headless Wayland.
-Windows and macOS have native capture and input backends, but their CI jobs
-and release builds are paused during Linux bring-up
+adapters may still change. CI builds and tests Linux and Windows x64.
+The Linux lab checks the GUI, capture and input on X11 and headless Wayland.
+The Windows job streams the runner desktop to a local mock peer and checks
+the packaged executable. macOS CI and release builds remain paused
 ([#15](https://github.com/OttoOps/opendyv/issues/15)).
 
 [Getting started](getting-started.md#install-a-release) explains how to
@@ -26,7 +26,7 @@ the [release notes](https://github.com/OttoOps/opendyv/releases).
 | `opendyv-protocol` | Strongly-typed Skydive v1 wire protocol: `SkydiveAppBootstrap`, SDP offer/answer, DataChannel `ServerEvent` / `ClientEvent` JSON schemas, desktop and ink command AST + DSL parser, memory and telemetry types |
 | `opendyv-auth` | ChatGPT/Codex OAuth resolver (`$OPENDYV_ACCESS_TOKEN`, `$CODEX_HOME/auth.json` or `~/.codex/auth.json` with JWT expiry detection and refresh, and `codex app-server` JSON-RPC), the `/backend-api/tbo/primary` and `/backend-api/wham/usage` client, and the redacted 401/403/429 diagnostics shared by `probe` and `run` |
 | `opendyv-transceiver` | Pure-Rust `webrtc-rs` peer connection (`video/H264` track `"screen"`, `audio/opus` 48 kHz stereo, pre-negotiated DataChannel `id=0` `label=""`) and HTTP SDP signaling client (`https://chatgpt.com/realtime/sd`) |
-| `opendyv-platform` | Display discovery, screen capture (X11 MIT-SHM/`GetImage` via `x11rb`, Wayland XDG Desktop Portal `ScreenCast` + PipeWire, DXGI via `xcap` on Windows, CoreGraphics via `xcap` on macOS), OpenH264 Annex-B encoder, input injection (`enigo` on X11, Windows and macOS; XDG Desktop Portal `RemoteDesktop` + EIS or `ydotool` on Wayland; opt-in Perfuncted on Linux), audio device probe (`cpal`), and overlay state machine |
+| `opendyv-platform` | Display discovery, screen capture (X11 MIT-SHM/`GetImage` via `x11rb`, Wayland XDG Desktop Portal `ScreenCast` + PipeWire, GDI via `xcap` on Windows, CoreGraphics via `xcap` on macOS), OpenH264 Annex-B encoder, input injection (`enigo` on X11, Windows and macOS; XDG Desktop Portal `RemoteDesktop` + EIS or `ydotool` on Wayland; opt-in Perfuncted on Linux), audio device probe (`cpal`), and overlay state machine |
 | `opendyv-app` | `opendyv` CLI, interactive live session runner, diagnostics (`doctor`, `probe`, `auth`, `exec`), and cross-platform floating `egui` launcher (`gui`) |
 | `opendyv-lab` | Validation-lab target window (`opendyv-lab`), which fills an X11 or Wayland display with a fixed color grid and logs every pointer, scroll and keyboard event it receives as JSONL; isolated X11/Wayland smoke runner (`opendyv-lab-smoke`); and the mock Skydive backend, signaling server and loopback WebRTC peer (`opendyv-mock`, and `opendyv_lab::mock` in-process for tests) |
 

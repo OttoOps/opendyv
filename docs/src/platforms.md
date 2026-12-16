@@ -105,13 +105,29 @@ rather than guessing:
 
 ## Windows
 
-- **Screen capture**: DXGI via `xcap`.
+- **Screen capture**: GDI via `xcap`.
 - **Input injection**: Win32 `SendInput` via `enigo`.
-- **Audio probe**: WASAPI via `cpal`.
+- **Microphone and playback**: WASAPI via `cpal`.
 
-Build with the MSVC Rust toolchain (`cargo build --release`). CI does not build
-Windows during Linux bring-up
-([#15](https://github.com/OttoOps/opendyv/issues/15)).
+Use the [Windows x64 ZIP](getting-started.md#windows-zip) or
+[build with MSVC](getting-started.md#windows). The executable declares
+per-monitor DPI awareness so the CLI and launcher use the same physical
+desktop coordinates on scaled displays.
+
+CI starts the CLI on a disposable Windows desktop, sends H.264 to a local
+mock peer with audio and input disabled, checks for decoded frames and
+ends the session. The release job extracts the ZIP and checks the version,
+`doctor --json` and a dry-run pointer command.
+
+For a native desktop check, use a disposable account with no private
+windows open. Run `.\opendyv.exe doctor` and compare the reported monitors
+with Windows display settings. Check a single display, then a pair with
+different scale factors. On a test desktop where moving the pointer is safe,
+run `.\opendyv.exe exec "move 100,100"` and check its position on the primary
+monitor. Repeat after changing the primary display. Check microphone input
+and playback separately using the [mock peer](mock-server.md) with a
+headset. The hosted CI run does not verify physical audio devices or live
+input on a mixed-DPI desktop.
 
 ## macOS
 

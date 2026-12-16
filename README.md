@@ -14,12 +14,16 @@ The Skydive wire protocol was reverse-engineered from the macOS-only
 and [docs/protocol.md](docs/protocol.md) has the extracted specification.
 
 Status: early prototype (`0.x`), so CLI flags and crate APIs may still change.
-Linux is the development target; the [roadmap](#roadmap) shows where it
-stands.
+CI covers Linux and Windows x64. See the [roadmap](#roadmap) for platform
+coverage and remaining desktop checks.
 
 Documentation: https://ottoops.com/opendyv/
 
 ## Install
+
+On Windows x64, follow the [Windows ZIP instructions](docs/src/getting-started.md#windows-zip)
+to verify the download and run `opendyv.exe doctor`. If your release predates
+Windows ZIPs, [build with MSVC](docs/src/getting-started.md#windows).
 
 On Linux x86_64, open the [latest release](https://github.com/OttoOps/opendyv/releases/latest).
 Download `SHA256SUMS` and one Linux asset into an empty directory, then
@@ -95,11 +99,12 @@ for what shipped in each version.
 | Linux sessions | Available | Sign in, stream H.264 video and control the desktop on X11 or Wayland. The client rechecks the display layout before sending input. |
 | Launcher | Available | Paste prompts on Wayland and preview streamed drawings and text labels in the launcher. |
 | Session audio | Available | The client sends microphone audio and plays incoming Opus audio. Spoken replies from Skydive remain unverified. |
-| Audio diagnostics | In review | Audio counters are on `main`. The next step is to show [microphone and send statistics](https://github.com/OttoOps/opendyv/issues/129) and [receive and playback statistics](https://github.com/OttoOps/opendyv/issues/130) on request. |
+| Audio diagnostics | In progress | Use `--audio-summary` for [receive and playback statistics](https://github.com/OttoOps/opendyv/issues/130). [Microphone and send diagnostics](https://github.com/OttoOps/opendyv/issues/129) are in review. |
 | Linux distribution | Available | Choose a tarball, `.deb` or `.rpm` for Linux x86_64. `opendyv update` can upgrade standalone binaries. |
 | Automated Linux tests | Running in CI | The [offline lab](docs/validation-lab.md#automated-end-to-end-scenarios) runs five scenarios against a mock Skydive server on X11 and headless Wayland. |
 | Native Ubuntu tests | Results unrecorded | The [desktop checklist](docs/validation-lab.md#native-ubuntu-desktop-smoke-checklist) covers GNOME Wayland and native X11, including portal consent on Wayland and real audio devices on both desktops. |
-| Windows and macOS | CI and releases paused | The source tree includes native capture and input backends for both platforms. |
+| Windows x64 | MSVC builds and ZIP packaging | CI checks the [Windows client](docs/src/platforms.md#windows) against a local mock peer. Mixed-DPI input and physical audio still need desktop verification. |
+| macOS | CI and releases paused | The source tree includes native capture and input backends. |
 
 ## Contributing
 

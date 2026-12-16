@@ -2,14 +2,17 @@
 
 ## Install a release
 
+On Windows x64, follow the [Windows ZIP instructions](#windows-zip).
+On macOS, [build from source](#build-from-source) while release builds
+are [paused](https://github.com/OttoOps/opendyv/issues/15).
+
+### Linux packages and archives
+
 On Linux x86_64, download `SHA256SUMS` and **one** asset from the
 [latest release](https://github.com/OttoOps/opendyv/releases/latest) into
 an empty directory. For archive-only releases such as v0.13.0, choose
 `opendyv-<version>-x86_64-unknown-linux-gnu.tar.gz`. If the release also
 offers a compatible `.deb` or `.rpm`, you can choose that package instead.
-
-On Windows and macOS, [build from source](#build-from-source)
-while release builds are [paused](https://github.com/OttoOps/opendyv/issues/15).
 
 In that directory, check the checksum and verify the build attestation with
 the GitHub CLI (`gh`). Continue only if both checks pass.
@@ -33,6 +36,34 @@ from your configured repositories.
 On older Debian or Ubuntu releases, or if your repositories lack
 `libxdo.so.3`, [build from source](#build-from-source).
 The archive uses the same binary and requires the same libraries.
+
+### Windows ZIP
+
+Download `opendyv-<version>-x86_64-pc-windows-msvc.zip` and `SHA256SUMS` from
+the [same release](https://github.com/OttoOps/opendyv/releases/latest) into
+an empty directory. If the release has no Windows ZIP, [build from source](#windows).
+
+Open PowerShell in that directory with the GitHub CLI (`gh`) installed.
+Check the exact archive name and SHA-256 digest, verify the GitHub build
+attestation, then extract and run the executable.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$zip = @(Get-ChildItem -File 'opendyv-*-x86_64-pc-windows-msvc.zip')
+if ($zip.Count -ne 1) { throw 'Expected one Windows ZIP' }
+$zip = $zip[0]
+$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip.FullName).Hash
+if ((Get-Content .\SHA256SUMS) -notcontains "$hash  $($zip.Name)") { throw 'Checksum mismatch' }
+gh attestation verify $zip.FullName --repo OttoOps/opendyv
+if ($LASTEXITCODE -ne 0) { throw 'Attestation verification failed' }
+Expand-Archive -LiteralPath $zip.FullName -DestinationPath .
+Set-Location -LiteralPath $zip.BaseName
+.\opendyv.exe doctor
+```
+
+Run `.\opendyv.exe gui --dry-run` from that directory to open the launcher.
+A connected dry run can still share your desktop and microphone. See
+[Windows desktop checks](platforms.md#windows) before enabling live input.
 
 ### Manual install
 
@@ -121,7 +152,14 @@ including Xvfb and Sway, when you build the container.
 
 ### Windows
 
-Build with the MSVC Rust toolchain.
+Install the Visual Studio Build Tools with **Desktop development with C++**
+and a Windows SDK. Use the stable x64 MSVC Rust toolchain from PowerShell.
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-msvc
+cargo +stable-x86_64-pc-windows-msvc build --release --locked --bin opendyv
+.\target\release\opendyv.exe doctor
+```
 
 ### macOS
 
