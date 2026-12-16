@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use ab_glyph::{Font, FontRef, GlyphId, OutlinedGlyph, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontRef, GlyphId, OutlinedGlyph, PxScale, PxScaleFont, ScaleFont, point};
 use opendyv_protocol::CommandPoint;
 
 use super::{OverlayDrawable, OverlayState, OverlayStyle, drawing_color, normalized};
@@ -13,6 +13,7 @@ const TRANSPARENT: Rgba = [0; 4];
 
 type Rgba = [u8; 4];
 type Point = (f64, f64);
+type Scaled<'a> = PxScaleFont<&'a FontRef<'static>>;
 
 pub(crate) struct Annotations {
     overlay: Arc<OverlayState>,
@@ -300,14 +301,18 @@ impl Fonts {
         })
     }
 
-    fn layout(&self, text: &str, (left, top): Point, size: f64, space: &Space) -> Vec<OutlinedGlyph> {
+    fn scaled(&self, size: f64) -> [Scaled<'_>; 2] {
         let scale = PxScale::from(size as f32);
-        let fonts = [self.primary.as_scaled(scale), self.fallback.as_scaled(scale)];
+        [self.primary.as_scaled(scale), self.fallback.as_scaled(scale)]
+    }
+
+    fn layout(&self, text: &str, (left, top): Point, size: f64, space: &Space) -> Vec<OutlinedGlyph> {
+        let fonts = self.scaled(size);
         let ascent = f64::from(fonts[0].ascent());
         let line_height = f64::from(fonts[0].height() + fonts[0].line_gap());
         let (width, height) = space.extent();
         let mut glyphs = Vec::new();
-        for (row, line) in text[..text.floor_char_boundary(MAX_LABEL_BYTES)].split('\n').enumerate() {
+        for (row, line) in lines(text).enumerate() {
             let baseline = top + ascent + row as f64 * line_height;
             if baseline - ascent >= height {
                 break;
@@ -315,30 +320,57 @@ impl Fonts {
             if baseline + line_height <= 0.0 {
                 continue;
             }
-            let mut caret = left;
-            let mut previous: Option<(usize, GlyphId)> = None;
-            for c in line.chars().filter(|c| !c.is_control()) {
+            for (font, id, offset, advance) in run(&fonts, line) {
+                let caret = left + offset;
                 if caret >= width {
                     break;
                 }
-                let font = usize::from(fonts[0].glyph_id(c).0 == 0 && fonts[1].glyph_id(c).0 != 0);
-                let id = fonts[font].glyph_id(c);
-                if let Some((last, before)) = previous.filter(|(last, _)| *last == font) {
-                    caret += f64::from(fonts[last].kern(before, id));
-                }
-                let advance = f64::from(fonts[font].h_advance(id));
                 if caret + advance > 0.0
-                    && let Some(glyph) = fonts[font]
-                        .outline_glyph(id.with_scale_and_position(scale, point(caret as f32, baseline as f32)))
+                    && let Some(glyph) = fonts[font].outline_glyph(
+                        id.with_scale_and_position(fonts[font].scale, point(caret as f32, baseline as f32)),
+                    )
                 {
                     glyphs.push(glyph);
                 }
-                caret += advance;
-                previous = Some((font, id));
             }
         }
         glyphs
     }
+
+    fn extent(&self, text: &str, size: f64) -> Point {
+        let fonts = self.scaled(size);
+        let line_height = f64::from(fonts[0].height() + fonts[0].line_gap());
+        let (rows, width) = lines(text).fold((0, 0.0_f64), |(rows, width), line| {
+            let end = run(&fonts, line).last().map_or(0.0, |(_, _, offset, advance)| offset + advance);
+            (rows + 1, width.max(end))
+        });
+        (width, rows as f64 * line_height)
+    }
+}
+
+fn lines(text: &str) -> std::str::Split<'_, char> {
+    text[..text.floor_char_boundary(MAX_LABEL_BYTES)].split('\n')
+}
+
+fn run<'a>(fonts: &'a [Scaled<'a>; 2], line: &'a str) -> impl Iterator<Item = (usize, GlyphId, f64, f64)> + 'a {
+    let mut caret = 0.0;
+    let mut previous: Option<(usize, GlyphId)> = None;
+    line.chars().filter(|c| !c.is_control()).map(move |c| {
+        let font = usize::from(fonts[0].glyph_id(c).0 == 0 && fonts[1].glyph_id(c).0 != 0);
+        let id = fonts[font].glyph_id(c);
+        if let Some((last, before)) = previous.filter(|(last, _)| *last == font) {
+            caret += f64::from(fonts[last].kern(before, id));
+        }
+        let advance = f64::from(fonts[font].h_advance(id));
+        let offset = caret;
+        caret += advance;
+        previous = Some((font, id));
+        (font, id, offset, advance)
+    })
+}
+
+pub(super) fn label_extent(text: &str) -> Point {
+    Fonts::load().map_or((0.0, 0.0), |fonts| fonts.extent(text, LABEL_SIZE))
 }
 
 fn span(center: f64, low: f64, high: f64) -> f64 {
@@ -379,7 +411,7 @@ fn row_reach((ax, ay): Point, (bx, by): Point, reach: f64) -> f64 {
     (bx - ax).abs() * (2.0 * reach / (by - ay).abs()).min(1.0) + 2.0 * reach + 2.0
 }
 
-fn segment_distance((px, py): Point, (ax, ay): Point, (bx, by): Point) -> f64 {
+pub(super) fn segment_distance((px, py): Point, (ax, ay): Point, (bx, by): Point) -> f64 {
     let (dx, dy) = (bx - ax, by - ay);
     let length = dx * dx + dy * dy;
     let t = if length > 0.0 { (((px - ax) * dx + (py - ay) * dy) / length).clamp(0.0, 1.0) } else { 0.0 };
@@ -710,6 +742,23 @@ mod tests {
         let mut idle = Annotations::new(Arc::new(OverlayState::new()));
         frame.paint(&mut idle, picture(1280, 720));
         assert!(frame.changed(BLACK).is_empty());
+    }
+
+    #[test]
+    fn erased_stroke_leaves_the_video_and_the_callout_stays() {
+        let overlay = issue_annotations();
+        let mut annotations = Annotations::new(Arc::clone(&overlay));
+        let mut frame = Frame::new(1280, 720, BLACK);
+        frame.paint(&mut annotations, picture(1280, 720));
+        assert_eq!(frame.at(885, 700), BLUE);
+
+        let eraser = ink(InkTool::Eraser, &[(840.0, 700.0), (930.0, 700.0)], None, None);
+        assert_eq!(overlay.apply_command(&eraser), super::super::OverlayOutcome::Erased(1));
+        let mut frame = Frame::new(1280, 720, BLACK);
+        frame.paint(&mut annotations, picture(1280, 720));
+        let changed = frame.changed(BLACK);
+        assert!(changed.iter().all(|&p| inside(p, [849, 659, 1000, 690])), "stray pixels: {changed:?}");
+        assert!(changed.len() > 150, "callout painted only {} pixels", changed.len());
     }
 
     #[test]

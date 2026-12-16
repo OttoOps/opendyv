@@ -428,6 +428,7 @@ impl EventLoopConfig {
         self.command_result(seq, kind, result);
         let detail = match result.output.as_deref() {
             Some("overlay_updated") => " (overlay updated)",
+            Some("nothing_erased") => " (nothing erased)",
             Some("annotations_cleared") => " (annotations cleared)",
             Some("non_drawing") => " (non-drawing gesture)",
             Some("unsupported_drawing") => " (unsupported drawing)",

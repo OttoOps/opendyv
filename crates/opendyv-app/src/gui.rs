@@ -533,7 +533,7 @@ mod tests {
     use super::*;
     use clap::Parser;
     use egui::{Color32, Event, Key, Modifiers, Rect, Shape, Stroke, epaint::color::ColorMode, pos2, vec2};
-    use opendyv_platform::{DesktopCommandExecutor, DisplayInfo, ExecutorConfig, OverlayState};
+    use opendyv_platform::{DesktopCommandExecutor, DisplayInfo, ExecutorConfig, OverlayState, PictureSize};
     use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind};
     use serde_json::json;
     use std::sync::Arc;
@@ -831,6 +831,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dry_run_eraser_removes_the_strokes_it_crosses_from_the_preview() {
+        let state = Arc::new(OverlayState::new());
+        let executor = dry_executor(state.clone());
+        for command in [
+            json!({"type":"computer.ink","tool":"text1","points":[[40,20]],"text":"note"}),
+            json!({"type":"computer.ink","tool":"pen","points":[[100,100],[300,100]],"color":"#00f"}),
+            json!({"type":"computer.ink","tool":"pen","points":[[0.25,0.75],[0.75,0.75]]}),
+        ] {
+            assert!(execute(&executor, command).await.ok);
+        }
+        let (revision, _) = state.snapshot_since(0).unwrap();
+        let eraser = |points| json!({"type":"computer.ink","tool":"eraser","points":points});
+
+        let result = execute(&executor, eraser(json!([[200, 90], [200, 110]]))).await;
+        assert!(result.ok);
+        assert_eq!(result.output.as_deref(), Some("overlay_updated"));
+        let (revision, items) = state.snapshot_since(revision).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(!items.iter().any(|item| matches!(item, OverlayDrawable::Polyline { color, .. } if color == "#00f")));
+        let shapes = render(&state);
+        let [Shape::Text(label), Shape::Path(unit)] = shapes.as_slice() else {
+            panic!("expected the label and a path")
+        };
+        assert_eq!(label.galley.text(), "note");
+        assert_eq!(unit.points, [pos2(60.0, 145.0), pos2(160.0, 145.0)]);
+
+        let result = execute(&executor, eraser(json!([[200, 0], [200, 50]]))).await;
+        assert!(result.ok);
+        assert_eq!(result.output.as_deref(), Some("nothing_erased"));
+        assert!(state.snapshot_since(revision).is_none());
+
+        executor.set_picture_size(PictureSize { width: 800, height: 400 });
+        let result = execute(&executor, eraser(json!([[200, 140], [200, 160]]))).await;
+        assert_eq!(result.output.as_deref(), Some("nothing_erased"));
+        let result = execute(&executor, eraser(json!([[400, 290], [400, 310]]))).await;
+        assert_eq!(result.output.as_deref(), Some("overlay_updated"));
+        let result = execute(&executor, eraser(json!([[0.075, 0.08]]))).await;
+        assert_eq!(result.output.as_deref(), Some("overlay_updated"));
+        assert!(state.snapshot().is_empty());
+        assert!(render(&state).is_empty());
+    }
+
+    #[tokio::test]
     async fn pixel_annotations_land_on_the_picture_the_session_sent() {
         let (ctx, mut app) = launcher();
         let executor = dry_executor(app.session.overlay.clone());
@@ -903,7 +946,7 @@ mod tests {
             assert_eq!(result.output.as_deref(), Some("malformed_drawing"));
             assert_eq!(result.error.unwrap(), reason);
         }
-        for tool in ["bg", "eraser", "selection"] {
+        for tool in ["bg", "selection"] {
             let result = execute(&executor, json!({"type":"ink","tool":tool,"points":[[10,20]]})).await;
             assert!(!result.ok);
             assert_eq!(result.output.as_deref(), Some("unsupported_drawing"));
