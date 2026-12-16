@@ -906,31 +906,24 @@ struct OutboundAudioSummary {
     stopped_at: Option<tokio::time::Instant>,
     capture_ended: bool,
     previous_frames: u64,
-    stalled: bool,
+    stall_after: tokio::time::Instant,
 }
 
 impl OutboundAudioSummary {
     fn new() -> Self {
-        Self {
-            next: tokio::time::Instant::now() + AUDIO_SUMMARY_PERIOD,
-            stopped_at: None,
-            capture_ended: false,
-            previous_frames: 0,
-            stalled: false,
-        }
+        let next = tokio::time::Instant::now() + AUDIO_SUMMARY_PERIOD;
+        Self { next, stopped_at: None, capture_ended: false, previous_frames: 0, stall_after: next }
     }
 
     fn emit(&mut self, send: AudioSendDiagnostics, capture: Option<AudioCaptureDiagnostics>, status: CaptureStatus) {
         let now = self.stopped_at.unwrap_or_else(tokio::time::Instant::now);
         let stats = capture.unwrap_or_default();
         let frames = stats.frames;
-        if frames.captured_frames != self.previous_frames {
-            self.stalled = false;
-        } else if now >= self.next {
-            self.stalled = true;
-        }
-        self.previous_frames = frames.captured_frames;
         self.next = now + AUDIO_SUMMARY_PERIOD;
+        if frames.captured_frames != self.previous_frames {
+            self.previous_frames = frames.captured_frames;
+            self.stall_after = self.next;
+        }
         let state = if !send.enabled {
             "disabled"
         } else if !send.negotiated.send {
@@ -939,7 +932,7 @@ impl OutboundAudioSummary {
             "starting"
         } else if self.capture_ended || matches!(status, CaptureStatus::Unavailable) || capture.is_none() {
             "unavailable"
-        } else if self.stalled || stats.last_callback_age.is_some_and(|age| age >= AUDIO_SUMMARY_PERIOD) {
+        } else if now >= self.stall_after || stats.last_callback_age.is_some_and(|age| age >= AUDIO_SUMMARY_PERIOD) {
             "stalled"
         } else {
             match frames.last_peak {
@@ -1128,7 +1121,8 @@ impl SessionAudio {
                                 "Started microphone audio capture"
                             );
                             if let Some(summary) = &mut self.summary {
-                                summary.stalled = false;
+                                summary.previous_frames = cap.diagnostics().unwrap_or_default().frames.captured_frames;
+                                summary.stall_after = tokio::time::Instant::now() + AUDIO_SUMMARY_PERIOD;
                             }
                             self.capture = Some(cap);
                             self.capture_rx = rx;
@@ -10397,10 +10391,30 @@ pub(crate) mod tests {
         let (_guard, logs) = LogCaptureGuard::start();
         let (_tx, rx) = mpsc::channel(1);
         let mic = MeasuredCapture(AudioCaptureDiagnostics::default());
-        let mut audio = SessionAudio::from_ready(Some(AudioCaptureHandle::new(mic)), rx, None);
-        let mut summary = OutboundAudioSummary::new();
+        let mut audio = SessionAudio::disabled();
+        let opener = tokio::spawn(async move {
+            let format = opendyv_platform::AudioStreamFormat { sample_rate: 48_000, channels: 1, device_name: None };
+            Some(Ok((AudioCaptureHandle::new(mic), rx, format)))
+        });
+        while !opener.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        audio.pending_capture = Some(opener);
+        audio.summary =
+            Some(OutboundAudioSummary { stall_after: tokio::time::Instant::now(), ..OutboundAudioSummary::new() });
+        tokio::select! {
+            biased;
+            _ = audio.next_activity() => panic!("no input or summary due during installation"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(audio.capture_open);
+        audio.summary.as_mut().unwrap().next = tokio::time::Instant::now();
+        let activity = tokio::time::timeout(Duration::from_secs(1), audio.next_activity()).await.unwrap();
+        audio.handle_activity(&session, activity);
+        assert!(logs.contents().contains("Outbound audio periodic capture=starting"));
+        let summary = audio.summary.as_mut().unwrap();
         summary.next -= AUDIO_SUMMARY_PERIOD * 10;
-        audio.summary = Some(summary);
+        summary.stall_after = summary.next;
         let activity = tokio::time::timeout(Duration::from_secs(1), audio.next_activity()).await.unwrap();
         audio.handle_activity(&session, activity);
         assert!(tokio::time::timeout(Duration::from_millis(20), audio.next_activity()).await.is_err());
@@ -10422,10 +10436,10 @@ pub(crate) mod tests {
         .await
         .unwrap();
         let text = logs.contents();
-        assert_eq!(text.matches("Outbound audio ").count(), 2, "{text}");
+        assert_eq!(text.matches("Outbound audio ").count(), 3, "{text}");
         assert!(text.contains("Outbound audio periodic capture=stalled"), "{text}");
         assert!(text.contains("Outbound audio final capture=stalled"), "{text}");
-        assert_eq!(text.matches("peak=none rms=none").count(), 2);
+        assert_eq!(text.matches("peak=none rms=none").count(), 3);
         peer.shutdown().await;
         server.shutdown().await;
     }
