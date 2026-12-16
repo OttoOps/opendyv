@@ -8,6 +8,7 @@ use crate::DisplayInfo;
 
 const LABEL_SIZE: f64 = 20.0;
 const MAX_LABEL_BYTES: usize = 1024;
+const MAX_RASTER_WORK: usize = 1 << 25;
 const HALO_ALPHA: u8 = 160;
 const DEFAULT_COLOR: Rgba = [56, 189, 248, 255];
 const TRANSPARENT: Rgba = [0; 4];
@@ -225,11 +226,27 @@ struct Layer {
 impl Layer {
     fn render(drawables: &[OverlayDrawable], space: Space) -> Self {
         let fonts = Fonts::load();
-        let shapes: Vec<_> = drawables
+        let (mut budget, mut skipped) = (MAX_RASTER_WORK, 0);
+        let mut shapes: Vec<_> = drawables
             .iter()
+            .rev()
             .filter_map(|item| Shape::new(item, &space, fonts.as_ref()))
             .filter_map(|shape| Some((shape.bounds(&space)?, shape)))
+            .filter(|(bounds, shape)| match budget.checked_sub(shape.cost(&space, *bounds)) {
+                Some(left) => {
+                    budget = left;
+                    true
+                }
+                None => {
+                    skipped += 1;
+                    false
+                }
+            })
             .collect();
+        shapes.reverse();
+        if skipped > 0 {
+            tracing::warn!(skipped, "left drawings out of the video that would take too long to draw");
+        }
         let mut layer = Self { space, spans: Vec::new(), pixels: Vec::new() };
         let Some(bounds) = shapes.iter().map(|(bounds, _)| *bounds).reduce(Bounds::union) else { return layer };
         let mut canvas = Canvas { bounds, pixels: vec![TRANSPARENT; bounds.width() * bounds.height()] };
@@ -354,6 +371,36 @@ fn rect_coverage((x, y): Point, [x0, y0, x1, y1]: [f64; 4]) -> f64 {
     span(x, x0, x1) * span(y, y0, y1)
 }
 
+fn segments<'a>(
+    points: &'a [Point],
+    reach: f64,
+    space: &'a Space,
+    bounds: Bounds,
+) -> impl Iterator<Item = (Point, Point, Bounds)> + 'a {
+    let single = (points.len() == 1).then(|| (points[0], points[0]));
+    points.windows(2).map(|w| (w[0], w[1])).chain(single).filter_map(move |(a, b)| {
+        let low = (a.0.min(b.0) - reach, a.1.min(b.1) - reach);
+        let high = (a.0.max(b.0) + reach, a.1.max(b.1) + reach);
+        Some((a, b, space.clip(low, high)?.intersect(bounds)?))
+    })
+}
+
+fn row_span((ax, ay): Point, (bx, by): Point, y: f64, reach: f64) -> Option<(f64, f64)> {
+    let dy = by - ay;
+    let (t0, t1) = if dy == 0.0 {
+        ((y - ay).abs() <= reach).then_some((0.0, 1.0))?
+    } else {
+        let (u, v) = ((y - reach - ay) / dy, (y + reach - ay) / dy);
+        (u.min(v).max(0.0), u.max(v).min(1.0))
+    };
+    let (x0, x1) = (ax + t0 * (bx - ax), ax + t1 * (bx - ax));
+    (t0 <= t1).then(|| (x0.min(x1) - reach, x0.max(x1) + reach))
+}
+
+fn row_reach((ax, ay): Point, (bx, by): Point, reach: f64) -> f64 {
+    (bx - ax).abs() * (2.0 * reach / (by - ay).abs()).min(1.0) + 2.0 * reach + 2.0
+}
+
 fn segment_distance((px, py): Point, (ax, ay): Point, (bx, by): Point) -> f64 {
     let (dx, dy) = (bx - ax, by - ay);
     let length = dx * dx + dy * dy;
@@ -462,6 +509,25 @@ impl Shape {
         }
     }
 
+    fn cost(&self, space: &Space, bounds: Bounds) -> usize {
+        let area = bounds.width() * bounds.height();
+        match self {
+            Self::Rect { .. } | Self::Circle { .. } => 2 * area,
+            Self::Path { points, half, .. } => {
+                segments(points, half + 1.0, space, bounds).fold(area, |cost, (a, b, rows)| {
+                    let columns = (row_reach(a, b, half + 1.0).ceil() as usize).min(rows.width());
+                    cost.saturating_add(rows.height() * columns)
+                })
+            }
+            Self::Text { glyphs, halo, .. } => glyphs
+                .iter()
+                .map(OutlinedGlyph::px_bounds)
+                .fold(area.saturating_mul((2 * halo + 1).saturating_pow(2) + 2), |cost, b| {
+                    cost.saturating_add((b.width() * b.height()) as usize)
+                }),
+        }
+    }
+
     fn draw(&self, canvas: &mut Canvas, space: &Space, bounds: Bounds) {
         match self {
             Self::Rect { rect, paints } => {
@@ -484,22 +550,15 @@ impl Shape {
                 canvas.paint(&Mask::from_fn(bounds, ring), paints.stroke);
             }
             Self::Path { points, color, half } => {
+                let reach = half + 1.0;
                 let mut mask = Mask::new(bounds);
-                let ends: Vec<_> = if points.len() == 1 {
-                    vec![(points[0], points[0])]
-                } else {
-                    points.windows(2).map(|w| (w[0], w[1])).collect()
-                };
-                for (a, b) in ends {
-                    let pad = half + 1.0;
-                    let Some(area) = space
-                        .clip((a.0.min(b.0) - pad, a.1.min(b.1) - pad), (a.0.max(b.0) + pad, a.1.max(b.1) + pad))
-                        .and_then(|area| area.intersect(bounds))
-                    else {
-                        continue;
-                    };
-                    for (x, y) in area.pixels() {
-                        mask.raise(x, y, half + 0.5 - segment_distance((x as f64 + 0.5, y as f64 + 0.5), a, b));
+                for (a, b, area) in segments(points, reach, space, bounds) {
+                    for y in area.y0..area.y1 {
+                        let center = y as f64 + 0.5;
+                        let Some((left, right)) = row_span(a, b, center, reach) else { continue };
+                        for x in (left.floor() as usize).max(area.x0)..((right.ceil() + 1.0) as usize).min(area.x1) {
+                            mask.raise(x, y, half + 0.5 - segment_distance((x as f64 + 0.5, center), a, b));
+                        }
                     }
                 }
                 canvas.paint(&mask, *color);
@@ -746,6 +805,21 @@ mod tests {
         frame.paint(&mut annotations, &display(320, 180));
         assert_eq!(frame.at(0, 0), BLUE);
         assert_eq!(frame.at(319, 179), BLUE);
+    }
+
+    #[test]
+    fn costly_drawings_stay_out_of_the_video() {
+        let overlay = Arc::new(OverlayState::new());
+        let blue = Some("#0000ff");
+        overlay.apply_command(&ink(InkTool::Pen, &[(20.0, 20.0), (60.0, 20.0)], None, blue));
+        let zigzag: Vec<_> = (0..7690).map(|i| if i % 2 == 0 { (0.0, 0.0) } else { (1279.0, 719.0) }).collect();
+        overlay.apply_command(&ink(InkTool::Pen, &zigzag, None, blue));
+        overlay.apply_command(&ink(InkTool::Pen, &[(20.0, 700.0), (60.0, 700.0)], None, blue));
+        let mut frame = Frame::new(1280, 720, BLACK);
+        frame.paint(&mut Annotations::new(overlay), &display(1280, 720));
+        assert_eq!(frame.at(40, 20), BLUE);
+        assert_eq!(frame.at(40, 700), BLUE);
+        assert_eq!(frame.at(640, 360), BLACK);
     }
 
     #[test]
