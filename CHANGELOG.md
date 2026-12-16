@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0](https://github.com/OttoOps/opendyv/compare/v0.23.0...v0.24.0) - 2026-12-16
+
+### Added
+
+- *(platform)* add the privacy policy model
+
+### Fixed
+
+- *(platform)* map picture pixels to the desktop
+- *(platform)* harden profile switches and globs
+
 ## [0.23.0](https://github.com/OttoOps/opendyv/compare/v0.22.1...v0.23.0) - 2026-12-16
 
 ### Added
