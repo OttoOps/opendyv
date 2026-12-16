@@ -2302,6 +2302,8 @@ fn build_command_timing(
     start_at: Instant,
     execution_ms: u64,
 ) -> CommandTiming {
+    // Zero is a missing capture timestamp, not a sample from the NTP epoch.
+    let input_video_capture_ntp_ms = input_video_capture_ntp_ms.filter(|&ms| ms != 0);
     CommandTiming {
         command_id: command_id.to_string(),
         input_video_capture_ntp_ms,
@@ -6723,6 +6725,16 @@ pub(crate) mod tests {
             let sent = session.sent_results.lock().unwrap();
             assert!(sent[0].1[0].ok);
             assert_eq!(sent[0].1[0].output.as_deref(), Some("dry-run"));
+        }
+    }
+
+    #[test]
+    fn missing_video_clock_does_not_report_time_since_the_ntp_epoch() {
+        let now = Instant::now();
+        for (capture, expected) in [(None, None), (Some(0), None), (Some(975), Some(25))] {
+            let timing = build_command_timing("cmd", capture, 1000, now, now, 0);
+            assert_eq!(timing.input_video_capture_ntp_ms, capture.filter(|&ms| ms != 0));
+            assert_eq!(timing.capture_to_ready_ms, expected);
         }
     }
 
