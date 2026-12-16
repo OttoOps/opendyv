@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1](https://github.com/OttoOps/opendyv/compare/v0.22.0...v0.22.1) - 2026-12-16
+
+### Fixed
+
+- *(ci)* publish releases when signing is skipped
+
+v0.21.0 and v0.22.0 were tagged but never published as GitHub Releases ([#202](https://github.com/OttoOps/opendyv/issues/202)). This release is the first published since v0.20.0 and includes every change listed under 0.21.0 and 0.22.0.
+
 ## [0.22.0](https://github.com/OttoOps/opendyv/compare/v0.21.0...v0.22.0) - 2026-12-16
 
 ### Added
