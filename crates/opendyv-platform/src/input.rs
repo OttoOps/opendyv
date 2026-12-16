@@ -63,6 +63,10 @@ pub(crate) trait InputGuard {
         self.check_display()?;
         self.check_cancelled()
     }
+
+    fn before_restore_hold(&self) -> Result<(), PlatformError> {
+        self.before_dispatch()
+    }
 }
 
 impl<F: Fn() -> bool> InputGuard for F {
@@ -432,7 +436,8 @@ impl CoordMode {
 pub(crate) type DiscoverDisplays = Arc<dyn Fn() -> Result<crate::DisplayDiscovery, PlatformError> + Send + Sync>;
 
 struct SessionInput<'a> {
-    cancelled: &'a dyn Fn() -> bool,
+    request_dropped: &'a dyn Fn() -> bool,
+    teardown: &'a dyn Fn() -> bool,
     display: &'a DisplayInfo,
     mode: CoordMode,
     discover: &'a DiscoverDisplays,
@@ -440,12 +445,17 @@ struct SessionInput<'a> {
 
 impl InputGuard for SessionInput<'_> {
     fn is_cancelled(&self) -> bool {
-        (self.cancelled)()
+        (self.request_dropped)() || (self.teardown)()
     }
 
     fn check_display(&self) -> Result<(), PlatformError> {
         let (backend, space) = self.mode.layout();
         (self.discover)()?.check_input_display(self.display, backend, space)
+    }
+
+    fn before_restore_hold(&self) -> Result<(), PlatformError> {
+        // Dropping one request leaves earlier holds active until session cleanup.
+        Self { request_dropped: &|| false, ..*self }.before_dispatch()
     }
 }
 
@@ -776,10 +786,12 @@ impl WorkerState {
     fn execute(
         &mut self,
         cmd: &CommandBody,
-        is_cancelled: &dyn Fn() -> bool,
+        request_dropped: &dyn Fn() -> bool,
+        teardown: &dyn Fn() -> bool,
         discover: &DiscoverDisplays,
     ) -> Result<Option<String>, PlatformError> {
-        is_cancelled.check_cancelled()?;
+        let guard = SessionInput { request_dropped, teardown, display: &self.display, mode: self.coord_mode, discover };
+        guard.check_cancelled()?;
 
         if !is_input_command(&cmd.kind) {
             return Err(PlatformError::Input(format!(
@@ -794,7 +806,6 @@ impl WorkerState {
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
         let invalidated = driver.take_invalidated_holds();
         self.held.apply_invalidation(invalidated);
-        let guard = SessionInput { cancelled: is_cancelled, display: &self.display, mode: self.coord_mode, discover };
         execute_on_driver(driver, &self.display, self.coord_mode, &mut self.held, cmd, &guard)
     }
 
@@ -826,12 +837,11 @@ fn run_input_worker(
     while let Ok(req) = rx.recv() {
         match req {
             WorkerRequest::Execute { teardown_epoch: epoch, cancellation, cmd, reply } => {
-                let is_cancelled = || {
-                    reply.is_closed()
-                        || signals.teardown_epoch.load(Ordering::Acquire) != epoch
+                let teardown = || {
+                    signals.teardown_epoch.load(Ordering::Acquire) != epoch
                         || is_command_cancelled(cancellation.as_ref())
                 };
-                let res = state.execute(&cmd, &is_cancelled, &signals.discover);
+                let res = state.execute(&cmd, &|| reply.is_closed(), &teardown, &signals.discover);
                 let _ = reply.send(res);
             }
             WorkerRequest::ReleaseAll { reply } => {
@@ -1421,7 +1431,7 @@ fn click_key(
     if driver.needs_shift_reassert_after_unicode_click()
         && matches!(key, Key::Unicode(_))
         && held.is_key_confirmed_held(Key::Shift)
-        && let Err(err) = guard.check_display().and_then(|()| driver.key(Key::Shift, Direction::Press))
+        && let Err(err) = guard.before_restore_hold().and_then(|()| driver.key(Key::Shift, Direction::Press))
     {
         held.record_release_uncertain(HeldInput::Key(Key::Shift));
         warn!("Failed to re-assert held Shift after Unicode key click: {err}");
@@ -2782,6 +2792,46 @@ mod tests {
         assert!(blocked.error.unwrap().contains("uncertain"));
         exec.release_all().await.unwrap();
         assert!(exec.execute("next", &hotkey).await.ok);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn cancellation_during_x11_shift_restore_discovery_skips_the_press() {
+        let state = Arc::new(Mutex::new(MockDriverState::default()));
+        let driver = MockDriver { state: Arc::clone(&state), x11_mode: true };
+        let observed = Arc::clone(&state);
+        let (cancel, signal) = tokio::sync::watch::channel(false);
+        let exec = DesktopCommandExecutor::new_with_resolved_backend(
+            ExecutorConfig { dry_run: false, display: test_display(), force_backend: Some(InputBackendKind::Enigo) },
+            DisplayServer::X11,
+            InputBackendKind::Enigo,
+            Arc::new(OverlayState::new()),
+            Box::new(move |_| Ok((Box::new(driver), CoordMode::X11I16))),
+            CoordMode::X11I16,
+            Arc::new(move || {
+                if matches!(
+                    observed.lock().unwrap().events.last(),
+                    Some(DriverEvent::Key { key: Key::Unicode('+'), direction: Direction::Release })
+                ) {
+                    cancel.send_replace(true);
+                }
+                Ok(DisplayDiscovery::with_authority(vec![test_display()], DisplayCoordinateSpace::Physical, true))
+            }),
+        )
+        .unwrap();
+        assert!(exec.execute("hold", &parse_dsl_line("hold shift").unwrap()).await.ok);
+        let plus = parse_dsl_line("press plus").unwrap();
+        let result = exec.execute_cancellable("plus", &plus, Some(&signal)).await;
+        assert!(result.error.unwrap().contains("cancelled"));
+        assert_eq!(
+            state.lock().unwrap().events,
+            [
+                DriverEvent::Key { key: Key::Shift, direction: Direction::Press },
+                DriverEvent::Key { key: Key::Unicode('+'), direction: Direction::Press },
+                DriverEvent::Key { key: Key::Unicode('+'), direction: Direction::Release },
+                DriverEvent::Key { key: Key::Shift, direction: Direction::Release },
+            ]
+        );
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
