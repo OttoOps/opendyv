@@ -9,6 +9,10 @@ Participation follows the [Code of Conduct](CODE_OF_CONDUCT.md). Report
 suspected vulnerabilities through the private route in the
 [security policy](SECURITY.md).
 
+After your first contribution lands on `main`, we credit your work in the
+[contributors list](CONTRIBUTORS.md). Let us know in your pull request if you
+prefer a particular name or handle, or would rather be left off the list.
+
 ## Contributor signoff
 
 Every human author, the maintainer included, must certify their contributions

@@ -103,6 +103,8 @@ stays open until both native Ubuntu desktop results are recorded.
 
 ## Contributing
 
+Thanks to [everyone who has contributed to opendyv](.github/CONTRIBUTORS.md).
+
 Every commit carries a DCO signoff (`git commit -s`), and pull requests merge
 with rebase. The [contribution guide](.github/CONTRIBUTING.md) has the rest.
 Report vulnerabilities privately through the [security policy](.github/SECURITY.md).
