@@ -1,0 +1,38 @@
+{
+  "check_runs": [
+    {
+      "name": "CodeRabbit",
+      "app": {
+        "slug": "coderabbitai"
+      },
+      "head_sha": "8679d87d74896a4ee648abf2d3c1c34d82a883f2",
+      "status": "completed",
+      "conclusion": "skipped",
+      "started_at": "2026-12-16T12:50:50Z",
+      "completed_at": "2026-12-16T12:50:50Z",
+      "output": {
+        "title": "Review skipped: automatic reviews are disabled",
+        "summary": "Result: Skipped - Review skipped: automatic reviews are disabled\nRun ID: `6c0a67aa-daeb-4c5e-a623-3ecc06c2276c`\nCodeRabbit Review: [Open CodeRabbit Review](https://app.coderabbit.ai/change-stack/OttoOps/opendyv/pull/177)\n\n| Step | Status | Time |\n| --- | --- | --- |\n| Prepare review scope | Skipped | 1s 211ms |\n| Prepare repository workspace | Skipped | 0s |\n| Run analysis checks | Skipped | 0s |\n| Generate review feedback | Skipped | 0s |\n| Publish review results | Skipped | 0s |\n| Time taken | | 1s 212ms |",
+        "text": null,
+        "annotations_count": 0
+      }
+    },
+    {
+      "name": "HeyDeer Review",
+      "app": {
+        "slug": "heydeer"
+      },
+      "head_sha": "8679d87d74896a4ee648abf2d3c1c34d82a883f2",
+      "status": "completed",
+      "conclusion": "skipped",
+      "started_at": "2026-12-16T12:50:49Z",
+      "completed_at": "2026-12-16T12:50:49Z",
+      "output": {
+        "title": "Review skipped: excluded by automatic review filters",
+        "summary": "This pull request doesn’t match the repository’s automatic review filters, so HeyDeer didn’t review it. To request a review, comment `@heydeer review` or select Review this revision.",
+        "text": null,
+        "annotations_count": 0
+      }
+    }
+  ]
+}
