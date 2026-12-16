@@ -297,12 +297,16 @@ jobs:
             recent_body=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
               --jq "[.[] | select(.user.login == \"chatgpt-codex-connector[bot]\" and (.created_at >= \"$commit_date\"))] | last | .body // \"\"" || true)
             if [[ $sha == "$head" && $status == completed ]]; then
-              set_result pass "Codex reviewed $short; resolve its threads to merge"
+              if [[ $(jq -r '.code_review.has_unresolved_findings // false' <<<"$state") == true ]]; then
+                set_result fail "Codex has unresolved findings on $short; fix or resolve its threads"
+              else
+                set_result pass "Codex reviewed $short; resolve its threads to merge"
+              fi
             elif [[ $sha == "$head" && $status =~ ^(failed|error|errored|cancelled|canceled|skipped)$ ]]; then
               if [[ -n $recent_body ]] && is_credit_or_rate_limited "$recent_body"; then
                 set_result throttled "Codex credit/rate-limited on $short"
               else
-                set_result fail "Codex review $status on $short; comment @codex review to retry"
+                set_result pending "Codex review $status on $short; comment @codex review to retry"
               fi
             elif [[ -n $recent_body ]] && is_credit_or_rate_limited "$recent_body"; then
               set_result throttled "Codex credit/rate-limited on $short"
@@ -332,6 +336,8 @@ jobs:
               set_result pass "HeyDeer reviewed $short; resolve its threads to merge"
             elif heydeer_throttled "$conclusion" "$title" "$summary" "$run"; then
               set_result throttled "HeyDeer credit/rate-limited on $short"
+            elif [[ $conclusion == skipped && "${title,,} ${summary,,}" == *'automatic review filters'* ]]; then
+              set_result skipped "HeyDeer skipped $short (review filters)"
             elif [[ $conclusion =~ ^(cancelled|skipped)$ ]]; then
               set_result pending "HeyDeer review $conclusion on $short; comment @heydeer review to retry"
             else
@@ -352,62 +358,72 @@ jobs:
           }
 
           eval_chain() {
-            local raw r rounds r_kind r_msg first_pass='' first_fail='' first_pending='' first_pending_name=''
-            local -a reviewers=() throttled_names=()
+            local raw r rounds r_kind r_msg names candidate='' first_pass='' first_fail='' first_pending=''
+            local -a configured=() order=() throttled=() blocked=() unavailable=()
+            local -A kind=()
             IFS=',' read -r -a raw <<<"$REVIEWER"
             for r in "${raw[@]}"; do
               r=${r//[[:space:]]/}
               r=${r,,}
               [[ -n $r ]] || continue
               case $r in
-                coderabbit|codex|heydeer|copilot) reviewers+=("$r") ;;
+                coderabbit|codex|heydeer|copilot)
+                  [[ " ${configured[*]} " == *" $r "* ]] || configured+=("$r") ;;
                 *) post failure "Unknown AI_REVIEWER '$r'; use coderabbit, codex, heydeer or copilot"; return ;;
               esac
             done
-            if [[ ${#reviewers[@]} -eq 0 ]]; then
+            if [[ ${#configured[@]} -eq 0 ]]; then
               post failure "Empty AI_REVIEWER; use coderabbit, codex, heydeer or copilot"
               return
             fi
-            for r in "${reviewers[@]}"; do
+            order=("${configured[@]}")
+            for r in heydeer coderabbit codex copilot; do
+              [[ " ${configured[*]} " == *" $r "* ]] || order+=("$r")
+            done
+            for r in "${order[@]}"; do
               r_kind='' r_msg=''
               "eval_$r"
+              kind[$r]=$r_kind
               case $r_kind in
-                fail)
-                  if [[ -z $first_fail ]]; then first_fail=$r_msg; fi
-                  ;;
-                pass)
-                  if [[ -z $first_pass ]]; then first_pass=$r_msg; fi
-                  ;;
-                throttled)
-                  throttled_names+=("$r")
-                  ;;
+                fail) [[ -n $first_fail ]] || first_fail=$r_msg ;;
+                pass) [[ -n $first_pass ]] || first_pass=$r_msg ;;
+                throttled) unavailable+=("$r (credit/rate limit)") ;;
+                skipped) unavailable+=("$r (review filters)") ;;
                 pending)
-                  if [[ -z $first_pending ]]; then
+                  if [[ -z $candidate ]]; then
+                    candidate=$r
                     first_pending=$r_msg
-                    first_pending_name=$r
                   fi
                   ;;
+              esac
+            done
+            for r in "${configured[@]}"; do
+              case ${kind[$r]} in
+                throttled) throttled+=("$r"); blocked+=("$r") ;;
+                skipped) blocked+=("$r") ;;
               esac
             done
             if [[ -n $first_fail ]]; then
               post failure "$first_fail"
             elif [[ -n $first_pass ]]; then
               post success "$first_pass"
-            elif [[ ${#throttled_names[@]} -eq ${#reviewers[@]} ]]; then
-              local names
-              names=$(IFS=','; echo "${throttled_names[*]}")
+            elif [[ ${#throttled[@]} -eq ${#configured[@]} ]]; then
+              names=$(IFS=','; echo "${throttled[*]}")
               if is_first_party_pr && rounds=$(review_loop_rounds); then
                 post success "$names credit/rate-limited on $short; passed via review-loop ($rounds rounds)"
               else
                 post pending "$names credit/rate-limited on $short; needs review-loop provenance or maintainer skip"
               fi
-            elif [[ ${#throttled_names[@]} -gt 0 && -n $first_pending_name ]]; then
-              local names hint
-              names=$(IFS=','; echo "${throttled_names[*]}")
-              hint=$(reviewer_hint "$first_pending_name")
-              post pending "$names credit/rate-limited on $short; try $first_pending_name ($hint)"
-            else
+            elif [[ -n $candidate && ${#blocked[@]} -eq 0 ]]; then
               post pending "$first_pending"
+            else
+              names=$(IFS=','; echo "${unavailable[*]}")
+              names=${names//,/, }
+              if [[ -n $candidate ]]; then
+                post pending "$names unavailable on $short; try $candidate ($(reviewer_hint "$candidate"))"
+              else
+                post pending "$names unavailable on $short; needs a maintainer skip"
+              fi
             fi
           }
 

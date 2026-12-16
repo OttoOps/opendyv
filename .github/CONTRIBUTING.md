@@ -236,13 +236,20 @@ problem or suggesting a change, and allow time for maintainer review.
 ## AI review
 
 Merging into `main` needs the `ai-review` status to pass. The `ai-review gate`
-workflow sets it on the head commit from the configured AI reviewer: pending
-until that reviewer has accepted the head commit, success once it has, and
-failure if it rejects it. A push resets it to pending. The workflow passes
+workflow sets it on the head commit from the supported AI reviewers: pending
+until one of them has accepted the head commit, success once one has, and
+failure if any of them rejects it. A push resets it to pending. The workflow passes
 release pull requests from `ottoops-release-bot`, whose changes were reviewed
 before they merged. When the reviewer is unavailable, a maintainer adds the
 `ai-review-skip` label to pass the check, or, on a pull request from a fork,
 comments `/ai-review skip`.
+
+On a pull request from a fork, reviewer comments, check runs and the
+`ai-review relay` workflow set the status. GitHub may hold the gate's own
+`pull_request` and `pull_request_review` runs for a maintainer's approval. A
+held run that nobody approves, for example because the pull request merged
+first, expires and shows as a failed run with no jobs. It does not change
+`ai-review`.
 
 For either skip, the gate checks that the person who last added the label or
 posted the command has write, maintain or admin permission on the repository.
@@ -251,12 +258,23 @@ anyone else, actions by bots or through GitHub Apps, and skips whose author
 or permission it cannot verify. It logs why it ignored the skip and continues
 with the other checks.
 
-The repository variable `AI_REVIEWER` picks one reviewer or a comma-separated
-fallback chain (for example `heydeer,coderabbit` or
-`heydeer,coderabbit,codex,copilot`), defaulting to `heydeer` when unset.
-Any reviewer in the chain passing on the head commit passes `ai-review` as
-long as no reviewer in the chain rejected that commit. When every reviewer in
-the chain is verified as credit-limited or rate-limited on the head commit,
+The gate reads all four supported reviewers, `heydeer`, `coderabbit`, `codex`
+and `copilot`, on every run, so a review a maintainer requests later counts as
+soon as it lands. Any of them passing on the head commit passes `ai-review` as
+long as none of them rejected that commit. A rejection from any reviewer wins
+over a pass from another, and reviews of an older commit never count.
+
+The repository variable `AI_REVIEWER` names one reviewer or a comma-separated
+chain (for example `heydeer,coderabbit` or
+`heydeer,coderabbit,codex,copilot`), defaulting to `heydeer` when unset. It
+sets the order the gate reports reviewers in and the reviewer it waits for,
+not which reviews count. While nothing has passed, the pending status names
+the first reviewer in the chain that is still to review. When the reviewers in
+the chain are credit-limited, rate-limited or not reviewing the pull request,
+it names one that can run instead, such as `try codex (@codex review)`, taking
+the chain first and then `heydeer`, `coderabbit`, `codex` and `copilot`.
+When every reviewer in the chain is verified as credit-limited or rate-limited
+on the head commit,
 the gate passes automatically for first-party same-repository pull requests
 whose description carries a `Reviewed with review-loop: <N> rounds with ...`
 line with at least one round. Start the line in the first column of a
@@ -280,14 +298,18 @@ this fallback.
   limit, such as "Insufficient credits" or "Rate limit exceeded". A finding
   about quota or rate limits still blocks the pull request. A skipped or
   cancelled review leaves the status pending unless HeyDeer reports exhaustion
-  and a fallback applies. The gate also recognizes HeyDeer's insufficient
+  and a fallback applies. A review skipped because the pull request is
+  excluded by HeyDeer's automatic review filters means HeyDeer is not
+  reviewing it: the status waits for another reviewer and names one to ask.
+  This does not count as a service limit, so the review-loop fallback does
+  not apply. The gate also recognizes HeyDeer's insufficient
   credits marker on skipped and action-required checks. HeyDeer reads `AGENTS.md`
   and `CLAUDE.md` from the pull request and `REVIEW.md` from `main`; its other
   settings are in the HeyDeer app.
 - `coderabbit`: [CodeRabbit](https://www.coderabbit.ai/) automatic reviews
-  are off in `.coderabbit.yaml`. When `AI_REVIEWER` includes `coderabbit`,
-  comment `@coderabbitai review` to request a review of the latest commit.
-  The status passes when CodeRabbit approves the head commit. Only
+  are off in `.coderabbit.yaml`. Comment `@coderabbitai review` to request a
+  review of the latest commit. The status passes when CodeRabbit approves the
+  head commit and fails while it requests changes on it. Only
   Major and Critical findings block: it requests changes for those and
   approves once its threads are resolved. Minor and Trivial findings are
   advisory. To have it review again from scratch, a member of the OttoOps
@@ -295,7 +317,10 @@ this fallback.
 - `codex`: [Codex code review](https://learn.chatgpt.com/docs/third-party/github)
   comments with P0 and P1 findings and keeps a summary comment that records
   which commit it reviewed. The status passes once that review of the head
-  commit has finished; comment `@codex review` to ask again.
+  commit has finished with no unresolved findings, and fails while the summary
+  reports unresolved findings on the head commit. A Codex review that fails
+  or is cancelled leaves the status pending; comment `@codex review` to ask
+  again.
 - `copilot`: [GitHub Copilot code review](https://docs.github.com/en/copilot/using-github-copilot/code-review/using-copilot-code-review)
   posts its review as `copilot-pull-request-reviewer[bot]`. The status passes
   once that review of the head commit is submitted.

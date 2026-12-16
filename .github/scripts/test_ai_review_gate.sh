@@ -2,16 +2,19 @@
 set -euo pipefail
 
 command -v cmark-gfm >/dev/null || { echo "Install cmark-gfm to run the offline tests" >&2; exit 1; }
-workflow=$(dirname "$0")/../workflows/ai-review-gate.yml
+here=$(cd "$(dirname "$0")" && pwd)
+workflow=$here/../workflows/ai-review-gate.yml
 RUNNER_TEMP=$(mktemp -d)
 trap 'rm -rf "$RUNNER_TEMP"' EXIT
 GITHUB_EVENT_PATH=$RUNNER_TEMP/event.json
+FIXTURES=$RUNNER_TEMP/fixtures
+mkdir -p "$FIXTURES"
 sed -n '/^        run: |$/,$ { s/^          //p; }' "$workflow" > "$RUNNER_TEMP/gate.sh"
 default=$(sed -n "s/.*REVIEWER: .*vars.AI_REVIEWER || '\([^']*\)'.*/\1/p" "$workflow")
 
-export REPO=example/project PR=1 RUNNER_TEMP GITHUB_EVENT_PATH REVIEWER SKIP_COMMAND
-export fixture_repo fixture_labels fixture_permission fixture_body fixture_title fixture_summary fixture_conclusion
-export fixture_text='' fixture_annotations=0
+export REPO=example/project PR=1 RUNNER_TEMP GITHUB_EVENT_PATH FIXTURES REVIEWER SKIP_COMMAND fixture_permission
+fixture_dir='' fixture_head=abc1234 fixture_text='' fixture_annotations=0
+fixture_coderabbit='' fixture_coderabbit_sha='' fixture_coderabbit_comment='' fixture_codex='' fixture_copilot=''
 provenance='Reviewed with review-loop: 2 rounds with Example'
 failures=0
 cases=0
@@ -19,32 +22,36 @@ cases=0
 cat > "$RUNNER_TEMP/gh" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-route='' filter='.'
+route='' filter='.' check_name='' state=''
 for arg in "$@"; do
   case $arg in
     repos/*) route=${arg#repos/"$REPO"/} ;;
     --jq) filter=${!#} ;;
-    state=*) printf '%s\n' "${arg#state=}" >> "$RUNNER_TEMP/status" ;;
+    check_name=*) check_name=${arg#check_name=} ;;
+    state=*) state=${arg#state=} ;;
   esac
 done
+route=${route%%\?*}
 case $route in
-  pulls/1)
-    jq -n --arg body "$fixture_body" --arg repo "$fixture_repo" --argjson labels "$fixture_labels" \
-      '{head:{sha:"abc1234",repo:{full_name:$repo}},user:{login:"author",type:"User"},$body,$labels}'
+  "pulls/$PR") cat "$FIXTURES/pull.json"; exit ;;
+  "pulls/$PR/reviews") data=$(cat "$FIXTURES/reviews.json") ;;
+  "issues/$PR/comments") data=$(cat "$FIXTURES/comments.json") ;;
+  "issues/$PR/events") data=$(cat "$FIXTURES/events.json") ;;
+  collaborators/*/permission)
+    login=${route#collaborators/} login=${login%/permission}
+    if [[ $login != reviewer ]]; then data='{"permission":"write"}'
+    elif [[ $fixture_permission == error ]]; then exit 1
+    else data="{\"permission\":\"$fixture_permission\"}"; fi ;;
+  commits/*/check-runs)
+    data=$(jq --arg name "$check_name" '.check_runs |= map(select($name == "" or .name == $name))' \
+      "$FIXTURES/check-runs.json") ;;
+  commits/*) data=$(cat "$FIXTURES/commit.json") ;;
+  statuses/*)
+    if [[ ${route#statuses/} != "$(jq -r .head.sha "$FIXTURES/pull.json")" ]]; then
+      echo "Status posted to ${route#statuses/}, not the head" >&2; exit 1
+    fi
+    printf '%s\n' "$state" >> "$RUNNER_TEMP/status"
     exit ;;
-  collaborators/author/permission) data='{"permission":"write"}' ;;
-  collaborators/reviewer/permission)
-    if [[ $fixture_permission == error ]]; then exit 1; fi
-    data="{\"permission\":\"$fixture_permission\"}" ;;
-  issues/1/events*)
-    data='[{"id":1,"event":"labeled","label":{"name":"ai-review-skip"},"actor":{"login":"reviewer","type":"User"}}]' ;;
-  commits/abc1234/check-runs)
-    data=$(jq -n --arg title "$fixture_title" --arg summary "$fixture_summary" --arg conclusion "$fixture_conclusion" \
-      --arg text "$fixture_text" --argjson annotations_count "$fixture_annotations" \
-      '{check_runs:[{app:{slug:"heydeer"},status:"completed",$conclusion,output:{$title,$summary,$text,$annotations_count}}]}') ;;
-  pulls/1/reviews)
-    data='[{"user":{"login":"coderabbitai[bot]"},"commit_id":"abc1234","state":"APPROVED"}]' ;;
-  statuses/abc1234) exit ;;
   *) echo "Unexpected gh call: $*" >&2; exit 1 ;;
 esac
 jq -r "$filter" <<<"$data"
@@ -52,14 +59,62 @@ MOCK
 chmod +x "$RUNNER_TEMP/gh"
 export PATH="$RUNNER_TEMP:$PATH"
 
+write_fixtures() {
+  local sha=$fixture_head comments
+  jq -n --arg sha "$sha" --arg body "$fixture_body" --arg repo "$fixture_repo" --argjson labels "$fixture_labels" \
+    '{head:{$sha,repo:{full_name:$repo}},user:{login:"author",type:"User"},$body,$labels}' > "$FIXTURES/pull.json"
+  jq -n '{commit:{committer:{date:"2026-01-01T00:00:00Z"}}}' > "$FIXTURES/commit.json"
+  jq -n '[{id:1,event:"labeled",label:{name:"ai-review-skip"},actor:{login:"reviewer",type:"User"}}]' \
+    > "$FIXTURES/events.json"
+  jq -n --arg conclusion "$fixture_conclusion" --arg title "$fixture_title" --arg summary "$fixture_summary" \
+    --arg text "$fixture_text" --argjson annotations_count "$fixture_annotations" \
+    '{check_runs:[if $conclusion == "" then empty else
+      {name:"HeyDeer Review",app:{slug:"heydeer"},status:"completed",$conclusion,
+       started_at:"2026-01-01T00:01:00Z",output:{$title,$summary,$text,$annotations_count}} end]}' \
+    > "$FIXTURES/check-runs.json"
+  jq -n --arg sha "$sha" --arg coderabbit "$fixture_coderabbit" --arg coderabbit_sha "${fixture_coderabbit_sha:-$sha}" \
+    --arg copilot "$fixture_copilot" \
+    '[if $coderabbit == "" then empty else
+       {user:{login:"coderabbitai[bot]"},commit_id:$coderabbit_sha,state:$coderabbit} end,
+     if $copilot == "" then empty else
+       {id:2,user:{login:"copilot-pull-request-reviewer[bot]"},commit_id:$copilot,state:"COMMENTED"} end]' \
+    > "$FIXTURES/reviews.json"
+  comments='[]'
+  if [[ -n $fixture_coderabbit_comment ]]; then
+    comments=$(jq --arg body "$fixture_coderabbit_comment" \
+      '. + [{user:{login:"coderabbitai[bot]"},created_at:"2026-01-01T00:02:00Z",$body}]' <<<"$comments")
+  fi
+  if [[ -n $fixture_codex ]]; then
+    comments=$(jq --argjson review "$fixture_codex" \
+      '. + [{user:{login:"chatgpt-codex-connector[bot]"},created_at:"2026-01-01T00:03:00Z",
+             body:"<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 \({code_review:$review} | tojson) -->\nCodex Review Summary"}]' \
+      <<<"$comments")
+  fi
+  printf '%s\n' "$comments" > "$FIXTURES/comments.json"
+}
+
 expect() {
-  local expected=$1 name=$2 actual
+  local expected=$1 name=$2 description=${3:-} actual
   : > "$RUNNER_TEMP/status"
-  bash "$RUNNER_TEMP/gate.sh" > "$RUNNER_TEMP/log"
-  actual=$(cat "$RUNNER_TEMP/status")
+  if [[ -n $fixture_dir ]]; then
+    cp "$fixture_dir"/{pull,reviews,comments,check-runs,commit}.json "$FIXTURES/"
+    cp "$fixture_dir/event.json" "$GITHUB_EVENT_PATH"
+  else
+    write_fixtures
+  fi
+  bash "$RUNNER_TEMP/gate.sh" > "$RUNNER_TEMP/log" 2>&1 || true
+  if grep -q 'Unexpected gh call' "$RUNNER_TEMP/log"; then
+    actual='an unmocked gh call'
+  else
+    actual=$(cat "$RUNNER_TEMP/status")
+  fi
   ((cases+=1))
   if [[ $actual != "$expected" ]]; then
     echo "FAIL $name: expected $expected, got $actual"
+    cat "$RUNNER_TEMP/log"
+    ((failures+=1))
+  elif [[ -n $description ]] && ! grep -qF -- "$description" "$RUNNER_TEMP/log"; then
+    echo "FAIL $name: description lacks [$description]"
     cat "$RUNNER_TEMP/log"
     ((failures+=1))
   fi
@@ -70,12 +125,56 @@ fixture_body=$provenance fixture_conclusion=failure fixture_title='Changes reque
 expect failure 'default reviewer rejects'
 fixture_conclusion=success
 expect success 'default reviewer accepts'
-fixture_conclusion=failure
-REVIEWER=coderabbit
+fixture_conclusion=''
+expect pending 'default reviewer has not started' 'Waiting for HeyDeer to review abc1234'
+REVIEWER=coderabbit fixture_coderabbit=APPROVED
 expect success 'configured CodeRabbit'
-REVIEWER=heydeer,coderabbit
-expect failure 'HeyDeer rejection overrides CodeRabbit approval'
 REVIEWER=heydeer
+expect success 'CodeRabbit approval outside AI_REVIEWER' 'CodeRabbit approved abc1234'
+fixture_coderabbit_sha=0000000
+expect pending 'CodeRabbit approval of an older commit'
+fixture_coderabbit_sha='' fixture_conclusion=failure
+for REVIEWER in heydeer,coderabbit coderabbit; do
+  expect failure "HeyDeer rejection overrides CodeRabbit approval with AI_REVIEWER=$REVIEWER"
+done
+fixture_coderabbit='' fixture_copilot=abc1234 fixture_conclusion=''
+expect success 'Copilot review outside AI_REVIEWER'
+fixture_copilot=''
+
+codex_head='{"commit_sha":"abc1234","has_any_findings":false,"has_unresolved_findings":false,"status":"completed"}'
+codex_findings='{"commit_sha":"abc1234","has_any_findings":true,"has_unresolved_findings":true,"status":"completed"}'
+codex_stale='{"commit_sha":"0000000","has_any_findings":false,"has_unresolved_findings":false,"status":"completed"}'
+REVIEWER=heydeer fixture_conclusion=skipped fixture_title='Review skipped: excluded by automatic review filters'
+fixture_summary="This pull request doesn't match the repository's automatic review filters, so HeyDeer didn't review it."
+fixture_coderabbit=APPROVED
+expect success '#145: HeyDeer filtered out, CodeRabbit approved the head'
+fixture_coderabbit=''
+expect pending 'HeyDeer filtered out, nothing else reviewed, no review-loop fallback' 'try coderabbit (@coderabbitai review)'
+fixture_coderabbit_comment='<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->'
+expect pending 'HeyDeer filtered out, CodeRabbit rate-limited' 'try codex (@codex review)'
+fixture_codex=$codex_head
+expect success '#177: HeyDeer filtered out, Codex reviewed the head' 'Codex reviewed abc1234'
+fixture_coderabbit_comment=''
+fixture_codex=$codex_findings
+expect failure 'Codex unresolved findings on the head' 'Codex has unresolved findings on abc1234'
+fixture_codex=$codex_stale
+expect pending 'Codex review of an older commit'
+REVIEWER=codex
+expect pending 'configured Codex review of an older commit' 'Waiting for Codex to review abc1234'
+fixture_codex='{"commit_sha":"abc1234","status":"failed"}'
+expect pending 'Codex review failed on the head' 'comment @codex review to retry'
+fixture_coderabbit=APPROVED
+expect success 'a failed Codex run does not override a CodeRabbit approval'
+fixture_coderabbit=''
+fixture_codex=$codex_head fixture_coderabbit=CHANGES_REQUESTED
+for REVIEWER in heydeer codex; do
+  expect failure "CodeRabbit changes requested overrides Codex with AI_REVIEWER=$REVIEWER"
+done
+fixture_codex='' fixture_coderabbit='' fixture_conclusion=''
+REVIEWER=heydeer fixture_coderabbit_comment='<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->'
+expect pending 'CodeRabbit limit outside AI_REVIEWER keeps the HeyDeer wait' 'Waiting for HeyDeer to review abc1234'
+fixture_coderabbit_comment=''
+REVIEWER=heydeer fixture_conclusion=failure fixture_title='Changes requested'
 fixture_summary='Rate limit exceeded'
 expect failure 'finding with quota diagnostic in summary'
 fixture_title='Fix rate-limit handling' fixture_summary='Incorrect retry after too many requests'
@@ -225,6 +324,10 @@ SKIP_COMMAND=false fixture_labels='[{"name":"ai-review-skip"}]'
 expect success 'skip label by writer'
 fixture_permission='read'
 expect failure 'ignore label by reader'
+
+fixture_dir=$here/fixtures/ai-review-gate/pr177
+SKIP_COMMAND=false REVIEWER=heydeer REPO=OttoOps/opendyv PR=$(jq -r .issue.number "$fixture_dir/event.json")
+expect success '#177 replay: Codex state edit on head 8679d87' 'Codex reviewed 8679d87'
 
 echo "$cases cases, $failures failures"
 exit "$failures"
