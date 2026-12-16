@@ -3,14 +3,13 @@ use std::sync::Arc;
 use ab_glyph::{Font, FontRef, GlyphId, OutlinedGlyph, PxScale, ScaleFont, point};
 use opendyv_protocol::CommandPoint;
 
-use super::{OverlayDrawable, OverlayState, OverlayStyle, normalized};
+use super::{OverlayDrawable, OverlayState, OverlayStyle, drawing_color, normalized};
 use crate::DisplayInfo;
 
 const LABEL_SIZE: f64 = 20.0;
 const MAX_LABEL_BYTES: usize = 1024;
 const MAX_RASTER_WORK: usize = 1 << 25;
 const HALO_ALPHA: u8 = 160;
-const DEFAULT_COLOR: Rgba = [56, 189, 248, 255];
 const TRANSPARENT: Rgba = [0; 4];
 
 type Rgba = [u8; 4];
@@ -343,26 +342,6 @@ impl Fonts {
     }
 }
 
-fn hex_color(value: &str) -> Option<Rgba> {
-    let digits = value.strip_prefix('#').filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))?;
-    let nibble = |i: usize| u8::from_str_radix(&digits[i..=i], 16).ok().map(|v| v * 17);
-    let byte = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).ok();
-    match digits.len() {
-        3 => Some([nibble(0)?, nibble(1)?, nibble(2)?, 255]),
-        4 => Some([nibble(0)?, nibble(1)?, nibble(2)?, nibble(3)?]),
-        6 => Some([byte(0)?, byte(2)?, byte(4)?, 255]),
-        8 => Some([byte(0)?, byte(2)?, byte(4)?, byte(6)?]),
-        _ => None,
-    }
-}
-
-fn color(value: &str) -> Rgba {
-    match value.trim() {
-        "none" | "transparent" => TRANSPARENT,
-        hex => hex_color(hex).unwrap_or(DEFAULT_COLOR),
-    }
-}
-
 fn span(center: f64, low: f64, high: f64) -> f64 {
     ((center + 0.5).min(high) - (center - 0.5).max(low)).clamp(0.0, 1.0)
 }
@@ -417,8 +396,8 @@ struct Paints {
 impl Paints {
     fn new(style: &OverlayStyle, space: &Space) -> Self {
         Self {
-            fill: style.fill.as_deref().map_or(TRANSPARENT, color),
-            stroke: style.stroke.as_deref().map_or(TRANSPARENT, color),
+            fill: style.fill.as_deref().map_or(TRANSPARENT, drawing_color),
+            stroke: style.stroke.as_deref().map_or(TRANSPARENT, drawing_color),
             half: space.half_stroke(style.width),
         }
     }
@@ -466,7 +445,7 @@ impl Shape {
                 let unit = points.iter().all(normalized);
                 Self::Path {
                     points: points.iter().map(|p| space.point(p, unit)).collect(),
-                    color: color(value),
+                    color: drawing_color(value),
                     half: space.half_stroke(*width),
                 }
             }
@@ -475,7 +454,7 @@ impl Shape {
                     if normalized(at) { (at.x * width, at.y * height) } else { (at.x * space.sx, at.y * space.sy) };
                 Self::Text {
                     glyphs: fonts?.layout(text, anchor, LABEL_SIZE * space.scale(), space),
-                    color: color(value),
+                    color: drawing_color(value),
                     halo: space.scale().round().max(1.0) as usize,
                 }
             }
@@ -855,18 +834,5 @@ mod tests {
         assert!(changed.iter().any(|&(_, y)| y < 30));
         assert!(changed.iter().any(|&(_, y)| y > 35));
         assert!(changed.iter().all(|&(_, y)| (9..60).contains(&y)));
-    }
-
-    #[test]
-    fn colors_parse_like_the_preview() {
-        assert_eq!(color("#abc"), [0xaa, 0xbb, 0xcc, 255]);
-        assert_eq!(color("#1234"), [0x11, 0x22, 0x33, 0x44]);
-        assert_eq!(color(" #112233 "), [0x11, 0x22, 0x33, 255]);
-        assert_eq!(color("#11223344"), [0x11, 0x22, 0x33, 0x44]);
-        assert_eq!(color("none"), TRANSPARENT);
-        assert_eq!(color("transparent"), TRANSPARENT);
-        for invalid in ["", "red", "#12345", "112233", "#+1f", "#gg0000"] {
-            assert_eq!(color(invalid), DEFAULT_COLOR, "{invalid}");
-        }
     }
 }

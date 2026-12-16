@@ -11,7 +11,7 @@ use eframe::egui;
 use opendyv_auth::resolve_credentials;
 use opendyv_platform::{
     DisplayServer, GhostFrame, InputBackendKind, OverlayDrawable, detect_display_server, detect_input_backend,
-    overlay::{OverlayStyle, normalized},
+    overlay::{OverlayStyle, drawing_color, normalized},
 };
 use opendyv_protocol::{CommandPoint, MAX_EVENT_BYTES};
 
@@ -305,21 +305,8 @@ impl OpenDyvGui {
 }
 
 fn color(value: &str) -> egui::Color32 {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "none" | "transparent" => egui::Color32::TRANSPARENT,
-        "red" => egui::Color32::from_rgb(239, 68, 68),
-        "orange" => egui::Color32::from_rgb(249, 115, 22),
-        "yellow" => egui::Color32::from_rgb(234, 179, 8),
-        "green" => egui::Color32::from_rgb(34, 197, 94),
-        "cyan" => egui::Color32::from_rgb(6, 182, 212),
-        "blue" => egui::Color32::from_rgb(59, 130, 246),
-        "purple" => egui::Color32::from_rgb(168, 85, 247),
-        "pink" => egui::Color32::from_rgb(236, 72, 153),
-        "white" | "primary" => egui::Color32::WHITE,
-        "black" => egui::Color32::BLACK,
-        "gray" | "grey" | "secondary" => egui::Color32::from_rgb(156, 163, 175),
-        hex => egui::Color32::from_hex(hex).unwrap_or(egui::Color32::from_rgb(56, 189, 248)),
-    }
+    let [r, g, b, a] = drawing_color(value);
+    egui::Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
