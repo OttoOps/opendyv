@@ -168,7 +168,8 @@ impl OpenDyvGui {
         painter.rect_filled(area.rect, 6, egui::Color32::from_rgb(10, 13, 19));
         if let Some((display, _)) = self.session.view.target {
             let texture = self.video.as_ref().map(|v| v.texture.id());
-            let counts = paint_preview(&painter, area.rect.shrink(6.0), display, texture, &self.drawables);
+            let picture = self.session.view.picture;
+            let counts = paint_preview(&painter, area.rect.shrink(6.0), display, picture, texture, &self.drawables);
             if self.last_paint != Some((self.revision, counts)) {
                 self.last_paint = Some((self.revision, counts));
                 tracing::debug!(
@@ -359,6 +360,7 @@ fn paint_preview(
     painter: &egui::Painter,
     bounds: egui::Rect,
     display: egui::Vec2,
+    picture: Option<egui::Vec2>,
     video: Option<egui::TextureId>,
     items: &[OverlayDrawable],
 ) -> PaintCounts {
@@ -369,6 +371,7 @@ fn paint_preview(
     }
     let scale = (bounds.size() / display).min_elem();
     let canvas = egui::Rect::from_center_size(bounds.center(), display * scale);
+    let pixel = scale * display / picture.filter(|size| size.min_elem() > 0.0).unwrap_or(display);
     let painter = painter.with_clip_rect(canvas);
     if let Some(texture) = video {
         painter.image(
@@ -381,10 +384,10 @@ fn paint_preview(
     let clip = painter.clip_rect();
     let point = |p: &CommandPoint, unit: bool| {
         let pos = egui::vec2(p.x as f32, p.y as f32);
-        canvas.min + if unit { pos * canvas.size() } else { pos * scale }
+        canvas.min + if unit { pos * canvas.size() } else { pos * pixel }
     };
     let stroke = |width: f64, value: &str| {
-        egui::Stroke::new((width as f32 * scale).clamp(1.0, canvas.size().max_elem().max(1.0)), color(value))
+        egui::Stroke::new((width as f32 * pixel.min_elem()).clamp(1.0, canvas.size().max_elem().max(1.0)), color(value))
     };
     let paints = |style: &OverlayStyle| {
         let fill = style.fill.as_deref().map(color).unwrap_or(egui::Color32::TRANSPARENT);
@@ -396,14 +399,14 @@ fn paint_preview(
             OverlayDrawable::Rect { origin, normalized_origin, width, height, style, .. } => {
                 let normalized_size = *normalized_origin && *width <= 1.0 && *height <= 1.0;
                 let size = egui::vec2(*width as f32, *height as f32);
-                let size = if normalized_size { size * canvas.size() } else { size * scale };
+                let size = if normalized_size { size * canvas.size() } else { size * pixel };
                 let rect = egui::Rect::from_min_size(point(origin, *normalized_origin), size);
                 let (fill, edge) = paints(style);
                 egui::Shape::Rect(egui::epaint::RectShape::new(rect, 0, fill, edge, egui::StrokeKind::Middle))
             }
             OverlayDrawable::Circle { center, radius, style, .. } => {
                 let unit = normalized(center);
-                let radius_scale = if unit && *radius <= 1.0 { canvas.size().min_elem() } else { scale };
+                let radius_scale = if unit && *radius <= 1.0 { canvas.size().min_elem() } else { pixel.min_elem() };
                 let (fill, edge) = paints(style);
                 egui::Shape::Circle(egui::epaint::CircleShape {
                     center: point(center, unit),
@@ -735,7 +738,7 @@ mod tests {
         let bounds = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 200.0));
         let canvas = Rect::from_min_size(pos2(10.0, 70.0), vec2(200.0, 100.0));
         let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
-            counts = paint_preview(ui.painter(), bounds, vec2(400.0, 200.0), None, &state.snapshot());
+            counts = paint_preview(ui.painter(), bounds, vec2(400.0, 200.0), None, None, &state.snapshot());
         });
         output.textures_delta.clear();
         let shapes = output
@@ -838,6 +841,45 @@ mod tests {
         assert_eq!(unit.points, [pos2(60.0, 120.0), pos2(160.0, 95.0)]);
         assert_eq!(dot.center, pos2(60.0, 95.0));
         assert_eq!(stationary, dot);
+    }
+
+    #[tokio::test]
+    async fn pixel_annotations_land_on_the_picture_the_session_sent() {
+        let (ctx, mut app) = launcher();
+        let executor = dry_executor(app.session.overlay.clone());
+        for command in [
+            json!({"type":"computer.ink","tool":"pen","points":[[640,360]]}),
+            json!({"type":"box","from":{"x":320,"y":180},"to":{"x":960,"y":540}}),
+        ] {
+            assert!(execute(&executor, command).await.ok);
+        }
+        app.session.view.target = Some((vec2(3072.0, 1728.0), InputBackendKind::DryRun));
+        let mut paint = |picture| {
+            app.session.view.picture = picture;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 420.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.preview(ui));
+            output.textures_delta.clear();
+            let [.., dot, frame] = output.shapes.as_slice() else { panic!("expected two annotations") };
+            let (Shape::Circle(circle), Shape::Rect(rect)) = (&dot.shape, &frame.shape) else {
+                panic!("expected a dot and a box")
+            };
+            assert_eq!(dot.clip_rect, frame.clip_rect);
+            (dot.clip_rect, circle.center, rect.rect)
+        };
+        let near = |a: egui::Pos2, b: egui::Pos2| (a - b).length() < 1e-3;
+
+        let (canvas, dot, frame) = paint(Some(vec2(1280.0, 720.0)));
+        assert!((canvas.aspect_ratio() - 3072.0 / 1728.0).abs() < 1e-4);
+        assert!(near(dot, canvas.center()), "{dot:?} is not the centre of {canvas:?}");
+        let middle = Rect::from_center_size(canvas.center(), canvas.size() * 0.5);
+        assert!(near(frame.min, middle.min) && near(frame.max, middle.max), "{frame:?} is not {middle:?}");
+
+        let (canvas, dot, frame) = paint(None);
+        assert!(near(dot, canvas.lerp_inside(vec2(640.0 / 3072.0, 360.0 / 1728.0))));
+        assert!(near(frame.max, canvas.lerp_inside(vec2(960.0 / 3072.0, 540.0 / 1728.0))));
     }
 
     #[tokio::test]

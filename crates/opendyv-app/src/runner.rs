@@ -84,6 +84,10 @@ pub enum SessionEvent {
         height: u32,
         backend: InputBackendKind,
     },
+    Picture {
+        width: u32,
+        height: u32,
+    },
     Connected,
     Stopping,
     Action {
@@ -338,6 +342,7 @@ impl EventLoopConfig {
             SessionEvent::Log(line) => SessionEvent::Log(safe(&line)),
             SessionEvent::Error(line) => SessionEvent::Error(safe(&line)),
             SessionEvent::Target { .. }
+            | SessionEvent::Picture { .. }
             | SessionEvent::Connected
             | SessionEvent::Stopping
             | SessionEvent::Action { .. }
@@ -3435,17 +3440,19 @@ struct SessionVideo<'a> {
     pending_write: Option<Pin<Box<dyn Future<Output = Result<()>> + Send>>>,
     open: bool,
     prefer_audio: bool,
+    sending: Option<PictureSize>,
+    picture: Option<PictureSize>,
     shown: &'a (dyn Fn(PictureSize) + Sync),
 }
 
 impl<'a> SessionVideo<'a> {
     fn new(frames: &'a mut mpsc::Receiver<EncodedVideoFrame>, shown: &'a (dyn Fn(PictureSize) + Sync)) -> Self {
-        Self { frames, pending_write: None, open: true, prefer_audio: false, shown }
+        Self { frames, pending_write: None, open: true, prefer_audio: false, sending: None, picture: None, shown }
     }
 
     fn start_write(&mut self, session: &impl SessionTransport, frame: EncodedVideoFrame) {
         debug_assert!(self.pending_write.is_none());
-        (self.shown)(PictureSize { width: frame.width, height: frame.height });
+        self.sending = Some(PictureSize { width: frame.width, height: frame.height });
         self.pending_write = Some(Box::pin(session.push_video_frame(frame)));
     }
 
@@ -3453,6 +3460,11 @@ impl<'a> SessionVideo<'a> {
         if let Some(write) = &mut self.pending_write {
             let result = write.await;
             self.pending_write = None;
+            if let Some(picture) = self.sending.take().filter(|_| result.is_ok())
+                && self.picture.replace(picture) != Some(picture)
+            {
+                (self.shown)(picture);
+            }
             VideoActivity::Written(result)
         } else {
             match self.frames.recv().await {
@@ -3890,7 +3902,10 @@ where
     let mut stdin_open = true;
     let mut batch_seq_tracker = BatchSeqTracker::default();
     let mut stream_tracker = CommandStreamTracker::default();
-    let shown = |picture| executor.set_picture_size(picture);
+    let shown = |picture: PictureSize| {
+        executor.set_picture_size(picture);
+        config.emit(SessionEvent::Picture { width: picture.width, height: picture.height });
+    };
     let mut video = SessionVideo::new(frame_rx, &shown);
     let mut busy = BusySession {
         session,
@@ -4765,6 +4780,7 @@ pub(crate) mod tests {
         fail_first_frame: bool,
         video_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         sent_video: watch::Sender<Vec<u8>>,
+        finished_video: watch::Sender<usize>,
         fail_send_text: AtomicBool,
         close_calls: AtomicUsize,
     }
@@ -4798,6 +4814,7 @@ pub(crate) mod tests {
                     fail_first_frame: false,
                     video_gate: Mutex::default(),
                     sent_video: watch::Sender::new(Vec::new()),
+                    finished_video: watch::Sender::new(0),
                     fail_send_text: AtomicBool::new(false),
                     close_calls: AtomicUsize::new(0),
                 },
@@ -4892,11 +4909,13 @@ pub(crate) mod tests {
             let gate = self.video_gate.lock().unwrap().take();
             let fail = self.fail_first_frame;
             let sent = self.sent_video.clone();
+            let finished = self.finished_video.clone();
             async move {
                 if let Some((entered, release)) = gate {
                     let _ = entered.send(());
                     let _ = release.await;
                 }
+                finished.send_modify(|count| *count += 1);
                 if fail {
                     bail!("simulated video failure");
                 }
@@ -7334,6 +7353,101 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(*runner.executed_ids.lock().unwrap(), ["before", "after"]);
         assert_eq!(*runner.executed_pictures.lock().unwrap(), [None, Some(PictureSize { width: 1280, height: 720 })]);
+    }
+
+    #[tokio::test]
+    async fn a_picture_takes_effect_once_its_frame_is_sent() {
+        for fail in [false, true] {
+            let (events, rx) = mpsc::channel(1);
+            let (mut session, _closed) = FakeSession::new(rx);
+            session.fail_first_frame = fail;
+            let (entered, release) = session.stall_video();
+            let mut results = session.results_watcher();
+            let mut finished = session.finished_video.subscribe();
+            let (frames, mut frame_rx) = mpsc::channel(1);
+            let (_stdin, mut lines) = mpsc::channel(1);
+            let (config, mut observed) = observed_config();
+            let runner = FakeRunner::default();
+            let command = |seq, id| ServerEvent::ComputerCommands {
+                batch_seq: Some(seq),
+                updates: vec![ready_update(id, parse_dsl_line("move 165,77").unwrap())],
+            };
+            let controls = async {
+                frames.send(EncodedVideoFrame { width: 1280, height: 720, ..numbered_frame(1) }).await.unwrap();
+                entered.await.unwrap();
+                events.send(command(1, "stalled")).await.unwrap();
+                results.changed().await.unwrap();
+                release.send(()).unwrap();
+                finished.wait_for(|count| *count == 1).await.unwrap();
+                events.send(command(2, "after")).await.unwrap();
+                results.changed().await.unwrap();
+            };
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &OverlayState::new(),
+                    None,
+                    None,
+                    &mut frame_rx,
+                    &mut lines,
+                    config,
+                    controls,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let sent = (!fail).then_some(PictureSize { width: 1280, height: 720 });
+            assert_eq!(*runner.executed_pictures.lock().unwrap(), [None, sent], "fail={fail}");
+            let pictures = std::iter::from_fn(|| observed.try_recv().ok())
+                .filter(|event| matches!(event, SessionEvent::Picture { .. }))
+                .count();
+            assert_eq!(pictures, usize::from(!fail), "fail={fail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn observer_hears_each_new_picture_size_once() {
+        let (_events, rx) = mpsc::channel(1);
+        let (mut session, _closed) = FakeSession::new(rx);
+        let mut sent = session.sent_video.subscribe();
+        let (frames, mut frame_rx) = mpsc::channel(1);
+        let (_stdin, mut lines) = mpsc::channel(1);
+        let (config, mut observed) = observed_config();
+        let runner = FakeRunner::default();
+        let controls = async {
+            for (id, (width, height)) in [(1u8, (1280, 720)), (2, (1280, 720)), (3, (640, 360))] {
+                frames.send(EncodedVideoFrame { width, height, ..numbered_frame(id) }).await.unwrap();
+                sent.wait_for(|ids| ids.len() == usize::from(id)).await.unwrap();
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &OverlayState::new(),
+                None,
+                None,
+                &mut frame_rx,
+                &mut lines,
+                config,
+                controls,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let pictures: Vec<_> = std::iter::from_fn(|| observed.try_recv().ok())
+            .filter_map(|event| match event {
+                SessionEvent::Picture { width, height } => Some((width, height)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pictures, [(1280, 720), (640, 360)]);
+        assert_eq!(*runner.picture.lock().unwrap(), Some(PictureSize { width: 640, height: 360 }));
     }
 
     #[tokio::test]
