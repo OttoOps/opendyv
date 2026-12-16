@@ -73,7 +73,9 @@ The firewall works in two directions:
    that leaves the machine or outlives the session either, such as
    procedure evidence. This covers windows the model was never shown,
    notifications that appear mid-session, and secrets inside an allowed
-   window.
+   window. Where window positions are not read together with the pixels,
+   window rules meet this within the limits in "Window positions and
+   capture time".
 2. Inbound integrity. No synthetic pointer or keyboard event reaches a
    protected window or region, whatever the command says and whether or
    not the service sent `confirm`. A web page, an email or terminal output
@@ -135,7 +137,7 @@ and before `read_rgba8`. The order becomes:
 9. The existing cadence IDR every `keyframe_interval` frames.
 10. `self.encoder.encode(&self.yuv_buf)`.
 11. New: publish the mask this frame carried (`FrameMask`, below) and
-    stamp the `EncodedVideoFrame` with the policy revision it enforced.
+    stamp the `EncodedVideoFrame` with the protection epoch it enforced.
 
 Painting after the resampler covers both the resampled and the same-size
 paths with one stamp, in the pixel grid the encoder reads. The masker also
@@ -157,29 +159,40 @@ frame whose input first carries the new mask.
 The resolver (below) returns protected rectangles in desktop coordinates.
 The masker converts each one to an encoded rectangle:
 
-1. Desktop to source pixels, using the ratios of `source_width` to
-   `display.width` and `source_height` to `display.height`. Floor the
-   start edge and ceil the end edge. The ratio comes from the frame rather
-   than from `scale_factor`, so fractional scales do not drift.
-2. Source to encoded, with `k = source / encoded` per axis:
-   `[floor(x0 / k) - 2, ceil(x1 / k) + 2)`, clamped to the frame.
+1. Desktop to source pixels: intersect the rectangle with the bound
+   display, subtract the display origin `(display.x, display.y)`, then
+   scale by the ratios of `source_width` to `display.width` and
+   `source_height` to `display.height`. Floor the start edge and ceil the
+   end edge. The ratio comes from the frame rather than from
+   `scale_factor`, so fractional scales do not drift.
+2. Source to encoded, with `k = source / encoded` per axis and
+   `r = max(k, 1)`:
+   `[floor((x0 - r) / k - 0.5) - 1, ceil((x1 + r) / k - 0.5) + 1)`,
+   clamped to the frame.
 3. Snap outward to even coordinates on both axes.
 
 The margin in step 2 comes from the resampler. `resample_rgba_triangle`
-uses fast_image_resize's `ResizeAlg::Convolution(FilterType::Bilinear)`:
-support 1.0, scaled by `max(k, 1)` because convolution resizes widen the
-kernel when downscaling. Encoded pixel `o` reads source pixels within
-`max(k, 1)` of its center at `(o + 0.5) * k`. A source rectangle
-`[x0, x1)` therefore reaches only encoded pixels in
-`[floor(x0 / k) - 2, ceil(x1 / k) + 2)`, and painting that range
-overwrites every encoded pixel a protected source pixel touched. The same
-margin covers the slight upscale that rounding to even dimensions causes
-for an odd source width.
+uses fast_image_resize's `ResizeAlg::Convolution(FilterType::Bilinear)`.
+Its `precompute_coefficients` gives encoded pixel `o` the source pixels in
+`[floor(c - r), ceil(c + r))`, where `c = (o + 0.5) * k` and the radius
+`r` is the bilinear support of 1.0 scaled by `max(k, 1)`, since
+convolution resizes widen the kernel when downscaling. A source rectangle
+`[x0, x1)` therefore reaches only the encoded pixels in the range of step
+2, and painting that range overwrites every encoded pixel a protected
+source pixel touched. The extra pixel on each side absorbs floating-point
+rounding in the resampler. At the same size or when downscaling, the
+range stays inside `[floor(x0 / k) - 3, ceil(x1 / k) + 2)`. When
+upscaling, as for a lens crop smaller than the 16-pixel minimum, one
+source pixel spreads over about `1 / k` encoded pixels, and the margin
+grows with it.
 
 Step 3 matches `read_rgba8`. The `openh264` crate averages each aligned
 2x2 block of RGB into one U and one V sample, so with even edges every
-chroma sample inside the mask comes from mask pixels alone. The decoded
-mask then has its exact color, which the verifier in #192 relies on.
+chroma sample inside the mask comes from mask pixels alone. Encoding is
+lossy, so the decoded mask matches the fill color only within
+quantization error, and nothing in it depends on the pixels beneath. The
+verifier in #192 compares decoded mask pixels to the fill color with a
+tolerance and checks that they do not follow the decoy under the mask.
 
 The mask is not snapped to 16x16 macroblocks. Once the encoder input holds
 no protected pixel, the encoder has nothing to leak: intra prediction, the
@@ -218,28 +231,45 @@ That matters for two reasons:
   converges on the mask, so a faint copy of the newly hidden content can
   stay for several frames.
 
-An IDR codes the frame from its own pixels only. The masker forces one
-when:
+An IDR codes the frame from its own pixels only. Protection grows when:
 
 - a rule, region, preset, profile switch or session override adds
   protection,
-- the curtain engages or the masker switches to fail-closed frames,
-- a spotlight shrinks,
+- the curtain or the lock shield engages, or the masker switches to
+  fail-closed frames,
+- a spotlight or lens shrinks,
 - a window starts to match a deny rule (a new window, a title change, an
   app switch in allowlist mode), or the unknown-window shield masks a
-  window the previous frame showed.
+  window the previous frame showed,
+- a shield source adds a rectangle, such as a password field or a secret
+  match,
+- the masker masks the whole frame for a moving window (below).
 
-A move or resize of a window that the previous frame already protected
-forces none. The reference held that window's mask, never its pixels, and
-dragging a hidden window would otherwise make every frame an IDR.
+Every growth increases `protect_epoch` in `PrivacyHealth`, a counter that
+never goes down. The handle increases it when it publishes an edit that
+adds protection. The masker increases it, before encoding, when a
+snapshot, a shield source or a fail-closed switch adds protection. The
+policy revision alone cannot serve here, because a new window or a
+password field adds protection without a policy edit.
 
-An IDR only takes effect once it reaches the service. Because frames can
-be dropped (above), each `EncodedVideoFrame` carries the policy revision
-it enforced, the send path records the revision of the last keyframe it
-wrote, and the masker keeps forcing IDRs until a keyframe at or after the
-flush revision has been written. A delivered IDR lost on the network falls
-back to the cadence (every `2 * fps` frames, which is two seconds). The
-transceiver does not handle picture-loss requests today.
+On X11, a move or resize of a window that the previous frame already
+protected is no growth. The reference held that window's mask, never its
+pixels, and the pixels its new position covers were allowed content when
+the reference was encoded. Dragging a hidden window would otherwise make
+every frame an IDR.
+
+An IDR only takes effect once it reaches the service, and frames encoded
+before the growth may still wait in the runner's channel. Each
+`EncodedVideoFrame` carries the epoch it enforced. The send path in
+`runner.rs` reads `protect_epoch` as it takes each frame from the
+channel, drops any frame stamped with an older epoch, and records in
+`PrivacyHealth` the epoch of each keyframe it writes. The masker forces an
+IDR on every frame until a keyframe at the current epoch has been
+written, so a dropped flush frame is replaced by the next one. A write
+already in progress when the epoch increases is not recalled, so at most
+that one frame leaves after the growth. A delivered IDR lost on the
+network falls back to the cadence (every `2 * fps` frames, which is two
+seconds). The transceiver does not handle picture-loss requests today.
 
 #### Window positions and capture time
 
@@ -255,12 +285,21 @@ are no older than the pixels:
   pixels between the capture request and the `ready` event, so a snapshot
   before the request and one after `ready` bracket them.
 - Portal PipeWire, Windows and macOS: buffers arrive on their own
-  schedule. The tracker keeps its recent snapshots, and the masker covers
-  the bounding box of each protected window over the last
-  `max(2 frame intervals, 250 ms)`.
+  schedule. The masker uses every snapshot from
+  `max(2 frame intervals, 250 ms)` before the buffer arrived, or before
+  its capture timestamp when the backend reports one, through the first
+  snapshot taken after it arrived.
 
-On the bracketed paths, a window that moves back and forth within one
-bracket can leave its bounding box. X11 has no such gap.
+Outside X11, a protected window counts as still when every snapshot in
+its frame's set agrees on its bounds, and the masker masks it at those
+bounds. While any protected window is not still, the masker masks the
+whole frame, so the input gate refuses all input too. A new protected
+window is masked from the first frame whose set includes it.
+
+What remains is a window that moves away and back, or appears and
+disappears, between two consecutive snapshots. The frame can catch it
+where no snapshot saw it. The tracker reads at least once per frame, so
+that takes a change shorter than one frame interval. X11 has no such gap.
 
 #### Fail-closed frames
 
@@ -296,6 +335,11 @@ The same checks run before the first frame. The probe frame that
 `SessionCapture::open` encodes before calling `request_keyframe()` is
 masked like any other.
 
+The lock shield engages the curtain when the session locks. When it
+unlocks, the curtain stays up until the user resumes locally, in the GUI
+or at the terminal, so the unlock prompt and the desktop behind it never
+stream on their own. The service cannot lift it.
+
 ### Shared state between capture and input
 
 #### Objects
@@ -311,16 +355,16 @@ masked like any other.
   `taken_at`, `capability`, the windows from top to bottom, and the focused
   window. A failed query publishes a failed state, never an empty `Full`
   snapshot.
-- `PrivacyHealth` holds the runtime flags: the fail-closed reason, and the
-  revision of the last keyframe the send path wrote.
+- `PrivacyHealth` holds the runtime flags: the fail-closed reason,
+  `protect_epoch`, and the epoch of the last keyframe the send path wrote.
 - `ProtectedSet::resolve(policy, snapshot, lens, display)` is a pure
   function in `opendyv-platform`. It returns the protected rectangles in
   desktop coordinates, each with a reason code, or `Unavailable` when the
   policy needs a source it lacks. The masker and the input gate both call
   it, so they cannot disagree about what is protected.
 - `FrameMask` is what the masker published for its last encoded frame: the
-  policy revision, the snapshot serial, the encoded rectangles and their
-  desktop footprint.
+  policy revision, the protection epoch, the snapshot serial, the encoded
+  rectangles and their desktop footprint.
 
 #### Runner wiring
 
@@ -362,10 +406,12 @@ For each command the gate loads the state and the snapshot, then:
    failed or stale;
 3. resolves every desktop point the command will produce, with the same
    functions the driver uses (`resolve_xy`, `resolve_move_target`): both
-   ends of a drag and the segment between them, and the current pointer
-   position for in-place clicks, scrolls and relative moves. When the
-   backend cannot read the pointer, as with ydotool, those commands are
-   refused while any spatial rule is active;
+   ends of a drag and the segment between them, the current pointer
+   position for in-place clicks and scrolls, and for a relative move the
+   current position, the destination that adding the delta gives with
+   checked arithmetic, and the segment between them. When the backend
+   cannot read the pointer, as with ydotool, those commands are refused
+   while any spatial rule is active;
 4. refuses a point that is not addressable, that lies outside an active
    spotlight, geofence or lens, or whose topmost window is denied, outside
    the allowlist, unknown and pending, or opendyv's own window under
@@ -378,25 +424,33 @@ For each command the gate loads the state and the snapshot, then:
    input and returns a confirmation request to the runner instead of
    calling a driver. The runner asks through its existing confirmation
    path: `SessionHooks.confirm`, the interactive terminal prompt, or MCP
-   elicitation. An approval covers that command ID at that state revision,
-   once. With no handler and no interactive terminal, the command is
-   refused;
+   elicitation. The request carries the state revision, the snapshot
+   serial and the target window's identity, and an approval covers that
+   command ID with those three values, once. With no handler and no
+   interactive terminal, the command is refused;
 7. records the state revision and snapshot serial it used. If either
-   changes before the driver call, the dispatch guard runs steps 1 to 5
-   again.
+   changes before the driver call, steps 1 to 6 run again, and an approval
+   whose revision, serial or target no longer matches is void, so the
+   command asks again or is refused.
 
 A refused command releases every held key and button and calls no driver.
-It returns `CommandExecutionResult` with `ok: false`, `output` set to
-`blocked_by_privacy_policy:<code>`, and `error` set to fixed text for that
-code. The codes are `curtain_active`, `mask_source_unavailable`,
-`lens_paused`, `window_tracking_unavailable`, `pointer_unknown`,
-`masked_region`, `outside_geofence`, `denied_app`, `unknown_window`,
-`self_window`, `denied_hotkey`, `confirmation_denied` and
-`confirmation_unavailable`. Neither field carries a window title, an app
-ID, a rule label, field contents or matched text. `ComputerInputNack`
-stays a batch message. The local audit `SessionEvent` names the code and
-the rule label, and adds the window title only when the user turns that
-on.
+It returns `CommandExecutionResult` with `ok: false`, `error` set to
+`blocked_by_privacy_policy:<code>`, and no `output`. The result serializer
+in `crates/opendyv-protocol/src/events.rs` sends a failed result's `error`
+as the wire `code` and drops any `output` that is not a JSON object, so
+that string is the reason the service sees. The codes are
+`curtain_active`, `mask_source_unavailable`, `lens_paused`,
+`window_tracking_unavailable`, `pointer_unknown`, `masked_region`,
+`outside_geofence`, `denied_app`, `unknown_window`, `self_window`,
+`denied_hotkey`, `confirmation_denied`, `confirmation_unavailable` and
+`release_uncertain`. The result carries no window title, app ID, rule
+label, field contents or matched text. `ComputerInputNack` stays a batch
+message. The local audit `SessionEvent` names the code and the rule
+label, and adds the window title only when the user turns that on.
+
+When a release fails, `HeldState` keeps the entry marked
+`release_uncertain`, as it does today, and the gate refuses every command
+except `release` with `release_uncertain` until a release succeeds.
 
 The gate also runs under `--dry-run`, so a dry run reports a blocked
 command as blocked and an allowed one as `dry-run`.
@@ -410,10 +464,15 @@ The check and the delivery are atomic only where the platform allows it:
   grab. enigo cannot take part, because libxdo sends on its own
   connection, which would block behind another connection's grab.
 - X11 keyboard commands, Wayland and ghost sessions, Windows and macOS:
-  the focus or window check runs right before each driver call, after the
-  revision check. A window that takes focus or maps under the pointer
-  between that check and delivery is a residual race. The unknown-window
-  shield narrows it for new windows.
+  drivers send a command's events one at a time, and the gate re-checks
+  the focused window, or the window under the target point, right before
+  each one. While a window rule is active, `text` goes to the driver one
+  character per call. A failed re-check stops the command and releases
+  held input. A window that takes focus or maps under the pointer between
+  a check and its event can still receive that one event. The
+  unknown-window shield narrows this for new windows, and a `--ghost`
+  session keeps the user's protected apps off the desktop the model
+  drives.
 
 ### Platform capability and fail-closed matrix
 
@@ -425,12 +484,12 @@ without geometry. `Unavailable { reason }` gives nothing.
 | Session | Window source | Capability | Pixel timing | Input check |
 | --- | --- | --- | --- | --- |
 | X11 | X server tree and EWMH properties | `Full` | Atomic under `GrabServer` | Pointer atomic, keyboard re-checked |
-| Sway, and wlroots with sway IPC | `GET_TREE` on `$SWAYSOCK` | `Full` for toplevels | Recent-snapshot bounding box | Re-checked |
-| Ghost desktop | `GET_TREE` on the ghost's own IPC socket | `Full` for toplevels | Screencopy bracket | Re-checked |
+| Sway, and wlroots with sway IPC | `GET_TREE` on `$SWAYSOCK` | `Full` for toplevels | Snapshots around the buffer | Re-checked per event |
+| Ghost desktop | `GET_TREE` on the ghost's own IPC socket | `Full` for toplevels | Screencopy bracket | Re-checked per event |
 | GNOME, KDE, other Wayland without a geometry IPC | None | `Unavailable` | Not used | Not used |
 | Other wlroots with foreign-toplevel only | `zwlr_foreign_toplevel_manager_v1` | `IdentityOnly` | Not used | Focus only |
-| Windows | Win32 window enumeration | `Full` | Recent-snapshot bounding box | Re-checked |
-| macOS | `CGWindowListCopyWindowInfo` | `Full`, with Screen Recording permission | Recent-snapshot bounding box | Re-checked |
+| Windows | Win32 window enumeration | `Full` | Snapshots around the buffer | Re-checked per event |
+| macOS | `CGWindowListCopyWindowInfo` | `Full`, with Screen Recording permission | Snapshots around the buffer | Re-checked per event |
 
 Focus shield: while a protected window has keyboard focus, every popup
 surface whose owner the tracker cannot tell is protected. Menus and
@@ -445,20 +504,26 @@ to it.
   `_NET_FRAME_EXTENTS`, `_NET_WM_WINDOW_TYPE`), which applications and the
   window manager set. Override-redirect children of the root are menus,
   tooltips and notification bubbles. One inherits protection from a window
-  with the same `_NET_WM_PID` or `WM_TRANSIENT_FOR`; otherwise it is
-  unknown. Without an EWMH window manager, rules that need focus refuse.
+  with the same `_NET_WM_PID` or `WM_TRANSIENT_FOR`. Otherwise its owner is
+  unknown, and while any protected window is mapped it is protected too.
+  Without an EWMH window manager, rules that need focus refuse.
 - Sway: `GET_TREE` reports containers only, with logical rectangles that
   include decorations, `app_id` or `window_properties.class`, `pid`,
   `focused`, `visible` and the workspace. It does not report xdg-popup or
-  layer-shell surfaces, so a denied app's menus and notification daemons
-  such as mako have no geometry. The focus shield therefore protects the
-  whole output while a protected window has focus. `mask_notifications` is
+  layer-shell surfaces, so a denied app's menus and tooltips, and
+  notification daemons such as mako, have no geometry. On the user's own
+  Sway session, the user's pointer can open a protected window's popups
+  whether or not it has focus, so a protected window that is visible on
+  the output protects the whole output. `mask_notifications` is
   `Unavailable` and refuses to start; a region mask over the notification
-  corner is the alternative. Hover tooltips of an unfocused denied window
-  are a remaining gap. Reads have a bounded timeout.
+  corner is the alternative. Reads have a bounded timeout.
 - Ghost desktop: the tracker uses the ghost's own `sway-ipc.*.sock`, never
   the host's `$SWAYSOCK`. ADR-0004 keeps that socket away from confined
-  branch applications; opendyv itself uses it. The Sway gaps apply.
+  branch applications; opendyv itself uses it. A ghost desktop has no
+  physical pointer, and opendyv knows where its own pointer is, so the
+  whole output is protected only while a protected window has focus or
+  lies under the pointer. Otherwise the ghost keeps per-window masks. The
+  other Sway gaps apply.
 - GNOME, KDE and other Wayland compositors without a geometry IPC withhold
   global window positions from unprivileged clients. GNOME Shell's
   introspection interface and KWin scripting are not used. App, title,
@@ -484,8 +549,14 @@ to it.
   are missing, so title rules refuse. macOS builds are not in CI until #199
   lands.
 
-Region masks, spotlight, the curtain and the lock shield need no window
-data. They work in every session that can capture.
+Region masks, spotlight and the curtain need no window data and work in
+every session that can capture. The lock shield needs a lock source:
+logind and `org.freedesktop.ScreenSaver` on Linux (#185), the lock and
+unlock events of `WTSRegisterSessionNotification` on Windows, and the
+`com.apple.screenIsLocked` and `com.apple.screenIsUnlocked` notifications
+on macOS. #191 adds the Windows and macOS sources with its trackers. With
+no working lock source, the shield is `Unavailable`, and a session that
+has it on refuses to start.
 
 ### Coordinate spaces and App Lens
 
@@ -560,9 +631,10 @@ App Lens (#187):
   temporary file in the same directory, is synced, and is renamed over the
   old file, and then the directory is synced. Loading refuses a file or
   directory that another user owns or that is group- or world-writable,
-  and does not follow a symlink to the file. A group- or world-readable
-  file loads with a warning, since rule names reveal which apps the user
-  considers sensitive.
+  and does not follow a symlink to the file. Rule names reveal which apps
+  the user considers sensitive, so a group- or world-readable file is
+  tightened to `0600` through its open descriptor before it is read, and
+  loading refuses the file if that fails.
 - Windows: the file lives in the user profile and inherits its ACLs.
 - Only persistent rules are saved. `Session` and `TemporaryUntil` rules
   live in memory.
@@ -650,39 +722,42 @@ as it was and returns the lock that refused it.
 | --- | --- | --- |
 | Policy (#182): store, CLI and GUI to `PrivacyPolicyHandle`, and the handle to every consumer | `PrivacyPolicyState` with `revision`, the effective `PrivacyPolicy` and its locks. `update(edit, origin)` returns the new revision or the lock that refused it. | A bad preferences file stops startup with an actionable error. A refused edit changes nothing, and readers never see a partial edit. |
 | Window tracker (#184): to the resolver, masker, gate, picker and lens | `WindowSnapshot { serial, taken_at, capability, windows, focused }`. Each `WindowInfo` has desktop bounds including frame extents, stacking order, identity, focus and visibility, popup, notification and auth-prompt flags, and `is_self`. | A query error or timeout publishes a failed state, and consumers that need it fail closed. Never an empty `Full` snapshot. `Unavailable` at startup stops a session that needs it, before signaling. |
-| Masker (#183): `H264ScreenCapturer` to the transport, gate and UI | Encoded input inside every protected rectangle depends on the policy alone. `FrameMask` after each frame. IDRs per the rule above. The enforced revision on every `EncodedVideoFrame`. | A source failure gives curtain IDRs and sets the fail-closed flag. A masker fault returns `PlatformError::Capture` and encodes nothing. |
-| Shields (#185): AT-SPI, the secret scanner and the lock monitor to the resolver, and AT-SPI to the gate | Timestamped rectangle sets with a kind, `is_focused_node_password()`, and the lock state. | With a shield on, an unreachable source stops startup, and mid-session gives fail-closed frames until it recovers or the user turns the shield off. Matched text never leaves the scanner, including in errors and logs. |
-| Input gate (#186): executor to the runner and the wire | One decision per command before any driver call, with the codes above. Held input released on every refusal. Dry runs gated. | An error while deciding refuses the command. |
+| Masker (#183): `H264ScreenCapturer` to the transport, gate and UI | Encoded input inside every protected rectangle depends on the policy alone. `FrameMask` after each frame. IDRs per the rule above. The enforced protection epoch on every `EncodedVideoFrame`, and the send path drops frames from an older epoch. | A source failure gives curtain IDRs and sets the fail-closed flag. A masker fault returns `PlatformError::Capture` and encodes nothing. |
+| Shields (#185): AT-SPI, the secret scanner and the lock monitor to the resolver, and AT-SPI to the gate | Timestamped rectangle sets with a kind, `is_focused_node_password()`, and the lock state. | With a shield on, an unreachable source stops startup, and mid-session gives fail-closed frames until it recovers or the user turns the shield off. After an unlock the curtain stays up until the user resumes locally. Matched text never leaves the scanner, including in errors and logs. |
+| Input gate (#186): executor to the runner and the wire | One decision per command before any driver call, with the codes above, and a re-check before each event where delivery is not atomic. Held input released on every refusal. Dry runs gated. | An error while deciding refuses the command. A failed release refuses every command except `release` until a release succeeds. |
 | App Lens (#187): lens to the masker, gate and `Inspect` | `LensTransform` with its revision, and the lens state, active or paused. | A lost target pauses the lens, which never widens. A portal window lens without a position is watch-only. |
 | Preferences UI (#188, #189, #190): GUI to the handle and the store | An edit applies to the handle first, then persists. The picker resolves identity through the tracker and creates `AppRule` drafts; a sanitized title is shown locally and never sent. The GUI confirm handler denies on close, timeout or revocation. | A locked field refuses the edit. A failed save keeps the live change and shows the error. On an `Unavailable` tracker, the picker offers the portal lens and the app list. |
-| MCP, procedures, ghost sessions and `Inspect` (#191): the policy to each | The same handle and gate. Procedure replay stops at a step that targets a protected window or region, and never skips it. Procedures store no frames today (see `docs/src/security.md`), and any later frame evidence comes from the masked buffer. Ghost trackers use only the ghost's socket. | As each part above. |
+| MCP, procedures, ghost sessions and `Inspect` (#191): the policy to each | The same handle and gate. Procedure replay stops at a step that targets a protected window or region, and never skips it. Procedures store no frames today (see `docs/src/security.md`), and any later frame evidence comes from the masked buffer. Ghost trackers use only the ghost's socket. Windows and macOS trackers and lock sources. | As each part above. |
 | Verifier (#192): `opendyv-lab` against the built binary | Checks each promise here: no decoded decoy pixel at native and downscaled sizes, an IDR on the frame that adds a mask, no input at the decoy, and refusal before signaling on an `Unavailable` tracker. | A failed check fails CI. |
 
 ## Consequences
 
 While rules are active, every frame gets a paint pass and a comparison,
 and each growth in protection costs an IDR. Dragging a hidden window costs
-none. On X11, capture holds the server for one image read per frame while
-window rules are active, and other X clients wait for that long.
+none on X11. Elsewhere the whole frame is masked while it moves. On X11,
+capture holds the server for one image read per frame while window rules
+are active, and other X clients wait for that long.
 
 Masks cover a little more than the protected area: the resampler margin,
-rounding and even alignment add up to four encoded pixels per side, and
-the gate refuses input there too.
+rounding and even alignment add up to four encoded pixels per side at
+the same size or when downscaling, and more when a small lens crop is
+upscaled. The gate refuses input there too.
 
 GNOME and KDE users get region masks, spotlight, the curtain and a
-watch-only portal lens, but no app rules on full-display capture. Sway
-users get app rules with a focus shield in place of popup tracking, and no
-notification shield. `opendyv doctor` and session start report those
+watch-only portal lens, but no app rules on full-display capture. On
+their own Sway session, users get app rules that blank the output while a
+protected window is visible, and no notification shield. Ghost desktops
+keep per-window masks. `opendyv doctor` and session start report those
 limits.
 
-The remaining risks are named above: a window that moves back and forth
-within one capture bracket outside X11, hover tooltips of an unfocused
-denied window on Sway, the race between check and delivery wherever input
-is not atomic, and identity spoofing by local processes, which
+The remaining risks are named above: outside X11, a window that moves or
+appears between two snapshots and is gone by the next one; wherever input
+is not atomic, the one event that can land between a check and its
+delivery; and identity spoofing by local processes, which
 `.github/SECURITY.md` leaves out of scope.
 
-The send path has to report which keyframes it delivered, and
-`EncodedVideoFrame` gains a revision field.
+The send path has to drop frames from an older epoch and report which
+keyframes it delivered, and `EncodedVideoFrame` gains an epoch field.
 
 This ADR stays Proposed while the sub-issues build it. A sub-issue that has
 to change a contract here edits this file in the same pull request. #192
