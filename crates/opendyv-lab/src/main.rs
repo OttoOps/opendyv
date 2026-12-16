@@ -137,6 +137,7 @@ impl Lab {
         }
         #[cfg(target_os = "linux")]
         if let Some(notes) = &mut self.notes
+            && (self.presented == Some((1280, 720)) || matches!(event, Event::Modifiers(_)))
             && notes.handle(&event)?
         {
             self.graphics.as_ref().unwrap().window.request_redraw();
