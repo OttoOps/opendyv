@@ -46,11 +46,25 @@ pass `--check`. Neither command checks your package manager's repositories.
 #### Standalone updates
 
 For a standalone [archive installation](getting-started.md#manual-install),
-opendyv locks the installation before looking up the release. On Linux,
-you must own the binary and its directory and be able to write to both.
-Neither can be writable by the group or other users. opendyv refuses
-hard-linked binaries and files with extended access ACLs. If it can't
-lock the installation or preserve its permissions, the update stops.
+opendyv locks the installation before looking up the release. On Linux and
+macOS, you must own the binary and its directory and be able to write to
+both, and neither can be writable by other users. On Linux, either one can
+be writable by its group only if that group is your user private group,
+meaning your primary group with no other members and no other account using
+it as a primary group. opendyv can confirm that only when
+`/etc/nsswitch.conf` lists nothing but `files` and `systemd` for `passwd`,
+`group` and any `initgroups` line. With `systemd` listed, the group ID must
+also be 60000 or lower, outside the ranges systemd gives its own accounts.
+`/run/systemd/userdb` can then hold only GDM's service and systemd's own
+services other than systemd-homed's, and the userdb drop-in directories,
+such as `/etc/userdb`, must hold no records. If GDM's service is registered
+there, opendyv also asks GDM whether any greeter account uses the group, and
+the update stops if GDM doesn't answer. On a system opendyv can't confirm,
+such as one using `sss` or `ldap`, remove the group write permission
+instead. opendyv refuses setuid, setgid and hard-linked binaries, and a
+binary or directory with an extended access ACL. Each refusal names the path
+and the check that failed, and if opendyv can't lock the installation or
+preserve its permissions, the update stops.
 
 1. opendyv downloads the matching archive and checks its SHA-256 digest
    against the release's `SHA256SUMS`.

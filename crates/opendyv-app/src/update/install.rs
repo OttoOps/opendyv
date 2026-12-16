@@ -4,7 +4,12 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(unix)]
+use anyhow::anyhow;
 use anyhow::{Context, Result, ensure};
+
+#[cfg(unix)]
+use super::accounts::Exclusivity;
 use same_file::Handle;
 
 pub(super) enum Install {
@@ -40,25 +45,23 @@ pub(super) fn detect() -> Result<Install> {
     #[cfg(not(target_os = "linux"))]
     let image = Handle::from_path(&path)?;
     let metadata = image.as_file().metadata()?;
-    ensure!(metadata.is_file() && !metadata.permissions().readonly(), "opendyv is not a writable standalone binary");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let parent = dir.metadata()?;
-        let uid = unsafe { libc::geteuid() };
-        ensure!(
-            metadata.uid() == uid
-                && metadata.nlink() == 1
-                && metadata.mode() & 0o6122 == 0o100
-                && parent.uid() == uid
-                && parent.mode() & 0o322 == 0o300,
-            "unsafe or unwritable installation directory or binary, update manually"
-        );
-    }
-    #[cfg(target_os = "linux")]
-    plain_permissions(image.as_file())?;
+    ensure!(
+        metadata.is_file() && !metadata.permissions().readonly(),
+        "installation binary {} is not a writable file, update manually",
+        path.display()
+    );
     #[cfg(unix)]
     let lock = File::open(dir)?;
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        for (kind, target, file) in [("binary", path.as_path(), image.as_file()), ("directory", dir, &lock)] {
+            let entry = Entry::read(file)
+                .with_context(|| format!("cannot inspect installation {kind} {}", target.display()))?;
+            vet(&entry, uid, |gid| super::accounts::exclusivity(uid, gid))
+                .map_err(|problem| anyhow!("installation {kind} {} {problem}, update manually", target.display()))?;
+        }
+    }
     #[cfg(windows)]
     let (directory, lock) = super::windows::preflight(dir, image.as_file())?;
     lock.try_lock().context("cannot lock installation, another opendyv update may be running")?;
@@ -73,16 +76,118 @@ pub(super) fn detect() -> Result<Install> {
     Ok(Install::Standalone(install))
 }
 
+#[cfg(unix)]
+struct Entry {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    links: u64,
+    directory: bool,
+    acl: bool,
+}
+
+#[cfg(unix)]
+impl Entry {
+    fn read(file: &File) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        #[cfg(target_os = "linux")]
+        let acl = access_list(file)?;
+        #[cfg(not(target_os = "linux"))]
+        let acl = false;
+        Ok(Self {
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            links: metadata.nlink(),
+            directory: metadata.is_dir(),
+            acl,
+        })
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+enum Unsafe {
+    Owner(u32),
+    WorldWritable,
+    AccessList,
+    SetId,
+    HardLinks(u64),
+    NotExecutable,
+    ReadOnly,
+    Unwritable,
+    GroupWritable(u32, Exclusivity),
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for Unsafe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owner(uid) => write!(f, "is owned by uid {uid}, not the current user"),
+            Self::WorldWritable => f.write_str("is world-writable"),
+            Self::AccessList => f.write_str("has an extended access control list"),
+            Self::SetId => f.write_str("has the setuid or setgid bit set"),
+            Self::HardLinks(links) => write!(f, "has {links} hard links"),
+            Self::NotExecutable => f.write_str("is not executable by its owner"),
+            Self::ReadOnly => f.write_str("is not writable by its owner"),
+            Self::Unwritable => f.write_str("is not writable and searchable by its owner"),
+            Self::GroupWritable(gid, Exclusivity::Shared) => {
+                write!(f, "is writable by group {gid}, which is not exclusive to the current user")
+            }
+            Self::GroupWritable(gid, _) => {
+                write!(f, "is writable by group {gid}, which cannot be confirmed as exclusive to the current user")
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn vet(entry: &Entry, uid: u32, exclusivity: impl Fn(u32) -> Exclusivity) -> Result<(), Unsafe> {
+    if entry.uid != uid {
+        return Err(Unsafe::Owner(entry.uid));
+    }
+    if entry.mode & 0o002 != 0 {
+        return Err(Unsafe::WorldWritable);
+    }
+    if entry.acl {
+        return Err(Unsafe::AccessList);
+    }
+    if entry.directory {
+        if entry.mode & 0o300 != 0o300 {
+            return Err(Unsafe::Unwritable);
+        }
+    } else if entry.mode & 0o6000 != 0 {
+        return Err(Unsafe::SetId);
+    } else if entry.links != 1 {
+        return Err(Unsafe::HardLinks(entry.links));
+    } else if entry.mode & 0o100 == 0 {
+        return Err(Unsafe::NotExecutable);
+    } else if entry.mode & 0o200 == 0 {
+        return Err(Unsafe::ReadOnly);
+    }
+    match entry.mode & 0o020 {
+        0 => Ok(()),
+        _ => match exclusivity(entry.gid) {
+            Exclusivity::Exclusive => Ok(()),
+            other => Err(Unsafe::GroupWritable(entry.gid, other)),
+        },
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn plain_permissions(file: &File) -> Result<()> {
+fn access_list(file: &File) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
     let size =
         unsafe { libc::fgetxattr(file.as_raw_fd(), c"system.posix_acl_access".as_ptr(), std::ptr::null_mut(), 0) };
-    ensure!(
-        size < 0 && matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)),
-        "cannot safely preserve installation access controls, update manually"
-    );
-    Ok(())
+    if size >= 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENODATA | libc::ENOTSUP) => Ok(false),
+        _ => Err(error),
+    }
 }
 
 impl Standalone {
@@ -90,7 +195,10 @@ impl Standalone {
     pub fn preserve_permissions(&self, file: &File) -> Result<()> {
         use std::os::unix::fs::{MetadataExt, fchown};
         #[cfg(target_os = "linux")]
-        plain_permissions(file)?;
+        ensure!(
+            matches!(access_list(file), Ok(false)),
+            "cannot safely preserve installation access controls, update manually"
+        );
         let original = self.image.as_file().metadata()?;
         if original.gid() != file.metadata()?.gid() {
             fchown(file, None, Some(original.gid())).context("cannot preserve installation group")?;
@@ -230,6 +338,88 @@ fn cargo_installed(root: &Path, exe: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn entry(mode: u32, uid: u32, links: u64) -> Entry {
+        let directory = mode & 0o170000 == 0o040000;
+        Entry { mode, uid, gid: 1234, links, directory, acl: false }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_write_needs_a_group_exclusive_to_the_owner() {
+        let lookup = |answer| {
+            move |gid| {
+                assert_eq!(gid, 1234);
+                answer
+            }
+        };
+        let never = |_| panic!("group lookup without group write");
+        for (mode, links) in [(0o100755, 1), (0o100750, 1), (0o100700, 1), (0o040755, 2), (0o040700, 7)] {
+            assert_eq!(vet(&entry(mode, 1000, links), 1000, never), Ok(()), "{mode:o}");
+        }
+        for (mode, links) in [(0o100775, 1), (0o100770, 1), (0o040775, 2), (0o042770, 3)] {
+            let target = entry(mode, 1000, links);
+            assert_eq!(vet(&target, 1000, lookup(Exclusivity::Exclusive)), Ok(()), "{mode:o}");
+            for answer in [Exclusivity::Shared, Exclusivity::Unconfirmed] {
+                assert_eq!(vet(&target, 1000, lookup(answer)), Err(Unsafe::GroupWritable(1234, answer)), "{mode:o}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_entries_fail_whatever_their_group() {
+        let exclusive = |_| Exclusivity::Exclusive;
+        for (mode, uid, links, problem) in [
+            (0o100755, 0, 1, Unsafe::Owner(0)),
+            (0o040775, 1001, 2, Unsafe::Owner(1001)),
+            (0o100757, 1000, 1, Unsafe::WorldWritable),
+            (0o100777, 1000, 1, Unsafe::WorldWritable),
+            (0o040777, 1000, 2, Unsafe::WorldWritable),
+            (0o041777, 1000, 2, Unsafe::WorldWritable),
+            (0o104755, 1000, 1, Unsafe::SetId),
+            (0o102775, 1000, 1, Unsafe::SetId),
+            (0o100775, 1000, 2, Unsafe::HardLinks(2)),
+            (0o100664, 1000, 1, Unsafe::NotExecutable),
+            (0o100075, 1000, 1, Unsafe::NotExecutable),
+            (0o100575, 1000, 1, Unsafe::ReadOnly),
+            (0o100570, 1000, 1, Unsafe::ReadOnly),
+            (0o040555, 1000, 2, Unsafe::Unwritable),
+            (0o040675, 1000, 2, Unsafe::Unwritable),
+        ] {
+            assert_eq!(vet(&entry(mode, uid, links), 1000, exclusive), Err(problem), "{mode:o}");
+        }
+        for (mode, links) in [(0o100755, 1), (0o100775, 1), (0o040755, 2), (0o040775, 2)] {
+            let listed = Entry { acl: true, ..entry(mode, 1000, links) };
+            assert_eq!(vet(&listed, 1000, exclusive), Err(Unsafe::AccessList), "{mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejections_name_the_failed_condition() {
+        for (problem, message) in [
+            (Unsafe::Owner(0), "is owned by uid 0, not the current user"),
+            (Unsafe::WorldWritable, "is world-writable"),
+            (Unsafe::AccessList, "has an extended access control list"),
+            (Unsafe::SetId, "has the setuid or setgid bit set"),
+            (Unsafe::HardLinks(3), "has 3 hard links"),
+            (Unsafe::NotExecutable, "is not executable by its owner"),
+            (Unsafe::ReadOnly, "is not writable by its owner"),
+            (Unsafe::Unwritable, "is not writable and searchable by its owner"),
+            (
+                Unsafe::GroupWritable(100, Exclusivity::Shared),
+                "is writable by group 100, which is not exclusive to the current user",
+            ),
+            (
+                Unsafe::GroupWritable(100, Exclusivity::Unconfirmed),
+                "is writable by group 100, which cannot be confirmed as exclusive to the current user",
+            ),
+        ] {
+            assert_eq!(problem.to_string(), message);
+        }
+    }
 
     #[test]
     fn system_package_ownership_selects_native_guidance() {
