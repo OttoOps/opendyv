@@ -187,6 +187,9 @@ jobs:
       - name: Run ghost isolation smoke
         run: lab/container ghost
 
+      - name: Run fork comparison smoke
+        run: lab/container fork
+
       - name: Upload lab smoke logs on failure
         if: failure()
         uses: actions/upload-artifact@v7
