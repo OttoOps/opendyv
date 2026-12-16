@@ -202,7 +202,7 @@ impl Session {
                         }
                     };
                     run_with_hooks(options, credentials(), Some(hooks), shutdown).await?;
-                    Ok(end)
+                    Ok(end.or_else(|| observed.try_recv().ok()))
                 })
             });
             let _ = finished.send(result);
@@ -432,10 +432,12 @@ exec sleep 60
         }
 
         async fn finish(&self) {
-            let commands = vec![
-                update("move", parse_dsl_line("move 10,20").unwrap()),
-                update("finish", CommandBody::empty(CommandKind::TaskFinish)),
-            ];
+            self.end(CommandKind::TaskFinish).await;
+        }
+
+        async fn end(&self, kind: CommandKind) {
+            let commands =
+                vec![update("move", parse_dsl_line("move 10,20").unwrap()), update("end", CommandBody::empty(kind))];
             self.peer.act(vec![PeerAction::commands(1, commands)]).await.unwrap();
         }
 
@@ -494,6 +496,26 @@ exec sleep 60
         wait_until(|| !alive(writer)).await;
         fixture.assert_contained();
         fixture.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_ended_by_stop_or_hangup_completes() {
+        if !ready() {
+            return;
+        }
+        for kind in [CommandKind::Stop, CommandKind::Hangup] {
+            let fixture = Fixture::new().await;
+            let mut manager = fixture.manager(true);
+            let id = manager.submit("end".into(), "end the task".into()).unwrap();
+            fixture.started().await;
+            fixture.prompt("end the task").await;
+            fixture.end(kind.clone()).await;
+            assert_eq!(next(&mut manager).await, id);
+            assert!(matches!(manager.comparison()[0].status, Status::Completed(_)), "{kind:?} did not complete");
+            manager.discard_all().await.unwrap();
+            fixture.assert_contained();
+            fixture.shutdown().await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
