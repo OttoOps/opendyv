@@ -315,6 +315,70 @@ which signaling endpoint and default model your account uses:
 Each backend request has a 15-second time budget and a 256 KiB cap on the
 decoded success body.
 
+### `opendyv mcp`
+
+Register opendyv as a local Model Context Protocol server. Start with
+a dry run. This example also turns off screen sharing.
+
+```sh
+claude mcp add opendyv -- opendyv mcp --dry-run --no-video
+```
+
+Without `--dry-run`, Skydive can use your mouse and keyboard. The following
+registration also shares your screen with Skydive during each task.
+
+```sh
+claude mcp add opendyv-live -- opendyv mcp
+```
+
+The server takes the [session flags for run](#opendyv-run-prompt), with two
+differences. The tool call supplies the prompt, so there's no positional
+argument. Audio defaults to off. Pass `--audio` to enable the microphone and
+playback, or `--no-audio` to keep them off. The flags conflict.
+`--dry-run` alone still shares your screen.
+
+On Linux, register with `--ghost` to start a private desktop for each task.
+Set `--ghost-size` and any `--launch` commands at registration. The programs
+you launch still have access to your home directory, even in a dry run.
+
+The server reads one JSON-RPC message per line on stdin, writes replies and
+notifications to stdout and logs to stderr. It offers two tools.
+
+- `opendyv_doctor` takes no arguments and returns the
+  [doctor JSON report](#opendyv-doctor). You can call it during a task.
+- `skydive_task` starts one session with a nonblank `prompt`. The encoded
+  Skydive event, including the prompt, must fit in 65,536 bytes. Set
+  `timeout_secs` to a positive number to limit the session, including
+  startup. A second task gets a busy error until the first session ends.
+
+For example, call `skydive_task` with these arguments.
+
+```json
+{"prompt":"Check whether the Settings dialog opens.", "timeout_secs":60}
+```
+
+Supply `params._meta.progressToken` on `tools/call` to receive
+`notifications/progress` as the session connects, updates the status label,
+runs commands, reports safety decisions and stops. During a live session,
+opendyv uses `elicitation/create` to ask you to approve a Skydive `confirm`.
+If the client doesn't support elicitation, opendyv denies the request.
+
+The session ends after opendyv sends the result for `task.finish`, on
+`stop`, `hangup`, session close or error, or when you cancel or reach the
+timeout. There's no idle timeout or separate STOP window. Send
+`notifications/cancelled` with the tool call's request ID to interrupt a
+task. Closing stdin stops the session and exits the server after cleanup.
+
+The tool returns JSON in `structuredContent` and as text. The `outcome` is
+`finished`, `cancelled`, `denied`, `error` or `timeout`. A remote close
+before completion counts as cancellation unless a safety check or
+confirmation denied the task. Check `last_label`, `safety_outcomes`,
+`close_reason` and any `error` for details. `executed_commands` counts
+commands that started. `failed_commands` counts unsuccessful results,
+including commands the runner skipped or interrupted.
+See the [MCP trust boundary](security.md#mcp-trust-boundary) before you
+register a live server.
+
 ### `opendyv gui`
 
 The Windows MSIX Start menu entry opens an idle launcher locked in dry

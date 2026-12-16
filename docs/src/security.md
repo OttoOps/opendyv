@@ -10,6 +10,42 @@ and input execution are constrained.
 `opendyv` runs as the invoking OS user. Other processes running as the same OS
 user share the same desktop session and `~/.codex/auth.json` trust boundary.
 
+## MCP trust boundary
+
+A client registered for [live MCP tasks](cli.md#opendyv-mcp) can start
+desktop sessions as your OS user. Choose a client you trust to ask you
+about confirmations. Skydive can run commands without asking for a
+confirmation, and the client can send status text and diagnostics to its
+model provider.
+
+1. You set the input mode, media flags and endpoints when you start the
+   server. The task accepts only `prompt` and `timeout_secs`. Tool arguments
+   can't change the mode or redirect credentials.
+2. For a live `confirm`, the client must declare elicitation support and
+   return `accept` with `approve` set to the boolean `true` for that request.
+   Approval defaults to false. The client is responsible for asking you.
+   A tool argument or result can't approve an action. Dry runs simulate
+   approval unless Skydive cancels the request or a safety check blocks it.
+3. MCP uses stdin and stdout only. There's no TCP or HTTP listener for MCP.
+   Skydive sessions still use the network.
+4. Before writing an MCP message, opendyv redacts the access token and
+   account ID from resolved credentials and the environment. This includes
+   errors, progress, confirmation requests and both forms of the tool result.
+5. MCP never returns screen frames. Skydive still receives video unless
+   you pass `--no-video`, even in a dry run.
+6. The server leaves the microphone and playback off unless you opt in
+   with `--audio`.
+7. Each server process allows one active task. Separate processes can
+   still act on the same desktop.
+8. Wayland sessions use the same ScreenCast and RemoteDesktop portal
+   consent prompts as other sessions when those portals handle capture
+   and input. [Other input backends](#input-consent-on-wayland) can work
+   without a portal prompt.
+9. Cancellation, timeout and stdin EOF follow the same shutdown path as
+   `/quit`. The runner interrupts the current command, releases held keys
+   and buttons, and stops capture and audio before the server exits or
+   accepts another task.
+
 ## Input consent on Wayland
 
 When `opendyv` uses the XDG Desktop Portal `RemoteDesktop` interface for
@@ -20,7 +56,7 @@ cancel that prompt, `opendyv` does not fall back to `ydotool`. A direct
 
 ## Dry-run guarantees
 
-Passing `--dry-run` to `opendyv run`, `gui` or `exec` logs parsed commands
+Passing `--dry-run` to `opendyv run`, `gui`, `mcp` or `exec` processes commands
 without initializing live input backends or injecting pointer or keyboard
 events. Ink and annotation commands still update `opendyv`'s overlay state.
 
@@ -89,7 +125,7 @@ before anything is sent to it:
 - Once a session runs, its status, safety, close, and server error messages,
   along with confirmation prompts, replace the access token with `<redacted>`
   and escape terminal control characters. The echoed initial prompt replaces
-  the access token without escaping control characters. In-session outputs do
+  the access token without escaping control characters. Local in-session outputs do
   not promise to redact the account ID, and local session errors or warnings
   carry no redaction promise.
 - The auth diagnostics in `opendyv doctor` omit your access token, account ID

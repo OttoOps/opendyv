@@ -420,7 +420,7 @@ fn ghost_prerequisites_are_checked_before_authentication_or_gui_startup() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["ghost"]["check"]["status"], "unavailable");
     let summary = report["ghost"]["check"]["summary"].as_str().unwrap();
-    for command in ["run", "gui"] {
+    for command in ["run", "gui", "mcp"] {
         let result = isolated_doctor_cmd(temp.path()).args([command, "--ghost"]).output().unwrap();
         assert!(!result.status.success());
         let error = String::from_utf8(result.stderr).unwrap();

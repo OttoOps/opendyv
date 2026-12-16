@@ -2194,7 +2194,7 @@ fn now_ntp_ms() -> u64 {
     unix_ms.saturating_add(NTP_UNIX_EPOCH_OFFSET_MS)
 }
 
-fn command_kind_label(kind: &CommandKind) -> &'static str {
+pub(crate) fn command_kind_label(kind: &CommandKind) -> &'static str {
     match kind {
         CommandKind::Move => "move",
         CommandKind::Click => "click",
@@ -7905,6 +7905,43 @@ pub(crate) mod tests {
 
     const HOOK_TEXT: &str = "synthetic-test-token\nacct-synthetic\x1b[31m";
     const SAFE_TEXT: &str = "<redacted>\\n<redacted>\\u{1b}[31m";
+
+    pub(crate) async fn run_mock_commands(
+        mut hooks: SessionHooks,
+        shutdown: impl Future<Output = ()>,
+        batch: Vec<CommandBody>,
+    ) -> Result<Vec<CommandKind>> {
+        let (tx, rx) = mpsc::channel(4);
+        let (mut session, _closed) = FakeSession::new(rx);
+        let runner = FakeRunner::default();
+        let config = EventLoopConfig {
+            observe: Some(hooks.observe),
+            confirm: hooks.confirm,
+            quiet_stdout: hooks.quiet_stdout,
+            ..Default::default()
+        };
+        let updates = batch.into_iter().enumerate().map(|(i, cmd)| ready_update(&i.to_string(), cmd)).collect();
+        tx.try_send(commands(1, updates)).unwrap();
+        close_after_results(tx, session.results_watcher(), 1);
+        run_event_loop_with_config(
+            &mut session,
+            &runner,
+            &hooks.overlay,
+            None,
+            None,
+            &mut mpsc::channel(1).1,
+            &mut hooks.input,
+            config,
+            shutdown,
+        )
+        .await?;
+        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
+        assert!(runner.release_calls.load(Ordering::SeqCst) > 0);
+        if runner.executed.lock().unwrap().contains(&CommandKind::Sleep) {
+            assert_eq!(runner.cancel_signals_observed.load(Ordering::SeqCst), 1);
+        }
+        Ok(runner.executed.into_inner().unwrap())
+    }
 
     fn observed_config() -> (EventLoopConfig, mpsc::UnboundedReceiver<SessionEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();

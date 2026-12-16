@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 mod fork;
 mod gui;
+mod mcp;
 pub mod procedure;
 mod runner;
 mod update;
@@ -63,6 +64,8 @@ enum Commands {
     Run(SessionArgs),
     /// Open the floating launcher. A prompt starts a session immediately.
     Gui(SessionArgs),
+    #[command(about = "Serve Skydive tasks and diagnostics over MCP stdio (live input unless --dry-run)")]
+    Mcp(McpArgs),
     /// Parse and execute one Skydive DSL command locally (for testing input/overlay backends)
     Exec {
         command: String,
@@ -75,6 +78,25 @@ enum Commands {
 struct SessionArgs {
     /// Optional prompt sent after session creation and the first video write (unless video is off)
     prompt: Option<String>,
+    /// Disable microphone capture, remote audio playback, and WebRTC audio track negotiation (use --dry-run --no-video without a display)
+    #[arg(long)]
+    no_audio: bool,
+    #[command(flatten)]
+    session: SessionFlags,
+}
+
+#[derive(Debug, clap::Args)]
+struct McpArgs {
+    #[arg(long, conflicts_with = "no_audio", help = "Enable microphone capture and audio playback")]
+    audio: bool,
+    #[arg(long, help = "Disable audio (the default)")]
+    no_audio: bool,
+    #[command(flatten)]
+    session: SessionFlags,
+}
+
+#[derive(Debug, clap::Args)]
+struct SessionFlags {
     /// Override Skydive signaling URL (defaults to https://chatgpt.com/realtime/sd); skips tbo/primary discovery
     #[arg(long, env = "OPENDYV_SIGNALING_URL")]
     signaling_url: Option<String>,
@@ -108,12 +130,9 @@ struct SessionArgs {
     #[arg(long, requires = "ghost", value_name = "COMMAND", value_parser = parse_launch,
           help = "Launch a supported browser or editor directly in the ghost (repeatable, quoting without shell expansion)")]
     launch: Vec<Box<[String]>>,
-    /// Disable screen capture/video stream (audio stays enabled unless --no-audio is also passed)
+    /// Disable screen capture/video stream without changing audio
     #[arg(long)]
     no_video: bool,
-    /// Disable microphone capture, remote audio playback, and WebRTC audio track negotiation (use --dry-run --no-video without a display)
-    #[arg(long)]
-    no_audio: bool,
     #[arg(long, help = "Show one local inbound audio summary when the session ends")]
     audio_summary: bool,
     #[arg(long, help = "Log local outbound audio counters every five seconds and at session end")]
@@ -156,27 +175,39 @@ fn parse_launch(raw: &str) -> Result<Box<[String]>, &'static str> {
 
 impl From<SessionArgs> for RunOptions {
     fn from(args: SessionArgs) -> Self {
-        Self {
-            ghost: args.ghost.then(|| GhostOptions {
-                size: args.ghost_size,
-                launch: args.launch,
+        args.session.options(args.prompt, args.no_audio)
+    }
+}
+
+impl From<McpArgs> for RunOptions {
+    fn from(args: McpArgs) -> Self {
+        args.session.options(None, !args.audio)
+    }
+}
+
+impl SessionFlags {
+    fn options(self, initial_prompt: Option<String>, no_audio: bool) -> RunOptions {
+        RunOptions {
+            ghost: self.ghost.then(|| GhostOptions {
+                size: self.ghost_size,
+                launch: self.launch,
                 preview: Default::default(),
             }),
-            initial_prompt: args.prompt,
-            signaling_url: args.signaling_url,
-            backend_url: args.backend_url,
-            no_discovery: args.no_discovery,
-            model: args.model,
-            reasoning_effort: Some(args.reasoning.into()),
-            fps: args.fps,
-            max_width: args.max_width,
-            dry_run: args.dry_run,
-            no_video: args.no_video,
-            no_audio: args.no_audio,
-            audio_summary: args.audio_summary,
-            outbound_audio_summary: args.outbound_audio_summary,
-            send_telemetry_reports: args.telemetry_report,
-            ice_servers: ice_server_override(args.ice_servers, args.no_ice_servers),
+            initial_prompt,
+            signaling_url: self.signaling_url,
+            backend_url: self.backend_url,
+            no_discovery: self.no_discovery,
+            model: self.model,
+            reasoning_effort: Some(self.reasoning.into()),
+            fps: self.fps,
+            max_width: self.max_width,
+            dry_run: self.dry_run,
+            no_video: self.no_video,
+            no_audio,
+            audio_summary: self.audio_summary,
+            outbound_audio_summary: self.outbound_audio_summary,
+            send_telemetry_reports: self.telemetry_report,
+            ice_servers: ice_server_override(self.ice_servers, self.no_ice_servers),
         }
     }
 }
@@ -257,8 +288,10 @@ async fn main() -> Result<ExitCode> {
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
     }
 
-    if let Commands::Run(args) | Commands::Gui(args) = &command
-        && args.ghost
+    if let Commands::Run(SessionArgs { session, .. })
+    | Commands::Gui(SessionArgs { session, .. })
+    | Commands::Mcp(McpArgs { session, .. }) = &command
+        && session.ghost
     {
         check_ghost_prerequisites(&probe_ghost_readiness())?;
     }
@@ -277,6 +310,7 @@ async fn main() -> Result<ExitCode> {
             }
         },
         Commands::Probe { backend_url } => cmd_probe(backend_url.as_deref()).await?,
+        Commands::Mcp(args) => mcp::run(args.into()).await?,
         Commands::Run(args) => run_session(args.into()).await?,
         Commands::Gui(args) => gui::launch_gui(args.into())?,
         Commands::Exec { command, dry_run } => {
@@ -582,7 +616,7 @@ fn evaluate_doctor_auth(
 
 /// Inspects local authentication state non-mutatingly for `opendyv doctor` without spawning
 /// `codex app-server`, acquiring refresh locks, or triggering network token rotation.
-async fn inspect_doctor_auth() -> DoctorAuthReport {
+async fn inspect_doctor_auth(on_credentials: impl FnOnce(&Credentials)) -> DoctorAuthReport {
     let env_token = std::env::var("OPENDYV_ACCESS_TOKEN").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let env_account_id =
         std::env::var("OPENDYV_ACCOUNT_ID").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
@@ -605,6 +639,9 @@ async fn inspect_doctor_auth() -> DoctorAuthReport {
         (Err(AuthError::NotSignedIn("No local Codex auth.json directory found.".into())), true)
     };
 
+    if let Ok(creds) = &result {
+        on_credentials(creds);
+    }
     evaluate_doctor_auth(
         result,
         codex_cli_found,
@@ -847,7 +884,7 @@ fn format_doctor_report_human(report: &DoctorReport) -> String {
 async fn cmd_doctor(as_json: bool) -> Result<()> {
     // Keep platform diagnostics on the OS main thread (macOS AppKit/NSScreen enumeration requires it).
     let diag = collect_diagnostics();
-    let auth = inspect_doctor_auth().await;
+    let auth = inspect_doctor_auth(|_| {}).await;
     let report = DoctorReport::new(diag, auth);
 
     if as_json {
@@ -1176,7 +1213,7 @@ mod tests {
         let args = vec!["opendyv.exe".into()];
         assert!(launch_command(args.clone(), false).is_err());
         let Commands::Gui(gui) = launch_command(args, true).unwrap() else { unreachable!() };
-        assert!(gui.dry_run && gui.prompt.is_none());
+        assert!(gui.session.dry_run && gui.prompt.is_none());
         let args = vec!["opendyv.exe".into(), "doctor".into(), "--json".into()];
         assert!(matches!(launch_command(args, true).unwrap(), Commands::Doctor { json: true }));
     }
@@ -1238,7 +1275,8 @@ mod tests {
 
     fn run_ice(args: &[&str]) -> Option<Vec<String>> {
         let cli = Cli::try_parse_from([&["opendyv", "run"], args].concat()).unwrap();
-        let Commands::Run(SessionArgs { ice_servers, no_ice_servers, .. }) = cli.command else {
+        let Commands::Run(SessionArgs { session: SessionFlags { ice_servers, no_ice_servers, .. }, .. }) = cli.command
+        else {
             panic!("not a run command")
         };
         ice_server_override(ice_servers, no_ice_servers)
@@ -1315,7 +1353,9 @@ mod tests {
             "--no-discovery",
         ])
         .unwrap();
-        let Commands::Run(SessionArgs { backend_url, no_discovery, no_audio, .. }) = cli.command else {
+        let Commands::Run(SessionArgs { session: SessionFlags { backend_url, no_discovery, .. }, no_audio, .. }) =
+            cli.command
+        else {
             panic!("not a run command")
         };
         assert_eq!(backend_url.as_deref(), Some("http://127.0.0.1:9000/backend-api"));
@@ -1459,7 +1499,8 @@ mod tests {
     #[test]
     fn run_reasoning_defaults_to_medium() {
         let cli = Cli::try_parse_from(["opendyv", "run"]).unwrap();
-        let Commands::Run(SessionArgs { reasoning, telemetry_report, .. }) = cli.command else {
+        let Commands::Run(SessionArgs { session: SessionFlags { reasoning, telemetry_report, .. }, .. }) = cli.command
+        else {
             panic!("not a run command")
         };
         assert_eq!(ReasoningEffort::from(reasoning), ReasoningEffort::Medium);
@@ -1481,7 +1522,9 @@ mod tests {
         ];
         for (raw, expected) in cases {
             let cli = Cli::try_parse_from(["opendyv", "run", "--reasoning", raw]).unwrap();
-            let Commands::Run(SessionArgs { reasoning, .. }) = cli.command else { panic!("not a run command") };
+            let Commands::Run(SessionArgs { session: SessionFlags { reasoning, .. }, .. }) = cli.command else {
+                panic!("not a run command")
+            };
             assert_eq!(ReasoningEffort::from(reasoning), expected, "{raw}");
         }
     }
@@ -1497,7 +1540,9 @@ mod tests {
     #[test]
     fn run_accepts_telemetry_report_flag() {
         let cli = Cli::try_parse_from(["opendyv", "run", "--telemetry-report"]).unwrap();
-        let Commands::Run(SessionArgs { telemetry_report, .. }) = cli.command else { panic!("not a run command") };
+        let Commands::Run(SessionArgs { session: SessionFlags { telemetry_report, .. }, .. }) = cli.command else {
+            panic!("not a run command")
+        };
         assert!(telemetry_report);
     }
 
