@@ -1,0 +1,283 @@
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::fs;
+
+use opendyv_platform::OverlayDrawable;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+
+use super::*;
+use crate::procedure::Status;
+use crate::procedure::tests::{author, bindings};
+
+const SOURCE: &str =
+    "order_id,status,quantity,notes\r\n\"a,b\",open,1,\"line\n2\"\r\nb,closed,2,c\r\nc,open,3,d\r\nc,open,3,e";
+const GOOD: &str = "order_id,quantity\nc,3\n\"a,b\",1\nc,3\n";
+
+fn session(mode: Mode) -> (tempfile::TempDir, watch::Sender<bool>, Session) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut values = bindings("fresh");
+    for (name, data) in [("orders", SOURCE), ("output", GOOD)] {
+        let path = dir.path().join(&values[name]);
+        fs::write(&path, data).unwrap();
+        values.insert(name.into(), path.to_str().unwrap().into());
+    }
+    let (stop, cancel) = watch::channel(false);
+    let file = dir.path().join("procedure.json");
+    author().save(&file).unwrap();
+    let procedure = Procedure::open(&file).unwrap();
+    (
+        dir,
+        stop,
+        Session {
+            procedure,
+            mode,
+            values,
+            ui_port: Some(1),
+            cancel,
+            overlay: Arc::default(),
+            canvas: watch::channel((0, 0)).0,
+        },
+    )
+}
+
+fn control(role: &str, name: &str) -> Control {
+    Control { role: role.into(), name: name.into(), x: 530, y: 345, width: 100, height: 20, focused: role == "textbox" }
+}
+
+fn export() -> Control {
+    control("button", "Export")
+}
+fn dialog() -> Control {
+    control("dialog", "Export orders")
+}
+
+struct Screen(VecDeque<Vec<Control>>);
+
+impl Observer for Screen {
+    async fn snapshot(&mut self) -> Option<Snapshot> {
+        Some(Snapshot { width: 800, height: 600, controls: self.0.pop_front()? })
+    }
+}
+
+#[derive(Default)]
+struct Driver {
+    sent: RefCell<Vec<CommandBody>>,
+    held: Cell<bool>,
+    stop: Option<watch::Sender<bool>>,
+    shutdown: Cell<bool>,
+}
+
+impl Input for &Driver {
+    fn size(&self) -> (u32, u32) {
+        (800, 600)
+    }
+
+    async fn send(&self, command: CommandBody, _: &watch::Receiver<bool>) -> Result<()> {
+        if command.kind != CommandKind::Release {
+            self.sent.borrow_mut().push(command);
+            if let Some(stop) = &self.stop {
+                self.held.set(true);
+                stop.send_replace(true);
+                std::future::pending::<()>().await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        self.held.set(false);
+        self.shutdown.set(true);
+        Ok(())
+    }
+}
+
+fn forbidden(_: Arc<OverlayState>) -> Result<&'static Driver> {
+    panic!("unexpected input backend initialization")
+}
+
+async fn no_consent() -> bool {
+    panic!("unexpected control request")
+}
+
+#[tokio::test]
+async fn verify_is_read_only_and_compares_exact_columns_and_row_multiplicities() {
+    let (dir, _stop, mut session) = session(Mode::Verify);
+    let output = session.values["output"].clone();
+    let source = session.values["orders"].clone();
+    let before = fs::metadata(&source).unwrap().modified().unwrap();
+    for (data, status) in [
+        (GOOD, "passed"),
+        ("order_id,quantity\nc,3\n\"a,b\",1", "failed"),
+        ("order_id,quantity\nc,3\nc,3\nc,3", "failed"),
+        ("order_id,quantity,notes\nc,3,d\n\"a,b\",1,e\nc,3,f", "failed"),
+        ("order_id,quantity\nc,3\nc,3\n\"a,b\",\"1", "failed"),
+    ] {
+        fs::write(&output, data).unwrap();
+        let timestamp = fs::metadata(&output).unwrap().modified().unwrap();
+        let mut lines = Vec::new();
+        let result = session.execute(&mut None, |s| lines.push(s), no_consent(), forbidden).await;
+        assert_eq!(result.is_ok(), status == "passed");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with(&format!("Check 1 {status} - ")), "{lines:?}");
+        assert_eq!(fs::read_to_string(&output).unwrap(), data);
+        assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), timestamp);
+    }
+    assert_eq!(fs::read_to_string(&source).unwrap(), SOURCE);
+    assert_eq!(fs::metadata(&source).unwrap().modified().unwrap(), before);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+#[tokio::test]
+async fn missing_evidence_never_passes_or_prevents_reporting_other_checks() {
+    for missing in ["orders", "output"] {
+        let (_dir, _stop, mut session) = session(Mode::Verify);
+        session.procedure.edit_checks().push(Check::FileExists { input: "output".into() });
+        fs::remove_file(&session.values[missing]).unwrap();
+        for _ in 0..2 {
+            let mut lines = Vec::new();
+            assert!(session.execute(&mut None, |s| lines.push(s), no_consent(), forbidden).await.is_err());
+            assert!(lines[0].contains("unverifiable"));
+            assert_eq!(lines[1].contains("passed"), missing == "orders");
+            session.values.remove(missing);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn teach_advances_on_shortcut_without_a_click_or_backend_and_validates_fresh_inputs() {
+    for mode in [Mode::Teach, Mode::Validate { example: bindings("old"), example_session: None }] {
+        let (dir, _stop, mut session) = session(mode);
+        let overlay = session.overlay.clone();
+        let mut screen =
+            Screen([vec![export()], vec![], vec![], vec![dialog()], vec![control("textbox", "Filename")]].into());
+        let mut lines = Vec::new();
+        session
+            .execute(
+                &mut screen,
+                |line| {
+                    if line.starts_with("Target at") {
+                        assert!(overlay.status_label().is_some());
+                        assert!(matches!(overlay.snapshot().as_slice(), [OverlayDrawable::Rect { .. }]));
+                    }
+                    lines.push(line);
+                },
+                no_consent(),
+                forbidden,
+            )
+            .await
+            .unwrap();
+        assert!(lines[0].contains("Open the export dialog"));
+        assert!(lines[1].contains("530"));
+        assert!(lines.iter().any(|l| l.contains("Step 2 passed")));
+        assert!(overlay.snapshot().is_empty());
+        assert!(overlay.status_label().is_none());
+        if matches!(session.mode, Mode::Validate { .. }) {
+            assert_eq!(session.procedure.status(), Status::Verified);
+            let file = dir.path().join("verified.json");
+            session.procedure.save(&file).unwrap();
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(!text.contains("fresh-") && !text.contains("old-"));
+            assert!(text.contains("\"verified\""));
+            assert_eq!(Procedure::open(&file).unwrap().status(), Status::Draft);
+        }
+    }
+}
+
+#[tokio::test]
+async fn dry_run_and_denied_or_cancelled_consent_never_open_a_backend() {
+    let (_dir, stop, mut session) = session(Mode::DryRun);
+    let lines = RefCell::new(Vec::new());
+    session.execute(&mut None, |s| lines.borrow_mut().push(s), no_consent(), forbidden).await.unwrap();
+    assert!(lines.borrow()[1].contains("Type input output"));
+    assert!(!lines.borrow().join("").contains("fresh-"));
+    session.mode = Mode::Run;
+    for cancel in [false, true] {
+        lines.borrow_mut().clear();
+        let consent = async {
+            assert_eq!(lines.borrow().len(), 2);
+            stop.send_replace(cancel);
+            cancel
+        };
+        assert!(session.execute(&mut None, |s| lines.borrow_mut().push(s), consent, forbidden).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn live_run_resolves_moved_target_checks_focus_and_verifies_afterwards() {
+    for focused in [true, false] {
+        let (_dir, _stop, mut session) = session(Mode::Run);
+        let mut field = control("textbox", "Filename");
+        field.focused = focused;
+        let mut screen = Screen([vec![export()], vec![dialog()], vec![field]].into());
+        let driver = Driver::default();
+        let result = session.execute(&mut screen, |_| {}, async { true }, |_| Ok(&driver)).await;
+        assert_eq!(result.is_ok(), focused);
+        let sent = driver.sent.borrow();
+        assert_eq!(sent[0].kind, CommandKind::Click);
+        assert_eq!((sent[0].x, sent[0].y), (Some(580.), Some(355.)));
+        if focused {
+            assert_eq!(sent[1].text.as_ref(), Some(&session.values["output"]));
+        } else {
+            assert_eq!(sent.len(), 1);
+        }
+        assert!(driver.shutdown.get());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_stops_on_missing_or_ambiguous_target_post_state_drift_or_cancellation() {
+    for (controls, count, cancel) in [
+        (vec![], 0, false),
+        (vec![export(), export()], 0, false),
+        (vec![export()], 1, false),
+        (vec![export()], 1, true),
+    ] {
+        let (_dir, stop, mut session) = session(Mode::Run);
+        let driver = Driver { stop: cancel.then(|| stop.clone()), ..Default::default() };
+        let mut screen = Screen([controls].into());
+        let error = session.execute(&mut screen, |_| {}, async { true }, |_| Ok(&driver)).await.unwrap_err();
+        assert!(error.to_string().contains(if cancel { "cancelled" } else { "paused" }));
+        assert_eq!(driver.sent.borrow().len(), count);
+        assert!(!driver.held.get() && driver.shutdown.get());
+    }
+}
+
+#[tokio::test]
+async fn observer_rejects_out_of_display_and_malformed_geometry() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut port = Some(listener.local_addr().unwrap().port());
+    let responses = async {
+        for x in ["0", "800", "4294967295", "-1"] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let json = format!(
+                r#"{{"width":800,"height":600,"controls":[{{"role":"button","name":"Export","x":{x},"y":50,"width":60,"height":10}}]}}"#
+            );
+            stream.write_all(json.as_bytes()).await.unwrap();
+        }
+    };
+    let read = async {
+        assert!(port.snapshot().await.unwrap().unique(author().steps()[0].target.as_ref().unwrap()).is_ok());
+        for _ in 0..3 {
+            assert!(port.snapshot().await.is_none());
+        }
+    };
+    tokio::join!(responses, read);
+}
+
+#[tokio::test]
+async fn run_rejects_an_aliased_output_and_fails_incorrect_final_assertions() {
+    let (_dir, _stop, mut session) = session(Mode::Run);
+    let output = session.values["output"].clone();
+    let source = session.values["orders"].clone();
+    session.values.insert("output".into(), source);
+    assert!(session.execute(&mut None, |_| {}, no_consent(), forbidden).await.is_err());
+    fs::write(&output, "order_id,quantity\nmissing,1").unwrap();
+    session.values.insert("output".into(), output);
+    let mut screen = Screen([vec![export()], vec![dialog()], vec![control("textbox", "Filename")]].into());
+    let driver = Driver::default();
+    let mut lines = Vec::new();
+    let result = session.execute(&mut screen, |s| lines.push(s), async { true }, |_| Ok(&driver)).await;
+    assert!(result.is_err() && driver.shutdown.get());
+    assert!(lines.last().unwrap().contains("Check 1 failed"));
+}

@@ -465,3 +465,111 @@ async fn cli_run_degrades_gracefully_without_audio_devices_and_handles_audio_cle
     assert!(peer.observation().video.is_empty(), "the audio test must not send screen frames");
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn cli_procedure_record_review_validate_and_use_one_file_offline() {
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let bin = env!("CARGO_BIN_EXE_opendyv");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let peer = MockPeer::new();
+    let server =
+        MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+    let child = tokio::process::Command::new(bin)
+        .current_dir(path)
+        .args([
+            "run",
+            "--no-video",
+            "--no-audio",
+            "--no-ice-servers",
+            "--dry-run",
+            "--record-procedure",
+            "--save-as-procedure",
+            "draft.json",
+            "--signaling-url",
+            &server.signaling_url(),
+            "inspect",
+        ])
+        .env("OPENDYV_ACCESS_TOKEN", "synthetic-cli-token")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    peer.wait_for_received(1, WAIT).await.unwrap();
+    peer.act(vec![PeerAction::commands(
+        1,
+        vec![
+            ready("entry", parse_dsl_line("type private-example").unwrap()),
+            ready("stop", CommandBody::empty(CommandKind::Stop)),
+        ],
+    )])
+    .await
+    .unwrap();
+    let output = tokio::time::timeout(WAIT, child.wait_with_output()).await.unwrap().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    peer.shutdown().await;
+    server.shutdown().await;
+
+    let draft = fs::read_to_string(path.join("draft.json")).unwrap();
+    assert!(!draft.contains("private-example") && !draft.contains("synthetic-cli-token"));
+    let call = |args: &[&str]| {
+        Command::new(bin).current_dir(path).arg("procedure").args(args).stdin(Stdio::null()).output().unwrap()
+    };
+    let review = call(&["review", "draft.json"]);
+    assert!(!review.status.success());
+    let mut edited: Value = serde_json::from_slice(&review.stdout).unwrap();
+    let step = &mut edited["steps"][0];
+    step["target"] = json!({"role":"textbox","name":"Filename"});
+    step["explanation"] = json!("Choose the output name");
+    step["expected"] = json!({"kind":"file_exists","input":"value_1"});
+    edited["checks"] = json!([step["expected"]]);
+    fs::write(path.join("edited.json"), edited.to_string()).unwrap();
+    assert!(call(&["review", "edited.json"]).status.success());
+    fs::write(path.join("example.json"), r#"{"value_1":"private-example"}"#).unwrap();
+    fs::write(path.join("fresh.json"), r#"{"value_1":"private-result.csv"}"#).unwrap();
+    fs::write(path.join("private-result.csv"), "output").unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let validate = tokio::process::Command::new(bin)
+        .current_dir(path)
+        .args([
+            "procedure",
+            "validate",
+            "edited.json",
+            "--reviewed",
+            "--example",
+            "example.json",
+            "--bindings",
+            "fresh.json",
+            "--ui-port",
+            &port,
+            "--save-as",
+            "verified.json",
+        ])
+        .kill_on_drop(true)
+        .output();
+    let observe = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(br#"{"width":800,"height":600,"controls":[]}"#).await.unwrap();
+    };
+    let (result, _) = tokio::time::timeout(WAIT, async { tokio::join!(validate, observe) }).await.unwrap();
+    let result = result.unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let saved = fs::read_to_string(path.join("verified.json")).unwrap();
+    assert!(saved.contains("\"verified\"") && !saved.contains("private-"));
+    for (mode, flag, success) in
+        [("run", "--dry-run", true), ("run", "--ui-port=1", false), ("verify", "--ui-port=1", true)]
+    {
+        let out = call(&[mode, "verified.json", "--bindings", "fresh.json", flag]);
+        assert_eq!(out.status.success(), success, "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("private-result"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("private-result"));
+        if mode == "verify" {
+            assert!(String::from_utf8_lossy(&out.stdout).contains("passed"));
+        }
+    }
+}

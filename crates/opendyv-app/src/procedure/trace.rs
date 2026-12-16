@@ -34,11 +34,11 @@ impl Recorded {
 }
 
 #[derive(Debug, Default)]
-pub struct SessionTrace(Arc<Mutex<Recording>>);
+pub struct SessionTrace(Arc<Mutex<Recording>>, uuid::Uuid);
 
 impl SessionTrace {
     pub fn attach(hooks: &mut SessionHooks) -> Self {
-        let trace = Self::default();
+        let trace = Self(Arc::default(), uuid::Uuid::new_v4());
         let recording = Arc::clone(&trace.0);
         let observe = Arc::clone(&hooks.observe);
         hooks.observe = Arc::new(move |event| {
@@ -46,6 +46,10 @@ impl SessionTrace {
             observe(event);
         });
         trace
+    }
+
+    pub(crate) fn session_id(&self) -> uuid::Uuid {
+        self.1
     }
 
     pub fn draft(&self) -> Result<Procedure> {

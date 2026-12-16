@@ -1,3 +1,6 @@
+pub(crate) mod cli;
+mod evidence;
+pub(crate) mod modes;
 mod trace;
 
 #[cfg(test)]
@@ -119,6 +122,25 @@ impl Procedure {
         Ok(json)
     }
 
+    pub(crate) fn editable(&self) -> Result<String> {
+        let pretty = serde_json::to_string_pretty(&self.0)?;
+        if pretty.len() <= MAX_BYTES { Ok(pretty) } else { self.to_json() }
+    }
+
+    pub(crate) fn open(path: &std::path::Path) -> Result<Self> {
+        ensure!(path.is_file(), "procedure file unavailable");
+        Self::load(std::fs::File::open(path)?)
+    }
+
+    pub(crate) fn save(&self, path: &std::path::Path) -> Result<()> {
+        use std::io::Write;
+        let json = self.to_json()?;
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
+        file.write_all(json.as_bytes())?;
+        file.persist_noclobber(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
     pub fn status(&self) -> Status {
         self.0.status
     }
@@ -181,6 +203,16 @@ impl Procedure {
         Ok(Reviewed(self))
     }
 
+    fn validate_fresh(&self, example: &Bindings, fresh: &Bindings) -> Result<()> {
+        self.validate_bindings(example)?;
+        self.validate_bindings(fresh)?;
+        ensure!(example != fresh, "validation requires fresh inputs");
+        for input in self.inputs().iter().filter(|input| input.private) {
+            ensure!(example[&input.name] != fresh[&input.name], "private input reused");
+        }
+        Ok(())
+    }
+
     pub fn validate_bindings(&self, values: &Bindings) -> Result<()> {
         ensure!(
             values.len() == self.inputs().len()
@@ -199,12 +231,7 @@ impl Reviewed<'_> {
         check: impl FnMut(&Check, &Bindings) -> Outcome,
     ) -> Result<()> {
         self.0.edit();
-        self.0.validate_bindings(example)?;
-        self.0.validate_bindings(fresh)?;
-        ensure!(example != fresh, "validation requires fresh inputs");
-        for input in self.0.inputs().iter().filter(|input| input.private) {
-            ensure!(example[&input.name] != fresh[&input.name], "private input reused");
-        }
+        self.0.validate_fresh(example, fresh)?;
         self.verify_checks(fresh, check)
     }
 

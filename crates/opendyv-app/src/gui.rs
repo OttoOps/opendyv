@@ -1,3 +1,4 @@
+mod procedures;
 mod session;
 
 use std::sync::Arc;
@@ -69,6 +70,7 @@ struct OpenDyvGui {
     icon: egui::TextureHandle,
     prompt: String,
     session: Session,
+    procedures: procedures::Panel,
     server: DisplayServer,
     backend: InputBackendKind,
     error: Option<String>,
@@ -88,7 +90,12 @@ impl OpenDyvGui {
         } else {
             detect_input_backend(server)
         };
+        let mut procedures = procedures::Panel::default();
+        if let Some(path) = options.save_as_procedure.take() {
+            procedures.path = path.to_string_lossy().into_owned();
+        }
         let mut app = Self {
+            procedures,
             video: None,
             icon,
             prompt: String::new(),
@@ -231,6 +238,20 @@ impl OpenDyvGui {
                 ui.small(format!("{:?} / {backend:?}", self.server));
             }
         });
+        ui.horizontal(|ui| {
+            ui.add_enabled(!active, egui::Checkbox::new(&mut self.session.record, "Record procedure"));
+            if ui.add_enabled(!active, egui::Button::new("Procedures")).clicked() {
+                self.procedures.open = true;
+            }
+            if let Some((id, draft)) = &self.session.draft
+                && ui.button("Save as procedure").clicked()
+            {
+                self.error = self.procedures.edit_recording(*id, draft).err().map(|e| e.to_string());
+            }
+        });
+        if self.procedures.open {
+            return;
+        }
         if !active {
             ui.horizontal_wrapped(|ui| {
                 ui.small(self.session.sharing_notice());
@@ -430,10 +451,12 @@ impl eframe::App for OpenDyvGui {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.session.poll(ctx);
+        self.procedures.poll(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.session.stop();
+        self.procedures.stop();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -446,6 +469,10 @@ impl eframe::App for OpenDyvGui {
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(ui, |ui| {
+                if self.procedures.open {
+                    self.procedures.show(ui, !self.session.dry_run && !self.session.ghost());
+                    return;
+                }
                 self.controls(ui);
                 ui.add_space(6.0);
                 self.preview(ui);

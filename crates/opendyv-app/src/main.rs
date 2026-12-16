@@ -62,6 +62,8 @@ enum Commands {
     },
     /// Connect to Skydive over WebRTC and run a live interactive desktop session
     Run(SessionArgs),
+    #[command(subcommand, about = "Review, teach, run or verify a local procedure")]
+    Procedure(procedure::cli::Command),
     /// Open the floating launcher. A prompt starts a session immediately.
     Gui(SessionArgs),
     #[command(about = "Serve Skydive tasks and diagnostics over MCP stdio (live input unless --dry-run)")]
@@ -76,6 +78,15 @@ enum Commands {
 
 #[derive(Debug, clap::Args)]
 struct SessionArgs {
+    #[arg(long, help = "Record a redacted draft and offer Save as procedure after success")]
+    record_procedure: bool,
+    #[arg(
+        long,
+        requires = "record_procedure",
+        value_name = "FILE",
+        help = "Save a successful recording to a new file (GUI pre-fills the destination)"
+    )]
+    save_as_procedure: Option<std::path::PathBuf>,
     /// Optional prompt sent after session creation and the first video write (unless video is off)
     prompt: Option<String>,
     /// Disable microphone capture, remote audio playback, and WebRTC audio track negotiation (use --dry-run --no-video without a display)
@@ -175,7 +186,10 @@ fn parse_launch(raw: &str) -> Result<Box<[String]>, &'static str> {
 
 impl From<SessionArgs> for RunOptions {
     fn from(args: SessionArgs) -> Self {
-        args.session.options(args.prompt, args.no_audio)
+        let mut options = args.session.options(args.prompt, args.no_audio);
+        options.record_procedure = args.record_procedure;
+        options.save_as_procedure = args.save_as_procedure;
+        options
     }
 }
 
@@ -188,6 +202,8 @@ impl From<McpArgs> for RunOptions {
 impl SessionFlags {
     fn options(self, initial_prompt: Option<String>, no_audio: bool) -> RunOptions {
         RunOptions {
+            record_procedure: false,
+            save_as_procedure: None,
             ghost: self.ghost.then(|| GhostOptions {
                 size: self.ghost_size,
                 launch: self.launch,
@@ -311,6 +327,7 @@ async fn main() -> Result<ExitCode> {
         },
         Commands::Probe { backend_url } => cmd_probe(backend_url.as_deref()).await?,
         Commands::Mcp(args) => mcp::run(args.into()).await?,
+        Commands::Procedure(command) => procedure::cli::run(command).await?,
         Commands::Run(args) => run_session(args.into()).await?,
         Commands::Gui(args) => gui::launch_gui(args.into())?,
         Commands::Exec { command, dry_run } => {

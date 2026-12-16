@@ -41,7 +41,7 @@ fn target(role: &str, name: &str) -> Target {
     Target { role: role.into(), name: name.into() }
 }
 
-fn author() -> Procedure {
+pub(super) fn author() -> Procedure {
     let mut procedure = draft();
     assert!(procedure.review().is_err());
     procedure.remove_step(0).unwrap();
@@ -68,7 +68,7 @@ fn author() -> Procedure {
     procedure
 }
 
-fn bindings(prefix: &str) -> Bindings {
+pub(super) fn bindings(prefix: &str) -> Bindings {
     Bindings::from([
         ("orders".into(), format!("{prefix}-input.csv")),
         ("output".into(), format!("{prefix}-result.csv")),

@@ -55,6 +55,8 @@ pub struct GhostOptions {
 
 #[derive(Clone)]
 pub struct RunOptions {
+    pub record_procedure: bool,
+    pub save_as_procedure: Option<std::path::PathBuf>,
     pub ghost: Option<GhostOptions>,
     pub initial_prompt: Option<String>,
     pub signaling_url: Option<String>,
@@ -4440,12 +4442,32 @@ async fn run_authenticated(
         result = resolve_session_target(creds, opts.signaling_url.take(), opts.backend_url.as_deref(), opts.no_discovery, opts.model.take()) => result?,
     };
 
-    let Some(ghost) = opts.ghost.take() else {
-        return run_on_desktop(opts, creds, target, hooks, shutdown, None).await;
-    };
-    let mut desktop = GhostDesktop::start(ghost.size.0, ghost.size.1, opts.dry_run)?;
-    let result = run_on_desktop(opts, creds, target, hooks, shutdown, Some((&mut desktop, ghost))).await;
-    finish_ghost(result, desktop.stop())
+    let destination = opts.save_as_procedure.take();
+    let mut recording = None;
+    if let Some(ghost) = opts.ghost.take() {
+        let mut desktop = GhostDesktop::start(ghost.size.0, ghost.size.1, opts.dry_run)?;
+        let result =
+            run_on_desktop(opts, creds, target, hooks, shutdown, Some((&mut desktop, ghost)), &mut recording).await;
+        finish_ghost(result, desktop.stop())?;
+    } else {
+        run_on_desktop(opts, creds, target, hooks, shutdown, None, &mut recording).await?;
+    }
+    if let Some(trace) = recording {
+        let draft = trace.draft()?;
+        let path = match destination {
+            Some(path) => path,
+            None => {
+                let name = read_reply("Save as procedure (new path, Enter to skip): ").await?;
+                if name.is_empty() {
+                    return Ok(());
+                }
+                name.into()
+            }
+        };
+        draft.save(&path)?;
+        println!("Procedure draft saved. Example session UUID {}", trace.session_id());
+    }
+    Ok(())
 }
 
 fn finish_ghost(session: Result<()>, cleanup: Result<(), PlatformError>) -> Result<()> {
@@ -4463,6 +4485,7 @@ async fn run_on_desktop(
     hooks: Option<SessionHooks>,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
     ghost: Option<(&mut GhostDesktop, GhostOptions)>,
+    recording: &mut Option<crate::procedure::SessionTrace>,
 ) -> Result<()> {
     let (config, preview) = match ghost {
         Some((desktop, ghost)) => {
@@ -4612,7 +4635,20 @@ async fn run_on_desktop(
         };
         loop_config.print_line(format_args!("Type a prompt and press Enter (or Ctrl-C to stop):"));
         loop_config.interactive_stdin = std::io::stdin().is_terminal();
-        (stdin_rx, stdin_handle)
+        if opts.record_procedure {
+            let mut hooks = SessionHooks {
+                overlay: overlay.clone(),
+                confirm: None,
+                input: stdin_rx,
+                quiet_stdout: false,
+                observe: Arc::new(|_| {}),
+            };
+            *recording = Some(crate::procedure::SessionTrace::attach(&mut hooks));
+            loop_config.observe = Some(hooks.observe);
+            (hooks.input, stdin_handle)
+        } else {
+            (stdin_rx, stdin_handle)
+        }
     };
 
     let observe = loop_config.observe.clone();
@@ -4639,6 +4675,30 @@ async fn run_on_desktop(
         }
     }
     result
+}
+
+async fn read_reply(prompt: &str) -> Result<String> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        bail!("interactive terminal required")
+    }
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let (tx, mut rx) = mpsc::channel(1);
+    let handle = StdinHandle::spawn_stdio(tx)?;
+    let answer = tokio::select! {
+        biased;
+        _ = tokio::signal::ctrl_c() => None,
+        line = rx.recv() => line,
+    };
+    drop(rx);
+    handle.stop_and_join().await;
+    Ok(answer.context("cancelled")?.text)
+}
+
+pub(crate) async fn confirm_procedure() -> bool {
+    let code = new_confirm_challenge();
+    let prompt = format!("Allow live control for all listed actions? Enter y {code} to approve: ");
+    read_reply(&prompt).await.is_ok_and(|line| parse_confirm_answer(&line, &code) == Some(true))
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ use opendyv_platform::{GhostPreview, InputBackendKind, OverlayState};
 use opendyv_protocol::{ClientEvent, MAX_EVENT_BYTES};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::procedure::{Procedure, SessionTrace};
 use crate::runner::{RunOptions, SessionEvent, SessionHooks, StdinLine, run_with_hooks};
 
 const LOG_CAPACITY: usize = 100;
@@ -78,12 +79,14 @@ impl Drop for Publisher {
     }
 }
 
+type Draft = (uuid::Uuid, Procedure);
+
 struct Worker {
     preview: Option<GhostPreview>,
     input: mpsc::Sender<StdinLine>,
     stop: Option<oneshot::Sender<()>>,
     updates: watch::Receiver<View>,
-    thread: thread::JoinHandle<Result<()>>,
+    thread: thread::JoinHandle<Result<Option<Draft>>>,
 }
 
 pub(super) struct Session {
@@ -92,11 +95,21 @@ pub(super) struct Session {
     pub overlay: Arc<OverlayState>,
     pub view: View,
     pub dry_run: bool,
+    pub record: bool,
+    pub draft: Option<Draft>,
 }
 
 impl Session {
     pub fn new(options: RunOptions) -> Self {
-        Self { dry_run: options.dry_run, options, worker: None, overlay: Arc::default(), view: View::default() }
+        Self {
+            record: options.record_procedure,
+            draft: None,
+            dry_run: options.dry_run,
+            options,
+            worker: None,
+            overlay: Arc::default(),
+            view: View::default(),
+        }
     }
 
     pub fn active(&self) -> bool {
@@ -162,7 +175,7 @@ impl Session {
         if let Some(worker) = self.worker.take() {
             self.view.connected = false;
             match worker.thread.join() {
-                Ok(Ok(())) => {}
+                Ok(Ok(draft)) => self.draft = draft,
                 Ok(Err(err)) => {
                     self.view.error = Some(sanitize_diagnostic_text(&err.to_string()).chars().take(1024).collect());
                 }
@@ -210,6 +223,7 @@ impl Session {
         }
 
         let mut options = self.options.clone();
+        let record = self.record;
         let preview = options.ghost.as_mut().filter(|_| !options.no_video).map(|ghost| {
             ghost.preview = GhostPreview::default();
             ghost.preview.clone()
@@ -230,11 +244,14 @@ impl Session {
                 publisher.updates.send_modify(|view| view.apply(event));
                 publisher.ctx.request_repaint();
             });
-            let hooks = SessionHooks { overlay, input, observe, confirm: None, quiet_stdout: false };
+            let mut hooks = SessionHooks { overlay, input, observe, confirm: None, quiet_stdout: false };
+            let trace = record.then(|| SessionTrace::attach(&mut hooks));
             runtime.block_on(run_with_hooks(options, credentials, Some(hooks), async {
                 let _ = stopped.await;
-            }))
+            }))?;
+            Ok(trace.and_then(|trace| trace.draft().ok().map(|draft| (trace.session_id(), draft))))
         })?;
+        self.draft = None;
         self.worker = Some(Worker { preview, input: tx, stop: Some(stop), updates: rx, thread });
         Ok(())
     }
@@ -496,5 +513,46 @@ mod tests {
         drop(session);
         peer.shutdown().await;
         server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_successful_opt_in_sessions_offer_save_as_procedure() {
+        for record in [false, true] {
+            let peer = MockPeer::new();
+            let (server, mut session, ctx) = launcher(&peer).await;
+            assert!(!session.record);
+            session.record = record;
+            session.submit(&ctx, Some("inspect"), credentials()).unwrap();
+            peer.wait_for_received(1, WAIT).await.unwrap();
+            wait(&mut session, &ctx, |view| view.connected).await;
+            peer.act(vec![PeerAction::commands(
+                1,
+                vec![
+                    ready("write", json!({"type":"text","text":"synthetic-example"})),
+                    ready("stop", json!({"type":"stop"})),
+                ],
+            )])
+            .await
+            .unwrap();
+            wait(&mut session, &ctx, |view| view.finished).await;
+            assert_eq!(session.draft.is_some(), record, "{:?}", session.view.error);
+            if let Some((id, draft)) = &session.draft {
+                assert!(!id.is_nil());
+                assert!(!draft.to_json().unwrap().contains("synthetic-example"));
+                assert_eq!(draft.inputs().len(), 1);
+                assert!(draft.inputs()[0].private);
+                let mut panel = crate::gui::procedures::Panel::default();
+                panel.edit_recording(*id, draft).unwrap();
+                assert!(panel.open);
+                let dir = tempfile::tempdir().unwrap();
+                let file = dir.path().join("draft.json");
+                panel.path = file.to_str().unwrap().to_owned();
+                panel.save().unwrap();
+                assert!(panel.save().is_err());
+                assert_eq!(Procedure::open(&file).unwrap().to_json().unwrap(), draft.to_json().unwrap());
+            }
+            peer.shutdown().await;
+            server.shutdown().await;
+        }
     }
 }
