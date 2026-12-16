@@ -93,11 +93,11 @@ jobs:
             artifact: opendyv-linux-x86_64
             bin: lab-cache/target/release/opendyv
             cargo: lab/container cargo
-          # Temporarily disabled during Linux bring-up (#15):
-          # - os: windows-latest
-          #   target: x86_64-pc-windows-msvc
-          #   artifact: opendyv-windows-x86_64.exe
-          #   bin: target/release/opendyv.exe
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: opendyv-windows-x86_64.exe
+            bin: target/release/opendyv.exe
+          # macOS remains paused during Linux bring-up (#15).
           # - os: macos-latest
           #   target: aarch64-apple-darwin
           #   artifact: opendyv-macos-arm64
@@ -139,6 +139,11 @@ jobs:
 
       - name: Run workspace tests
         run: ${{ matrix.cargo || 'cargo' }} test --workspace --locked
+
+      - name: Stream the disposable Windows desktop to the local mock peer
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        run: cargo test --locked -p opendyv-app --test windows_desktop -- --ignored
 
       - name: Build release binary
         run: ${{ matrix.cargo || 'cargo' }} build --release --locked --bin opendyv
