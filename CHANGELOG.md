@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0](https://github.com/OttoOps/opendyv/compare/v0.16.0...v0.17.0) - 2026-12-16
+
+### Added
+
+- count inbound audio and playback stages
+
+### Fixed
+
+- recheck the display before input
+- scope layout warnings to each input session
+- guard X11 Shift restore against cancellation
+- keep input bound across primary switches
+
+### Other
+
+- exercise malformed ink in dry runs
+- synchronize EIS recovery after backpressure
+
 ## [0.16.0](https://github.com/OttoOps/opendyv/compare/v0.15.0...v0.16.0) - 2026-12-16
 
 ### Added
