@@ -75,7 +75,9 @@ includes that ID in its cache key and caches the build output under
 `lab-cache/` and the Cargo registry under `$RUNNER_TEMP/lab-cargo`. The
 registry stays outside the checkout because `rust-cache` treats every
 package under the workspace root as a workspace crate and drops its build
-output before saving. The platform job uploads
+output before saving. Pull requests and merge groups restore the cache but
+never save it, so only `main` and manual dispatches write entries. The
+platform job uploads
 `lab-cache/target/release/opendyv` as `opendyv-linux-x86_64`.
 
 The `lab-smoke` job appears as `lab smoke (ubuntu-latest)` and runs as the

@@ -129,6 +129,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           env-vars: OPENDYV_LAB_IMAGE_ID
+          save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
           workspaces: ${{ runner.os == 'Linux' && '. -> lab-cache/target' || '.' }}
 
       - name: Check formatting
