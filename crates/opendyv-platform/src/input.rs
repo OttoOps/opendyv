@@ -11,6 +11,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandTiming};
 
+#[cfg(target_os = "linux")]
+use crate::display::DisplayWarnings;
 use crate::display::{DisplayCoordinateSpace, DisplayInfo};
 use crate::overlay::{OverlayError, OverlayOutcome, OverlayState, point_summary};
 use crate::{DisplayServer, PlatformError, detect_display_server};
@@ -434,6 +436,14 @@ impl CoordMode {
 }
 
 pub(crate) type DiscoverDisplays = Arc<dyn Fn() -> Result<crate::DisplayDiscovery, PlatformError> + Send + Sync>;
+
+#[cfg(target_os = "linux")]
+fn linux_input_discovery(
+    query: impl Fn(&mut DisplayWarnings) -> Result<crate::DisplayDiscovery, PlatformError> + Send + Sync + 'static,
+) -> DiscoverDisplays {
+    let warnings = Mutex::new(DisplayWarnings::default());
+    Arc::new(move || query(&mut warnings.lock().unwrap_or_else(|err| err.into_inner())))
+}
 
 struct SessionInput<'a> {
     request_dropped: &'a dyn Fn() -> bool,
@@ -940,15 +950,11 @@ impl DesktopCommandExecutor {
         };
 
         let (factory, coord_mode) = build_backend_factory(backend, config.display.clone())?;
-        Self::new_with_resolved_backend(
-            config,
-            server,
-            backend,
-            overlay,
-            factory,
-            coord_mode,
-            Arc::new(crate::list_displays_detailed),
-        )
+        #[cfg(target_os = "linux")]
+        let discover = linux_input_discovery(DisplayWarnings::discover);
+        #[cfg(not(target_os = "linux"))]
+        let discover = Arc::new(crate::list_displays_detailed);
+        Self::new_with_resolved_backend(config, server, backend, overlay, factory, coord_mode, discover)
     }
 
     #[cfg(test)]
@@ -2186,6 +2192,29 @@ mod tests {
             assert!(!exec.execute("unverified", &parse_dsl_line("press delete").unwrap()).await.ok);
         }
         assert_eq!(state.lock().unwrap().events, [expected.clone(), expected]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn input_rechecks_layout_but_only_repeats_warnings_when_it_changes_or_reconnects() {
+        use crate::display::{count_display_warnings, discover_gnome};
+
+        count_display_warnings(|count| {
+            let complete = Arc::new(AtomicBool::new(true));
+            let live = Arc::clone(&complete);
+            let discover =
+                linux_input_discovery(move |warnings| discover_gnome(warnings, 7, live.load(Ordering::Relaxed), 6144));
+            for _ in 0..3 {
+                assert!(discover().unwrap().has_portal_layout());
+                assert_eq!(count(), 1);
+            }
+            complete.store(false, Ordering::Relaxed);
+            assert!(!discover().unwrap().has_portal_layout());
+            assert_eq!(count(), 2);
+            let reconnect = linux_input_discovery(|warnings| discover_gnome(warnings, 7, false, 6144));
+            assert!(!reconnect().unwrap().has_portal_layout());
+            assert_eq!(count(), 3);
+        });
     }
 
     #[cfg(target_os = "linux")]
