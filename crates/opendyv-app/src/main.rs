@@ -102,7 +102,8 @@ struct SessionArgs {
     #[arg(long, help = "Run on a private Linux desktop with access to your home directory")]
     ghost: bool,
     #[arg(long, requires = "ghost", value_name = "WxH", value_parser = parse_ghost_size,
-          default_value = "1280x800", help = "Set the ghost desktop size in pixels")]
+          default_value = "1280x800",
+          help = "Set the ghost desktop size in pixels. H.264 scales down 1280x800. Use 1280x720 for 1:1 video at default settings")]
     ghost_size: (u32, u32),
     #[arg(long, requires = "ghost", value_name = "COMMAND", value_parser = parse_launch,
           help = "Launch a supported browser or editor directly in the ghost (repeatable, quoting without shell expansion)")]

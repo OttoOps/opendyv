@@ -579,12 +579,18 @@ impl SessionCapture {
         cancel: &AtomicBool,
     ) -> Result<Self, PlatformError> {
         let display = target.display;
-        let video = match target.ghost {
+        let video = match &target.ghost {
             Some(ghost) => ghost.open_capture(max_width, fps, preview)?,
             None => H264ScreenCapturer::open_display_cancellable(&display, max_width, fps, Some(cancel))?,
         };
         let mut capture = Self { video, display };
-        capture.frame(cancel)?;
+        let frame = capture.frame(cancel)?;
+        if target.ghost.is_some() && (frame.width, frame.height) != (capture.display.width, capture.display.height) {
+            info!(
+                "Scaling ghost desktop {}x{} to {}x{} for H.264 video",
+                capture.display.width, capture.display.height, frame.width, frame.height
+            );
+        }
         capture.video.request_keyframe();
         Ok(capture)
     }

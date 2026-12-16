@@ -7,20 +7,14 @@ use std::path::PathBuf;
 
 const WAIT: Duration = Duration::from_secs(15);
 
-fn options(server: &MockServer) -> RunOptions {
-    let args = crate::Cli::try_parse_from([
-        "opendyv",
-        "run",
-        "--ghost",
-        "--ghost-size",
-        "640x400",
-        "--no-audio",
-        "--no-ice-servers",
-        "--signaling-url",
-        &server.signaling_url(),
-        "inspect",
-    ])
-    .unwrap();
+fn options(server: &MockServer, size: Option<&str>) -> RunOptions {
+    let url = server.signaling_url();
+    let mut argv =
+        vec!["opendyv", "run", "--ghost", "--no-audio", "--no-ice-servers", "--signaling-url", &url, "inspect"];
+    if let Some(size) = size {
+        argv.extend(["--ghost-size", size]);
+    }
+    let args = crate::Cli::try_parse_from(argv).unwrap();
     let crate::Commands::Run(args) = args.command else { unreachable!() };
     args.into()
 }
@@ -48,7 +42,7 @@ async fn failed_launch_never_connects() {
         let path = dir.path().join(name);
         fs::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut opts = options(&server);
+        let mut opts = options(&server, Some("640x400"));
         opts.ghost.as_mut().unwrap().launch = vec![Box::new([path.display().to_string()])];
         let err =
             run_with_hooks(opts, async { Ok(synthetic_creds()) }, None, std::future::pending()).await.unwrap_err();
@@ -64,19 +58,28 @@ async fn ghost_lives_through_input_and_video_then_stops_on_every_exit() {
     if probe_ghost_readiness().check.status != ReadinessStatus::Ready {
         return;
     }
-    for exit in ["stop", "quit", "cancel", "error", "drop"] {
-        tokio::time::timeout(WAIT, session(exit)).await.unwrap_or_else(|_| panic!("timeout during {exit}"));
+    for (exit, size, video) in [
+        ("stop", None, (1204, 752)),
+        ("quit", Some("1280x720"), (1280, 720)),
+        ("cancel", Some("640x400"), (640, 400)),
+        ("error", Some("640x400"), (640, 400)),
+        ("drop", Some("640x400"), (640, 400)),
+    ] {
+        tokio::time::timeout(WAIT, session(exit, size, video))
+            .await
+            .unwrap_or_else(|_| panic!("timeout during {exit}"));
     }
 }
 
-async fn session(exit: &str) {
+async fn session(exit: &str, size: Option<&str>, video: (usize, usize)) {
     let peer = MockPeer::new();
     let server =
         MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
-    let mut opts = options(&server);
+    let mut opts = options(&server, size);
     let dry = exit == "quit";
     opts.dry_run = dry;
     let ghost = opts.ghost.as_mut().unwrap();
+    let desktop = ghost.size;
     let preview = ghost.preview.clone();
     let dir = tempfile::tempdir().unwrap();
     let app = dir.path().join("firefox");
@@ -107,13 +110,14 @@ exec sleep 60
     }));
     let exercise = async {
         let Some(SessionEvent::Target { width, height, backend }) = observed.recv().await else { panic!() };
-        assert_eq!((width, height), (640, 400));
+        assert_eq!((width, height), desktop);
         assert_eq!(backend, if dry { InputBackendKind::DryRun } else { InputBackendKind::LinuxGhost });
         assert!(matches!(peer.wait_for_received(1, WAIT).await.unwrap(),
             ClientEvent::InputTextAppend { text, .. } if text == "inspect"));
-        peer.wait_until(WAIT, |o| o.video.iter().any(|v| v.dimensions == Some((640, 400)))).await.unwrap();
+        let decoded = peer.wait_until(WAIT, |o| o.video.iter().any(|v| v.dimensions.is_some())).await.unwrap();
+        assert_eq!(decoded.video.iter().find_map(|v| v.dimensions), Some(video));
         let frame = preview.latest().unwrap();
-        assert_eq!((frame.width, frame.height), (640, 400));
+        assert_eq!((frame.width, frame.height), desktop);
         let runtime = PathBuf::from(fs::read_to_string(dir.path().join("first")).unwrap());
         assert_eq!(runtime, PathBuf::from(fs::read_to_string(dir.path().join("second app")).unwrap()));
         assert!(runtime.join("bus").exists());
