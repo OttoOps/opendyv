@@ -7,12 +7,27 @@ const NAME: &str = "opendyv-e2e-mcp";
 const ACCOUNT: &str = "synthetic-lab-account";
 const PROMPT: &str = "Click the lab target and press a";
 const VERSION: &str = "2025-06-18";
+const PROGRESS: &[&str] = &[
+    "connected",
+    "starting confirm",
+    "confirm succeeded",
+    "starting move",
+    "move succeeded",
+    "starting click",
+    "click succeeded",
+    "starting press",
+    "press succeeded",
+    "starting task.finish",
+    "task.finish succeeded",
+    "task finished",
+    "stopping",
+];
 
 struct Client<'a> {
     input: io::PipeWriter,
     lines: Receiver<io::Result<String>>,
     token: &'a str,
-    progress: u64,
+    progress: usize,
     wait: Duration,
 }
 
@@ -52,14 +67,16 @@ impl Client<'_> {
             if message["method"] != "notifications/progress" {
                 return Ok(Some(message));
             }
-            self.progress += 1;
+            let expected = PROGRESS.get(self.progress).context("extra MCP progress notification")?;
             let params = &message["params"];
             ensure!(
                 params["progressToken"] == "lab-<redacted>-<redacted>"
-                    && params["progress"] == self.progress
-                    && params["message"].is_string(),
-                "unexpected MCP task progress"
+                    && params["progress"] == self.progress + 1
+                    && params["message"] == *expected,
+                "expected MCP progress notification {}: {expected}",
+                self.progress + 1
             );
+            self.progress += 1;
             Ok(None)
         })
     }
@@ -161,7 +178,7 @@ pub fn verify(
         session.execute_ok(supervisor, "finish", CommandBody::empty(CommandKind::TaskFinish))?;
         let data = client.tool_result(supervisor, 3, "skydive_task")?;
         ensure!(
-            client.progress > 0
+            client.progress == PROGRESS.len()
                 && data["outcome"] == "finished"
                 && data["executed_commands"] == session.ids.len()
                 && data["failed_commands"] == 0,
