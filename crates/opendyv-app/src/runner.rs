@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -23,8 +23,8 @@ use opendyv_auth::{
 use opendyv_platform::{
     AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot, DesktopCommandExecutor,
     DisplayDiscovery, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, GhostDesktop, GhostPreview,
-    H264ScreenCapturer, InputBackendKind, OverlayState, PlatformError, detect_display_server, detect_input_backend,
-    list_displays_detailed,
+    GhostTarget, H264ScreenCapturer, InputBackendKind, OverlayState, PlatformError, detect_display_server,
+    detect_input_backend, list_displays_detailed,
 };
 use opendyv_protocol::{
     ClientEvent, CloseReason, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming,
@@ -51,6 +51,8 @@ pub struct GhostOptions {
     pub size: (u32, u32),
     pub launch: Vec<Box<[String]>>,
     pub preview: GhostPreview,
+    /// Drive a ghost the caller started, launched and will stop.
+    pub attached: Option<GhostTarget>,
 }
 
 #[derive(Clone)]
@@ -4447,10 +4449,16 @@ async fn run_authenticated(
     let destination = opts.save_as_procedure.take();
     let mut recording = None;
     if let Some(ghost) = opts.ghost.take() {
-        let mut desktop = GhostDesktop::start(ghost.size.0, ghost.size.1, opts.dry_run)?;
-        let result =
-            run_on_desktop(opts, creds, target, hooks, shutdown, Some((&mut desktop, ghost)), &mut recording).await;
-        finish_ghost(result, desktop.stop())?;
+        if ghost.attached.is_some() {
+            ensure!(ghost.launch.is_empty(), "an attached ghost desktop launches its own applications");
+            run_on_desktop(opts, creds, target, hooks, shutdown, Some((None, ghost)), &mut recording).await?;
+        } else {
+            let mut desktop = GhostDesktop::start(ghost.size.0, ghost.size.1, opts.dry_run)?;
+            let result =
+                run_on_desktop(opts, creds, target, hooks, shutdown, Some((Some(&mut desktop), ghost)), &mut recording)
+                    .await;
+            finish_ghost(result, desktop.stop())?;
+        }
     } else {
         run_on_desktop(opts, creds, target, hooks, shutdown, None, &mut recording).await?;
     }
@@ -4486,20 +4494,26 @@ async fn run_on_desktop(
     target: ResolvedTarget,
     hooks: Option<SessionHooks>,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
-    ghost: Option<(&mut GhostDesktop, GhostOptions)>,
+    ghost: Option<(Option<&mut GhostDesktop>, GhostOptions)>,
     recording: &mut Option<crate::procedure::SessionTrace>,
 ) -> Result<()> {
     let (config, preview) = match ghost {
         Some((desktop, ghost)) => {
-            for (i, argv) in ghost.launch.iter().enumerate() {
-                tokio::select! {
-                    biased;
-                    _ = &mut shutdown => return Ok(()),
-                    _ = tokio::task::yield_now() => {}
+            let target = match desktop {
+                Some(desktop) => {
+                    for (i, argv) in ghost.launch.iter().enumerate() {
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown => return Ok(()),
+                            _ = tokio::task::yield_now() => {}
+                        }
+                        desktop.launch(argv).map_err(|err| anyhow!("--launch #{} failed: {err}", i + 1))?;
+                    }
+                    desktop.target().clone()
                 }
-                desktop.launch(argv).map_err(|err| anyhow!("--launch #{} failed: {err}", i + 1))?;
-            }
-            (desktop.target().executor_config(opts.dry_run), ghost.preview)
+                None => ghost.attached.context("missing attached ghost desktop")?,
+            };
+            (target.executor_config(opts.dry_run), ghost.preview)
         }
         None => {
             let force_backend = (!opts.dry_run).then(|| detect_input_backend(detect_display_server()));

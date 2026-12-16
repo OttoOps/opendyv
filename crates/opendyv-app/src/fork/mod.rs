@@ -3,6 +3,7 @@
 pub(crate) mod checkpoint;
 pub(crate) mod diff;
 pub(crate) mod export;
+pub(crate) mod ghost;
 pub(crate) mod manager;
 mod recovery;
 pub(crate) mod state;
