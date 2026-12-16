@@ -9,10 +9,10 @@ use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 use unicode_segmentation::UnicodeSegmentation;
 
-use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandTiming, InkTool};
+use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandTiming};
 
 use crate::display::DisplayInfo;
-use crate::overlay::{OverlayError, OverlayOutcome, OverlayState, normalized};
+use crate::overlay::{OverlayError, OverlayOutcome, OverlayState, point_summary};
 use crate::{DisplayServer, PlatformError, detect_display_server};
 
 /// Standard pixels per discrete X11 mouse wheel detent (`WHEEL_DELTA` = 120 px).
@@ -1085,25 +1085,13 @@ impl DesktopCommandExecutor {
             | CommandKind::Platter
             | CommandKind::Arc
             | CommandKind::Angle => {
-                let ink = cmd.ink.as_ref();
-                let points = ink.map(|ink| ink.points.as_slice()).or(cmd.points.as_deref()).unwrap_or_default();
-                let anchors = if ink.is_some_and(|ink| ink.tool == InkTool::Text1) {
-                    points.first().map(std::slice::from_ref).unwrap_or_default()
-                } else {
-                    points
-                };
-                let coordinate_space = if anchors.is_empty() {
-                    "none"
-                } else if anchors.iter().all(normalized) {
-                    "normalized"
-                } else {
-                    "pixel"
-                };
+                let ink = cmd.ink.as_ref().filter(|_| cmd.kind == CommandKind::Ink);
+                let (point_count, coordinate_space) = point_summary(cmd);
                 debug!(
                     command_kind = command_kind_label(&cmd.kind),
                     tool = ink.map(|ink| tracing::field::debug(ink.tool)),
                     gesture = ink.map(|ink| tracing::field::debug(ink.gesture)),
-                    point_count = points.len(),
+                    point_count,
                     coordinate_space,
                     "Received annotation"
                 );

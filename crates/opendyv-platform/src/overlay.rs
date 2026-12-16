@@ -55,9 +55,55 @@ pub fn normalized(point: &CommandPoint) -> bool {
     (0.0..=1.0).contains(&point.x) && (0.0..=1.0).contains(&point.y)
 }
 
+fn rectangle_origin(cmd: &CommandBody) -> CommandPoint {
+    cmd.origin.or(cmd.from).or(cmd.at).unwrap_or(CommandPoint { x: cmd.x.unwrap_or(0.0), y: cmd.y.unwrap_or(0.0) })
+}
+
+fn circle_center(cmd: &CommandBody) -> Option<CommandPoint> {
+    cmd.center.or(cmd.at).or_else(|| Some(CommandPoint { x: cmd.x?, y: cmd.y? }))
+}
+
+fn label_anchor(cmd: &CommandBody) -> CommandPoint {
+    cmd.at.or(cmd.origin).unwrap_or(CommandPoint { x: cmd.x.unwrap_or(40.0), y: cmd.y.unwrap_or(40.0) })
+}
+
+pub(crate) fn point_summary(cmd: &CommandBody) -> (usize, &'static str) {
+    let (count, unit) = match cmd.kind {
+        CommandKind::Ink => {
+            let Some(ink) = &cmd.ink else { return (0, "none") };
+            let unit = if ink.tool == InkTool::Text1 {
+                ink.points.first().is_some_and(normalized)
+            } else {
+                ink.points.iter().all(normalized)
+            };
+            (ink.points.len(), unit)
+        }
+        CommandKind::Polyline => {
+            let points = cmd.points.as_deref().unwrap_or_default();
+            (points.len(), points.iter().all(normalized))
+        }
+        _ => {
+            let anchors = match cmd.kind {
+                CommandKind::Box | CommandKind::Rect | CommandKind::Fill => [Some(rectangle_origin(cmd)), cmd.to],
+                CommandKind::Circle => [circle_center(cmd), None],
+                CommandKind::Label => [Some(label_anchor(cmd)), None],
+                CommandKind::Line => [cmd.from, cmd.to],
+                _ => [None, None],
+            };
+            let mut points = anchors.iter().flatten();
+            (points.clone().count(), points.all(normalized))
+        }
+    };
+    let space = match (count, unit) {
+        (0, _) => "none",
+        (_, true) => "normalized",
+        (_, false) => "pixel",
+    };
+    (count, space)
+}
+
 fn rectangle(cmd: &CommandBody, style: OverlayStyle) -> Result<OverlayDrawable, OverlayError> {
-    let mut origin =
-        cmd.origin.or(cmd.from).or(cmd.at).unwrap_or(CommandPoint { x: cmd.x.unwrap_or(0.0), y: cmd.y.unwrap_or(0.0) });
+    let mut origin = rectangle_origin(cmd);
     if !valid_point(&origin) || cmd.to.as_ref().is_some_and(|p| !valid_point(p)) {
         return Err(OverlayError::InvalidPoint);
     }
@@ -145,7 +191,6 @@ impl OverlayAction {
                 width: checked_length(style.width, 3.0)?,
             })
         };
-        let xy = || Some(CommandPoint { x: cmd.x?, y: cmd.y? });
         let path = |points: &[CommandPoint], color: &str, width| {
             if points.is_empty() {
                 return Err(MissingPoints);
@@ -170,7 +215,7 @@ impl OverlayAction {
         let drawable = match cmd.kind {
             CommandKind::Box | CommandKind::Rect | CommandKind::Fill => rectangle(cmd, shape_style()?)?,
             CommandKind::Circle => {
-                let center = cmd.center.or(cmd.at).or_else(xy).ok_or(MissingPoints)?;
+                let center = circle_center(cmd).ok_or(MissingPoints)?;
                 if !valid_point(&center) {
                     return Err(InvalidPoint);
                 }
@@ -217,17 +262,13 @@ impl OverlayAction {
                 }
             }
             CommandKind::Label => {
-                let at = cmd
-                    .at
-                    .or(cmd.origin)
-                    .unwrap_or(CommandPoint { x: cmd.x.unwrap_or(40.0), y: cmd.y.unwrap_or(40.0) });
                 let color = style
                     .color
                     .as_deref()
                     .or(style.stroke.as_deref())
                     .or(style.fill.as_deref())
                     .unwrap_or(DEFAULT_COLOR);
-                label(at, cmd.text.as_ref().or(cmd.title.as_ref()), color)?
+                label(label_anchor(cmd), cmd.text.as_ref().or(cmd.title.as_ref()), color)?
             }
             CommandKind::ClearAnnotations => return Ok(Self::Clear),
             _ => return Err(UnsupportedKind),

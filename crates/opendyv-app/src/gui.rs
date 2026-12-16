@@ -225,6 +225,22 @@ fn path_intersects(path: &egui::epaint::PathShape, clip: egui::Rect) -> bool {
     })
 }
 
+fn intersects_clip(shape: &egui::Shape, clip: egui::Rect) -> bool {
+    match shape {
+        egui::Shape::Path(path) => path_intersects(path, clip),
+        egui::Shape::Rect(rect) => {
+            rect.fill != egui::Color32::TRANSPARENT || !rect.rect.shrink(rect.stroke.width * 0.5).contains_rect(clip)
+        }
+        egui::Shape::Circle(circle) => {
+            let half_width = if circle.stroke.is_empty() { 0.0 } else { circle.stroke.width * 0.5 };
+            let farthest = (clip.center() - circle.center).abs() + clip.size() * 0.5;
+            clip.distance_to_pos(circle.center) <= circle.radius + half_width
+                && (circle.fill != egui::Color32::TRANSPARENT || farthest.length() >= circle.radius - half_width)
+        }
+        _ => true,
+    }
+}
+
 fn paint_annotations(
     painter: &egui::Painter,
     bounds: egui::Rect,
@@ -276,10 +292,12 @@ fn paint_annotations(
             OverlayDrawable::Polyline { points, color, width, .. } => {
                 let unit = points.iter().all(normalized);
                 let pen = stroke(*width, color);
-                if let [p] = points.as_slice() {
-                    egui::Shape::circle_filled(point(p, unit), pen.width / 2.0, pen.color)
+                let mut projected: Vec<_> = points.iter().map(|p| point(p, unit)).collect();
+                projected.dedup();
+                if let [p] = projected.as_slice() {
+                    egui::Shape::circle_filled(*p, pen.width / 2.0, pen.color)
                 } else {
-                    egui::Shape::line(points.iter().map(|p| point(p, unit)).collect(), pen)
+                    egui::Shape::line(projected, pen)
                 }
             }
             OverlayDrawable::Label { at, text, color: value, .. } => {
@@ -305,7 +323,7 @@ fn paint_annotations(
         }
         if clip.contains_rect(extent) {
             counts.in_bounds += 1;
-        } else if matches!(&shape, egui::Shape::Path(path) if !path_intersects(path, clip)) {
+        } else if !intersects_clip(&shape, clip) {
             counts.off_canvas += 1;
             continue;
         } else {
@@ -455,20 +473,26 @@ mod tests {
     }
 
     fn render(state: &OverlayState) -> Vec<Shape> {
+        render_with_counts(state).1
+    }
+
+    fn render_with_counts(state: &OverlayState) -> (PaintCounts, Vec<Shape>) {
+        let mut counts = PaintCounts::default();
         let bounds = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 200.0));
         let canvas = Rect::from_min_size(pos2(10.0, 70.0), vec2(200.0, 100.0));
         let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
-            paint_annotations(ui.painter(), bounds, vec2(400.0, 200.0), &state.snapshot());
+            counts = paint_annotations(ui.painter(), bounds, vec2(400.0, 200.0), &state.snapshot());
         });
         output.textures_delta.clear();
-        output
+        let shapes = output
             .shapes
             .into_iter()
             .map(|item| {
                 assert_eq!(item.clip_rect, canvas);
                 item.shape
             })
-            .collect()
+            .collect();
+        (counts, shapes)
     }
 
     fn dry_executor(overlay: Arc<OverlayState>) -> DesktopCommandExecutor {
@@ -540,6 +564,7 @@ mod tests {
             json!({"type":"computer.ink","tool":"pen","points":[[10,20],[60,80]]}),
             json!({"type":"computer.ink","tool":"pen7","points":[[0.25,0.5],[0.75,0.25]]}),
             json!({"type":"computer.ink","tool":"pen","gesture":"down","points":[[100,50]]}),
+            json!({"type":"computer.ink","tool":"pen","points":[[100,50],[100,50]]}),
         ] {
             let result = execute(&executor, command).await;
             assert!(result.ok);
@@ -547,12 +572,14 @@ mod tests {
         }
         assert!(state.snapshot().iter().all(|item| matches!(item, OverlayDrawable::Polyline { .. })));
         let shapes = render(&state);
-        let [Shape::Path(pixel), Shape::Path(unit), Shape::Circle(dot)] = shapes.as_slice() else {
-            panic!("expected two paths and a dot")
+        let [Shape::Path(pixel), Shape::Path(unit), Shape::Circle(dot), Shape::Circle(stationary)] = shapes.as_slice()
+        else {
+            panic!("expected two paths and two dots")
         };
         assert_eq!(pixel.points, [pos2(15.0, 80.0), pos2(40.0, 110.0)]);
         assert_eq!(unit.points, [pos2(60.0, 120.0), pos2(160.0, 95.0)]);
         assert_eq!(dot.center, pos2(60.0, 95.0));
+        assert_eq!(stationary, dot);
     }
 
     #[tokio::test]
@@ -672,6 +699,53 @@ mod tests {
         assert_eq!(logs.matches("Painted annotations").count(), 1);
         for sensitive in [private, "123456789", "456789123", "987654321", "432109876", "computer.ink", "drawing_id"] {
             assert!(!logs.contains(sensitive));
+        }
+    }
+
+    #[test]
+    fn preview_skips_outlines_surrounding_the_canvas_but_keeps_their_fills() {
+        let state = OverlayState::new();
+        for command in [
+            json!({"type":"rect","from":[-50,-50],"to":[450,250]}),
+            json!({"type":"circle","center":[200,100],"radius":300}),
+            json!({"type":"circle","center":[-40,-40],"radius":45}),
+            json!({"type":"fill","from":[-50,-50],"to":[450,250]}),
+            json!({"type":"circle","center":[200,100],"radius":300,"style":{"fill":"#fff"}}),
+            json!({"type":"circle","center":[200,100],"radius":150}),
+        ] {
+            state.apply_command(&serde_json::from_value(command).unwrap());
+        }
+        let (counts, shapes) = render_with_counts(&state);
+        assert_eq!(counts, PaintCounts { partial: 3, off_canvas: 3, ..Default::default() });
+        let [Shape::Rect(rect), Shape::Circle(fill), Shape::Circle(outline)] = shapes.as_slice() else {
+            panic!("expected two fills and one visible outline")
+        };
+        assert_ne!(rect.fill, Color32::TRANSPARENT);
+        assert_eq!(fill.fill, Color32::WHITE);
+        assert_eq!(outline.fill, Color32::TRANSPARENT);
+    }
+
+    #[tokio::test]
+    async fn receipt_counts_the_points_used_by_each_drawing_kind() {
+        let (_guard, logs) = crate::runner::tests::capture_logs();
+        let executor = dry_executor(Arc::default());
+        for (command, count, space) in [
+            (json!({"type":"line","from":[1,1],"to":[80,50]}), 2, "pixel"),
+            (json!({"type":"box","from":[0,0],"to":[1,1]}), 2, "normalized"),
+            (json!({"type":"rect","origin":[10,20]}), 1, "pixel"),
+            (json!({"type":"fill","x":20,"y":30}), 1, "pixel"),
+            (json!({"type":"circle","center":[0.5,0.5]}), 1, "normalized"),
+            (json!({"type":"label","at":[20,30],"text":"sample"}), 1, "pixel"),
+        ] {
+            let kind = command["type"].as_str().unwrap().to_owned();
+            assert!(execute(&executor, command).await.ok);
+            let logs = logs();
+            let receipt = logs
+                .lines()
+                .find(|line| line.contains("Received annotation") && line.contains(&format!("command_kind=\"{kind}\"")))
+                .unwrap();
+            assert!(receipt.contains(&format!("point_count={count}")));
+            assert!(receipt.contains(&format!("coordinate_space=\"{space}\"")));
         }
     }
 
