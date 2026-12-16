@@ -4904,6 +4904,7 @@ pub(crate) mod tests {
     struct FakeRunner {
         executed: Mutex<Vec<CommandKind>>,
         executed_ids: Mutex<Vec<String>>,
+        fail_first_release: bool,
         release_calls: AtomicUsize,
         cancel_owned_calls: AtomicUsize,
         cancel_signals_observed: AtomicUsize,
@@ -4954,7 +4955,9 @@ pub(crate) mod tests {
         }
 
         async fn release_all(&self) -> Result<(), PlatformError> {
-            self.release_calls.fetch_add(1, Ordering::SeqCst);
+            if self.release_calls.fetch_add(1, Ordering::SeqCst) == 0 && self.fail_first_release {
+                return Err(PlatformError::Input("simulated release failure".into()));
+            }
             Ok(())
         }
     }

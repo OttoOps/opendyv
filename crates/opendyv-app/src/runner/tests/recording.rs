@@ -113,40 +113,39 @@ async fn opted_in_mock_session_records_only_portable_actions() {
     assert!(draft.inputs()[0].private);
 }
 
-#[tokio::test]
-async fn finish_signal_is_distinct_from_execution_and_teardown_close() {
+async fn record_finish_batch(
+    overlay: Arc<OverlayState>,
+    executor: &impl CommandRunner,
+    after_finish: Option<CommandUpdate>,
+) -> (SessionTrace, Vec<SessionEvent>, Vec<CommandExecutionResult>) {
     let (tx, rx) = mpsc::channel(1);
     let (mut session, _closed) = FakeSession::new(rx);
     session.disconnect_diagnostics.lock().unwrap().push_back(ServerEvent::SessionClosed {
         reason: Some(CloseReason::ServerClosed),
         message: Some("example".into()),
     });
-    tx.send(commands(
-        1,
-        vec![
-            ready_update("click", parse_dsl_line("click").unwrap()),
-            ready_update("finish", CommandBody::empty(CommandKind::TaskFinish)),
-            ready_update("stop", CommandBody::empty(CommandKind::Stop)),
-        ],
-    ))
-    .await
-    .unwrap();
+    let mut updates = vec![
+        ready_update("click", parse_dsl_line("click").unwrap()),
+        ready_update("finish", CommandBody::empty(CommandKind::TaskFinish)),
+    ];
+    updates.extend(after_finish);
+    updates.push(ready_update("stop", CommandBody::empty(CommandKind::Stop)));
+    tx.try_send(commands(1, updates)).unwrap();
     let (send, mut events) = mpsc::unbounded_channel();
     let (_stdin, input) = mpsc::channel(1);
     let mut hooks = SessionHooks {
         confirm: None,
         quiet_stdout: false,
-        overlay: Arc::default(),
+        overlay,
         input,
         observe: Arc::new(move |e| send.send(e).unwrap()),
     };
     let trace = SessionTrace::attach(&mut hooks);
     let config = EventLoopConfig { observe: Some(hooks.observe), dry_run: true, ..Default::default() };
-    let executor = dry_run_executor(Arc::clone(&hooks.overlay));
     let (_frames, mut frames) = mpsc::channel(1);
     run_event_loop_with_config(
         &mut session,
-        &executor,
+        executor,
         &hooks.overlay,
         None,
         None,
@@ -157,18 +156,66 @@ async fn finish_signal_is_distinct_from_execution_and_teardown_close() {
     )
     .await
     .unwrap();
+    let events = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let mut sent = session.sent_results.into_inner().unwrap();
+    assert_eq!(sent.len(), 1);
+    (trace, events, sent.pop().unwrap().1)
+}
+
+#[tokio::test]
+async fn finish_signal_is_distinct_from_execution_and_teardown_close() {
+    let overlay = Arc::default();
+    let executor = dry_run_executor(Arc::clone(&overlay));
+    let (trace, events, _) = record_finish_batch(overlay, &executor, None).await;
     let mut seen = Vec::new();
-    while let Ok(event) = events.try_recv() {
+    for event in events {
         match event {
             SessionEvent::CommandResult { seq: 2, kind: CommandKind::TaskFinish, ok: true, .. } => seen.push("result"),
+            SessionEvent::CommandResult { seq: 3, kind: CommandKind::Stop, ok: true, .. } => seen.push("stop"),
             SessionEvent::TaskFinished { seq: 2 } => seen.push("finish"),
             SessionEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), .. } => seen.push("closed"),
+            SessionEvent::Ended { ok: true } => seen.push("ended"),
             _ => {}
         }
     }
-    assert_eq!(seen, ["result", "finish", "closed"]);
+    assert_eq!(seen, ["result", "stop", "finish", "closed", "ended"]);
     let draft = trace.draft().unwrap();
     assert!(matches!(draft.steps(), [crate::procedure::Step { action: Action::Click {}, .. }]));
+}
+
+#[tokio::test]
+async fn skipped_text_after_task_finish_prevents_a_partial_draft() {
+    for (fail_first_release, reason) in
+        [(false, "skipped after task finish"), (true, "skipped after earlier command failure")]
+    {
+        let runner = FakeRunner { fail_first_release, ..Default::default() };
+        let text = ready_update("text", parse_dsl_line("type example").unwrap());
+        let (trace, events, results) = record_finish_batch(Arc::default(), &runner, Some(text)).await;
+        assert_eq!(*runner.executed_ids.lock().unwrap(), ["click", "stop"]);
+        let [click, finish, text, stop] = results.as_slice() else { panic!("expected four results") };
+        assert!(click.ok && stop.ok);
+        assert_eq!(finish.ok, !fail_first_release);
+        assert_eq!(text.command_id, "text");
+        assert!(!text.ok);
+        assert_eq!(text.error.as_deref(), Some(reason));
+        assert!(matches!(events.last(), Some(SessionEvent::Ended { ok: true })));
+        assert!(trace.draft().is_err());
+
+        let mut skipped = Vec::new();
+        for event in events {
+            match event {
+                SessionEvent::Action { kind: CommandKind::Text, .. } => panic!("skipped text announced as an action"),
+                SessionEvent::CommandResult { kind: CommandKind::Text, seq, command_id, ok, error, .. } => {
+                    assert_eq!(seq, 3);
+                    assert_eq!(command_id, text.command_id);
+                    assert!(!ok);
+                    skipped.push(error.unwrap());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(skipped, [reason]);
+    }
 }
 
 #[tokio::test]
