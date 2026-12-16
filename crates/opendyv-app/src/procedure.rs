@@ -8,6 +8,7 @@ use std::io::Read;
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 pub use trace::SessionTrace;
 
@@ -90,7 +91,7 @@ pub type Bindings = BTreeMap<String, String>;
 
 pub struct Reviewed<'a>(&'a mut Procedure);
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Passed,
     Failed,
@@ -103,8 +104,10 @@ impl Procedure {
         reader.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= MAX_BYTES, "procedure too large");
         ensure!(bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{'), "expected procedure object");
-        let doc: Document = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid procedure JSON"))?;
+        let mut doc: Document =
+            serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid procedure JSON"))?;
         doc.validate(doc.status == Status::Verified)?;
+        doc.status = Status::Draft;
         Ok(Self(doc))
     }
 
@@ -192,12 +195,32 @@ impl Reviewed<'_> {
         self,
         example: &Bindings,
         fresh: &Bindings,
-        mut check: impl FnMut(&Check, &Bindings) -> Outcome,
+        check: impl FnMut(&Check, &Bindings) -> Outcome,
     ) -> Result<()> {
-        let procedure = self.0;
-        procedure.validate_bindings(example)?;
-        procedure.validate_bindings(fresh)?;
+        self.0.edit();
+        self.0.validate_bindings(example)?;
+        self.0.validate_bindings(fresh)?;
         ensure!(example != fresh, "validation requires fresh inputs");
+        for input in self.0.inputs().iter().filter(|input| input.private) {
+            ensure!(example[&input.name] != fresh[&input.name], "private input reused");
+        }
+        self.verify_checks(fresh, check)
+    }
+
+    pub fn validate_in_session(
+        self,
+        example: Uuid,
+        fresh: Uuid,
+        check: impl FnMut(&Check, &Bindings) -> Outcome,
+    ) -> Result<()> {
+        self.0.edit();
+        ensure!(self.0.inputs().is_empty(), "validation requires input bindings");
+        ensure!(!example.is_nil() && !fresh.is_nil() && example != fresh, "validation requires a fresh session");
+        self.verify_checks(&Bindings::new(), check)
+    }
+
+    fn verify_checks(self, fresh: &Bindings, mut check: impl FnMut(&Check, &Bindings) -> Outcome) -> Result<()> {
+        let procedure = self.0;
         for step in procedure.steps() {
             let expected = step.expected.as_ref().expect("review requires post-states");
             ensure!(check(expected, fresh) == Outcome::Passed, "step validation did not pass");
@@ -297,7 +320,7 @@ impl Document {
         ensure!(used.is_subset(&names), "undeclared input");
         if complete {
             ensure!(!self.checks.is_empty(), "missing verification checks");
-            ensure!(!names.is_empty() && used == names, "expected named inputs in use");
+            ensure!(used == names, "unused input");
         }
         Ok(())
     }

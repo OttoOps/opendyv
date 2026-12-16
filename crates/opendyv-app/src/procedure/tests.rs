@@ -108,13 +108,16 @@ fn review_and_fresh_validation_cover_all_post_states_and_final_checks() {
     for seed in ["example-", "fresh-", "value_1", ".csv"] {
         assert!(!json.contains(seed));
     }
+    assert_eq!(procedure.status(), Status::Verified);
+    procedure.edit_step(0).unwrap().explanation.clear();
+    assert_eq!(procedure.status(), Status::Draft);
+    assert!(procedure.review().is_err());
+
     let mut loaded = Procedure::load(json.as_bytes()).unwrap();
-    assert_eq!(loaded.status(), Status::Verified);
-    assert_eq!(loaded.to_json().unwrap(), json);
-    loaded.edit_step(0).unwrap().explanation.clear();
     assert_eq!(loaded.status(), Status::Draft);
-    assert!(loaded.review().is_err());
-    let mut loaded = Procedure::load(json.as_bytes()).unwrap();
+    assert_eq!(loaded.to_json().unwrap(), json.replace("verified", "draft"));
+    loaded.review().unwrap().validate(&example, &fresh, |_, _| Outcome::Passed).unwrap();
+    assert_eq!(loaded.to_json().unwrap(), json);
     loaded.edit_checks().clear();
     assert_eq!(loaded.status(), Status::Draft);
     assert!(loaded.review().is_err());
@@ -193,4 +196,64 @@ fn loading_is_data_only_and_rejects_unknown_content() {
     ] {
         assert!(Procedure::load(invalid.as_bytes()).is_err());
     }
+}
+
+#[test]
+fn changing_only_public_or_some_private_bindings_is_insufficient() {
+    let mut procedure = author();
+    let example = bindings("example");
+    for name in ["orders", "output", "status"] {
+        let mut partial = example.clone();
+        partial.insert(name.into(), "different".into());
+        assert!(procedure.review().unwrap().validate(&example, &partial, |_, _| Outcome::Passed).is_err());
+        assert_eq!(procedure.status(), Status::Draft);
+    }
+}
+
+#[test]
+fn unsuccessful_revalidation_revokes_verified_status() {
+    let mut procedure = author();
+    let example = bindings("example");
+    let fresh = bindings("fresh");
+    for outcome in [Outcome::Failed, Outcome::Unverifiable] {
+        procedure.review().unwrap().validate(&example, &fresh, |_, _| Outcome::Passed).unwrap();
+        assert_eq!(procedure.status(), Status::Verified);
+        assert!(procedure.review().unwrap().validate(&example, &fresh, |_, _| outcome).is_err());
+        assert_eq!(procedure.status(), Status::Draft);
+        assert!(!procedure.to_json().unwrap().contains("verified"));
+    }
+}
+
+#[test]
+fn input_free_procedures_require_fresh_session_evidence() {
+    let (trace, hooks) = session();
+    command(&hooks, 1, CommandKind::Click);
+    command(&hooks, 2, CommandKind::Stop);
+    (hooks.observe)(SessionEvent::Ended { ok: true });
+    let mut procedure = trace.draft().unwrap();
+    let step = procedure.edit_step(0).unwrap();
+    step.target = Some(target("button", "Details"));
+    step.explanation = "Show details".into();
+    step.expected = Some(Check::UiVisible { target: target("dialog", "Details") });
+    procedure.edit_checks().push(Check::UiVisible { target: target("table", "Items") });
+    let example = Uuid::new_v4();
+    let fresh = Uuid::new_v4();
+    assert!(procedure.review().unwrap().validate_in_session(example, example, |_, _| panic!()).is_err());
+    assert!(procedure.review().unwrap().validate_in_session(example, Uuid::nil(), |_, _| panic!()).is_err());
+    assert!(author().review().unwrap().validate_in_session(example, fresh, |_, _| panic!()).is_err());
+    let mut checks = 0;
+    procedure
+        .review()
+        .unwrap()
+        .validate_in_session(example, fresh, |_, bindings| {
+            assert!(bindings.is_empty());
+            checks += 1;
+            Outcome::Passed
+        })
+        .unwrap();
+    assert_eq!(checks, 2);
+    assert_eq!(procedure.status(), Status::Verified);
+    assert!(!procedure.to_json().unwrap().contains(&fresh.to_string()));
+    assert!(procedure.review().unwrap().validate_in_session(example, example, |_, _| panic!()).is_err());
+    assert_eq!(procedure.status(), Status::Draft);
 }
