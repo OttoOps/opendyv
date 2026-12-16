@@ -26,7 +26,9 @@ fn check(output: Output, expected: i32) -> String {
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert_eq!(output.status.code(), Some(expected), "{stdout}\n{stderr}");
-    assert!(!stdout.contains("private") && !stderr.contains("private"), "{stdout}\n{stderr}");
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    let leaks = |text: &str| text.replace(temp.to_str().unwrap(), "").contains("private");
+    assert!(!leaks(&stdout) && !leaks(&stderr), "{stdout}\n{stderr}");
     if expected == 0 || expected == 10 {
         assert!(stderr.is_empty(), "{stderr}");
         stdout
@@ -340,18 +342,19 @@ esac
         }
     }
 
-    #[tokio::test]
-    async fn preserves_a_different_execution_group_when_available() {
-        let mut sandbox = Sandbox::new();
+    fn other_group(primary: u32) -> Option<u32> {
         let groups = std::process::Command::new("id").arg("-G").output().unwrap();
-        let Some(gid) = std::str::from_utf8(&groups.stdout)
+        std::str::from_utf8(&groups.stdout)
             .unwrap()
             .split_whitespace()
             .filter_map(|group| group.parse::<u32>().ok())
-            .find(|gid| *gid != sandbox.gid)
-        else {
-            return;
-        };
+            .find(|gid| *gid != primary)
+    }
+
+    #[tokio::test]
+    async fn preserves_a_different_execution_group_when_available() {
+        let mut sandbox = Sandbox::new();
+        let Some(gid) = other_group(sandbox.gid) else { return };
         std::os::unix::fs::chown(&sandbox.exe, None, Some(gid)).unwrap();
         sandbox.gid = gid;
         mock(sandbox.update(), package(GOOD), 0).await;
@@ -449,13 +452,56 @@ esac
         drop(lock);
         let err = mock(sandbox.update(), vec![], 1).await;
         fs::set_permissions(dir, Permissions::from_mode(0o755)).unwrap();
-        assert!(err.contains("unwritable"), "{err}");
-        for (path, mode) in [(dir, 0o775), (sandbox.exe.as_path(), 0o770)] {
-            let original = path.metadata().unwrap().permissions();
+        let canonical = dir.canonicalize().unwrap();
+        let named = |kind: &str, path: &std::path::Path, problem: &str| {
+            format!("installation {kind} {} {problem}", path.display())
+        };
+        let problem = "is not writable and searchable by its owner, update manually";
+        assert!(err.contains(&named("directory", &canonical, problem)), "{err}");
+        let exe = canonical.join("opendyv");
+        let link = sandbox.root.path().join("link");
+        for (kind, path, mode, original, problem) in [
+            ("directory", &canonical, 0o757, 0o755, "is world-writable"),
+            ("binary", &exe, 0o752, 0o750, "is world-writable"),
+            ("binary", &exe, 0o4750, 0o750, "has the setuid or setgid bit set"),
+            ("binary", &exe, 0o750, 0o750, "has 2 hard links"),
+            ("binary", &exe, 0o550, 0o750, "is not a writable file"),
+            ("binary", &exe, 0o570, 0o750, "is not writable by its owner"),
+        ] {
             fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+            if problem.contains("links") {
+                fs::hard_link(path, &link).unwrap();
+            }
             let err = mock(sandbox.update(), vec![], 1).await;
-            fs::set_permissions(path, original).unwrap();
-            assert!(err.contains("unsafe"), "{err}");
+            fs::set_permissions(path, Permissions::from_mode(original)).unwrap();
+            let _ = fs::remove_file(&link);
+            assert!(err.contains(&named(kind, path, problem)), "{err}");
+        }
+        #[cfg(target_os = "linux")]
+        if std::process::Command::new("setfacl")
+            .arg("-m")
+            .arg("u:0:r-x")
+            .arg(&canonical)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let err = mock(sandbox.update(), vec![], 1).await;
+            assert!(std::process::Command::new("setfacl").arg("-b").arg(&canonical).status().unwrap().success());
+            assert!(err.contains(&named("directory", &canonical, "has an extended access control list")), "{err}");
+        }
+        if let Some(gid) = other_group(sandbox.gid) {
+            let problem = format!("is writable by group {gid}, which");
+            for (kind, path, mode, original) in
+                [("directory", &canonical, 0o775, 0o755), ("binary", &exe, 0o770, 0o750)]
+            {
+                let owner = path.metadata().unwrap().gid();
+                std::os::unix::fs::chown(path, None, Some(gid)).unwrap();
+                fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+                let err = mock(sandbox.update(), vec![], 1).await;
+                std::os::unix::fs::chown(path, None, Some(owner)).unwrap();
+                fs::set_permissions(path, Permissions::from_mode(original)).unwrap();
+                assert!(err.contains(&named(kind, path, &problem)), "{err}");
+            }
         }
         sandbox.installed(CURRENT).await;
         mock(sandbox.update(), latest(CURRENT), 0).await;

@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod accounts;
 mod apply;
 mod archive;
 mod install;
