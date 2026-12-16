@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(results.len(), 5);
         assert!(results[..4].iter().all(|r| r.ok));
         assert!(!results[4].ok);
-        assert_eq!(results[4].error.as_deref(), Some("missing drawing points"));
+        assert_eq!(results[4].error.as_deref(), Some("malformed_drawing"));
         assert_eq!(results[1].command_id, "move");
         assert_eq!(results[1].output, None);
         session.poll(&ctx);
