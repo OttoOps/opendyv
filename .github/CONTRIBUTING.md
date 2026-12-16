@@ -9,9 +9,10 @@ Participation follows the [Code of Conduct](CODE_OF_CONDUCT.md). Report
 suspected vulnerabilities through the private route in the
 [security policy](SECURITY.md).
 
-After your first contribution lands on `main`, we credit your work in the
-[contributors list](CONTRIBUTORS.md). Let us know in your pull request if you
-prefer a particular name or handle, or would rather be left off the list.
+Our [contributors list](CONTRIBUTORS.md) recognizes code, documentation,
+tests, and bug diagnoses. You can receive credit even if another fix lands
+first. Tell us in your issue or pull request how you'd like to be listed
+or if you'd prefer to opt out.
 
 ## Contributor signoff
 
@@ -222,6 +223,9 @@ code tests were needed.
    needs early feedback.
 3. Explain the change, link the issue, and list the checks you ran. Use
    `Closes #123` only when the PR fully addresses that issue.
+   If you use someone else's code, diagnosis, or test results, credit them
+   under **Contribution provenance** and link to the original issue, pull
+   request, or commit, even if their pull request closed without merging.
 4. Keep your branch current with `main` and respond to review comments. Before
    merge, the DCO check and CI must pass and review conversations must be
    resolved.
