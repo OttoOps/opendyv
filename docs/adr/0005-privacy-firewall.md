@@ -62,23 +62,23 @@ Several names in the issues are new, or differ from the code:
 ### Threat model and trust boundary
 
 Protected content is the pixels of denied windows, masked regions, the
-area outside a spotlight or lens, and shielded content: notifications,
-password fields, secret patterns and the lock screen. Input to those
-windows and regions is protected too.
+area outside a spotlight or lens, notification surfaces under
+`mask_notifications`, and the lock screen. Input to those windows and
+regions is protected too. The password-field and secret-pattern shields
+are detectors on top of that. They hide what they have found, and the
+guarantees below do not reach content they have not found yet.
 
 The firewall works in two directions:
 
 1. Outbound confidentiality. Protected pixels never reach the encoder, so
    they never reach the WebRTC track. They never reach any other artifact
    that leaves the machine or outlives the session either, such as
-   procedure evidence. This covers windows the model was never shown,
-   notifications that appear mid-session, and secrets inside an allowed
-   window. Where window positions are not read together with the pixels,
-   window rules meet this within the limits in "Window positions and
-   capture time". Password-field and secret-pattern shields are
-   detectors, so what they find is masked from the first frame their
-   latest result covers and can show until then (see "Fail-closed
-   frames").
+   procedure evidence. This covers windows the model was never shown and
+   notifications that appear mid-session. Where window positions are not
+   read together with the pixels, window rules meet this within the limits
+   in "Window positions and capture time". A password field or secret that
+   a detector finds is masked from the first frame its latest result
+   covers and can show until then (see "Fail-closed frames").
 2. Inbound integrity. No synthetic pointer or keyboard event reaches a
    protected window or region, whatever the command says and whether or
    not the service sent `confirm`. A web page, an email or terminal output
@@ -261,8 +261,9 @@ snapshot, a shield source or a fail-closed switch adds protection. The
 policy revision alone cannot serve here, because a new window or a
 password field adds protection without a policy edit.
 
-The epoch increase is the commit point. The handle swaps in the new state
-first and then increases the epoch with release ordering. The masker reads
+The epoch increase is the commit point. Under the writer lock, the handle
+swaps in the new state first and then increases the epoch with release
+ordering. The masker reads
 the epoch with acquire ordering before it loads the state, and stamps the
 frame with the epoch it read, so a frame stamped with the new epoch always
 enforced the new state. A frame stamped with the old epoch may carry
@@ -366,8 +367,10 @@ stream on their own. The service cannot lift it.
 #### Objects
 
 - `PrivacyPolicyHandle` (#182) holds the current
-  `Arc<PrivacyPolicyState>`. Readers clone the `Arc`. A writer builds a new
-  state and swaps it in. No lock is held across a capture, an encode or an
+  `Arc<PrivacyPolicyState>`. Readers clone the `Arc` and take no lock.
+  Writers hold one writer lock while they build the next state from the
+  current one, swap it in and increase the epoch, so concurrent edits never
+  overwrite each other. No lock is held across a capture, an encode or an
   injection.
 - `PrivacyPolicyState` is immutable. It holds `revision: u64`, which
   increases on every change, the effective `PrivacyPolicy`, the fields the
