@@ -18,6 +18,7 @@ pub(crate) struct FileInfo {
 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct Manifest {
+    pub root_mode: u32,
     pub files: BTreeMap<PathBuf, FileInfo>,
     pub directories: BTreeMap<PathBuf, u32>,
     pub bytes: u64,
@@ -29,7 +30,7 @@ impl Manifest {
     }
 
     fn scan(root: &File, output: &mut impl Write, offsets: &mut BTreeMap<PathBuf, u64>) -> Result<Self> {
-        let mut manifest = Self::default();
+        let mut manifest = Self { root_mode: root.metadata()?.mode() & 0o777, ..Self::default() };
         let mut pending = vec![PathBuf::new()];
         let mut buffer = vec![0; 64 * 1024];
         while let Some(relative) = pending.pop() {
@@ -127,6 +128,7 @@ impl Snapshot {
 
     pub fn verify(&self, root: &File, writable: bool) -> Result<()> {
         let actual = Manifest::read(root)?;
+        ensure!(actual.root_mode == 0o700, "copy root must be private and owner-writable");
         ensure!(
             actual.directories.len() == self.manifest.directories.len()
                 && actual.files.len() == self.manifest.files.len(),

@@ -297,6 +297,26 @@ mod tests {
     }
 
     #[test]
+    fn branch_root_permission_drift_blocks_review_and_export() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let checkpoint = fixture.capture()?;
+        let branch = checkpoint.branch(&TestProvider::default())?;
+        let reviewed = branch.preview()?;
+        let destination = fixture.base.path().join("export");
+        for mode in [0o500, 0o755] {
+            fs::set_permissions(branch.path(), Permissions::from_mode(mode))?;
+            let export = branch.export(&reviewed, &destination);
+            let preview = branch.preview();
+            fs::set_permissions(branch.path(), Permissions::from_mode(0o700))?;
+            assert!(export.is_err());
+            assert!(preview.is_err());
+            assert!(!destination.exists());
+            assert_eq!(fs::read_dir(fixture.base.path())?.count(), 2);
+        }
+        fixture.assert_unchanged(&checkpoint)
+    }
+
+    #[test]
     fn only_selected_reviewed_bytes_reach_a_new_destination() -> Result<()> {
         let fixture = Fixture::new()?;
         let checkpoint = fixture.capture()?;

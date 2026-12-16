@@ -67,6 +67,7 @@ impl Manifest {
 
     pub(super) fn digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
+        hash.update(self.root_mode.to_be_bytes());
         for (path, mode) in &self.directories {
             hash.update(b"D");
             hash.update(path.as_os_str().as_bytes());
@@ -92,6 +93,7 @@ impl<G: WriteIsolation> Workspace<G> {
             self.root.check_path()?;
             Snapshot::capture(&self.root.handle, &self.checkpoint.storage)?
         };
+        ensure!(snapshot.manifest.root_mode == 0o700, "branch root must be private and owner-writable");
         ensure!(
             snapshot.manifest.directories.values().all(|mode| mode & 0o700 == 0o700),
             "branch directories must remain readable, writable and searchable by the owner"
