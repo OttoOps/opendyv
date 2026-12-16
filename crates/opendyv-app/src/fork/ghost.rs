@@ -415,7 +415,7 @@ exec sleep 60
 
         fn manager(&self, dry_run: bool) -> Manager<GhostRunner> {
             let url = self.server.signaling_url();
-            let argv = ["opendyv", "run", "--no-audio", "--no-video", "--no-ice-servers", "--signaling-url", &url];
+            let argv = ["opendyv", "run", "--no-audio", "--no-ice-servers", "--signaling-url", &url];
             let crate::Commands::Run(args) = crate::Cli::try_parse_from(argv).unwrap().command else { unreachable!() };
             let app = self.base.path().join("firefox").display().to_string();
             let outside = self.base.path().join("outside").display().to_string();
