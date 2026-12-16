@@ -19,6 +19,9 @@ the packaged executable. macOS CI and release builds remain paused
 verify and install the latest release. For changes between versions, see
 the [release notes](https://github.com/OttoOps/opendyv/releases).
 
+Before connecting, read the [privacy policy](privacy.md). For Windows
+downloads, see the [Code signing policy](code-signing.md).
+
 ## Architecture
 
 | Crate | Purpose |

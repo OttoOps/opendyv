@@ -19,6 +19,8 @@ coverage and remaining desktop checks.
 
 Documentation: https://ottoops.com/opendyv/
 
+[Code signing policy](https://ottoops.com/opendyv/code-signing.html) · [Privacy policy](https://ottoops.com/opendyv/privacy.html)
+
 ## Install
 
 On Windows x64, follow the [Windows ZIP instructions](https://ottoops.com/opendyv/getting-started.html#windows-zip)
@@ -103,7 +105,7 @@ for what shipped in each version.
 | Linux distribution | Available | Choose a tarball, `.deb` or `.rpm` for Linux x86_64. `opendyv update` can upgrade standalone binaries. |
 | Automated Linux tests | Running in CI | The [offline lab](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) runs five scenarios against a mock Skydive server on X11 and headless Wayland. |
 | Native Ubuntu tests | Results unrecorded | The [desktop checklist](https://ottoops.com/opendyv/validation-lab.html#native-ubuntu-desktop-smoke-checklist) covers GNOME Wayland and native X11, including portal consent on Wayland and real audio devices on both desktops. |
-| Windows x64 | MSVC builds and ZIP packaging | CI checks the [Windows client](https://ottoops.com/opendyv/platforms.html#windows) against a local mock peer. Mixed-DPI input and physical audio still need desktop verification. |
+| Windows x64 | Portable ZIP available, Store packaging in CI | CI checks the [Windows client](https://ottoops.com/opendyv/platforms.html#windows) against a local mock peer. Mixed-DPI input and physical audio still need desktop verification. |
 | macOS | CI and releases paused | The source tree includes native capture and input backends. |
 
 ## Contributing

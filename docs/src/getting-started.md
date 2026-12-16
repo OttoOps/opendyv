@@ -65,6 +65,10 @@ Run `.\opendyv.exe gui --dry-run` from that directory to open the launcher.
 A connected dry run can still share your desktop and microphone. See
 [Windows desktop checks](platforms.md#windows) before enabling live input.
 
+See the [Code signing policy](code-signing.md) and [privacy policy](privacy.md).
+To uninstall the portable build, exit opendyv, delete the extracted directory
+and remove any PATH entry you added for it. Shared Codex credentials remain.
+
 ### Manual install
 
 The archive does not bundle shared libraries. Even on Wayland, the loader

@@ -10,6 +10,8 @@
 - [Platform support](platforms.md)
 - [Perfuncted input backend](perfuncted.md)
 - [Security model](security.md)
+- [Privacy policy](privacy.md)
+- [Code signing policy](code-signing.md)
 - [Troubleshooting](troubleshooting.md)
 
 # Testing and labs

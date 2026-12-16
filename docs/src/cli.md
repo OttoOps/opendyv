@@ -7,6 +7,11 @@ specific command, run it with `--help`, as in `opendyv update --help`.
 
 ### `opendyv update`
 
+For a Windows MSIX installation, use **Microsoft Store > Library**.
+Both `update` and `upgrade`, including `--check`, exit with code 1 without
+contacting GitHub or modifying the installation. The following behavior
+applies to other installations.
+
 `opendyv update` and its alias `opendyv upgrade` compare the installed
 version with the latest stable release. If a newer release is available,
 opendyv updates a standalone binary or tells you how to update a managed
@@ -311,6 +316,10 @@ Each backend request has a 15-second time budget and a 256 KiB cap on the
 decoded success body.
 
 ### `opendyv gui`
+
+The Windows MSIX Start menu entry opens an idle launcher locked in dry
+run. To allow live input, explicitly launch `opendyv gui` from a terminal.
+Confirm which executable your PATH selects if you also have a portable copy.
 
 The launcher takes the [same flags and optional prompt as `run`](#opendyv-run-prompt).
 With a prompt, it starts the session as the window opens. Otherwise, choose
