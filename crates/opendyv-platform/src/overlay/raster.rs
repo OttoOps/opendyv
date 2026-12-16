@@ -428,7 +428,11 @@ impl Paints {
     }
 
     fn visible(&self) -> bool {
-        self.fill[3] != 0 || self.stroke[3] != 0
+        self.layers() > 0
+    }
+
+    fn layers(&self) -> usize {
+        usize::from(self.fill[3] != 0) + usize::from(self.stroke[3] != 0)
     }
 }
 
@@ -512,9 +516,9 @@ impl Shape {
     fn cost(&self, space: &Space, bounds: Bounds) -> usize {
         let area = bounds.width() * bounds.height();
         match self {
-            Self::Rect { .. } | Self::Circle { .. } => 2 * area,
+            Self::Rect { paints, .. } | Self::Circle { paints, .. } => 2 * area * paints.layers(),
             Self::Path { points, half, .. } => {
-                segments(points, half + 1.0, space, bounds).fold(area, |cost, (a, b, rows)| {
+                segments(points, half + 1.0, space, bounds).fold(2 * area, |cost, (a, b, rows)| {
                     let columns = (row_reach(a, b, half + 1.0).ceil() as usize).min(rows.width());
                     cost.saturating_add(rows.height() * columns)
                 })
@@ -522,7 +526,7 @@ impl Shape {
             Self::Text { glyphs, halo, .. } => glyphs
                 .iter()
                 .map(OutlinedGlyph::px_bounds)
-                .fold(area.saturating_mul((2 * halo + 1).saturating_pow(2) + 2), |cost, b| {
+                .fold(area.saturating_mul((2 * halo + 1).saturating_pow(2) + 4), |cost, b| {
                     cost.saturating_add((b.width() * b.height()) as usize)
                 }),
         }
@@ -532,22 +536,26 @@ impl Shape {
         match self {
             Self::Rect { rect, paints } => {
                 let [x0, y0, x1, y1] = *rect;
-                if let Some(fill) = space.clip((x0, y0), (x1, y1)) {
+                if let Some(fill) = space.clip((x0, y0), (x1, y1)).filter(|_| paints.fill[3] != 0) {
                     canvas.paint(&Mask::from_fn(fill, |x, y| rect_coverage((x, y), *rect)), paints.fill);
                 }
-                let half = paints.half;
-                let outer = [x0 - half, y0 - half, x1 + half, y1 + half];
-                let inner = [x0 + half, y0 + half, x1 - half, y1 - half];
-                let ring = |x, y| rect_coverage((x, y), outer) - rect_coverage((x, y), inner);
-                canvas.paint(&Mask::from_fn(bounds, ring), paints.stroke);
+                if paints.stroke[3] != 0 {
+                    let half = paints.half;
+                    let outer = [x0 - half, y0 - half, x1 + half, y1 + half];
+                    let inner = [x0 + half, y0 + half, x1 - half, y1 - half];
+                    let ring = |x, y| rect_coverage((x, y), outer) - rect_coverage((x, y), inner);
+                    canvas.paint(&Mask::from_fn(bounds, ring), paints.stroke);
+                }
             }
             Self::Circle { center, radius, paints } => {
                 let distance = |x: f64, y: f64| (x - center.0).hypot(y - center.1);
-                if let Some(fill) = space.around(*center, radius + 1.0) {
+                if let Some(fill) = space.around(*center, radius + 1.0).filter(|_| paints.fill[3] != 0) {
                     canvas.paint(&Mask::from_fn(fill, |x, y| radius + 0.5 - distance(x, y)), paints.fill);
                 }
-                let ring = |x, y| paints.half + 0.5 - (distance(x, y) - radius).abs();
-                canvas.paint(&Mask::from_fn(bounds, ring), paints.stroke);
+                if paints.stroke[3] != 0 {
+                    let ring = |x, y| paints.half + 0.5 - (distance(x, y) - radius).abs();
+                    canvas.paint(&Mask::from_fn(bounds, ring), paints.stroke);
+                }
             }
             Self::Path { points, color, half } => {
                 let reach = half + 1.0;
