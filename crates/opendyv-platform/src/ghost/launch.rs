@@ -6,78 +6,46 @@ enum Family {
     Mozilla,
     Chromium,
     Editor,
-    Other,
+    Lab,
 }
 
 fn family(name: &str) -> Result<Family> {
-    let name = name.to_ascii_lowercase();
-    let name = name.strip_suffix(".sh").unwrap_or(&name);
-    let matches =
-        |prefix: &str| name == prefix || name.strip_prefix(prefix).is_some_and(|suffix| suffix.starts_with('-'));
-    if ["firefox", "librewolf", "waterfox", "floorp", "zen", "thunderbird"].into_iter().any(matches) {
-        Ok(Family::Mozilla)
-    } else if ["chromium", "chrome", "google-chrome", "brave", "microsoft-edge", "edge", "msedge", "vivaldi", "opera"]
-        .into_iter()
-        .any(matches)
-    {
-        Ok(Family::Chromium)
-    } else if ["code", "codium", "vscodium", "vscode", "cursor", "windsurf"].into_iter().any(matches) {
-        Ok(Family::Editor)
-    } else if [
-        "env",
-        "xargs",
-        "nohup",
-        "gtk-launch",
-        "systemd-run",
-        "setsid",
-        "jetbrains",
-        "emacsclient",
-        "sensible-terminal",
-        "sh",
-        "bash",
-        "dash",
-        "fish",
-        "zsh",
-        "xdg-open",
-        "gio",
-        "flatpak",
-        "snap",
-        "subl",
-        "sublime_text",
-        "atom",
-        "idea",
-        "pycharm",
-        "webstorm",
-        "phpstorm",
-        "goland",
-        "datagrip",
-        "clion",
-        "rider",
-        "rubymine",
-        "rustrover",
-        "dataspell",
-        "aqua",
-        "fleet",
-        "gateway",
-        "writerside",
-        "studio",
-        "android-studio",
-        "zed",
-        "slack",
-        "discord",
-        "signal-desktop",
-        "libreoffice",
-        "soffice",
-        "x-www-browser",
-        "sensible-browser",
-        "sensible-editor",
-    ]
-    .into_iter()
-    .any(matches)
-    {
-        bail!("cannot guarantee a separate ghost instance for {name}, launch a supported application directly")
-    } else {
-        Ok(Family::Other)
+    match name.to_ascii_lowercase().as_str() {
+        "firefox"
+        | "firefox-esr"
+        | "firefox-bin"
+        | "firefox-developer-edition"
+        | "firefox-nightly"
+        | "librewolf"
+        | "waterfox"
+        | "floorp"
+        | "zen"
+        | "zen-browser"
+        | "thunderbird" => Ok(Family::Mozilla),
+        "chromium"
+        | "chromium-browser"
+        | "chrome"
+        | "google-chrome"
+        | "google-chrome-stable"
+        | "google-chrome-beta"
+        | "google-chrome-unstable"
+        | "brave"
+        | "brave-browser"
+        | "brave-browser-stable"
+        | "microsoft-edge"
+        | "microsoft-edge-stable"
+        | "edge"
+        | "msedge"
+        | "vivaldi"
+        | "vivaldi-stable"
+        | "opera" => Ok(Family::Chromium),
+        "code" | "code-insiders" | "code-oss" | "codium" | "vscodium" | "vscode" | "cursor" | "windsurf" => {
+            Ok(Family::Editor)
+        }
+        "opendyv-lab" => Ok(Family::Lab),
+        _ => bail!(
+            "cannot guarantee a separate ghost instance for {name}, launch a supported browser or editor directly"
+        ),
     }
 }
 
@@ -91,12 +59,12 @@ fn isolated_args(dir: &Path, name: &str, kind: Family, args: &[String]) -> Resul
         let conflicts = match flag.as_str() {
             "display" | "wayland-display" => true,
             "p" | "profile" | "profilemanager" | "createprofile" | "remote" | "user-data-dir" | "profile-directory"
-            | "reuse-window" | "r" | "ozone-platform" | "class" | "app-id" | "shared-data-dir" => kind != Family::Other,
+            | "reuse-window" | "r" | "ozone-platform" | "class" | "app-id" | "shared-data-dir" => kind != Family::Lab,
             _ => false,
         };
         ensure!(!conflicts, "cannot override ghost profile, display or instance selection for {name}");
     }
-    if kind == Family::Other {
+    if kind == Family::Lab {
         return Ok(args.to_vec());
     }
     let profile = tempfile::Builder::new().prefix("profile-").tempdir_in(dir)?.keep();
@@ -105,7 +73,7 @@ fn isolated_args(dir: &Path, name: &str, kind: Family, args: &[String]) -> Resul
         Family::Chromium | Family::Editor => {
             vec![format!("--user-data-dir={}", profile.display()), "--ozone-platform=wayland".into()]
         }
-        Family::Other => unreachable!(),
+        Family::Lab => unreachable!(),
     };
     argv.extend_from_slice(args);
     Ok(argv)
@@ -125,10 +93,10 @@ pub(super) fn prepare(dir: &Path, argv: &[String]) -> Result<Vec<String>> {
     let name = basename(&path)?;
     let direct = family(name)?;
     let real = family(basename(&path.canonicalize()?)?)?;
-    let kind = if real != Family::Other { real } else { direct };
+    ensure!(direct == real, "ghost executable resolves to a different application family");
     let mut result = vec![path.to_str().context("invalid ghost executable path")?.to_owned()];
     ensure!(!result[0].contains('\n'), "invalid ghost executable path");
-    result.extend(isolated_args(dir, name, kind, args)?);
+    result.extend(isolated_args(dir, name, direct, args)?);
     Ok(result)
 }
 
@@ -136,8 +104,11 @@ pub(super) fn prepare(dir: &Path, argv: &[String]) -> Result<Vec<String>> {
 mod tests {
     use super::*;
     #[test]
-    fn refuse_jetbrains_launchers() {
+    fn refuse_unrecognized_launchers() {
         for name in [
+            "start-browser",
+            "firefox-wrapper",
+            "python3",
             "idea",
             "pycharm",
             "webstorm",

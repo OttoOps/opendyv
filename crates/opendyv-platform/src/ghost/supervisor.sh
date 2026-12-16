@@ -12,6 +12,7 @@ bus=$!
 WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
     sway --unsupported-gpu --config "$1/sway.conf" </dev/null >/dev/null &
 sway=$!
+IFS= read -r supervisor_name < "/proc/$$/comm"
 while IFS= read -r WAYLAND_DISPLAY; do
     export WAYLAND_DISPLAY
     IFS= read -r count || break
@@ -23,7 +24,17 @@ while IFS= read -r WAYLAND_DISPLAY; do
     done
     if kill -0 "$bus" "$sway" 2>/dev/null; then
         "$@" </dev/null >/dev/null &
-        printf '%s\n' "$!"
+        app=$!
+        # The forked child retains the shell's name until exec. The caller bounds this wait.
+        while IFS= read -r name 2>/dev/null < "/proc/$app/comm" && [ "$name" = "$supervisor_name" ]; do
+            sleep 0.01
+        done
+        sleep 0.05
+        if kill -0 "$app" 2>/dev/null || wait "$app"; then
+            printf '%s\n' "$app"
+        else
+            printf 'failed %s\n' "$?"
+        fi
     else
         printf 'dead\n'
     fi

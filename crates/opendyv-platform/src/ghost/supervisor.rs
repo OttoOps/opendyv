@@ -353,8 +353,11 @@ impl Supervisor {
         channel.get_mut().write_all(request.as_bytes())?;
         let mut response = String::new();
         channel.read_line(&mut response)?;
-        response.trim().parse::<u32>().context("ghost session ended before launch")?;
         self.channel = Some(channel);
+        if let Some(code) = response.trim().strip_prefix("failed ") {
+            anyhow::bail!("ghost application failed at startup with exit status {code}");
+        }
+        response.trim().parse::<u32>().context("ghost session ended before launch")?;
         Ok(())
     }
 

@@ -31,11 +31,23 @@ async fn failed_launch_never_connects() {
         return;
     }
     let server = MockServer::start(MockConfig::default()).await.unwrap();
-    let mut opts = options(&server);
-    opts.ghost.as_mut().unwrap().launch = vec![Box::new(["opendyv-missing-app".into()])];
-    let err = run_with_hooks(opts, async { Ok(synthetic_creds()) }, None, std::future::pending()).await.unwrap_err();
-    assert!(err.to_string().contains("--launch #1 failed"), "{err}");
-    assert!(server.requests().is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    for (name, script, expected) in [
+        ("start-browser", "#!/bin/sh\nexit 0\n", "launch a supported browser or editor directly"),
+        ("firefox", "#!/nonexistent-ghost-interpreter\n", "exit status 127"),
+        ("code", "#!/bin/sh\nexit 42\n", "exit status 42"),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut opts = options(&server);
+        opts.ghost.as_mut().unwrap().launch = vec![Box::new([path.display().to_string()])];
+        let err =
+            run_with_hooks(opts, async { Ok(synthetic_creds()) }, None, std::future::pending()).await.unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("--launch #1 failed") && message.contains(expected), "{message}");
+        assert!(server.requests().is_empty());
+    }
     server.shutdown().await;
 }
 
@@ -59,11 +71,11 @@ async fn session(exit: &str) {
     let ghost = opts.ghost.as_mut().unwrap();
     let preview = ghost.preview.clone();
     let dir = tempfile::tempdir().unwrap();
-    let app = dir.path().join("fixture");
+    let app = dir.path().join("firefox");
     fs::write(
         &app,
         r#"#!/bin/sh
-printf '%s' "$XDG_RUNTIME_DIR" > "$1"
+printf '%s' "$XDG_RUNTIME_DIR" > "$4"
 exec sleep 60
 "#,
     )

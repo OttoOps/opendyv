@@ -105,7 +105,7 @@ struct SessionArgs {
           default_value = "1280x800", help = "Set the ghost desktop size in pixels")]
     ghost_size: (u32, u32),
     #[arg(long, requires = "ghost", value_name = "COMMAND", value_parser = parse_launch,
-          help = "Launch an app in the ghost before connecting (repeatable, shell quoting without shell expansion)")]
+          help = "Launch a supported browser or editor directly in the ghost (repeatable, quoting without shell expansion)")]
     launch: Vec<Box<[String]>>,
     /// Disable screen capture/video stream (audio stays enabled unless --no-audio is also passed)
     #[arg(long)]
