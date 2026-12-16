@@ -249,7 +249,8 @@ On a pull request from a fork, reviewer comments, check runs and the
 `pull_request` and `pull_request_review` runs for a maintainer's approval. A
 held run that nobody approves, for example because the pull request merged
 first, expires and shows as a failed run with no jobs. It does not change
-`ai-review`.
+`ai-review`. The relay finds the pull request by its head commit, and posts
+nothing when more than one open pull request has that commit.
 
 For either skip, the gate checks that the person who last added the label or
 posted the command has write, maintain or admin permission on the repository.
@@ -262,7 +263,9 @@ The gate reads all four supported reviewers, `heydeer`, `coderabbit`, `codex`
 and `copilot`, on every run, so a review a maintainer requests later counts as
 soon as it lands. Any of them passing on the head commit passes `ai-review` as
 long as none of them rejected that commit. A rejection from any reviewer wins
-over a pass from another, and reviews of an older commit never count.
+over a pass from another, and reviews of an older commit never count. When
+the gate cannot read a reviewer's verdict, it leaves the status pending until
+the next review event.
 
 The repository variable `AI_REVIEWER` names one reviewer or a comma-separated
 chain (for example `heydeer,coderabbit` or
@@ -274,9 +277,11 @@ the chain are credit-limited, rate-limited or not reviewing the pull request,
 it names one that can run instead, such as `try codex (@codex review)`, taking
 the chain first and then `heydeer`, `coderabbit`, `codex` and `copilot`.
 When every reviewer in the chain is verified as credit-limited or rate-limited
-on the head commit,
-the gate passes automatically for first-party same-repository pull requests
-whose description carries a `Reviewed with review-loop: <N> rounds with ...`
+on the head commit and the pull request cannot use the review-loop fallback
+below, the pending status names a reviewer outside the chain to ask. When every
+reviewer in the chain is verified as credit-limited or rate-limited on the head
+commit, the gate passes automatically for first-party same-repository pull
+requests whose description carries a `Reviewed with review-loop: <N> rounds with ...`
 line with at least one round. Start the line in the first column of a
 top-level Markdown paragraph and write the reviewer name in plain text.
 The gate uses `cmark-gfm` to exclude code blocks, raw HTML blocks, comments

@@ -52,8 +52,12 @@ jobs:
           set -euo pipefail
           if [[ -z $PR ]]; then
             PR=$(gh api --paginate -X GET "repos/$REPO/pulls" -f state=open \
-              --jq ".[] | select(.head.sha == \"$RUN_HEAD_SHA\") | .number" | head -n 1)
+              --jq ".[] | select(.head.sha == \"$RUN_HEAD_SHA\") | .number")
             if [[ -z $PR ]]; then echo "No open pull request has head $RUN_HEAD_SHA"; exit 0; fi
+            if [[ $PR == *$'\n'* ]]; then
+              echo "Open pull requests ${PR//$'\n'/ } share head $RUN_HEAD_SHA; not choosing one"
+              exit 0
+            fi
           fi
           pr=$(gh api "repos/$REPO/pulls/$PR")
           head=$(jq -r .head.sha <<<"$pr")
@@ -239,6 +243,10 @@ jobs:
             esac
           }
           set_result() { r_kind=$1; r_msg=$2; }
+          lookup_failed() {
+            post pending "Could not read the $1 review of $short; the gate runs again on the next review event"
+            exit 0
+          }
 
           coderabbit_throttled() {
             local run title summary commit_date comment
@@ -261,8 +269,9 @@ jobs:
             local state
             state=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" \
               --jq ".[] | select(.user.login == \"coderabbitai[bot]\" and .commit_id == \"$head\")
-                    | select(.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or .state == \"DISMISSED\") | .state" \
-              | tail -n 1)
+                    | select(.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or .state == \"DISMISSED\") | .state") \
+              || lookup_failed CodeRabbit
+            state=$(tail -n 1 <<<"$state")
             case $state in
               APPROVED) set_result pass "CodeRabbit approved $short" ;;
               CHANGES_REQUESTED) set_result fail "CodeRabbit requested changes on $short; fix or resolve its threads" ;;
@@ -279,7 +288,7 @@ jobs:
           eval_codex() {
             local comments state sha status commit_date recent_body
             comments=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
-              --jq '.[] | select(.user.login == "chatgpt-codex-connector[bot]") | .body' || true)
+              --jq '.[] | select(.user.login == "chatgpt-codex-connector[bot]") | .body') || lookup_failed Codex
             state=$(grep -o 'codex-review-state:v1 {.*} -->' <<<"$comments" | tail -n 1 \
               | sed -E 's/^codex-review-state:v1 //; s/ -->$//' || true)
             [[ -n $state ]] || state='{}'
@@ -313,7 +322,7 @@ jobs:
             local run status conclusion title summary
             run=$(gh api "repos/$REPO/commits/$head/check-runs" \
               -X GET -f check_name='HeyDeer Review' -f filter=latest \
-              --jq '[.check_runs[] | select(.app.slug | test("heydeer"; "i"))] | sort_by(.started_at) | last // empty' || true)
+              --jq '[.check_runs[] | select(.app.slug | test("heydeer"; "i"))] | sort_by(.started_at) | last // empty') || lookup_failed HeyDeer
             if [[ -z $run ]]; then
               set_result pending "Waiting for HeyDeer to review $short; comment @heydeer review if it has not started"
               return
@@ -404,7 +413,11 @@ jobs:
               if is_first_party_pr && rounds=$(review_loop_rounds); then
                 post success "$names credit/rate-limited on $short; passed via review-loop ($rounds rounds)"
               else
-                post pending "$names credit/rate-limited on $short; needs review-loop provenance or maintainer skip"
+                if [[ -n $candidate ]]; then
+                  post pending "$names credit/rate-limited on $short; try $candidate ($(reviewer_hint "$candidate")) or a maintainer skip"
+                else
+                  post pending "$names credit/rate-limited on $short; needs review-loop provenance or maintainer skip"
+                fi
               fi
             elif [[ -n $candidate && ${#blocked[@]} -eq 0 ]]; then
               post pending "$first_pending"
