@@ -205,6 +205,10 @@ impl SkydiveSession {
         self.inbound_audio.take()
     }
 
+    pub fn inbound_audio_snapshot(&self) -> crate::peer::InboundAudioSnapshot {
+        self.peer.inbound_audio_snapshot()
+    }
+
     pub fn audio_clear_epoch(&self) -> u64 {
         self.peer.audio_clear_epoch()
     }
@@ -1026,7 +1030,7 @@ mod tests {
         // `complete_startup()` runs, plus an in-flight older packet (epoch 0) arriving afterward,
         // drop only epoch 0 packets while preserving epoch 1.
         let (audio_tx, raw_audio_rx) = mpsc::channel(8);
-        let mut audio_rx = InboundAudioReceiver::new(raw_audio_rx);
+        let mut audio_rx = InboundAudioReceiver::new(raw_audio_rx, Arc::default());
         audio_tx
             .try_send(crate::peer::InboundAudioPacket {
                 opus: bytes::Bytes::from_static(&[0xFC, 0x01]),

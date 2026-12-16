@@ -797,6 +797,70 @@ impl<E: FrameEncoder> AudioCapturePipeline<E> {
     }
 }
 
+/// Independent cumulative counts. Samples are interleaved device samples. Silent samples
+/// include padding and values below one 16-bit PCM step, including Opus silence noise.
+/// A successful decode can still be discarded if a clear races with enqueue.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AudioPlaybackSnapshot {
+    pub decode_successes: u64,
+    pub decode_failures: u64,
+    pub stale_decode_skips: u64,
+    pub stale_after_decode: u64,
+    pub overflow_samples: u64,
+    pub buffer_clears: u64,
+    pub output_callbacks: u64,
+    pub silent_samples: u64,
+    pub non_silent_samples: u64,
+    pub padding_samples: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioPlaybackSinkState {
+    Running,
+    Failed,
+    Stopped,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioPlaybackSinkSnapshot {
+    pub state: AudioPlaybackSinkState,
+    pub playback: AudioPlaybackSnapshot,
+}
+
+impl AudioPlaybackSinkSnapshot {
+    pub fn from_start_error(error: &PlatformError) -> Self {
+        let state = match error {
+            PlatformError::AudioUnavailable(_) => AudioPlaybackSinkState::Unavailable,
+            _ => AudioPlaybackSinkState::Failed,
+        };
+        Self { state, playback: AudioPlaybackSnapshot::default() }
+    }
+}
+
+#[derive(Default)]
+struct PlaybackCounters {
+    decode_successes: AtomicU64,
+    decode_failures: AtomicU64,
+    stale_decode_skips: AtomicU64,
+    stale_after_decode: AtomicU64,
+    overflow_samples: AtomicU64,
+    buffer_clears: AtomicU64,
+    output_callbacks: AtomicU64,
+    silent_samples: AtomicU64,
+    non_silent_samples: AtomicU64,
+    padding_samples: AtomicU64,
+}
+
+impl PlaybackCounters {
+    fn record_output(&self, total: usize, drained: usize, non_silent: usize) {
+        self.silent_samples.fetch_add((total - non_silent) as u64, Ordering::Relaxed);
+        self.non_silent_samples.fetch_add(non_silent as u64, Ordering::Relaxed);
+        self.padding_samples.fetch_add((total - drained) as u64, Ordering::Relaxed);
+        self.output_callbacks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 struct PlaybackDecoderState {
     decoder: OpusAudioDecoder,
     resampler: StereoResampler,
@@ -814,7 +878,16 @@ struct PlaybackRing {
     server_epoch: Option<(u64, u64)>,
 }
 
+impl PlaybackRing {
+    fn clear_for_epoch(&mut self, epoch: (u64, u64), counters: &PlaybackCounters) {
+        self.samples.clear();
+        self.epoch = epoch;
+        counters.buffer_clears.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 struct AudioPlaybackBufferInner {
+    counters: PlaybackCounters,
     output_sample_rate: u32,
     output_channels: u16,
     max_samples: usize,
@@ -862,6 +935,7 @@ impl AudioPlaybackBuffer {
         let resampler = StereoResampler::new(OPUS_SAMPLE_RATE, output_sample_rate)?;
         Ok(Self {
             inner: Arc::new(AudioPlaybackBufferInner {
+                counters: PlaybackCounters::default(),
                 output_sample_rate,
                 output_channels,
                 max_samples,
@@ -884,6 +958,22 @@ impl AudioPlaybackBuffer {
                 }),
             }),
         })
+    }
+
+    pub fn snapshot(&self) -> AudioPlaybackSnapshot {
+        let counters = &self.inner.counters;
+        AudioPlaybackSnapshot {
+            decode_successes: counters.decode_successes.load(Ordering::Relaxed),
+            decode_failures: counters.decode_failures.load(Ordering::Relaxed),
+            stale_decode_skips: counters.stale_decode_skips.load(Ordering::Relaxed),
+            stale_after_decode: counters.stale_after_decode.load(Ordering::Relaxed),
+            overflow_samples: counters.overflow_samples.load(Ordering::Relaxed),
+            buffer_clears: counters.buffer_clears.load(Ordering::Relaxed),
+            output_callbacks: counters.output_callbacks.load(Ordering::Relaxed),
+            silent_samples: counters.silent_samples.load(Ordering::Relaxed),
+            non_silent_samples: counters.non_silent_samples.load(Ordering::Relaxed),
+            padding_samples: counters.padding_samples.load(Ordering::Relaxed),
+        }
     }
 
     fn current_external_epoch(&self) -> u64 {
@@ -939,6 +1029,7 @@ impl AudioPlaybackBuffer {
     ) -> Result<usize, PlatformError> {
         let mut state = self.inner.decoder_state.lock().unwrap_or_else(|e| e.into_inner());
         if self.current_epoch_pair() != epoch {
+            self.inner.counters.stale_decode_skips.fetch_add(1, Ordering::Relaxed);
             return Ok(0);
         }
         if state.last_epoch != epoch {
@@ -951,7 +1042,11 @@ impl AudioPlaybackBuffer {
             }
         }
         let state_ref = &mut *state;
-        state_ref.decoder.decode_packet_into(opus_packet, &mut state_ref.decoded_scratch)?;
+        if let Err(err) = state_ref.decoder.decode_packet_into(opus_packet, &mut state_ref.decoded_scratch) {
+            self.inner.counters.decode_failures.fetch_add(1, Ordering::Relaxed);
+            return Err(err);
+        }
+        self.inner.counters.decode_successes.fetch_add(1, Ordering::Relaxed);
         state_ref.resampled_scratch.clear();
         state_ref.resampler.process_interleaved(&state_ref.decoded_scratch, &mut state_ref.resampled_scratch);
         map_stereo_to_device_channels(
@@ -960,7 +1055,10 @@ impl AudioPlaybackBuffer {
             &mut state_ref.device_scratch,
         );
         after_decode();
-        Ok(self.enqueue_device_samples(epoch, &state_ref.device_scratch))
+        Ok(self.enqueue_device_samples(epoch, &state_ref.device_scratch).unwrap_or_else(|| {
+            self.inner.counters.stale_after_decode.fetch_add(1, Ordering::Relaxed);
+            0
+        }))
     }
 
     /// Resamples interleaved 48 kHz stereo `f32` PCM to device format and enqueues it for playback.
@@ -993,29 +1091,32 @@ impl AudioPlaybackBuffer {
             self.inner.output_channels,
             &mut state_ref.device_scratch,
         );
-        Ok(self.enqueue_device_samples(epoch, &state_ref.device_scratch))
+        Ok(self.enqueue_device_samples(epoch, &state_ref.device_scratch).unwrap_or(0))
     }
 
-    fn enqueue_device_samples(&self, epoch: (u64, u64), device_samples: &[f32]) -> usize {
-        if device_samples.is_empty() || self.current_epoch_pair() != epoch {
-            return 0;
+    fn enqueue_device_samples(&self, epoch: (u64, u64), device_samples: &[f32]) -> Option<usize> {
+        if self.current_epoch_pair() != epoch {
+            return None;
+        }
+        if device_samples.is_empty() {
+            return Some(0);
         }
         let ch = usize::from(self.inner.output_channels);
         let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
         if self.current_epoch_pair() != epoch {
-            return 0;
+            return None;
         }
         if ring.epoch != epoch {
-            ring.samples.clear();
-            ring.epoch = epoch;
+            ring.clear_for_epoch(epoch, &self.inner.counters);
         }
         let aligned = (device_samples.len() / ch) * ch;
         let slice = &device_samples[..aligned];
         if slice.len() >= self.inner.max_samples {
-            ring.samples.clear();
             let start = slice.len() - self.inner.max_samples;
+            self.inner.counters.overflow_samples.fetch_add((ring.samples.len() + start) as u64, Ordering::Relaxed);
+            ring.samples.clear();
             ring.samples.extend(&slice[start..]);
-            return self.inner.max_samples;
+            return Some(self.inner.max_samples);
         }
         let projected = ring.samples.len().saturating_add(slice.len());
         if projected > self.inner.max_samples {
@@ -1023,9 +1124,10 @@ impl AudioPlaybackBuffer {
             let drop_count = overflow.div_ceil(ch) * ch;
             let actual_drop = drop_count.min(ring.samples.len());
             ring.samples.drain(..actual_drop);
+            self.inner.counters.overflow_samples.fetch_add(actual_drop as u64, Ordering::Relaxed);
         }
         ring.samples.extend(slice);
-        slice.len()
+        Some(slice.len())
     }
 
     /// Immediately flushes all queued playback audio and invalidates any in-flight decode from before the clear.
@@ -1034,8 +1136,7 @@ impl AudioPlaybackBuffer {
         // observing the new epoch cannot enqueue samples before `ring.samples.clear()` runs.
         let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
         let local = self.inner.clear_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        ring.epoch = (local, self.current_external_epoch());
-        ring.samples.clear();
+        ring.clear_for_epoch((local, self.current_external_epoch()), &self.inner.counters);
     }
 
     #[cfg(target_os = "linux")]
@@ -1051,15 +1152,21 @@ impl AudioPlaybackBuffer {
     /// alignment so stereo channels never swap, and clamps integer sample formats strictly below
     /// `+1.0` so `I24`/`U24` and signed integer outputs never wrap.
     pub fn drain_into_output<T: SizedSample + FromSample<f32>>(&self, output: &mut [T]) -> usize {
-        let (drained, drained_epoch) = self.drain_into_output_with_epoch(output);
+        let (drained, non_silent, drained_epoch) = self.drain_into_output_with_epoch(output);
         if drained > 0 && self.current_epoch_pair() != drained_epoch {
             output.fill(T::from_sample(0.0));
+            self.inner.counters.record_output(output.len(), 0, 0);
             return 0;
         }
+        self.inner.counters.record_output(output.len(), drained, non_silent);
         drained
     }
 
-    fn drain_into_output_with_epoch<T: SizedSample + FromSample<f32>>(&self, output: &mut [T]) -> (usize, (u64, u64)) {
+    fn drain_into_output_with_epoch<T: SizedSample + FromSample<f32>>(
+        &self,
+        output: &mut [T],
+    ) -> (usize, usize, (u64, u64)) {
+        let mut non_silent = 0;
         let ch = usize::from(self.inner.output_channels);
         let aligned_len = (output.len() / ch) * ch;
         let max_pos =
@@ -1068,8 +1175,7 @@ impl AudioPlaybackBuffer {
             let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
             let current = self.current_epoch_pair();
             if ring.epoch != current {
-                ring.samples.clear();
-                ring.epoch = current;
+                ring.clear_for_epoch(current, &self.inner.counters);
                 (0, current)
             } else if ring.server_epoch.is_some_and(|epoch| epoch != current) {
                 (0, current)
@@ -1080,6 +1186,7 @@ impl AudioPlaybackBuffer {
                     let raw = ring.samples.pop_front().unwrap_or(0.0);
                     let sample = if raw.is_finite() { raw.clamp(-1.0, max_pos) } else { 0.0 };
                     *slot = T::from_sample(sample);
+                    non_silent += usize::from(sample.abs() >= 1.0 / 32768.0 && *slot != T::EQUILIBRIUM);
                 }
                 (count, current)
             }
@@ -1088,7 +1195,7 @@ impl AudioPlaybackBuffer {
         for slot in &mut output[drained..] {
             *slot = silence;
         }
-        (drained, epoch)
+        (drained, non_silent, epoch)
     }
 
     /// Drains buffered audio into little-endian `f32` stereo bytes for native callbacks (such as
@@ -1109,10 +1216,11 @@ impl AudioPlaybackBuffer {
         let complete_bytes = (out_bytes.len() / 8) * 8;
         let sample_count = complete_bytes / 4;
         sample_scratch.resize(sample_count, 0.0f32);
-        let (drained, drained_epoch) = self.drain_into_output_with_epoch(sample_scratch);
+        let (drained, non_silent, drained_epoch) = self.drain_into_output_with_epoch(sample_scratch);
         before_handoff();
         if drained == 0 || self.current_epoch_pair() != drained_epoch {
             out_bytes.fill(0);
+            self.inner.counters.record_output(sample_count, 0, 0);
             return out_bytes.len();
         }
         for (chunk, sample) in out_bytes[..complete_bytes].as_chunks_mut::<4>().0.iter_mut().zip(sample_scratch.iter())
@@ -1122,6 +1230,9 @@ impl AudioPlaybackBuffer {
         out_bytes[complete_bytes..].fill(0);
         if self.current_epoch_pair() != drained_epoch {
             out_bytes.fill(0);
+            self.inner.counters.record_output(sample_count, 0, 0);
+        } else {
+            self.inner.counters.record_output(sample_count, drained, non_silent);
         }
         out_bytes.len()
     }
@@ -1652,6 +1763,7 @@ struct PlaybackState {
 }
 
 struct PlaybackSignal {
+    failed: AtomicBool,
     state: Mutex<PlaybackState>,
     condvar: Condvar,
     running: AtomicBool,
@@ -1674,6 +1786,7 @@ impl PlaybackSignal {
         external_clear_epoch: Option<Arc<AtomicU64>>,
     ) -> Self {
         Self {
+            failed: AtomicBool::new(false),
             state: Mutex::new(PlaybackState { stopped: false, last_error: None }),
             condvar: Condvar::new(),
             running: AtomicBool::new(true),
@@ -1779,6 +1892,7 @@ impl PlaybackSignal {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.last_error.is_none() {
             state.last_error = Some(message);
+            self.failed.store(true, Ordering::Release);
         }
         state.stopped = true;
         self.running.store(false, Ordering::Release);
@@ -2024,6 +2138,17 @@ impl AudioPlaybackSink {
 
     pub fn is_running(&self) -> bool {
         self.signal.running.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot(&self) -> AudioPlaybackSinkSnapshot {
+        let state = if self.is_running() {
+            AudioPlaybackSinkState::Running
+        } else if self.signal.failed.load(Ordering::Acquire) {
+            AudioPlaybackSinkState::Failed
+        } else {
+            AudioPlaybackSinkState::Stopped
+        };
+        AudioPlaybackSinkSnapshot { state, playback: self.buffer.snapshot() }
     }
 
     /// Returns the terminal runtime device error that stopped playback, if any.
@@ -5622,6 +5747,76 @@ mod tests {
     }
 
     #[test]
+    fn playback_snapshot_counts_tone_only_when_delivered() {
+        let mut encoder = OpusAudioEncoder::new().unwrap();
+        let tone = stereo_sine_frames(OPUS_SAMPLE_RATE, 440.0, OPUS_FRAME_SAMPLES_PER_CHANNEL);
+        let packet = encoder.encode_frame(&tone).unwrap();
+        let buffer = AudioPlaybackBuffer::new(OPUS_SAMPLE_RATE, 2, Duration::from_secs(1)).unwrap();
+        let written = buffer.push_opus(&packet.opus).unwrap();
+        assert_eq!(buffer.snapshot(), AudioPlaybackSnapshot { decode_successes: 1, ..Default::default() });
+
+        let mut out = vec![0.0f32; written + 8];
+        assert_eq!(buffer.clone().drain_into_output(&mut out), written);
+        let stats = buffer.snapshot();
+        assert_eq!(stats.output_callbacks, 1);
+        assert_eq!(stats.padding_samples, 8);
+        assert_eq!(stats.silent_samples + stats.non_silent_samples, out.len() as u64);
+        assert!(stats.non_silent_samples > written as u64 / 2);
+        assert_eq!(stats.non_silent_samples, out.iter().filter(|s| s.abs() >= 1.0 / 32768.0).count() as u64);
+    }
+
+    #[test]
+    fn playback_snapshot_distinguishes_opus_silence_from_an_empty_buffer() {
+        let mut encoder = OpusAudioEncoder::new().unwrap();
+        let silence = encoder.encode_frame(&[0.0; OPUS_FRAME_INTERLEAVED_SAMPLES]).unwrap();
+        let buffer = AudioPlaybackBuffer::new(OPUS_SAMPLE_RATE, 2, Duration::from_secs(1)).unwrap();
+        let written = buffer.push_opus(&silence.opus).unwrap();
+        assert_eq!(written, OPUS_FRAME_INTERLEAVED_SAMPLES);
+        let mut output = vec![1.0f32; written];
+        assert_eq!(buffer.drain_into_output(&mut output), written);
+        assert_eq!(
+            buffer.snapshot(),
+            AudioPlaybackSnapshot {
+                decode_successes: 1,
+                output_callbacks: 1,
+                silent_samples: written as u64,
+                ..Default::default()
+            }
+        );
+        assert_eq!(buffer.drain_into_output(&mut output), 0);
+        assert_eq!(buffer.snapshot().padding_samples, written as u64);
+        assert_eq!(buffer.snapshot().silent_samples, 2 * written as u64);
+    }
+
+    #[test]
+    fn playback_snapshot_separates_invalid_opus_from_stale_packets() {
+        let buffer = AudioPlaybackBuffer::new(OPUS_SAMPLE_RATE, 2, Duration::from_secs(1)).unwrap();
+        for invalid in [&[][..], &[0x03, 0x00], &[0; OPUS_MAX_PACKET_BYTES + 1]] {
+            assert!(buffer.push_opus(invalid).is_err());
+        }
+        buffer.clear();
+        assert_eq!(buffer.push_opus_with_epoch(&[], 0).unwrap(), 0);
+        assert_eq!(
+            buffer.snapshot(),
+            AudioPlaybackSnapshot { decode_failures: 3, stale_decode_skips: 1, buffer_clears: 1, ..Default::default() }
+        );
+    }
+
+    #[test]
+    fn playback_snapshot_counts_replaced_and_truncated_samples() {
+        let buffer = AudioPlaybackBuffer::new(OPUS_SAMPLE_RATE, 2, Duration::from_millis(1)).unwrap();
+        let full = buffer.max_samples();
+        buffer.push_pcm_48k_stereo(&[0.25; 6]).unwrap();
+        buffer.push_pcm_48k_stereo(&vec![0.5; full + 4]).unwrap();
+        assert_eq!(buffer.snapshot().overflow_samples, 10);
+        buffer.push_pcm_48k_stereo(&[0.25; 2]).unwrap();
+        assert_eq!(buffer.snapshot(), AudioPlaybackSnapshot { overflow_samples: 12, ..Default::default() });
+        buffer.clear();
+        assert_eq!(buffer.snapshot().overflow_samples, 12);
+        assert_eq!(buffer.snapshot().buffer_clears, 1);
+    }
+
+    #[test]
     fn playback_buffer_flushes_immediately_on_clear_and_pads_silence() {
         let mut encoder = OpusAudioEncoder::new().unwrap();
         let pcm = stereo_sine_frames(OPUS_SAMPLE_RATE, 440.0, OPUS_FRAME_SAMPLES_PER_CHANNEL * 4);
@@ -5855,13 +6050,23 @@ mod tests {
 
         assert!(sink.push_opus(&frame.opus).unwrap() > 0);
         assert!(sink.buffered_samples() > 0);
+        assert_eq!(
+            sink.snapshot(),
+            AudioPlaybackSinkSnapshot {
+                state: AudioPlaybackSinkState::Running,
+                playback: AudioPlaybackSnapshot { decode_successes: 1, ..Default::default() }
+            }
+        );
         sink.clear();
+        assert_eq!(sink.snapshot().playback.buffer_clears, 1);
         assert_eq!(sink.buffered_samples(), 0);
 
         sink.stop();
         assert!(dropped.load(Ordering::Acquire), "stop() must drop the underlying playback stream before returning");
         assert!(!sink.is_running());
         assert!(sink.push_opus(&frame.opus).is_err(), "push_opus after stop() must return an error");
+        assert_eq!(sink.snapshot().state, AudioPlaybackSinkState::Stopped);
+        assert_eq!(sink.snapshot().playback.decode_failures, 0);
 
         // Drop without explicit stop() must also drop the underlying stream synchronously.
         let dropped2 = Arc::new(AtomicBool::new(false));
@@ -5903,7 +6108,10 @@ mod tests {
         assert_eq!(sink3.last_error().as_deref(), Some("speaker disconnected"));
         let push_err = sink3.push_opus(&frame.opus).unwrap_err();
         assert!(push_err.to_string().contains("speaker disconnected"), "{push_err}");
+        assert_eq!(sink3.snapshot().state, AudioPlaybackSinkState::Failed);
         sink3.stop();
+        assert_eq!(sink3.snapshot().state, AudioPlaybackSinkState::Failed);
+        assert_eq!(sink3.snapshot().playback.decode_successes, 1);
     }
 
     #[test]
@@ -5921,6 +6129,13 @@ mod tests {
         .err()
         .expect("expected unavailable error");
         assert!(matches!(play_err, PlatformError::AudioUnavailable(_)), "{play_err:?}");
+        assert_eq!(
+            AudioPlaybackSinkSnapshot::from_start_error(&play_err),
+            AudioPlaybackSinkSnapshot {
+                state: AudioPlaybackSinkState::Unavailable,
+                playback: AudioPlaybackSnapshot::default()
+            }
+        );
 
         assert!(is_backend_unavailable_message("ALSA function 'snd_pcm_open' failed with error 'ENOENT'"));
         assert!(is_backend_unavailable_message("Connection refused"));
@@ -6469,6 +6684,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(written, 0, "mid-decode external clear must discard pre-clear samples before enqueue");
+        assert_eq!(
+            buffer.snapshot(),
+            AudioPlaybackSnapshot { decode_successes: 1, stale_after_decode: 1, ..Default::default() }
+        );
         assert_eq!(buffer.buffered_samples(), 0);
         let mut out = vec![1.0f32; 256];
         assert_eq!(buffer.drain_into_output(&mut out), 0);
@@ -6485,6 +6704,8 @@ mod tests {
         let mut out2 = vec![1.0f32; 256];
         assert_eq!(buffer.drain_into_output(&mut out2), 0);
         assert!(out2.iter().all(|&s| s == 0.0), "drain must silence immediately on external epoch advance");
+        assert_eq!(buffer.snapshot().buffer_clears, 2);
+        assert_eq!(buffer.snapshot().non_silent_samples, 0);
     }
 
     #[test]
@@ -6559,6 +6780,9 @@ mod tests {
             ext_hook.fetch_add(1, Ordering::AcqRel);
         });
         assert_eq!(written, backend_buf.len());
+        assert_eq!(buffer.snapshot().non_silent_samples, 0);
+        assert_eq!(buffer.snapshot().silent_samples, (written / 4) as u64);
+        assert_eq!(buffer.snapshot().output_callbacks, 1);
         // Confirm scratch actually drained non-silent audio before the clear arrived, while the
         // backend buffer was zeroed at handoff.
         assert!(scratch.iter().any(|&s| s.abs() > 0.05));
@@ -6566,6 +6790,12 @@ mod tests {
             backend_buf.iter().all(|&b| b == 0),
             "audio_clear between scratch drain and backend handoff must zero the output buffer"
         );
+        buffer.push_pcm_48k_stereo(&[0.5, -0.5]).unwrap();
+        let mut bytes = [0u8; 16];
+        buffer.drain_into_f32le_bytes(&mut scratch, &mut bytes);
+        assert_eq!(buffer.snapshot().output_callbacks, 2);
+        assert_eq!(buffer.snapshot().non_silent_samples, 2);
+        assert_eq!(buffer.snapshot().padding_samples, (written / 4 + 2) as u64);
     }
 
     #[test]
