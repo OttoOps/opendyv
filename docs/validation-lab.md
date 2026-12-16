@@ -347,7 +347,10 @@ every branch's application has drawn its window, so it includes the ghost
 and application start, and the edit phase covers only the typing until
 every branch completes. Manual setup covers only the copies, so its edit
 phase includes three whole sessions, each with its own ghost start and
-stop.
+stop. The fork review phase is the round trip of one `approve` command,
+because opendyv computes each branch's diffs during the edit phase and
+sends them with its `completed` event. The manual review phase runs
+`diff -ru` on each copy.
 
 | Run | Wall time | Peak RSS | Setup | Edit | Review | Correction |
 | --- | --- | --- | --- | --- | --- | --- |
