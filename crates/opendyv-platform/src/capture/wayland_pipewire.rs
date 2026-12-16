@@ -493,7 +493,7 @@ pub(super) fn reconcile_portal_stream_display(
         )));
     }
 
-    let requested = resolve_capture_target(discovery, target, true)?;
+    let requested = resolve_capture_target(discovery, target)?;
     if let CaptureTarget::Display(expected) = target {
         verify_wayland_display_unchanged(expected, &requested)?;
     }
@@ -608,11 +608,7 @@ pub(super) fn reconcile_portal_stream_display(
 /// geometry, and scale factor so output moves, swaps, or HiDPI changes cannot silently diverge from
 /// input coordinates.
 pub(super) fn verify_wayland_display_unchanged(before: &DisplayInfo, after: &DisplayInfo) -> Result<(), PlatformError> {
-    if after.id != before.id
-        || after.name != before.name
-        || (after.x, after.y, after.width, after.height) != (before.x, before.y, before.width, before.height)
-        || (after.scale_factor - before.scale_factor).abs() > 1e-4
-    {
+    if !crate::same_session_display(before, after) {
         return Err(PlatformError::Capture(format!(
             "Wayland display layout changed while capturing: expected {:?} (id={}, {},{} {}x{} scale={}), \
              observed {:?} (id={}, {},{} {}x{} scale={}); reopen capture against the current layout",
@@ -2340,7 +2336,7 @@ pub(super) fn open_wayland_backend(
         )));
     }
     // Validate the requested target before prompting the user with a portal consent dialog.
-    let requested_before = resolve_capture_target(&discovery_before, target, true)?;
+    let requested_before = resolve_capture_target(&discovery_before, target)?;
 
     let opened_portal = open_portal_screencast(cancel).map_err(annotate_wayland_capture_error)?;
 

@@ -49,6 +49,17 @@ pub struct DisplayInfo {
     pub is_primary: bool,
 }
 
+/// A session stays bound to the same output and coordinate mapping, regardless of enumeration order.
+pub fn same_session_display(bound: &DisplayInfo, live: &DisplayInfo) -> bool {
+    bound.id == live.id
+        && bound.name == live.name
+        && bound.x == live.x
+        && bound.y == live.y
+        && bound.width == live.width
+        && bound.height == live.height
+        && bound.scale_factor == live.scale_factor
+}
+
 /// Result of display discovery, including coordinate space, exact physical pixel modes when
 /// reported by the compositor, and whether layout geometry is authoritative for live input.
 #[derive(Debug, Clone, PartialEq)]
@@ -124,6 +135,31 @@ impl DisplayDiscovery {
             }
         }
         self.primary_for_input()
+    }
+
+    pub(crate) fn bound_output(&self, bound: &DisplayInfo) -> Option<&DisplayInfo> {
+        if bound.name.trim().is_empty() {
+            return None;
+        }
+        let index = unique_match(&self.displays, |d| d.id == bound.id && d.name == bound.name)?;
+        Some(&self.displays[index])
+    }
+
+    pub(crate) fn check_input_display(
+        &self,
+        bound: &DisplayInfo,
+        backend: crate::InputBackendKind,
+        space: DisplayCoordinateSpace,
+    ) -> Result<(), PlatformError> {
+        let primary = self.primary_for_input_backend(backend)?;
+        if self.coordinate_space != space
+            || !self.bound_output(bound).is_some_and(|live| same_session_display(bound, live))
+            || (matches!(backend, crate::InputBackendKind::LinuxWaylandPortal | crate::InputBackendKind::LinuxYdotool)
+                && !same_session_display(bound, &primary))
+        {
+            return Err(PlatformError::Input("display layout changed, restart the session".into()));
+        }
+        Ok(())
     }
 
     pub(crate) fn has_portal_layout(&self) -> bool {
@@ -338,7 +374,6 @@ impl From<&DisplayInfo> for PrimaryHint {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn unique_match(displays: &[DisplayInfo], predicate: impl Fn(&DisplayInfo) -> bool) -> Option<usize> {
     let mut matches = displays.iter().enumerate().filter(|(_, d)| predicate(d));
     let first = matches.next().map(|(idx, _)| idx);
@@ -582,20 +617,41 @@ pub fn primary_display() -> Result<DisplayInfo, PlatformError> {
 #[cfg(not(target_os = "linux"))]
 fn list_xcap_displays() -> Result<Vec<DisplayInfo>, PlatformError> {
     let monitors = Monitor::all().map_err(|e| PlatformError::Capture(e.to_string()))?;
-    let mut out = Vec::with_capacity(monitors.len());
-    for (idx, m) in monitors.into_iter().enumerate() {
-        let id = m.id().unwrap_or(idx as u32);
-        let name = m.name().unwrap_or_else(|_| format!("Display {idx}"));
-        let x = m.x().unwrap_or(0);
-        let y = m.y().unwrap_or(0);
-        let width = m.width().unwrap_or(0);
-        let height = m.height().unwrap_or(0);
-        let scale_factor = sanitize_scale_factor(m.scale_factor().unwrap_or(1.0));
-        let is_primary = m.is_primary().unwrap_or(false);
-        out.push(DisplayInfo { id, name, x, y, width, height, scale_factor, is_primary });
+    xcap_displays(&monitors)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn xcap_displays(monitors: &[Monitor]) -> Result<Vec<DisplayInfo>, PlatformError> {
+    let mut displays = monitors.iter().map(xcap_display).collect::<Result<Vec<_>, _>>()?;
+    ensure_primary_display(&mut displays, true);
+    Ok(displays)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn xcap_display(monitor: &Monitor) -> Result<DisplayInfo, PlatformError> {
+    let capture_error = |err: xcap::XCapError| PlatformError::Capture(err.to_string());
+    let id = monitor.id().map_err(capture_error)?;
+    // xcap's macOS name lookup requires main-thread AppKit. CoreGraphics IDs work on both workers.
+    #[cfg(target_os = "macos")]
+    let name = format!("Display {id}");
+    #[cfg(not(target_os = "macos"))]
+    let name = monitor.name().map_err(capture_error)?;
+    let width = monitor.width().map_err(capture_error)?;
+    let height = monitor.height().map_err(capture_error)?;
+    let scale_factor = monitor.scale_factor().map_err(capture_error)?;
+    if width == 0 || height == 0 || !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return Err(PlatformError::Capture("monitor reported invalid dimensions or scale".into()));
     }
-    ensure_primary_display(&mut out, true);
-    Ok(out)
+    Ok(DisplayInfo {
+        id,
+        name,
+        x: monitor.x().map_err(capture_error)?,
+        y: monitor.y().map_err(capture_error)?,
+        width,
+        height,
+        scale_factor,
+        is_primary: monitor.is_primary().map_err(capture_error)?,
+    })
 }
 
 #[cfg(target_os = "linux")]

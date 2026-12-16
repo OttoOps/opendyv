@@ -22,9 +22,7 @@ use tracing::warn;
 
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayInfo};
-use crate::input::{
-    HeldInput, InputDriver, MAX_HELD_RELEASE_ATTEMPTS, ReleaseOutcome, ReleasePassKind, check_cancelled,
-};
+use crate::input::{HeldInput, InputDriver, InputGuard, MAX_HELD_RELEASE_ATTEMPTS, ReleaseOutcome, ReleasePassKind};
 use crate::linux_evdev::{
     KEY_BACKSLASH, KEY_CAPSLOCK, KEY_ENTER, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_TAB,
     evdev_for_char, evdev_for_key,
@@ -919,7 +917,7 @@ impl YdotoolRunner for ProcessYdotoolRunner {
         timeout: Duration,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), RunFailure> {
-        check_cancelled(is_cancelled).map_err(RunFailure::NotStarted)?;
+        is_cancelled.check_cancelled().map_err(RunFailure::NotStarted)?;
         if timeout.is_zero() {
             return Err(RunFailure::NotStarted(PlatformError::Input(format!(
                 "ydotool timed out after 0ms (check ydotoold on {})",
@@ -935,7 +933,7 @@ impl YdotoolRunner for ProcessYdotoolRunner {
             return self.wait(child, pidfd, deadline, timeout, is_cancelled).map_err(RunFailure::Dispatched);
         }
 
-        check_cancelled(is_cancelled).map_err(RunFailure::NotStarted)?;
+        is_cancelled.check_cancelled().map_err(RunFailure::NotStarted)?;
         let child = build_ydotool_command(&self.bin_path, &self.socket_path, args)
             .spawn()
             .map_err(|e| RunFailure::NotStarted(PlatformError::Input(format!("failed to invoke ydotool: {e}"))))?;
@@ -985,7 +983,7 @@ impl ProcessYdotoolRunner {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    let cancelled = check_cancelled(is_cancelled);
+                    let cancelled = is_cancelled.check_cancelled();
                     if cancelled.is_err() || remaining.is_zero() {
                         drop(stdout);
                         drop(stderr);
@@ -1072,7 +1070,7 @@ impl ProcessYdotoolRunner {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    let cancelled = check_cancelled(is_cancelled);
+                    let cancelled = is_cancelled.check_cancelled();
                     if cancelled.is_err() || remaining.is_zero() {
                         let _ = child.kill();
                         let _ = child.wait();
@@ -1205,24 +1203,24 @@ impl<R: YdotoolRunner> YdotoolDriver<R> {
         self.acquired_order.iter().find_map(|&(existing, seq)| (existing == item).then_some(seq))
     }
 
-    fn run_command(&mut self, args: &[String], is_cancelled: &dyn Fn() -> bool) -> Result<(), RunFailure> {
-        check_cancelled(is_cancelled).map_err(RunFailure::NotStarted)?;
+    fn run_command(&mut self, args: &[String], guard: &dyn InputGuard) -> Result<(), RunFailure> {
+        guard.before_dispatch().map_err(RunFailure::NotStarted)?;
         if self.has_exhausted_pending_cleanup() || self.pending_cleanup.iter().any(|entry| entry.interrupted) {
             return Err(RunFailure::NotStarted(PlatformError::Input(
                 "cannot send ydotool input while a previous release remains unconfirmed".into(),
             )));
         }
         let timeout = ydotool_timeout_for_args(self.timeouts.command_timeout, args);
-        self.runner.run_cancellable(args, timeout, is_cancelled)
+        self.runner.run_cancellable(args, timeout, &|| guard.is_cancelled())
     }
 
     fn run_key_command(
         &mut self,
         args: &[String],
         pressed: &[u32],
-        is_cancelled: &dyn Fn() -> bool,
+        guard: &dyn InputGuard,
     ) -> Result<(), PlatformError> {
-        match self.run_command(args, is_cancelled) {
+        match self.run_command(args, guard) {
             Ok(()) => Ok(()),
             Err(RunFailure::NotStarted(err)) => Err(err),
             Err(RunFailure::Dispatched(err)) => {
@@ -1235,7 +1233,7 @@ impl<R: YdotoolRunner> YdotoolDriver<R> {
                     .map(|code| (code, false))
                     .collect();
                 if !releases.is_empty() {
-                    let interrupted = is_cancelled();
+                    let interrupted = guard.is_cancelled();
                     let released = self.run_immediate_cleanup(&argv_key_events(&releases)).is_ok();
                     for &(code, _) in releases.iter().rev() {
                         self.record_compensation(PendingYdotoolRelease::Key(code), released, interrupted);
@@ -1323,13 +1321,13 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
         x: i32,
         y: i32,
         coordinate: Coordinate,
-        is_cancelled: &dyn Fn() -> bool,
+        guard: &dyn InputGuard,
     ) -> Result<(), PlatformError> {
         let args = match coordinate {
             Coordinate::Abs => argv_move_abs(x, y),
             Coordinate::Rel => argv_move_rel(x, y),
         };
-        self.run_command(&args, is_cancelled).map_err(RunFailure::into_error)
+        self.run_command(&args, guard).map_err(RunFailure::into_error)
     }
 
     fn location(&self) -> Result<(i32, i32), PlatformError> {
@@ -1344,19 +1342,19 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
         &mut self,
         button: Button,
         direction: Direction,
-        is_cancelled: &dyn Fn() -> bool,
+        guard: &dyn InputGuard,
     ) -> Result<(), PlatformError> {
         let args = argv_button(button, direction)?;
         let target = PendingYdotoolRelease::Button(button);
         if direction == Direction::Release {
             self.run_immediate_cleanup(&args)?;
         } else {
-            match self.run_command(&args, is_cancelled) {
+            match self.run_command(&args, guard) {
                 Ok(()) => {}
                 Err(RunFailure::NotStarted(err)) => return Err(err),
                 Err(RunFailure::Dispatched(err)) => {
                     if self.acquire_seq_for(target).is_none() {
-                        let interrupted = is_cancelled();
+                        let interrupted = guard.is_cancelled();
                         let released = self.run_immediate_cleanup(&argv_button(button, Direction::Release)?).is_ok();
                         self.record_compensation(target, released, interrupted);
                     }
@@ -1378,12 +1376,7 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
         self.scroll_cancellable(length, axis, &|| false)
     }
 
-    fn scroll_cancellable(
-        &mut self,
-        length: i32,
-        axis: Axis,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), PlatformError> {
+    fn scroll_cancellable(&mut self, length: i32, axis: Axis, guard: &dyn InputGuard) -> Result<(), PlatformError> {
         let tick = length.signum();
         // Linux REL_WHEEL is positive for scroll-up, opposite to Skydive. REL_HWHEEL matches.
         let args = match axis {
@@ -1391,7 +1384,7 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
             Axis::Horizontal => argv_scroll(tick, 0),
         };
         for _ in 0..length.unsigned_abs() {
-            self.run_command(&args, is_cancelled).map_err(RunFailure::into_error)?;
+            self.run_command(&args, guard).map_err(RunFailure::into_error)?;
         }
         Ok(())
     }
@@ -1410,14 +1403,14 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
         self.text_cancellable(text, &|| false)
     }
 
-    fn text_cancellable(&mut self, text: &str, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
-        check_cancelled(is_cancelled)?;
+    fn text_cancellable(&mut self, text: &str, guard: &dyn InputGuard) -> Result<(), PlatformError> {
+        guard.check_cancelled()?;
         if text.is_empty() {
             return Ok(());
         }
         self.validate_text(text)?;
         for step in plan_ydotool_text(text)? {
-            self.run_key_command(&step.args, &step.pressed, is_cancelled)?;
+            self.run_key_command(&step.args, &step.pressed, guard)?;
         }
         Ok(())
     }
@@ -1426,12 +1419,7 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
         self.key_cancellable(key, direction, &|| false)
     }
 
-    fn key_cancellable(
-        &mut self,
-        key: Key,
-        direction: Direction,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), PlatformError> {
+    fn key_cancellable(&mut self, key: Key, direction: Direction, guard: &dyn InputGuard) -> Result<(), PlatformError> {
         let mapped = evdev_for_key(key)?;
         let target = PendingYdotoolRelease::Key(mapped.code);
         match direction {
@@ -1441,7 +1429,7 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
                         "cannot hold shifted key {key:?} directly on ydotool; hold 'shift' separately"
                     )));
                 }
-                self.run_key_command(&argv_key_events(&[(mapped.code, true)]), &[mapped.code], is_cancelled)?;
+                self.run_key_command(&argv_key_events(&[(mapped.code, true)]), &[mapped.code], guard)?;
                 let seq = self.alloc_acquire_seq();
                 self.record_acquired_order(target, seq);
             }
@@ -1457,7 +1445,7 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
                     .map(|&code| (code, true))
                     .chain(pressed.iter().rev().map(|&code| (code, false)))
                     .collect();
-                self.run_key_command(&argv_key_events(&events), pressed, is_cancelled)?;
+                self.run_key_command(&argv_key_events(&events), pressed, guard)?;
                 self.clear_acquired_order(target);
             }
         }
@@ -1840,7 +1828,7 @@ mod tests {
             timeout: Duration,
             is_cancelled: &dyn Fn() -> bool,
         ) -> Result<(), RunFailure> {
-            check_cancelled(is_cancelled).map_err(RunFailure::NotStarted)?;
+            is_cancelled.check_cancelled().map_err(RunFailure::NotStarted)?;
             self.run_mock(args, timeout, is_cancelled).map_err(RunFailure::Dispatched)
         }
     }
@@ -1869,7 +1857,7 @@ mod tests {
             {
                 sender.send_replace(true);
             }
-            if let Err(err) = check_cancelled(is_cancelled) {
+            if let Err(err) = is_cancelled.check_cancelled() {
                 st.attempts.push(RecordedAttempt { args: args.to_vec(), timeout, succeeded: false });
                 return Err(err);
             }

@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, Notify, OnceCell};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::capture::{X11DispatchError, X11InputSnapshot, X11VerifiedPointerAction};
-use crate::input::{CommandCancellation, wait_for_command_cancellation};
+use crate::input::{CommandCancellation, DiscoverDisplays, wait_for_command_cancellation};
 use crate::{DisplayInfo, DisplayServer, PlatformError};
 
 mod script;
@@ -114,6 +114,7 @@ impl Drop for CancelOnDrop {
 }
 
 pub(crate) struct Perfuncted {
+    discover: DiscoverDisplays,
     executable: PathBuf,
     executable_id: FileIdentity,
     target: Target,
@@ -136,7 +137,7 @@ enum Target {
 }
 
 impl Perfuncted {
-    pub(crate) fn new(server: DisplayServer) -> Result<Self, PlatformError> {
+    pub(crate) fn new(server: DisplayServer, discover: DiscoverDisplays) -> Result<Self, PlatformError> {
         let target = match server {
             DisplayServer::X11 => {
                 Target::X11(nonempty_env("DISPLAY").ok_or_else(|| input_error("Perfuncted X11 requires DISPLAY"))?)
@@ -176,6 +177,7 @@ impl Perfuncted {
         let executable_id =
             FileIdentity::read(&executable).ok_or_else(|| input_error("Perfuncted executable is unavailable"))?;
         Ok(Self {
+            discover,
             executable,
             executable_id,
             target,
@@ -533,7 +535,8 @@ impl Perfuncted {
             if !wayland {
                 return Err(input_error("Perfuncted cannot guarantee release of X11 holds after disconnect"));
             }
-            return Self::hold(cmd, held.as_mut().expect("native Wayland script initialized"), script_cancel).await;
+            return Self::hold(display, cmd, held.as_mut().expect("native Wayland script initialized"), script_cancel)
+                .await;
         }
         if let Some(script) = held {
             script.command(Record::Info, script_cancel).await?;
@@ -554,6 +557,7 @@ impl Perfuncted {
             }
             let mut call = Invocation::new(&["move", "--verify=false"]);
             call.coordinates("--dx", "--dy", dx, dy);
+            self.check_display(display, script_cancel).await?;
             self.run(call, false, cancellation, start_epoch).await?;
         } else {
             let invocations = plan(display, cmd, modern)?;
@@ -564,6 +568,7 @@ impl Perfuncted {
                 if wayland && index > 0 {
                     self.scoped_display(display, "wayland", cancellation, start_epoch).await?;
                 }
+                self.check_display(display, script_cancel).await?;
                 match (held.as_mut().filter(|script| !script.held.is_empty()), invocation.args[0].as_str()) {
                     (Some(script), "key") => {
                         let keys = &invocation.args[2];
@@ -585,7 +590,29 @@ impl Perfuncted {
         Ok(())
     }
 
+    async fn check_display(
+        &self,
+        display: &DisplayInfo,
+        cancellation: script::Cancellation<'_>,
+    ) -> Result<(), PlatformError> {
+        let discover = Arc::clone(&self.discover);
+        let space = match self.target {
+            Target::X11(_) => crate::DisplayCoordinateSpace::Physical,
+            Target::Wayland(..) => crate::DisplayCoordinateSpace::Logical,
+        };
+        tokio::select! {
+            biased;
+            _ = wait_for_command_cancellation(cancellation.signal) => Err(input_error("pf command cancelled")),
+            _ = self.wait_for_cancel_epoch(cancellation.start_epoch) => Err(input_error("pf command cancelled")),
+            result = tokio::task::spawn_blocking(move || discover()) => {
+                result.map_err(|_| input_error("pf display discovery did not complete"))??
+                    .check_input_display(display, crate::InputBackendKind::LinuxPerfuncted, space)
+            }
+        }
+    }
+
     async fn hold(
+        display: &DisplayInfo,
         cmd: &CommandBody,
         script: &mut Script,
         cancellation: script::Cancellation<'_>,
@@ -599,6 +626,7 @@ impl Perfuncted {
         if script.held.contains(&key) {
             return Err(input_error("key is already held by the Perfuncted session"));
         }
+        cancellation.session.check_display(display, cancellation).await?;
         script.command(Record::Down(key), cancellation).await
     }
 
@@ -786,6 +814,7 @@ fn scoped_output(reply: &[u8], selected: &DisplayInfo, backend: &str) -> Result<
     if !output.available
         || output.backend != backend
         || output.name.is_empty()
+        || (backend == "wayland" && output.name != selected.name)
         || output.scale != 1
         || (output.scale_numerator, output.scale_denominator) != (1, 1)
         || output.swaps_axes
@@ -814,19 +843,16 @@ fn live_x11_output(
     single_output: bool,
 ) -> Result<(), PlatformError> {
     let layout = &snapshot.layout;
-    if !layout.geometry_authoritative {
+    if !layout.geometry_authoritative || layout.coordinate_space != crate::DisplayCoordinateSpace::Physical {
         return Err(input_error("the current X11 output layout is not authoritative for pointer input"));
     }
     if single_output && (layout.displays.len() != 1 || snapshot.active_outputs != [selected.id]) {
         return Err(input_error("unscoped pointer input requires exactly one output"));
     }
-    let mut matches = layout.displays.iter().filter(|live| live.id == selected.id && live.name == selected.name);
-    let (Some(live), None) = (matches.next(), matches.next()) else {
+    let Some(live) = layout.bound_output(selected) else {
         return Err(input_error("the selected X11 output is no longer present"));
     };
-    if (live.x, live.y, live.width, live.height) != (selected.x, selected.y, selected.width, selected.height)
-        || live.scale_factor != selected.scale_factor
-    {
+    if !crate::same_session_display(selected, live) {
         return Err(input_error("the selected X11 output moved or changed since the session started"));
     }
     if single_output && ((live.x, live.y) != (0, 0) || live.scale_factor != 1.0) {
@@ -1458,7 +1484,9 @@ mod tests {
             let live_cursor = Arc::clone(&cursor);
             let pointer_actions = Arc::new(std::sync::Mutex::new(Vec::new()));
             let recorded_actions = Arc::clone(&pointer_actions);
+            let discovery = Arc::clone(&layout);
             let backend = Perfuncted {
+                discover: Arc::new(move || Ok(discovery.lock().unwrap().layout.clone())),
                 executable_id: FileIdentity::read(&executable).unwrap(),
                 executable,
                 target: Target::X11(":fake".into()),
@@ -1973,6 +2001,11 @@ mod tests {
             let path = pf.dir.join("wayland");
             let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
             pf.backend.target = Target::Wayland(path.clone(), socket_identity(&path).unwrap());
+            pf.layout.lock().unwrap().layout = DisplayDiscovery::with_authority(
+                vec![monitor(1, "test", 0, 800, 600)],
+                crate::DisplayCoordinateSpace::Logical,
+                true,
+            );
             std::fs::write(&pf.backend.executable, r#"#!/bin/sh
 set -eu
 cd "$(dirname "$0")"
@@ -2043,6 +2076,28 @@ esac
         let calls = plan(&selected, &text, true).unwrap();
         assert_eq!(calls[1].stdin.as_deref(), Some("1234567👩🏽‍💻"));
         pf.backend.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wayland_replacement_between_clicks_stops_repeats_and_releases_shift() {
+        let (mut pf, _socket) = FakePf::wayland("replaced");
+        let selected = monitor(1, "test", 0, 800, 600);
+        pf.run(&selected, r#"{"type":"hold","key":"shift"}"#).await.unwrap();
+        let input = pf.dir.join("input");
+        let layout = pf.layout.lock().unwrap().layout.clone();
+        pf.backend.discover = Arc::new(move || {
+            let mut current = layout.clone();
+            if std::fs::read_to_string(&input).unwrap().contains("click") {
+                current.displays[0].id += 1;
+            }
+            Ok(current)
+        });
+        let err = pf.run(&selected, r#"{"type":"click","action":"triple"}"#).await.unwrap_err();
+        assert!(err.to_string().contains("layout changed"));
+        assert_eq!(
+            pf.pf_input(),
+            [r#"key "{shift down}""#, "click --button 1 --repeat 1", r#"key "{shift up}""#, "closed",]
+        );
     }
 
     #[tokio::test]

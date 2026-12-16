@@ -18,9 +18,9 @@ use opendyv_auth::{
     sanitize_diagnostic_text, validate_discovered_signaling_url,
 };
 use opendyv_platform::{
-    AudioCaptureStream, AudioPlaybackSink, DesktopCommandExecutor, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame,
-    ExecutorConfig, H264ScreenCapturer, InputBackendKind, OverlayState, PlatformError, detect_display_server,
-    detect_input_backend, list_displays_detailed, primary_display,
+    AudioCaptureStream, AudioPlaybackSink, DesktopCommandExecutor, DisplayDiscovery, DisplayInfo, EncodedAudioFrame,
+    EncodedVideoFrame, ExecutorConfig, H264ScreenCapturer, InputBackendKind, OverlayState, PlatformError,
+    detect_display_server, detect_input_backend, list_displays_detailed,
 };
 use opendyv_protocol::{
     ClientEvent, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming, CommandUpdate,
@@ -422,13 +422,7 @@ impl SessionCapture {
     }
 
     fn check_display(expected: &DisplayInfo, actual: &DisplayInfo) -> Result<(), PlatformError> {
-        if expected.id != actual.id
-            || expected.x != actual.x
-            || expected.y != actual.y
-            || expected.width != actual.width
-            || expected.height != actual.height
-            || expected.scale_factor != actual.scale_factor
-        {
+        if !opendyv_platform::same_session_display(expected, actual) {
             return Err(PlatformError::Capture("display layout changed, restart the session".into()));
         }
         Ok(())
@@ -3907,6 +3901,30 @@ where
     .await
 }
 
+fn session_display(
+    backend: Option<InputBackendKind>,
+    no_video: bool,
+    discovery: Result<DisplayDiscovery, PlatformError>,
+) -> Result<DisplayInfo> {
+    if let Some(backend) = backend {
+        return Ok(discovery?.primary_for_input_backend(backend)?);
+    }
+    let primary = discovery.and_then(|layout| layout.primary_display());
+    if no_video {
+        return Ok(primary.unwrap_or(DisplayInfo {
+            id: 0,
+            name: "Primary".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary: true,
+        }));
+    }
+    primary.context("video requires a real display, use --no-video for a headless dry run")
+}
+
 pub async fn run_session(opts: RunOptions) -> Result<()> {
     run_with_hooks(opts, resolve_credentials(), None, async {
         let _ = tokio::signal::ctrl_c().await;
@@ -3935,22 +3953,7 @@ pub async fn run_with_hooks(
     };
 
     let detected_backend = (!opts.dry_run).then(|| detect_input_backend(detect_display_server()));
-    let primary = if opts.dry_run && opts.no_video {
-        primary_display().unwrap_or(DisplayInfo {
-            id: 0,
-            name: "Primary".into(),
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            scale_factor: 1.0,
-            is_primary: true,
-        })
-    } else if let Some(backend) = detected_backend {
-        list_displays_detailed()?.primary_for_input_backend(backend)?
-    } else {
-        primary_display().context("video requires a real display, use --no-video for a headless dry run")?
-    };
+    let primary = session_display(detected_backend, opts.no_video, list_displays_detailed())?;
     let overlay = hooks.as_ref().map(|hooks| hooks.overlay.clone()).unwrap_or_default();
     let executor = DesktopCommandExecutor::new(
         ExecutorConfig { dry_run: opts.dry_run, display: primary.clone(), force_backend: detected_backend },
@@ -4794,6 +4797,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn no_video_live_input_still_requires_an_authoritative_display() {
+        let backend = Some(InputBackendKind::Enigo);
+        assert!(session_display(backend, true, Err(PlatformError::NoDisplay)).is_err());
+        let layout = DisplayDiscovery::with_authority(
+            vec![DisplayInfo {
+                id: 1,
+                name: "test".into(),
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+                scale_factor: 1.0,
+                is_primary: true,
+            }],
+            opendyv_platform::DisplayCoordinateSpace::Physical,
+            false,
+        );
+        assert!(session_display(backend, true, Ok(layout)).is_err());
+    }
+
+    #[tokio::test]
+    async fn dry_run_only_needs_a_real_display_for_video_and_never_rechecks_input() {
+        assert!(session_display(None, false, Err(PlatformError::NoDisplay)).is_err());
+        let fallback = session_display(None, true, Err(PlatformError::NoDisplay)).unwrap();
+        assert_eq!((fallback.width, fallback.height), (1920, 1080));
+        let layout = DisplayDiscovery::with_authority(
+            vec![fallback.clone()],
+            opendyv_platform::DisplayCoordinateSpace::Logical,
+            false,
+        );
+        for no_video in [false, true] {
+            let display = session_display(None, no_video, Ok(layout.clone())).unwrap();
+            let exec = DesktopCommandExecutor::new(
+                ExecutorConfig { dry_run: true, display, force_backend: None },
+                Arc::default(),
+            )
+            .unwrap();
+            let result = exec.execute("dry", &parse_dsl_line("click 100,100").unwrap()).await;
+            assert_eq!(result.output.as_deref(), Some("dry-run"));
+        }
+    }
+
+    #[test]
     fn session_capture_rejects_geometry_drift() {
         let expected = DisplayInfo {
             id: 2,
@@ -4808,6 +4854,7 @@ pub(crate) mod tests {
         SessionCapture::check_display(&expected, &expected).unwrap();
         for changed in [
             DisplayInfo { id: 3, ..expected.clone() },
+            DisplayInfo { name: "replacement".into(), ..expected.clone() },
             DisplayInfo { x: 0, ..expected.clone() },
             DisplayInfo { scale_factor: 2.0, ..expected.clone() },
         ] {

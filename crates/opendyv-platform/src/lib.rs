@@ -28,6 +28,7 @@ pub use capture::{
 };
 pub use display::{
     DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, list_displays, list_displays_detailed, primary_display,
+    same_session_display,
 };
 pub use input::{DesktopCommandExecutor, ExecutorConfig, InputBackendKind, detect_input_backend};
 pub use linux_probe::{

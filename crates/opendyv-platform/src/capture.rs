@@ -194,7 +194,7 @@ impl H264ScreenCapturer {
     }
 
     /// Opens capture bound strictly to a previously discovered `DisplayInfo`, requiring both
-    /// stable identity and exact `(x, y, width, height)` agreement so capture stays 1:1 aligned
+    /// stable identity and exact geometry and scale agreement so capture stays 1:1 aligned
     /// with an already-initialized input executor.
     pub fn open_display(display: &DisplayInfo, max_width: u32, fps: u32) -> Result<Self, PlatformError> {
         Self::open_display_cancellable(display, max_width, fps, None)
@@ -209,24 +209,10 @@ impl H264ScreenCapturer {
         cancel: Option<&AtomicBool>,
     ) -> Result<Self, PlatformError> {
         let opened = open_platform_backend_cancellable(&CaptureTarget::Display(display.clone()), cancel)?;
-        if (opened.display.x, opened.display.y, opened.display.width, opened.display.height)
-            != (display.x, display.y, display.width, display.height)
-        {
+        if !crate::same_session_display(display, &opened.display) {
             let mut backend = opened.backend;
             backend.stop();
-            return Err(PlatformError::Capture(format!(
-                "display {:?} (id={}) geometry changed before capture opened: expected ({},{} {}x{}), got ({},{} {}x{})",
-                display.name,
-                display.id,
-                display.x,
-                display.y,
-                display.width,
-                display.height,
-                opened.display.x,
-                opened.display.y,
-                opened.display.width,
-                opened.display.height,
-            )));
+            return Err(PlatformError::Capture("display layout changed before capture opened".into()));
         }
         Self::from_opened(opened, max_width, fps)
     }
@@ -504,11 +490,7 @@ fn iter_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
     nalus
 }
 
-fn resolve_capture_target(
-    discovery: &DisplayDiscovery,
-    target: &CaptureTarget,
-    require_name_match: bool,
-) -> Result<DisplayInfo, PlatformError> {
+fn resolve_capture_target(discovery: &DisplayDiscovery, target: &CaptureTarget) -> Result<DisplayInfo, PlatformError> {
     if discovery.displays.is_empty() {
         return Err(PlatformError::NoDisplay);
     }
@@ -531,45 +513,12 @@ fn resolve_capture_target(
                 ))),
             }
         }
-        CaptureTarget::Display(wanted) => {
-            if require_name_match && wanted.name.trim().is_empty() {
-                return Err(PlatformError::Capture(format!(
-                    "CaptureTarget::Display (id={}) requires a non-empty display name for verified identity",
-                    wanted.id
-                )));
-            }
-            let id_matches: Vec<&DisplayInfo> = discovery.displays.iter().filter(|d| d.id == wanted.id).collect();
-            match id_matches.as_slice() {
-                [] => Err(PlatformError::Capture(format!(
-                    "requested display {:?} (id={}) not found among {} active display(s)",
-                    wanted.name,
-                    wanted.id,
-                    discovery.displays.len()
-                ))),
-                [only] => {
-                    if require_name_match && only.name != wanted.name {
-                        return Err(PlatformError::Capture(format!(
-                            "conflicting display identity for id {}: active display is {:?}, expected {:?}",
-                            wanted.id, only.name, wanted.name
-                        )));
-                    }
-                    Ok((*only).clone())
-                }
-                _ => {
-                    if require_name_match {
-                        let exact: Vec<&DisplayInfo> =
-                            id_matches.into_iter().filter(|d| d.name == wanted.name).collect();
-                        if let [only] = exact.as_slice() {
-                            return Ok((*only).clone());
-                        }
-                    }
-                    Err(PlatformError::Capture(format!(
-                        "ambiguous display identity for {:?} (id={})",
-                        wanted.name, wanted.id
-                    )))
-                }
-            }
-        }
+        CaptureTarget::Display(wanted) => discovery.bound_output(wanted).cloned().ok_or_else(|| {
+            PlatformError::Capture(format!(
+                "display {:?} (id={}) is missing or has ambiguous identity",
+                wanted.name, wanted.id
+            ))
+        }),
     }
 }
 
@@ -882,7 +831,6 @@ fn open_platform_backend_cancellable(
 
 #[cfg(not(target_os = "linux"))]
 mod xcap_backend {
-    use std::collections::BTreeMap;
     use std::sync::atomic::AtomicBool;
 
     use xcap::Monitor;
@@ -893,40 +841,6 @@ mod xcap_backend {
 
     struct XcapMonitorBackend {
         monitor: Option<Monitor>,
-        display: DisplayInfo,
-    }
-
-    impl XcapMonitorBackend {
-        fn read_live_display(&self, monitor: &Monitor) -> Result<DisplayInfo, PlatformError> {
-            let x = monitor.x().map_err(|e| PlatformError::Capture(format!("failed to read monitor x: {e}")))?;
-            let y = monitor.y().map_err(|e| PlatformError::Capture(format!("failed to read monitor y: {e}")))?;
-            let width =
-                monitor.width().map_err(|e| PlatformError::Capture(format!("failed to read monitor width: {e}")))?;
-            let height =
-                monitor.height().map_err(|e| PlatformError::Capture(format!("failed to read monitor height: {e}")))?;
-            if width == 0 || height == 0 {
-                return Err(PlatformError::Capture(format!("monitor reported zero dimensions ({width}x{height})")));
-            }
-            let raw_scale = monitor
-                .scale_factor()
-                .map_err(|e| PlatformError::Capture(format!("failed to read monitor scale factor: {e}")))?;
-            if !raw_scale.is_finite() || raw_scale <= 0.0 {
-                return Err(PlatformError::Capture(format!("monitor reported invalid scale factor: {raw_scale}")));
-            }
-            let is_primary = monitor
-                .is_primary()
-                .map_err(|e| PlatformError::Capture(format!("failed to read monitor primary state: {e}")))?;
-            Ok(DisplayInfo {
-                id: self.display.id,
-                name: self.display.name.clone(),
-                x,
-                y,
-                width,
-                height,
-                scale_factor: raw_scale,
-                is_primary,
-            })
-        }
     }
 
     impl CaptureBackend for XcapMonitorBackend {
@@ -939,15 +853,14 @@ mod xcap_backend {
                 .monitor
                 .as_ref()
                 .ok_or_else(|| PlatformError::Capture("xcap capture backend has been stopped".into()))?;
-            let before = self.read_live_display(monitor)?;
+            let before = crate::display::xcap_display(monitor)?;
             let img = monitor.capture_image().map_err(|e| PlatformError::Capture(e.to_string()))?;
-            let after = self.read_live_display(monitor)?;
+            let after = crate::display::xcap_display(monitor)?;
             if before != after {
                 return Err(PlatformError::Capture(
                     "display geometry changed during capture; discarding uncertain frame".into(),
                 ));
             }
-            self.display = after.clone();
             let width = img.width() as usize;
             let height = img.height() as usize;
             Ok(CapturedFrame { width, height, rgba: img.into_raw(), updated_display: Some(after), generation: 0 })
@@ -964,65 +877,22 @@ mod xcap_backend {
             return Err(PlatformError::NoDisplay);
         }
 
-        let mut displays = Vec::with_capacity(monitors.len());
-        let mut pairs = Vec::with_capacity(monitors.len());
-        for (idx, m) in monitors.into_iter().enumerate() {
-            let id = m.id().unwrap_or(idx as u32);
-            // On macOS, xcap 0.4.1's `Monitor::name()` calls `NSScreen::screens` (main-thread-only
-            // AppKit) with an unchecked MainThreadMarker. Avoid calling it on capture worker threads
-            // and rely on CoreGraphics's unique CGDirectDisplayID (`id`) instead.
-            #[cfg(target_os = "macos")]
-            let name = format!("Display {id}");
-            #[cfg(not(target_os = "macos"))]
-            let name = m.name().unwrap_or_else(|_| format!("Display {idx}"));
-            let x = m.x().unwrap_or(0);
-            let y = m.y().unwrap_or(0);
-            let width = m.width().unwrap_or(0);
-            let height = m.height().unwrap_or(0);
-            let raw_scale = m.scale_factor().unwrap_or(1.0);
-            let scale_factor = if raw_scale.is_finite() && raw_scale > 0.0 { raw_scale } else { 1.0 };
-            let is_primary = m.is_primary().unwrap_or(false);
-            let info = DisplayInfo { id, name, x, y, width, height, scale_factor, is_primary };
-            displays.push(info.clone());
-            pairs.push((info, m));
-        }
-
-        let primary_idx = displays
-            .iter()
-            .position(|d| d.is_primary)
-            .or_else(|| {
-                let distinct = displays
-                    .iter()
-                    .enumerate()
-                    .all(|(i, left)| !displays[i + 1..].iter().any(|right| (left.x, left.y) == (right.x, right.y)));
-                distinct.then(|| displays.iter().position(|d| d.x == 0 && d.y == 0)).flatten()
-            })
-            .unwrap_or(0);
-        for (idx, display) in displays.iter_mut().enumerate() {
-            display.is_primary = idx == primary_idx;
-            pairs[idx].0.is_primary = idx == primary_idx;
-        }
-
+        let displays = crate::display::xcap_displays(&monitors)?;
         let coordinate_space = DisplayCoordinateSpace::current_platform();
-        let discovery = DisplayDiscovery {
-            displays,
-            coordinate_space,
-            physical_sizes: BTreeMap::new(),
-            geometry_authoritative: true,
-        };
-        let require_name_match = !cfg!(target_os = "macos");
-        let selected = resolve_capture_target(&discovery, target, require_name_match)?;
-        let selected_idx = pairs
-            .iter()
-            .position(|(info, _)| info.id == selected.id && (!require_name_match || info.name == selected.name))
+        let discovery = DisplayDiscovery::with_authority(displays, coordinate_space, true);
+        let selected = resolve_capture_target(&discovery, target)?;
+        let monitor = monitors
+            .into_iter()
+            .zip(&discovery.displays)
+            .find(|(_, info)| **info == selected)
+            .map(|(monitor, _)| monitor)
             .ok_or_else(|| PlatformError::Capture(format!("failed to bind xcap monitor {:?}", selected.name)))?;
-        let (_, monitor) = pairs.swap_remove(selected_idx);
 
         let (phys_w, phys_h) = discovery.physical_size(&selected);
         let initial_source_size = (phys_w.max(16), phys_h.max(16));
 
         Ok(OpenedBackend {
-            backend: Box::new(XcapMonitorBackend { monitor: Some(monitor), display: selected.clone() }),
+            backend: Box::new(XcapMonitorBackend { monitor: Some(monitor) }),
             display: selected,
             coordinate_space,
             initial_source_size,
@@ -1269,7 +1139,7 @@ mod linux {
         root_width: u32,
         root_height: u32,
     ) -> Result<(CaptureRect, DisplayInfo), PlatformError> {
-        if !discovery.geometry_authoritative {
+        if !discovery.geometry_authoritative || discovery.coordinate_space != crate::DisplayCoordinateSpace::Physical {
             return Err(PlatformError::Capture(
                 "X11 display layout is not authoritative (missing single-output RandR geometry, \
                  multi-output monitor group, overlapping origins, or nonzero screen); refusing \
@@ -1277,10 +1147,11 @@ mod linux {
                     .into(),
             ));
         }
-        let matched = resolve_capture_target(discovery, &CaptureTarget::Display(bound_display.clone()), true)?;
-        if (matched.x, matched.y, matched.width, matched.height)
-            != (bound_display.x, bound_display.y, bound_display.width, bound_display.height)
-        {
+        let matched = discovery
+            .bound_output(bound_display)
+            .cloned()
+            .ok_or_else(|| PlatformError::Capture("X11 display is missing or ambiguous".into()))?;
+        if !crate::same_session_display(bound_display, &matched) {
             return Err(PlatformError::Capture(format!(
                 "X11 display {:?} (id={}) geometry changed from ({},{} {}x{}) to ({},{} {}x{}); \
                  reopen capture to stay aligned with input coordinates",
@@ -2520,7 +2391,7 @@ mod linux {
         subscribe_topology_events(&conn, root, EventMask::NO_EVENT)?;
         let bound_timestamps = query_randr_timestamps(&conn, root)?;
         let discovery = list_x11_displays_on_connection(&conn, screen_num)?;
-        if !discovery.geometry_authoritative {
+        if !discovery.geometry_authoritative || discovery.coordinate_space != crate::DisplayCoordinateSpace::Physical {
             return Err(PlatformError::Capture(
                 "X11 display layout is not authoritative (missing single-output RandR geometry, \
                  multi-output monitor group, overlapping origins, or nonzero screen); refusing \
@@ -2528,7 +2399,7 @@ mod linux {
                     .into(),
             ));
         }
-        let selected = resolve_capture_target(&discovery, target, true)?;
+        let selected = resolve_capture_target(&discovery, target)?;
         let (rect, verified_display) = verify_x11_layout_unchanged(&discovery, &selected, root_w, root_h)?;
         let crtc_rect = query_output_crtc_rect(&conn, verified_display.id, bound_timestamps.config_timestamp)?;
         verify_output_crtc_bounds(&verified_display, crtc_rect)?;
@@ -2809,13 +2680,13 @@ mod tests {
     fn monitor_target_selection_enforces_stable_identity_without_silent_fallback() {
         let discovery = sample_discovery();
 
-        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Primary, true).unwrap().id, 20);
-        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Index(0), true).unwrap().id, 10);
-        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Index(1), true).unwrap().id, 20);
-        assert!(resolve_capture_target(&discovery, &CaptureTarget::Index(2), true).is_err());
+        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Primary).unwrap().id, 20);
+        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Index(0)).unwrap().id, 10);
+        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Index(1)).unwrap().id, 20);
+        assert!(resolve_capture_target(&discovery, &CaptureTarget::Index(2)).is_err());
 
-        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Id(10), true).unwrap().name, "DP-1");
-        assert!(resolve_capture_target(&discovery, &CaptureTarget::Id(999), true).is_err());
+        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Id(10)).unwrap().name, "DP-1");
+        assert!(resolve_capture_target(&discovery, &CaptureTarget::Id(999)).is_err());
 
         // Exact (id, name) match succeeds even if geometry moved since discovery.
         let moved_dp1 = DisplayInfo {
@@ -2828,7 +2699,7 @@ mod tests {
             scale_factor: 1.0,
             is_primary: false,
         };
-        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Display(moved_dp1), true).unwrap().id, 10);
+        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Display(moved_dp1)).unwrap().id, 10);
 
         // Reused id with conflicting name is rejected instead of silently binding another monitor.
         let conflicting_name = DisplayInfo {
@@ -2841,7 +2712,7 @@ mod tests {
             scale_factor: 1.0,
             is_primary: false,
         };
-        assert!(resolve_capture_target(&discovery, &CaptureTarget::Display(conflicting_name), true).is_err());
+        assert!(resolve_capture_target(&discovery, &CaptureTarget::Display(conflicting_name)).is_err());
 
         // Same rectangle with different id and name is rejected (no silent rectangle fallback).
         let stale_rect_only = DisplayInfo {
@@ -2854,7 +2725,7 @@ mod tests {
             scale_factor: 1.0,
             is_primary: false,
         };
-        assert!(resolve_capture_target(&discovery, &CaptureTarget::Display(stale_rect_only), true).is_err());
+        assert!(resolve_capture_target(&discovery, &CaptureTarget::Display(stale_rect_only)).is_err());
 
         // Blank name is rejected when strict verified identity matching is required.
         let blank_name = DisplayInfo {
@@ -2867,21 +2738,12 @@ mod tests {
             scale_factor: 1.0,
             is_primary: false,
         };
-        assert!(resolve_capture_target(&discovery, &CaptureTarget::Display(blank_name), true).is_err());
+        assert!(resolve_capture_target(&discovery, &CaptureTarget::Display(blank_name)).is_err());
 
-        // macOS mode (`require_name_match = false`) binds by unique CGDirectDisplayID even when
-        // synthetic worker names differ from main-thread AppKit friendly names.
-        let macos_friendly = DisplayInfo {
-            id: 20,
-            name: "Built-in Retina Display".into(),
-            x: 1920,
-            y: 0,
-            width: 1280,
-            height: 720,
-            scale_factor: 2.0,
-            is_primary: true,
-        };
-        assert_eq!(resolve_capture_target(&discovery, &CaptureTarget::Display(macos_friendly), false).unwrap().id, 20);
+        let mut ambiguous = discovery.clone();
+        let duplicate = discovery.displays[0].clone();
+        ambiguous.displays.push(duplicate.clone());
+        assert!(resolve_capture_target(&ambiguous, &CaptureTarget::Display(duplicate)).is_err());
 
         let empty = DisplayDiscovery {
             displays: vec![],
@@ -2890,7 +2752,7 @@ mod tests {
             geometry_authoritative: false,
             wayland_hidpi_geometry_authoritative: false,
         };
-        assert!(matches!(resolve_capture_target(&empty, &CaptureTarget::Primary, true), Err(PlatformError::NoDisplay)));
+        assert!(matches!(resolve_capture_target(&empty, &CaptureTarget::Primary), Err(PlatformError::NoDisplay)));
     }
 
     fn capturer_for_generations(generations: impl IntoIterator<Item = u64>) -> H264ScreenCapturer {
@@ -3258,6 +3120,9 @@ mod tests {
         let (rect, verified) = verify_x11_layout_unchanged(&stable_discovery, &original_dp1, 1280, 720).unwrap();
         assert_eq!(rect, CaptureRect { x: 0, y: 0, width: 1280, height: 720 });
         assert_eq!(verified, original_dp1);
+        let mut rescaled = stable_discovery.clone();
+        rescaled.displays[0].scale_factor = 2.0;
+        assert!(verify_x11_layout_unchanged(&rescaled, &original_dp1, 1280, 720).is_err());
 
         // Non-authoritative layout (e.g. merged multi-output RandR group or synthetic full-root
         // fallback) is rejected instead of silently broadening capture.

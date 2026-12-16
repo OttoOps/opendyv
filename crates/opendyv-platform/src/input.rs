@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandTiming};
 
-use crate::display::DisplayInfo;
+use crate::display::{DisplayCoordinateSpace, DisplayInfo};
 use crate::overlay::{OverlayError, OverlayOutcome, OverlayState, point_summary};
 use crate::{DisplayServer, PlatformError, detect_display_server};
 
@@ -44,11 +44,31 @@ fn is_command_cancelled(cancellation: CommandCancellation<'_>) -> bool {
     cancellation.is_some_and(|signal| *signal.borrow())
 }
 
-pub(crate) fn check_cancelled(is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
-    if is_cancelled() {
-        return Err(PlatformError::Input("input command cancelled".into()));
+pub(crate) trait InputGuard {
+    fn is_cancelled(&self) -> bool;
+
+    fn check_cancelled(&self) -> Result<(), PlatformError> {
+        if self.is_cancelled() {
+            return Err(PlatformError::Input("input command cancelled".into()));
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn check_display(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn before_dispatch(&self) -> Result<(), PlatformError> {
+        self.check_cancelled()?;
+        self.check_display()?;
+        self.check_cancelled()
+    }
+}
+
+impl<F: Fn() -> bool> InputGuard for F {
+    fn is_cancelled(&self) -> bool {
+        self()
+    }
 }
 
 pub(crate) async fn wait_for_command_cancellation(cancellation: CommandCancellation<'_>) {
@@ -166,14 +186,14 @@ pub(crate) trait InputDriver {
         x: i32,
         y: i32,
         coordinate: Coordinate,
-        is_cancelled: &dyn Fn() -> bool,
+        guard: &dyn InputGuard,
     ) -> Result<(), PlatformError> {
-        check_cancelled(is_cancelled)?;
+        guard.before_dispatch()?;
         self.move_mouse(x, y, coordinate)
     }
 
-    fn location_cancellable(&self, is_cancelled: &dyn Fn() -> bool) -> Result<(i32, i32), PlatformError> {
-        check_cancelled(is_cancelled)?;
+    fn location_cancellable(&self, guard: &dyn InputGuard) -> Result<(i32, i32), PlatformError> {
+        guard.check_cancelled()?;
         self.location()
     }
 
@@ -181,39 +201,29 @@ pub(crate) trait InputDriver {
         &mut self,
         button: Button,
         direction: Direction,
-        is_cancelled: &dyn Fn() -> bool,
+        guard: &dyn InputGuard,
     ) -> Result<(), PlatformError> {
-        check_cancelled(is_cancelled)?;
+        guard.before_dispatch()?;
         self.button(button, direction)
     }
 
-    fn scroll_cancellable(
-        &mut self,
-        length: i32,
-        axis: Axis,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), PlatformError> {
-        check_cancelled(is_cancelled)?;
+    fn scroll_cancellable(&mut self, length: i32, axis: Axis, guard: &dyn InputGuard) -> Result<(), PlatformError> {
+        guard.before_dispatch()?;
         self.scroll(length, axis)
     }
 
-    fn validate_text_cancellable(&self, text: &str, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
-        check_cancelled(is_cancelled)?;
+    fn validate_text_cancellable(&self, text: &str, guard: &dyn InputGuard) -> Result<(), PlatformError> {
+        guard.check_cancelled()?;
         self.validate_text(text)
     }
 
-    fn text_cancellable(&mut self, text: &str, is_cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
-        check_cancelled(is_cancelled)?;
+    fn text_cancellable(&mut self, text: &str, guard: &dyn InputGuard) -> Result<(), PlatformError> {
+        guard.before_dispatch()?;
         self.text(text)
     }
 
-    fn key_cancellable(
-        &mut self,
-        key: Key,
-        direction: Direction,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), PlatformError> {
-        check_cancelled(is_cancelled)?;
+    fn key_cancellable(&mut self, key: Key, direction: Direction, guard: &dyn InputGuard) -> Result<(), PlatformError> {
+        guard.before_dispatch()?;
         self.key(key, direction)
     }
 
@@ -362,13 +372,8 @@ impl InputDriver for Enigo {
         Mouse::scroll(self, length, axis).map_err(|e| PlatformError::Input(e.to_string()))
     }
 
-    fn scroll_cancellable(
-        &mut self,
-        length: i32,
-        axis: Axis,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), PlatformError> {
-        scroll_by_tick(self, length, axis, is_cancelled)
+    fn scroll_cancellable(&mut self, length: i32, axis: Axis, guard: &dyn InputGuard) -> Result<(), PlatformError> {
+        scroll_by_tick(self, length, axis, guard)
     }
 
     fn text(&mut self, text: &str) -> Result<(), PlatformError> {
@@ -408,6 +413,40 @@ pub(crate) enum CoordMode {
     WaylandLogical,
     /// Wayland `ydotool` (`/dev/uinput`): physical coordinates scaled by HiDPI `scale_factor`, native relative move.
     WaylandYdotoolPhysical,
+}
+
+impl CoordMode {
+    fn layout(self) -> (InputBackendKind, DisplayCoordinateSpace) {
+        use DisplayCoordinateSpace::{Logical, Physical};
+        match self {
+            Self::X11I16 => (InputBackendKind::Enigo, Physical),
+            Self::CursorAbsoluteFallback => {
+                (InputBackendKind::Enigo, if cfg!(target_os = "macos") { Logical } else { Physical })
+            }
+            Self::WaylandLogical => (InputBackendKind::LinuxWaylandPortal, Logical),
+            Self::WaylandYdotoolPhysical => (InputBackendKind::LinuxYdotool, Logical),
+        }
+    }
+}
+
+pub(crate) type DiscoverDisplays = Arc<dyn Fn() -> Result<crate::DisplayDiscovery, PlatformError> + Send + Sync>;
+
+struct SessionInput<'a> {
+    cancelled: &'a dyn Fn() -> bool,
+    display: &'a DisplayInfo,
+    mode: CoordMode,
+    discover: &'a DiscoverDisplays,
+}
+
+impl InputGuard for SessionInput<'_> {
+    fn is_cancelled(&self) -> bool {
+        (self.cancelled)()
+    }
+
+    fn check_display(&self) -> Result<(), PlatformError> {
+        let (backend, space) = self.mode.layout();
+        (self.discover)()?.check_input_display(self.display, backend, space)
+    }
 }
 
 pub(crate) type DriverFactory =
@@ -583,6 +622,7 @@ enum WorkerRequest {
 }
 
 struct WorkerSignals {
+    discover: DiscoverDisplays,
     teardown_epoch: Arc<AtomicU64>,
     shutdown_flag: Arc<AtomicBool>,
     driver_initialized: Arc<AtomicBool>,
@@ -602,12 +642,14 @@ impl InputWorker {
         display: DisplayInfo,
         driver_factory: DriverFactory,
         coord_mode: CoordMode,
+        discover: DiscoverDisplays,
     ) -> Result<Self, PlatformError> {
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
         let teardown_epoch = Arc::new(AtomicU64::new(0));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let driver_initialized = Arc::new(AtomicBool::new(false));
         let signals = WorkerSignals {
+            discover,
             teardown_epoch: Arc::clone(&teardown_epoch),
             shutdown_flag: Arc::clone(&shutdown_flag),
             driver_initialized: Arc::clone(&driver_initialized),
@@ -731,8 +773,13 @@ impl WorkerState {
         }
     }
 
-    fn execute(&mut self, cmd: &CommandBody, is_cancelled: &dyn Fn() -> bool) -> Result<Option<String>, PlatformError> {
-        check_cancelled(is_cancelled)?;
+    fn execute(
+        &mut self,
+        cmd: &CommandBody,
+        is_cancelled: &dyn Fn() -> bool,
+        discover: &DiscoverDisplays,
+    ) -> Result<Option<String>, PlatformError> {
+        is_cancelled.check_cancelled()?;
 
         if !is_input_command(&cmd.kind) {
             return Err(PlatformError::Input(format!(
@@ -741,15 +788,14 @@ impl WorkerState {
             )));
         }
 
-        let display = self.display.clone();
-        let coord_mode = self.coord_mode;
         if self.driver.is_none() {
             return Err(self.driver_mut().err().unwrap());
         }
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
         let invalidated = driver.take_invalidated_holds();
         self.held.apply_invalidation(invalidated);
-        execute_on_driver(driver, &display, coord_mode, &mut self.held, cmd, is_cancelled)
+        let guard = SessionInput { cancelled: is_cancelled, display: &self.display, mode: self.coord_mode, discover };
+        execute_on_driver(driver, &self.display, self.coord_mode, &mut self.held, cmd, &guard)
     }
 
     fn release_all(&mut self, pass_kind: ReleasePassKind) -> Result<(), PlatformError> {
@@ -785,7 +831,7 @@ fn run_input_worker(
                         || signals.teardown_epoch.load(Ordering::Acquire) != epoch
                         || is_command_cancelled(cancellation.as_ref())
                 };
-                let res = state.execute(&cmd, &is_cancelled);
+                let res = state.execute(&cmd, &is_cancelled, &signals.discover);
                 let _ = reply.send(res);
             }
             WorkerRequest::ReleaseAll { reply } => {
@@ -884,7 +930,15 @@ impl DesktopCommandExecutor {
         };
 
         let (factory, coord_mode) = build_backend_factory(backend, config.display.clone())?;
-        Self::new_with_resolved_backend(config, server, backend, overlay, factory, coord_mode)
+        Self::new_with_resolved_backend(
+            config,
+            server,
+            backend,
+            overlay,
+            factory,
+            coord_mode,
+            Arc::new(crate::list_displays_detailed),
+        )
     }
 
     #[cfg(test)]
@@ -900,7 +954,11 @@ impl DesktopCommandExecutor {
         } else {
             config.force_backend.unwrap_or_else(|| detect_input_backend(server))
         };
-        Self::new_with_resolved_backend(config, server, backend, overlay, driver_factory, coord_mode)
+        let display = config.display.clone();
+        let discover = Arc::new(move || {
+            Ok(crate::DisplayDiscovery::with_authority(vec![display.clone()], coord_mode.layout().1, true))
+        });
+        Self::new_with_resolved_backend(config, server, backend, overlay, driver_factory, coord_mode, discover)
     }
 
     fn new_with_resolved_backend(
@@ -910,10 +968,11 @@ impl DesktopCommandExecutor {
         overlay: Arc<OverlayState>,
         driver_factory: DriverFactory,
         coord_mode: CoordMode,
+        discover: DiscoverDisplays,
     ) -> Result<Self, PlatformError> {
         #[cfg(target_os = "linux")]
         let perfuncted = (backend == InputBackendKind::LinuxPerfuncted)
-            .then(|| crate::perfuncted::Perfuncted::new(server))
+            .then(|| crate::perfuncted::Perfuncted::new(server, Arc::clone(&discover)))
             .transpose()?;
         #[cfg(not(target_os = "linux"))]
         let _ = server;
@@ -934,7 +993,7 @@ impl DesktopCommandExecutor {
             ) {
             None
         } else {
-            Some(InputWorker::spawn(backend, config.display.clone(), driver_factory, coord_mode)?)
+            Some(InputWorker::spawn(backend, config.display.clone(), driver_factory, coord_mode, discover)?)
         };
 
         Ok(Self {
@@ -1309,15 +1368,15 @@ fn press_input(
     driver: &mut dyn InputDriver,
     held: &mut HeldState,
     input: HeldInput,
-    is_cancelled: &dyn Fn() -> bool,
+    guard: &dyn InputGuard,
 ) -> Result<(), PlatformError> {
     match input {
         HeldInput::Button(button) => {
-            driver.button_cancellable(button, Direction::Press, is_cancelled)?;
+            driver.button_cancellable(button, Direction::Press, guard)?;
             held.record_button_down(button);
         }
         HeldInput::Key(key) => {
-            driver.key_cancellable(key, Direction::Press, is_cancelled)?;
+            driver.key_cancellable(key, Direction::Press, guard)?;
             held.record_key_down_on_driver(driver, key);
         }
     }
@@ -1343,18 +1402,18 @@ fn click_key(
     driver: &mut dyn InputDriver,
     held: &mut HeldState,
     key: Key,
-    is_cancelled: &dyn Fn() -> bool,
+    guard: &dyn InputGuard,
 ) -> Result<(), PlatformError> {
     if !driver.supports_split_key_click(key) {
         // Unmapped Unicode characters on Windows fall back to a direction-agnostic Unicode
         // injection in Enigo (`queue_char`), so emit once instead of double-typing.
-        driver.key_cancellable(key, Direction::Click, is_cancelled)?;
+        driver.key_cancellable(key, Direction::Click, guard)?;
         held.record_key_up_on_driver(driver, key);
         return Ok(());
     }
 
     let input = HeldInput::Key(key);
-    press_input(driver, held, input, is_cancelled)?;
+    press_input(driver, held, input, guard)?;
     let release_res = release_input(driver, held, input);
 
     // On Linux X11, libxdo's keysequence release for shifted Unicode keysyms (e.g. `+`, `!`)
@@ -1363,7 +1422,7 @@ fn click_key(
     if driver.needs_shift_reassert_after_unicode_click()
         && matches!(key, Key::Unicode(_))
         && held.is_key_confirmed_held(Key::Shift)
-        && let Err(err) = driver.key(Key::Shift, Direction::Press)
+        && let Err(err) = guard.check_display().and_then(|()| driver.key(Key::Shift, Direction::Press))
     {
         held.record_release_uncertain(HeldInput::Key(Key::Shift));
         warn!("Failed to re-assert held Shift after Unicode key click: {err}");
@@ -1377,10 +1436,10 @@ fn scroll_by_tick(
     driver: &mut dyn InputDriver,
     length: i32,
     axis: Axis,
-    is_cancelled: &dyn Fn() -> bool,
+    guard: &dyn InputGuard,
 ) -> Result<(), PlatformError> {
     for _ in 0..length.unsigned_abs() {
-        check_cancelled(is_cancelled)?;
+        guard.before_dispatch()?;
         driver.scroll(length.signum(), axis)?;
     }
     Ok(())
@@ -1390,31 +1449,27 @@ fn emit_scroll_chunked(
     driver: &mut dyn InputDriver,
     mut remaining: i32,
     axis: Axis,
-    is_cancelled: &dyn Fn() -> bool,
+    guard: &dyn InputGuard,
 ) -> Result<(), PlatformError> {
     let sign = remaining.signum();
     while remaining != 0 {
         let step_mag = remaining.abs().min(SCROLL_CHUNK_TICKS);
         let step = step_mag * sign;
-        driver.scroll_cancellable(step, axis, is_cancelled)?;
+        driver.scroll_cancellable(step, axis, guard)?;
         remaining -= step;
     }
     Ok(())
 }
 
-fn emit_text_chunked(
-    driver: &mut dyn InputDriver,
-    text: &str,
-    is_cancelled: &dyn Fn() -> bool,
-) -> Result<(), PlatformError> {
-    driver.validate_text_cancellable(text, is_cancelled)?;
+fn emit_text_chunked(driver: &mut dyn InputDriver, text: &str, guard: &dyn InputGuard) -> Result<(), PlatformError> {
+    driver.validate_text_cancellable(text, guard)?;
     let boundaries = text.grapheme_indices(true).step_by(TEXT_CHUNK_GRAPHEMES).skip(1);
     let mut start = 0;
     for (end, _) in boundaries {
-        driver.text_cancellable(&text[start..end], is_cancelled)?;
+        driver.text_cancellable(&text[start..end], guard)?;
         start = end;
     }
-    driver.text_cancellable(&text[start..], is_cancelled)
+    driver.text_cancellable(&text[start..], guard)
 }
 
 fn checked_move_target_for_driver(
@@ -1423,7 +1478,7 @@ fn checked_move_target_for_driver(
     y: i32,
     coord: Coordinate,
     coord_mode: CoordMode,
-    is_cancelled: &dyn Fn() -> bool,
+    guard: &dyn InputGuard,
 ) -> Result<(i32, i32, Coordinate), PlatformError> {
     if coord == Coordinate::Rel
         && coord_mode == CoordMode::CursorAbsoluteFallback
@@ -1431,7 +1486,7 @@ fn checked_move_target_for_driver(
     {
         // Compute the absolute destination from a single cursor sample in wider i64 arithmetic so
         // native Windows/macOS Enigo backends never perform unchecked `i32` addition.
-        let (cx, cy) = driver.location_cancellable(is_cancelled)?;
+        let (cx, cy) = driver.location_cancellable(guard)?;
         let tx = i32::try_from(i64::from(cx) + i64::from(x)).map_err(|_| {
             PlatformError::Input(format!("relative offset ({x}, {y}) from cursor ({cx}, {cy}) overflows i32"))
         })?;
@@ -1449,26 +1504,25 @@ fn execute_on_driver(
     coord_mode: CoordMode,
     held: &mut HeldState,
     cmd: &CommandBody,
-    is_cancelled: &dyn Fn() -> bool,
+    guard: &dyn InputGuard,
 ) -> Result<Option<String>, PlatformError> {
     match &cmd.kind {
         CommandKind::Move => {
             let (x, y, coord) = resolve_move_target(display, cmd, coord_mode)?;
-            let (tx, ty, target_coord) = checked_move_target_for_driver(driver, x, y, coord, coord_mode, is_cancelled)?;
-            driver.move_mouse_cancellable(tx, ty, target_coord, is_cancelled)?;
+            let (tx, ty, target_coord) = checked_move_target_for_driver(driver, x, y, coord, coord_mode, guard)?;
+            driver.move_mouse_cancellable(tx, ty, target_coord, guard)?;
         }
         CommandKind::Click => {
             let btn = parse_mouse_button(cmd.button.as_deref())?;
             let count = parse_click_count(cmd.action.as_deref());
             if cmd.x.is_some() || cmd.y.is_some() {
                 let (x, y, coord) = resolve_move_target(display, cmd, coord_mode)?;
-                let (tx, ty, target_coord) =
-                    checked_move_target_for_driver(driver, x, y, coord, coord_mode, is_cancelled)?;
-                driver.move_mouse_cancellable(tx, ty, target_coord, is_cancelled)?;
+                let (tx, ty, target_coord) = checked_move_target_for_driver(driver, x, y, coord, coord_mode, guard)?;
+                driver.move_mouse_cancellable(tx, ty, target_coord, guard)?;
             }
             let input = HeldInput::Button(btn);
             for _ in 0..count {
-                press_input(driver, held, input, is_cancelled)?;
+                press_input(driver, held, input, guard)?;
                 release_input(driver, held, input)?;
             }
         }
@@ -1498,16 +1552,10 @@ fn execute_on_driver(
                 }
             }
             if let Some((fx, fy)) = from_pt {
-                driver.move_mouse_cancellable(fx, fy, Coordinate::Abs, is_cancelled)?;
+                driver.move_mouse_cancellable(fx, fy, Coordinate::Abs, guard)?;
             }
-            let (tx, ty, target_coord) = checked_move_target_for_driver(
-                driver,
-                to_target.0,
-                to_target.1,
-                to_target.2,
-                coord_mode,
-                is_cancelled,
-            )?;
+            let (tx, ty, target_coord) =
+                checked_move_target_for_driver(driver, to_target.0, to_target.1, to_target.2, coord_mode, guard)?;
             let (drag_tx, drag_ty, drag_coord) = if target_coord == Coordinate::Abs
                 && driver.drag_uses_relative_segment()
             {
@@ -1519,8 +1567,8 @@ fn execute_on_driver(
                 (tx, ty, target_coord)
             };
             let input = HeldInput::Button(btn);
-            press_input(driver, held, input, is_cancelled)?;
-            let move_res = driver.move_mouse_cancellable(drag_tx, drag_ty, drag_coord, is_cancelled);
+            press_input(driver, held, input, guard)?;
+            let move_res = driver.move_mouse_cancellable(drag_tx, drag_ty, drag_coord, guard);
             let release_res = release_input(driver, held, input);
             if let Err(err) = &release_res {
                 warn!("Failed to release drag button {btn:?}: {err}");
@@ -1532,16 +1580,16 @@ fn execute_on_driver(
             let dy = scroll_pixels_to_ticks(cmd.dy)?;
             let dx = scroll_pixels_to_ticks(cmd.dx)?;
             if dy != 0 {
-                emit_scroll_chunked(driver, dy, Axis::Vertical, is_cancelled)?;
+                emit_scroll_chunked(driver, dy, Axis::Vertical, guard)?;
             }
             if dx != 0 {
-                emit_scroll_chunked(driver, dx, Axis::Horizontal, is_cancelled)?;
+                emit_scroll_chunked(driver, dx, Axis::Horizontal, guard)?;
             }
         }
         CommandKind::Text => {
             let text = cmd.text.as_deref().unwrap_or("");
             if !text.is_empty() {
-                emit_text_chunked(driver, text, is_cancelled)?;
+                emit_text_chunked(driver, text, guard)?;
             }
         }
         CommandKind::Press => {
@@ -1551,7 +1599,7 @@ fn execute_on_driver(
                 .or(cmd.character.as_deref())
                 .ok_or_else(|| PlatformError::Input("missing key in press command".into()))?;
             let key = parse_key(key_name)?;
-            click_key(driver, held, key, is_cancelled)?;
+            click_key(driver, held, key, guard)?;
         }
         CommandKind::Hold => {
             let key_name = cmd.key.as_deref().or(cmd.character.as_deref());
@@ -1569,8 +1617,8 @@ fn execute_on_driver(
                 .items
                 .iter()
                 .any(|entry| !entry.release_uncertain && driver.release_clears_hold(input, entry.input));
-            press_input(driver, held, input, is_cancelled)?;
-            let result = check_cancelled(is_cancelled);
+            press_input(driver, held, input, guard)?;
+            let result = guard.check_cancelled();
             if !already_held && result.is_err() {
                 release_input(driver, held, input)?;
             }
@@ -1611,15 +1659,15 @@ fn execute_on_driver(
             let mut acquired_modifiers = Vec::with_capacity(modifiers.len());
             let action = (|| {
                 for &modifier in modifiers {
-                    check_cancelled(is_cancelled)?;
+                    guard.check_cancelled()?;
                     if held.is_key_confirmed_held_on_driver(driver, modifier) {
                         continue;
                     }
                     let input = HeldInput::Key(modifier);
-                    press_input(driver, held, input, is_cancelled)?;
+                    press_input(driver, held, input, guard)?;
                     acquired_modifiers.push(input);
                 }
-                click_key(driver, held, final_key, is_cancelled)
+                click_key(driver, held, final_key, guard)
             })();
 
             let mut release_err = None;
@@ -1638,7 +1686,7 @@ fn execute_on_driver(
             return Err(PlatformError::Input(format!("unsupported desktop command: {}", command_kind_label(other))));
         }
     }
-    check_cancelled(is_cancelled)?;
+    guard.check_cancelled()?;
     Ok(None)
 }
 
@@ -1854,6 +1902,7 @@ mod tests {
     use opendyv_protocol::{CommandPoint, parse_dsl_line};
 
     use super::*;
+    use crate::DisplayDiscovery;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum DriverEvent {
@@ -1868,6 +1917,7 @@ mod tests {
     struct MockDriverState {
         events: Vec<DriverEvent>,
         cancel_after: Option<(usize, tokio::sync::watch::Sender<bool>)>,
+        disconnect_after: Option<(usize, Arc<Mutex<DisplayDiscovery>>)>,
         cursor: (i32, i32),
         track_cursor_on_abs: bool,
         unmapped_unicode_keys: Vec<char>,
@@ -1884,6 +1934,11 @@ mod tests {
     impl MockDriverState {
         fn record(&mut self, event: DriverEvent) {
             self.events.push(event);
+            if let Some((count, live)) = &self.disconnect_after
+                && self.events.len() == *count
+            {
+                live.lock().unwrap().displays.clear();
+            }
             if let Some((count, sender)) = &self.cancel_after
                 && self.events.len() == *count
             {
@@ -1945,13 +2000,8 @@ mod tests {
             Ok(())
         }
 
-        fn scroll_cancellable(
-            &mut self,
-            length: i32,
-            axis: Axis,
-            is_cancelled: &dyn Fn() -> bool,
-        ) -> Result<(), PlatformError> {
-            scroll_by_tick(self, length, axis, is_cancelled)
+        fn scroll_cancellable(&mut self, length: i32, axis: Axis, guard: &dyn InputGuard) -> Result<(), PlatformError> {
+            scroll_by_tick(self, length, axis, guard)
         }
 
         fn text(&mut self, text: &str) -> Result<(), PlatformError> {
@@ -2053,6 +2103,177 @@ mod tests {
 
     fn mock_executor(dry_run: bool) -> (DesktopCommandExecutor, Arc<Mutex<MockDriverState>>, Arc<AtomicBool>) {
         mock_executor_with_bounds(dry_run, true)
+    }
+
+    fn live_executor(
+        layout: &Arc<Mutex<DisplayDiscovery>>,
+        mode: CoordMode,
+    ) -> (DesktopCommandExecutor, Arc<Mutex<MockDriverState>>) {
+        let state = Arc::new(Mutex::new(MockDriverState::default()));
+        let driver_state = Arc::clone(&state);
+        let display = layout.lock().unwrap().primary_display().unwrap();
+        let live = Arc::clone(layout);
+        let (server, initial_mode) = match mode {
+            CoordMode::WaylandLogical | CoordMode::WaylandYdotoolPhysical => {
+                (DisplayServer::Wayland, CoordMode::WaylandLogical)
+            }
+            _ => (DisplayServer::X11, mode),
+        };
+        let backend = initial_mode.layout().0;
+        let exec = DesktopCommandExecutor::new_with_resolved_backend(
+            ExecutorConfig { dry_run: false, display, force_backend: Some(backend) },
+            server,
+            backend,
+            Arc::new(OverlayState::new()),
+            Box::new(move |_| {
+                Ok((Box::new(MockDriver { state: driver_state, x11_mode: mode == CoordMode::X11I16 }), mode))
+            }),
+            initial_mode,
+            Arc::new(move || Ok(live.lock().unwrap().clone())),
+        )
+        .unwrap();
+        (exec, state)
+    }
+
+    fn x11_layout() -> Arc<Mutex<DisplayDiscovery>> {
+        Arc::new(Mutex::new(DisplayDiscovery::with_authority(
+            vec![test_display()],
+            DisplayCoordinateSpace::Physical,
+            true,
+        )))
+    }
+
+    #[tokio::test]
+    async fn live_input_without_video_rechecks_identity_geometry_and_authority() {
+        let live = x11_layout();
+        let (exec, state) = live_executor(&live, CoordMode::X11I16);
+        let motion = parse_dsl_line("move 10,20").unwrap();
+        assert!(exec.execute("first", &motion).await.ok);
+        assert!(exec.execute("second", &motion).await.ok);
+        let expected = DriverEvent::Move { x: 110, y: 70, coord: Coordinate::Abs };
+        for changed in [
+            DisplayInfo { x: 0, ..test_display() },
+            DisplayInfo { y: 0, ..test_display() },
+            DisplayInfo { width: 1280, ..test_display() },
+            DisplayInfo { height: 720, ..test_display() },
+            DisplayInfo { scale_factor: 1.25, ..test_display() },
+            DisplayInfo { name: "replacement".into(), ..test_display() },
+            DisplayInfo { id: 2, ..test_display() },
+        ] {
+            live.lock().unwrap().displays[0] = changed;
+            assert!(!exec.execute("changed", &motion).await.ok);
+        }
+        for layout in [
+            DisplayDiscovery::with_authority(vec![], DisplayCoordinateSpace::Physical, true),
+            DisplayDiscovery::with_authority(vec![test_display()], DisplayCoordinateSpace::Physical, false),
+            DisplayDiscovery::with_authority(vec![test_display()], DisplayCoordinateSpace::Logical, true),
+            DisplayDiscovery::with_authority(
+                vec![test_display(), test_display()],
+                DisplayCoordinateSpace::Physical,
+                true,
+            ),
+        ] {
+            *live.lock().unwrap() = layout;
+            assert!(!exec.execute("unverified", &parse_dsl_line("press delete").unwrap()).await.ok);
+        }
+        assert_eq!(state.lock().unwrap().events, [expected.clone(), expected]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_wayland_rechecks_logical_geometry_before_backend_conversion() {
+        let live = Arc::new(Mutex::new(crate::display::gnome_fractional_discovery()));
+        let (portal, state) = live_executor(&live, CoordMode::WaylandLogical);
+        let motion = parse_dsl_line("move 0.5,0.5").unwrap();
+        assert!(portal.execute("fractional", &motion).await.ok);
+        assert_eq!(state.lock().unwrap().events, [DriverEvent::Move { x: 1536, y: 864, coord: Coordinate::Abs }]);
+        let (fallback, state) = live_executor(&live, CoordMode::WaylandYdotoolPhysical);
+        assert!(!fallback.execute("fractional", &motion).await.ok);
+        assert!(state.lock().unwrap().events.is_empty());
+        live.lock().unwrap().wayland_hidpi_geometry_authoritative = false;
+        assert!(!portal.execute("lost", &motion).await.ok);
+
+        let display = DisplayInfo { x: 0, y: 0, scale_factor: 2.0, ..test_display() };
+        let mut integer = DisplayDiscovery::with_authority(vec![display], DisplayCoordinateSpace::Logical, false);
+        integer.wayland_hidpi_geometry_authoritative = true;
+        *live.lock().unwrap() = integer;
+        let (fallback, state) = live_executor(&live, CoordMode::WaylandYdotoolPhysical);
+        assert!(fallback.execute("integer", &motion).await.ok);
+        assert_eq!(state.lock().unwrap().events, [DriverEvent::Move { x: 1920, y: 1080, coord: Coordinate::Abs }]);
+        live.lock().unwrap().coordinate_space = DisplayCoordinateSpace::Physical;
+        assert!(!fallback.execute("wrong space", &motion).await.ok);
+    }
+
+    #[tokio::test]
+    async fn layout_change_after_drag_press_stops_motion_and_releases_the_button() {
+        let live = x11_layout();
+        let (exec, state) = live_executor(&live, CoordMode::X11I16);
+        state.lock().unwrap().disconnect_after = Some((2, live));
+        let mut drag = CommandBody::empty(CommandKind::Drag);
+        drag.from = Some(CommandPoint { x: 10.0, y: 20.0 });
+        drag.to = Some(CommandPoint { x: 40.0, y: 60.0 });
+        assert!(!exec.execute("drag", &drag).await.ok);
+        exec.release_all().await.unwrap();
+        assert_eq!(
+            state.lock().unwrap().events,
+            [
+                DriverEvent::Move { x: 110, y: 70, coord: Coordinate::Abs },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_between_steps_stops_text_scroll_and_hotkeys() {
+        for line in ["text abcdefghijkl", "scroll 1200", "hotkey ctrl+delete"] {
+            let live = x11_layout();
+            let (exec, state) = live_executor(&live, CoordMode::X11I16);
+            state.lock().unwrap().disconnect_after = Some((1, live));
+            let result = exec.execute(line, &parse_dsl_line(line).unwrap()).await;
+            assert!(!result.ok, "{line}");
+            let events = state.lock().unwrap().events.clone();
+            match line {
+                "text abcdefghijkl" => assert_eq!(events, [DriverEvent::Text("abcdefgh".into())]),
+                "scroll 1200" => assert_eq!(events, [DriverEvent::Scroll { length: 1, axis: Axis::Vertical }]),
+                _ => assert_eq!(
+                    events,
+                    [
+                        DriverEvent::Key { key: Key::Control, direction: Direction::Press },
+                        DriverEvent::Key { key: Key::Control, direction: Direction::Release },
+                    ]
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_display_never_blocks_held_input_cleanup() {
+        for cleanup in ["cancel", "release_all", "release", "drop"] {
+            let live = x11_layout();
+            let (exec, state) = live_executor(&live, CoordMode::X11I16);
+            for line in ["hold ctrl", "hold left"] {
+                assert!(exec.execute(line, &parse_dsl_line(line).unwrap()).await.ok);
+            }
+            live.lock().unwrap().displays.clear();
+            assert!(!exec.execute("click", &parse_dsl_line("click").unwrap()).await.ok);
+            match cleanup {
+                "cancel" => exec.cancel_owned_input().await,
+                "release_all" => exec.release_all().await.unwrap(),
+                "release" => assert!(exec.execute("release", &CommandBody::empty(CommandKind::Release)).await.ok),
+                _ => thread::spawn(move || drop(exec)).join().unwrap(),
+            }
+            assert_eq!(
+                state.lock().unwrap().events,
+                [
+                    DriverEvent::Key { key: Key::Control, direction: Direction::Press },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+                    DriverEvent::Key { key: Key::Control, direction: Direction::Release },
+                ],
+                "{cleanup}"
+            );
+        }
     }
 
     #[test]
