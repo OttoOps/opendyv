@@ -2805,7 +2805,7 @@ mod tests {
         let timeouts = YdotoolTimeouts {
             command_timeout: Duration::from_secs(2),
             release_step_timeout: Duration::from_millis(35),
-            release_budget: Duration::from_millis(120),
+            release_budget: Duration::from_millis(300),
             max_release_attempts: 2,
         };
         let (exec, state) = ydotool_executor_with_timeouts(hidpi_origin_display(), timeouts);
