@@ -12,7 +12,7 @@ mkdir -p "$FIXTURES"
 sed -n '/^        run: |$/,$ { s/^          //p; }' "$workflow" > "$RUNNER_TEMP/gate.sh"
 default=$(sed -n "s/.*REVIEWER: .*vars.AI_REVIEWER || '\([^']*\)'.*/\1/p" "$workflow")
 
-export REPO=example/project PR=1 RUNNER_TEMP GITHUB_EVENT_PATH FIXTURES REVIEWER SKIP_COMMAND fixture_permission
+export REPO=example/project PR=1 RUN_HEAD_SHA="" RUNNER_TEMP GITHUB_EVENT_PATH FIXTURES REVIEWER SKIP_COMMAND fixture_permission
 fixture_dir='' fixture_head=abc1234 fixture_text='' fixture_annotations=0
 fixture_coderabbit='' fixture_coderabbit_sha='' fixture_coderabbit_comment='' fixture_codex='' fixture_copilot=''
 provenance='Reviewed with review-loop: 2 rounds with Example'
@@ -33,6 +33,7 @@ for arg in "$@"; do
 done
 route=${route%%\?*}
 case $route in
+  pulls) data=$(jq -s . "$FIXTURES/pull.json") ;;
   "pulls/$PR") cat "$FIXTURES/pull.json"; exit ;;
   "pulls/$PR/reviews") data=$(cat "$FIXTURES/reviews.json") ;;
   "issues/$PR/comments") data=$(cat "$FIXTURES/comments.json") ;;
@@ -62,7 +63,7 @@ export PATH="$RUNNER_TEMP:$PATH"
 write_fixtures() {
   local sha=$fixture_head comments
   jq -n --arg sha "$sha" --arg body "$fixture_body" --arg repo "$fixture_repo" --argjson labels "$fixture_labels" \
-    '{head:{$sha,repo:{full_name:$repo}},user:{login:"author",type:"User"},$body,$labels}' > "$FIXTURES/pull.json"
+    '{number:1,head:{$sha,repo:{full_name:$repo}},user:{login:"author",type:"User"},$body,$labels}' > "$FIXTURES/pull.json"
   jq -n '{commit:{committer:{date:"2026-01-01T00:00:00Z"}}}' > "$FIXTURES/commit.json"
   jq -n '[{id:1,event:"labeled",label:{name:"ai-review-skip"},actor:{login:"reviewer",type:"User"}}]' \
     > "$FIXTURES/events.json"
@@ -174,6 +175,11 @@ fixture_codex='' fixture_coderabbit='' fixture_conclusion=''
 REVIEWER=heydeer fixture_coderabbit_comment='<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->'
 expect pending 'CodeRabbit limit outside AI_REVIEWER keeps the HeyDeer wait' 'Waiting for HeyDeer to review abc1234'
 fixture_coderabbit_comment=''
+PR='' RUN_HEAD_SHA=abc1234 fixture_repo=example/fork fixture_coderabbit=APPROVED
+expect success 'fork review relay finds the pull request by head SHA'
+RUN_HEAD_SHA=0000000
+expect '' 'relay for a commit with no open pull request posts nothing'
+PR=1 RUN_HEAD_SHA='' fixture_repo=$REPO fixture_coderabbit=''
 REVIEWER=heydeer fixture_conclusion=failure fixture_title='Changes requested'
 fixture_summary='Rate limit exceeded'
 expect failure 'finding with quota diagnostic in summary'
