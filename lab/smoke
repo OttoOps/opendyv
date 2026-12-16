@@ -2,13 +2,13 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: lab/smoke x11|wayland [opendyv-lab-smoke options]" >&2
+  echo "usage: lab/smoke x11|wayland|ghost [opendyv-lab-smoke options]" >&2
   exit 2
 }
 
 [ $# -ge 1 ] || usage
 case "$1" in
-  x11|wayland) ;;
+  x11|wayland|ghost) ;;
   *) usage ;;
 esac
 

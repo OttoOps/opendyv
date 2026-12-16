@@ -14,6 +14,8 @@ use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use super::peer::PeerObservation;
 use crate::fiducial::Frame;
 
+pub(super) type FrameCheck = fn(&Frame) -> anyhow::Result<()>;
+
 /// Errors kept per track; later ones only raise `error_count`.
 pub const MAX_VIDEO_ERRORS: usize = 32;
 const MAX_ACCESS_UNIT_BYTES: usize = 8 * 1024 * 1024;
@@ -65,6 +67,7 @@ pub(super) async fn watch_track(
     connection: u64,
     observed: watch::Sender<PeerObservation>,
     hold: impl Send + 'static,
+    check: Option<FrameCheck>,
 ) {
     if track.kind().await != RtpCodecKind::Video {
         return;
@@ -107,7 +110,7 @@ pub(super) async fn watch_track(
     let (units, queued) = mpsc::channel(DECODE_QUEUE);
     let decoding = report.clone();
     tokio::task::spawn_blocking(move || {
-        decode_units(queued, &decoding);
+        decode_units(queued, &decoding, check);
         decoding.update(|v| v.closed = true);
         drop(hold);
     });
@@ -154,22 +157,28 @@ impl Report {
     }
 }
 
-fn decode_units(mut queued: mpsc::Receiver<Bytes>, report: &Report) {
+fn decode_units(mut queued: mpsc::Receiver<Bytes>, report: &Report, check: Option<FrameCheck>) {
     let mut decoder = match FrameDecoder::new() {
         Ok(decoder) => decoder,
         Err(error) => return report.error(error),
     };
     while let Some(unit) = queued.blocking_recv() {
         match decoder.decode(&unit) {
-            Ok(frame) => report.update(|v| {
-                v.frames += 1;
-                if has_idr(&unit) {
-                    v.keyframes += 1;
-                }
-                v.dimensions = Some((frame.width, frame.height));
-                v.mean_luma = Some(frame.mean_luma);
-                v.rgb = Some(Arc::new(frame.rgb));
-            }),
+            Ok(frame) => {
+                let error = check.and_then(|validate| validate(&frame.rgb).err());
+                report.update(|v| {
+                    v.frames += 1;
+                    if let Some(error) = error {
+                        v.record_error(format!("frame {}: {error:#}", v.frames));
+                    }
+                    if has_idr(&unit) {
+                        v.keyframes += 1;
+                    }
+                    v.dimensions = Some((frame.width, frame.height));
+                    v.mean_luma = Some(frame.mean_luma);
+                    v.rgb = Some(Arc::new(frame.rgb));
+                });
+            }
             Err(error) => report.error(error),
         }
     }
@@ -386,6 +395,37 @@ mod tests {
     fn assemble(packets: &[Packet]) -> Vec<Result<Bytes, String>> {
         let mut assembler = AccessUnits::default();
         packets.iter().flat_map(|packet| assembler.push(packet)).collect()
+    }
+
+    #[test]
+    fn a_rejected_frame_is_reported_even_when_the_next_frame_passes() {
+        let mut encoder =
+            Encoder::with_api_config(openh264::OpenH264API::from_source(), EncoderConfig::new().skip_frames(false))
+                .unwrap();
+        let (tx, rx) = mpsc::channel(3);
+        for luma in [235, 16, 235] {
+            let mut pixels = vec![128; 64 * 48 * 3 / 2];
+            pixels[..64 * 48].fill(luma);
+            let unit = encoder.encode(&YUVBuffer::from_vec(pixels, 64, 48)).unwrap().to_vec();
+            tx.try_send(unit.into()).unwrap();
+        }
+        drop(tx);
+        let mut seen = PeerObservation::default();
+        seen.video.push(VideoObservation::default());
+        let report = Report { observed: watch::Sender::new(seen), index: 0 };
+        decode_units(
+            rx,
+            &report,
+            Some(|frame| {
+                anyhow::ensure!(frame.pixel(0, 0).r > 200, "unexpected dark frame");
+                Ok(())
+            }),
+        );
+        let seen = report.observed.borrow();
+        let video = &seen.video[0];
+        assert_eq!(video.frames, 3);
+        assert_eq!(video.error_count, 1);
+        assert_eq!(video.errors, ["frame 2: unexpected dark frame"]);
     }
 
     #[test]

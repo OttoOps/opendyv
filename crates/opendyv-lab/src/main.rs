@@ -26,6 +26,9 @@ struct Args {
     )]
     log: Option<PathBuf>,
 
+    #[arg(long, help = "Invert the fiducial colors to distinguish a second desktop")]
+    invert: bool,
+
     #[arg(long, help = "Open a 1280x720 window instead of going fullscreen")]
     windowed: bool,
 
@@ -52,6 +55,7 @@ struct Graphics {
 }
 
 struct Lab {
+    invert: bool,
     windowed: bool,
     started: Instant,
     log_path: Option<PathBuf>,
@@ -77,6 +81,7 @@ impl Lab {
     fn new(args: &Args) -> Self {
         let redraw_interval = (args.redraw_ms > 0).then(|| Duration::from_millis(args.redraw_ms));
         Self {
+            invert: args.invert,
             windowed: args.windowed,
             started: Instant::now(),
             log_path: args.log.clone(),
@@ -136,6 +141,7 @@ impl Lab {
         let mut buffer = graphics.surface.buffer_mut().map_err(|e| anyhow!("cannot map surface: {e}"))?;
         let pattern = Pattern::new(size.width, size.height);
         match pattern {
+            Some(pattern) if self.invert => pattern.inverted().fill_xrgb(&mut buffer),
             Some(pattern) => pattern.fill_xrgb(&mut buffer),
             None => buffer.fill(0),
         }

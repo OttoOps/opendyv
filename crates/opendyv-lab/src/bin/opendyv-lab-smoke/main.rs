@@ -100,7 +100,7 @@ mod linux {
     #[derive(Debug, Parser)]
     #[command(
         name = "opendyv-lab-smoke",
-        about = "Start an isolated X11 or headless Wayland session, check the GUI, capture and input"
+        about = "Start an isolated X11, headless Wayland or ghost session, check the GUI, capture and input"
     )]
     struct Args {
         #[arg(value_enum)]
@@ -150,6 +150,7 @@ mod linux {
     enum Session {
         X11,
         Wayland,
+        Ghost,
         #[value(name = "probe-displays", hide = true)]
         ProbeDisplays,
         #[value(name = "probe-capture", hide = true)]
@@ -165,6 +166,7 @@ mod linux {
             match self {
                 Session::X11 => "x11",
                 Session::Wayland => "wayland",
+                Session::Ghost => "ghost",
                 Session::ProbeDisplays => "probe-displays",
                 Session::ProbeCapture => "probe-capture",
                 Session::ProbeInput => "probe-input",
@@ -175,7 +177,7 @@ mod linux {
         fn tools(self) -> &'static [&'static str] {
             match self {
                 Session::X11 => x11::TOOLS,
-                Session::Wayland => wayland::TOOLS,
+                Session::Wayland | Session::Ghost => wayland::TOOLS,
                 Session::ProbeDisplays | Session::ProbeCapture | Session::ProbeInput | Session::ProbeDiagnostics => &[],
             }
         }
@@ -1023,6 +1025,7 @@ mod linux {
             match args.session {
                 Session::X11 => x11::run(supervisor, &context),
                 Session::Wayland => wayland::run(supervisor, &context),
+                Session::Ghost => crate::e2e::ghost::run(supervisor, &context),
                 Session::ProbeDisplays | Session::ProbeCapture | Session::ProbeInput | Session::ProbeDiagnostics => {
                     unreachable!("handled before supervisor setup")
                 }

@@ -1,7 +1,7 @@
 use std::fmt;
 
 use anyhow::{Result, bail, ensure};
-use opendyv_lab::fiducial::{COLUMNS, Cell, Pattern, ROWS, Rgb, cell_color};
+use opendyv_lab::fiducial::{COLUMNS, Cell, Pattern, ROWS, Rgb};
 
 const XWD_HEADER_FIELDS: usize = 25;
 const XWD_COLOR_SIZE: usize = 12;
@@ -113,7 +113,7 @@ pub fn compare_cells_tolerant(frame: &Frame, pattern: &Pattern, max_channel_delt
         for column in 0..COLUMNS {
             let cell = Cell { column, row };
             let bounds = pattern.cell_bounds(cell).expect("cell lies within COLUMNS x ROWS");
-            let expected = cell_color(cell);
+            let expected = pattern.cell_color(cell);
             let cell_w = bounds.right - bounds.left;
             let cell_h = bounds.bottom - bounds.top;
             let inset_x = if cell_w >= 4 { (cell_w / 6).max(1) } else { 0 };
@@ -303,6 +303,16 @@ mod tests {
             bytes.extend(vec![0xaa; pad]);
         }
         bytes
+    }
+
+    #[test]
+    fn every_outer_cell_fails_the_ghost_video_check() {
+        let ghost = Pattern::new(64, 40).unwrap();
+        let outer = ghost.inverted();
+        let frame = Frame::new(64, 40, pattern_pixels(&outer)).unwrap();
+        let comparison = compare_cells_tolerant(&frame, &ghost, crate::H264_CELL_TOLERANCE).unwrap();
+        assert_eq!(comparison.mismatched, COLUMNS * ROWS);
+        assert!(compare_cells_tolerant(&frame, &outer, crate::H264_CELL_TOLERANCE).unwrap().matches());
     }
 
     #[test]

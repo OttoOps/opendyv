@@ -104,6 +104,7 @@ pub struct PeerObservation {
 }
 
 struct PeerShared {
+    check_frame: Option<video::FrameCheck>,
     open_script: Vec<PeerAction>,
     replies: Mutex<VecDeque<Vec<PeerAction>>>,
     observed: watch::Sender<PeerObservation>,
@@ -277,7 +278,8 @@ impl PeerConnectionEventHandler for MockPeerEvents {
             };
             match track.kind().await {
                 RtpCodecKind::Video => {
-                    video::watch_track(track, self.connection, shared.observed.clone(), active).await;
+                    video::watch_track(track, self.connection, shared.observed.clone(), active, shared.check_frame)
+                        .await;
                 }
                 RtpCodecKind::Audio => {
                     audio::watch_track(track, self.connection, shared.observed.clone(), active).await;
@@ -308,10 +310,19 @@ impl MockPeer {
         Self::with_open_script(vec![PeerAction::SessionCreated])
     }
 
+    pub fn checking_frames(check: fn(&crate::fiducial::Frame) -> anyhow::Result<()>) -> Self {
+        Self::build(vec![PeerAction::SessionCreated], Some(check))
+    }
+
     /// A peer that runs `open_script` in place of the plain `session.created` when the data channel opens.
     pub fn with_open_script(open_script: Vec<PeerAction>) -> Self {
+        Self::build(open_script, None)
+    }
+
+    fn build(open_script: Vec<PeerAction>, check_frame: Option<video::FrameCheck>) -> Self {
         Self {
             shared: Arc::new(PeerShared {
+                check_frame,
                 open_script,
                 replies: Mutex::new(VecDeque::new()),
                 observed: watch::Sender::new(PeerObservation::default()),

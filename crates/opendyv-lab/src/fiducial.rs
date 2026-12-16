@@ -93,13 +93,23 @@ impl Bounds {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pattern {
+    inverted: bool,
     width: u32,
     height: u32,
 }
 
 impl Pattern {
     pub fn new(width: u32, height: u32) -> Option<Self> {
-        (width >= COLUMNS && height >= ROWS).then_some(Self { width, height })
+        (width >= COLUMNS && height >= ROWS).then_some(Self { width, height, inverted: false })
+    }
+
+    pub fn inverted(self) -> Self {
+        Self { inverted: !self.inverted, ..self }
+    }
+
+    pub fn cell_color(&self, cell: Cell) -> Rgb {
+        let rgb = cell_color(cell);
+        if self.inverted { Rgb::new(!rgb.r, !rgb.g, !rgb.b) } else { rgb }
     }
 
     pub fn width(&self) -> u32 {
@@ -125,7 +135,7 @@ impl Pattern {
     }
 
     pub fn color_at(&self, x: u32, y: u32) -> Option<Rgb> {
-        self.cell_at(x, y).map(cell_color)
+        self.cell_at(x, y).map(|cell| self.cell_color(cell))
     }
 
     pub fn fill_xrgb(&self, buffer: &mut [u32]) {
@@ -135,7 +145,7 @@ impl Pattern {
         for (y, line) in buffer.chunks_exact_mut(width).enumerate() {
             let row = scale_down(y as u32, ROWS, self.height);
             for (pixel, &column) in line.iter_mut().zip(&columns) {
-                *pixel = cell_color(Cell { column, row }).to_xrgb();
+                *pixel = self.cell_color(Cell { column, row }).to_xrgb();
             }
         }
     }

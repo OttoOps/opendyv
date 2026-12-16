@@ -146,11 +146,15 @@ pub struct ExpectedDaemon {
 
 impl ExpectedDaemon {
     pub fn interrupt(&self) -> Result<()> {
+        self.signal(libc::SIGINT)
+    }
+
+    fn signal(&self, signal: i32) -> Result<()> {
         if self.pid <= 1 || wait_nohang(self.pid)?.is_some() {
-            bail!("{} exited before SIGINT", self.name);
+            bail!("{} exited before {}", self.name, signal_name(signal));
         }
         // SAFETY: only the supervisor reaps this direct child, so its PID cannot be reused here.
-        if unsafe { libc::kill(self.pid, libc::SIGINT) } != 0 {
+        if unsafe { libc::kill(self.pid, signal) } != 0 {
             return Err(io::Error::last_os_error()).context("cannot interrupt supervised child");
         }
         Ok(())
@@ -439,13 +443,31 @@ impl Supervisor {
         Ok(ExpectedDaemon { name: daemon.name, pid: daemon.pid, log: daemon.log })
     }
 
+    pub fn kill_daemon(&mut self, pid: i32, deadline: Instant) -> Result<()> {
+        let daemon = self.expect_daemon_exit(pid)?;
+        daemon.signal(libc::SIGKILL)?;
+        self.wait_for_exit(daemon, deadline, |status| {
+            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL
+        })?;
+        Ok(())
+    }
+
     pub fn finish_expected_daemon(&mut self, daemon: ExpectedDaemon, deadline: Instant) -> Result<i32> {
+        self.wait_for_exit(daemon, deadline, |status| libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0)
+    }
+
+    fn wait_for_exit(
+        &mut self,
+        daemon: ExpectedDaemon,
+        deadline: Instant,
+        expected: impl Fn(i32) -> bool,
+    ) -> Result<i32> {
         let pid = daemon.pid;
         loop {
             check_interrupt()?;
             self.reap();
             if let Some(status) = self.exited.remove(&pid) {
-                if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                if expected(status) {
                     return Ok(status);
                 }
                 bail!(

@@ -183,6 +183,9 @@ jobs:
       - name: Run Wayland lab smoke
         run: lab/container wayland
 
+      - name: Run ghost isolation smoke
+        run: lab/container ghost
+
       - name: Upload lab smoke logs on failure
         if: failure()
         uses: actions/upload-artifact@v7

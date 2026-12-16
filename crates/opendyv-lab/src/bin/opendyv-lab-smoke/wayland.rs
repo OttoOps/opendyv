@@ -38,7 +38,7 @@ const SECONDARY_Y: i32 = 0;
 pub const TOOLS: &[&str] =
     &["sway", "swaymsg", "grim", "dbus-daemon", "dbus-send", "pipewire", "pw-dump", "wireplumber"];
 
-pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
+pub fn start(supervisor: &mut Supervisor, context: &Context) -> Result<(PathBuf, InputWorker, PortalWaylandRelay)> {
     let runtime = PathBuf::from(supervisor.env("XDG_RUNTIME_DIR").context("no XDG_RUNTIME_DIR")?);
     let config_home = PathBuf::from(supervisor.env("XDG_CONFIG_HOME").context("no XDG_CONFIG_HOME")?);
     supervisor.set_env("XDG_SESSION_TYPE", "wayland");
@@ -82,30 +82,32 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     ));
 
     let dir = supervisor.dir().to_owned();
-    let mut input = InputWorker::connect(supervisor, runtime.join(&display), dir, (WIDTH, HEIGHT), context.timeout)?;
+    let input = InputWorker::connect(supervisor, runtime.join(&display), dir, (WIDTH, HEIGHT), context.timeout)?;
     (context.say)("session: virtual pointer and keyboard attached to seat0");
 
-    let _portal_relay = start_portal_stack(supervisor, context, &runtime, &config_home, &display)?;
+    let relay = start_portal_stack(supervisor, context, &runtime, &config_home, &display)?;
 
-    crate::gui::verify(supervisor, context, capture_screen, close_gui)?;
+    Ok((runtime, input, relay))
+}
 
+pub fn start_target(supervisor: &mut Supervisor, context: &Context, invert: bool) -> Result<(LogTail, PathBuf)> {
     let log_path = supervisor.dir().join("lab-wayland.jsonl");
     let barrier_sock = supervisor.dir().join("lab-wayland-barrier.sock");
     let mut log = LogTail::new(&log_path);
-    supervisor.start(
-        "opendyv-lab",
-        context.lab_bin,
-        [
-            OsStr::new("--backend"),
-            OsStr::new("wayland"),
-            OsStr::new("--redraw-ms"),
-            OsStr::new("50"),
-            OsStr::new("--log"),
-            log_path.as_os_str(),
-            OsStr::new("--barrier-sock"),
-            barrier_sock.as_os_str(),
-        ],
-    )?;
+    let mut args = vec![
+        OsStr::new("--backend"),
+        OsStr::new("wayland"),
+        OsStr::new("--redraw-ms"),
+        OsStr::new("50"),
+        OsStr::new("--log"),
+        log_path.as_os_str(),
+        OsStr::new("--barrier-sock"),
+        barrier_sock.as_os_str(),
+    ];
+    if invert {
+        args.push(OsStr::new("--invert"));
+    }
+    supervisor.start("opendyv-lab", context.lab_bin, args)?;
     let presented = expect::presented(supervisor, &mut log, context.timeout, (WIDTH, HEIGHT))?;
     (context.say)(&format!("opendyv-lab presented {WIDTH}x{HEIGHT} at scale 1 after {} ms", presented.t_us / 1000));
 
@@ -115,6 +117,13 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     })?;
     (context.say)(&format!("window \"opendyv-lab\" is focused and fullscreen at 0,0 {WIDTH}x{HEIGHT}"));
 
+    Ok((log, barrier_sock))
+}
+
+pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
+    let (runtime, mut input, _portal_relay) = start(supervisor, context)?;
+    crate::gui::verify(supervisor, context, capture_screen, close_gui)?;
+    let (mut log, barrier_sock) = start_target(supervisor, context, false)?;
     let capture = supervisor.dir().join("capture-wayland.ppm");
     let comparison =
         check_capture(supervisor, context, &capture, |supervisor, until| capture_screen(supervisor, until, &capture))?;
@@ -239,7 +248,7 @@ fn parse_video_nodes(dump: &[u8]) -> Result<Option<HashSet<u64>>> {
         .map(Some)
 }
 
-fn capture_screen(supervisor: &mut Supervisor, until: Instant, path: &Path) -> Result<Frame> {
+pub fn capture_screen(supervisor: &mut Supervisor, until: Instant, path: &Path) -> Result<Frame> {
     supervisor.run("grim", [OsStr::new("-t"), OsStr::new("ppm"), path.as_os_str()], until)?;
     parse_ppm(&fs::read(path)?)
 }
@@ -733,7 +742,7 @@ impl ScreencopyShimState {
     }
 }
 
-struct PortalWaylandRelay {
+pub struct PortalWaylandRelay {
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,

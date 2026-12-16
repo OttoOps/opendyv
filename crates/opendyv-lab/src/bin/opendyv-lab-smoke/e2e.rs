@@ -26,6 +26,7 @@ use crate::input_verify::{self, InputSession, all_desktop_input_commands, assert
 use crate::supervisor::{Supervisor, ToolOutput, deadline, describe_status, process_group_empty};
 use crate::{Context, H264_CELL_TOLERANCE, HEIGHT, WIDTH};
 
+pub mod ghost;
 pub mod mcp;
 
 fn synthetic_token() -> Result<String> {

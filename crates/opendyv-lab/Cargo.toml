@@ -49,4 +49,5 @@ reqwest.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 base64.workspace = true
 libc.workspace = true
+shlex = "2"
 opendyv-platform = { path = "../opendyv-platform" }
