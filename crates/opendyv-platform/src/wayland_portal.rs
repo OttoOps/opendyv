@@ -2906,10 +2906,11 @@ xkb_symbols "test" {
     fn timeout_before_queuing_input_keeps_the_session_usable() {
         let (stream, server) = MockEisServer::spawn(false, false, vec![(100, 50, 1920, 1080)]);
         let mut eis = EisClient::from_stream(stream, wayland_display(), EIS_SETUP_TIMEOUT).unwrap();
+        let (device, _, _) = eis.active_device_with::<ei::Scroll>().unwrap();
         let resume = server.block_reads();
         while poll_fd_events(eis.context.as_raw_fd(), libc::POLLOUT, Instant::now() + Duration::from_millis(5)).is_ok()
         {
-            eis.connection.sync(1);
+            device.frame(eis.last_serial, monotonic_micros());
             eis.flush().unwrap();
         }
         let mut driver = PortalEisDriver { eis: Some(eis), portal: None, just_torn_down: false };
@@ -2917,6 +2918,7 @@ xkb_symbols "test" {
         assert!(err.to_string().contains("timed out"));
         resume.send(()).unwrap();
         driver.scroll(1, Axis::Horizontal).unwrap();
+        driver.eis_mut().unwrap().sync_roundtrip(Instant::now() + EIS_SETUP_TIMEOUT).unwrap();
         drop(driver);
         assert_eq!(input_events(server.finish()), [RecordedEisEvent::ScrollDiscrete(120, 0)]);
     }
@@ -2925,9 +2927,10 @@ xkb_symbols "test" {
     fn cancel_while_socket_is_full_keeps_session_without_replaying_input() {
         let (stream, server) = MockEisServer::spawn(false, false, vec![(100, 50, 1920, 1080)]);
         let mut eis = EisClient::from_stream(stream, wayland_display(), EIS_SETUP_TIMEOUT).unwrap();
+        let (device, _, _) = eis.active_device_with::<ei::Scroll>().unwrap();
         let resume = server.block_reads();
         loop {
-            eis.connection.sync(1);
+            device.frame(eis.last_serial, monotonic_micros());
             if !eis.try_flush().unwrap() {
                 break;
             }
@@ -2940,6 +2943,7 @@ xkb_symbols "test" {
         assert!(start.elapsed() < EIS_FLUSH_TIMEOUT / 2);
         resume.send(()).unwrap();
         driver.scroll(1, Axis::Horizontal).unwrap();
+        driver.eis_mut().unwrap().sync_roundtrip(Instant::now() + EIS_SETUP_TIMEOUT).unwrap();
         drop(driver);
         assert_eq!(input_events(server.finish()), [RecordedEisEvent::ScrollDiscrete(120, 0)]);
     }
