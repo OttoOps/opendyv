@@ -904,6 +904,30 @@ fn assemble_wayland_displays(
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use net_deadline::poll_fd_io_cancellable;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn ghost_displays(path: &std::path::Path) -> Result<DisplayDiscovery, PlatformError> {
+    let timeout = std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + timeout;
+    let stream = crate::wayland_portal::connect_unix_stream_with_timeout(path, timeout)
+        .map_err(|err| PlatformError::Capture(format!("ghost display connection failed: {err}")))?;
+    let conn = wayland_client::Connection::from_socket(stream)
+        .map_err(|err| PlatformError::Capture(format!("ghost Wayland connection failed: {err}")))?;
+    let (discovery, scale) = wayland::list_wayland_displays_from_connection(conn, deadline)?.assemble();
+    let display = discovery.primary_display()?;
+    if !discovery.geometry_authoritative
+        || discovery.displays.len() != 1
+        || scale != Some(1)
+        || display.name != "HEADLESS-1"
+        || (display.x, display.y, display.scale_factor) != (0, 0, 1.0)
+    {
+        return Err(PlatformError::Capture("expected only HEADLESS-1 at origin, scale 1".into()));
+    }
+    Ok(discovery)
+}
+
+#[cfg(target_os = "linux")]
 mod net_deadline {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -985,7 +1009,7 @@ mod net_deadline {
         poll_fd_io_cancellable(raw_fd, events, deadline, None)
     }
 
-    pub(super) fn poll_fd_io_cancellable(
+    pub(crate) fn poll_fd_io_cancellable(
         raw_fd: i32,
         events: i16,
         deadline: Instant,

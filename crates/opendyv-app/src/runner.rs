@@ -4134,7 +4134,12 @@ pub async fn run_with_hooks(
     let primary = session_display(detected_backend, opts.no_video, list_displays_detailed())?;
     let overlay = hooks.as_ref().map(|hooks| hooks.overlay.clone()).unwrap_or_default();
     let executor = DesktopCommandExecutor::new(
-        ExecutorConfig { dry_run: opts.dry_run, display: primary.clone(), force_backend: detected_backend },
+        ExecutorConfig {
+            dry_run: opts.dry_run,
+            display: primary.clone(),
+            ghost: None,
+            force_backend: detected_backend,
+        },
         Arc::clone(&overlay),
     )?;
 
@@ -5027,7 +5032,7 @@ pub(crate) mod tests {
         for no_video in [false, true] {
             let display = session_display(None, no_video, Ok(layout.clone())).unwrap();
             let exec = DesktopCommandExecutor::new(
-                ExecutorConfig { dry_run: true, display, force_backend: None },
+                ExecutorConfig { dry_run: true, display, ghost: None, force_backend: None },
                 Arc::default(),
             )
             .unwrap();
@@ -5081,6 +5086,7 @@ pub(crate) mod tests {
                     scale_factor: 1.0,
                     is_primary: true,
                 },
+                ghost: None,
                 force_backend: None,
             },
             overlay,

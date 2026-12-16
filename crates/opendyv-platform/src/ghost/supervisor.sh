@@ -1,0 +1,32 @@
+set -eu
+umask 077
+export XDG_RUNTIME_DIR="$1" DBUS_SESSION_BUS_ADDRESS="unix:path=$1/bus"
+export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
+export XDG_CONFIG_HOME="$1/config" XDG_CACHE_HOME="$1/cache" XDG_DATA_HOME="$1/data" XDG_STATE_HOME="$1/state"
+printf '%s\n' "$$"
+IFS= read -r start || exit 0
+[ "$start" = start ] || exit 1
+trap 'kill -STOP "$$"' PIPE
+dbus-daemon --session --nofork --nopidfile --address="$DBUS_SESSION_BUS_ADDRESS" </dev/null >/dev/null &
+bus=$!
+WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+    sway --unsupported-gpu --config "$1/sway.conf" </dev/null >/dev/null &
+sway=$!
+while IFS= read -r WAYLAND_DISPLAY; do
+    export WAYLAND_DISPLAY
+    IFS= read -r count || break
+    set --
+    while [ "$count" -gt 0 ]; do
+        IFS= read -r arg || break 2
+        set -- "$@" "$arg"
+        count=$((count - 1))
+    done
+    if kill -0 "$bus" "$sway" 2>/dev/null; then
+        "$@" </dev/null >/dev/null &
+        printf '%s\n' "$!"
+    else
+        printf 'dead\n'
+    fi
+done
+# Keep adopted descendants attached to this subreaper until stale cleanup.
+kill -STOP "$$"

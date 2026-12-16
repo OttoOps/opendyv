@@ -12,6 +12,8 @@ use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo};
 
 #[cfg(target_os = "linux")]
+pub(crate) mod screencopy;
+#[cfg(target_os = "linux")]
 mod wayland_pipewire;
 
 const MIN_ENCODED_DIM: u32 = 16;

@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod capture;
 pub mod display;
+pub mod ghost;
 pub mod input;
 #[cfg(any(target_os = "linux", test))]
 mod linux_evdev;
@@ -31,11 +32,12 @@ pub use display::{
     DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, list_displays, list_displays_detailed, primary_display,
     same_session_display,
 };
+pub use ghost::{GhostDesktop, GhostFrame, GhostPreview, GhostTarget};
 pub use input::{DesktopCommandExecutor, ExecutorConfig, InputBackendKind, detect_input_backend};
 pub use linux_probe::{
-    LinuxAudioProbe, LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe, LinuxSessionProbe,
-    LinuxUinputProbe, LinuxX11Probe, LinuxYdotoolProbe, PlatformReadiness, PortalRemoteDesktopProbe,
-    PortalScreenCastProbe, ReadinessCheck, ReadinessStatus, evaluate_platform_readiness,
+    GhostReadiness, LinuxAudioProbe, LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe,
+    LinuxSessionProbe, LinuxUinputProbe, LinuxX11Probe, LinuxYdotoolProbe, PlatformReadiness, PortalRemoteDesktopProbe,
+    PortalScreenCastProbe, ReadinessCheck, ReadinessStatus, evaluate_platform_readiness, probe_ghost_readiness,
 };
 pub use overlay::{OverlayDrawable, OverlayError, OverlayOutcome, OverlayState};
 
@@ -146,7 +148,7 @@ fn diagnostics_notes(
                             .into(),
                     );
                 }
-                InputBackendKind::LinuxPerfuncted | InputBackendKind::DryRun => {}
+                InputBackendKind::LinuxGhost | InputBackendKind::LinuxPerfuncted | InputBackendKind::DryRun => {}
             }
         }
         DisplayServer::X11 => {
@@ -220,6 +222,8 @@ pub fn collect_diagnostics() -> PlatformDiagnostics {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {
+    #[error("ghost desktop: {0}")]
+    Ghost(String),
     #[error("screen capture error: {0}")]
     Capture(String),
     #[error("H.264 encoding error: {0}")]

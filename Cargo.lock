@@ -3327,25 +3327,21 @@ dependencies = [
  "opendyv-transceiver",
  "openh264",
  "opus-pure",
- "reis",
  "reqwest",
  "rtc",
  "serde",
  "serde_json",
  "softbuffer",
  "tokio",
- "wayland-client",
- "wayland-protocols-misc",
- "wayland-protocols-wlr 0.3.12",
  "webrtc",
  "winit",
- "xkbcommon",
 ]
 
 [[package]]
 name = "opendyv-platform"
 version = "0.21.0"
 dependencies = [
+ "anyhow",
  "ashpd",
  "bytes",
  "cpal",
@@ -3360,12 +3356,15 @@ dependencies = [
  "reis",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "unicode-segmentation",
  "wayland-client",
  "wayland-protocols 0.32.13",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr 0.3.12",
  "x11rb",
  "xcap",
  "xkbcommon",

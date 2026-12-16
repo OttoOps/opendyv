@@ -2596,7 +2596,12 @@ xkb_symbols "test" {
             Ok((Box::new(driver) as Box<dyn InputDriver>, CoordMode::WaylandLogical))
         });
         DesktopCommandExecutor::new_with_driver_factory(
-            ExecutorConfig { dry_run: false, display, force_backend: Some(InputBackendKind::LinuxWaylandPortal) },
+            ExecutorConfig {
+                dry_run: false,
+                display,
+                ghost: None,
+                force_backend: Some(InputBackendKind::LinuxWaylandPortal),
+            },
             Arc::new(OverlayState::new()),
             factory,
             CoordMode::WaylandLogical,

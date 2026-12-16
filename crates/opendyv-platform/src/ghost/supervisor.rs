@@ -1,0 +1,501 @@
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use super::GhostTarget;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Serialize, Deserialize)]
+struct Identity {
+    pid: u32,
+    start: u64,
+    scope: Option<String>,
+}
+
+fn process(pid: u32) -> io::Result<(u32, u64, bool)> {
+    let stat = fs::read(format!("/proc/{pid}/stat"))?;
+    // The comm field can contain spaces, closing parentheses and non-UTF8 bytes.
+    let tail = stat.rsplit(|byte| *byte == b')').next().unwrap_or_default();
+    let mut fields = str::from_utf8(tail).map_err(io::Error::other)?.split_ascii_whitespace();
+    let zombie = fields.next() == Some("Z");
+    let parent = fields.next().unwrap_or_default().parse().map_err(io::Error::other)?;
+    let start = fields.nth(17).unwrap_or_default().parse().map_err(io::Error::other)?;
+    Ok((parent, start, zombie))
+}
+
+fn signal(pid: u32, matches: impl FnOnce(u32, u64) -> bool, sig: i32) -> Result<bool> {
+    // Pin the process before checking its ancestry or start time to exclude PID reuse.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+    if raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
+        }
+        return Err(err.into());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let (parent, start, zombie) = match process(pid) {
+        Ok(value) => value,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if zombie || !matches(parent, start) {
+        return Ok(false);
+    }
+    if unsafe {
+        libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), 0)
+    } < 0
+    {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            return Err(err.into());
+        }
+    }
+    Ok(true)
+}
+
+fn systemctl(args: &[&str]) -> bool {
+    let mut command = Command::new("systemctl");
+    scrub(&mut command);
+    let Ok(mut child) =
+        command.arg("--user").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    else {
+        return false;
+    };
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        if let Ok(Some(status)) = child.try_wait() {
+            return status.success();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
+impl Identity {
+    fn terminate(&self, dir: &Path) -> Result<()> {
+        if let Some(scope) = &self.scope {
+            ensure!(scope == &scope_name(dir), "unexpected ghost scope");
+            if systemctl(&["kill", "--signal=KILL", scope]) {
+                let _ = systemctl(&["stop", scope]);
+                return Ok(());
+            }
+        }
+        let pid = self.pid;
+        if !signal(pid, |_, start| start == self.start, libc::SIGSTOP)? {
+            return Ok(());
+        }
+        let until = Instant::now() + TIMEOUT;
+        loop {
+            let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
+            let mut live = false;
+            for child in children.split_whitespace() {
+                live |= signal(child.parse()?, |parent, _| parent == pid, libc::SIGKILL)?;
+            }
+            if !live {
+                break;
+            }
+            ensure!(Instant::now() < until, "ghost descendants did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        signal(pid, |_, start| start == self.start, libc::SIGKILL)?;
+        Ok(())
+    }
+}
+
+fn scope_name(dir: &Path) -> String {
+    format!("opendyv-{}.scope", dir.file_name().unwrap().to_string_lossy())
+}
+
+fn runtime_root() -> Result<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
+    let parent = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir() && p.as_os_str().len() <= 36)
+        .unwrap_or_else(std::env::temp_dir);
+    let root = parent.join(format!("opendyv-{uid}"));
+    if let Err(err) = fs::DirBuilder::new().mode(0o700).create(&root)
+        && err.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(err.into());
+    }
+    let meta = root.symlink_metadata()?;
+    ensure!(meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700, "insecure ghost runtime root");
+    Ok(root.canonicalize()?)
+}
+
+fn reserve(root: &Path) -> Result<(PathBuf, File)> {
+    let guard = File::open(root)?;
+    guard.lock()?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || !entry.file_name().as_encoded_bytes().starts_with(b"ghost-") {
+            continue;
+        }
+        let path = entry.path();
+        let lock = File::open(&path)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => continue,
+            Err(err) => return Err(err.into()),
+        }
+        match fs::read(path.join("owner.json")) {
+            Ok(data) => serde_json::from_slice::<Identity>(&data)?.terminate(&path)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        fs::remove_dir_all(path)?;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("ghost-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in(root)?;
+    let lock = File::open(dir.path())?;
+    lock.lock()?;
+    Ok((dir.keep(), lock))
+}
+
+fn scrub(command: &mut Command) {
+    for key in [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+        "LIBEI_SOCKET",
+        "SWAYSOCK",
+        "I3SOCK",
+        "DESKTOP_STARTUP_ID",
+        "XDG_ACTIVATION_TOKEN",
+        "OPENDYV_ACCESS_TOKEN",
+        "OPENDYV_ACCOUNT_ID",
+        "VSCODE_IPC_HOOK_CLI",
+        "VSCODE_IPC_HOOK",
+        "VSCODE_PORTABLE",
+        "CHROME_USER_DATA_DIR",
+        "CHROME_CONFIG_HOME",
+        "MOZ_PROFILE",
+        "MOZ_DBUS_REMOTE",
+        "MOZ_ENABLE_WAYLAND",
+        "VSCODE_GIT_IPC_HANDLE",
+        "VSCODE_CWD",
+        "VSCODE_NLS_CONFIG",
+        "CHROMIUM_FLAGS",
+        "CHROME_FLAGS",
+        "ELECTRON_OZONE_PLATFORM_HINT",
+        "DBUS_SESSION_BUS_PID",
+        "XAUTHORITY",
+        "YDOTOOL_SOCKET",
+        "DBUS_STARTER_ADDRESS",
+        "DBUS_STARTER_BUS_TYPE",
+        "GDK_BACKEND",
+        "QT_QPA_PLATFORM",
+        "BASH_ENV",
+        "ENV",
+    ] {
+        command.env_remove(key);
+    }
+}
+
+pub(super) struct Supervisor {
+    dir: PathBuf,
+    _lock: File,
+    child: Option<Child>,
+    identity: Option<Identity>,
+    channel: Option<BufReader<UnixStream>>,
+    stopped: bool,
+}
+
+impl Supervisor {
+    pub fn start(width: u32, height: u32) -> Result<(Self, GhostTarget)> {
+        ensure!(
+            (16..=8192).contains(&width) && (16..=8192).contains(&height) && width * height <= 16_777_216,
+            "invalid ghost dimensions"
+        );
+        let root = runtime_root()?;
+        let (dir, lock) = reserve(&root)?;
+        let mut this = Self { dir, _lock: lock, child: None, identity: None, channel: None, stopped: false };
+        let dir = &this.dir;
+        ensure!(
+            dir.to_str().is_some_and(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)))
+                && dir.as_os_str().len() < 72,
+            "unsupported ghost runtime path"
+        );
+        for sub in ["config", "data", "cache", "state"] {
+            fs::create_dir(dir.join(sub))?;
+        }
+        fs::write(
+            dir.join("sway.conf"),
+            format!(
+                "output HEADLESS-1 mode {width}x{height} position 0 0 scale 1\nxwayland disable\ndefault_border none\ndefault_floating_border none\nfocus_follows_mouse no\n"
+            ),
+        )?;
+        fs::write(dir.join("supervisor.sh"), include_str!("supervisor.sh"))?;
+        let scope = (crate::probe_ghost_readiness().systemd_run && systemctl(&["show", "--property=Version"]))
+            .then(|| scope_name(dir));
+        this.spawn(scope)?;
+        let target = this.wait_for_display(width, height)?;
+        Ok((this, target))
+    }
+
+    fn spawn(&mut self, scope: Option<String>) -> Result<()> {
+        let mut command = if let Some(unit) = &scope {
+            let mut cmd = Command::new("systemd-run");
+            cmd.args(["--user", "--scope", "--quiet", "--collect", "--unit", unit, "/bin/sh"]);
+            cmd
+        } else {
+            Command::new("/bin/sh")
+        };
+        scrub(&mut command);
+        let (control, remote) = UnixStream::pair()?;
+        control.set_read_timeout(Some(TIMEOUT))?;
+        control.set_write_timeout(Some(TIMEOUT))?;
+        command
+            .arg(self.dir.join("supervisor.sh"))
+            .arg(&self.dir)
+            .stdin(OwnedFd::from(remote.try_clone()?))
+            .stdout(OwnedFd::from(remote))
+            .stderr(Stdio::null())
+            .process_group(0);
+        // Only the dedicated child adopts orphaned descendants. Never change the GUI's reaping policy.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        let pid = child.id();
+        self.child = Some(child);
+        let mut channel = BufReader::new(control);
+        let mut response = String::new();
+        channel.read_line(&mut response)?;
+        ensure!(response.trim() == pid.to_string(), "failed to start ghost supervisor");
+        let identity = Identity { pid, start: process(pid)?.1, scope };
+        fs::write(self.dir.join("owner.tmp"), serde_json::to_vec(&identity)?)?;
+        fs::rename(self.dir.join("owner.tmp"), self.dir.join("owner.json"))?;
+        self.identity = Some(identity);
+        channel.get_mut().write_all(b"start\n")?;
+        self.channel = Some(channel);
+        Ok(())
+    }
+
+    fn wait_for_display(&mut self, width: u32, height: u32) -> Result<GhostTarget> {
+        let until = Instant::now() + TIMEOUT;
+        loop {
+            ensure!(self.child.as_mut().unwrap().try_wait()?.is_none(), "ghost supervisor exited");
+            if self.dir.join("bus").symlink_metadata().is_ok_and(|meta| meta.file_type().is_socket()) {
+                for entry in fs::read_dir(&self.dir)? {
+                    let entry = entry?;
+                    if entry.file_name().to_string_lossy().starts_with("wayland-") && entry.file_type()?.is_socket() {
+                        let wayland = entry.path();
+                        if let Ok(discovery) = crate::display::ghost_displays(&wayland) {
+                            let display = discovery.primary_display()?;
+                            if (display.width, display.height) == (width, height) {
+                                return Ok(GhostTarget { display, wayland, eis: self.dir.join("eis") });
+                            }
+                        }
+                    }
+                }
+            }
+            ensure!(
+                Instant::now() < until,
+                "timed out starting private dbus-daemon and sway HEADLESS-1 at {width}x{height}"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    pub fn launch(&mut self, wayland: &Path, args: &[String]) -> Result<()> {
+        let mut channel = self.channel.take().context("ghost supervisor unavailable")?;
+        let mut request = format!("{}\n{}\n", wayland.display(), args.len());
+        for arg in args {
+            request.push_str(arg);
+            request.push('\n');
+        }
+        channel.get_mut().write_all(request.as_bytes())?;
+        let mut response = String::new();
+        channel.read_line(&mut response)?;
+        response.trim().parse::<u32>().context("ghost session ended before launch")?;
+        self.channel = Some(channel);
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> Result<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        if let Some(identity) = &self.identity {
+            identity.terminate(&self.dir)?;
+        }
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            child.wait()?;
+        }
+        let guard = File::open(self.dir.parent().unwrap())?;
+        guard.lock()?;
+        fs::remove_dir_all(&self.dir)?;
+        self.stopped = true;
+        Ok(())
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        if let Err(err) = self.stop() {
+            tracing::warn!("ghost cleanup failed: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GhostDesktop, ReadinessStatus};
+    use std::os::unix::fs::PermissionsExt;
+
+    const OWNER: &str = "ghost::supervisor::tests::owner";
+    const FIXTURE: &str = "OPENDYV_GHOST_TEST_DIR";
+    const STRIPPED: &[&str] = &[
+        "DISPLAY",
+        "WAYLAND_SOCKET",
+        "LIBEI_SOCKET",
+        "DESKTOP_STARTUP_ID",
+        "XDG_ACTIVATION_TOKEN",
+        "OPENDYV_ACCESS_TOKEN",
+        "OPENDYV_ACCOUNT_ID",
+        "VSCODE_IPC_HOOK_CLI",
+        "SWAYSOCK",
+    ];
+
+    fn wait_until(mut check: impl FnMut() -> bool) {
+        let deadline = Instant::now() + TIMEOUT * 3;
+        while !check() {
+            assert!(Instant::now() < deadline, "ghost test timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn owner() {
+        let Some(fixture) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
+            return;
+        };
+        let mut ghost = GhostDesktop::start(480, 320, true).unwrap();
+        assert!(!ghost.target().eis_socket().exists());
+        let identity: Identity =
+            serde_json::from_slice(&fs::read(ghost.runtime_dir().join("owner.json")).unwrap()).unwrap();
+        if let Some(scope) = identity.scope {
+            assert!(fs::read_to_string(format!("/proc/{}/cgroup", identity.pid)).unwrap().contains(&scope));
+        }
+        let app = fixture.join("firefox");
+        fs::write(
+            &app,
+            r#"#!/bin/sh
+set -eu
+test "$1" = --no-remote
+test "$2" = --profile
+test -d "$3"
+test "${3%/*}" = "$XDG_RUNTIME_DIR"
+test "$4" = 'a b; $(false)'
+test "$HOME" = "$EXPECTED_HOME"
+test "$XDG_SESSION_TYPE" = wayland
+test "$XDG_CURRENT_DESKTOP" = sway
+test -S "$WAYLAND_DISPLAY"
+test "${WAYLAND_DISPLAY%/*}" = "$XDG_RUNTIME_DIR"
+test "$DBUS_SESSION_BUS_ADDRESS" = "unix:path=$XDG_RUNTIME_DIR/bus"
+test -S "$XDG_RUNTIME_DIR/bus"
+test -z "${OPENDYV_ACCESS_TOKEN+x}${OPENDYV_ACCOUNT_ID+x}${DISPLAY+x}${WAYLAND_SOCKET+x}${LIBEI_SOCKET+x}"
+test -z "${DESKTOP_STARTUP_ID+x}${XDG_ACTIVATION_TOKEN+x}${VSCODE_IPC_HOOK_CLI+x}${SWAYSOCK+x}"
+setsid -f sh -c 'echo "$$" > "$OPENDYV_GHOST_TEST_DIR/detached"; exec sleep 60'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+        ghost.launch(&[app.display().to_string(), "a b; $(false)".into()]).unwrap();
+        for key in STRIPPED {
+            assert_eq!(std::env::var(key).unwrap(), "sentinel");
+        }
+        assert_eq!(std::env::var("WAYLAND_DISPLAY").unwrap(), "outer-wayland");
+        assert_eq!(std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap(), "unix:path=outer-bus");
+        wait_until(|| fs::read_to_string(fixture.join("detached")).is_ok_and(|text| !text.is_empty()));
+        fs::write(fixture.join("runtime"), ghost.runtime_dir().as_os_str().as_encoded_bytes()).unwrap();
+        if fixture.join("crash").exists() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        drop(ghost);
+    }
+
+    #[test]
+    fn launch_isolation_drop_and_recovery_after_sigkill() {
+        if crate::probe_ghost_readiness().check.status != ReadinessStatus::Ready
+            || crate::ydotool::find_executable_on_path("setsid").is_none()
+        {
+            return;
+        }
+        for crash in [false, true] {
+            let fixture = tempfile::tempdir().unwrap();
+            let dir = fixture.path();
+            if crash {
+                File::create(dir.join("crash")).unwrap();
+            }
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", OWNER, "--nocapture"])
+                .env(FIXTURE, dir)
+                .env("EXPECTED_HOME", std::env::var_os("HOME").unwrap())
+                .env("WAYLAND_DISPLAY", "outer-wayland")
+                .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=outer-bus")
+                .envs(STRIPPED.iter().map(|name| (*name, "sentinel")))
+                .spawn()
+                .unwrap();
+            wait_until(|| {
+                fs::read_to_string(dir.join("runtime")).is_ok_and(|text| !text.is_empty())
+                    || child.try_wait().unwrap().is_some()
+            });
+            let old = PathBuf::from(fs::read_to_string(dir.join("runtime")).unwrap());
+            let detached = fs::read_to_string(dir.join("detached")).unwrap().trim().parse().unwrap();
+            if crash {
+                let owner = serde_json::from_slice::<Identity>(&fs::read(old.join("owner.json")).unwrap()).unwrap();
+                assert!(process(detached).is_ok());
+                child.kill().unwrap();
+                child.wait().unwrap();
+                let next = GhostDesktop::start(480, 320, true).unwrap();
+                assert_ne!(old, next.runtime_dir());
+                wait_until(|| !process(owner.pid).is_ok_and(|(_, _, zombie)| !zombie));
+            } else {
+                assert!(child.wait().unwrap().success());
+            }
+            assert!(!old.exists());
+            wait_until(|| !process(detached).is_ok_and(|(_, _, zombie)| !zombie));
+        }
+    }
+
+    #[test]
+    fn cleanup_skips_locked_ghost_and_reused_pid() {
+        let root = tempfile::tempdir().unwrap();
+        let (live, _guard) = reserve(root.path()).unwrap();
+        let stale = root.path().join("ghost-stale");
+        fs::create_dir(&stale).unwrap();
+        let mut unrelated = Command::new("sleep").arg("10").spawn().unwrap();
+        let fake = Identity { pid: unrelated.id(), start: 0, scope: None };
+        fs::write(stale.join("owner.json"), serde_json::to_vec(&fake).unwrap()).unwrap();
+        let (_new, _guard2) = reserve(root.path()).unwrap();
+        assert!(unrelated.try_wait().unwrap().is_none());
+        unrelated.kill().unwrap();
+        unrelated.wait().unwrap();
+        assert!(live.exists());
+        assert!(!stale.exists());
+    }
+}

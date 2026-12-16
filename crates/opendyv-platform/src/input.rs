@@ -35,6 +35,7 @@ pub(crate) const MAX_HELD_RELEASE_ATTEMPTS: u8 = 2;
 pub enum InputBackendKind {
     Enigo,
     LinuxWaylandPortal,
+    LinuxGhost,
     LinuxYdotool,
     LinuxPerfuncted,
     Unavailable,
@@ -143,6 +144,7 @@ pub struct ExecutorConfig {
     pub dry_run: bool,
     pub display: DisplayInfo,
     pub force_backend: Option<InputBackendKind>,
+    pub ghost: Option<crate::ghost::GhostTarget>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -943,6 +945,35 @@ pub struct DesktopCommandExecutor {
 
 impl DesktopCommandExecutor {
     pub fn new(config: ExecutorConfig, overlay: Arc<OverlayState>) -> Result<Self, PlatformError> {
+        if let Some(ghost) = config.ghost.clone() {
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = ghost;
+                return Err(PlatformError::Ghost("ghost desktops require Linux".into()));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let backend = if config.dry_run { InputBackendKind::DryRun } else { InputBackendKind::LinuxGhost };
+                let display = config.display.clone();
+                let factory: DriverFactory = Box::new(move |_| {
+                    let timeout = Duration::from_secs(5);
+                    let stream = crate::wayland_portal::connect_unix_stream_with_timeout(&ghost.eis, timeout)
+                        .map_err(|err| PlatformError::Input(format!("ghost EIS connection failed: {err}")))?;
+                    let client = crate::wayland_portal::EisClient::from_stream(stream, display, timeout)?;
+                    Ok((Box::new(client), CoordMode::WaylandLogical))
+                });
+                let discover = Arc::new(move || crate::display::ghost_displays(&ghost.wayland));
+                return Self::new_with_resolved_backend(
+                    config,
+                    DisplayServer::Wayland,
+                    backend,
+                    overlay,
+                    factory,
+                    CoordMode::WaylandLogical,
+                    discover,
+                );
+            }
+        }
         let server = detect_display_server();
         let backend = if config.dry_run {
             InputBackendKind::DryRun
@@ -1300,6 +1331,9 @@ fn build_backend_factory(
     display: DisplayInfo,
 ) -> Result<(DriverFactory, CoordMode), PlatformError> {
     match backend {
+        InputBackendKind::LinuxGhost => {
+            Err(PlatformError::Input("ghost input requires an explicit ghost target".into()))
+        }
         InputBackendKind::Enigo => {
             let mode = if cfg!(all(unix, not(target_os = "macos"))) {
                 CoordMode::X11I16
@@ -2105,7 +2139,12 @@ mod tests {
             ))
         });
         let exec = DesktopCommandExecutor::new_with_driver_factory(
-            ExecutorConfig { dry_run, display: test_display(), force_backend: Some(InputBackendKind::Enigo) },
+            ExecutorConfig {
+                dry_run,
+                display: test_display(),
+                ghost: None,
+                force_backend: Some(InputBackendKind::Enigo),
+            },
             Arc::new(OverlayState::new()),
             factory,
             coord_mode,
@@ -2134,7 +2173,7 @@ mod tests {
         };
         let backend = initial_mode.layout().0;
         let exec = DesktopCommandExecutor::new_with_resolved_backend(
-            ExecutorConfig { dry_run: false, display, force_backend: Some(backend) },
+            ExecutorConfig { dry_run: false, display, ghost: None, force_backend: Some(backend) },
             server,
             backend,
             Arc::new(OverlayState::new()),
@@ -2829,7 +2868,12 @@ mod tests {
         let observed = Arc::clone(&state);
         let (cancel, signal) = tokio::sync::watch::channel(false);
         let exec = DesktopCommandExecutor::new_with_resolved_backend(
-            ExecutorConfig { dry_run: false, display: test_display(), force_backend: Some(InputBackendKind::Enigo) },
+            ExecutorConfig {
+                dry_run: false,
+                display: test_display(),
+                ghost: None,
+                force_backend: Some(InputBackendKind::Enigo),
+            },
             DisplayServer::X11,
             InputBackendKind::Enigo,
             Arc::new(OverlayState::new()),
@@ -3200,7 +3244,7 @@ mod tests {
         overlay.apply_command(&seed);
 
         let exec = DesktopCommandExecutor::new(
-            ExecutorConfig { dry_run: true, display: test_display(), force_backend: None },
+            ExecutorConfig { dry_run: true, display: test_display(), ghost: None, force_backend: None },
             Arc::clone(&overlay),
         )
         .unwrap();
@@ -3317,6 +3361,7 @@ mod tests {
             ExecutorConfig {
                 dry_run: false,
                 display: test_display(),
+                ghost: None,
                 force_backend: Some(InputBackendKind::Unavailable),
             },
             Arc::new(OverlayState::new()),
@@ -3361,6 +3406,7 @@ mod tests {
             ExecutorConfig {
                 dry_run: false,
                 display: test_display(),
+                ghost: None,
                 force_backend: Some(InputBackendKind::Unavailable),
             },
             Arc::new(OverlayState::new()),
@@ -3378,7 +3424,7 @@ mod tests {
             [InputBackendKind::LinuxPerfuncted, InputBackendKind::LinuxWaylandPortal, InputBackendKind::LinuxYdotool]
         {
             let result = DesktopCommandExecutor::new(
-                ExecutorConfig { dry_run: false, display: test_display(), force_backend: Some(backend) },
+                ExecutorConfig { dry_run: false, display: test_display(), ghost: None, force_backend: Some(backend) },
                 Arc::new(OverlayState::new()),
             );
             assert!(matches!(result, Err(PlatformError::Input(msg)) if msg == format!("{backend:?} requires Linux")));
@@ -3395,7 +3441,7 @@ mod tests {
                 Err(PlatformError::Input("must not be called in dry-run".into()))
             });
             let exec = DesktopCommandExecutor::new_with_driver_factory(
-                ExecutorConfig { dry_run: true, display: test_display(), force_backend: Some(forced) },
+                ExecutorConfig { dry_run: true, display: test_display(), ghost: None, force_backend: Some(forced) },
                 Arc::new(OverlayState::new()),
                 factory,
                 CoordMode::WaylandLogical,
@@ -3460,7 +3506,7 @@ mod tests {
             is_primary: true,
         };
         let exec = DesktopCommandExecutor::new_with_driver_factory(
-            ExecutorConfig { dry_run: false, display, force_backend: Some(InputBackendKind::Enigo) },
+            ExecutorConfig { dry_run: false, display, ghost: None, force_backend: Some(InputBackendKind::Enigo) },
             Arc::new(OverlayState::new()),
             factory,
             CoordMode::CursorAbsoluteFallback,

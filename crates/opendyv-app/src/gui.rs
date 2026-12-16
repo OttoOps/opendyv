@@ -513,7 +513,11 @@ mod tests {
             scale_factor: 1.0,
             is_primary: true,
         };
-        DesktopCommandExecutor::new(ExecutorConfig { display, dry_run: true, force_backend: None }, overlay).unwrap()
+        DesktopCommandExecutor::new(
+            ExecutorConfig { display, dry_run: true, ghost: None, force_backend: None },
+            overlay,
+        )
+        .unwrap()
     }
 
     async fn execute(executor: &DesktopCommandExecutor, command: serde_json::Value) -> CommandExecutionResult {

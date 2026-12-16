@@ -25,6 +25,7 @@ unicode-segmentation.workspace = true
 xcap.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+anyhow.workspace = true
 ashpd.workspace = true
 cpal = { workspace = true, features = ["pipewire"] }
 dbus.workspace = true
@@ -33,7 +34,10 @@ pipewire.workspace = true
 pulseaudio.workspace = true
 reis.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
+wayland-protocols-misc.workspace = true
+wayland-protocols-wlr.workspace = true
 x11rb.workspace = true
 xkbcommon.workspace = true

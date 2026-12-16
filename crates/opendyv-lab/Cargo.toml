@@ -50,8 +50,3 @@ reqwest.workspace = true
 base64.workspace = true
 libc.workspace = true
 opendyv-platform = { path = "../opendyv-platform" }
-reis.workspace = true
-wayland-client.workspace = true
-wayland-protocols-misc.workspace = true
-wayland-protocols-wlr.workspace = true
-xkbcommon.workspace = true

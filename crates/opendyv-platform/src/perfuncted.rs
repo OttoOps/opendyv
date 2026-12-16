@@ -2267,6 +2267,7 @@ esac
                 ExecutorConfig {
                     dry_run,
                     display: display.clone(),
+                    ghost: None,
                     force_backend: Some(InputBackendKind::LinuxPerfuncted),
                 },
                 Arc::new(OverlayState::new()),

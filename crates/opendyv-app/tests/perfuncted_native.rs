@@ -357,7 +357,7 @@ fn x11_output() -> DisplayInfo {
 
 fn executor_on(dry_run: bool, display: DisplayInfo) -> DesktopCommandExecutor {
     DesktopCommandExecutor::new(
-        ExecutorConfig { dry_run, display, force_backend: Some(InputBackendKind::LinuxPerfuncted) },
+        ExecutorConfig { dry_run, display, ghost: None, force_backend: Some(InputBackendKind::LinuxPerfuncted) },
         Arc::new(OverlayState::new()),
     )
     .unwrap()

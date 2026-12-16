@@ -90,6 +90,7 @@ fn backend_cli_name(backend: InputBackendKind) -> &'static str {
         InputBackendKind::LinuxYdotool => "linux_ydotool",
         InputBackendKind::LinuxPerfuncted => "linux_perfuncted",
         InputBackendKind::Unavailable => "unavailable",
+        InputBackendKind::LinuxGhost => "linux_ghost",
         InputBackendKind::DryRun => "dry_run",
     }
 }
@@ -156,7 +157,7 @@ fn run_probe_input_inner(control_socket: &Path, dry_run: bool, force_backend: Op
 
     let overlay = Arc::new(OverlayState::new());
     let executor = DesktopCommandExecutor::new(
-        ExecutorConfig { dry_run, display: display.clone(), force_backend: detected_backend },
+        ExecutorConfig { dry_run, display: display.clone(), ghost: None, force_backend: detected_backend },
         overlay,
     )
     .context("DesktopCommandExecutor::new failed in probe-input")?;

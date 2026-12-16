@@ -1898,7 +1898,12 @@ mod tests {
             ))
         });
         let exec = DesktopCommandExecutor::new_with_driver_factory(
-            ExecutorConfig { dry_run: false, display, force_backend: Some(InputBackendKind::LinuxYdotool) },
+            ExecutorConfig {
+                dry_run: false,
+                display,
+                ghost: None,
+                force_backend: Some(InputBackendKind::LinuxYdotool),
+            },
             Arc::new(OverlayState::new()),
             factory,
             CoordMode::WaylandYdotoolPhysical,
