@@ -58,8 +58,10 @@ fn own_cgroup() -> Result<PathBuf> {
 
 impl Apps {
     /// Creates `name` below this process's own cgroup, or fails when the kernel cannot freeze and kill it.
-    pub fn create(name: &str) -> Result<Arc<Self>> {
+    /// `record` stores the path first, so a crash at any later point leaves a cgroup stale cleanup can find.
+    pub fn create(name: &str, record: impl FnOnce(&Path) -> Result<()>) -> Result<Arc<Self>> {
         let path = own_cgroup()?.join(name);
+        record(&path)?;
         if let Err(err) = fs::create_dir(&path) {
             bail!(
                 "ghost write confinement is unavailable: cannot create the ghost application cgroup in {} ({err})",

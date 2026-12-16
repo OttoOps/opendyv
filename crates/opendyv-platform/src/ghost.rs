@@ -271,9 +271,7 @@ mod tests {
             Err(err) => panic!("{err}"),
         };
         let runtime = ghost.runtime_dir().to_owned();
-        let apps = std::fs::read_to_string(runtime.join("owner.json")).unwrap();
-        let apps: serde_json::Value = serde_json::from_str(&apps).unwrap();
-        let apps = std::path::PathBuf::from(apps["apps"].as_str().unwrap());
+        let apps = std::path::PathBuf::from(std::fs::read_to_string(runtime.join("apps")).unwrap());
         assert!(apps.join("cgroup.freeze").exists());
         assert!(!ghost.target().eis_socket().exists());
         let home = std::env::var("HOME").unwrap();

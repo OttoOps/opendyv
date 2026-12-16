@@ -38,8 +38,10 @@ in the workspace.
 
 Landlock does not cover file metadata, so the seccomp filter refuses
 the calls that change it on any file: `chmod`, `chown`, timestamp and
-extended attribute calls, and the filesystem flag, attribute and btrfs
-`ioctl` families. It also refuses `io_uring`, which could reach those
+extended attribute calls, and every `ioctl` of the generic, XFS, btrfs,
+f2fs, FAT, bcachefs and OCFS2 filesystem families. Some of those change
+metadata without the write direction bit, such as setting an fscrypt
+policy, so the filter refuses the read-only ones too. It also refuses `io_uring`, which could reach those
 operations without a system call. A system call from another
 architecture ABI kills the process.
 
@@ -65,7 +67,8 @@ the review and the export all see the bytes the user approved.
 
 Stop a branch with `cgroup.kill`, which reaches every application
 however it detached. The cgroup path is recorded with the ghost's owner
-identity, so stale cleanup after a crash kills and removes it too.
+identity before the cgroup exists, so stale cleanup after a crash at
+any point kills and removes it too.
 
 ## Consequences
 
@@ -78,9 +81,9 @@ Applications cannot write to `/tmp`, `/dev/shm` or devices other than
 `/dev/null`, and cannot connect to the user's audio server, system bus,
 or other local services on pathname or abstract sockets. Programs lose
 those features inside a branch. Programs that change file modes,
-timestamps or extended attributes get `EPERM`, also inside the
-workspace, so an editor that preserves a file's mode on save may report
-an error.
+timestamps or extended attributes, or read filesystem flags, get
+`EPERM`, also inside the workspace, so an editor that preserves a file's
+mode on save may report an error.
 
 Network access is unchanged, so a branch can still reach local TCP and
 UDP services, and a service listening there could write on its behalf.

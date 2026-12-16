@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -22,8 +23,6 @@ struct Identity {
     pid: u32,
     start: u64,
     scope: Option<String>,
-    #[serde(default)]
-    apps: Option<PathBuf>,
 }
 
 fn stat(pid: u32) -> io::Result<(u8, u32, u64)> {
@@ -104,10 +103,6 @@ fn systemctl(args: &[&str]) -> bool {
 
 impl Identity {
     fn terminate(&self, dir: &Path) -> Result<()> {
-        if let Some(apps) = &self.apps {
-            ensure!(super::cgroup::owned(apps, &apps_name(dir)), "unexpected ghost application cgroup");
-            super::cgroup::kill(apps)?;
-        }
         if let Some(scope) = &self.scope {
             ensure!(scope == &scope_name(dir), "unexpected ghost scope");
             if systemctl(&["kill", "--signal=KILL", scope]) {
@@ -175,6 +170,15 @@ fn reserve(root: &Path) -> Result<(PathBuf, File)> {
         match lock.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => continue,
+            Err(err) => return Err(err.into()),
+        }
+        match fs::read(path.join("apps")) {
+            Ok(apps) => {
+                let apps = PathBuf::from(std::ffi::OsString::from_vec(apps));
+                ensure!(super::cgroup::owned(&apps, &apps_name(&path)), "unexpected ghost application cgroup");
+                super::cgroup::kill(&apps)?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
         match fs::read(path.join("owner.json")) {
@@ -293,7 +297,10 @@ impl Supervisor {
             }
             let bus = dir.join("bus");
             fs::write(dir.join("dbus.conf"), include_str!("dbus.conf").replace("BUS_PATH", &bus.to_string_lossy()))?;
-            let apps = super::cgroup::Apps::create(&apps_name(dir))?;
+            let apps = super::cgroup::Apps::create(&apps_name(dir), |path| {
+                fs::write(dir.join("apps.tmp"), path.as_os_str().as_bytes())?;
+                Ok(fs::rename(dir.join("apps.tmp"), dir.join("apps"))?)
+            })?;
             this.confined = Some(Confined { workspace, apps, confinement: None, launched: Vec::new() });
         }
         let dir = &this.dir;
@@ -378,8 +385,7 @@ impl Supervisor {
             }
             result => result?,
         };
-        let apps = self.confined.as_ref().map(|confined| confined.apps.path().to_owned());
-        let identity = Identity { pid, start: process(pid)?.1, scope, apps };
+        let identity = Identity { pid, start: process(pid)?.1, scope };
         fs::write(self.dir.join("owner.tmp"), serde_json::to_vec(&identity)?)?;
         fs::rename(self.dir.join("owner.tmp"), self.dir.join("owner.json"))?;
         self.identity = Some(identity);
@@ -691,13 +697,38 @@ setsid -f sh -c 'echo "$$" > "$OPENDYV_GHOST_TEST_DIR/detached"; exec sleep 60'
     }
 
     #[test]
+    fn cleanup_kills_the_application_cgroup_of_a_ghost_that_crashed_before_its_owner_file() {
+        let root = tempfile::tempdir().unwrap();
+        let stale = root.path().join("ghost-crashed");
+        fs::create_dir(&stale).unwrap();
+        let record = |path: &Path| Ok(fs::write(stale.join("apps"), path.as_os_str().as_bytes())?);
+        let apps = match super::super::cgroup::Apps::create(&apps_name(&stale), record) {
+            Ok(apps) => apps,
+            Err(err) if err.to_string().contains("confinement is unavailable") => return,
+            Err(err) => panic!("{err:#}"),
+        };
+        let mut app = Command::new("sleep").arg("30").spawn().unwrap();
+        fs::write(apps.path().join("cgroup.procs"), app.id().to_string()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let forged = other.path().join("ghost-forged");
+        fs::create_dir(&forged).unwrap();
+        fs::write(forged.join("apps"), apps.path().as_os_str().as_bytes()).unwrap();
+        let err = reserve(other.path()).err().unwrap();
+        assert!(err.to_string().contains("unexpected ghost application cgroup"), "{err}");
+        assert!(app.try_wait().unwrap().is_none());
+        let (_dir, _guard) = reserve(root.path()).unwrap();
+        assert!(!app.wait().unwrap().success());
+        assert!(!apps.path().exists() && !stale.exists());
+    }
+
+    #[test]
     fn cleanup_skips_locked_ghost_and_reused_pid() {
         let root = tempfile::tempdir().unwrap();
         let (live, _guard) = reserve(root.path()).unwrap();
         let stale = root.path().join("ghost-stale");
         fs::create_dir(&stale).unwrap();
         let mut unrelated = Command::new("sleep").arg("10").spawn().unwrap();
-        let fake = Identity { pid: unrelated.id(), start: 0, scope: None, apps: None };
+        let fake = Identity { pid: unrelated.id(), start: 0, scope: None };
         fs::write(stale.join("owner.json"), serde_json::to_vec(&fake).unwrap()).unwrap();
         let (_new, _guard2) = reserve(root.path()).unwrap();
         assert!(unrelated.try_wait().unwrap().is_none());
