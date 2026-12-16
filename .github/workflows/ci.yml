@@ -22,12 +22,15 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      platforms: ${{ steps.platforms.outputs.platforms }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Test Linux CI image selection
         run: lab/test-ci-image
+      - name: Test macOS scope selection
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
       - name: Does the change touch the build or the tests
         id: diff
         env:
@@ -56,6 +59,28 @@ jobs:
           printf '%s\n' "$files"
           echo "code=$code"
           echo "code=$code" >> "$GITHUB_OUTPUT"
+      - name: Does the change need macOS
+        id: platforms
+        env:
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          PLATFORMS: >-
+            [
+            {"os": "ubuntu-latest", "target": "x86_64-unknown-linux-gnu",
+            "artifact": "opendyv-linux-x86_64", "bin": "lab-cache/target/release/opendyv",
+            "cargo": "lab/container cargo"},
+            {"os": "windows-latest", "target": "x86_64-pc-windows-msvc",
+            "artifact": "opendyv-windows-x86_64.exe", "bin": "target/release/opendyv.exe"},
+            {"os": "macos-15", "target": "aarch64-apple-darwin",
+            "artifact": "opendyv-macos-arm64", "bin": "target/release/opendyv"}
+            ]
+        run: |
+          macos=true
+          if [ -n "$BASE" ]; then
+            macos=$(python3 -B .github/scripts/macos_scope.py "$BASE")
+          fi
+          echo "macos=$macos"
+          platforms=$(jq -c --argjson macos "$macos" 'map(select($macos or .os != "macos-15"))' <<< "$PLATFORMS")
+          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
 
   candidate-image:
     if: >-
@@ -87,21 +112,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact: opendyv-linux-x86_64
-            bin: lab-cache/target/release/opendyv
-            cargo: lab/container cargo
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: opendyv-windows-x86_64.exe
-            bin: target/release/opendyv.exe
-          # macOS remains paused during Linux bring-up (#15).
-          # - os: macos-latest
-          #   target: aarch64-apple-darwin
-          #   artifact: opendyv-macos-arm64
-          #   bin: target/release/opendyv
+        include: ${{ fromJSON(needs.changes.outputs.platforms) }}
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TERM_COLOR: always

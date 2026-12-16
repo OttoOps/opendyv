@@ -152,8 +152,11 @@ the triage labels.
 later. CI checks formatting, runs Clippy and the workspace tests, builds
 the release binary, and runs the isolated Linux X11 and Wayland lab smoke
 tests (`lab-smoke` on `ubuntu-latest`; see
-[docs/validation-lab.md](../docs/validation-lab.md)). To change workflows,
-also install [actionlint](https://github.com/rhysd/actionlint).
+[docs/validation-lab.md](../docs/validation-lab.md)). It checks Linux and
+Windows on every code change, and macOS when the change can behave
+differently there ([ADR-0005](../docs/adr/0005-macos-ci-scope.md)). To
+change workflows, also install
+[actionlint](https://github.com/rhysd/actionlint).
 
 On Debian/Ubuntu Linux, install the native libraries required for Wayland, X11,
 PipeWire, D-Bus, ALSA, OpenH264/bindgen, and EGL:
@@ -196,6 +199,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 actionlint                          # when you change a workflow
 bash .github/scripts/test_ai_review_gate.sh  # offline gate tests
+python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'  # CI scope tests
 ```
 
 `cargo fmt --all` applies the formatting rather than just reporting it.
