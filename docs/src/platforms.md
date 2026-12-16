@@ -54,6 +54,30 @@ See the [launch options](cli.md#ghost-desktop-options) and
 - **X11**: uses direct bounded X11 MIT-SHM with automatic `GetImage` fallback
   via `x11rb`.
 
+### Annotations on the desktop
+
+During a session on your own desktop, `opendyv run`, `gui` and `mcp` draw
+Skydive's callouts, ink and shapes in a transparent window over the shared
+display. The window never takes focus or input, so clicks and keystrokes go
+to the windows beneath it. It draws the same pixels at the same places as the
+video and the launcher preview. Ghost desktops never get one.
+
+- **X11.** The window is a 32-bit ARGB override-redirect window with an
+  empty SHAPE 1.1 input shape, shown while a compositing manager runs, as
+  one does on most desktop environments. Without one there is no window,
+  since the screen beneath would show through only as black.
+- **Wayland.** The window is a `wlr-layer-shell` surface on the overlay
+  layer with an empty input region, on compositors that offer the protocol,
+  such as Sway, Hyprland and KDE Plasma. GNOME offers none.
+
+While the window is on screen, the video carries it as captured, so each
+drawing reaches Skydive once. Without a window, such as on GNOME Wayland or
+an X11 desktop with no compositing manager, the client logs why, and the
+launcher preview and the video still show the drawings.
+`--no-desktop-overlay` keeps the drawings off your screen. Windows and macOS
+draw them only in the video and the preview so far. See
+[ADR-0007](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0007-desktop-annotation-overlay.md).
+
 ### X11 input
 
 X11 input uses the XTEST extension through `enigo` and `libxdo`. To opt

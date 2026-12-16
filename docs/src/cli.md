@@ -198,6 +198,10 @@ session ends the run.
   still negotiates its video track, and audio remains enabled unless
   `--no-audio` is also passed. Pass `--no-video --no-audio` for signaling and
   DataChannel only.
+- `--no-desktop-overlay`: keep annotations off the local screen. By default,
+  on Linux, a click-through window over the shared display shows them; see
+  [Annotations on the desktop](platforms.md#annotations-on-the-desktop). The
+  video and the launcher preview show them either way.
 - `--no-audio`: disable microphone capture, remote audio playback, and WebRTC
   audio track negotiation without opening any audio device. For a text-only
   session without a display, use `--dry-run --no-video --no-audio` with
@@ -708,8 +712,8 @@ The annotation preview places pixel coordinates on the picture the session
 last sent, which `--max-width` can make smaller than the desktop. Before the
 first frame, and with `--no-video`, it treats them as desktop units.
 
-Clear or `/clear` removes the annotations from the preview and the shared
-video and sends `annotations.clear` when connected. To end the session, choose Disconnect or STOP, press Esc
+Clear or `/clear` removes the annotations from the preview, the desktop and
+the shared video and sends `annotations.clear` when connected. To end the session, choose Disconnect or STOP, press Esc
 with the launcher focused, or close the window. The launcher waits for
 input release and for capture and audio workers to exit before you can
 connect again.

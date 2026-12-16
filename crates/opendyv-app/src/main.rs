@@ -122,6 +122,7 @@ Branches are named or addressed by the id their events carry. Events: checkpoint
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "fork refuses to run off Linux"))]
 #[command(
     mut_arg("ghost", |arg| arg.hide(true)),
+    mut_arg("no_desktop_overlay", |arg| arg.hide(true)),
     mut_arg("ghost_size", |arg| arg.requires(clap::builder::Resettable::Reset)),
     mut_arg("launch", |arg| arg.requires(clap::builder::Resettable::Reset))
 )]
@@ -217,6 +218,8 @@ struct SessionFlags {
     /// Disable screen capture/video stream without changing audio
     #[arg(long)]
     no_video: bool,
+    #[arg(long, help = "Keep annotations off the local screen; the video and the launcher preview still show them")]
+    no_desktop_overlay: bool,
     #[arg(long, help = "Show one local inbound audio summary when the session ends")]
     audio_summary: bool,
     #[arg(long, help = "Log local outbound audio counters every five seconds and at session end")]
@@ -293,6 +296,7 @@ impl SessionFlags {
             max_width: self.max_width,
             dry_run: self.dry_run,
             no_video: self.no_video,
+            desktop_overlay: !self.no_desktop_overlay,
             no_audio,
             audio_summary: self.audio_summary,
             outbound_audio_summary: self.outbound_audio_summary,
