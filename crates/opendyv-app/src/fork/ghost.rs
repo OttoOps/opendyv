@@ -220,7 +220,8 @@ impl Drop for Session {
     fn drop(&mut self) {
         drop(self.stop.take());
         if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = self.exited.recv_timeout(SESSION_STOP) {
-            tracing::warn!("branch session did not stop within {SESSION_STOP:?}");
+            tracing::warn!("branch session did not stop within {SESSION_STOP:?}, still waiting");
+            let _ = self.exited.recv();
         }
     }
 }

@@ -211,7 +211,9 @@ fn restrict(ruleset: RawFd, filter: &[libc::sock_filter]) -> io::Result<()> {
 }
 
 /// Landlock does not cover metadata, so a seccomp filter refuses the calls that change it on any file.
-/// Some filesystem ioctls change metadata without the write direction bit, so whole ioctl families are refused.
+/// Filesystems keep adding ioctls that change metadata through read-only descriptors, so only ioctl families that
+/// cannot reach file metadata pass, and the rest report ENOTTY. Landlock refuses device ioctls on top of that.
+/// System V and POSIX IPC objects of other processes are refused, since Landlock does not scope them.
 /// `clone3` could start a process in another cgroup, beyond freeze and kill, so it reports ENOSYS and libc falls
 /// back to `clone`, which cannot choose a cgroup. Native AIO reports ENOSYS too, because a request
 /// submitted before a freeze can still write afterwards. Terminal input injection is refused as well.
@@ -228,7 +230,7 @@ mod filter {
     const ARG1_LOW: u32 = 24;
     const X32: u32 = 0x4000_0000;
     const IOC_TYPE: u32 = 0xff00;
-    const FILESYSTEM_IOCTLS: [u32; 8] = [0x6600, 0x5800, 0x7600, 0x9400, 0xf500, 0x7200, 0xbc00, 0x6f00];
+    const ALLOWED_IOCTLS: [u32; 9] = [0x5400, 0x8900, 0x8b00, 0x0000, 0xb700, 0x6200, 0x3e00, 0xaa00, 0x2100];
 
     #[cfg(target_arch = "x86_64")]
     const AUDIT_ARCH: Option<u32> = Some(0xC000_003E);
@@ -244,6 +246,7 @@ mod filter {
         Deny,
         Kill,
         Unsupported,
+        NotTerminal,
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -267,6 +270,24 @@ mod filter {
             libc::SYS_io_uring_setup,
             libc::SYS_io_uring_enter,
             libc::SYS_io_uring_register,
+            libc::SYS_shmget,
+            libc::SYS_shmat,
+            libc::SYS_shmdt,
+            libc::SYS_shmctl,
+            libc::SYS_msgget,
+            libc::SYS_msgsnd,
+            libc::SYS_msgrcv,
+            libc::SYS_msgctl,
+            libc::SYS_semget,
+            libc::SYS_semop,
+            libc::SYS_semtimedop,
+            libc::SYS_semctl,
+            libc::SYS_mq_open,
+            libc::SYS_mq_unlink,
+            libc::SYS_mq_timedsend,
+            libc::SYS_mq_timedreceive,
+            libc::SYS_mq_notify,
+            libc::SYS_mq_getsetattr,
         ];
         #[cfg(target_arch = "x86_64")]
         calls.extend([
@@ -306,8 +327,8 @@ mod filter {
             (JEQ, libc::TIOCLINUX as u32, To::Deny, To::Next),
             (AND, IOC_TYPE, To::Next, To::Next),
         ]);
-        body.extend(FILESYSTEM_IOCTLS.map(|kind| (JEQ, kind, To::Deny, To::Next)));
-        body.last_mut().unwrap().3 = To::Allow;
+        body.extend(ALLOWED_IOCTLS.map(|kind| (JEQ, kind, To::Allow, To::Next)));
+        body.last_mut().unwrap().3 = To::NotTerminal;
         let end = body.len();
         let offset = |at: usize, to: To| -> u8 {
             let target = match to {
@@ -316,6 +337,7 @@ mod filter {
                 To::Deny => end + 1,
                 To::Kill => end + 2,
                 To::Unsupported => end + 3,
+                To::NotTerminal => end + 4,
             };
             (target - at - 1) as u8
         };
@@ -329,6 +351,7 @@ mod filter {
             libc::sock_filter { code: RET, jt: 0, jf: 0, k: libc::SECCOMP_RET_ERRNO | libc::EPERM as u32 },
             libc::sock_filter { code: RET, jt: 0, jf: 0, k: libc::SECCOMP_RET_KILL_PROCESS },
             libc::sock_filter { code: RET, jt: 0, jf: 0, k: libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32 },
+            libc::sock_filter { code: RET, jt: 0, jf: 0, k: libc::SECCOMP_RET_ERRNO | libc::ENOTTY as u32 },
         ]);
         Ok(program)
     }
@@ -450,15 +473,31 @@ mod tests {
                     errno(libc::fremovexattr(raw, attribute).into()),
                     errno(libc::syscall(452, libc::AT_FDCWD, name.as_ptr(), 0o600, 0)),
                     errno(libc::syscall(libc::SYS_io_uring_setup, 1, params.as_mut_ptr())),
+                    errno(libc::ioctl(raw, libc::TIOCSTI, c"x".as_ptr()).into()),
+                    errno(libc::ioctl(raw, libc::TIOCLINUX, c"\x03".as_ptr()).into()),
+                    errno(libc::shmget(libc::IPC_PRIVATE, 4096, 0o600).into()),
+                    errno(libc::shmat(0, std::ptr::null(), 0) as libc::c_long),
+                    errno(libc::msgget(libc::IPC_PRIVATE, 0o600).into()),
+                    errno(libc::semget(libc::IPC_PRIVATE, 1, 0o600).into()),
+                    errno(libc::syscall(libc::SYS_mq_open, c"opendyv".as_ptr(), libc::O_RDWR, 0, 0)),
+                ];
+                let ioctls = [
                     errno(libc::ioctl(raw, 0x4008_6602, &mut flags).into()),
                     errno(libc::ioctl(raw, 0x401c_5820, fsx.as_mut_ptr()).into()),
                     errno(libc::ioctl(raw, 0x4004_9409, raw).into()),
                     errno(libc::ioctl(dir.as_raw_fd(), 0x800c_6613, policy.as_mut_ptr()).into()),
                     errno(libc::ioctl(raw, 0x8008_6601, &mut flags).into()),
                     errno(libc::ioctl(raw, 0x4004_7211, &mut flags).into()),
-                    errno(libc::ioctl(raw, libc::TIOCSTI, c"x".as_ptr()).into()),
-                    errno(libc::ioctl(raw, libc::TIOCLINUX, c"\x03".as_ptr()).into()),
+                    errno(libc::ioctl(dir.as_raw_fd(), 0x4010_9705, policy.as_mut_ptr()).into()),
                 ];
+                let (mut pipe, mut queued) = ([0; 2], 0);
+                assert_eq!(libc::pipe(pipe.as_mut_ptr()), 0);
+                let allowed = [
+                    errno(libc::ioctl(pipe[0], libc::FIONREAD, &mut queued).into()),
+                    errno(libc::ioctl(raw, libc::FIOCLEX).into()),
+                ];
+                libc::close(pipe[0]);
+                libc::close(pipe[1]);
                 let mut args = [0u64; 11];
                 args[0] = 0x2_0000_0000;
                 args[10] = raw as u64;
@@ -469,14 +508,16 @@ mod tests {
                     errno(libc::syscall(libc::SYS_io_submit, context, 0, std::ptr::null::<usize>())),
                 ];
                 let spawned = std::process::Command::new("/bin/true").status().unwrap().success();
-                (errors, clone3, spawned)
+                (errors, ioctls, allowed, clone3, spawned)
             }
         })
         .join()
         .unwrap();
         drop(ruleset);
-        let (errors, clone3, spawned) = errors;
-        assert_eq!(errors, [Some(libc::EPERM); 17]);
+        let (errors, ioctls, allowed, clone3, spawned) = errors;
+        assert_eq!(errors, [Some(libc::EPERM); 16]);
+        assert_eq!(ioctls, [Some(libc::ENOTTY); 7]);
+        assert_eq!(allowed, [Some(0); 2]);
         assert_eq!(clone3, [Some(libc::ENOSYS); 3]);
         assert!(spawned);
         let after = fs::metadata(&outside).unwrap();
