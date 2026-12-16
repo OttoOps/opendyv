@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 const CREATE_RULESET_VERSION: u32 = 1;
 const RULE_PATH_BENEATH: u32 = 1;
-const MINIMUM_ABI: i64 = 9;
+const MINIMUM_ABI: libc::c_long = 9;
 
 const WRITE_FILE: u64 = 1 << 1;
 const REMOVE_DIR: u64 = 1 << 4;
@@ -55,10 +55,10 @@ struct PathBeneathAttr {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static ABI_OVERRIDE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    pub(super) static ABI_OVERRIDE: std::cell::Cell<Option<libc::c_long>> = const { std::cell::Cell::new(None) };
 }
 
-fn abi() -> io::Result<i64> {
+fn abi() -> io::Result<libc::c_long> {
     #[cfg(test)]
     if let Some(abi) = ABI_OVERRIDE.with(std::cell::Cell::get) {
         return if abi < 0 { Err(io::Error::from_raw_os_error(-abi as i32)) } else { Ok(abi) };
@@ -640,9 +640,11 @@ mod tests {
     #[test]
     fn missing_or_old_landlock_refuses_to_build_a_ruleset() {
         let dir = tempfile::tempdir().unwrap();
-        for (abi, expected) in
-            [(-libc::ENOSYS as i64, "not enabled"), (-libc::EOPNOTSUPP as i64, "not enabled"), (8, "ABI 8")]
-        {
+        for (abi, expected) in [
+            (libc::c_long::from(-libc::ENOSYS), "not enabled"),
+            (libc::c_long::from(-libc::EOPNOTSUPP), "not enabled"),
+            (8, "ABI 8"),
+        ] {
             ABI_OVERRIDE.with(|cell| cell.set(Some(abi)));
             let error = Ruleset::new(&[dir.path()], &[]).err().unwrap().to_string();
             ABI_OVERRIDE.with(|cell| cell.set(None));
