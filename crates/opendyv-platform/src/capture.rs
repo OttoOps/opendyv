@@ -399,7 +399,7 @@ impl H264ScreenCapturer {
         }
 
         if let Some(annotations) = &mut self.annotations {
-            annotations.paint(&mut frame.rgba, frame.width, frame.height, &self.display);
+            annotations.paint(&mut frame.rgba, frame.width, frame.height, (self.target_width, self.target_height));
         }
 
         let scaled;
