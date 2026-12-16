@@ -27,6 +27,7 @@ const SCROLL_CHUNK_TICKS: i32 = 4;
 /// Maximum cleanup attempts per held input before retiring it from retry tracking.
 /// Allows an initial release attempt plus one retry so transient errors recover while repeated
 /// cancel -> shutdown -> drop cleanup stays bounded against a stalled backend.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const MAX_HELD_RELEASE_ATTEMPTS: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

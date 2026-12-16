@@ -837,7 +837,7 @@ mod xcap_backend {
 
     use super::{CaptureBackend, CaptureTarget, CapturedFrame, OpenedBackend, resolve_capture_target};
     use crate::PlatformError;
-    use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo};
+    use crate::display::{DisplayCoordinateSpace, DisplayDiscovery};
 
     struct XcapMonitorBackend {
         monitor: Option<Monitor>,

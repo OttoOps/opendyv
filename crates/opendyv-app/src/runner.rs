@@ -585,6 +585,7 @@ async fn connect_with_capture<S, C: ScreenCapturer, F: Future<Output = ()>>(
     result.map(|_| None)
 }
 
+#[cfg(unix)]
 fn join_thread_on_drop(handle: JoinHandle<()>) {
     match tokio::runtime::Handle::try_current() {
         Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -1499,6 +1500,7 @@ mod windows_stdin {
     // SAFETY: Win32 HANDLEs can be transferred across threads.
     unsafe impl Send for OwnedWinHandle {}
 
+    #[cfg(test)]
     impl OwnedWinHandle {
         pub(super) fn raw(&self) -> *mut c_void {
             self.0

@@ -6,7 +6,9 @@
 //! checks. No probe opens a desktop consent dialog, activates a D-Bus or systemd socket-activated
 //! daemon, injects input, or opens `/dev/uinput`.
 
+#[cfg(any(target_os = "linux", test))]
 use std::ffi::OsStr;
+#[cfg(any(target_os = "linux", test))]
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -16,8 +18,11 @@ use crate::audio::AudioDeviceSummary;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery};
 use crate::input::InputBackendKind;
 
+#[cfg(any(target_os = "linux", test))]
 const SOURCE_TYPE_MONITOR: u32 = 1;
+#[cfg(any(target_os = "linux", test))]
 const DEVICE_TYPE_KEYBOARD: u32 = 1;
+#[cfg(any(target_os = "linux", test))]
 const DEVICE_TYPE_POINTER: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +172,7 @@ pub struct LinuxCapabilities {
 
 /// Sanitizes `$XDG_SESSION_TYPE` for diagnostic output, keeping only lowercase ASCII identifier
 /// characters (`a-z`, `0-9`, `-`, `_`, `.`) up to 32 bytes so control characters never reach logs or JSON.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn sanitize_session_type(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
@@ -181,6 +187,7 @@ pub(crate) fn sanitize_session_type(raw: Option<&str>) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_screencast_properties(
     version: Option<u32>,
     available_source_types: Option<u32>,
@@ -196,6 +203,7 @@ pub(crate) fn parse_screencast_properties(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_remote_desktop_properties(
     version: Option<u32>,
     available_device_types: Option<u32>,
@@ -215,6 +223,7 @@ pub(crate) fn parse_remote_desktop_properties(
 
 /// Resolves PipeWire Unix socket paths using the same `$PIPEWIRE_REMOTE` / `$PIPEWIRE_RUNTIME_DIR`
 /// / `$XDG_RUNTIME_DIR` rules as `libpipewire`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn pipewire_socket_candidates(
     pipewire_remote: Option<&OsStr>,
     pipewire_runtime_dir: Option<&OsStr>,
@@ -457,7 +466,7 @@ fn evaluate_capture_readiness(
             } else {
                 ReadinessCheck {
                     status: ReadinessStatus::Ready,
-                    summary: format!("Windows DXGI capture ready ({} display(s))", displays.len()),
+                    summary: format!("Windows GDI capture ready ({} display(s))", displays.len()),
                     remediation: Vec::new(),
                 }
             }

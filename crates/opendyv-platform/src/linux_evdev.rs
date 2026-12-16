@@ -1,13 +1,18 @@
 //! Shared Linux `input-event-codes.h` evdev keycode and mouse button mappings
 //! used by the Wayland `ydotool` driver and the Portal/EIS keymap fallback.
 
-use enigo::{Button, Key};
+#[cfg(target_os = "linux")]
+use enigo::Button;
+use enigo::Key;
 
 use crate::PlatformError;
 
 // Linux evdev mouse button codes (`linux/input-event-codes.h`).
+#[cfg(target_os = "linux")]
 pub(crate) const BTN_LEFT: u32 = 0x110;
+#[cfg(target_os = "linux")]
 pub(crate) const BTN_RIGHT: u32 = 0x111;
+#[cfg(target_os = "linux")]
 pub(crate) const BTN_MIDDLE: u32 = 0x112;
 
 // Linux evdev keyboard codes (`linux/input-event-codes.h`).
@@ -109,6 +114,7 @@ impl EvdevKey {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn evdev_button_code(button: Button) -> Result<u32, PlatformError> {
     match button {
         Button::Left => Ok(BTN_LEFT),

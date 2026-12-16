@@ -147,11 +147,6 @@ pub(crate) fn probe_unix_socket_reachable(path: &Path, timeout: Duration) -> boo
     try_connect_unix_socket(path, libc::SOCK_DGRAM, timeout).is_ok()
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn probe_unix_socket_reachable(_path: &Path, _timeout: Duration) -> bool {
-    false
-}
-
 /// Checks whether the `ydotool mousemove --help` output matches the `ydotool` 1.x CLI flags
 /// (`--absolute` and `--wheel`) rather than the incompatible legacy 0.1.x CLI.
 pub(crate) fn ydotool_mousemove_help_is_compatible(output: &str) -> bool {
@@ -577,7 +572,7 @@ pub(crate) fn find_reachable_ydotoold_socket() -> Option<PathBuf> {
     find_reachable_ydotoold_socket_from(env_socket.as_deref(), xdg_runtime_dir.as_deref(), YDOTOOL_SOCKET_PROBE_TIMEOUT)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 pub(crate) fn find_reachable_ydotoold_socket_from(
     env_socket: Option<&OsStr>,
     xdg_runtime_dir: Option<&OsStr>,

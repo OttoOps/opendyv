@@ -2845,6 +2845,7 @@ fn is_alsa_null_or_dummy_output(device_id: Option<&str>, display_name: Option<&s
     false
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn validate_pulseaudio_input_source(raw_source: &str, display_name: Option<&str>) -> Result<String, PlatformError> {
     let source = validate_non_monitor_source(raw_source)?;
     if is_monitor_source(Some(&source), display_name) || is_pipewire_sink_node_name(&source, display_name) {
@@ -2855,6 +2856,7 @@ fn validate_pulseaudio_input_source(raw_source: &str, display_name: Option<&str>
     Ok(source)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn validate_pulseaudio_output_sink(raw_sink: &str, display_name: Option<&str>) -> Result<String, PlatformError> {
     let Some(sink) = normalize_resolved_source_name(raw_sink) else {
         return Err(PlatformError::AudioUnavailable(

@@ -156,7 +156,7 @@ fn diagnostics_notes(
             }
         }
         DisplayServer::Windows => {
-            notes.push("Windows detected: screen capture uses DXGI (xcap); input uses Win32 SendInput (enigo).".into());
+            notes.push("Windows detected: screen capture uses GDI (xcap); input uses Win32 SendInput (enigo).".into());
         }
         DisplayServer::MacOS => {
             notes.push("macOS detected: grant Screen Recording and Accessibility permissions in System Settings for live capture/control.".into());
