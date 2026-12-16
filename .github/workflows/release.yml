@@ -301,7 +301,9 @@ jobs:
 
   attest:
     name: attest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !cancelled() && needs.checksums.result == 'success' &&
+      startsWith(github.ref, 'refs/tags/v')
     needs: [checksums]
     runs-on: ubuntu-latest
     permissions:
@@ -318,7 +320,9 @@ jobs:
 
   publish:
     name: publish
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !cancelled() && needs.version.result == 'success' && needs.attest.result == 'success' &&
+      startsWith(github.ref, 'refs/tags/v')
     needs: [version, attest]
     runs-on: ubuntu-latest
     permissions:
