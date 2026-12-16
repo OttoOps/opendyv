@@ -181,7 +181,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         live_sessions += 1;
         verify_eis_lifecycle_traces(&traces, live_sessions)
     };
-    crate::e2e::verify_live(supervisor, context, &mut log, &mut live_barrier, &mut after_exit)?;
+    crate::e2e::verify_live(supervisor, context, &mut log, &mut live_barrier, capture_screen, &mut after_exit)?;
     crate::e2e::mcp::verify(supervisor, context, DisplayServer::Wayland, &mut log, &mut live_barrier, after_exit)?;
 
     // Full Wayland EIS command suite and teardown/cancellation release verified against opendyv-lab.

@@ -9,6 +9,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommend
   python3 \
   xvfb \
   openbox \
+  xcompmgr \
   x11-apps \
   x11-utils \
   wmctrl \

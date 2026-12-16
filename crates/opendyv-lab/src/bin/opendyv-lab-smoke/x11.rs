@@ -17,7 +17,8 @@ use crate::{
     probe_capture_without_shm, probe_displays,
 };
 
-pub const TOOLS: &[&str] = &["Xvfb", "openbox", "xprop", "xdpyinfo", "xwininfo", "xwd", "xdotool", "wmctrl"];
+pub const TOOLS: &[&str] =
+    &["Xvfb", "openbox", "xcompmgr", "xprop", "xdpyinfo", "xwininfo", "xwd", "xdotool", "wmctrl"];
 
 pub fn start(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let display = start_xvfb(supervisor, context)?;
@@ -56,6 +57,13 @@ pub fn start(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         Ok((focused == Some(support_window)).then_some(()))
     })?;
     (context.say)("session: openbox manages the screen");
+
+    supervisor.start("xcompmgr", "xcompmgr", std::iter::empty::<&str>())?;
+    supervisor.wait_for(context.timeout, "xcompmgr to composite the screen", |supervisor, until| {
+        let output = supervisor.try_run("xdotool", ["search", "--name", "^xcompmgr$"], until)?;
+        Ok(output.success().then_some(()))
+    })?;
+    (context.say)("session: xcompmgr composites the screen");
 
     Ok(())
 }
@@ -108,7 +116,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     input_verify::verify_dry_run_isolation(supervisor, &mut log, context, "x11", &[], &mut x11_barrier)?;
     crate::e2e::doctor(supervisor, context, DisplayServer::X11)?;
     crate::e2e::verify(supervisor, context, &mut log, &mut x11_barrier)?;
-    crate::e2e::verify_live(supervisor, context, &mut log, &mut x11_barrier, |_, _| Ok(()))?;
+    crate::e2e::verify_live(supervisor, context, &mut log, &mut x11_barrier, capture_screen, |_, _| Ok(()))?;
     crate::e2e::mcp::verify(supervisor, context, DisplayServer::X11, &mut log, &mut x11_barrier, |_, _| Ok(()))?;
     input_verify::verify_full_input_suite(
         supervisor,
