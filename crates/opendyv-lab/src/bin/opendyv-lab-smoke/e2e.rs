@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -184,6 +185,11 @@ fn callout_updates() -> serde_json::Result<Vec<CommandUpdate>> {
     .collect()
 }
 
+fn veil_updates() -> serde_json::Result<Vec<CommandUpdate>> {
+    let veil = json!({"type":"fill","x":0.125,"y":0.1,"size":[0.75,0.2],"style":{"color":"#00ff0080"}});
+    Ok(vec![ready_json(&json!("veil"), &veil)?])
+}
+
 fn eraser_updates() -> serde_json::Result<Vec<CommandUpdate>> {
     let eraser =
         json!({"type":"ink","ink":{"tool":"eraser","gesture":"stroke","points":[{"x":840,"y":700},{"x":930,"y":700}]}});
@@ -347,6 +353,49 @@ fn verify_callout(supervisor: &mut Supervisor, context: &Context, peer: &MockPee
             near.len()
         );
         Ok(verdict(stroke == 59 && near.is_empty() && text >= 40 && stray == 0 && rest.matches(), report))
+    })
+}
+
+pub type ScreenCapture = fn(&mut Supervisor, Instant, &Path) -> Result<Frame>;
+
+fn verify_desktop_callout(supervisor: &mut Supervisor, context: &Context, screen: ScreenCapture) -> Result<()> {
+    let path = supervisor.dir().join("desktop-callout.ppm");
+    let mut last = String::new();
+    let report = supervisor
+        .wait_for(context.timeout, "the #216 callout and pen stroke on the local screen", |supervisor, until| {
+            let frame = screen(supervisor, until, &path)?;
+            let stroke = count(&frame, 856..915, 700..701, stroke_blue);
+            let text = count(&frame, 850..960, 660..684, callout_colored);
+            last = format!("{stroke}/59 stroke pixels blue on y=700, {text} callout pixels at (850, 660)");
+            Ok((stroke == 59 && text >= 40).then(|| last.clone()))
+        })
+        .with_context(|| format!("last screen: {last}"))?;
+    (context.say)(&format!("desktop overlay: {report} on the local screen"));
+    Ok(())
+}
+
+fn blend(base: Rgb, paint: Rgb, alpha: f64) -> Rgb {
+    let mix = |b: u8, p: u8| (f64::from(b) * (1.0 - alpha) + f64::from(p) * alpha).round() as u8;
+    Rgb::new(mix(base.r, paint.r), mix(base.g, paint.g), mix(base.b, paint.b))
+}
+
+fn verify_veil_once(supervisor: &mut Supervisor, context: &Context, peer: &MockPeer) -> Result<()> {
+    let pattern = Pattern::new(WIDTH, HEIGHT).unwrap();
+    let alpha = 128.0 / 255.0;
+    wait_frame(supervisor, context, peer, "the half-transparent veil drawn once in a decoded screen frame", &|frame| {
+        let cells = (1..=2).flat_map(|row| (2..=13).map(move |column| Cell { column, row }));
+        let mut off = Vec::new();
+        let mut checked = 0;
+        for cell in cells.filter(|&cell| pattern.cell_color(cell) != Rgb::GREEN) {
+            checked += 1;
+            let found = cell_mean(frame, &pattern, cell);
+            let once = blend(pattern.cell_color(cell), Rgb::GREEN, alpha);
+            let twice = blend(once, Rgb::GREEN, alpha);
+            if color_delta(found, once) > H264_CELL_TOLERANCE || color_delta(found, once) >= color_delta(found, twice) {
+                off.push((cell, found, once));
+            }
+        }
+        Ok(verdict(off.is_empty(), format!("{} of {checked} veiled cells not blended once {off:?}", off.len())))
     })
 }
 
@@ -557,6 +606,7 @@ pub fn verify_live(
     context: &Context,
     log: &mut LogTail,
     request_marker: &mut dyn FnMut(&mut Supervisor, u64) -> Result<()>,
+    screen: ScreenCapture,
     mut after_exit: impl FnMut(&mut Supervisor, Instant) -> Result<()>,
 ) -> Result<()> {
     let wait = context.timeout;
@@ -591,10 +641,21 @@ pub fn verify_live(
                 verify_frame(supervisor, context, peer)?;
                 session.commands(supervisor, callout_updates()?)?;
                 verify_callout(supervisor, context, peer)?;
+                verify_desktop_callout(supervisor, context, screen)?;
+                session.execute_dsl_ok(supervisor, "move-over-callout", "move 885,700")?;
+                input_verify::expect_move(supervisor, log, wait, 885.0, 700.0)?;
+                session.execute_dsl_ok(supervisor, "click-through-callout", "click")?;
+                input_verify::expect_click(supervisor, log, wait, Button::Left, 885.0, 700.0, 1)?;
+                (context.say)(
+                    "desktop overlay: a click on the pen stroke at (885, 700) reached opendyv-lab beneath it",
+                );
                 session.commands(supervisor, eraser_updates()?)?;
                 verify_stroke_erased(supervisor, context, peer)?;
                 session.execute_ok(supervisor, "clear-callout", CommandBody::empty(CommandKind::ClearAnnotations))?;
                 verify_callout_cleared(supervisor, context, peer)?;
+                session.commands(supervisor, veil_updates()?)?;
+                verify_veil_once(supervisor, context, peer)?;
+                session.execute_ok(supervisor, "clear-veil", CommandBody::empty(CommandKind::ClearAnnotations))?;
             } else {
                 let holds = [("button", "hold left"), ("shift", "hold shift"), ("control", "hold ctrl")];
                 let updates =
@@ -643,6 +704,13 @@ pub fn verify_live(
             }
             let output = fs::read_to_string(supervisor.dir().join("logs").join(format!("{name}.log")))?;
             ensure!(!output.contains(token), "live session exposed the synthetic access token");
+            if scenario == Scenario::Live {
+                ensure!(
+                    output.contains("Showing annotations on the shared display")
+                        && output.contains("The desktop overlay window shows the annotations"),
+                    "the live session did not hand its annotations to the desktop overlay window"
+                );
+            }
             let remaining = || until.saturating_duration_since(Instant::now());
             after_exit(supervisor, until)?;
             if scenario != Scenario::Live {

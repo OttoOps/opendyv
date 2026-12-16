@@ -58,6 +58,7 @@ pub fn verify(
                 "gui",
                 "--dry-run",
                 "--no-audio",
+                "--no-desktop-overlay",
                 "--no-ice-servers",
                 "--no-discovery",
                 "--signaling-url",

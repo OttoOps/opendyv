@@ -109,7 +109,7 @@ ordinary runner user.
 | | X11 | Wayland |
 | --- | --- | --- |
 | Display server | Xvfb on the first free display, 1280x720, depth 24 | sway (1.9 in the Ubuntu 24.04 container), headless backend, pixman renderer, output `HEADLESS-1` at 1280x720 scale 1 |
-| Window manager | openbox | sway, with no bar, no borders and Xwayland off |
+| Window manager | openbox, with `xcompmgr` compositing | sway, with no bar, no borders and Xwayland off |
 | Reference capture | `xwd -root`, read as XWD | `grim -t ppm` over wlr-screencopy |
 | Client capture | MIT-SHM or `GetImage` | Portal `ScreenCast` and PipeWire |
 | Input | XTEST through `xdotool` and `DesktopCommandExecutor` (`enigo`) | a wlroots virtual pointer and virtual keyboard held open by the smoke runner, bridged to an in-lab EIS v3 server over `$LIBEI_SOCKET` for `DesktopCommandExecutor` (`LinuxWaylandPortal`), plus a scoped `ydotool` 1.x fallback probe over a live `AF_UNIX`/`SOCK_DGRAM` socket |
@@ -254,12 +254,18 @@ to `run` and `mcp` so WebRTC uses only host candidates.
    frame with every pixel of row 700 from x 856 to 914 blue, the grid
    unchanged 8 rows above and below the stroke, callout-colored pixels
    between (850, 660) and (960, 684) and none to their left or above,
-   and every cell outside that corner of the grid matching. An `eraser`
+   and every cell outside that corner of the grid matching. A reference
+   capture of the local screen must show the same stroke and callout in
+   the desktop overlay window, and a `click` at (885, 700) on the stroke
+   must reach `opendyv-lab` beneath it. An `eraser`
    ink command from (840, 700) to (930, 700) must then leave no blue
    pixel around the stroke row, the grid unchanged on and beside it, and
    the callout in place. A second `annotations.clear` must leave no blue
    pixel on the stroke row and no callout-colored pixel in the corner,
-   with the full grid back.
+   with the full grid back. A green `fill` at half alpha must then blend
+   each non-green cell under it exactly once, which fails if the overlay
+   window and the capturer both draw it. The client log must name the overlay
+   window and the capturer leaving the drawings to it.
 5. **Shutdown** starts a fresh live session for each of `stop`, `hangup`,
    `session.closed` and `SIGINT`. The target must see the left mouse button,
    Shift and Control go down before the trigger and come up on exit.
@@ -381,8 +387,9 @@ of three branches because it ran its sessions one after another.
 The runner also tests the launcher and the individual platform backends.
 
 1. Start the session and wait until it is ready. For X11 that means Xvfb
-   reports its display and openbox sets `_NET_SUPPORTING_WM_CHECK` and focuses
-   its support window (so startup has finished before `opendyv-lab` maps). For
+   reports its display, openbox sets `_NET_SUPPORTING_WM_CHECK` and focuses
+   its support window (so startup has finished before `opendyv-lab` maps),
+   and `xcompmgr` creates its selection window. For
    Wayland it means sway reports `HEADLESS-1` at 1280x720 and the portal
    answers for `org.freedesktop.portal.ScreenCast`.
 2. Probe display discovery via `opendyv_platform` inside the isolated session
@@ -391,8 +398,10 @@ The runner also tests the launcher and the individual platform backends.
    `DisplayInfo::resolve_point()`.
 3. Start `opendyv gui` with a synthetic `OPENDYV_ACCESS_TOKEN`, the mock
    signaling URL, an initial prompt and `--dry-run --no-audio
-   --no-ice-servers --no-discovery`. The GUI check runs before the fullscreen
-   target opens so the runner can capture the launcher on both desktops.
+   --no-ice-servers --no-discovery --no-desktop-overlay`, so the fill it
+   looks for on screen is the preview's alone. The GUI check runs before the
+   fullscreen target opens so the runner can capture the launcher on both
+   desktops.
    - The mock peer receives the prompt in `input.text.append` and decodes a
      1280x720 video frame of the isolated desktop. The runner checks that
      `move` succeeds without sending the local `dry-run` diagnostic on the
