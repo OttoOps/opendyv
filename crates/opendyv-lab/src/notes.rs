@@ -12,9 +12,9 @@ const BACKGROUND: u32 = 0x1a1a1a;
 const LINE_HEIGHT: usize = 34;
 
 pub fn band(text: &str) -> Rgb {
-    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
+    let hash = text
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3));
     let level = |shift: u32| 40 + ((hash >> shift) & 3) as u8 * 60;
     Rgb::new(level(0), level(8), level(16))
 }
