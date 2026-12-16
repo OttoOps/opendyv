@@ -116,8 +116,8 @@ fn file_name(path: &str) -> &str {
 }
 
 fn glob_matches(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
-    let text: Vec<char> = text.to_lowercase().chars().collect();
+    let pattern = fold_case(pattern);
+    let text = fold_case(text);
     let (mut p, mut t) = (0, 0);
     let mut backtrack: Option<(usize, usize)> = None;
     while t < text.len() {
@@ -141,6 +141,10 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
         }
     }
     pattern[p..].iter().all(|&c| c == '*')
+}
+
+fn fold_case(text: &str) -> Vec<char> {
+    text.chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c }).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -1261,6 +1265,12 @@ impl PolicyOverlay {
         self.regions.retain(|region| region.scope.is_active(now));
     }
 
+    fn forget_saved_overrides(&mut self) {
+        let removed_regions = std::mem::take(&mut self.removed_regions);
+        self.regions.retain(|region| !removed_regions.contains(&region.id));
+        self.removed_app_rules.clear();
+    }
+
     fn locks(&self) -> impl Iterator<Item = PolicyLock> + '_ {
         let mode = self.app_policy_mode.map(|_| PolicyLock::AppPolicyMode);
         let style = self.mask_style.map(|_| PolicyLock::MaskStyle);
@@ -1319,6 +1329,7 @@ impl Layers {
                 self.active_profile = profile;
                 self.profile = *policy;
                 self.profile_locked |= origin == PolicyOrigin::Cli;
+                self.session.forget_saved_overrides();
             }
             PolicyEdit::ExpireTemporary(now) => {
                 self.session.expire(now);
@@ -1476,6 +1487,7 @@ impl PrivacyPolicyState {
         {
             return Err(PolicyRefusal::Locked(lock));
         }
+        let checks_cli_widening = origin != PolicyOrigin::Cli || matches!(edit, PolicyEdit::SwitchProfile(..));
         let mut layers = self.layers.clone();
         layers.apply(edit, origin, &self.policy)?;
         if layers == self.layers {
@@ -1483,7 +1495,7 @@ impl PrivacyPolicyState {
         }
         let revision = self.revision.checked_add(1).ok_or(PolicyError::RevisionExhausted)?;
         let next = Self::build(revision, layers)?;
-        if origin != PolicyOrigin::Cli {
+        if checks_cli_widening {
             next.check_cli_widening(&self.policy)?;
         }
         Ok(Some(next))
@@ -1655,6 +1667,8 @@ mod tests {
             ("*", "", true),
             ("?", "", false),
             ("ÉCRAN*", "écran partagé", true),
+            ("*ΟΣ*", "ΟΣΑ", true),
+            ("*ΟΔΟΣ*", "η οδος", true),
         ];
         for (pattern, title, expected) in cases {
             let identity = WindowIdentity { title: Some(title), ..WindowIdentity::default() };
@@ -2361,6 +2375,79 @@ mod tests {
         assert_eq!(state.active_profile(), PrivacyProfile::Coding);
         assert!(state.policy().shields.mask_self && !state.policy().shields.redact_secret_patterns);
         assert!(state.persistent_policy().shields.redact_secret_patterns);
+    }
+
+    #[test]
+    fn a_profile_switch_drops_session_overrides_of_the_old_profiles_entries() {
+        let persistent = RuleScope::Persistent;
+        let first = PrivacyPolicy {
+            app_rules: vec![rule(
+                "secret",
+                RuleMode::Deny,
+                matcher(MatchField::AppId, "org.example.Vault"),
+                persistent,
+            )],
+            regions: vec![
+                region("z1", RegionKind::Exclude, None, [0.0, 0.0, 0.2, 0.2], persistent),
+                region("z2", RegionKind::Exclude, None, [0.0, 0.8, 0.2, 0.2], persistent),
+            ],
+            ..Default::default()
+        };
+        let second = PrivacyPolicy {
+            app_rules: vec![rule("secret", RuleMode::Deny, matcher(MatchField::AppId, "org.example.Chat"), persistent)],
+            regions: vec![
+                region("z1", RegionKind::Exclude, None, [0.5, 0.5, 0.5, 0.5], persistent),
+                region("z2", RegionKind::Exclude, None, [0.8, 0.0, 0.2, 0.2], persistent),
+            ],
+            ..Default::default()
+        };
+        let handle = handle(first);
+        let session = RuleScope::Session;
+        let own = region("own", RegionKind::Exclude, None, [0.4, 0.4, 0.1, 0.1], session);
+        let edits = [
+            PolicyEdit::RemoveAppRule("secret".into()),
+            PolicyEdit::RemoveRegion("z1".into()),
+            PolicyEdit::UpdateRegion(region("z2", RegionKind::Exclude, None, [0.0, 0.9, 0.1, 0.1], session)),
+            PolicyEdit::AddRegion(own.clone()),
+            PolicyEdit::SetShield(Shield::MaskSelf, true),
+        ];
+        for edit in edits {
+            handle.update(edit, PolicyOrigin::Session).unwrap();
+        }
+        let switch = PolicyEdit::SwitchProfile(PrivacyProfile::Coding, Box::new(second.clone()));
+        handle.update(switch, PolicyOrigin::Session).unwrap();
+        let state = handle.load();
+        assert_eq!(state.policy().app_rules, second.app_rules);
+        assert_eq!(state.policy().regions, [second.regions.clone(), vec![own]].concat());
+        assert!(state.policy().shields.mask_self);
+        assert_eq!(state.persistent_policy(), &second);
+    }
+
+    #[test]
+    fn a_cli_profile_switch_cannot_widen_cli_restrictions() {
+        let handle = handle(PrivacyPolicy::default());
+        let lens = region("cli-lens", RegionKind::Spotlight, Some("DP-1"), [0.25, 0.25, 0.5, 0.5], RuleScope::Session);
+        handle.update(PolicyEdit::AddRegion(lens), PolicyOrigin::Cli).unwrap();
+        handle.update(PolicyEdit::SetAppPolicyMode(AppPolicyMode::Allowlist), PolicyOrigin::Cli).unwrap();
+        let before = handle.load();
+        let persistent = RuleScope::Persistent;
+        let terminal = matcher(MatchField::AppId, "org.gnome.Terminal");
+        let wide = PrivacyPolicy {
+            regions: vec![region("wide", RegionKind::Spotlight, Some("DP-1"), [0.0, 0.0, 1.0, 1.0], persistent)],
+            ..Default::default()
+        };
+        let allowing = PrivacyPolicy {
+            app_rules: vec![rule("allow-terminal", RuleMode::Allow, terminal, persistent)],
+            ..Default::default()
+        };
+        for (policy, lock) in [(wide, PolicyLock::Region("cli-lens".into())), (allowing, PolicyLock::AppPolicyMode)] {
+            let switch = PolicyEdit::SwitchProfile(PrivacyProfile::Coding, Box::new(policy));
+            assert_eq!(handle.update(switch, PolicyOrigin::Cli), Err(PolicyRefusal::Locked(lock)));
+            assert!(Arc::ptr_eq(&before, &handle.load()));
+        }
+        let strict = PolicyEdit::SwitchProfile(PrivacyProfile::Strict, Box::new(PrivacyProfile::Strict.template()));
+        assert_eq!(handle.update(strict, PolicyOrigin::Cli), Ok(before.revision() + 1));
+        assert!(handle.load().is_locked(&PolicyLock::Profile));
     }
 
     #[test]
