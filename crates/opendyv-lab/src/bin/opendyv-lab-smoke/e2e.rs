@@ -184,6 +184,12 @@ fn callout_updates() -> serde_json::Result<Vec<CommandUpdate>> {
     .collect()
 }
 
+fn eraser_updates() -> serde_json::Result<Vec<CommandUpdate>> {
+    let eraser =
+        json!({"type":"ink","ink":{"tool":"eraser","gesture":"stroke","points":[{"x":840,"y":700},{"x":930,"y":700}]}});
+    Ok(vec![ready_json(&json!("eraser"), &eraser)?])
+}
+
 fn ready(id: &str, command: CommandBody) -> CommandUpdate {
     CommandUpdate {
         op: CommandUpdateOp::Ready,
@@ -342,6 +348,33 @@ fn verify_callout(supervisor: &mut Supervisor, context: &Context, peer: &MockPee
         );
         Ok(verdict(stroke == 59 && near.is_empty() && text >= 40 && stray == 0 && rest.matches(), report))
     })
+}
+
+fn verify_stroke_erased(supervisor: &mut Supervisor, context: &Context, peer: &MockPeer) -> Result<()> {
+    let pattern = Pattern::new(WIDTH, HEIGHT).unwrap();
+    let touched = |cell: Cell| cell.row >= 8 && (9..=12).contains(&cell.column);
+    wait_frame(
+        supervisor,
+        context,
+        peer,
+        "the #216 pen stroke erased beside its callout in a decoded screen frame",
+        &|frame| {
+            let stroke = count(frame, 850..925, 696..705, stroke_blue);
+            let changed: Vec<_> = (856..915)
+                .step_by(4)
+                .flat_map(|x| [(x, 692), (x, 700), (x, 708)])
+                .filter(|&(x, y)| color_delta(frame.pixel(x, y), pattern.color_at(x, y).unwrap()) > 48)
+                .collect();
+            let text = count(frame, 850..960, 660..684, callout_colored);
+            let rest = compare_cells_except(frame, &pattern, H264_CELL_TOLERANCE, touched)?;
+            let report = format!(
+                "after erasing, {stroke} stroke pixels left, {} changed pixels on and beside the stroke row, \
+             {text} callout pixels at (850, 660), {rest}",
+                changed.len()
+            );
+            Ok(verdict(stroke == 0 && changed.is_empty() && text >= 40 && rest.matches(), report))
+        },
+    )
 }
 
 fn verify_callout_cleared(supervisor: &mut Supervisor, context: &Context, peer: &MockPeer) -> Result<()> {
@@ -558,6 +591,8 @@ pub fn verify_live(
                 verify_frame(supervisor, context, peer)?;
                 session.commands(supervisor, callout_updates()?)?;
                 verify_callout(supervisor, context, peer)?;
+                session.commands(supervisor, eraser_updates()?)?;
+                verify_stroke_erased(supervisor, context, peer)?;
                 session.execute_ok(supervisor, "clear-callout", CommandBody::empty(CommandKind::ClearAnnotations))?;
                 verify_callout_cleared(supervisor, context, peer)?;
             } else {
