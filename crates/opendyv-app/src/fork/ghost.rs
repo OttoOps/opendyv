@@ -184,6 +184,9 @@ impl BranchRunner for GhostRunner {
             let mut desktop = workspace.guard.lock();
             desktop.parked = Some(desktop.ghost.pause_writers()?);
         }
+        if self.session.no_video {
+            return Ok(Vec::new());
+        }
         let width = self.size.0;
         let frame = tokio::task::spawn_blocking(move || final_frame(&target, width)).await??;
         Ok(encode_frame(branch.id, &frame))
