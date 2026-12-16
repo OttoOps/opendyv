@@ -76,7 +76,7 @@ space, input backend and audio devices. It checks local sign-in without
 refreshing credentials or contacting Skydive. It reports whether an account
 ID is present and omits its value. Use `opendyv probe` to check live access.
 
-With `--json`, inspect `platform`, `auth` and `readiness`. A successful
+With `--json`, inspect `platform`, `auth`, `readiness` and `ghost`. A successful
 report can still show degraded or unavailable capture, input, audio or
 authentication. On Linux, `platform.linux` includes X11, portal and PipeWire
 probes. The audio inventory is passive and an idle portal can report
@@ -292,6 +292,29 @@ is suppressed, `stop`, `hangup`, `confirm.cancel`, and `release` bypass
 suppression unless Skydive cancelled them too.
 
 A server error ends the session, and `opendyv run` exits non-zero.
+
+#### Ghost desktop options
+
+On Linux, `run`, `gui` and `mcp` accept the same
+[ghost desktop](platforms.md#ghost-desktops) options. For MCP, set them
+when you start the server. Applications have access to your
+[real home directory](security.md#ghost-desktops).
+
+```sh
+opendyv run --ghost --launch firefox "Describe the open tabs"
+opendyv gui --ghost --ghost-size 1280x720 --launch firefox --launch 'code "project notes.txt"'
+```
+
+- `--ghost` starts a private Wayland desktop for the session. The GUI
+  preview is watch-only.
+- `--ghost-size WxH` requires `--ghost` and defaults to `1280x800`. Each
+  side must be 16 to 8192 pixels, with at most 16,777,216 pixels total.
+  Use `1280x720` for 1:1 video at the default frame rate and width limit.
+- `--launch COMMAND` requires `--ghost`. Repeat it to start several
+  applications before the first prompt. Name a supported executable
+  directly, such as Firefox, Chromium or VS Code. The client splits each
+  command into arguments using shell quoting rules without running a
+  shell. It leaves `~`, `$HOME` and wildcards literal.
 
 #### Engine discovery
 

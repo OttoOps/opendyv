@@ -12,6 +12,32 @@ can appear unavailable until a live session activates it.
 
 ## Linux (Wayland and X11)
 
+### Ghost desktops
+
+Use `opendyv run --ghost` or `opendyv gui --ghost` to keep working on your
+desktop while Skydive controls a separate Linux desktop. Install `sway` and
+`dbus-daemon` on `PATH`. The ghost check in `opendyv doctor` looks for both
+executables and reports whether it found `systemd-run`. It does not check
+versions or start a compositor to test its capabilities.
+
+```sh
+opendyv doctor
+opendyv gui --ghost --ghost-size 1280x720 --launch firefox
+```
+
+When you connect, opendyv starts headless Sway with a private session bus
+and Xwayland disabled. It captures the ghost directly over
+`wlr-screencopy`, so screen sharing needs neither PipeWire nor a portal
+on your desktop. A private EIS bridge sends input to Sway's virtual
+pointer and keyboard. The launcher stays on your desktop and shows a
+watch-only preview when video is on. Clicking the preview sends no input.
+
+The default desktop is 1280x800 at scale 1. At the default 4 frames per
+second and 1280-pixel width limit, H.264 Level 3.1 limits the stream to
+1204x752. Use `--ghost-size 1280x720` for 1:1 video at those settings.
+See the [launch options](cli.md#ghost-desktop-options) and
+[which files a ghost can change](security.md#ghost-desktops).
+
 ### Display server detection
 
 `opendyv` inspects `$XDG_SESSION_TYPE`, `$WAYLAND_DISPLAY` / `$WAYLAND_SOCKET`

@@ -5,16 +5,18 @@ backend and WebRTC peer. It starts a private X11 desktop with Xvfb and
 Openbox or a headless Wayland desktop with Sway, PipeWire, a ScreenCast
 portal and an in-lab EIS server. Both run the same six
 [end-to-end scenarios](#automated-end-to-end-scenarios) without a Skydive
-account. The [native Ubuntu checklist](#native-ubuntu-desktop-smoke-checklist)
+account. A separate [ghost isolation test](#ghost-isolation) runs two
+desktops at once. The [native Ubuntu checklist](#native-ubuntu-desktop-smoke-checklist)
 requires a separate pass on each desktop.
 
 ## Run the smoke tests
 
-Run either command as a non-root user with Docker or rootless Podman.
+Run these commands as a non-root user with Docker or rootless Podman.
 
 ```sh
 lab/container x11
 lab/container wayland
+lab/container ghost
 ```
 
 The wrapper builds `opendyv-lab:local` from `lab/Containerfile` and runs
@@ -37,6 +39,7 @@ can run the same isolated desktops without a container.
 lab/install-deps.sh
 lab/smoke x11
 lab/smoke wayland
+lab/smoke ghost
 ```
 
 `lab/install-deps.sh` installs the workspace build packages from
@@ -78,14 +81,15 @@ ordinary runner user.
   build scripts, lab files, or `.github/workflows/ci.yml` change and skips
   it on docs-only changes and pure release version bumps. Pushes to `main`
   and manual dispatches always set `code=true` and run the job.
-- It runs `lab/container x11` followed by `lab/container wayland`. The
-  30-minute timeout allows for a cold image build and an empty Cargo cache.
+- It runs `lab/container x11`, `lab/container wayland` and `lab/container ghost`
+  in sequence. The 30-minute timeout allows for a cold image build and an
+  empty Cargo cache.
 - Smoke output streams directly through the runner's log pipe to the job log
-  rather than a regular file. If either session fails, the job fails and
+  rather than a regular file. If any session fails, the job fails and
   uploads any kept `lab-cache/runs/opendyv-lab-smoke-*` directory as an
   artifact for debugging.
 - The required `check` aggregate job depends on both `platform` and
-  `lab-smoke`, so a failure in either session fails `check`, while
+  `lab-smoke`, so a failure in any session fails `check`, while
   non-code pull requests and merge groups pass when both jobs are skipped.
 
 ## What each session provides
@@ -117,11 +121,11 @@ events.
 
 ## Automated end-to-end scenarios
 
-Both `lab/smoke` commands and their `lab/container` equivalents run these
-checks. The runner supplies a synthetic token and fails the test if the
-token appears in `doctor` or `probe` output or in the `run` logs. It points
-`probe`, `run` and `mcp` at the mock with `--backend-url` and passes
-`--no-ice-servers` to `run` and `mcp` so WebRTC uses only host candidates.
+The X11 and Wayland runs each perform these six checks. The runner
+supplies a synthetic token and fails the test if the token appears in
+`doctor` or `probe` output or in the `run` logs. It points `probe`, `run`
+and `mcp` at the mock with `--backend-url` and passes `--no-ice-servers`
+to `run` and `mcp` so WebRTC uses only host candidates.
 
 1. **`opendyv doctor --json`** must report Linux, one primary 1280x720
    display and ready capture, input and authentication. The runner checks
@@ -167,6 +171,27 @@ token appears in `doctor` or `probe` output or in the `run` logs. It points
    checks progress, command counts and shutdown after `task.finish` and
    EOF. It rejects screen images in MCP messages and checks every message
    and the stderr log for the synthetic token and account ID.
+
+## Ghost isolation
+
+`lab/container ghost` starts the Wayland session above as the outer
+desktop, with a fullscreen `opendyv-lab --invert` target. After the
+window gets focus, the runner marks its event log and hashes the screen.
+It runs `opendyv run --ghost --ghost-size 1280x720 --launch opendyv-lab`
+against the mock peer with a separate log for the ghost.
+
+The runner checks the ghost's log for the live input sequence, including
+clicks, drags, scrolling, key presses and typed text. The peer checks all
+160 cells of every decoded H.264 frame against the ghost's colors. After
+each run, the outer screen hash must match the original, with no new
+input events or connections to the outer EIS bridge.
+
+After a clean stop, the runner starts another ghost and sends `SIGKILL`
+to the client once the peer receives video. It restarts with `--dry-run`
+and listens on the new ghost's EIS path while the peer sends input
+commands. The listener must receive no connections and the target must
+log no input. Both the clean stop and the restart must leave no ghost
+processes or session directories.
 
 ## GUI, capture and input checks
 

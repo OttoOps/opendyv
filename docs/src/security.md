@@ -46,6 +46,36 @@ model provider.
    and buttons, and stops capture and audio before the server exits or
    accepts another task.
 
+## Ghost desktops
+
+**A ghost uses your real home directory.** In Phase 1, applications run
+as your user and can read or change files in `$HOME`. If an editor saves
+a file there, the edit survives shutdown. Only launch applications you
+trust. With `run` and `gui`, audio still uses your devices unless you pass
+`--no-audio`. With `mcp`, audio stays off unless you pass `--audio`.
+
+With `--ghost`, opendyv reads pixels only from the ghost's Wayland socket
+and sends input only through its private EIS socket. A connection failure
+stops that operation. There is no fallback to your desktop's capture or
+input backends. With `--ghost --dry-run`, opendyv skips the input worker
+and EIS bridge, opens no EIS connection and injects no events. It still
+starts the applications you request and shares the ghost unless you pass
+`--no-video`.
+
+A browser or editor can forward a second launch to an instance on your
+desktop. To prevent that, opendyv gives each supported browser or editor
+a fresh profile or user data directory. It refuses unknown launchers and
+conflicting profile or display options. It removes `OPENDYV_ACCESS_TOKEN`
+and `OPENDYV_ACCOUNT_ID` from the environment of the supervisor and its
+children. Those changes leave the application's access to your files intact.
+
+The supervisor runs in a systemd user scope when available and acts as
+a child subreaper so it can track applications that detach. On shutdown,
+opendyv stops the ghost processes and removes the session directory,
+including temporary profiles. If `SIGKILL` interrupts cleanup, the next
+ghost start checks the directory locks and recorded supervisor identities,
+stops abandoned sessions and removes their directories.
+
 ## Input consent on Wayland
 
 When `opendyv` uses the XDG Desktop Portal `RemoteDesktop` interface for
