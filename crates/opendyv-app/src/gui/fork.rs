@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::ghost_image;
-use crate::fork::cli::default_storage;
+use crate::fork::cli::{create_storage, default_storage};
 use crate::fork::control::{Closing, Command, Event, Outcome, Prepare, Row, Setup, State, View, drive};
 use crate::fork::ghost::{GhostRunner, preflight};
 use crate::fork::manager::BranchRunner;
@@ -96,7 +96,12 @@ impl Panel {
         let setup = self.setup(dry_run)?;
         let size = session.ghost.as_ref().map_or(DEFAULT_SIZE, |ghost| ghost.size);
         let runner = GhostRunner::new(session.clone(), size, self.launch()?);
-        self.start_with(ctx, setup, runner, Box::new(preflight))
+        let (workspace, storage) = (setup.workspace.clone(), setup.storage.clone());
+        let prepare: Prepare = Box::new(move || {
+            create_storage(&workspace, &storage)?;
+            preflight()
+        });
+        self.start_with(ctx, setup, runner, prepare)
     }
 
     pub fn start_with<R>(&mut self, ctx: &egui::Context, setup: Setup, runner: R, prepare: Prepare) -> Result<()>
@@ -126,7 +131,7 @@ impl Panel {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
-        if self.task.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.open && self.task.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.send(Command::Stop);
         }
         let Some(task) = &mut self.task else { return };
@@ -520,6 +525,33 @@ mod tests {
         assert_eq!(panel.view.closed, Some(Closing::Kept));
         assert_eq!(fs::read_to_string(destination.join("draft")).unwrap(), "tall");
         fixture.clean(3).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn escape_stops_the_fork_only_while_its_panel_is_open() {
+        let ctx = egui::Context::default();
+        let mut fixture = Fixture::new().unwrap();
+        let mut panel = Panel::default();
+        panel.start_with(&ctx, fixture.setup(1, true), fixture.runner(), Box::new(|| Ok(()))).unwrap();
+        let edit = branch(&mut fixture, &mut panel, "draft", "one").await;
+        let escape = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(escape(), |ui| panel.poll(ui.ctx())).textures_delta.clear();
+        until(&ctx, &mut panel, |panel| panel.view.pending().count() == 1).await;
+        assert!(panel.running() && !edit.finish.is_closed());
+        panel.open = true;
+        ctx.run_ui(escape(), |ui| panel.poll(ui.ctx())).textures_delta.clear();
+        until(&ctx, &mut panel, |panel| !panel.running()).await;
+        assert_eq!(panel.view.closed, Some(Closing::Stopped));
+        fixture.clean(0).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

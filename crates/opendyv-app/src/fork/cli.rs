@@ -1,8 +1,9 @@
 use std::io::{BufRead, Write};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -52,9 +53,25 @@ pub(crate) fn default_storage() -> Result<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
         .context("set HOME or pass a fork storage directory")?;
-    let storage = state.join("opendyv/fork");
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&storage)?;
-    Ok(storage)
+    Ok(state.join("opendyv/fork"))
+}
+
+pub(crate) fn create_storage(workspace: &Path, storage: &Path) -> Result<()> {
+    let storage = &std::path::absolute(storage)?;
+    let workspace =
+        workspace.canonicalize().with_context(|| format!("cannot open the workspace {}", workspace.display()))?;
+    let existing = storage.ancestors().find(|dir| dir.exists()).context("fork storage has no existing parent")?;
+    let mut resolved = existing.canonicalize()?;
+    if let Ok(rest) = storage.strip_prefix(existing) {
+        resolved.push(rest);
+    }
+    anyhow::ensure!(
+        !resolved.starts_with(&workspace) && !workspace.starts_with(&resolved),
+        "fork storage {} overlaps the workspace; choose storage outside it",
+        storage.display()
+    );
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(storage)?;
+    Ok(())
 }
 
 pub(crate) fn encode(event: &Event) -> Value {
@@ -201,17 +218,58 @@ where
 }
 
 pub(crate) struct Options {
-    pub setup: Setup,
+    pub workspace: PathBuf,
+    pub storage: Option<PathBuf>,
+    pub max_concurrent: usize,
+    pub dry_run: bool,
     pub session: RunOptions,
     pub size: (u32, u32),
     pub launch: Vec<Box<[String]>>,
     pub branches: Vec<(String, String)>,
 }
 
+const DRAIN: Duration = Duration::from_secs(5);
+
+fn stdout_writer() -> Result<(std::sync::mpsc::Sender<Value>, std::sync::mpsc::Receiver<()>)> {
+    let (lines, pending) = std::sync::mpsc::channel::<Value>();
+    let (done, written) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("fork-stdout".into()).spawn(move || {
+        let mut stdout = std::io::stdout().lock();
+        for value in pending {
+            if writeln!(stdout, "{value}").and_then(|()| stdout.flush()).is_err() {
+                break;
+            }
+        }
+        let _ = done.send(());
+    })?;
+    Ok((lines, written))
+}
+
 pub(crate) async fn run(options: Options) -> Result<ExitCode> {
+    let (lines, written) = stdout_writer()?;
+    let storage = match options.storage.map_or_else(default_storage, Ok) {
+        Ok(storage) => storage,
+        Err(error) => {
+            let _ = lines.send(encode(&Event::Closed(Closing::Failed(super::control::message(&error)))));
+            drop(lines);
+            let _ = written.recv_timeout(DRAIN);
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let setup = Setup {
+        workspace: options.workspace,
+        storage,
+        max_concurrent: options.max_concurrent,
+        dry_run: options.dry_run,
+    };
+    let (workspace, storage) = (setup.workspace.clone(), setup.storage.clone());
+    let prepare: Prepare = Box::new(move || {
+        create_storage(&workspace, &storage)?;
+        preflight()
+    });
     let runner = GhostRunner::new(options.session, options.size, options.launch);
     let endpoints = runner.endpoints();
-    let (send, lines) = mpsc::unbounded_channel();
+    let (send, received) = mpsc::unbounded_channel();
     let interrupt = send.downgrade();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok()
@@ -228,13 +286,12 @@ pub(crate) async fn run(options: Options) -> Result<ExitCode> {
             }
         }
     })?;
-    let closing =
-        serve(options.setup, runner, Some(endpoints), Box::new(preflight), options.branches, lines, |value| {
-            let mut stdout = std::io::stdout().lock();
-            writeln!(stdout, "{value}")?;
-            stdout.flush()
-        })
-        .await;
+    let output = lines;
+    let closing = serve(setup, runner, Some(endpoints), prepare, options.branches, received, move |value| {
+        output.send(value).map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    })
+    .await;
+    let _ = written.recv_timeout(DRAIN);
     Ok(match closing {
         Closing::Failed(_) => ExitCode::FAILURE,
         _ => ExitCode::SUCCESS,
@@ -378,6 +435,25 @@ mod tests {
             bytes: 0,
         };
         assert_eq!(encode(&Event::Checkpoint(summary))["source"], "ws-\u{fffd}");
+    }
+
+    #[test]
+    fn storage_is_created_private_and_never_inside_the_workspace() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let workspace = base.path().join("home");
+        fs::create_dir(&workspace).unwrap();
+        let inside = workspace.join(".local/state/opendyv/fork");
+        let error = create_storage(&workspace, &inside).unwrap_err().to_string();
+        assert!(error.contains("overlaps the workspace"), "{error}");
+        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
+        std::os::unix::fs::symlink(&workspace, base.path().join("alias")).unwrap();
+        assert!(create_storage(&workspace, &base.path().join("alias/state")).is_err());
+        assert!(create_storage(&workspace.join("sub"), &workspace).is_err());
+        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
+        let outside = base.path().join("state/opendyv/fork");
+        create_storage(&workspace, &outside).unwrap();
+        assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
     #[tokio::test]
