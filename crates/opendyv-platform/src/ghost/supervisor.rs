@@ -157,7 +157,7 @@ fn runtime_root() -> Result<PathBuf> {
     Ok(root.canonicalize()?)
 }
 
-fn reserve(root: &Path) -> Result<(PathBuf, File)> {
+fn reap(root: &Path) -> Result<File> {
     let guard = File::open(root)?;
     guard.lock()?;
     for entry in fs::read_dir(root)? {
@@ -188,6 +188,15 @@ fn reserve(root: &Path) -> Result<(PathBuf, File)> {
         }
         fs::remove_dir_all(path)?;
     }
+    Ok(guard)
+}
+
+pub(super) fn reap_stale() -> Result<()> {
+    reap(&runtime_root()?).map(drop)
+}
+
+fn reserve(root: &Path) -> Result<(PathBuf, File)> {
+    let _guard = reap(root)?;
     let dir = tempfile::Builder::new()
         .prefix("ghost-")
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))

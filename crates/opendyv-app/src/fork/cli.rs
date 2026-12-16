@@ -7,11 +7,12 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::control::{Closing, Command, Event, Setup, State, drive};
-use super::ghost::{Endpoints, GhostRunner};
+use super::control::{Closing, Command, Event, Prepare, Setup, State, drive, hex};
+use super::ghost::{Endpoints, GhostRunner, preflight};
 use super::manager::BranchRunner;
 use crate::runner::RunOptions;
 
@@ -85,10 +86,10 @@ pub(crate) fn encode(event: &Event) -> Value {
                     value["review"] = json!(outcome.review);
                     value["approved"] = json!(outcome.approved);
                     value["digest"] = json!(outcome.digest);
-                    value["preview"] = outcome
-                        .frame
-                        .as_ref()
-                        .map_or(Value::Null, |frame| json!({ "width": frame.width, "height": frame.height }));
+                    value["preview"] = outcome.frame.as_ref().map_or(Value::Null, |frame| {
+                        let sha256 = hex(&Sha256::digest(&frame.rgba));
+                        json!({ "width": frame.width, "height": frame.height, "rgba_sha256": sha256 })
+                    });
                     value["changes"] = outcome
                         .changes
                         .iter()
@@ -136,6 +137,7 @@ pub(crate) async fn serve<R>(
     setup: Setup,
     runner: R,
     endpoints: Option<Endpoints>,
+    prepare: Prepare,
     branches: Vec<(String, String)>,
     mut lines: mpsc::UnboundedReceiver<String>,
     output: impl FnMut(Value) + Send,
@@ -151,7 +153,7 @@ where
     for (name, instruction) in branches {
         let _ = commands.send(Command::Branch { name, instruction, endpoint: None });
     }
-    let driver = drive(setup, runner, endpoints, received, |event| {
+    let driver = drive(setup, runner, endpoints, prepare, received, |event| {
         if let Event::Closed(reason) = &event {
             *closing.lock().unwrap_or_else(|err| err.into_inner()) = reason.clone();
         }
@@ -211,12 +213,13 @@ pub(crate) async fn run(options: Options) -> Result<ExitCode> {
             }
         }
     })?;
-    let closing = serve(options.setup, runner, Some(endpoints), options.branches, lines, |value| {
-        let mut stdout = std::io::stdout().lock();
-        let _ = writeln!(stdout, "{value}");
-        let _ = stdout.flush();
-    })
-    .await;
+    let closing =
+        serve(options.setup, runner, Some(endpoints), Box::new(preflight), options.branches, lines, |value| {
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "{value}");
+            let _ = stdout.flush();
+        })
+        .await;
     Ok(match closing {
         Closing::Failed(_) => ExitCode::FAILURE,
         _ => ExitCode::SUCCESS,
@@ -269,8 +272,9 @@ mod tests {
         let (lines, received) = mpsc::unbounded_channel();
         let (sender, output) = mpsc::unbounded_channel();
         let branches = branches.iter().map(|(name, text)| ((*name).into(), (*text).into())).collect();
+        let setup = fixture.setup(2, dry_run);
         let task =
-            tokio::spawn(serve(fixture.setup(2, dry_run), fixture.runner(), None, branches, received, move |v| {
+            tokio::spawn(serve(setup, fixture.runner(), None, Box::new(|| Ok(())), branches, received, move |v| {
                 let _ = sender.send(v);
             }));
         (Script { lines, output }, task)

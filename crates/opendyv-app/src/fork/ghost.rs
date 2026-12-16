@@ -32,6 +32,18 @@ pub(crate) struct GhostRunner {
     endpoints: Endpoints,
 }
 
+pub(crate) fn preflight() -> Result<()> {
+    let ghost = opendyv_platform::probe_ghost_readiness();
+    ensure!(
+        ghost.check.status == opendyv_platform::ReadinessStatus::Ready,
+        "ghost desktops are unavailable: {}. {}",
+        ghost.check.summary,
+        ghost.check.remediation.join(". ")
+    );
+    GhostDesktop::reap_stale()?;
+    Ok(())
+}
+
 impl GhostRunner {
     pub fn new(session: RunOptions, size: (u32, u32), launch: Vec<Box<[String]>>) -> Self {
         Self::with_credentials(session, size, launch, Arc::new(|| Box::pin(opendyv_auth::resolve_credentials())))
