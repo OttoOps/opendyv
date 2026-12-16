@@ -13,7 +13,7 @@ sed -n '/^        run: |$/,$ { s/^          //p; }' "$workflow" > "$RUNNER_TEMP/
 default=$(sed -n "s/.*REVIEWER: .*vars.AI_REVIEWER || '\([^']*\)'.*/\1/p" "$workflow")
 
 export REPO=example/project PR=1 RUN_HEAD_SHA="" RUNNER_TEMP GITHUB_EVENT_PATH FIXTURES REVIEWER SKIP_COMMAND fixture_permission
-export fixture_fail='' fixture_open_prs=1
+export fixture_fail='' fixture_fail_jq='' fixture_open_prs=1
 fixture_dir='' fixture_head=abc1234 fixture_text='' fixture_annotations=0
 fixture_coderabbit='' fixture_coderabbit_sha='' fixture_coderabbit_comment='' fixture_codex='' fixture_copilot=''
 provenance='Reviewed with review-loop: 2 rounds with Example'
@@ -33,7 +33,7 @@ for arg in "$@"; do
   esac
 done
 route=${route%%\?*}
-if [[ -n $fixture_fail && $route == $fixture_fail ]]; then echo "gh: HTTP 502 for $route" >&2; exit 1; fi
+if [[ (-n $fixture_fail && $route == $fixture_fail) || (-n $fixture_fail_jq && $filter == *"$fixture_fail_jq"*) ]]; then echo "gh: HTTP 502 for $route" >&2; exit 1; fi
 case $route in
   pulls) data=$(jq --argjson n "$fixture_open_prs" '[range($n) as $i | . + {number: (.number + $i)}]' "$FIXTURES/pull.json") ;;
   "pulls/$PR") cat "$FIXTURES/pull.json"; exit ;;
@@ -183,7 +183,7 @@ expect success 'fork review relay finds the pull request by head SHA'
 RUN_HEAD_SHA=0000000
 expect '' 'relay for a commit with no open pull request posts nothing'
 RUN_HEAD_SHA=abc1234 fixture_open_prs=2
-expect '' 'relay for a commit two open pull requests share posts nothing'
+expect pending 'relay for a commit two open pull requests share replaces any earlier status' 'Open pull requests #1, #2 share abc1234'
 fixture_open_prs=1
 PR=1 RUN_HEAD_SHA='' fixture_repo=$REPO
 fixture_conclusion=failure fixture_fail='commits/*/check-runs'
@@ -192,7 +192,9 @@ fixture_conclusion='' fixture_fail='issues/1/comments' fixture_codex=$codex_find
 expect pending 'an unreadable Codex verdict blocks a CodeRabbit approval' 'Could not read the Codex review of abc1234'
 fixture_fail='pulls/1/reviews' fixture_codex=''
 expect pending 'an unreadable CodeRabbit verdict leaves the gate pending' 'Could not read the CodeRabbit review of abc1234'
-fixture_fail='' fixture_coderabbit=''
+fixture_fail='' fixture_fail_jq='copilot-pull-request-reviewer' fixture_codex=$codex_head
+expect pending 'an unreadable Copilot review leaves the gate pending' 'Could not read the Copilot review of abc1234'
+fixture_fail_jq='' fixture_codex='' fixture_coderabbit=''
 REVIEWER=heydeer fixture_conclusion=failure fixture_title='Changes requested'
 fixture_summary='Rate limit exceeded'
 expect failure 'finding with quota diagnostic in summary'

@@ -249,8 +249,9 @@ On a pull request from a fork, reviewer comments, check runs and the
 `pull_request` and `pull_request_review` runs for a maintainer's approval. A
 held run that nobody approves, for example because the pull request merged
 first, expires and shows as a failed run with no jobs. It does not change
-`ai-review`. The relay finds the pull request by its head commit, and posts
-nothing when more than one open pull request has that commit.
+`ai-review`. The relay finds the pull request by its head commit. When more
+than one open pull request has that commit, it sets the status to pending, and
+a maintainer settles it.
 
 For either skip, the gate checks that the person who last added the label or
 posted the command has write, maintain or admin permission on the repository.
