@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::os::fd::{AsFd, AsRawFd};
@@ -62,7 +62,14 @@ delegate_noop!(Globals: ZwlrVirtualPointerV1);
 delegate_noop!(Globals: ZwpVirtualKeyboardManagerV1);
 delegate_noop!(Globals: ZwpVirtualKeyboardV1);
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Hold {
+    Key(u32),
+    Button(u32),
+}
+
 pub struct VirtualInput {
+    holds: HashMap<Hold, HashSet<usize>>,
     size: (u32, u32),
     queue: EventQueue<Globals>,
     pointer: ZwlrVirtualPointerV1,
@@ -103,7 +110,16 @@ impl VirtualInput {
         keyboard.keymap(XKB_V1, keymap_file.as_fd(), keymap_len);
         queue.roundtrip(&mut Globals).context("the compositor dropped the virtual input devices")?;
         Ok((
-            Self { size, queue, pointer, keyboard, xkb_state, last_mods: (0, 0, 0, 0), started: Instant::now() },
+            Self {
+                holds: HashMap::new(),
+                size,
+                queue,
+                pointer,
+                keyboard,
+                xkb_state,
+                last_mods: (0, 0, 0, 0),
+                started: Instant::now(),
+            },
             path,
             keymap_len,
         ))
@@ -118,8 +134,46 @@ impl VirtualInput {
         Ok(())
     }
 
+    fn set_hold(&mut self, session: usize, hold: Hold, pressed: bool) -> Result<()> {
+        if let Hold::Key(code) = hold {
+            anyhow::ensure!(code <= 0x2ff, "invalid evdev key");
+        }
+        if pressed {
+            let owners = self.holds.entry(hold).or_default();
+            if !owners.insert(session) || owners.len() > 1 {
+                return Ok(());
+            }
+        } else {
+            let Some(owners) = self.holds.get_mut(&hold) else {
+                return Ok(());
+            };
+            if !owners.remove(&session) || !owners.is_empty() {
+                return Ok(());
+            }
+            self.holds.remove(&hold);
+        }
+        match hold {
+            Hold::Key(code) => self.key_evdev(code, pressed).map(|_| ()),
+            Hold::Button(code) => self.button_evdev(code, pressed),
+        }
+    }
+
+    fn release_holds(&mut self, session: usize, keyboard: Option<bool>) -> Result<()> {
+        let held: Vec<_> = self
+            .holds
+            .iter()
+            .filter_map(|(&hold, owners)| {
+                (owners.contains(&session) && keyboard.is_none_or(|kbd| kbd == matches!(hold, Hold::Key(_))))
+                    .then_some(hold)
+            })
+            .collect();
+        for hold in held {
+            self.set_hold(session, hold, false)?;
+        }
+        Ok(())
+    }
+
     fn key_evdev(&mut self, code: u32, pressed: bool) -> Result<(u32, u32, u32, u32)> {
-        anyhow::ensure!(code <= 0x2ff, "invalid evdev key");
         let dir = if pressed { xkb::KeyDirection::Down } else { xkb::KeyDirection::Up };
         self.xkb_state.update_key(xkb::Keycode::new(code + 8), dir);
         self.keyboard.key(self.time(), code, u32::from(pressed));
@@ -346,16 +400,13 @@ pub enum DeviceLifecycleEvent {
 pub struct EisSessionTrace {
     pub devices: HashMap<String, Vec<DeviceLifecycleEvent>>,
     pub disconnects: usize,
+    pub finished: bool,
     pub drain_requested: Arc<AtomicBool>,
 }
 
 impl EisSessionTrace {
     fn record_device(&mut self, name: &str, ev: DeviceLifecycleEvent) {
         self.devices.entry(name.to_owned()).or_default().push(ev);
-    }
-
-    fn is_settled(&self) -> bool {
-        self.disconnects > 0
     }
 }
 
@@ -459,12 +510,12 @@ impl EisBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|trace| !trace.is_settled())
-            .map(|trace| Arc::clone(&trace.drain_requested))
+            .filter(|trace| !trace.finished)
+            .map(|trace| {
+                trace.drain_requested.store(true, Ordering::Release);
+                Arc::clone(&trace.drain_requested)
+            })
             .collect();
-        for request in &pending {
-            request.store(true, Ordering::Release);
-        }
         supervisor.wait_for(timeout, "pending EIS input to reach the compositor", |_, _| {
             Ok(pending.iter().all(|request| !request.load(Ordering::Acquire)).then_some(()))
         })
@@ -489,7 +540,7 @@ impl EisBridge {
                 return Ok(None);
             }
             let traces = self.stats.sessions.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if traces.iter().all(EisSessionTrace::is_settled) {
+            if traces.iter().all(|trace| trace.finished) {
                 Ok(Some((self.stats.connections.load(Ordering::SeqCst), traces)))
             } else {
                 Ok(None)
@@ -592,7 +643,6 @@ fn serve_eis_client(
 
     let mut active_devices: Vec<reis::request::Device> = Vec::new();
     let mut keyboard_device: Option<reis::request::Device> = None;
-    let mut last_echoed_mods = (0u32, 0u32, 0u32, 0u32);
     let mut session_idx: Option<usize> = None;
     let drain_requested = Arc::new(AtomicBool::new(false));
 
@@ -603,6 +653,15 @@ fn serve_eis_client(
                 trace.record_device(name, ev);
             }
         }
+    };
+
+    let release_device = |idx: Option<usize>, device: &reis::request::Device| -> Result<()> {
+        if let Some(session) = idx {
+            let keyboard = device.interface::<eis::Keyboard>().is_some();
+            input
+                .exec_interruptible(Duration::from_secs(2), stop, move |v| v.release_holds(session, Some(keyboard)))?;
+        }
+        Ok(())
     };
 
     'outer: while !stop.load(Ordering::Acquire) {
@@ -637,7 +696,7 @@ fn serve_eis_client(
                 match req {
                     EisRequest::Bind(bind) => {
                         let caps: BitFlags<DeviceCapability> = bind.capabilities;
-                        if active_devices.is_empty() {
+                        if session_idx.is_none() {
                             let idx = {
                                 let mut sessions = stats.sessions.lock().unwrap_or_else(|e| e.into_inner());
                                 sessions.push(EisSessionTrace {
@@ -703,9 +762,15 @@ fn serve_eis_client(
                     }
                     EisRequest::DeviceStopEmulating(ev) => {
                         record_device(session_idx, &ev.device, DeviceLifecycleEvent::StopEmulating);
+                        if release_device(session_idx, &ev.device).is_err() {
+                            break 'outer;
+                        }
                     }
                     EisRequest::DeviceClosed(ev) => {
                         record_device(session_idx, &ev.device, DeviceLifecycleEvent::Closed);
+                        if release_device(session_idx, &ev.device).is_err() {
+                            break 'outer;
+                        }
                     }
                     EisRequest::PointerMotionAbsolute(m) => {
                         let (x, y) = (f64::from(m.dx_absolute), f64::from(m.dy_absolute));
@@ -724,10 +789,13 @@ fn serve_eis_client(
                         }
                     }
                     EisRequest::Button(b) => {
+                        let Some(session) = session_idx else { break 'outer };
                         let code = b.button;
                         let pressed = b.state == eis::button::ButtonState::Press;
                         if input
-                            .exec_interruptible(Duration::from_secs(2), stop, move |v| v.button_evdev(code, pressed))
+                            .exec_interruptible(Duration::from_secs(2), stop, move |v| {
+                                v.set_hold(session, Hold::Button(code), pressed)
+                            })
                             .is_err()
                         {
                             break 'outer;
@@ -743,22 +811,23 @@ fn serve_eis_client(
                         }
                     }
                     EisRequest::KeyboardKey(k) => {
+                        let Some(session) = session_idx else { break 'outer };
                         let code = k.key;
                         let pressed = k.state == eis::keyboard::KeyState::Press;
-                        let Ok(mods) =
-                            input.exec_interruptible(Duration::from_secs(2), stop, move |v| v.key_evdev(code, pressed))
-                        else {
+                        let Ok(mods) = input.exec_interruptible(Duration::from_secs(2), stop, move |v| {
+                            let before = v.last_mods;
+                            v.set_hold(session, Hold::Key(code), pressed)?;
+                            Ok((before != v.last_mods).then_some(v.last_mods))
+                        }) else {
                             break 'outer;
                         };
-                        if mods != last_echoed_mods {
-                            last_echoed_mods = mods;
-                            if let Some(ref kbd_dev) = keyboard_device
-                                && let Some(kbd) = kbd_dev.interface::<eis::Keyboard>()
-                            {
-                                converter.handle().with_next_serial(|serial| {
-                                    kbd.modifiers(serial, mods.0, mods.1, mods.2, mods.3);
-                                });
-                            }
+                        if let Some(mods) = mods
+                            && let Some(ref kbd_dev) = keyboard_device
+                            && let Some(kbd) = kbd_dev.interface::<eis::Keyboard>()
+                        {
+                            converter.handle().with_next_serial(|serial| {
+                                kbd.modifiers(serial, mods.0, mods.1, mods.2, mods.3);
+                            });
                         }
                     }
                     EisRequest::Disconnect => {
@@ -774,6 +843,14 @@ fn serve_eis_client(
             }
         }
         let _ = context.flush();
+    }
+    if let Some(session) = session_idx {
+        let _ = input.exec_interruptible(Duration::from_secs(2), &AtomicBool::new(false), move |v| {
+            v.release_holds(session, None)
+        });
+        let mut sessions = stats.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions[session].finished = true;
+        drain_requested.store(false, Ordering::Release);
     }
 }
 
@@ -799,6 +876,55 @@ impl BridgeWait for Timeout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reconnect_after_held_input() {
+        use crate::{GhostDesktop, ReadinessStatus, input::InputDriver, wayland_portal::EisClient};
+        use enigo::{Button, Direction, Key};
+
+        if crate::probe_ghost_readiness().check.status != ReadinessStatus::Ready {
+            return;
+        }
+        let ghost = GhostDesktop::start(480, 320, true).unwrap();
+        let target = ghost.target();
+        let timeout = Duration::from_secs(5);
+        let worker = InputWorker::connect(
+            &mut Timeout,
+            target.wayland.clone(),
+            ghost.runtime_dir().to_owned(),
+            (480, 320),
+            timeout,
+        )
+        .unwrap();
+        let bridge = worker.start_bridge(target.eis.clone()).unwrap();
+        let state = || {
+            worker
+                .handle
+                .exec_interruptible(timeout, &AtomicBool::new(false), |v| {
+                    Ok((v.last_mods.0 != 0, v.holds.contains_key(&Hold::Button(BTN_LEFT))))
+                })
+                .unwrap()
+        };
+        for abrupt in [true, false] {
+            let stream = UnixStream::connect(target.eis_socket()).unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let cut = stream.try_clone().unwrap();
+            let mut client = EisClient::from_stream(stream, target.display().clone(), timeout).unwrap();
+            assert_eq!(state(), (false, false));
+            client.key(Key::Shift, Direction::Press).unwrap();
+            client.button(Button::Left, Direction::Press).unwrap();
+            bridge.drain_input(&mut Timeout, timeout).unwrap();
+            assert_eq!(state(), (true, true));
+            if abrupt {
+                cut.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+            drop(client);
+            let (_, traces) = bridge.sync_snapshot(&mut Timeout, timeout).unwrap();
+            drop(cut);
+            assert_eq!(traces.last().unwrap().disconnects, usize::from(!abrupt), "{traces:?}");
+            assert_eq!(state(), (false, false));
+        }
+    }
+
     #[test]
     fn eis_drain_waits_for_input_queued_before_the_marker() {
         use std::io::Read as _;
