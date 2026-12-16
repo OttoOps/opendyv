@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0](https://github.com/OttoOps/opendyv/compare/v0.14.0...v0.15.0) - 2026-12-16
+
+### Added
+
+- *(cli)* check for opendyv releases
+- *(platform)* cancel multi-step Perfuncted input
+
+### Fixed
+
+- *(app)* enable native launcher paste on Wayland
+- *(cli)* skip archives for managed updates
+- *(cli)* recognize package and Cargo ownership
+- *(platform)* recheck the output after EIS setup
+- *(platform)* allow fractional Wayland EIS input
+
 ## [0.14.0](https://github.com/OttoOps/opendyv/compare/v0.13.0...v0.14.0) - 2026-12-15
 
 ### Added
