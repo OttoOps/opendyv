@@ -7,8 +7,10 @@ portal and an in-lab EIS server. Both test the
 [order export procedure](#order-export-procedure) and the same six
 [session scenarios](#automated-end-to-end-scenarios) without a Skydive
 account. A separate [ghost isolation test](#ghost-isolation) runs two
-desktops at once. The [native Ubuntu checklist](#native-ubuntu-desktop-smoke-checklist)
-requires a separate pass on each desktop.
+desktops at once, and the [fork comparison](#fork-comparison) runs three
+confined branches of one workspace beside the outer desktop. The
+[native Ubuntu checklist](#native-ubuntu-desktop-smoke-checklist) requires
+a separate pass on each desktop.
 
 ## Run the smoke tests
 
@@ -18,6 +20,7 @@ Run these commands as a non-root user with Docker or rootless Podman.
 lab/container x11
 lab/container wayland
 lab/container ghost
+lab/container fork
 ```
 
 The wrapper builds `opendyv-lab:local` from `lab/Containerfile` and runs
@@ -42,6 +45,7 @@ lab/install-deps.sh
 lab/smoke x11
 lab/smoke wayland
 lab/smoke ghost
+lab/smoke fork
 ```
 
 `lab/install-deps.sh` installs the workspace build packages from
@@ -88,8 +92,9 @@ ordinary runner user.
   build scripts, lab files, or `.github/workflows/ci.yml` change and skips
   it on docs-only changes and pure release version bumps. Pushes to `main`
   and manual dispatches always set `code=true` and run the job.
-- It runs `lab/container x11`, `lab/container wayland` and `lab/container ghost`
-  in sequence. The 30-minute timeout allows for a cold image build and an
+- It runs `lab/container x11`, `lab/container wayland`, `lab/container ghost`
+  and `lab/container fork` in sequence. If a runner's kernel lacks Landlock
+  ABI 9, the fork session checks the refusal and prints a `GAP` line. The 30-minute timeout allows for a cold image build and an
   empty Cargo cache.
 - Smoke output streams directly through the runner's log pipe to the job log
   rather than a regular file. If any session fails, the job fails and
@@ -282,6 +287,68 @@ and listens on the new ghost's EIS path while the peer sends input
 commands. The listener must receive no connections and the target must
 log no input. Both the clean stop and the restart must leave no ghost
 processes or session directories.
+
+## Fork comparison
+
+`lab/container fork` runs the `opendyv fork` experiment against the outer
+Wayland desktop from the ghost test, with three mock peers in place of
+Skydive. Each branch launches `opendyv-lab --notes {workspace}/notes.txt`,
+a small editor that paints a color band from the file's contents, so the
+peers can tell the branches apart from their video.
+
+The runner checks these steps:
+
+1. The three branches start from identical checkpoint hashes. Each peer
+   types into its own branch and sees only that branch's band, and each
+   ghost's event log shows only its own peer's keys.
+2. The branches finish in reverse order, and the runner cancels the third
+   while it has an unsaved edit. Each completed preview's `rgba_sha256`
+   matches the expected render, and each diff belongs to the right branch.
+3. The runner approves the first finisher and then checks that another
+   branch's review, an unapproved keep and a stale review after `continue`
+   are all refused. Export refuses an existing destination and a parent it
+   cannot write, and leaves nothing behind.
+4. The kept directory matches the approved preview byte for byte.
+5. Discard-all with a completed, a failed and a queued branch exports
+   nothing and leaves storage empty.
+6. `stop` with held keys and buttons releases them and cleans up the
+   running and queued branches.
+7. After a `SIGKILL`, a restart with `--dry-run` removes the stale ghosts
+   and copies, opens no EIS connection, and leaves the original unchanged.
+
+After every step, the outer desktop must report no new input and keep its
+screen hash, the original workspace must be unchanged, and no ghost
+directory, branch copy or extra process may remain.
+
+The test needs Landlock ABI 9 or newer and a writable cgroup v2, so the
+wrapper runs this container with `--privileged --cgroupns=private` and
+your user's UID. A private cgroup namespace keeps the container's cgroup
+tree apart from the host's. To run it without a container, use
+`lab/smoke fork` from a systemd user session on a kernel with Landlock ABI
+9. Without either prerequisite, the runner checks that a branch fails with
+"ghost write confinement is unavailable", discards it, and prints a `GAP`
+line for the steps it skipped.
+
+The last step records the measurements below. A fork run takes a
+checkpoint, runs the branches, reviews the diffs and corrects one branch
+with `continue`. The manual baseline copies the workspace three times with
+`cp -a`, runs one `opendyv run --ghost` session per copy, compares the
+copies with `diff -ru` and corrects one copy with another session. These
+numbers come from one run of `lab/container fork` on a 16-thread desktop
+with Linux 7.3, and they measure machine time with a scripted mock peer.
+They do not include a person's review time, and peak RSS sums `VmRSS` over
+the process tree sampled every 50 ms.
+
+| Run | Wall time | Peak RSS | Setup | Edits | Review | Correction |
+| --- | --- | --- | --- | --- | --- | --- |
+| `fork`, 1 branch | 0.9 s | 140 MiB | 0.38 s | 0.09 s | 0.02 s | 0.42 s |
+| `fork`, 3 branches | 1.0 s | 265 MiB | 0.39 s | 0.13 s | 0.02 s | 0.43 s |
+| Manual, 3 copies | 1.9 s | 108 MiB | 0.02 s | 1.36 s | 0.02 s | 0.46 s |
+
+Three concurrent branches took about the same wall time as one and used
+about twice the memory. The manual baseline used less memory because it
+ran one unconfined ghost at a time, and its edits took about ten times as
+long as three branches in parallel.
 
 ## GUI, capture and input checks
 

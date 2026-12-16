@@ -562,6 +562,77 @@ including commands the runner skipped or interrupted.
 See the [MCP trust boundary](security.md#mcp-trust-boundary) before you
 register a live server.
 
+### `opendyv fork`
+
+`opendyv fork` checkpoints a saved workspace, runs each instruction as a
+branch in its own confined ghost desktop, and exports the one branch you
+approve to a new directory. It runs only on Linux and needs the
+[confinement prerequisites](security.md#fork-branches). Audio stays off,
+and every branch works on its own copy of the checkpoint, so the original
+workspace is never written.
+
+```sh
+opendyv fork --workspace ~/notes --max-concurrent 3 --ghost-size 1280x720 \
+  --launch 'code {workspace}' \
+  --branch 'compact=Make the plan compact' --branch 'columns=Put the plan in columns'
+```
+
+- `--workspace DIR` names the saved directory to checkpoint. Save and close
+  every document in it first, because the checkpoint refuses editor lock
+  and swap files such as `.~lock.*`, `~$*`, `.#*` and `*.swp`. It also
+  refuses hard links, non-UTF-8 names and a workspace that changes while
+  opendyv copies it.
+- `--storage DIR` holds the branch copies and defaults to
+  `$XDG_STATE_HOME/opendyv/fork`. It must be private to your user and
+  outside the workspace.
+- `--max-concurrent N` runs at most N branches at once, from 1 to 16, and
+  queues the rest. The default is 2.
+- `--launch COMMAND` starts an application in each branch's ghost, with
+  `{workspace}` replaced by that branch's copy. The same rules as
+  [`run --launch`](#ghost-desktop-options) apply, so name a supported
+  executable directly.
+- `--branch NAME=INSTRUCTION` starts a branch before opendyv reads stdin.
+  Repeat it for each branch.
+- `--dry-run` opens no EIS connection in any branch, so Skydive's commands
+  inject no input. The ghosts and applications still start.
+
+The signaling, discovery and model flags from `run` apply to every branch.
+Commands arrive as JSON, one per line on stdin, and events leave as JSON
+lines on stdout.
+
+| Command | Effect |
+| --- | --- |
+| `{"cmd":"branch","name":"N","instruction":"..."}` | Adds a branch. An optional `signaling_url` sends it to another endpoint. |
+| `{"cmd":"cancel","branch":"N"}` | Cancels a queued or running branch. |
+| `{"cmd":"continue","branch":"N","instruction":"..."}` | Runs a completed branch again and clears its approval. |
+| `{"cmd":"approve","branch":"N","review":"R"}` | Approves the review that the branch's latest `completed` event names. |
+| `{"cmd":"keep","branch":"N","review":"R","destination":"DIR"}` | Exports the approved branch to a new directory, stops every branch and exits. |
+| `{"cmd":"discard"}` | Stops every branch, exports nothing and exits. |
+| `{"cmd":"stop"}` | Stops every branch and exits. End of input and Ctrl-C do the same. |
+| `{"cmd":"status"}` | Repeats the latest event for every branch. |
+
+A command can name a branch by its name or by the `id` its events carry.
+The `checkpoint` event lists every file with its size and SHA-256. Each
+`branch` event carries the branch's `status`: `queued`, `running`,
+`cancelled`, `failed` with an `error`, or `completed`. A completed branch
+also carries a `review` token, `approved`, a content `digest`, a `preview`
+with the frame's size and `rgba_sha256`, and a `changes` list with a text
+diff per file. Refused commands produce a `rejected` event with a message
+and change nothing. The run ends with `kept` when an export succeeds and
+with `closed`, whose `reason` is `kept`, `discarded`, `stopped` or `failed`.
+
+An approval holds only for the review it names. `keep` refuses another
+branch's review, a branch that has not been approved, and a branch whose
+files changed after the review. It also refuses a destination that already
+exists, and a failed export leaves no partial directory behind.
+
+In the launcher, **Fork** opens the **Fork a workspace** panel. Fill in
+**Workspace**, **Storage**, **App launch** and **Parallel branches**, choose
+**Checkpoint**, then **Add branch** for each instruction. Each completed
+branch shows its preview and diffs with **Approve** and **Continue**, and
+**Keep this one** exports it after approval. **Discard all** stops every
+branch and exports nothing.
+
 ### `opendyv gui`
 
 The Windows MSIX Start menu entry opens an idle launcher locked in dry
