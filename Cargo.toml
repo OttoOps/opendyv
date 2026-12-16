@@ -27,6 +27,7 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1.0"
+arc-swap = "1.7"
 async-trait = "0.1"
 base64 = "0.23"
 bytes = "1.10"
