@@ -33,6 +33,14 @@ stream. Some servers require an audio track. **Dry run still shares enabled
 media.** It prevents desktop input. A launcher opened with a prompt starts
 a session immediately. Use Disconnect or STOP in the launcher to end it.
 
+opendyv can't hide individual windows or parts of the screen yet: the
+stream includes everything on the selected display. A privacy firewall
+that hides the windows and regions you choose, and blocks input to them,
+is planned in
+[ADR-0005](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0005-privacy-firewall.md)
+but not available. See the
+[security model](security.md#planned-privacy-firewall) for details.
+
 ## Storage, access and deletion
 
 The client uses HTTPS for production signaling and encrypted WebRTC for

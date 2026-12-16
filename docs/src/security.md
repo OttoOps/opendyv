@@ -263,6 +263,23 @@ before anything is sent to it:
   answers report an error without dumping their content, though the earlier
   debug answer log at `RUST_LOG=debug` can still contain the redacted SDP.
 
+## Planned: privacy firewall
+
+**Nothing in this section ships yet.** Today `opendyv` streams
+everything on the selected display, and live input can reach any window
+on it. Close or move anything you don't want to share before you connect,
+and use `--dry-run` to keep input off.
+
+[ADR-0005](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0005-privacy-firewall.md)
+and [epic #180](https://github.com/OttoOps/opendyv/issues/180) describe a
+privacy firewall. Once it ships, windows and screen regions you choose
+will be painted opaque before H.264 encoding, and input aimed at them will
+be refused before any input backend runs, whether or not Skydive asks for
+a confirmation. Where the compositor doesn't report window positions,
+rules that need them will stop the session before it connects instead of
+streaming unmasked pixels. None of these protections exist yet. This page
+will describe each one when it ships.
+
 ## Reporting a vulnerability
 
 Report suspected vulnerabilities privately through
