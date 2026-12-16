@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0](https://github.com/OttoOps/opendyv/compare/v0.22.1...v0.23.0) - 2026-12-16
+
+### Added
+
+- *(app)* fork from the GUI and CLI
+- *(app)* run fork branches in confined ghosts
+- *(platform)* confine and pause ghosts (ADR-0004)
+
+### Fixed
+
+- *(protocol)* enforce valid failure wire codes
+- *(app)* harden fork storage, stdout and Esc
+- *(app)* drop a fork checkpoint once stopped
+- *(app)* skip fork previews with --no-video
+- *(app)* run a fork stop before buffered commands
+- *(app)* stop forks when their event stream breaks
+- *(app)* reap stale ghosts before a fork starts
+- *(app)* keep stop and hangup endings
+- *(platform)* allowlist ioctls, refuse SysV IPC
+- *(platform)* confine apps, freeze via cgroup
+- *(platform)* gate evdev keys macOS lacks
+- *(platform)* use c_long for the Landlock ABI
+- *(platform)* refuse native AIO in branches
+- *(platform)* refuse device ioctls in branches
+- *(platform)* detach apps from the terminal
+- *(platform)* block clone3 cgroup escape
+- *(platform)* refuse fs ioctls, record cgroup early
+
+### Other
+
+- *(app)* portable unlaunchable update candidate
+- *(app)* check fork ghost previews with video on
+- *(platform)* widen ydotool cleanup time slack
+- *(platform)* give ydotool budget test headroom
+
 ## [0.22.1](https://github.com/OttoOps/opendyv/compare/v0.22.0...v0.22.1) - 2026-12-16
 
 ### Fixed
