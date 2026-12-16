@@ -117,24 +117,32 @@ impl DisplayDiscovery {
     /// Portal/EIS uses native logical coordinates. Only integer HiDPI layouts can
     /// also use the physical-coordinate fallback when XWayland disagrees.
     pub fn primary_for_input_backend(&self, backend: crate::InputBackendKind) -> Result<DisplayInfo, PlatformError> {
+        let primary = self.primary_display()?;
+        self.check_input_authority(&primary, backend)?;
+        Ok(primary)
+    }
+
+    fn check_input_authority(
+        &self,
+        display: &DisplayInfo,
+        backend: crate::InputBackendKind,
+    ) -> Result<(), PlatformError> {
         if backend == crate::InputBackendKind::LinuxWaylandPortal {
             if !self.has_portal_layout() {
                 return Err(PlatformError::Capture(
                     "Wayland display layout is not authoritative for portal input".into(),
                 ));
             }
-            return self.primary_display();
+            return Ok(());
         }
         if backend == crate::InputBackendKind::LinuxYdotool
             && self.wayland_hidpi_geometry_authoritative
             && self.has_portal_layout()
+            && display.scale_factor.fract() == 0.0
         {
-            let primary = self.primary_display()?;
-            if primary.scale_factor.fract() == 0.0 {
-                return Ok(primary);
-            }
+            return Ok(());
         }
-        self.primary_for_input()
+        self.require_authoritative_layout()
     }
 
     pub(crate) fn bound_output(&self, bound: &DisplayInfo) -> Option<&DisplayInfo> {
@@ -151,11 +159,9 @@ impl DisplayDiscovery {
         backend: crate::InputBackendKind,
         space: DisplayCoordinateSpace,
     ) -> Result<(), PlatformError> {
-        let primary = self.primary_for_input_backend(backend)?;
+        self.check_input_authority(bound, backend)?;
         if self.coordinate_space != space
             || !self.bound_output(bound).is_some_and(|live| same_session_display(bound, live))
-            || (matches!(backend, crate::InputBackendKind::LinuxWaylandPortal | crate::InputBackendKind::LinuxYdotool)
-                && !same_session_display(bound, &primary))
         {
             return Err(PlatformError::Input("display layout changed, restart the session".into()));
         }
@@ -198,6 +204,11 @@ impl DisplayDiscovery {
     /// Returns the primary display only when the discovered layout is complete and authoritative
     /// for absolute input targeting.
     pub fn primary_for_input(&self) -> Result<DisplayInfo, PlatformError> {
+        self.require_authoritative_layout()?;
+        self.primary_display()
+    }
+
+    fn require_authoritative_layout(&self) -> Result<(), PlatformError> {
         if !self.has_authoritative_layout() {
             return Err(PlatformError::Capture(
                 "display layout geometry is not authoritative for absolute input (missing xdg-output-unstable-v1 \
@@ -206,7 +217,7 @@ impl DisplayDiscovery {
                     .into(),
             ));
         }
-        self.primary_display()
+        Ok(())
     }
 }
 

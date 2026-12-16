@@ -1276,9 +1276,8 @@ impl Drop for DesktopCommandExecutor {
 
 #[cfg(target_os = "linux")]
 fn ydotool_fallback_safe(display: &DisplayInfo, live: &crate::DisplayDiscovery) -> bool {
-    live.coordinate_space == crate::DisplayCoordinateSpace::Logical
-        && display.scale_factor.fract() == 0.0
-        && live.primary_for_input_backend(InputBackendKind::LinuxYdotool).as_ref().is_ok_and(|d| d == display)
+    display.scale_factor.fract() == 0.0
+        && live.check_input_display(display, InputBackendKind::LinuxYdotool, DisplayCoordinateSpace::Logical).is_ok()
         && crate::ydotool::resolve_ydotool_point(display, 0.0, 0.0).is_ok()
 }
 
@@ -2202,6 +2201,39 @@ mod tests {
         assert_eq!(state.lock().unwrap().events, [DriverEvent::Move { x: 1920, y: 1080, coord: Coordinate::Abs }]);
         live.lock().unwrap().coordinate_space = DisplayCoordinateSpace::Physical;
         assert!(!fallback.execute("wrong space", &motion).await.ok);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wayland_primary_switch_keeps_input_bound_to_the_original_output() {
+        let bound = DisplayInfo { x: 0, y: 0, scale_factor: 2.0, ..test_display() };
+        let other = DisplayInfo {
+            id: 2,
+            name: "other".into(),
+            x: 1920,
+            y: 0,
+            scale_factor: 1.25,
+            is_primary: false,
+            ..test_display()
+        };
+        let mut layout =
+            DisplayDiscovery::with_authority(vec![bound.clone(), other], DisplayCoordinateSpace::Logical, false);
+        layout.wayland_hidpi_geometry_authoritative = true;
+        let live = Arc::new(Mutex::new(layout));
+        let (portal, logical) = live_executor(&live, CoordMode::WaylandLogical);
+        let (fallback, physical) = live_executor(&live, CoordMode::WaylandYdotoolPhysical);
+        {
+            let mut layout = live.lock().unwrap();
+            layout.displays[0].is_primary = false;
+            layout.displays[1].is_primary = true;
+            assert!(ydotool_fallback_safe(&bound, &layout));
+            assert!(layout.primary_for_input_backend(InputBackendKind::LinuxYdotool).is_err());
+        }
+        let motion = parse_dsl_line("move 0.5,0.5").unwrap();
+        assert!(portal.execute("logical", &motion).await.ok);
+        assert!(fallback.execute("physical", &motion).await.ok);
+        assert_eq!(logical.lock().unwrap().events, [DriverEvent::Move { x: 960, y: 540, coord: Coordinate::Abs }]);
+        assert_eq!(physical.lock().unwrap().events, [DriverEvent::Move { x: 1920, y: 1080, coord: Coordinate::Abs }]);
     }
 
     #[tokio::test]

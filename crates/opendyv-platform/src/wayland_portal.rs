@@ -1604,10 +1604,11 @@ impl PortalEisDriver {
         discover: impl FnOnce() -> Result<crate::DisplayDiscovery, PlatformError>,
     ) -> Result<Self, PlatformError> {
         let eis = EisClient::from_stream(stream, expected_display, EIS_SETUP_TIMEOUT)?;
-        let live = discover()?.primary_for_input_backend(crate::InputBackendKind::LinuxWaylandPortal)?;
-        if live != eis.expected_display {
-            return Err(PlatformError::Input("Wayland display changed during EIS setup; restart the session".into()));
-        }
+        discover()?.check_input_display(
+            &eis.expected_display,
+            crate::InputBackendKind::LinuxWaylandPortal,
+            crate::DisplayCoordinateSpace::Logical,
+        )?;
         Ok(Self { eis: Some(eis), portal, just_torn_down: false })
     }
 
@@ -3322,6 +3323,19 @@ xkb_symbols "test" {
     }
 
     #[test]
+    fn eis_setup_accepts_a_primary_switch_with_the_original_output_unchanged() {
+        let expected = DisplayInfo { x: 0, y: 0, ..wayland_display() };
+        let bound = DisplayInfo { is_primary: false, ..expected.clone() };
+        let other = DisplayInfo { id: 2, name: "DP-2".into(), x: 1920, ..expected.clone() };
+        let layout =
+            crate::DisplayDiscovery::with_authority(vec![other, bound], crate::DisplayCoordinateSpace::Logical, true);
+        let (stream, server) = MockEisServer::spawn(false, false, vec![(0, 0, 1920, 1080)]);
+        let driver = PortalEisDriver::from_stream(stream, expected, None, || Ok(layout)).unwrap();
+        drop(driver);
+        assert!(input_events(server.finish()).is_empty());
+    }
+
+    #[test]
     fn eis_setup_rejects_a_replacement_output_with_the_same_region() {
         let mut live = crate::display::gnome_fractional_discovery();
         let expected = live.primary_for_input_backend(InputBackendKind::LinuxWaylandPortal).unwrap();
@@ -3330,7 +3344,7 @@ xkb_symbols "test" {
             live.displays[0].name = "DP-1".into();
             Ok(live)
         });
-        assert!(matches!(result, Err(PlatformError::Input(ref msg)) if msg.contains("display changed")));
+        assert!(matches!(result, Err(PlatformError::Input(ref msg)) if msg.contains("display layout changed")));
         let events = server.finish();
         assert!(events.contains(&RecordedEisEvent::StartEmulating));
         assert_eq!(events.last(), Some(&RecordedEisEvent::Disconnect));
