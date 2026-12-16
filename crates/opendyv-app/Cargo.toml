@@ -23,6 +23,7 @@ opendyv-transceiver = { path = "../opendyv-transceiver" }
 reqwest.workspace = true
 same-file = "1.0"
 semver = "1.0"
+serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 tempfile.workspace = true

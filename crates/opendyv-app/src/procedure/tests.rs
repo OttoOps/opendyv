@@ -1,0 +1,196 @@
+use super::*;
+use crate::runner::{SessionEvent, SessionHooks};
+use opendyv_protocol::{CloseReason, CommandKind, SafetyOutcome};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+fn session() -> (SessionTrace, SessionHooks) {
+    let (_, input) = mpsc::channel(1);
+    let mut hooks = SessionHooks { input, observe: Arc::new(|_| {}), overlay: Arc::default() };
+    (SessionTrace::attach(&mut hooks), hooks)
+}
+
+fn command(hooks: &SessionHooks, seq: u64, kind: CommandKind) {
+    (hooks.observe)(SessionEvent::Action { seq, kind });
+    (hooks.observe)(SessionEvent::Result { seq, ok: true });
+}
+
+fn draft() -> Procedure {
+    let (trace, hooks) = session();
+    command(&hooks, 1, CommandKind::Move);
+    command(&hooks, 2, CommandKind::Click);
+    command(&hooks, 3, CommandKind::Text);
+    command(&hooks, 4, CommandKind::Stop);
+    (hooks.observe)(SessionEvent::Ended { ok: true });
+    trace.draft().unwrap()
+}
+
+fn target(role: &str, name: &str) -> Target {
+    Target { role: role.into(), name: name.into() }
+}
+
+fn author() -> Procedure {
+    let mut procedure = draft();
+    assert!(procedure.review().is_err());
+    procedure.remove_step(0).unwrap();
+    procedure.parameterize(1, Input { name: "output".into(), private: true }).unwrap();
+    procedure
+        .edit_inputs()
+        .extend([Input { name: "orders".into(), private: true }, Input { name: "status".into(), private: false }]);
+    let step = procedure.edit_step(0).unwrap();
+    step.explanation = "Open the export dialog".into();
+    step.target = Some(target("button", "Export"));
+    step.expected = Some(Check::UiVisible { target: target("dialog", "Export orders") });
+    let step = procedure.edit_step(1).unwrap();
+    step.explanation = "Choose the export location".into();
+    step.target = Some(target("textbox", "Filename"));
+    step.expected = Some(Check::FileExists { input: "output".into() });
+    assert!(procedure.review().is_err());
+    procedure.edit_checks().push(Check::CsvProjection {
+        source: "orders".into(),
+        output: "output".into(),
+        filter_column: "status".into(),
+        equals_input: "status".into(),
+        columns: vec!["order_id".into(), "quantity".into()],
+    });
+    procedure
+}
+
+fn bindings(prefix: &str) -> Bindings {
+    Bindings::from([
+        ("orders".into(), format!("{prefix}-input.csv")),
+        ("output".into(), format!("{prefix}-result.csv")),
+        ("status".into(), "open".into()),
+    ])
+}
+
+#[test]
+fn review_and_fresh_validation_cover_all_post_states_and_final_checks() {
+    let mut procedure = author();
+    let example = bindings("example");
+    let fresh = bindings("fresh");
+    for invalid in [&example, &Bindings::new()] {
+        assert!(procedure.review().unwrap().validate(&example, invalid, |_, _| panic!()).is_err());
+    }
+    for failed in 0..3 {
+        let mut n = 0;
+        let result = procedure.review().unwrap().validate(&example, &fresh, |_, actual| {
+            assert_eq!(actual, &fresh);
+            n += 1;
+            if n != failed + 1 {
+                Outcome::Passed
+            } else if failed == 2 {
+                Outcome::Unverifiable
+            } else {
+                Outcome::Failed
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(procedure.status(), Status::Draft);
+    }
+
+    let mut checked = Vec::new();
+    procedure
+        .review()
+        .unwrap()
+        .validate(&example, &fresh, |check, _| {
+            checked.push(match check {
+                Check::UiVisible { .. } => "ui",
+                Check::FileExists { .. } => "file",
+                Check::CsvProjection { .. } => "csv",
+            });
+            Outcome::Passed
+        })
+        .unwrap();
+    assert_eq!(checked, ["ui", "file", "csv"]);
+    let json = procedure.to_json().unwrap();
+    assert!(json.contains(r#""version":1,"status":"verified""#));
+    for seed in ["example-", "fresh-", "value_1", ".csv"] {
+        assert!(!json.contains(seed));
+    }
+    let mut loaded = Procedure::load(json.as_bytes()).unwrap();
+    assert_eq!(loaded.status(), Status::Verified);
+    assert_eq!(loaded.to_json().unwrap(), json);
+    loaded.edit_step(0).unwrap().explanation.clear();
+    assert_eq!(loaded.status(), Status::Draft);
+    assert!(loaded.review().is_err());
+    let mut loaded = Procedure::load(json.as_bytes()).unwrap();
+    loaded.edit_checks().clear();
+    assert_eq!(loaded.status(), Status::Draft);
+    assert!(loaded.review().is_err());
+}
+
+#[test]
+fn editing_and_removing_text_preserves_only_referenced_inputs() {
+    let mut procedure = draft();
+    assert!(procedure.remove_step(30).is_err());
+    assert!(procedure.parameterize(0, Input { name: "path".into(), private: true }).is_err());
+    assert!(procedure.parameterize(2, Input { name: "raw path".into(), private: true }).is_err());
+    procedure.remove_step(2).unwrap();
+    assert!(procedure.inputs().is_empty());
+    let mut procedure = author();
+    procedure.remove_step(1).unwrap();
+    assert!(procedure.inputs().iter().any(|i| i.name == "output"));
+    assert!(procedure.to_json().is_ok());
+}
+
+#[test]
+fn rejects_incomplete_failed_cancelled_or_oversized_recordings() {
+    for event in [
+        SessionEvent::Error("example".into()),
+        SessionEvent::Safety { outcome: SafetyOutcome::Blocked, explanation: "example".into() },
+        SessionEvent::SessionClosed { reason: Some(CloseReason::Expired) },
+        SessionEvent::Ended { ok: false },
+        SessionEvent::Action { seq: 2, kind: CommandKind::Text },
+    ] {
+        let (trace, hooks) = session();
+        command(&hooks, 1, CommandKind::Click);
+        (hooks.observe)(event);
+        command(&hooks, 3, CommandKind::Stop);
+        (hooks.observe)(SessionEvent::Ended { ok: true });
+        assert!(trace.draft().is_err());
+    }
+    let (trace, hooks) = session();
+    for n in 0..=MAX_STEPS {
+        command(&hooks, n as u64, CommandKind::Click);
+    }
+    (hooks.observe)(SessionEvent::SessionClosed { reason: Some(CloseReason::ServerClosed) });
+    (hooks.observe)(SessionEvent::Ended { ok: true });
+    assert!(trace.draft().is_err());
+}
+
+#[test]
+fn loading_is_data_only_and_rejects_unknown_content() {
+    let json = author().to_json().unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &json).unwrap();
+    let loaded = Procedure::load(std::fs::File::open(file.path()).unwrap()).unwrap();
+    assert_eq!(loaded.steps().len(), 2);
+    assert_eq!(loaded.checks().len(), 1);
+    assert_eq!(std::fs::read_to_string(file.path()).unwrap(), json);
+    let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let original = value.clone();
+    for (pointer, bad) in [
+        ("/version", serde_json::json!(2)),
+        ("/status", serde_json::json!("approved")),
+        ("/steps/0/action", serde_json::json!({"kind":"click","x":1})),
+        ("/steps/0/target", serde_json::json!({"role":"button","name":"Export","command":"other"})),
+        ("/steps/1/action", serde_json::json!({"kind":"type","input":"unknown"})),
+        ("/inputs/0", serde_json::json!({"name":"output","private":true,"value":"example"})),
+        ("/inputs/1/name", serde_json::json!("output")),
+        ("/checks/0", serde_json::json!({"kind":"script"})),
+        ("/checks/0/columns", serde_json::json!(["quantity", "quantity"])),
+    ] {
+        *value.pointer_mut(pointer).unwrap() = bad;
+        assert!(Procedure::load(value.to_string().as_bytes()).is_err(), "{pointer}");
+        value.clone_from(&original);
+    }
+    for invalid in [
+        json.replacen('{', r#"{"version":1,"#, 1),
+        json.replacen('{', r#"{"consent":true,"#, 1),
+        draft().to_json().unwrap().replace("draft", "verified"),
+        format!("{json}{}", " ".repeat(MAX_BYTES)),
+    ] {
+        assert!(Procedure::load(invalid.as_bytes()).is_err());
+    }
+}

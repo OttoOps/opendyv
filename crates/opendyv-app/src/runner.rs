@@ -26,9 +26,9 @@ use opendyv_platform::{
     InputBackendKind, OverlayState, PlatformError, detect_display_server, detect_input_backend, list_displays_detailed,
 };
 use opendyv_protocol::{
-    ClientEvent, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming, CommandUpdate,
-    CommandUpdateOp, MAX_EVENT_BYTES, ReasoningEffort, SafetyOutcome, ServerEvent, StartupTiming, TelemetryRecord,
-    TelemetryReport,
+    ClientEvent, CloseReason, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming,
+    CommandUpdate, CommandUpdateOp, MAX_EVENT_BYTES, ReasoningEffort, SafetyOutcome, ServerEvent, StartupTiming,
+    TelemetryRecord, TelemetryReport,
 };
 use opendyv_transceiver::{
     AudioSendDiagnostics, InboundAudioReceiver, PeerConfig, SessionConfig, SkydiveSession, TransceiverError,
@@ -68,8 +68,13 @@ pub enum SessionEvent {
     Target { width: u32, height: u32, backend: InputBackendKind },
     Connected,
     Stopping,
-    Status(String),
-    Safety(String),
+    Action { seq: u64, kind: CommandKind },
+    Result { seq: u64, ok: bool },
+    Label { title: String },
+    Safety { outcome: SafetyOutcome, explanation: String },
+    TaskFinished { seq: u64 },
+    SessionClosed { reason: Option<CloseReason> },
+    Ended { ok: bool },
     Log(String),
     Error(String),
 }
@@ -254,24 +259,42 @@ impl EventLoopConfig {
 
     async fn next_event(&self, session: &mut impl SessionTransport) -> Option<ServerEvent> {
         let event = session.next_event().await?;
-        if let Some(observe) = &self.observe {
-            let safe = |text: &str| truncate_utf8(&sanitize_diagnostic_text(&self.redactor.redact(text)), 1024);
-            match &event {
-                ServerEvent::ComputerLabelUpdated { title, .. } => {
-                    observe(SessionEvent::Status(safe(title.as_deref().unwrap_or_default())));
-                }
-                ServerEvent::ComputerSafetyFinished { outcome, explanation, .. } => {
-                    let detail = explanation.as_deref().map(safe).unwrap_or_default();
-                    observe(SessionEvent::Safety(format!("{outcome:?} {detail}")));
-                }
-                ServerEvent::SessionClosed { reason, .. } => observe(SessionEvent::Log(format!("Closed {reason:?}"))),
-                _ => {}
-            }
-        }
+        self.observe_server(&event);
         Some(event)
     }
 
+    fn observe_server(&self, event: &ServerEvent) {
+        if let Some(observe) = &self.observe {
+            let safe = |text: &str| truncate_utf8(&sanitize_diagnostic_text(&self.redactor.redact(text)), 1024);
+            match event {
+                ServerEvent::ComputerLabelUpdated { title, .. } => {
+                    observe(SessionEvent::Label { title: safe(title.as_deref().unwrap_or_default()) });
+                }
+                ServerEvent::ComputerSafetyFinished { outcome, explanation, .. } => {
+                    let detail = explanation.as_deref().map(safe).unwrap_or_default();
+                    observe(SessionEvent::Safety { outcome: *outcome, explanation: detail });
+                }
+                ServerEvent::SessionClosed { reason, .. } => observe(SessionEvent::SessionClosed { reason: *reason }),
+                _ => {}
+            }
+        }
+    }
+
+    fn action(&self, seq: u64, kind: &CommandKind) {
+        if let Some(observe) = &self.observe {
+            let kind = match kind {
+                CommandKind::Other(_) => CommandKind::Other(String::new()),
+                known => known.clone(),
+            };
+            observe(SessionEvent::Action { seq, kind });
+        }
+    }
+
     fn command(&self, seq: u64, kind: &CommandKind, result: &CommandExecutionResult) {
+        self.emit(SessionEvent::Result { seq, ok: result.ok });
+        if *kind == CommandKind::TaskFinish {
+            self.emit(SessionEvent::TaskFinished { seq });
+        }
         let detail = match result.output.as_deref() {
             Some("overlay_updated") => " (overlay updated)",
             Some("annotations_cleared") => " (annotations cleared)",
@@ -3170,6 +3193,7 @@ async fn acknowledge_terminal_batch<S, E>(
     };
     *next_command_seq = next_command_seq.saturating_add(1);
     let command_seq = *next_command_seq;
+    config.action(command_seq, &cmd.kind);
     let start_at = Instant::now();
     let mut res = executor.execute_cancellable(&item.update.id, cmd, None).await;
     let execution_ms = res.timing.as_ref().map_or_else(|| start_at.elapsed().as_millis() as u64, |t| t.execution_ms);
@@ -3399,20 +3423,21 @@ fn emit_disconnect_diagnostic(redactor: &TokenRedactor, event: ServerEvent) -> O
 
 fn drain_teardown_diagnostics<S: SessionTransport>(
     session: &mut S,
-    redactor: &TokenRedactor,
+    config: &EventLoopConfig,
     pending_events: &mut PendingEvents,
 ) -> Option<anyhow::Error> {
     let mut fatal_err: Option<anyhow::Error> = None;
     while let Some(item) = pending_events.pop_front() {
         if let QueuedEvent::Other(ev) = item
-            && let Some(err) = emit_disconnect_diagnostic(redactor, ev)
+            && let Some(err) = emit_disconnect_diagnostic(&config.redactor, ev)
             && fatal_err.is_none()
         {
             fatal_err = Some(err);
         }
     }
     while let Some(ev) = session.try_next_disconnect_diagnostic() {
-        if let Some(err) = emit_disconnect_diagnostic(redactor, ev)
+        config.observe_server(&ev);
+        if let Some(err) = emit_disconnect_diagnostic(&config.redactor, ev)
             && fatal_err.is_none()
         {
             fatal_err = Some(err);
@@ -3471,7 +3496,7 @@ where
     }
     // Drain disconnect diagnostics AFTER `session.close()` so WebRTC driver-staged errors and
     // session.closed events flushed during close are still surfaced and propagated.
-    drain_teardown_diagnostics(session, &config.redactor, pending_events).or(capture_error)
+    drain_teardown_diagnostics(session, config, pending_events).or(capture_error)
 }
 
 async fn emit_startup_timing<S: SessionTransport>(session: &S, config: &EventLoopConfig) {
@@ -3872,6 +3897,7 @@ where
 
                     next_command_seq = next_command_seq.saturating_add(1);
                     let command_seq = next_command_seq;
+                    config.action(command_seq, &cmd.kind);
                     let start_at = Instant::now();
                     let mut res = if matches!(cmd.kind, CommandKind::Stop | CommandKind::Hangup) {
                         busy.audio.signal_stop();
@@ -3923,7 +3949,10 @@ where
                                 };
                                 (Some(reason), "confirmation_cancelled")
                             }
-                            ConfirmDecision::Exit => break,
+                            ConfirmDecision::Exit => {
+                                config.emit(SessionEvent::Result { seq: command_seq, ok: false });
+                                break;
+                            }
                         };
                         if error.is_some() {
                             confirm_aborted = true;
@@ -3931,6 +3960,7 @@ where
                             busy.pending.suppress_queued_commands();
                             batch_failed |= std::mem::take(&mut busy.safety_blocked);
                             if busy.exit.is_some() {
+                                config.emit(SessionEvent::Result { seq: command_seq, ok: false });
                                 break;
                             }
                         }
@@ -3944,7 +3974,10 @@ where
                     } else {
                         let approved = has_approved_confirm.then_some(approved_confirm_ids.as_slice());
                         let (result, interrupted) = busy.execute(executor, &u.id, cmd, approved).await;
-                        let Some(result) = result else { break };
+                        let Some(result) = result else {
+                            config.emit(SessionEvent::Result { seq: command_seq, ok: false });
+                            break;
+                        };
                         batch_failed |= interrupted || !result.ok;
                         let safety_blocked = std::mem::take(&mut busy.safety_blocked);
                         if safety_blocked || (has_approved_confirm && busy.revoked(&approved_confirm_ids)) {
@@ -4030,6 +4063,7 @@ where
         busy.drain().await;
     }
     drop(video);
+    let cancelled = matches!(busy.exit, Some(SessionExit::Local));
     let exit_result = match busy.exit {
         Some(SessionExit::Terminal(batch)) => {
             acknowledge_terminal_batch(session, executor, &mut stream_tracker, &mut next_command_seq, &config, batch)
@@ -4041,7 +4075,9 @@ where
     };
     let teardown_err =
         teardown_session(session, executor, capture, audio, stdin_rx, stdin_handle, &config, &mut pending_events).await;
-    exit_result.and(teardown_err.map_or(Ok(()), Err))
+    let result = exit_result.and(teardown_err.map_or(Ok(()), Err));
+    config.emit(SessionEvent::Ended { ok: result.is_ok() && !cancelled });
+    result
 }
 
 #[cfg(test)]
@@ -4296,6 +4332,7 @@ pub async fn run_with_hooks(
 #[cfg(test)]
 pub(crate) mod tests {
     mod inbound_audio;
+    mod recording;
 
     use std::io;
     use std::sync::Mutex;

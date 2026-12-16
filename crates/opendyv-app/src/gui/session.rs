@@ -40,14 +40,19 @@ impl View {
                 self.stopping = true;
                 return;
             }
-            SessionEvent::Status(status) => {
+            SessionEvent::Label { title: status } => {
                 self.status = status;
                 return;
             }
-            SessionEvent::Safety(outcome) => {
-                self.safety.clone_from(&outcome);
-                format!("Safety: {outcome}")
+            SessionEvent::Safety { outcome, explanation } => {
+                self.safety = format!("{outcome:?} {explanation}");
+                format!("Safety: {}", self.safety)
             }
+            SessionEvent::SessionClosed { reason } => format!("Closed {reason:?}"),
+            SessionEvent::Action { .. }
+            | SessionEvent::Result { .. }
+            | SessionEvent::TaskFinished { .. }
+            | SessionEvent::Ended { .. } => return,
             SessionEvent::Log(line) => line,
             SessionEvent::Error(message) => {
                 self.error = Some(message);

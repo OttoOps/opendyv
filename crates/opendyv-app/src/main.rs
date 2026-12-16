@@ -1,4 +1,5 @@
 mod gui;
+pub mod procedure;
 mod runner;
 mod update;
 

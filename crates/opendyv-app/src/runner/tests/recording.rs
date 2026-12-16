@@ -1,0 +1,156 @@
+use super::*;
+use crate::procedure::{Action, Procedure, SessionTrace, Status};
+
+#[tokio::test]
+async fn opted_in_mock_session_records_only_portable_actions() {
+    let (server, peer, mut session) = connect_mock_lab(MockPeer::new()).await;
+    let overlay = Arc::new(OverlayState::new());
+    let executor = dry_run_executor(Arc::clone(&overlay));
+    let (_frame_tx, mut frames) = mpsc::channel(1);
+    let (_stdin_tx, input) = mpsc::channel(1);
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let mut hooks = SessionHooks { overlay, input, observe: Arc::new(move |event| tx.send(event).unwrap()) };
+    let trace = SessionTrace::attach(&mut hooks);
+    assert!(trace.draft().is_err());
+
+    let config = EventLoopConfig {
+        dry_run: true,
+        observe: Some(hooks.observe),
+        redactor: TokenRedactor(Some(synthetic_creds())),
+        ..Default::default()
+    };
+    let controls = async {
+        let payload = "example-order synthetic-secret-token-value acct-synthetic";
+        peer.act(vec![
+            PeerAction::Event(ServerEvent::ComputerLabelUpdated {
+                label_id: Some("private-id".into()),
+                title: Some(payload.into()),
+            }),
+            PeerAction::Event(ServerEvent::ComputerSafetyFinished {
+                check_id: Some("private-check".into()),
+                outcome: SafetyOutcome::Allowed,
+                explanation: Some(payload.into()),
+            }),
+            PeerAction::commands(
+                1,
+                vec![
+                    ready_update("private-command", parse_dsl_line("click").unwrap()),
+                    ready_update("private-decision", CommandBody::empty(CommandKind::Confirm)),
+                    ready_update("private-entry", parse_dsl_line("type example-path").unwrap()),
+                ],
+            ),
+        ])
+        .await
+        .unwrap();
+        peer.wait_until(Duration::from_secs(5), |o| !o.command_result_messages.is_empty()).await.unwrap();
+        peer.act(vec![PeerAction::commands(2, vec![ready_update("end", CommandBody::empty(CommandKind::Stop))])])
+            .await
+            .unwrap();
+        std::future::pending::<()>().await;
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_event_loop_with_config(
+            &mut session,
+            &executor,
+            &hooks.overlay,
+            None,
+            None,
+            &mut frames,
+            &mut hooks.input,
+            config,
+            controls,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    peer.shutdown().await;
+    server.shutdown().await;
+    let mut actions = Vec::new();
+    let mut results = Vec::new();
+    let mut labels = Vec::new();
+    let mut safety = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            SessionEvent::Action { seq, kind } => actions.push((seq, kind)),
+            SessionEvent::Result { seq, ok } => results.push((seq, ok)),
+            SessionEvent::Label { title } => labels.push(title),
+            SessionEvent::Safety { outcome, explanation } => safety.push((outcome, explanation)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        actions,
+        [(1, CommandKind::Click), (2, CommandKind::Confirm), (3, CommandKind::Text), (4, CommandKind::Stop)]
+    );
+    assert_eq!(results, [(1, true), (2, true), (3, true), (4, true)]);
+    assert_eq!(labels.len(), 1);
+    assert!(labels[0].starts_with("example-order"));
+    assert_eq!(safety, [(SafetyOutcome::Allowed, labels[0].clone())]);
+    let creds = synthetic_creds();
+    assert!(!labels[0].contains(&creds.access_token));
+    assert!(!labels[0].contains(&creds.account_id.unwrap()));
+
+    let json = trace.draft().unwrap().to_json().unwrap();
+    let recorded = format!("{trace:?} {json}").to_lowercase();
+    for seed in
+        ["example", "synthetic", "private-", "confirm", "approved", "denied", "allowed", "dry-run", "audio", "video"]
+    {
+        assert!(!recorded.contains(seed), "recorded {seed}");
+    }
+    let draft = Procedure::load(json.as_bytes()).unwrap();
+    assert_eq!(draft.status(), Status::Draft);
+    assert_eq!(draft.steps().len(), 2);
+    assert!(matches!(draft.steps()[0].action, Action::Click {}));
+    assert!(matches!(&draft.steps()[1].action, Action::Type { input } if input == "value_1"));
+    assert!(draft.inputs()[0].private);
+}
+
+#[tokio::test]
+async fn finish_signal_is_distinct_from_execution_and_teardown_close() {
+    let (tx, rx) = mpsc::channel(1);
+    let (mut session, _closed) = FakeSession::new(rx);
+    session.disconnect_diagnostics.lock().unwrap().push_back(ServerEvent::SessionClosed {
+        reason: Some(CloseReason::ServerClosed),
+        message: Some("example".into()),
+    });
+    tx.send(commands(
+        1,
+        vec![
+            ready_update("finish", CommandBody::empty(CommandKind::TaskFinish)),
+            ready_update("stop", CommandBody::empty(CommandKind::Stop)),
+        ],
+    ))
+    .await
+    .unwrap();
+    let (send, mut events) = mpsc::unbounded_channel();
+    let config = EventLoopConfig { observe: Some(Arc::new(move |e| send.send(e).unwrap())), ..Default::default() };
+    let overlay = Arc::new(OverlayState::new());
+    let executor = dry_run_executor(Arc::clone(&overlay));
+    let (_frames, mut frames) = mpsc::channel(1);
+    let (_stdin, mut input) = mpsc::channel(1);
+    run_event_loop_with_config(
+        &mut session,
+        &executor,
+        &overlay,
+        None,
+        None,
+        &mut frames,
+        &mut input,
+        config,
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            SessionEvent::Result { seq: 1, ok: false } => seen.push("unsupported"),
+            SessionEvent::TaskFinished { seq: 1 } => seen.push("finish"),
+            SessionEvent::SessionClosed { reason: Some(CloseReason::ServerClosed) } => seen.push("closed"),
+            _ => {}
+        }
+    }
+    assert_eq!(seen, ["unsupported", "finish", "closed"]);
+}

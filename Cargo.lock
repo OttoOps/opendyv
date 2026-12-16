@@ -3279,6 +3279,7 @@ dependencies = [
  "reqwest",
  "same-file",
  "semver",
+ "serde",
  "serde_json",
  "sha2",
  "tar",
