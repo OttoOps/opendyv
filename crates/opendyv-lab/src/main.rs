@@ -45,6 +45,15 @@ struct Args {
     barrier_sock: Option<PathBuf>,
 
     #[cfg(target_os = "linux")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["windowed", "invert", "redraw_ms", "orders"],
+        help = "Edit FILE as plain text at 1280x720: type to edit, Ctrl+S saves. Logs to $XDG_STATE_HOME/opendyv-lab-notes.jsonl unless --log is set"
+    )]
+    notes: Option<PathBuf>,
+
+    #[cfg(target_os = "linux")]
     #[command(flatten)]
     orders: orders::Options,
 }
@@ -64,6 +73,8 @@ struct Graphics {
 struct Lab {
     #[cfg(target_os = "linux")]
     orders: Option<orders::Orders>,
+    #[cfg(target_os = "linux")]
+    notes: Option<opendyv_lab::notes::Notes>,
     invert: bool,
     windowed: bool,
     started: Instant,
@@ -92,6 +103,8 @@ impl Lab {
         Self {
             #[cfg(target_os = "linux")]
             orders: None,
+            #[cfg(target_os = "linux")]
+            notes: None,
             invert: args.invert,
             windowed: args.windowed,
             started: Instant::now(),
@@ -119,6 +132,12 @@ impl Lab {
         #[cfg(target_os = "linux")]
         if let Some(orders) = &mut self.orders
             && orders.handle(&event)?
+        {
+            self.graphics.as_ref().unwrap().window.request_redraw();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(notes) = &mut self.notes
+            && notes.handle(&event)?
         {
             self.graphics.as_ref().unwrap().window.request_redraw();
         }
@@ -171,6 +190,12 @@ impl Lab {
             && size == PhysicalSize::new(1280, 720)
         {
             orders.draw(&mut buffer);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(notes) = &self.notes
+            && size == PhysicalSize::new(1280, 720)
+        {
+            notes.draw(&mut buffer);
         }
         buffer.present().map_err(|e| anyhow!("cannot present frame: {e}"))?;
         let scale = graphics.window.scale_factor();
@@ -464,6 +489,13 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         lab.orders = orders::Orders::open(args.orders)?;
+        if let Some(path) = &args.notes {
+            lab.notes = Some(opendyv_lab::notes::Notes::open(path)?);
+            if lab.log_path.is_none() {
+                let state = std::env::var_os("XDG_STATE_HOME").context("--notes needs --log or XDG_STATE_HOME")?;
+                lab.log_path = Some(PathBuf::from(state).join("opendyv-lab-notes.jsonl"));
+            }
+        }
     }
     event_loop.set_control_flow(ControlFlow::Wait);
     event_loop.listen_device_events(DeviceEvents::Always);
