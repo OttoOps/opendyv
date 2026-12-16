@@ -79,7 +79,7 @@ pub struct AudioStreamFormat {
 pub struct EncodedAudioFrame {
     pub opus: Bytes,
     pub duration: Duration,
-    /// Complete 20 ms frames lost to encoding or channel backpressure before this packet.
+    /// Complete 20 ms intervals lost before this packet to callback drops, encoding or channel backpressure.
     pub prev_dropped_packets: u16,
 }
 
@@ -1316,9 +1316,14 @@ impl AudioPlaybackBuffer {
     }
 }
 
+struct CaptureChunk {
+    first_sample_frame: u64,
+    stereo: Vec<f32>,
+}
+
 struct CaptureQueue {
     stopped: bool,
-    chunks: VecDeque<Vec<f32>>,
+    chunks: VecDeque<CaptureChunk>,
     last_error: Option<String>,
 }
 
@@ -1481,7 +1486,7 @@ impl CaptureSignal {
             return;
         }
         self.last_callback_ns.store(self.started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        self.input_sample_frames.fetch_add((stereo_chunk.len() / 2) as u64, Ordering::Relaxed);
+        let first_sample_frame = self.input_sample_frames.fetch_add((stereo_chunk.len() / 2) as u64, Ordering::Relaxed);
         self.callbacks.fetch_add(1, Ordering::Release);
         self.mark_callback_seen();
         if stereo_chunk.is_empty() {
@@ -1496,7 +1501,7 @@ impl CaptureSignal {
                 queue.chunks.pop_front();
                 self.callback_drops.fetch_add(1, Ordering::Relaxed);
             }
-            queue.chunks.push_back(stereo_chunk);
+            queue.chunks.push_back(CaptureChunk { first_sample_frame, stereo: stereo_chunk });
             self.condvar.notify_one();
         } else {
             self.callback_drops.fetch_add(1, Ordering::Relaxed);
@@ -1717,7 +1722,10 @@ impl AudioCaptureStream {
                 }
                 worker_signal.finish_startup();
 
-                let mut channel_gap = 0_u16;
+                let input_rate = u64::from(pipeline.resampler.input_rate());
+                let mut next_sample_frame = 0;
+                let mut gap_remainder = 0;
+                let mut pending_gap = 0_u16;
                 'capture: loop {
                     if frame_tx.is_closed() || worker_signal.is_cancelled() {
                         debug!("Outbound audio capture stopped or receiver dropped; stopping microphone stream");
@@ -1741,20 +1749,25 @@ impl AudioCaptureStream {
                         queue.chunks.pop_front()
                     };
 
-                    let Some(stereo_chunk) = chunk else {
+                    let Some(CaptureChunk { first_sample_frame, stereo }) = chunk else {
                         continue;
                     };
-                    let result = pipeline.push_stereo_f32(&stereo_chunk);
+                    let missed = first_sample_frame.saturating_sub(next_sample_frame);
+                    next_sample_frame = first_sample_frame + (stereo.len() / 2) as u64;
+                    let gap = gap_remainder + missed * (1000 / OPUS_FRAME_DURATION_MS);
+                    gap_remainder = gap % input_rate;
+                    pending_gap = pending_gap.saturating_add(u16::try_from(gap / input_rate).unwrap_or(u16::MAX));
+                    let result = pipeline.push_stereo_f32(&stereo);
                     *worker_signal.frames.lock().unwrap_or_else(|e| e.into_inner()) = pipeline.diagnostics();
                     match result {
                         Ok(frames) => {
                             let mut frames = frames.into_iter();
                             while let Some(mut frame) = frames.next() {
-                                frame.prev_dropped_packets = frame.prev_dropped_packets.saturating_add(channel_gap);
+                                frame.prev_dropped_packets = frame.prev_dropped_packets.saturating_add(pending_gap);
                                 match frame_tx.try_send(frame) {
-                                    Ok(()) => channel_gap = 0,
+                                    Ok(()) => pending_gap = 0,
                                     Err(mpsc::error::TrySendError::Full(frame)) => {
-                                        channel_gap = frame.prev_dropped_packets.saturating_add(1);
+                                        pending_gap = frame.prev_dropped_packets.saturating_add(1);
                                         worker_signal.channel_drops.fetch_add(1, Ordering::Relaxed);
                                         debug!("Outbound audio capture queue full; dropping Opus frame");
                                     }
@@ -6101,6 +6114,31 @@ mod tests {
     }
 
     #[test]
+    fn callback_eviction_and_contention_preserve_the_gap_before_the_next_packet() {
+        let (mut capture, mut rx) = AudioCaptureStream::start_with_opener(AudioCaptureConfig::default(), |signal| {
+            let push = |frames: usize| signal.push_callback_chunk(vec![0.25; frames * 2]);
+            push(441);
+            push(883);
+            {
+                let _queue = signal.queue.lock().unwrap();
+                push(441);
+            }
+            push(882 * 2);
+            for _ in 2..CAPTURE_CALLBACK_QUEUE_LIMIT {
+                push(1);
+            }
+            Ok((AudioStreamFormat { sample_rate: 44_100, channels: 2, device_name: None }, ()))
+        })
+        .unwrap();
+
+        assert!(wait_until(Duration::from_secs(2), || rx.len() == 3));
+        capture.stop();
+        let gaps = std::array::from_fn::<_, 3, _>(|_| rx.try_recv().unwrap().prev_dropped_packets);
+        assert_eq!(gaps, [0, 1, 0]);
+        assert_eq!(capture.diagnostics().callback_drops, 2);
+    }
+
+    #[test]
     fn capture_diagnostics_separate_silence_stalls_and_channel_drops() {
         let config = AudioCaptureConfig { channel_capacity: 1, ..Default::default() };
         let (mut capture, mut rx) = AudioCaptureStream::start_with_opener(config, |sig| {
@@ -6144,7 +6182,7 @@ mod tests {
         assert_eq!(stopped.frames.encoded_packets, 3);
         assert_eq!(stopped.callbacks - stopped.callback_drops, 2);
         assert_eq!(stopped.channel_drops, 1);
-        assert_eq!(rx.blocking_recv().unwrap().prev_dropped_packets, 1);
+        assert_eq!(u64::from(rx.blocking_recv().unwrap().prev_dropped_packets), 1 + stopped.callback_drops);
         assert!(rx.blocking_recv().is_none());
     }
 
