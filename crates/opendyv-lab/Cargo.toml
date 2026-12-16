@@ -43,6 +43,7 @@ winit.workspace = true
 
 [dev-dependencies]
 opendyv-auth = { path = "../opendyv-auth" }
+opendyv-platform = { path = "../opendyv-platform" }
 reqwest.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

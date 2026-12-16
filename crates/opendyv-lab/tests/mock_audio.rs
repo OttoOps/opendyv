@@ -6,6 +6,7 @@ use opendyv_lab::mock::{
     AudioObservation, MOCK_OPUS_CHANNELS, MOCK_OPUS_FRAME_DURATION, MOCK_OPUS_FRAME_SAMPLES_PER_CHANNEL,
     MOCK_OPUS_SAMPLE_RATE, MockConfig, MockPeer, MockServer, PeerAction, PeerObservation, encode_synthetic_opus_tone,
 };
+use opendyv_platform::{AudioCapturePipeline, OPUS_FRAME_SAMPLES_PER_CHANNEL, OPUS_SAMPLE_RATE};
 use opendyv_protocol::{ClientEvent, ServerEvent};
 use opendyv_transceiver::{PeerConfig, SessionConfig, SkydiveSession};
 use opus_pure::OpusDecoder;
@@ -32,6 +33,65 @@ fn session_config(signaling_url: String, enable_audio: bool) -> SessionConfig {
 
 fn first_audio(observation: &PeerObservation) -> Option<&AudioObservation> {
     observation.audio.first()
+}
+
+#[tokio::test]
+async fn capture_levels_and_local_writes_match_decoded_silence_and_mono_tone() {
+    let peer = MockPeer::new();
+    let server =
+        MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..MockConfig::default() }).await.unwrap();
+    let session = SkydiveSession::connect(&creds(), session_config(server.signaling_url(), true)).await.unwrap();
+    let mut pipeline = AudioCapturePipeline::new(OPUS_SAMPLE_RATE, 1).unwrap();
+    let initial = session.audio_send_diagnostics();
+    assert!(initial.enabled && initial.negotiated.send);
+    assert_eq!(initial.successful_writes, 0);
+    assert!(peer.observation().audio.is_empty());
+
+    for amplitude in [0.0_f32, 0.5] {
+        let mono: Vec<_> = (0..OPUS_FRAME_SAMPLES_PER_CHANNEL * 8)
+            .map(|i| amplitude * (std::f32::consts::TAU * 500.0 * i as f32 / OPUS_SAMPLE_RATE as f32).sin())
+            .collect();
+        for chunk in mono.chunks(295) {
+            for frame in pipeline.push_interleaved_f32(chunk).unwrap() {
+                session.push_audio_frame(frame.opus, frame.duration).await.unwrap();
+            }
+        }
+        let input = pipeline.diagnostics();
+        let send = session.audio_send_diagnostics();
+        let total = if amplitude == 0.0 { 8 } else { 16 };
+        assert_eq!((input.captured_frames, input.silent_frames, input.non_silent_frames), (total, 8, total - 8));
+        assert_eq!((input.encoded_packets, input.encode_failures), (total, 0));
+        assert_eq!(send.successful_writes, input.encoded_packets);
+        assert_eq!((send.disabled_sends, send.unaccepted_sends, send.write_failures), (0, 0, 0));
+        let seen = peer
+            .wait_until(WAIT, |o| first_audio(o).is_some_and(|a| a.frames + a.error_count >= total as usize))
+            .await
+            .unwrap_or_else(|err| panic!("{err}: {:?}", peer.observation().audio));
+        let decoded = first_audio(&seen).unwrap();
+        assert_eq!((decoded.error_count, decoded.dropped_packets), (0, 0));
+        assert_eq!(decoded.frames as u64, send.successful_writes);
+        assert_eq!(decoded.rtp_packets, decoded.frames);
+        assert_eq!(decoded.decoded_samples_per_channel, decoded.frames * OPUS_FRAME_SAMPLES_PER_CHANNEL);
+        let peak = input.last_peak.unwrap();
+        let rms = input.last_rms.unwrap();
+        assert!((peak - amplitude).abs() < 0.0001);
+        assert!((rms - amplitude / 2.0_f32.sqrt()).abs() < 0.0001);
+        let tolerance = if amplitude == 0.0 { 0.001 } else { 0.06 };
+        assert!((decoded.last_peak_amplitude.unwrap() - peak).abs() < tolerance, "{decoded:?}");
+        assert!((decoded.last_rms.unwrap() - rms).abs() < tolerance, "{decoded:?}");
+    }
+
+    assert!(session.push_audio_frame(bytes::Bytes::new(), MOCK_OPUS_FRAME_DURATION).await.is_err());
+    assert_eq!(session.audio_send_diagnostics().write_failures, 1);
+    session.close().await.unwrap();
+    let valid = encode_synthetic_opus_tone(440.0, 0.5, 1).unwrap().pop().unwrap();
+    assert!(session.push_audio_frame(valid, MOCK_OPUS_FRAME_DURATION).await.is_err());
+    let final_stats = session.audio_send_diagnostics();
+    assert_eq!((final_stats.successful_writes, final_stats.write_failures), (16, 2));
+    let seen = peer.wait_until(WAIT, |o| first_audio(o).is_some_and(|a| a.closed)).await.unwrap();
+    assert_eq!(first_audio(&seen).unwrap().frames, 16);
+    peer.shutdown().await;
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -112,6 +172,10 @@ async fn no_audio_session_negotiates_without_audio_track() {
     assert!(seen.audio.is_empty(), "expected no inbound audio track: {:?}", seen.audio);
 
     let frame = encode_synthetic_opus_tone(440.0, 0.3, 1).unwrap().pop().unwrap();
+    session.push_audio_frame(frame.clone(), MOCK_OPUS_FRAME_DURATION).await.unwrap();
+    let send = session.audio_send_diagnostics();
+    assert!(!send.enabled && !send.negotiated.send);
+    assert_eq!((send.disabled_sends, send.unaccepted_sends, send.successful_writes, send.write_failures), (1, 0, 0, 0));
     let err = peer
         .send_audio_frame(frame, MOCK_OPUS_FRAME_DURATION)
         .await
@@ -123,6 +187,8 @@ async fn no_audio_session_negotiates_without_audio_track() {
     assert!(matches!(received, ClientEvent::InputTextAppend { text, .. } if text == "headless text prompt"));
 
     session.close().await.unwrap();
+    assert!(peer.observation().audio.is_empty());
+    assert_eq!(session.audio_send_diagnostics(), send);
     peer.shutdown().await;
     server.shutdown().await;
 }

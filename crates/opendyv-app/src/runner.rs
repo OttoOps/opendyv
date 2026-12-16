@@ -10071,16 +10071,23 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn start_session_audio_degrades_gracefully_on_audio_unavailable() {
-        let mut peer = opendyv_transceiver::TransceiverPeer::create(PeerConfig {
-            loopback_only: true,
+        let peer = MockPeer::new();
+        let server =
+            MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+        let cfg = SessionConfig {
+            signaling_url: Some(server.signaling_url()),
             enable_audio: true,
-            ..PeerConfig::default()
-        })
-        .await
-        .unwrap();
-        let inbound_audio = peer.take_audio_receiver();
+            peer: PeerConfig { ice_servers: vec![], loopback_only: true, ..PeerConfig::default() },
+            session_created_timeout: Duration::from_secs(10),
+            ..SessionConfig::default()
+        };
+        let mut session = SkydiveSession::connect(&test_creds(), cfg).await.unwrap();
+        let initial = session.audio_send_diagnostics();
+        assert!(initial.enabled && initial.negotiated.send);
+        assert_eq!(initial.successful_writes, 0);
+        let inbound_audio = session.take_audio_receiver();
         assert!(inbound_audio.is_some());
-        let clear_rx = peer.audio_clear_watcher();
+        let clear_rx = session.audio_clear_watcher();
 
         let (_log_guard, log_buf) = LogCaptureGuard::start();
         let mut audio = start_session_audio_with(
@@ -10106,7 +10113,11 @@ pub(crate) mod tests {
         assert!(logs.contains("Microphone audio capture unavailable"), "{logs}");
         assert!(logs.contains("Audio playback output unavailable"), "{logs}");
         audio.stop_and_join().await;
-        peer.close().await.unwrap();
+        session.close().await.unwrap();
+        assert_eq!(session.audio_send_diagnostics(), initial);
+        peer.shutdown().await;
+        assert!(peer.observation().audio.is_empty());
+        server.shutdown().await;
     }
 
     #[tokio::test]

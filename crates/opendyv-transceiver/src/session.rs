@@ -199,6 +199,10 @@ impl SkydiveSession {
         self.peer.negotiated_audio()
     }
 
+    pub fn audio_send_diagnostics(&self) -> crate::peer::AudioSendDiagnostics {
+        self.peer.audio_send_diagnostics()
+    }
+
     /// Takes the bounded receiver of depacketized inbound Opus audio packets from remote WebRTC tracks.
     /// Returns `None` if audio is disabled or the receiver has already been taken.
     pub fn take_audio_receiver(&mut self) -> Option<InboundAudioReceiver> {

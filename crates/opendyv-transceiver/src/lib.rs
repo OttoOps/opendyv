@@ -3,8 +3,8 @@ pub mod session;
 pub mod signaling;
 
 pub use peer::{
-    InboundAudioPacket, InboundAudioReceiver, InboundAudioSnapshot, NegotiatedAudio, PeerConfig, TransceiverPeer,
-    loopback_candidates_only,
+    AudioSendDiagnostics, InboundAudioPacket, InboundAudioReceiver, InboundAudioSnapshot, NegotiatedAudio, PeerConfig,
+    TransceiverPeer, loopback_candidates_only,
 };
 pub use session::{SessionConfig, SessionEvent, SkydiveSession};
 pub use signaling::{SignalingClient, SignalingResponse, normalize_signaling_url};

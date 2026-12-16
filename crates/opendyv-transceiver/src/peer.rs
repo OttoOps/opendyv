@@ -114,6 +114,32 @@ impl InboundAudioCounters {
     }
 }
 
+/// Local Opus write outcomes for this peer. Successful writes do not establish remote receipt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioSendDiagnostics {
+    pub enabled: bool,
+    pub negotiated: NegotiatedAudio,
+    pub successful_writes: u64,
+    pub write_failures: u64,
+    pub disabled_sends: u64,
+    pub unaccepted_sends: u64,
+}
+
+#[derive(Default)]
+struct AudioSendCounters {
+    negotiated: AtomicU8,
+    successful_writes: AtomicU64,
+    write_failures: AtomicU64,
+    disabled_sends: AtomicU64,
+    unaccepted_sends: AtomicU64,
+}
+
+impl AudioSendCounters {
+    fn direction(&self) -> NegotiatedAudio {
+        NegotiatedAudio::from_bits(self.negotiated.load(Ordering::Acquire))
+    }
+}
+
 /// One depacketized inbound Opus audio packet received on a remote WebRTC audio track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundAudioPacket {
@@ -599,8 +625,8 @@ pub struct TransceiverPeer {
     track_tasks: Arc<StdMutex<TrackTaskRegistry>>,
     closing_track_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     expected_opus_pt: Arc<AtomicU8>,
-    negotiated_audio: AtomicU8,
     audio_counters: Arc<InboundAudioCounters>,
+    audio_send: Arc<AudioSendCounters>,
     audio_clear_epoch: Arc<watch::Sender<u64>>,
     audio_clear_epoch_atomic: Arc<AtomicU64>,
     pc_closed: Arc<AtomicBool>,
@@ -831,8 +857,8 @@ impl TransceiverPeer {
             track_tasks,
             closing_track_tasks: Arc::new(Mutex::new(Vec::new())),
             expected_opus_pt,
-            negotiated_audio: AtomicU8::new(0),
             audio_counters,
+            audio_send: Arc::default(),
             audio_clear_epoch,
             audio_clear_epoch_atomic,
             pc_closed: Arc::new(AtomicBool::new(false)),
@@ -908,7 +934,7 @@ impl TransceiverPeer {
         }
         self.pc.set_remote_description(answer).await?;
         restore_guard.armed = false;
-        self.negotiated_audio.store(proposed_audio.to_bits(), Ordering::Release);
+        self.audio_send.negotiated.store(proposed_audio.to_bits(), Ordering::Release);
         if let Some(pt) = negotiated_payload_type(&self.video.sender, MIME_TYPE_H264).await {
             self.video.payload_type.store(pt, Ordering::Relaxed);
         }
@@ -1026,7 +1052,18 @@ impl TransceiverPeer {
 
     /// Returns the audio directions accepted in the remote SDP answer relative to the client.
     pub fn negotiated_audio(&self) -> NegotiatedAudio {
-        NegotiatedAudio::from_bits(self.negotiated_audio.load(Ordering::Acquire))
+        self.audio_send.direction()
+    }
+
+    pub fn audio_send_diagnostics(&self) -> AudioSendDiagnostics {
+        AudioSendDiagnostics {
+            enabled: self.has_audio_track(),
+            negotiated: self.negotiated_audio(),
+            successful_writes: self.audio_send.successful_writes.load(Ordering::Relaxed),
+            write_failures: self.audio_send.write_failures.load(Ordering::Relaxed),
+            disabled_sends: self.audio_send.disabled_sends.load(Ordering::Relaxed),
+            unaccepted_sends: self.audio_send.unaccepted_sends.load(Ordering::Relaxed),
+        }
     }
 
     pub fn closed_watcher(&self) -> watch::Receiver<bool> {
@@ -1079,6 +1116,7 @@ impl TransceiverPeer {
     }
 
     /// Pushes one Opus-encoded audio packet onto the outbound audio track.
+    /// Disabled or unaccepted sends are counted no-ops.
     ///
     /// Maps WebRTC send errors to payload-free diagnostics so `webrtc`'s channel-send `Debug`
     /// error formatting can never leak encoded microphone audio payloads into logs.
@@ -1093,20 +1131,38 @@ impl TransceiverPeer {
             .map(|audio| (Arc::clone(&audio.track), audio.ssrc, audio.payload_type.load(Ordering::Relaxed)));
         let lifecycle = Arc::clone(&self.lifecycle);
         let disconnected = Arc::clone(&self.disconnected);
+        let counters = Arc::clone(&self.audio_send);
         async move {
-            if let Some((track, ssrc, payload_type)) = audio {
-                track
-                    .sample_writer(ssrc, payload_type)
-                    .write_sample(&Sample { data: opus_packet, duration, ..Sample::new(Instant::now()) })
-                    .await
-                    .map_err(|_| {
-                        if lifecycle.borrow().is_terminated() || *disconnected.borrow() {
-                            TransceiverError::AudioSendFailed("WebRTC transport closed")
-                        } else {
-                            TransceiverError::AudioSendFailed("WebRTC audio track write failed")
-                        }
-                    })?;
+            let Some((track, ssrc, payload_type)) = audio else {
+                counters.disabled_sends.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            };
+            let closed = || lifecycle.borrow().is_terminated() || *disconnected.borrow();
+            if closed() {
+                counters.write_failures.fetch_add(1, Ordering::Relaxed);
+                return Err(TransceiverError::AudioSendFailed("WebRTC transport closed"));
             }
+            if !counters.direction().send {
+                counters.unaccepted_sends.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            if opus_packet.is_empty() {
+                counters.write_failures.fetch_add(1, Ordering::Relaxed);
+                return Err(TransceiverError::AudioSendFailed("empty Opus packet"));
+            }
+            track
+                .sample_writer(ssrc, payload_type)
+                .write_sample(&Sample { data: opus_packet, duration, ..Sample::new(Instant::now()) })
+                .await
+                .map_err(|_| {
+                    counters.write_failures.fetch_add(1, Ordering::Relaxed);
+                    if closed() {
+                        TransceiverError::AudioSendFailed("WebRTC transport closed")
+                    } else {
+                        TransceiverError::AudioSendFailed("WebRTC audio track write failed")
+                    }
+                })?;
+            counters.successful_writes.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
     }
@@ -3236,6 +3292,12 @@ m=audio 9 UDP/TLS/RTP/SAVPF 109 101\r\na=rtpmap:109 opus/48000/2\r\na=rtpmap:101
             assert_eq!(&received.opus, expected);
         }
 
+        client.audio.as_ref().unwrap().track.unbind().await;
+        let err = client.write_opus_frame(client_payloads[0].clone(), Duration::from_millis(20)).await.unwrap_err();
+        assert!(matches!(err, TransceiverError::AudioSendFailed("WebRTC audio track write failed")));
+        let stats = client.audio_send_diagnostics();
+        assert_eq!((stats.successful_writes, stats.write_failures), (3, 1));
+
         client.close().await.unwrap();
         assert!(client.track_tasks.lock().unwrap().tasks.is_empty());
         let ended = tokio::time::timeout(Duration::from_secs(2), client_inbound_audio.recv()).await;
@@ -4057,10 +4119,17 @@ a=rtpmap:112 opus/48000/2\r\n";
             TransceiverPeer::create(PeerConfig { loopback_only: true, enable_audio: true, ..PeerConfig::default() })
                 .await
                 .unwrap();
+        let canary = Bytes::from_static(b"CANARY_MIC_AUDIO_PAYLOAD_98765");
+        drop(peer.write_opus_frame(canary.clone(), Duration::from_millis(20)));
+        assert_eq!(peer.audio_send_diagnostics().unaccepted_sends, 0);
+        peer.write_opus_frame(canary.clone(), Duration::from_millis(20)).await.unwrap();
+        assert_eq!(peer.audio_send_diagnostics().unaccepted_sends, 1);
         peer.close().await.unwrap();
 
-        let canary = Bytes::from_static(b"CANARY_MIC_AUDIO_PAYLOAD_98765");
         let err = peer.write_opus_frame(canary, Duration::from_millis(20)).await.unwrap_err();
+        let stats = peer.audio_send_diagnostics();
+        assert_eq!((stats.successful_writes, stats.write_failures, stats.unaccepted_sends), (0, 1, 1));
+        assert!(!format!("{stats:?}").contains("CANARY"));
         let display = format!("{err}");
         let debug = format!("{err:?}");
         assert!(matches!(err, TransceiverError::AudioSendFailed(_)), "{debug}");

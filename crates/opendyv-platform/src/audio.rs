@@ -705,6 +705,53 @@ impl OpusAudioDecoder {
     }
 }
 
+/// Complete 20 ms stereo frames at the encoder input, including failed attempts.
+/// Levels are linear full-scale amplitudes of the latest frame. Silence means digital zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AudioFrameDiagnostics {
+    pub captured_frames: u64,
+    pub silent_frames: u64,
+    pub non_silent_frames: u64,
+    pub last_peak: Option<f32>,
+    pub last_rms: Option<f32>,
+    pub encoded_packets: u64,
+    pub encode_failures: u64,
+}
+
+impl AudioFrameDiagnostics {
+    fn record_input(&mut self, pcm: &[f32]) {
+        let mut peak = 0.0_f32;
+        let mut energy = 0.0;
+        for &sample in pcm {
+            let sample = sanitize_sample(sample);
+            peak = peak.max(sample.abs());
+            energy += f64::from(sample).powi(2);
+        }
+        self.captured_frames += 1;
+        self.last_peak = Some(peak);
+        self.last_rms = Some((energy / pcm.len() as f64).sqrt() as f32);
+        if peak == 0.0 {
+            self.silent_frames += 1;
+        } else {
+            self.non_silent_frames += 1;
+        }
+    }
+}
+
+/// Cumulative stream counters. Callback chunks can span a fraction of a frame or several frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AudioCaptureDiagnostics {
+    pub callbacks: u64,
+    pub last_callback_age: Option<Duration>,
+    /// Device-rate sample frames before queueing, including dropped chunks.
+    pub input_sample_frames: u64,
+    /// Chunks lost to lock contention or eviction from the bounded callback queue.
+    pub callback_drops: u64,
+    pub frames: AudioFrameDiagnostics,
+    /// Encoded packets rejected by a full or closed output channel.
+    pub channel_drops: u64,
+}
+
 /// Converts arbitrary device-rate/channel PCM chunks into framed 20 ms 48 kHz stereo Opus packets.
 pub struct AudioCapturePipeline<E = OpusAudioEncoder> {
     input_channels: u16,
@@ -713,6 +760,7 @@ pub struct AudioCapturePipeline<E = OpusAudioEncoder> {
     stereo_scratch: Vec<f32>,
     resampled_scratch: Vec<f32>,
     pending_pcm: Vec<f32>,
+    diagnostics: AudioFrameDiagnostics,
 }
 
 impl AudioCapturePipeline<OpusAudioEncoder> {
@@ -732,7 +780,12 @@ impl<E> AudioCapturePipeline<E> {
             stereo_scratch: Vec::new(),
             resampled_scratch: Vec::new(),
             pending_pcm: Vec::with_capacity(OPUS_FRAME_INTERLEAVED_SAMPLES * 2),
+            diagnostics: AudioFrameDiagnostics::default(),
         })
+    }
+
+    pub fn diagnostics(&self) -> AudioFrameDiagnostics {
+        self.diagnostics
     }
 
     pub fn pending_stereo_samples(&self) -> usize {
@@ -763,29 +816,35 @@ impl<E: FrameEncoder> AudioCapturePipeline<E> {
     }
 
     /// Feeds already-mixed device-rate stereo `f32` samples and emits complete 20 ms Opus frames.
+    /// On partial failure, returns the successful packets and counts each failed frame in diagnostics.
     pub fn push_stereo_f32(&mut self, stereo_samples: &[f32]) -> Result<Vec<EncodedAudioFrame>, PlatformError> {
         self.resampled_scratch.clear();
         self.resampler.process_interleaved(stereo_samples, &mut self.resampled_scratch);
         self.pending_pcm.extend_from_slice(&self.resampled_scratch);
 
         let mut frames = Vec::new();
-        while self.pending_pcm.len() >= OPUS_FRAME_INTERLEAVED_SAMPLES {
-            let encoded = self.encoder.encode_frame(&self.pending_pcm[..OPUS_FRAME_INTERLEAVED_SAMPLES]);
-            // Always consume the attempted 20 ms frame; on error also discard any remaining
-            // complete frames so multi-frame callbacks cannot accumulate unbounded PCM.
-            self.pending_pcm.drain(..OPUS_FRAME_INTERLEAVED_SAMPLES);
-            match encoded {
-                Ok(frame) => frames.push(frame),
+        let mut last_error = None;
+        let (chunks, tail) = self.pending_pcm.as_chunks::<OPUS_FRAME_INTERLEAVED_SAMPLES>();
+        for pcm in chunks {
+            self.diagnostics.record_input(pcm);
+            match self.encoder.encode_frame(pcm) {
+                Ok(frame) => {
+                    self.diagnostics.encoded_packets += 1;
+                    frames.push(frame);
+                }
                 Err(err) => {
-                    let remainder = self.pending_pcm.len() % OPUS_FRAME_INTERLEAVED_SAMPLES;
-                    let drop_len = self.pending_pcm.len() - remainder;
-                    if drop_len > 0 {
-                        self.pending_pcm.drain(..drop_len);
-                    }
+                    self.diagnostics.encode_failures += 1;
                     let _ = self.encoder.reset();
-                    return Err(err);
+                    last_error = Some(err);
                 }
             }
+        }
+        let consumed = self.pending_pcm.len() - tail.len();
+        self.pending_pcm.drain(..consumed);
+        if frames.is_empty()
+            && let Some(err) = last_error
+        {
+            return Err(err);
         }
         Ok(frames)
     }
@@ -1273,6 +1332,13 @@ enum StartupPhase {
 }
 
 struct CaptureSignal {
+    started: Instant,
+    callbacks: AtomicU64,
+    last_callback_ns: AtomicU64,
+    input_sample_frames: AtomicU64,
+    callback_drops: AtomicU64,
+    frames: Mutex<AudioFrameDiagnostics>,
+    channel_drops: AtomicU64,
     queue: Mutex<CaptureQueue>,
     condvar: Condvar,
     running: AtomicBool,
@@ -1290,6 +1356,13 @@ impl CaptureSignal {
 
     fn new_with_cancel(external_cancel: Option<Arc<AtomicBool>>) -> Self {
         Self {
+            started: Instant::now(),
+            callbacks: AtomicU64::new(0),
+            last_callback_ns: AtomicU64::new(0),
+            input_sample_frames: AtomicU64::new(0),
+            callback_drops: AtomicU64::new(0),
+            frames: Mutex::default(),
+            channel_drops: AtomicU64::new(0),
             queue: Mutex::new(CaptureQueue { stopped: false, chunks: VecDeque::new(), last_error: None }),
             condvar: Condvar::new(),
             running: AtomicBool::new(true),
@@ -1380,10 +1453,26 @@ impl CaptureSignal {
         Ok(())
     }
 
+    fn diagnostics(&self) -> AudioCaptureDiagnostics {
+        let callbacks = self.callbacks.load(Ordering::Acquire);
+        let last = Duration::from_nanos(self.last_callback_ns.load(Ordering::Relaxed));
+        AudioCaptureDiagnostics {
+            callbacks,
+            last_callback_age: (callbacks > 0).then(|| self.started.elapsed().saturating_sub(last)),
+            input_sample_frames: self.input_sample_frames.load(Ordering::Relaxed),
+            callback_drops: self.callback_drops.load(Ordering::Relaxed),
+            frames: *self.frames.lock().unwrap_or_else(|e| e.into_inner()),
+            channel_drops: self.channel_drops.load(Ordering::Relaxed),
+        }
+    }
+
     fn push_callback_chunk(&self, stereo_chunk: Vec<f32>) {
         if self.is_cancelled() || !self.running.load(Ordering::Acquire) {
             return;
         }
+        self.last_callback_ns.store(self.started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.input_sample_frames.fetch_add((stereo_chunk.len() / 2) as u64, Ordering::Relaxed);
+        self.callbacks.fetch_add(1, Ordering::Release);
         self.mark_callback_seen();
         if stereo_chunk.is_empty() {
             return;
@@ -1394,9 +1483,12 @@ impl CaptureSignal {
             }
             if queue.chunks.len() >= CAPTURE_CALLBACK_QUEUE_LIMIT {
                 queue.chunks.pop_front();
+                self.callback_drops.fetch_add(1, Ordering::Relaxed);
             }
             queue.chunks.push_back(stereo_chunk);
             self.condvar.notify_one();
+        } else {
+            self.callback_drops.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1638,15 +1730,22 @@ impl AudioCaptureStream {
                     let Some(stereo_chunk) = chunk else {
                         continue;
                     };
-                    match pipeline.push_stereo_f32(&stereo_chunk) {
+                    let result = pipeline.push_stereo_f32(&stereo_chunk);
+                    *worker_signal.frames.lock().unwrap_or_else(|e| e.into_inner()) = pipeline.diagnostics();
+                    match result {
                         Ok(frames) => {
-                            for frame in frames {
+                            let mut frames = frames.into_iter();
+                            while let Some(frame) = frames.next() {
                                 match frame_tx.try_send(frame) {
                                     Ok(()) => {}
                                     Err(mpsc::error::TrySendError::Full(_)) => {
+                                        worker_signal.channel_drops.fetch_add(1, Ordering::Relaxed);
                                         debug!("Outbound audio capture queue full; dropping Opus frame");
                                     }
                                     Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        worker_signal
+                                            .channel_drops
+                                            .fetch_add(1 + frames.len() as u64, Ordering::Relaxed);
                                         debug!("Outbound audio capture receiver dropped; stopping microphone stream");
                                         break 'capture;
                                     }
@@ -1727,6 +1826,10 @@ impl AudioCaptureStream {
                 Err(PlatformError::Audio("audio capture thread exited before initializing".into()))
             }
         }
+    }
+
+    pub fn diagnostics(&self) -> AudioCaptureDiagnostics {
+        self.signal.diagnostics()
     }
 
     pub fn format(&self) -> &AudioStreamFormat {
@@ -3847,9 +3950,7 @@ fn open_direct_pulseaudio_input_on_socket(
         }
         cb_signal.mark_callback_seen();
         let stereo = decode_pulseaudio_f32le_stereo_chunk(bytes, &mut leftover);
-        if !stereo.is_empty() {
-            cb_signal.push_callback_chunk(stereo);
-        }
+        cb_signal.push_callback_chunk(stereo);
     };
 
     let create_timeout = remaining()?;
@@ -5686,6 +5787,30 @@ mod tests {
     }
 
     #[test]
+    fn capture_pipeline_keeps_packets_on_both_sides_of_an_encode_failure() {
+        struct FailSecond(u8);
+        impl FrameEncoder for FailSecond {
+            fn encode_frame(&mut self, _: &[f32]) -> Result<EncodedAudioFrame, PlatformError> {
+                self.0 += 1;
+                if self.0 == 2 {
+                    return Err(PlatformError::Audio("injected failure".into()));
+                }
+                Ok(EncodedAudioFrame { opus: Bytes::from(vec![self.0]), duration: OPUS_FRAME_DURATION })
+            }
+
+            fn reset(&mut self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+
+        let mut pipeline = AudioCapturePipeline::with_encoder(OPUS_SAMPLE_RATE, 2, FailSecond(0)).unwrap();
+        let frames = pipeline.push_stereo_f32(&vec![0.5; OPUS_FRAME_INTERLEAVED_SAMPLES * 3]).unwrap();
+        assert_eq!(frames.iter().map(|f| f.opus[0]).collect::<Vec<_>>(), [1, 3]);
+        let stats = pipeline.diagnostics();
+        assert_eq!((stats.captured_frames, stats.encoded_packets, stats.encode_failures), (3, 2, 1));
+    }
+
+    #[test]
     fn capture_pipeline_consumes_failed_frame_and_bounds_pending_pcm() {
         struct FailingEncoder {
             attempts: usize,
@@ -5715,8 +5840,10 @@ mod tests {
                 pipeline.pending_stereo_samples()
             );
         }
-        assert_eq!(pipeline.encoder.attempts, 5);
-        assert_eq!(pipeline.encoder.resets, 5);
+        assert_eq!(pipeline.encoder.attempts, 11);
+        assert_eq!(pipeline.encoder.resets, 11);
+        assert_eq!(pipeline.diagnostics().encode_failures, 11);
+        assert_eq!(pipeline.diagnostics().encoded_packets, 0);
     }
 
     #[test]
@@ -5931,6 +6058,80 @@ mod tests {
         assert_eq!(buffer.buffered_samples(), 0);
         assert!(buffer.push_opus(&frame.opus).unwrap() > 0);
         assert!(buffer.buffered_samples() > 0);
+    }
+
+    #[test]
+    fn callback_diagnostics_count_contention_and_eviction_before_encoding() {
+        let signal = CaptureSignal::new();
+        assert_eq!(signal.diagnostics(), AudioCaptureDiagnostics::default());
+        signal.push_callback_chunk(Vec::new());
+        let queue = signal.queue.lock().unwrap();
+        signal.push_callback_chunk(vec![0.25; 2]);
+        assert_eq!(signal.diagnostics().callback_drops, 1);
+        drop(queue);
+        for _ in 0..=CAPTURE_CALLBACK_QUEUE_LIMIT {
+            signal.push_callback_chunk(vec![0.25; 4]);
+        }
+        let stats = signal.diagnostics();
+        assert_eq!(stats.callbacks, CAPTURE_CALLBACK_QUEUE_LIMIT as u64 + 3);
+        assert_eq!(stats.input_sample_frames, 1 + 2 * (CAPTURE_CALLBACK_QUEUE_LIMIT as u64 + 1));
+        assert_eq!(stats.callback_drops, 2);
+        assert_eq!(stats.frames, AudioFrameDiagnostics::default());
+        assert_eq!(signal.queue.lock().unwrap().chunks.len(), CAPTURE_CALLBACK_QUEUE_LIMIT);
+    }
+
+    #[test]
+    fn capture_diagnostics_separate_silence_stalls_and_channel_drops() {
+        let config = AudioCaptureConfig { channel_capacity: 1, ..Default::default() };
+        let (mut capture, mut rx) = AudioCaptureStream::start_with_opener(config, |sig| {
+            let mut samples = vec![0.0; OPUS_FRAME_INTERLEAVED_SAMPLES * 2];
+            for pair in samples[OPUS_FRAME_INTERLEAVED_SAMPLES..].as_chunks_mut::<2>().0 {
+                pair[0] = -0.5;
+            }
+            sig.push_callback_chunk(samples);
+            Ok((
+                AudioStreamFormat {
+                    sample_rate: OPUS_SAMPLE_RATE,
+                    channels: 2,
+                    device_name: Some("device-canary".into()),
+                },
+                (),
+            ))
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || capture.diagnostics().channel_drops == 1));
+        let stats = capture.diagnostics();
+        assert_eq!((stats.callbacks, stats.callback_drops, stats.channel_drops), (1, 0, 1));
+        assert_eq!(stats.input_sample_frames, 1920);
+        let frames = stats.frames;
+        assert_eq!((frames.captured_frames, frames.silent_frames, frames.non_silent_frames), (2, 1, 1));
+        assert_eq!((frames.encoded_packets, frames.encode_failures), (2, 0));
+        assert_eq!(frames.last_peak, Some(0.5));
+        assert!((frames.last_rms.unwrap() - 0.5 / 2.0_f32.sqrt()).abs() < 1e-6);
+        assert!(!format!("{stats:?}").contains("device-canary"));
+        let age = stats.last_callback_age.unwrap();
+        assert!(wait_until(Duration::from_secs(1), || capture.diagnostics().last_callback_age.unwrap() > age));
+        capture.stop();
+        capture.signal.push_callback_chunk(vec![0.0; OPUS_FRAME_INTERLEAVED_SAMPLES]);
+        let stopped = capture.diagnostics();
+        assert_eq!(stopped.frames, frames);
+        assert_eq!(stopped.callbacks, 1);
+        assert_eq!(stopped.channel_drops, 1);
+        assert!(rx.blocking_recv().is_some());
+        assert!(rx.blocking_recv().is_none());
+    }
+
+    #[test]
+    fn unavailable_capture_has_no_callback_or_frame_activity() {
+        let (tx, rx) = std_mpsc::channel();
+        let result = AudioCaptureStream::start_with_opener::<_, ()>(AudioCaptureConfig::default(), move |signal| {
+            tx.send(signal).unwrap();
+            Err(PlatformError::AudioUnavailable("no input".into()))
+        });
+        assert!(matches!(result, Err(PlatformError::AudioUnavailable(_))));
+        let signal = rx.recv().unwrap();
+        assert!(!signal.running.load(Ordering::Acquire));
+        assert_eq!(signal.diagnostics(), AudioCaptureDiagnostics::default());
     }
 
     #[test]
