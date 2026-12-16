@@ -176,6 +176,12 @@ session ends the run.
   not pass TURN credentials.
 - `--no-ice-servers`: use no ICE servers (host candidates only, including
   loopback) for offline local runs. Conflicts with `--ice-server`.
+- `--record-procedure` keeps a redacted [procedure draft](#opendyv-procedure)
+  for a successful session with desktop actions. Recording is off by default.
+- `--save-as-procedure <FILE>` requires `--record-procedure`. On success,
+  `run` saves the draft to a new file and prints the example session UUID.
+  Without a path, `run` asks for one in an interactive terminal. Press Enter
+  to skip saving. In `gui` the flag fills in the path for you.
 
 While a session is active and no confirmation is waiting, `opendyv` reads stdin
 line by line:
@@ -338,6 +344,153 @@ which signaling endpoint and default model your account uses:
 Each backend request has a 15-second time budget and a 256 KiB cap on the
 decoded success body.
 
+### `opendyv procedure`
+
+One procedure can guide someone through an export, run it on your desktop
+or check a CSV you already have. Only live Run controls the desktop.
+The [order table](validation-lab.md#order-export-procedure) supplies the
+trusted UI observer for the examples below.
+
+#### Record and review a draft
+
+To record a Skydive session, opt in before you connect. The first command
+starts a live session and shares your screen and microphone by default.
+Review the draft after the session ends.
+
+```sh
+opendyv run --record-procedure --save-as-procedure draft.json
+opendyv procedure review draft.json
+```
+
+`review` prints editable JSON before it checks completeness, so expect a
+nonzero exit on a new recording. Edit a copy. Remove detours, resolve or
+remove gestures such as drags and hotkeys, and give each step a target
+by role and name, an explanation and an expected result. Version 1 can
+click a control or type a named input. It replaces each recorded text
+entry with a private input such as `value_1`.
+
+You can try the lab export without a Skydive session by saving this
+example as `edited.json`. The last step and the final
+check both compare the export with the source, so a reviewer can check the
+same result without opening the dialog.
+
+```json
+{
+  "version": 1, "status": "draft",
+  "inputs": [
+    {"name": "value_1", "private": true},
+    {"name": "source", "private": false},
+    {"name": "status", "private": false}
+  ],
+  "steps": [
+    {
+      "action": {"kind": "click"},
+      "target": {"role": "button", "name": "Export"},
+      "explanation": "Export open orders",
+      "expected": {"kind": "ui_visible", "target": {"role": "textbox", "name": "Filename"}}
+    },
+    {
+      "action": {"kind": "type", "input": "value_1"},
+      "target": {"role": "textbox", "name": "Filename"},
+      "explanation": "Choose a private destination",
+      "expected": {"kind": "ui_visible", "target": {"role": "button", "name": "Save"}}
+    },
+    {
+      "action": {"kind": "click"},
+      "target": {"role": "button", "name": "Save"},
+      "explanation": "Save only IDs and quantities",
+      "expected": {
+        "kind": "csv_projection", "source": "source", "output": "value_1",
+        "filter_column": "status", "equals_input": "status", "columns": ["order_id", "quantity"]
+      }
+    }
+  ],
+  "checks": [{
+    "kind": "csv_projection", "source": "source", "output": "value_1",
+    "filter_column": "status", "equals_input": "status", "columns": ["order_id", "quantity"]
+  }]
+}
+```
+
+Declare each input once and use it in an action or a check. Start names
+with an ASCII letter and use only ASCII letters, digits and underscores.
+Include at least one final check. Every mode checks completeness before
+use. Even a verified copy opens as a draft.
+
+#### Bind inputs and validate
+
+Supply values at use time with `--bindings <FILE>`, a local JSON object
+mapping input names to nonblank strings. Keep these files private.
+In a second terminal, use `jq` in the directory containing the lab's
+`orders.csv` to write a file for each use. This example assumes the
+original destination was `example.csv`. Choose unused paths for
+validation, Teach and Run.
+
+```sh
+umask 077
+for name in example validation taught live; do
+  jq -n --arg dir "$(pwd -P)" --arg name "$name" \
+    '{source: ($dir + "/orders.csv"), status: "open", value_1: ($dir + "/" + $name + ".csv")}' \
+    > "$name.json"
+done
+```
+
+Teach, Validate and live Run need `--ui-port <PORT>` on `127.0.0.1` and
+`--ui-scope <application/window/ancestor>` matching the observer's scope
+exactly. Use the port file the lab created. Start with the table visible
+and the export dialog closed.
+
+```sh
+port=$(cat orders.port)
+scope=orders/main/table
+opendyv procedure review edited.json
+opendyv procedure validate edited.json --reviewed --example example.json \
+  --bindings validation.json --ui-port "$port" --ui-scope "$scope" \
+  --save-as procedure.json
+```
+
+`--reviewed` confirms you've checked the edited steps. Supply the original
+bindings with `--example` and a different set with `--bindings`. Change
+every private value. For a procedure without inputs, omit both files and
+use `--example-session <UUID>` with the original session UUID instead.
+Follow the prompts yourself, using the validation destination. Only after
+every step and final check passes does Validate save a verified copy to
+the new path in `--save-as`.
+
+#### Teach, run or verify
+
+Teach marks the target with `#` on a terminal map and waits for each
+expected result. You can press F2, type the absolute path to `taught.csv`
+and press Enter as each step appears.
+
+```sh
+opendyv procedure teach procedure.json --bindings taught.json \
+  --ui-port "$port" --ui-scope "$scope"
+```
+
+Preview the steps with `--dry-run`, which checks the bindings without
+contacting the observer. For live control, check the actions and scope
+in the terminal, then enter `y <code>` with the displayed code to approve this
+run. Press Ctrl-C to cancel. If a target is ambiguous or the expected
+state never appears, live Run stops. Restore the starting state before
+you try again.
+
+```sh
+opendyv procedure run procedure.json --bindings live.json --dry-run
+opendyv procedure run procedure.json --bindings live.json \
+  --ui-port "$port" --ui-scope "$scope"
+```
+
+Verify reads the existing result and reports each final check as
+`passed`, `failed` or `unverifiable` with a reason. You can omit bindings
+used only by steps. Only final UI checks need the observer options.
+See [procedure security](security.md#local-procedures) for what each
+check establishes.
+
+```sh
+opendyv procedure verify procedure.json --bindings live.json
+```
+
 ### `opendyv mcp`
 
 Register opendyv as a local Model Context Protocol server. Start with
@@ -354,9 +507,9 @@ registration also shares your screen with Skydive during each task.
 claude mcp add opendyv-live -- opendyv mcp
 ```
 
-The server takes the [session flags for run](#opendyv-run-prompt), with two
-differences. The tool call supplies the prompt, so there's no positional
-argument. Audio defaults to off. Pass `--audio` to enable the microphone and
+The server takes the [session flags for run](#opendyv-run-prompt) except
+for procedure recording. The tool call supplies the prompt, so there's
+no positional argument. Audio defaults to off. Pass `--audio` to enable the microphone and
 playback, or `--no-audio` to keep them off. The flags conflict.
 `--dry-run` alone still shares your screen.
 
@@ -423,14 +576,35 @@ the mode while disconnected. If you launch with `--dry-run`, the launcher
 stays in DRY RUN until you quit.
 
 The window shows the session status, safety decisions and command results.
-The launcher denies live confirmation requests because it has no interactive
-terminal. Use `opendyv run` if you need to approve them.
+The launcher denies live Skydive confirmation requests because it has no
+interactive terminal. Use `opendyv run` if you need to approve them.
 
 Clear or `/clear` clears the annotation preview and sends `annotations.clear`
 when connected. To end the session, choose Disconnect or STOP, press Esc
 with the launcher focused, or close the window. The launcher waits for
 input release and for capture and audio workers to exit before you can
 connect again.
+
+#### Procedures in the launcher
+
+Choose **Record procedure** before connecting, or start with
+`opendyv gui --record-procedure --save-as-procedure draft.json`.
+After a successful session with actions, **Save as procedure** opens the
+draft editor. Check **File** and choose **Save as procedure** there to
+write a new file. To load a file while disconnected, choose **Procedures**,
+enter its path and select **Open**.
+
+Choose **Review edited draft and bind inputs** after editing. Fill in the
+observer port, scope and current inputs for [your mode](#opendyv-procedure).
+For **Author validation**, supply the original inputs or session UUID,
+then choose **I reviewed the steps. Validate by teaching**. After it
+passes, enter a new path and choose **Save verified copy**.
+
+Use **Teach** to see each target in the preview, **Verify** to check an
+existing result or **Dry run** to list the steps.
+**Preview live run** requires live mode
+outside a ghost desktop and asks you to **Allow live control once**.
+Choose **STOP (Esc)** or press Esc with the window focused to cancel.
 
 ### `opendyv exec <COMMAND>`
 

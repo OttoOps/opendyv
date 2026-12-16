@@ -10,6 +10,88 @@ and input execution are constrained.
 `opendyv` runs as the invoking OS user. Other processes running as the same OS
 user share the same desktop session and `~/.codex/auth.json` trust boundary.
 
+## Local procedures
+
+Treat a [procedure](cli.md#opendyv-procedure) you receive as untrusted
+data. Opening a file checks its JSON and resets its status to `draft`,
+even if the author saved it as `verified`. Opening and reviewing a file
+perform no actions, evaluate no evidence and initialize no input backend.
+Review checks completeness. Read the targets, explanations, input names
+and checks yourself before you bind any values.
+
+### Private inputs
+
+The recorder keeps action kinds and replaces typed text with private
+input names. It omits raw values, coordinates, credentials, approvals,
+screen recordings and audio. Validation saves no example data or current
+bindings in the procedure. Anything you write into a target or explanation
+travels with the file, so keep those fields free of private data.
+
+Supply private values in the masked GUI fields or a local bindings file
+at use time. Keep the bindings file out of the copy you share. The target
+application receives the text you authorize Run to type. Check the
+`private` flag on every text input, since a procedure that types a private
+value disables `ydotool`, including the portal fallback, to keep it out
+of process arguments. Before the first action, opendyv rejects text
+bindings with control characters such as Tab and newline.
+
+### Desktop control
+
+Choose a trusted local observer. The procedure can't pick the port or
+scope. opendyv reads a JSON snapshot over TCP on `127.0.0.1` and requires
+the exact application/window/ancestor scope you supplied. A process on
+that port can report false targets. Loopback and a matching scope alone
+can't authenticate it.
+
+Teach and Validate observe the desktop while you operate it. Verify
+reads only the final evidence. These modes and `procedure run --dry-run`
+never initialize a desktop input backend or inject events. A dry run
+lists the actions without checking whether the controls exist.
+
+Live Run previews the actions and scope and asks for fresh consent on
+each invocation. The CLI requires an interactive terminal for both input
+and output and a matching confirmation code. The GUI offers **Allow live
+control once**. Declining or cancelling the prompt leaves the input
+backend closed. Approval covers the listed actions on your current
+desktop. A saved file carries no authority to approve a run.
+
+Before each action, Run checks the observer's primary display and
+coordinate space against the input backend and looks for one control
+with the specified role and name. For a click, the observer must check
+across windows and report `owns_center: true` for the click point.
+For typing, the target must be the only focused control in the snapshot.
+Keep the desktop stable because focus and window positions can change
+after the observer samples them.
+
+Run checks each step's expected result before continuing. On cancellation
+or failure, opendyv shuts down the input executor and attempts to release
+held keys and buttons. Cancelling can't undo actions that already ran.
+Recording a Skydive session leaves its existing
+[confirmation and cancellation rules](cli.md#opendyv-run-prompt) in place.
+
+### Read-only evidence
+
+Version 1 supports three declarative checks. A procedure can't supply a
+script to evaluate a result.
+
+| Check | Evidence required to pass |
+| --- | --- |
+| `ui_visible` | The observer reports a control with the given role and name in scope. |
+| `file_exists` | The bound path points to a regular file. This says nothing about its contents. |
+| `csv_projection` | The output has exactly the listed columns in order and all matching source rows, with the same values and duplicate counts. Row order can differ. |
+
+For a CSV check, opendyv opens separate source and output files for
+reading, each at most 16 MiB. It compares the source's filter column
+with the bound string. A missing row or an extra column fails the check.
+Unavailable evidence, such as a missing source file, makes the check
+unverifiable. Verify exits nonzero in either case. It never repeats the
+steps or writes to the files.
+
+Verify can inspect an old export. During Teach, Validate and live Run,
+an existing output must change in size or modification time. If a step
+expects a control to appear and it's already visible, restore the
+starting state before trying again.
+
 ## MCP trust boundary
 
 A client registered for [live MCP tasks](cli.md#opendyv-mcp) can start
