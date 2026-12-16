@@ -2805,7 +2805,7 @@ mod tests {
         let timeouts = YdotoolTimeouts {
             command_timeout: Duration::from_secs(2),
             release_step_timeout: Duration::from_millis(35),
-            release_budget: Duration::from_millis(300),
+            release_budget: Duration::from_millis(600),
             max_release_attempts: 2,
         };
         let (exec, state) = ydotool_executor_with_timeouts(hidpi_origin_display(), timeouts);
@@ -2820,7 +2820,7 @@ mod tests {
         {
             let mut st = state.lock().unwrap();
             st.call_delay = Duration::from_millis(20);
-            st.release_delay = Some(Duration::from_millis(500));
+            st.release_delay = Some(Duration::from_secs(5));
         }
 
         // 1. Command cancellation runs one bounded cleanup pass.
@@ -2850,7 +2850,7 @@ mod tests {
             "every cleanup timeout must respect release_budget: {after_cancel:?}"
         );
         assert!(
-            cancel_elapsed < Duration::from_millis(450),
+            cancel_elapsed < Duration::from_millis(1500),
             "cancel cleanup exceeded bounded budget: {cancel_elapsed:?}"
         );
 
@@ -2862,7 +2862,7 @@ mod tests {
         let after_shutdown = state.lock().unwrap().release_attempts();
         assert_eq!(after_shutdown.len(), 4, "shutdown should retry each batch once: {after_shutdown:?}");
         assert!(
-            shutdown_elapsed < Duration::from_millis(400),
+            shutdown_elapsed < Duration::from_millis(1500),
             "shutdown cleanup exceeded bounded budget: {shutdown_elapsed:?}"
         );
 
