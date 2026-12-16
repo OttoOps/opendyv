@@ -421,8 +421,15 @@ use. Even a verified copy opens as a draft.
 
 Supply values at use time with `--bindings <FILE>`, a local JSON object
 mapping input names to nonblank strings. Keep these files private.
-In a second terminal, use `jq` in the directory containing the lab's
-`orders.csv` to write a file for each use. This example assumes the
+
+Run the following commands in a second interactive terminal with access
+to the lab's display and input session. On Sway, use a terminal outside
+the lab's graphical desktop so the fullscreen table keeps focus while
+you approve live Run. If the terminal takes focus, Run stops before the
+first click.
+
+Use `jq` in the directory containing the lab's `orders.csv` to write
+a bindings file for each use. This example assumes the
 original destination was `example.csv`. Choose unused paths for
 validation, Teach and Run.
 
