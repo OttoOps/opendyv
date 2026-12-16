@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 #[doc(hidden)]
 pub mod bridge;
 #[cfg(target_os = "linux")]
+mod cgroup;
+#[cfg(target_os = "linux")]
 mod confine;
 #[cfg(target_os = "linux")]
 mod launch;
@@ -73,7 +75,7 @@ impl GhostTarget {
 }
 
 #[cfg(target_os = "linux")]
-pub use supervisor::WriterPause;
+pub use cgroup::WriterPause;
 
 #[cfg(not(target_os = "linux"))]
 pub struct WriterPause;
@@ -134,7 +136,7 @@ impl GhostDesktop {
         Self::start_inner(width, height, dry_run, None).map_err(ghost_error)
     }
 
-    /// Starts a ghost whose processes can write only below `workspace` and the ghost's private directory.
+    /// Starts a ghost whose applications can write only below `workspace` and their private ghost directory.
     /// Fails when the kernel cannot enforce that. Input stays closed until `open_input`.
     pub fn start_confined(width: u32, height: u32, workspace: &Path) -> Result<Self, PlatformError> {
         Self::start_inner(width, height, true, Some(workspace)).map_err(ghost_error)
@@ -170,13 +172,14 @@ impl GhostDesktop {
         self.bridge().map(|bridge| GhostInput { _bridge: bridge }).map_err(ghost_error)
     }
 
-    /// Stops every process in the ghost and returns once all of them have stopped.
+    /// Freezes every application of a confined ghost and returns once all of them are frozen.
+    /// Launches fail while any pause is held.
     pub fn pause_writers(&self) -> Result<WriterPause, PlatformError> {
         self.supervisor.pause().map_err(ghost_error)
     }
 
     pub fn launch(&mut self, argv: &[String]) -> Result<(), PlatformError> {
-        let args = launch::prepare(self.runtime_dir(), argv).map_err(ghost_error)?;
+        let args = launch::prepare(&self.supervisor.profiles(), argv).map_err(ghost_error)?;
         self.supervisor.launch(&self.target.wayland, &args).map_err(ghost_error)
     }
 
@@ -262,45 +265,89 @@ mod tests {
         let refused = GhostDesktop::start_confined(480, 320, &workspace).err().unwrap().to_string();
         confine::ABI_OVERRIDE.with(|abi| abi.set(None));
         assert!(refused.contains("confinement is unavailable"), "{refused}");
-        let mut ghost = GhostDesktop::start_confined(480, 320, &workspace).unwrap();
+        let mut ghost = match GhostDesktop::start_confined(480, 320, &workspace) {
+            Ok(ghost) => ghost,
+            Err(err) if err.to_string().contains("confinement is unavailable") => return,
+            Err(err) => panic!("{err}"),
+        };
         let runtime = ghost.runtime_dir().to_owned();
+        let apps = std::fs::read_to_string(runtime.join("owner.json")).unwrap();
+        let apps: serde_json::Value = serde_json::from_str(&apps).unwrap();
+        let apps = std::path::PathBuf::from(apps["apps"].as_str().unwrap());
+        assert!(apps.join("cgroup.freeze").exists());
         assert!(!ghost.target().eis_socket().exists());
         let home = std::env::var("HOME").unwrap();
+        std::fs::write(outside.join("kept"), "original").unwrap();
+        let before = std::fs::metadata(outside.join("kept")).unwrap();
+        let leaked = std::fs::File::create(outside.join("leaked")).unwrap();
+        // SAFETY: dup returns a new descriptor without close-on-exec, which this test owns.
+        let fd = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(&leaked)) };
+        let script = base.path().join("supervisor-before");
+        std::fs::copy(runtime.join("supervisor.sh"), &script).unwrap();
         let app = base.path().join("firefox");
         std::fs::write(
             &app,
             r#"#!/bin/sh
+ghost=${WAYLAND_DISPLAY%/*}
 echo branch > "$4/inside"
-echo leak > "$5/outside"
-echo leak > "$EXPECTED_HOME/opendyv-ghost-leak"
-echo private > "$HOME/private" && printf '%s\n%s\n%s' "$HOME" "$TMPDIR" "$PWD" > "$4/env"
+(echo leak > "$5/outside") 2>/dev/null
+(echo leak > "$EXPECTED_HOME/opendyv-ghost-leak") 2>/dev/null
+(echo leak >&$6) 2>/dev/null
+(echo leak > /dev/shm/opendyv-ghost-leak) 2>/dev/null
+(echo 'touch "$5/escaped"' >> "$ghost/supervisor.sh") 2>/dev/null
+chmod 600 "$5/kept" 2>/dev/null
+touch -m -d 2001-01-01 "$5/kept" 2>/dev/null
+for sock in "$ghost"/sway-ipc.*.sock; do
+    swaymsg -s "$sock" exec "touch $5/escaped" >/dev/null 2>&1 && echo reached > "$4/sway"
+done
+kill -0 "$PPID" 2>/dev/null && echo reached > "$4/signal"
+echo private > "$HOME/private" && printf '%s\n%s\n%s\n%s' "$HOME" "$TMPDIR" "$XDG_RUNTIME_DIR" "$PWD" > "$4/env"
 setsid -f sh -c 'n=0; while :; do n=$((n+1)); echo $n > "$0/counter"; sleep 0.01; done' "$4"
+setsid -f sh -c 'while :; do kill -CONT -1 2>/dev/null; sleep 0.005; done'
 exec sleep 60
 "#
             .replace("$EXPECTED_HOME", &home),
         )
         .unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let args = [&app, &workspace, &outside].map(|path| path.display().to_string());
+        let args =
+            [app.display().to_string(), workspace.display().to_string(), outside.display().to_string(), fd.to_string()];
         ghost.launch(&args).unwrap();
+        // SAFETY: fd is the descriptor dup returned above.
+        unsafe { libc::close(fd) };
         wait_until(|| {
             std::fs::read_to_string(workspace.join("counter")).is_ok_and(|n| n.trim().parse::<u32>().is_ok())
         });
         wait_until(|| workspace.join("env").exists());
+        std::thread::sleep(std::time::Duration::from_millis(200));
         assert_eq!(std::fs::read_to_string(workspace.join("inside")).unwrap(), "branch\n");
-        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        let mut left: Vec<_> = std::fs::read_dir(&outside).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["kept", "leaked"]);
+        assert_eq!(std::fs::read_to_string(outside.join("kept")).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(outside.join("leaked")).unwrap(), "");
+        let after = std::fs::metadata(outside.join("kept")).unwrap();
+        assert_eq!(after.permissions(), before.permissions());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
         assert!(!std::path::Path::new(&home).join("opendyv-ghost-leak").exists());
+        assert!(!std::path::Path::new("/dev/shm/opendyv-ghost-leak").exists());
+        assert_eq!(std::fs::read(runtime.join("supervisor.sh")).unwrap(), std::fs::read(&script).unwrap());
+        assert!(!workspace.join("sway").exists() && !workspace.join("signal").exists());
         let env = std::fs::read_to_string(workspace.join("env")).unwrap();
         let workspace_real = workspace.canonicalize().unwrap();
-        let expected = [runtime.join("home"), runtime.join("tmp"), workspace_real];
+        let expected = [runtime.join("app/home"), runtime.join("app/tmp"), runtime.join("app/run"), workspace_real];
         assert_eq!(env.lines().map(std::path::PathBuf::from).collect::<Vec<_>>(), expected);
-        assert_eq!(std::fs::read_to_string(runtime.join("home/private")).unwrap(), "private\n");
+        assert_eq!(std::fs::read_to_string(runtime.join("app/home/private")).unwrap(), "private\n");
         let count = || std::fs::read_to_string(workspace.join("counter")).unwrap();
         for _ in 0..2 {
             let pause = ghost.pause_writers().unwrap();
+            let nested = ghost.pause_writers().unwrap();
             let frozen = count();
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(nested);
+            std::thread::sleep(std::time::Duration::from_millis(300));
             assert_eq!(count(), frozen);
+            let launch = ghost.launch(&args[..1]).unwrap_err().to_string();
+            assert!(launch.contains("paused"), "{launch}");
             drop(pause);
             wait_until(|| count() != frozen);
         }
@@ -313,9 +360,11 @@ exec sleep 60
         let _paused = ghost.pause_writers().unwrap();
         ghost.stop().unwrap();
         assert!(!runtime.exists());
+        assert!(!apps.exists());
         let last = count();
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(count(), last);
+        assert!(!outside.join("escaped").exists());
     }
 
     #[tokio::test]
