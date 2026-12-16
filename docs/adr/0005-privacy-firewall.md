@@ -75,12 +75,18 @@ The firewall works in two directions:
    notifications that appear mid-session, and secrets inside an allowed
    window. Where window positions are not read together with the pixels,
    window rules meet this within the limits in "Window positions and
-   capture time".
+   capture time". Password-field and secret-pattern shields are
+   detectors, so what they find is masked from the first frame their
+   latest result covers and can show until then (see "Fail-closed
+   frames").
 2. Inbound integrity. No synthetic pointer or keyboard event reaches a
    protected window or region, whatever the command says and whether or
    not the service sent `confirm`. A web page, an email or terminal output
    can tell the model to do anything. The firewall decides locally, from
-   the policy, which targets input can reach.
+   the policy, which targets input can reach. X11 pointer input meets this
+   exactly. Where the platform cannot check a target and deliver an event
+   in one step, one event can land after a focus or stacking change (see
+   "Input gate").
 
 The adversary is the remote service and its model, including a model
 steered by content on screen. The trust boundary in `.github/SECURITY.md`
@@ -159,12 +165,13 @@ frame whose input first carries the new mask.
 The resolver (below) returns protected rectangles in desktop coordinates.
 The masker converts each one to an encoded rectangle:
 
-1. Desktop to source pixels: intersect the rectangle with the bound
-   display, subtract the display origin `(display.x, display.y)`, then
-   scale by the ratios of `source_width` to `display.width` and
-   `source_height` to `display.height`. Floor the start edge and ceil the
-   end edge. The ratio comes from the frame rather than from
-   `scale_factor`, so fractional scales do not drift.
+1. Desktop to source pixels: intersect the rectangle with the captured
+   area, which is the bound display or, with a crop lens, the lens
+   rectangle. Subtract that area's desktop origin, such as
+   `(display.x, display.y)`, then scale by the ratio of the source frame's
+   width and height to the area's. Floor the start edge and ceil the end
+   edge. The ratio comes from the frame rather than from `scale_factor`,
+   so fractional scales do not drift.
 2. Source to encoded, with `k = source / encoded` per axis and
    `r = max(k, 1)`:
    `[floor((x0 - r) / k - 0.5) - 1, ceil((x1 + r) / k - 0.5) + 1)`,
@@ -205,10 +212,12 @@ pixels at a 3:1 downscale, and the input gate would refuse clicks there
 too.
 
 A spotlight paints the complement of the union of its rectangles. Each
-spotlight rectangle maps inward instead: ceil the start, floor the end,
-then shrink by 2 encoded pixels and snap inward to even. The visible box
-never shows more than the policy allows. The curtain paints the whole
-frame.
+spotlight rectangle maps inward instead. To source pixels, ceil the start
+and floor the end. To encoded pixels, keep only the pixels whose whole
+source window lies inside it,
+`[ceil((x0 + r) / k - 0.5) + 1, floor((x1 - r) / k - 0.5))`, then snap
+inward to even. The visible box never shows a pixel that read from
+outside it. The curtain paints the whole frame.
 
 Mask styles are `SolidBlack` and `OpaqueLabeled`. A label is ASCII,
 drawn with a built-in bitmap font, sanitized and clipped inside its
@@ -251,6 +260,15 @@ adds protection. The masker increases it, before encoding, when a
 snapshot, a shield source or a fail-closed switch adds protection. The
 policy revision alone cannot serve here, because a new window or a
 password field adds protection without a policy edit.
+
+The epoch increase is the commit point. The handle swaps in the new state
+first and then increases the epoch with release ordering. The masker reads
+the epoch with acquire ordering before it loads the state, and stamps the
+frame with the epoch it read, so a frame stamped with the new epoch always
+enforced the new state. A frame stamped with the old epoch may carry
+either state and is dropped once the epoch moves. When the masker itself
+adds protection, it increases the epoch before it paints and stamps that
+frame with the new value.
 
 On X11, a move or resize of a window that the previous frame already
 protected is no growth. The reference held that window's mask, never its
@@ -313,7 +331,10 @@ A mask source is anything the active policy needs for the current frame:
 - the lens target, with a lens.
 
 Each source reports when it was taken and whether its last query failed.
-A source older than `max(2 frame intervals, 250 ms)` is stale.
+A source older than `max(2 frame intervals, 250 ms)` is stale. Staleness
+bounds how far a source may lag the pixels, and no further. A password
+field or a secret that appears between two reads of its detector shows
+until the next read reports it, which is within that limit.
 
 When a required source fails or goes stale, the masker:
 
@@ -424,14 +445,15 @@ For each command the gate loads the state and the snapshot, then:
    input and returns a confirmation request to the runner instead of
    calling a driver. The runner asks through its existing confirmation
    path: `SessionHooks.confirm`, the interactive terminal prompt, or MCP
-   elicitation. The request carries the state revision, the snapshot
-   serial and the target window's identity, and an approval covers that
+   elicitation. The request carries the state revision, the target
+   window's identity and the gate that asked, and an approval covers that
    command ID with those three values, once. With no handler and no
    interactive terminal, the command is refused;
 7. records the state revision and snapshot serial it used. If either
-   changes before the driver call, steps 1 to 6 run again, and an approval
-   whose revision, serial or target no longer matches is void, so the
-   command asks again or is refused.
+   changes before the driver call, steps 1 to 6 run again. A new snapshot
+   alone leaves an approval standing while the re-run asks the same gate
+   about the same target at the same revision. Any other difference voids
+   it, so the command asks again or is refused.
 
 A refused command releases every held key and button and calls no driver.
 It returns `CommandExecutionResult` with `ok: false`, `error` set to
@@ -751,8 +773,9 @@ keep per-window masks. `opendyv doctor` and session start report those
 limits.
 
 The remaining risks are named above: outside X11, a window that moves or
-appears between two snapshots and is gone by the next one; wherever input
-is not atomic, the one event that can land between a check and its
+appears between two snapshots and is gone by the next one; a password
+field or secret shown before its detector's next read; wherever input is
+not atomic, the one event that can land between a check and its
 delivery; and identity spoofing by local processes, which
 `.github/SECURITY.md` leaves out of scope.
 
