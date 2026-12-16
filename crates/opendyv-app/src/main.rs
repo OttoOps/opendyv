@@ -183,15 +183,42 @@ enum AuthAction {
     Login,
 }
 
+#[cfg(windows)]
+fn has_package_identity() -> Result<bool> {
+    use windows_sys::Win32::Foundation::{APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER};
+    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+
+    let mut length = 0;
+    match unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) } {
+        APPMODEL_ERROR_NO_PACKAGE => Ok(false),
+        ERROR_INSUFFICIENT_BUFFER => Ok(true),
+        error => Err(std::io::Error::from_raw_os_error(error as i32).into()),
+    }
+}
+
+fn launch_command(args: Vec<std::ffi::OsString>, packaged: bool) -> Result<Commands, clap::Error> {
+    if packaged && args.len() == 1 {
+        return Cli::try_parse_from(["opendyv", "gui", "--dry-run"]).map(|cli| cli.command);
+    }
+    Cli::try_parse_from(args).map(|cli| cli.command)
+}
+
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
-    let cli = Cli::parse();
-    if !matches!(cli.command, Commands::Update(_)) {
+    #[cfg(windows)]
+    let packaged = has_package_identity()?;
+    #[cfg(not(windows))]
+    let packaged = false;
+    let command = launch_command(std::env::args_os().collect(), packaged).unwrap_or_else(|err| err.exit());
+    if !matches!(command, Commands::Update(_)) {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
     }
 
-    match cli.command {
+    match command {
+        Commands::Update(_) if packaged => {
+            println!("Use Microsoft Store > Library to check for and install updates to opendyv.");
+        }
         Commands::Update(args) => return update::run(args).await,
         Commands::Doctor { json } => cmd_doctor(json).await?,
         Commands::Auth { action } => match action.unwrap_or(AuthAction::Status) {
@@ -1027,6 +1054,16 @@ fn entitlement_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_start_menu_launch_is_idle_and_starts_in_dry_run() {
+        let args = vec!["opendyv.exe".into()];
+        assert!(launch_command(args.clone(), false).is_err());
+        let Commands::Gui(gui) = launch_command(args, true).unwrap() else { unreachable!() };
+        assert!(gui.dry_run && gui.prompt.is_none());
+        let args = vec!["opendyv.exe".into(), "doctor".into(), "--json".into()];
+        assert!(matches!(launch_command(args, true).unwrap(), Commands::Doctor { json: true }));
+    }
 
     #[test]
     fn auth_status_only_suggests_login_for_non_migration_errors() {
