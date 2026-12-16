@@ -1280,7 +1280,8 @@ fn plan(display: &DisplayInfo, cmd: &CommandBody, modern: bool) -> Result<Vec<In
 mod tests {
     use super::*;
     use crate::{
-        DesktopCommandExecutor, DisplayDiscovery, ExecutorConfig, InputBackendKind, OverlayState, detect_display_server,
+        DesktopCommandExecutor, DisplayDiscovery, ExecutorConfig, InputBackendKind, OverlayState, PictureSize,
+        detect_display_server,
     };
     use opendyv_protocol::CommandPoint;
 
@@ -1309,6 +1310,18 @@ mod tests {
         display.x = 0;
         display.scale_factor = 1.25;
         assert!(point(&display, 0.5, 0.5).is_err());
+    }
+
+    #[test]
+    fn picture_pixels_keep_the_selected_display_bounds() {
+        let display = display();
+        let picture = PictureSize { width: 400, height: 300 };
+        let (x, y) = display.picture_point(200.0, 150.0, picture);
+        assert_eq!(point(&display, x, y).unwrap(), (500, 350));
+        let (x, y) = display.picture_point(400.0, 300.0, picture);
+        assert_eq!(point(&display, x, y).unwrap(), (899, 649));
+        let (x, y) = display.picture_point(401.0, 10.0, picture);
+        assert!(point(&display, x, y).is_err());
     }
 
     #[test]

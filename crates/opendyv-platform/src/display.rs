@@ -49,6 +49,13 @@ pub struct DisplayInfo {
     pub is_primary: bool,
 }
 
+/// Pixel size of the encoded picture of a display that Skydive sees and addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureSize {
+    pub width: u32,
+    pub height: u32,
+}
+
 /// A session stays bound to the same output and coordinate mapping, regardless of enumeration order.
 pub fn same_session_display(bound: &DisplayInfo, live: &DisplayInfo) -> bool {
     bound.id == live.id
@@ -282,10 +289,31 @@ impl DisplayInfo {
     /// `[0, extent.saturating_sub(1)]`, added to `(self.x, self.y)` in `i64`, and clamped to
     /// `[i32::MIN, i32::MAX]`.
     pub fn resolve_point(&self, raw_x: f64, raw_y: f64, normalized_hint: Option<bool>) -> (i32, i32) {
-        let is_norm = normalized_hint.unwrap_or((0.0..=1.0).contains(&raw_x) && (0.0..=1.0).contains(&raw_y));
+        let is_norm = normalized_hint.unwrap_or_else(|| is_normalized(raw_x, raw_y));
         let dx = resolve_axis_offset(raw_x, self.width, is_norm);
         let dy = resolve_axis_offset(raw_y, self.height, is_norm);
         (add_origin_clamped(self.x, dx), add_origin_clamped(self.y, dy))
+    }
+
+    /// Scales an offset in pixels of `picture` into this display's native `(width, height)` units.
+    pub fn picture_offset(&self, dx: f64, dy: f64, picture: PictureSize) -> (f64, f64) {
+        let (scale_x, scale_y) = self.scale_for_frame(picture.width, picture.height);
+        (dx / scale_x, dy / scale_y)
+    }
+
+    /// Maps a pixel of `picture` onto this display for `resolve_point`. A pixel inside the picture
+    /// becomes the normalized position under it. A pixel outside it becomes native units beyond
+    /// the display's edge, so each input backend applies its own bounds. Normalized, non-finite,
+    /// and zero-size input passes through unchanged.
+    pub fn picture_point(&self, x: f64, y: f64, picture: PictureSize) -> (f64, f64) {
+        let (width, height) = (f64::from(picture.width), f64::from(picture.height));
+        if width == 0.0 || height == 0.0 || !x.is_finite() || !y.is_finite() || is_normalized(x, y) {
+            return (x, y);
+        }
+        if (0.0..=width).contains(&x) && (0.0..=height).contains(&y) {
+            return (x / width, y / height);
+        }
+        self.picture_offset(x, y, picture)
     }
 
     /// Maps display-local logical coordinates `(logical_x, logical_y)` into absolute desktop
@@ -314,6 +342,10 @@ impl DisplayInfo {
         let dy = resolve_frame_axis_offset(frame_y, frame_height, self.height);
         (add_origin_clamped(self.x, dx), add_origin_clamped(self.y, dy))
     }
+}
+
+fn is_normalized(x: f64, y: f64) -> bool {
+    (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)
 }
 
 fn sanitize_scale_factor(raw: f32) -> f32 {
@@ -2155,6 +2187,22 @@ mod tests {
         // Positive overflow clamps cleanly to i32::MAX.
         let far = sample_display(i32::MAX - 10, i32::MIN, 1920, 1080, 1.0);
         assert_eq!(far.resolve_point(1.0, 0.0, Some(true)), (i32::MAX, i32::MIN));
+    }
+
+    #[test]
+    fn maps_picture_pixels_onto_the_display_under_them() {
+        let picture = PictureSize { width: 1280, height: 720 };
+        let gnome = sample_display(0, 0, 3072, 1728, 1.25);
+        assert_eq!(gnome.picture_point(640.0, 360.0, picture), (0.5, 0.5));
+        let (x, y) = gnome.picture_point(165.0, 77.0, picture);
+        assert_eq!(gnome.resolve_point(x, y, None), (396, 185));
+        assert_eq!(gnome.picture_point(1280.0, 720.0, picture), (1.0, 1.0));
+        assert_eq!(gnome.picture_point(0.25, 1.0, picture), (0.25, 1.0));
+        assert_eq!(gnome.picture_point(1300.0, -10.0, picture), (3120.0, -24.0));
+        assert_eq!(gnome.picture_offset(10.0, -20.0, picture), (24.0, -48.0));
+        assert_eq!(gnome.picture_point(f64::INFINITY, 5.0, picture), (f64::INFINITY, 5.0));
+        assert!(gnome.picture_point(f64::NAN, 5.0, picture).0.is_nan());
+        assert_eq!(gnome.picture_point(100.0, 200.0, PictureSize { width: 0, height: 720 }), (100.0, 200.0));
     }
 
     #[test]

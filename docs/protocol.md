@@ -156,3 +156,9 @@ when it omits `gesture`.
 Desktop pointer commands require numeric coordinates. The client rejects coordinate
 strings in `move`, `click`, `drag`, and `scroll`, including in `at`, `from`, `to`,
 `origin`, and `center`.
+
+Once the client has sent video, `move`, `click`, and `drag` coordinates address
+pixels of the last picture it sent, which can be smaller than the desktop. The client
+moves the pointer to the desktop point under each pixel and scales relative offsets
+by the same ratio. A point with both coordinates between `0` and `1` stays a fraction
+of the display.

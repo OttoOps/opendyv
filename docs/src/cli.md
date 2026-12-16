@@ -148,7 +148,8 @@ session ends the run.
 - `--fps <N>`: target capture frames per second (default `4`).
 - `--max-width <PX>`: maximum encoded screen width in pixels (default `1280`).
   `0` removes this cap, values below `16` count as `16`, and the H.264 level
-  and encoder limits apply either way.
+  and encoder limits apply either way. Pointer commands address pixels of the
+  encoded picture, and `opendyv` moves the pointer to the desktop point under them.
 - `--dry-run`: log incoming commands without executing real pointer or keyboard
   actions. A dry run still captures a real display by default. On a headless
   machine, use `--dry-run --no-video`.
