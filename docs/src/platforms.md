@@ -171,6 +171,10 @@ Each release tag also builds `.tar.gz` archives for `aarch64-apple-darwin`
 and `x86_64-apple-darwin` on `macos-15`, listed in `SHA256SUMS` with build
 provenance. The release workflow runs the arm64 binary's `--version`. It
 cross-compiles the x86_64 binary on the arm64 runner and checks only its
-architecture. Both binaries are unsigned until
-[#200](https://github.com/OttoOps/opendyv/issues/200).
+architecture. The v0.24.0 binaries are unsigned, and from the first
+release after v0.24.0 the release workflow also signs both binaries with a
+Developer ID under the hardened runtime and has Apple notarize them before
+it publishes the release. The [Code signing policy](code-signing.md#macos-releases) covers
+the entitlement, how to check a download, and how permission grants carry
+across updates.
 [Install a release](getting-started.md#macos-archive) covers the download.

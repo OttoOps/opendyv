@@ -3,11 +3,15 @@
 opendyv connects your desktop to Skydive for screen sharing, voice input,
 annotations and optional keyboard and mouse control. To download the
 portable client, open the [latest release](https://github.com/OttoOps/opendyv/releases/latest)
-and choose the Windows x64 ZIP and `SHA256SUMS`.
+and choose `SHA256SUMS` and either the Windows x64 ZIP or the macOS archive
+for your Mac.
 
-Verify the [archive checksum and build provenance](getting-started.md#windows-zip)
-before running a download. These checks cover the archive. Windows checks
-the Authenticode signature on the executable separately.
+Verify the archive checksum and build provenance, following the
+[Windows](getting-started.md#windows-zip) or
+[macOS](getting-started.md#macos-archive) steps, before running a download.
+These checks cover the archive. Windows checks the Authenticode signature on
+the executable separately, and macOS checks the Developer ID signature and
+notarization on the binary.
 
 ## Portable Windows releases
 
@@ -35,6 +39,58 @@ Get-AuthenticodeSignature .\opendyv.exe | Format-List Status,SignerCertificate,T
 
 For a signed release, expect `Valid`, a SignPath Foundation signer and a
 timestamp. If any are missing, stop and check the release notes.
+
+## macOS releases
+
+v0.24.0, the first release with macOS archives, ships unsigned binaries.
+From the first release after v0.24.0, the release workflow signs both macOS
+binaries, `aarch64-apple-darwin` and `x86_64-apple-darwin`, before it
+publishes them. On each `v*` tag, it signs the binary with a Developer ID
+certificate from the OttoOps Apple team, under the hardened runtime and the
+identifier `com.ottoops.opendyv`, then has Apple notarize it. The workflow
+publishes the release only after Gatekeeper accepts both binaries as
+notarized. Unlike Windows signing, macOS signing has no switch, so a tag
+that cannot sign its macOS binaries publishes no release.
+
+The binary holds one entitlement, `com.apple.security.device.audio-input`.
+Without it, the hardened runtime blocks microphone input and voice sessions
+record silence. Screen capture and input injection rely on your Screen
+Recording and Accessibility grants, and the hardened runtime has no
+entitlement for either.
+[ADR-0006](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0006-macos-release-signing.md)
+explains why the binary needs no other entitlement.
+
+From the extracted directory, check the signature, the signer and
+Gatekeeper's verdict.
+
+```sh
+codesign --verify --strict --verbose=2 opendyv
+codesign -dv opendyv 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier)='
+spctl --assess --type open --context context:primary-signature -vv opendyv
+```
+
+For a signed release, the first command reports `valid on disk` and
+`satisfies its Designated Requirement`. The second prints
+`Identifier=com.ottoops.opendyv`, an `Authority=Developer ID Application:`
+line that ends with a team ID in parentheses, and a `TeamIdentifier=` line
+with the same team ID. Every signed release carries the same team ID. The
+third prints `accepted` and `source=Notarized Developer ID`. A bare binary
+can't carry a stapled notarization ticket, so Gatekeeper fetches the ticket
+from Apple online the first time it checks the binary. If any check fails,
+stop and check the release notes.
+
+### Permissions across updates
+
+macOS checks a Screen Recording, Accessibility or Microphone grant made to
+the `opendyv` binary against the binary's code signature. For a Developer
+ID signature, macOS matches the identifier `com.ottoops.opendyv` and the
+OttoOps team ID, which stay the same from one signed release to the next. A
+grant to the binary therefore survives `opendyv update` between signed
+releases. The v0.24.0 binaries have no Developer ID signature, so a grant
+made to them may not carry over to a signed release. After that update,
+check the grants in **System Settings > Privacy & Security** and grant them
+again if opendyv lost them. A grant to your terminal app doesn't depend on
+the opendyv signature.
 
 ## Microsoft Store
 
