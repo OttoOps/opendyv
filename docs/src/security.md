@@ -135,6 +135,8 @@ as your user and can read or change files in `$HOME`. If an editor saves
 a file there, the edit survives shutdown. Only launch applications you
 trust. With `run` and `gui`, audio still uses your devices unless you pass
 `--no-audio`. With `mcp`, audio stays off unless you pass `--audio`.
+The applications in an `opendyv fork` branch run confined, as
+[Fork branches](#fork-branches) describes.
 
 With `--ghost`, opendyv reads pixels only from the ghost's Wayland socket
 and sends input only through its private EIS socket. A connection failure
@@ -157,6 +159,57 @@ opendyv stops the ghost processes and removes the session directory,
 including temporary profiles. If `SIGKILL` interrupts cleanup, the next
 ghost start checks the directory locks and recorded supervisor identities,
 stops abandoned sessions and removes their directories.
+
+## Fork branches
+
+`opendyv fork` runs each branch's applications under confinement and
+refuses to start a branch it cannot confine. An application in a branch
+can write only to that branch's copy of the workspace, to a private home
+and runtime directory inside its ghost, and to `/dev/null`. Landlock
+enforces those write rules. It also limits Unix socket connections to the
+ghost's own Wayland display and private bus, blocks abstract sockets and
+signals to processes outside the branch, and refuses device `ioctl`
+requests. A seccomp filter refuses permission, owner, timestamp and
+extended attribute changes, System V and POSIX IPC, and `io_uring`. Each
+branch's applications run in their own cgroup, which opendyv freezes for
+review and kills on cleanup.
+
+The confinement needs Linux on x86_64 or aarch64 with Landlock ABI 9 or
+newer. It also needs a cgroup v2 hierarchy in which your user can create a
+child cgroup below opendyv's own, with the `cgroup.freeze` and
+`cgroup.kill` files that Linux 5.14 added. A systemd user session usually
+provides that cgroup. When any of these is missing, the branch fails with
+"ghost write confinement is unavailable" and the missing requirement,
+and nothing falls back to an unconfined application.
+
+Programs that change a file's mode, owner, timestamps or extended
+attributes get `EPERM`, inside the workspace too. An editor that restores a
+file's mode on save may report an error, and a program that needs `/tmp`,
+`/dev/shm`, your audio server or other local services on Unix sockets
+loses those features in a branch.
+
+The confinement limits where a branch can write, and these limits remain:
+
+- Forks work only on local, file-backed work on Linux. A branch cannot fork
+  a remote session, a cloud document or a web application's server state.
+- Save and close documents first. The checkpoint holds only the files on
+  disk, so unsaved application memory never reaches a branch, and opendyv
+  refuses a workspace with editor lock files.
+- opendyv starts each branch's applications fresh from the checkpoint and
+  cannot clone a running process.
+- Reads are not confined, so a branch application can read any file your
+  user can read. Network access is unchanged, so a branch can reach TCP and
+  UDP services, and a local service could write on its behalf.
+- No branch can undo an external side effect. A message sent, a purchase
+  made or a cloud document edited from a branch stays done after you
+  discard that branch.
+- You keep exactly one branch. opendyv does not merge the changes of
+  several winners.
+
+The original workspace stays unchanged when you keep, discard, cancel or
+stop branches, and when a branch fails. After a `SIGKILL`, the next
+`opendyv fork` with the same storage removes the abandoned copies and
+ghost sessions without touching the workspace.
 
 ## Input consent on Wayland
 
