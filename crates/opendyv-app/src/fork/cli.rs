@@ -61,8 +61,8 @@ pub(crate) fn encode(event: &Event) -> Value {
     match event {
         Event::Checkpoint(summary) => json!({
             "event": "checkpoint",
-            "source": summary.source,
-            "storage": summary.storage,
+            "source": summary.source.display().to_string(),
+            "storage": summary.storage.display().to_string(),
             "file_count": summary.files.len(),
             "directories": summary.directories,
             "bytes": summary.bytes,
@@ -101,7 +101,7 @@ pub(crate) fn encode(event: &Event) -> Value {
             value
         }
         Event::Kept { branch, name, destination } => {
-            json!({ "event": "kept", "id": branch, "name": name, "destination": destination })
+            json!({ "event": "kept", "id": branch, "name": name, "destination": destination.display().to_string() })
         }
         Event::Rejected(message) => json!({ "event": "rejected", "message": message }),
         Event::Closed(closing) => {
@@ -140,16 +140,27 @@ pub(crate) async fn serve<R>(
     prepare: Prepare,
     branches: Vec<(String, String)>,
     mut lines: mpsc::UnboundedReceiver<String>,
-    output: impl FnMut(Value) + Send,
+    output: impl FnMut(Value) -> std::io::Result<()> + Send,
 ) -> Closing
 where
     R: BranchRunner,
     R::Guard: Send + Sync + 'static,
 {
-    let output = Mutex::new(output);
-    let print = |value: Value| (output.lock().unwrap_or_else(|err| err.into_inner()))(value);
-    let closing = Mutex::new(Closing::Stopped);
     let (commands, received) = mpsc::unbounded_channel();
+    let output = Mutex::new((output, None::<String>));
+    let interrupt = commands.downgrade();
+    let print = |value: Value| {
+        let (output, broken) = &mut *output.lock().unwrap_or_else(|err| err.into_inner());
+        if broken.is_none()
+            && let Err(error) = output(value)
+        {
+            *broken = Some(format!("lost the event stream: {error}"));
+            if let Some(commands) = interrupt.upgrade() {
+                let _ = commands.send(Command::Stop);
+            }
+        }
+    };
+    let closing = Mutex::new(Closing::Stopped);
     for (name, instruction) in branches {
         let _ = commands.send(Command::Branch { name, instruction, endpoint: None });
     }
@@ -182,7 +193,11 @@ where
             _ = reader => driver.await,
         }
     }
-    closing.into_inner().unwrap_or_else(|err| err.into_inner())
+    let closing = closing.into_inner().unwrap_or_else(|err| err.into_inner());
+    match output.into_inner().unwrap_or_else(|err| err.into_inner()).1 {
+        Some(broken) if !matches!(closing, Closing::Failed(_)) => Closing::Failed(broken),
+        _ => closing,
+    }
 }
 
 pub(crate) struct Options {
@@ -216,8 +231,8 @@ pub(crate) async fn run(options: Options) -> Result<ExitCode> {
     let closing =
         serve(options.setup, runner, Some(endpoints), Box::new(preflight), options.branches, lines, |value| {
             let mut stdout = std::io::stdout().lock();
-            let _ = writeln!(stdout, "{value}");
-            let _ = stdout.flush();
+            writeln!(stdout, "{value}")?;
+            stdout.flush()
         })
         .await;
     Ok(match closing {
@@ -275,7 +290,7 @@ mod tests {
         let setup = fixture.setup(2, dry_run);
         let task =
             tokio::spawn(serve(setup, fixture.runner(), None, Box::new(|| Ok(())), branches, received, move |v| {
-                let _ = sender.send(v);
+                sender.send(v).map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
             }));
         (Script { lines, output }, task)
     }
@@ -333,6 +348,36 @@ mod tests {
         assert_eq!(timeout(Duration::from_secs(5), task).await.unwrap().unwrap(), Closing::Kept);
         assert_eq!(fs::read_to_string(destination.join("draft")).unwrap(), "two");
         fixture.clean(2).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lost_event_stream_stops_every_branch_and_fails() {
+        let mut fixture = Fixture::new().unwrap();
+        let (script, task) = start(&fixture, false, &[("only", "edit")]);
+        let edit = fixture.edit().await;
+        let Script { lines, output } = script;
+        drop(output);
+        lines.send(r#"{"cmd":"status"}"#.into()).unwrap();
+        let closing = timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert!(matches!(closing, Closing::Failed(error) if error.contains("lost the event stream")));
+        assert!(edit.finish.is_closed());
+        fixture.clean(1).unwrap();
+    }
+
+    #[test]
+    fn events_with_non_utf8_paths_still_encode() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"ws-\xff"));
+        let kept = encode(&Event::Kept { branch: Uuid::nil(), name: "a".into(), destination: path.clone() });
+        assert_eq!(kept["destination"], "ws-\u{fffd}");
+        let summary = super::super::control::Summary {
+            source: path.clone(),
+            storage: path,
+            files: Vec::new(),
+            directories: 0,
+            bytes: 0,
+        };
+        assert_eq!(encode(&Event::Checkpoint(summary))["source"], "ws-\u{fffd}");
     }
 
     #[tokio::test]
