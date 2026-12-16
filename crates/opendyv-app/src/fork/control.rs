@@ -318,7 +318,9 @@ where
     let (done, started) = oneshot::channel();
     std::thread::Builder::new().name("fork-checkpoint".into()).spawn(move || {
         let started = prepare().and_then(|()| {
+            ensure!(!done.is_closed(), "fork checkpoint stopped");
             let checkpoint = Checkpoint::capture(&setup.workspace, &setup.storage)?;
+            ensure!(!done.is_closed(), "fork checkpoint stopped");
             let summary = summary(&setup, checkpoint.manifest());
             Ok((summary, Manager::new(checkpoint, runner, setup.max_concurrent, setup.dry_run)?))
         });
