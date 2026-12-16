@@ -6,13 +6,25 @@ use tokio::sync::mpsc;
 
 fn session() -> (SessionTrace, SessionHooks) {
     let (_, input) = mpsc::channel(1);
-    let mut hooks = SessionHooks { input, observe: Arc::new(|_| {}), overlay: Arc::default() };
+    let mut hooks =
+        SessionHooks { confirm: None, quiet_stdout: false, input, observe: Arc::new(|_| {}), overlay: Arc::default() };
     (SessionTrace::attach(&mut hooks), hooks)
 }
 
 fn command(hooks: &SessionHooks, seq: u64, kind: CommandKind) {
-    (hooks.observe)(SessionEvent::Action { seq, kind, non_default_click: false });
-    (hooks.observe)(SessionEvent::Result { seq, ok: true });
+    command_with_result(hooks, seq, kind, true);
+}
+
+fn command_with_result(hooks: &SessionHooks, seq: u64, kind: CommandKind, ok: bool) {
+    (hooks.observe)(SessionEvent::Action { seq, kind: kind.clone(), non_default_click: false });
+    (hooks.observe)(SessionEvent::CommandResult {
+        seq,
+        command_id: seq.to_string(),
+        kind,
+        ok,
+        error: None,
+        output: None,
+    });
 }
 
 fn draft() -> Procedure {
@@ -141,8 +153,8 @@ fn editing_and_removing_text_preserves_only_referenced_inputs() {
 fn rejects_incomplete_failed_cancelled_or_oversized_recordings() {
     for event in [
         SessionEvent::Error("example".into()),
-        SessionEvent::Safety { outcome: SafetyOutcome::Blocked, explanation: "example".into() },
-        SessionEvent::SessionClosed { reason: Some(CloseReason::Expired) },
+        SessionEvent::Safety { outcome: SafetyOutcome::Blocked, explanation: Some("example".into()) },
+        SessionEvent::SessionClosed { message: None, reason: Some(CloseReason::Expired) },
         SessionEvent::Ended { ok: false },
         SessionEvent::Action { seq: 2, kind: CommandKind::Text, non_default_click: false },
     ] {
@@ -157,7 +169,7 @@ fn rejects_incomplete_failed_cancelled_or_oversized_recordings() {
     for n in 0..=MAX_STEPS {
         command(&hooks, n as u64, CommandKind::Click);
     }
-    (hooks.observe)(SessionEvent::SessionClosed { reason: Some(CloseReason::ServerClosed) });
+    (hooks.observe)(SessionEvent::SessionClosed { message: None, reason: Some(CloseReason::ServerClosed) });
     (hooks.observe)(SessionEvent::Ended { ok: true });
     assert!(trace.draft().is_err());
 }
@@ -264,11 +276,9 @@ fn task_finish_cannot_replace_a_clean_end_or_hide_a_failed_action() {
         let (trace, hooks) = session();
         command(&hooks, 1, CommandKind::Click);
         if failed_action {
-            (hooks.observe)(SessionEvent::Action { seq: 2, kind: CommandKind::Text, non_default_click: false });
-            (hooks.observe)(SessionEvent::Result { seq: 2, ok: false });
+            command_with_result(&hooks, 2, CommandKind::Text, false);
         }
-        (hooks.observe)(SessionEvent::Action { seq: 3, kind: CommandKind::TaskFinish, non_default_click: false });
-        (hooks.observe)(SessionEvent::Result { seq: 3, ok: false });
+        command(&hooks, 3, CommandKind::TaskFinish);
         (hooks.observe)(SessionEvent::TaskFinished { seq: 3 });
         if failed_action {
             command(&hooks, 4, CommandKind::Stop);

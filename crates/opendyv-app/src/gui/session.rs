@@ -40,17 +40,17 @@ impl View {
                 self.stopping = true;
                 return;
             }
-            SessionEvent::Label { title: status } => {
+            SessionEvent::Status(status) => {
                 self.status = status;
                 return;
             }
             SessionEvent::Safety { outcome, explanation } => {
-                self.safety = format!("{outcome:?} {explanation}");
+                self.safety = format!("{outcome:?} {}", explanation.unwrap_or_default());
                 format!("Safety: {}", self.safety)
             }
-            SessionEvent::SessionClosed { reason } => format!("Closed {reason:?}"),
+            SessionEvent::SessionClosed { reason, .. } => format!("Closed {reason:?}"),
             SessionEvent::Action { .. }
-            | SessionEvent::Result { .. }
+            | SessionEvent::CommandResult { .. }
             | SessionEvent::TaskFinished { .. }
             | SessionEvent::Ended { .. } => return,
             SessionEvent::Log(line) => line,
@@ -208,7 +208,7 @@ impl Session {
                 publisher.updates.send_modify(|view| view.apply(event));
                 publisher.ctx.request_repaint();
             });
-            let hooks = SessionHooks { overlay, input, observe };
+            let hooks = SessionHooks { overlay, input, observe, confirm: None, quiet_stdout: false };
             runtime.block_on(run_with_hooks(options, credentials, Some(hooks), async {
                 let _ = stopped.await;
             }))
@@ -245,6 +245,19 @@ mod tests {
             account_id: Some("synthetic-account".into()),
             source: AuthSource::EnvVar,
         })
+    }
+
+    #[test]
+    fn structured_events_preserve_launcher_messages() {
+        let mut view = View::default();
+        view.apply(SessionEvent::Safety { outcome: SafetyOutcome::Blocked, explanation: Some("denied".into()) });
+        view.apply(SessionEvent::TaskFinished { seq: 1 });
+        view.apply(SessionEvent::SessionClosed {
+            reason: Some(opendyv_protocol::CloseReason::Expired),
+            message: Some("private".into()),
+        });
+        assert_eq!(view.safety, "Blocked denied");
+        assert_eq!(view.log, ["Safety: Blocked denied", "Closed Some(Expired)"]);
     }
 
     #[test]

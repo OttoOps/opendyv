@@ -9,7 +9,13 @@ async fn opted_in_mock_session_records_only_portable_actions() {
     let (_frame_tx, mut frames) = mpsc::channel(1);
     let (_stdin_tx, input) = mpsc::channel(1);
     let (tx, mut events) = mpsc::unbounded_channel();
-    let mut hooks = SessionHooks { overlay, input, observe: Arc::new(move |event| tx.send(event).unwrap()) };
+    let mut hooks = SessionHooks {
+        confirm: None,
+        quiet_stdout: false,
+        overlay,
+        input,
+        observe: Arc::new(move |event| tx.send(event).unwrap()),
+    };
     let trace = SessionTrace::attach(&mut hooks);
     assert!(trace.draft().is_err());
 
@@ -74,8 +80,8 @@ async fn opted_in_mock_session_records_only_portable_actions() {
     while let Ok(event) = events.try_recv() {
         match event {
             SessionEvent::Action { seq, kind, .. } => actions.push((seq, kind)),
-            SessionEvent::Result { seq, ok } => results.push((seq, ok)),
-            SessionEvent::Label { title } => labels.push(title),
+            SessionEvent::CommandResult { seq, ok, .. } => results.push((seq, ok)),
+            SessionEvent::Status(title) => labels.push(title),
             SessionEvent::Safety { outcome, explanation } => safety.push((outcome, explanation)),
             _ => {}
         }
@@ -87,7 +93,7 @@ async fn opted_in_mock_session_records_only_portable_actions() {
     assert_eq!(results, [(1, true), (2, true), (3, true), (4, true)]);
     assert_eq!(labels.len(), 1);
     assert!(labels[0].starts_with("example-order"));
-    assert_eq!(safety, [(SafetyOutcome::Allowed, labels[0].clone())]);
+    assert_eq!(safety, [(SafetyOutcome::Allowed, Some(labels[0].clone()))]);
     let creds = synthetic_creds();
     assert!(!labels[0].contains(&creds.access_token));
     assert!(!labels[0].contains(&creds.account_id.unwrap()));
@@ -127,7 +133,13 @@ async fn finish_signal_is_distinct_from_execution_and_teardown_close() {
     .unwrap();
     let (send, mut events) = mpsc::unbounded_channel();
     let (_stdin, input) = mpsc::channel(1);
-    let mut hooks = SessionHooks { overlay: Arc::default(), input, observe: Arc::new(move |e| send.send(e).unwrap()) };
+    let mut hooks = SessionHooks {
+        confirm: None,
+        quiet_stdout: false,
+        overlay: Arc::default(),
+        input,
+        observe: Arc::new(move |e| send.send(e).unwrap()),
+    };
     let trace = SessionTrace::attach(&mut hooks);
     let config = EventLoopConfig { observe: Some(hooks.observe), dry_run: true, ..Default::default() };
     let executor = dry_run_executor(Arc::clone(&hooks.overlay));
@@ -148,13 +160,13 @@ async fn finish_signal_is_distinct_from_execution_and_teardown_close() {
     let mut seen = Vec::new();
     while let Ok(event) = events.try_recv() {
         match event {
-            SessionEvent::Result { seq: 2, ok: false } => seen.push("unsupported"),
+            SessionEvent::CommandResult { seq: 2, kind: CommandKind::TaskFinish, ok: true, .. } => seen.push("result"),
             SessionEvent::TaskFinished { seq: 2 } => seen.push("finish"),
-            SessionEvent::SessionClosed { reason: Some(CloseReason::ServerClosed) } => seen.push("closed"),
+            SessionEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), .. } => seen.push("closed"),
             _ => {}
         }
     }
-    assert_eq!(seen, ["unsupported", "finish", "closed"]);
+    assert_eq!(seen, ["result", "finish", "closed"]);
     let draft = trace.draft().unwrap();
     assert!(matches!(draft.steps(), [crate::procedure::Step { action: Action::Click {}, .. }]));
 }
@@ -178,7 +190,8 @@ async fn non_default_clicks_need_author_review() {
     updates.push(ready_update("stop", CommandBody::empty(CommandKind::Stop)));
     tx.send(commands(1, updates)).await.unwrap();
     let (_stdin, input) = mpsc::channel(1);
-    let mut hooks = SessionHooks { overlay: Arc::default(), input, observe: Arc::new(|_| {}) };
+    let mut hooks =
+        SessionHooks { confirm: None, quiet_stdout: false, overlay: Arc::default(), input, observe: Arc::new(|_| {}) };
     let trace = SessionTrace::attach(&mut hooks);
     let config = EventLoopConfig { observe: Some(hooks.observe), dry_run: true, ..Default::default() };
     let (_frames, mut frames) = mpsc::channel(1);

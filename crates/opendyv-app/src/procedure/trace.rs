@@ -12,7 +12,6 @@ enum Recorded {
     Text,
     Gesture(Gesture),
     Finish,
-    TaskFinish,
 }
 
 impl Recorded {
@@ -29,7 +28,6 @@ impl Recorded {
             CommandKind::Hotkey => Self::Gesture(Gesture::Hotkey),
             CommandKind::Release => Self::Gesture(Gesture::Release),
             CommandKind::Stop | CommandKind::Hangup => Self::Finish,
-            CommandKind::TaskFinish => Self::TaskFinish,
             _ => return None,
         })
     }
@@ -65,10 +63,6 @@ struct Recording {
 }
 
 impl Recording {
-    fn pending_task_finish(&self, seq: u64) -> bool {
-        matches!(self.pending, Some((pending, Recorded::TaskFinish)) if pending == seq)
-    }
-
     fn observe(&mut self, event: &SessionEvent) {
         if self.ended || self.invalid {
             return;
@@ -78,9 +72,7 @@ impl Recording {
                 self.invalid = self.pending.is_some();
                 self.pending = Recorded::from_command(kind, *non_default_click).map(|action| (*seq, action));
             }
-            SessionEvent::Result { seq, .. } if self.pending_task_finish(*seq) => {}
-            SessionEvent::TaskFinished { seq } if self.pending_task_finish(*seq) => self.pending = None,
-            SessionEvent::Result { seq, ok } => {
+            SessionEvent::CommandResult { seq, ok, .. } => {
                 if !ok {
                     self.invalid = true;
                 } else if let Some((pending, action)) = self.pending.take() {
@@ -95,7 +87,7 @@ impl Recording {
                     }
                 }
             }
-            SessionEvent::SessionClosed { reason } => match reason {
+            SessionEvent::SessionClosed { reason, .. } => match reason {
                 Some(CloseReason::ServerClosed | CloseReason::ClientClosed) => self.completed = true,
                 Some(CloseReason::ProtocolError | CloseReason::Expired) => self.invalid = true,
                 None => {}
@@ -126,7 +118,7 @@ impl Recording {
                     Action::Type { input }
                 }
                 Recorded::Gesture(gesture) => Action::Unresolved { gesture: *gesture },
-                Recorded::Finish | Recorded::TaskFinish => unreachable!(),
+                Recorded::Finish => unreachable!(),
             };
             steps.push(Step { action, target: None, explanation: String::new(), expected: None });
         }

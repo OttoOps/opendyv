@@ -64,24 +64,66 @@ pub struct RunOptions {
     pub ice_servers: Option<Vec<String>>,
 }
 
+#[derive(Debug)]
 pub enum SessionEvent {
-    Target { width: u32, height: u32, backend: InputBackendKind },
+    Target {
+        width: u32,
+        height: u32,
+        backend: InputBackendKind,
+    },
     Connected,
     Stopping,
-    Action { seq: u64, kind: CommandKind, non_default_click: bool },
-    Result { seq: u64, ok: bool },
-    Label { title: String },
-    Safety { outcome: SafetyOutcome, explanation: String },
-    TaskFinished { seq: u64 },
-    SessionClosed { reason: Option<CloseReason> },
-    Ended { ok: bool },
+    Action {
+        seq: u64,
+        kind: CommandKind,
+        non_default_click: bool,
+    },
+    Ended {
+        ok: bool,
+    },
+    Status(String),
+    Safety {
+        outcome: SafetyOutcome,
+        explanation: Option<String>,
+    },
+    CommandResult {
+        seq: u64,
+        command_id: String,
+        kind: CommandKind,
+        ok: bool,
+        error: Option<String>,
+        output: Option<String>,
+    },
+    TaskFinished {
+        seq: u64,
+    },
+    SessionClosed {
+        reason: Option<CloseReason>,
+        message: Option<String>,
+    },
     Log(String),
     Error(String),
 }
 
 type Observer = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
+#[derive(Debug)]
+pub struct ConfirmRequest {
+    pub command_id: String,
+    pub prompt: String,
+}
+
+pub enum ConfirmResponse {
+    Approved,
+    Denied { reason: String },
+}
+
+pub type ConfirmHandler =
+    Arc<dyn Fn(ConfirmRequest) -> Pin<Box<dyn Future<Output = ConfirmResponse> + Send>> + Send + Sync>;
+
 pub struct SessionHooks {
+    pub confirm: Option<ConfirmHandler>,
+    pub quiet_stdout: bool,
     pub overlay: Arc<OverlayState>,
     pub input: mpsc::Receiver<StdinLine>,
     pub observe: Observer,
@@ -227,6 +269,10 @@ impl TokenRedactor {
         }
     }
 
+    fn safe(&self, text: &str) -> String {
+        sanitize_terminal_text(&self.redact(text))
+    }
+
     fn redact_opt(&self, text: Option<&str>) -> Option<String> {
         text.map(|s| self.redact(s))
     }
@@ -241,6 +287,8 @@ impl fmt::Debug for TokenRedactor {
 #[derive(Default)]
 struct EventLoopConfig {
     observe: Option<Observer>,
+    confirm: Option<ConfirmHandler>,
+    quiet_stdout: bool,
     dry_run: bool,
     interactive_stdin: bool,
     send_telemetry_reports: bool,
@@ -252,32 +300,65 @@ struct EventLoopConfig {
 
 impl EventLoopConfig {
     fn emit(&self, event: SessionEvent) {
-        if let Some(observe) = &self.observe {
-            observe(event);
+        let Some(observe) = &self.observe else { return };
+        let safe = |text: &str| self.redactor.safe(text);
+        let diagnostic = |text: &str| truncate_utf8(&sanitize_diagnostic_text(&self.redactor.redact(text)), 1024);
+        let event = match event {
+            SessionEvent::Status(title) => SessionEvent::Status(diagnostic(&title)),
+            SessionEvent::Safety { outcome, explanation } => {
+                SessionEvent::Safety { outcome, explanation: explanation.as_deref().map(diagnostic) }
+            }
+            SessionEvent::CommandResult { seq, command_id, kind, ok, error, output } => SessionEvent::CommandResult {
+                seq,
+                command_id: safe(&command_id),
+                kind: match kind {
+                    CommandKind::Other(name) => CommandKind::Other(safe(&name)),
+                    kind => kind,
+                },
+                ok,
+                error: error.as_deref().map(safe),
+                output: output.as_deref().map(safe),
+            },
+            SessionEvent::SessionClosed { reason, message } => {
+                SessionEvent::SessionClosed { reason, message: message.as_deref().map(safe) }
+            }
+            SessionEvent::Log(line) => SessionEvent::Log(safe(&line)),
+            SessionEvent::Error(line) => SessionEvent::Error(safe(&line)),
+            SessionEvent::Target { .. }
+            | SessionEvent::Connected
+            | SessionEvent::Stopping
+            | SessionEvent::Action { .. }
+            | SessionEvent::Ended { .. }
+            | SessionEvent::TaskFinished { .. } => event,
+        };
+        observe(event);
+    }
+
+    fn print_line(&self, line: fmt::Arguments<'_>) {
+        if !self.quiet_stdout {
+            println!("{line}");
+        }
+    }
+
+    fn prompt(&self, text: fmt::Arguments<'_>) {
+        if !self.quiet_stdout {
+            print!("{text}");
+            let _ = std::io::stdout().flush();
         }
     }
 
     async fn next_event(&self, session: &mut impl SessionTransport) -> Option<ServerEvent> {
         let event = session.next_event().await?;
-        self.observe_server(&event);
-        Some(event)
-    }
-
-    fn observe_server(&self, event: &ServerEvent) {
-        if let Some(observe) = &self.observe {
-            let safe = |text: &str| truncate_utf8(&sanitize_diagnostic_text(&self.redactor.redact(text)), 1024);
-            match event {
-                ServerEvent::ComputerLabelUpdated { title, .. } => {
-                    observe(SessionEvent::Label { title: safe(title.as_deref().unwrap_or_default()) });
-                }
-                ServerEvent::ComputerSafetyFinished { outcome, explanation, .. } => {
-                    let detail = explanation.as_deref().map(safe).unwrap_or_default();
-                    observe(SessionEvent::Safety { outcome: *outcome, explanation: detail });
-                }
-                ServerEvent::SessionClosed { reason, .. } => observe(SessionEvent::SessionClosed { reason: *reason }),
-                _ => {}
+        match &event {
+            ServerEvent::ComputerLabelUpdated { title, .. } => {
+                self.emit(SessionEvent::Status(title.clone().unwrap_or_default()));
             }
+            ServerEvent::ComputerSafetyFinished { outcome, explanation, .. } => {
+                self.emit(SessionEvent::Safety { outcome: *outcome, explanation: explanation.clone() });
+            }
+            _ => {}
         }
+        Some(event)
     }
 
     fn action(&self, seq: u64, command: &CommandBody) {
@@ -293,11 +374,34 @@ impl EventLoopConfig {
         }
     }
 
-    fn command(&self, seq: u64, kind: &CommandKind, result: &CommandExecutionResult) {
-        self.emit(SessionEvent::Result { seq, ok: result.ok });
-        if *kind == CommandKind::TaskFinish {
-            self.emit(SessionEvent::TaskFinished { seq });
+    fn command_result(&self, seq: u64, kind: &CommandKind, result: &CommandExecutionResult) {
+        if self.observe.is_some() {
+            self.emit(SessionEvent::CommandResult {
+                seq,
+                kind: kind.clone(),
+                command_id: result.command_id.clone(),
+                ok: result.ok,
+                error: result.error.clone(),
+                output: result.output.clone(),
+            });
         }
+    }
+
+    fn cancelled(&self, seq: u64, update: &CommandUpdate) {
+        if let Some(cmd) = &update.command {
+            self.emit(SessionEvent::CommandResult {
+                seq,
+                command_id: update.id.clone(),
+                kind: cmd.kind.clone(),
+                ok: false,
+                error: Some("command cancelled".into()),
+                output: None,
+            });
+        }
+    }
+
+    fn command(&self, seq: u64, kind: &CommandKind, result: &CommandExecutionResult) {
+        self.command_result(seq, kind, result);
         let detail = match result.output.as_deref() {
             Some("overlay_updated") => " (overlay updated)",
             Some("annotations_cleared") => " (annotations cleared)",
@@ -307,7 +411,7 @@ impl EventLoopConfig {
             _ => "",
         };
         let line = format!("[cmd #{seq}] {} -> ok={}{detail}", command_kind_label(kind), result.ok);
-        println!("{line}");
+        self.print_line(format_args!("{line}"));
         self.emit(SessionEvent::Log(line));
     }
 }
@@ -2276,24 +2380,27 @@ async fn send_command_results_fitted<S: SessionTransport>(
     session: &S,
     batch_seq: Option<u64>,
     results: Vec<CommandExecutionResult>,
-) {
+) -> bool {
     if results.is_empty() {
-        return;
+        return false;
     }
+    let count = results.len();
     let chunks = partition_command_results(batch_seq, results);
     if chunks.is_empty() {
         warn!(batch_seq = ?batch_seq, "Command results could not fit within 64 KiB wire limit; sending nack");
         if let Err(err) = session.send_nack(batch_seq, "command results exceed wire limit".into()).await {
             warn!("Failed to send computer.input.nack for oversized results: {err}");
         }
-        return;
+        return false;
     }
+    let complete = chunks.iter().map(Vec::len).sum::<usize>() == count;
     for chunk in chunks {
         if let Err(err) = session.send_command_results(batch_seq, chunk).await {
             warn!("Failed to send command results: {err}");
-            break;
+            return false;
         }
     }
+    complete
 }
 
 fn partition_telemetry_records(records: Vec<TelemetryRecord>) -> Vec<TelemetryReport> {
@@ -2411,6 +2518,7 @@ struct StreamedCommandState {
 
 #[derive(Default)]
 struct CommandStreamTracker {
+    command_seq: u64,
     next_stream_seq: u64,
     active: HashMap<String, StreamedCommandState>,
     active_order: VecDeque<String>,
@@ -2419,6 +2527,11 @@ struct CommandStreamTracker {
 }
 
 impl CommandStreamTracker {
+    fn next_command_seq(&mut self) -> u64 {
+        self.command_seq = self.command_seq.saturating_add(1);
+        self.command_seq
+    }
+
     fn is_cancelled(&self, id: &str) -> bool {
         !id.is_empty() && self.cancelled.contains(id)
     }
@@ -2605,7 +2718,7 @@ impl ReadyBatch {
         })
     }
 
-    fn apply_cancellation(&mut self, cancelled_id: &str) {
+    fn apply_cancellation(&mut self, cancelled_id: &str, report: &mut impl FnMut(&CommandUpdate)) {
         if cancelled_id.is_empty() {
             return;
         }
@@ -2617,6 +2730,7 @@ impl ReadyBatch {
                 item.cancelled_confirm = true;
                 true
             } else {
+                report(&item.update);
                 false
             }
         });
@@ -2632,6 +2746,7 @@ enum IngestedBatch {
 
 async fn ingest_command_batch<S: SessionTransport>(
     session: &S,
+    config: &EventLoopConfig,
     batch_seq_tracker: &mut BatchSeqTracker,
     stream_tracker: &mut CommandStreamTracker,
     pending_events: &mut PendingEvents,
@@ -2666,7 +2781,8 @@ async fn ingest_command_batch<S: SessionTransport>(
             }
             ready_updates.push(u);
         } else if let Some(cancelled_id) = stream_tracker.apply_non_ready(&u) {
-            pending_events.apply_cancellation(&cancelled_id);
+            pending_events
+                .apply_cancellation(&cancelled_id, &mut |u| config.cancelled(stream_tracker.next_command_seq(), u));
         }
     }
 
@@ -2682,6 +2798,7 @@ async fn ingest_command_batch<S: SessionTransport>(
                 info!("Preserving cancelled Confirm update as a failed confirmation gate");
                 prepared.push(ReadyUpdate { update: u, cancelled_confirm: true });
             } else {
+                config.cancelled(stream_tracker.next_command_seq(), &u);
                 info!("Dropping Ready command cancelled in stream");
             }
         } else {
@@ -2747,10 +2864,10 @@ impl PendingEvents {
         Some(ev)
     }
 
-    fn apply_cancellation(&mut self, cancelled_id: &str) {
+    fn apply_cancellation(&mut self, cancelled_id: &str, report: &mut impl FnMut(&CommandUpdate)) {
         for (ev, _) in &mut self.queue {
             if let QueuedEvent::ReadyBatch(batch) = ev {
-                batch.apply_cancellation(cancelled_id);
+                batch.apply_cancellation(cancelled_id, report);
             }
         }
     }
@@ -2794,7 +2911,7 @@ impl PendingEvents {
 
 enum ConfirmDecision {
     Approved,
-    Denied { reason: &'static str },
+    Denied { reason: String },
     Cancelled { safety_blocked: bool },
     Exit,
 }
@@ -2834,18 +2951,28 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
         match event {
             None => self.exit = Some(SessionExit::Closed),
             Some(ev @ (ServerEvent::SessionClosed { .. } | ServerEvent::Error { .. })) => {
-                self.exit = Some(
-                    emit_disconnect_diagnostic(&self.config.redactor, ev)
-                        .map_or(SessionExit::Closed, SessionExit::Fatal),
-                );
+                self.exit =
+                    Some(emit_disconnect_diagnostic(self.config, ev).map_or(SessionExit::Closed, SessionExit::Fatal));
             }
             Some(ServerEvent::ComputerSafetyFinished { outcome, explanation, .. }) => {
-                println!("[safety] {:?}: {:?}", outcome, self.config.redactor.redact_opt(explanation.as_deref()));
+                self.config.print_line(format_args!(
+                    "[safety] {:?}: {:?}",
+                    outcome,
+                    self.config.redactor.redact_opt(explanation.as_deref())
+                ));
                 self.safety_blocked |= outcome != SafetyOutcome::Allowed;
             }
             Some(ServerEvent::ComputerCommands { batch_seq, updates }) => {
-                match ingest_command_batch(self.session, self.batch_seq, self.stream, self.pending, batch_seq, updates)
-                    .await
+                match ingest_command_batch(
+                    self.session,
+                    self.config,
+                    self.batch_seq,
+                    self.stream,
+                    self.pending,
+                    batch_seq,
+                    updates,
+                )
+                .await
                 {
                     IngestedBatch::Rejected | IngestedBatch::StreamingOnly => {}
                     IngestedBatch::CapacityExceeded => {
@@ -2871,7 +2998,8 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
     }
 
     fn can_read_stdin(&self) -> bool {
-        *self.stdin_open && (self.config.observe.is_none() || self.deferred.len() < MAX_PENDING_STDIN)
+        *self.stdin_open
+            && (self.discard_stdin || self.config.observe.is_none() || self.deferred.len() < MAX_PENDING_STDIN)
     }
 
     async fn line(&mut self, line: Option<StdinLine>) {
@@ -2961,6 +3089,28 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
         cmd: &CommandBody,
         approved: Option<&[String]>,
     ) -> (Option<CommandExecutionResult>, bool) {
+        if cmd.kind == CommandKind::TaskFinish {
+            let released = self.release(executor).await;
+            let interrupted = self.exit.is_some()
+                || self.safety_blocked
+                || self.stream.is_cancelled(id)
+                || approved.is_some_and(|ids| self.revoked(ids));
+            let error = if !released {
+                Some("failed to release held inputs".into())
+            } else if interrupted {
+                Some("command cancelled".into())
+            } else {
+                None
+            };
+            let result = CommandExecutionResult {
+                command_id: id.to_owned(),
+                ok: error.is_none(),
+                error,
+                output: None,
+                timing: None,
+            };
+            return (Some(result), interrupted);
+        }
         let (cancel, signal) = watch::channel(false);
         let work = executor.execute_cancellable(id, cmd, Some(&signal));
         tokio::pin!(work);
@@ -3155,9 +3305,18 @@ async fn send_batch_reports(
     results: Vec<CommandExecutionResult>,
     timing_records: Vec<TelemetryRecord>,
     exiting: bool,
+    task_finish_seq: Option<u64>,
+    config: &EventLoopConfig,
 ) {
     let send = async {
-        send_command_results_fitted(session, batch_seq, results).await;
+        let sent = send_command_results_fitted(session, batch_seq, results).await;
+        if let Some(seq) = task_finish_seq {
+            config.emit(if sent {
+                SessionEvent::TaskFinished { seq }
+            } else {
+                SessionEvent::Error("Could not send all task results".into())
+            });
+        }
         if !timing_records.is_empty() {
             send_telemetry_report(session, timing_records).await;
         }
@@ -3175,7 +3334,6 @@ async fn acknowledge_terminal_batch<S, E>(
     session: &S,
     executor: &E,
     stream_tracker: &mut CommandStreamTracker,
-    next_command_seq: &mut u64,
     config: &EventLoopConfig,
     batch: ReadyBatch,
 ) where
@@ -3194,8 +3352,7 @@ async fn acknowledge_terminal_batch<S, E>(
     else {
         return;
     };
-    *next_command_seq = next_command_seq.saturating_add(1);
-    let command_seq = *next_command_seq;
+    let command_seq = stream_tracker.next_command_seq();
     config.action(command_seq, cmd);
     let start_at = Instant::now();
     let mut res = executor.execute_cancellable(&item.update.id, cmd, None).await;
@@ -3217,7 +3374,7 @@ async fn acknowledge_terminal_batch<S, E>(
     {
         records.push(record);
     }
-    send_batch_reports(session, batch.batch_seq, vec![res], records, true).await;
+    send_batch_reports(session, batch.batch_seq, vec![res], records, true, None, config).await;
 }
 
 fn remaining_batch_cancels_confirm(remaining: &[ReadyUpdate], tracker: &CommandStreamTracker) -> bool {
@@ -3327,6 +3484,15 @@ where
     F: Future<Output = ()>,
 {
     let config = busy.config;
+    let response = async {
+        let Some(confirm) = &config.confirm else { return std::future::pending().await };
+        confirm(ConfirmRequest {
+            command_id: config.redactor.safe(command_id),
+            prompt: config.redactor.safe(confirm_prompt_text(cmd)),
+        })
+        .await
+    };
+    tokio::pin!(response);
     let mut challenge = None;
     let mut approved = false;
     busy.drain().await;
@@ -3351,60 +3517,84 @@ where
             config.emit(SessionEvent::Log("Confirmation simulated (dry run)".into()));
             return ConfirmDecision::Approved;
         }
-        if !config.interactive_stdin {
-            config.emit(SessionEvent::Log("Confirmation denied (no interactive terminal)".into()));
-            return ConfirmDecision::Denied { reason: "confirmation denied: non-interactive stdin" };
-        }
-        if !*busy.stdin_open {
-            return ConfirmDecision::Denied { reason: "confirmation denied: stdin closed" };
-        }
-        let (code, prompted_at) = challenge.get_or_insert_with(|| {
-            let code = new_confirm_challenge();
-            let prompt = sanitize_terminal_text(&config.redactor.redact(confirm_prompt_text(cmd)));
-            print!("[confirm #{code}] \"{prompt}\" -> reply [y {code} / n]: ");
-            let _ = std::io::stdout().flush();
-            let prompted_at = Instant::now();
-            #[cfg(test)]
-            if let Some(observer) = &config.confirm_observer {
-                let _ = observer.send(code.clone());
+        if config.confirm.is_none() {
+            if !config.interactive_stdin {
+                config.emit(SessionEvent::Log("Confirmation denied (no interactive terminal)".into()));
+                return ConfirmDecision::Denied { reason: "confirmation denied: non-interactive stdin".into() };
             }
-            (code, prompted_at)
-        });
-        tokio::select! {
+            if !*busy.stdin_open {
+                return ConfirmDecision::Denied { reason: "confirmation denied: stdin closed".into() };
+            }
+            challenge.get_or_insert_with(|| {
+                let code = new_confirm_challenge();
+                let prompt = config.redactor.safe(confirm_prompt_text(cmd));
+                config.prompt(format_args!("[confirm #{code}] \"{prompt}\" -> reply [y {code} / n]: "));
+                let prompted_at = Instant::now();
+                #[cfg(test)]
+                if let Some(observer) = &config.confirm_observer {
+                    let _ = observer.send(code.clone());
+                }
+                (code, prompted_at)
+            });
+        }
+        let answer = tokio::select! {
             biased;
-            _ = &mut busy.shutdown => busy.exit = Some(SessionExit::Local),
-            _ = wait_for_closed(busy.closed) => busy.exit = Some(SessionExit::Closed),
-            maybe_line = busy.stdin.recv() => match maybe_line {
-                Some(line) if !matches!(line.text.trim(), "/quit" | "/exit" | "/audio-clear") => {
+            _ = &mut busy.shutdown => {
+                busy.exit = Some(SessionExit::Local);
+                continue;
+            }
+            _ = wait_for_closed(busy.closed) => {
+                busy.exit = Some(SessionExit::Closed);
+                continue;
+            }
+            maybe_line = busy.stdin.recv(), if *busy.stdin_open => {
+                if let (Some((code, prompted_at)), Some(line)) = (&challenge, &maybe_line)
+                    && !matches!(line.text.trim(), "/quit" | "/exit" | "/audio-clear")
+                {
                     if line.received_at < *prompted_at {
                         continue;
                     }
                     match parse_confirm_answer(&line.text, code) {
-                        Some(true) => {
-                            approved = true;
-                            busy.drain().await;
-                        }
-                        Some(false) => return ConfirmDecision::Denied { reason: "confirmation denied by user" },
+                        Some(true) => ConfirmResponse::Approved,
+                        Some(false) => ConfirmResponse::Denied { reason: "confirmation denied by user".into() },
                         None => {
-                            print!("Reply 'y {code}' (approve), 'n' (deny), or '/quit' to exit: ");
-                            let _ = std::io::stdout().flush();
+                            config.prompt(format_args!("Reply 'y {code}' (approve), 'n' (deny), or '/quit' to exit: "));
+                            continue;
                         }
                     }
+                } else {
+                    busy.line(maybe_line).await;
+                    continue;
                 }
-                other => busy.line(other).await,
-            },
-            event = config.next_event(busy.session) => busy.receive(event).await,
+            }
+            event = config.next_event(busy.session) => {
+                busy.receive(event).await;
+                continue;
+            }
+            answer = &mut response, if config.confirm.is_some() => answer,
             media = next_media_item(video, busy.audio), if video.open || busy.audio.has_activity() => {
                 handle_media_item(busy.session, video, busy.audio, media);
+                continue;
+            }
+        };
+        match answer {
+            ConfirmResponse::Approved => {
+                approved = true;
+                busy.drain().await;
+            }
+            ConfirmResponse::Denied { reason } => {
+                return ConfirmDecision::Denied { reason: config.redactor.safe(&reason) };
             }
         }
     }
 }
 
-fn emit_disconnect_diagnostic(redactor: &TokenRedactor, event: ServerEvent) -> Option<anyhow::Error> {
+fn emit_disconnect_diagnostic(config: &EventLoopConfig, event: ServerEvent) -> Option<anyhow::Error> {
+    let redactor = &config.redactor;
     match event {
         ServerEvent::Error { code, message } => {
             let err = format_server_error(code.as_deref(), message.as_deref(), redactor);
+            config.emit(SessionEvent::Error(err.to_string()));
             eprintln!(
                 "[error {:?}] {:?}",
                 redactor.redact_opt(code.as_deref()).map(|s| sanitize_terminal_text(&s)),
@@ -3413,11 +3603,8 @@ fn emit_disconnect_diagnostic(redactor: &TokenRedactor, event: ServerEvent) -> O
             Some(err)
         }
         ServerEvent::SessionClosed { reason, message } => {
-            println!(
-                "[closed {:?}] {:?}",
-                reason,
-                redactor.redact_opt(message.as_deref()).map(|s| sanitize_terminal_text(&s))
-            );
+            config.print_line(format_args!("[closed {reason:?}] {:?}", message.as_deref().map(|s| redactor.safe(s))));
+            config.emit(SessionEvent::SessionClosed { reason, message });
             None
         }
         _ => None,
@@ -3432,15 +3619,14 @@ fn drain_teardown_diagnostics<S: SessionTransport>(
     let mut fatal_err: Option<anyhow::Error> = None;
     while let Some(item) = pending_events.pop_front() {
         if let QueuedEvent::Other(ev) = item
-            && let Some(err) = emit_disconnect_diagnostic(&config.redactor, ev)
+            && let Some(err) = emit_disconnect_diagnostic(config, ev)
             && fatal_err.is_none()
         {
             fatal_err = Some(err);
         }
     }
     while let Some(ev) = session.try_next_disconnect_diagnostic() {
-        config.observe_server(&ev);
-        if let Some(err) = emit_disconnect_diagnostic(&config.redactor, ev)
+        if let Some(err) = emit_disconnect_diagnostic(config, ev)
             && fatal_err.is_none()
         {
             fatal_err = Some(err);
@@ -3659,7 +3845,6 @@ where
     let mut stdin_open = true;
     let mut batch_seq_tracker = BatchSeqTracker::default();
     let mut stream_tracker = CommandStreamTracker::default();
-    let mut next_command_seq: u64 = 0;
     let mut video = SessionVideo::new(frame_rx);
     let mut busy = BusySession {
         session,
@@ -3743,7 +3928,7 @@ where
     {
         let submit = async {
             if config.observe.is_none() {
-                println!("> {}", config.redactor.redact(&prompt));
+                config.print_line(format_args!("> {}", config.redactor.redact(&prompt)));
             }
             busy.session.send_text(prompt).await?;
             config.emit(SessionEvent::Log("Prompt sent".into()));
@@ -3767,7 +3952,7 @@ where
             break;
         }
         if *busy.closed.borrow() {
-            println!("Session transport closed.");
+            config.print_line(format_args!("Session transport closed."));
             break;
         }
         if let Some(line) = busy.deferred.pop_front() {
@@ -3792,7 +3977,7 @@ where
                     break;
                 }
                 _ = wait_for_closed(busy.closed) => {
-                    println!("Session transport closed.");
+                    config.print_line(format_args!("Session transport closed."));
                     break;
                 }
                 maybe_line = busy.stdin.recv(), if *busy.stdin_open => {
@@ -3806,13 +3991,14 @@ where
                 }
                 ev = config.next_event(busy.session) => {
                     let Some(event) = ev else {
-                        println!("Session stream closed.");
+                        config.print_line(format_args!("Session stream closed."));
                         break;
                     };
                     match event {
                         ServerEvent::ComputerCommands { batch_seq, updates } => {
                             match ingest_command_batch(
                                 busy.session,
+                                &config,
                                 busy.batch_seq,
                                 busy.stream,
                                 busy.pending,
@@ -3851,12 +4037,14 @@ where
                 let mut approved_confirm_ids = Vec::new();
                 let mut batch_failed = false;
                 let mut terminal_executed = false;
+                let mut task_finish_seq = None;
 
                 for (idx, item) in batch.updates.iter().enumerate() {
                     let u = &item.update;
                     let Some(cmd) = u.command.as_ref() else { continue };
-                    busy.discard_stdin =
-                        cmd.kind == CommandKind::Confirm && config.interactive_stdin && !config.dry_run;
+                    busy.discard_stdin = cmd.kind == CommandKind::Confirm
+                        && (config.interactive_stdin || config.confirm.is_some())
+                        && !config.dry_run;
                     busy.drain().await;
                     if busy.exit.is_some() {
                         break;
@@ -3880,27 +4068,35 @@ where
                     {
                         capture
                     } else {
+                        config.cancelled(busy.stream.next_command_seq(), u);
                         continue;
                     };
 
-                    if !cancelled_confirm && !bypasses_batch_suppression(&cmd.kind) {
-                        if batch_failed {
-                            results.push(CommandExecutionResult {
-                                command_id: u.id.clone(),
-                                ok: false,
-                                error: Some("skipped after earlier command failure".into()),
-                                output: None,
-                                timing: None,
-                            });
-                            continue;
+                    let command_seq = busy.stream.next_command_seq();
+                    if !cancelled_confirm
+                        && !bypasses_batch_suppression(&cmd.kind)
+                        && (batch_failed || confirm_aborted || task_finish_seq.is_some())
+                    {
+                        let reason = if task_finish_seq.is_some() {
+                            "skipped after task finish"
+                        } else if batch_failed {
+                            "skipped after earlier command failure"
+                        } else {
+                            "skipped after failed confirmation"
+                        };
+                        let skipped = CommandExecutionResult {
+                            command_id: u.id.clone(),
+                            ok: false,
+                            error: Some(reason.into()),
+                            output: None,
+                            timing: None,
+                        };
+                        config.command_result(command_seq, &cmd.kind, &skipped);
+                        if batch_failed || task_finish_seq.is_some() {
+                            results.push(skipped);
                         }
-                        if confirm_aborted {
-                            continue;
-                        }
+                        continue;
                     }
-
-                    next_command_seq = next_command_seq.saturating_add(1);
-                    let command_seq = next_command_seq;
                     config.action(command_seq, cmd);
                     let start_at = Instant::now();
                     let mut res = if matches!(cmd.kind, CommandKind::Stop | CommandKind::Hangup) {
@@ -3915,7 +4111,9 @@ where
                             ConfirmDecision::Cancelled { safety_blocked: busy.safety_blocked }
                         } else if !config.dry_run && !busy.release(executor).await {
                             batch_failed = true;
-                            ConfirmDecision::Denied { reason: "confirmation denied: failed to release held inputs" }
+                            ConfirmDecision::Denied {
+                                reason: "confirmation denied: failed to release held inputs".into(),
+                            }
                         } else {
                             wait_for_confirmation(
                                 &mut busy,
@@ -3951,10 +4149,10 @@ where
                                 } else {
                                     "confirmation cancelled"
                                 };
-                                (Some(reason), "confirmation_cancelled")
+                                (Some(reason.into()), "confirmation_cancelled")
                             }
                             ConfirmDecision::Exit => {
-                                config.emit(SessionEvent::Result { seq: command_seq, ok: false });
+                                config.cancelled(command_seq, u);
                                 break;
                             }
                         };
@@ -3964,14 +4162,14 @@ where
                             busy.pending.suppress_queued_commands();
                             batch_failed |= std::mem::take(&mut busy.safety_blocked);
                             if busy.exit.is_some() {
-                                config.emit(SessionEvent::Result { seq: command_seq, ok: false });
+                                config.cancelled(command_seq, u);
                                 break;
                             }
                         }
                         CommandExecutionResult {
                             command_id: u.id.clone(),
                             ok: error.is_none(),
-                            error: error.map(String::from),
+                            error,
                             output: Some(output.into()),
                             timing: None,
                         }
@@ -3979,7 +4177,7 @@ where
                         let approved = has_approved_confirm.then_some(approved_confirm_ids.as_slice());
                         let (result, interrupted) = busy.execute(executor, &u.id, cmd, approved).await;
                         let Some(result) = result else {
-                            config.emit(SessionEvent::Result { seq: command_seq, ok: false });
+                            config.cancelled(command_seq, u);
                             break;
                         };
                         batch_failed |= interrupted || !result.ok;
@@ -4010,6 +4208,9 @@ where
                     }
                     res.timing = Some(timing);
                     config.command(command_seq, &cmd.kind, &res);
+                    if cmd.kind == CommandKind::TaskFinish && res.ok {
+                        task_finish_seq = Some(command_seq);
+                    }
                     results.push(res);
                     if busy.exit.is_some() || terminal_executed {
                         break;
@@ -4032,7 +4233,16 @@ where
                         timing_records.clear();
                     }
                 }
-                send_batch_reports(busy.session, batch_seq, results, timing_records, should_exit).await;
+                send_batch_reports(
+                    busy.session,
+                    batch_seq,
+                    results,
+                    timing_records,
+                    should_exit,
+                    task_finish_seq,
+                    &config,
+                )
+                .await;
                 if terminal_executed {
                     break;
                 }
@@ -4040,12 +4250,16 @@ where
             QueuedEvent::Other(ServerEvent::ComputerLabelUpdated { title, .. }) => {
                 if let Some(t) = title {
                     let safe = sanitize_terminal_text(&config.redactor.redact(&t));
-                    println!("[status] {safe}");
+                    config.print_line(format_args!("[status] {safe}"));
                     overlay.set_status_label(Some(safe));
                 }
             }
             QueuedEvent::Other(ServerEvent::ComputerSafetyFinished { outcome, explanation, .. }) => {
-                println!("[safety] {:?}: {:?}", outcome, config.redactor.redact_opt(explanation.as_deref()));
+                config.print_line(format_args!(
+                    "[safety] {:?}: {:?}",
+                    outcome,
+                    config.redactor.redact_opt(explanation.as_deref())
+                ));
                 if outcome != SafetyOutcome::Allowed {
                     busy.release(executor).await;
                     busy.safety_blocked = false;
@@ -4070,8 +4284,7 @@ where
     let cancelled = matches!(busy.exit, Some(SessionExit::Local));
     let exit_result = match busy.exit {
         Some(SessionExit::Terminal(batch)) => {
-            acknowledge_terminal_batch(session, executor, &mut stream_tracker, &mut next_command_seq, &config, batch)
-                .await;
+            acknowledge_terminal_batch(session, executor, &mut stream_tracker, &config, batch).await;
             Ok(())
         }
         Some(SessionExit::Fatal(err)) => Err(err),
@@ -4160,14 +4373,31 @@ pub async fn run_with_hooks(
     let creds = tokio::select! {
         biased;
         _ = &mut shutdown => return Ok(()),
-        result = credentials => result?,
+        result = credentials => result.map_err(|err| {
+            if hooks.is_some() {
+                anyhow!("Could not load session credentials. Check `opendyv auth status`.")
+            } else {
+                anyhow!("{}", sanitize_diagnostic_text(&err.to_string()))
+            }
+        })?,
     };
+    run_authenticated(opts, &creds, hooks, shutdown)
+        .await
+        .map_err(|err| anyhow!("{}", sanitize_terminal_text(&creds.redact(&format!("{err:#}")))))
+}
+
+async fn run_authenticated(
+    opts: RunOptions,
+    creds: &Credentials,
+    hooks: Option<SessionHooks>,
+    mut shutdown: Pin<&mut impl Future<Output = ()>>,
+) -> Result<()> {
     info!(auth_source = ?creds.source, has_account_id = creds.account_id.is_some(), "Authenticated ({creds})");
 
     let target = tokio::select! {
         biased;
         _ = &mut shutdown => return Ok(()),
-        result = resolve_session_target(&creds, opts.signaling_url, opts.backend_url.as_deref(), opts.no_discovery, opts.model) => result?,
+        result = resolve_session_target(creds, opts.signaling_url, opts.backend_url.as_deref(), opts.no_discovery, opts.model) => result?,
     };
 
     let detected_backend = (!opts.dry_run).then(|| detect_input_backend(detect_display_server()));
@@ -4217,9 +4447,9 @@ pub async fn run_with_hooks(
         frame_tx,
         move |cancel| SessionCapture::open(primary, opts.max_width, fps, cancel),
         async |shutdown| {
-            SkydiveSession::connect_cancellable(&creds, cfg, shutdown)
+            SkydiveSession::connect_cancellable(creds, cfg, shutdown)
                 .await
-                .map_err(|err| format_connect_error(&err, &creds))
+                .map_err(|err| format_connect_error(&err, creds))
         },
         shutdown.as_mut(),
     )
@@ -4233,9 +4463,16 @@ pub async fn run_with_hooks(
             return other.map(|_| ());
         }
     };
-    let startup_timing = session.startup_timing.clone();
-    println!("Connected to Skydive session {}", creds.redact(&session.session_id));
-    let redactor = TokenRedactor(Some(creds));
+    let mut loop_config = EventLoopConfig {
+        dry_run: opts.dry_run,
+        send_telemetry_reports: opts.send_telemetry_reports,
+        startup_timing: Some(session.startup_timing.clone()),
+        redactor: TokenRedactor(Some(creds.clone())),
+        quiet_stdout: hooks.as_ref().is_some_and(|hooks| hooks.quiet_stdout),
+        ..Default::default()
+    };
+    loop_config
+        .print_line(format_args!("Connected to Skydive session {}", loop_config.redactor.safe(&session.session_id)));
 
     let negotiated_audio = session.negotiated_audio();
     if opts.no_audio {
@@ -4282,8 +4519,10 @@ pub async fn run_with_hooks(
 
     audio.summary = opts.outbound_audio_summary.then(OutboundAudioSummary::new);
 
-    let (mut stdin_rx, stdin_handle, interactive_stdin, observe) = if let Some(hooks) = hooks {
-        (hooks.input, None, false, Some(hooks.observe))
+    let (mut stdin_rx, stdin_handle) = if let Some(hooks) = hooks {
+        loop_config.observe = Some(hooks.observe);
+        loop_config.confirm = hooks.confirm;
+        (hooks.input, None)
     } else {
         let (stdin_tx, stdin_rx) = mpsc::channel(MAX_PENDING_STDIN);
         let stdin_handle = match StdinHandle::spawn_stdio(stdin_tx) {
@@ -4293,21 +4532,12 @@ pub async fn run_with_hooks(
                 None
             }
         };
-        println!("Type a prompt and press Enter (or Ctrl-C to stop):");
-        (stdin_rx, stdin_handle, std::io::stdin().is_terminal(), None)
+        loop_config.print_line(format_args!("Type a prompt and press Enter (or Ctrl-C to stop):"));
+        loop_config.interactive_stdin = std::io::stdin().is_terminal();
+        (stdin_rx, stdin_handle)
     };
 
-    let loop_config = EventLoopConfig {
-        observe: observe.clone(),
-        dry_run: opts.dry_run,
-        interactive_stdin,
-        send_telemetry_reports: opts.send_telemetry_reports,
-        startup_timing: Some(startup_timing),
-        redactor,
-        #[cfg(test)]
-        confirm_observer: None,
-    };
-
+    let observe = loop_config.observe.clone();
     let result = run_managed_session_with_audio(
         &mut session,
         &executor,
@@ -4327,7 +4557,7 @@ pub async fn run_with_hooks(
         let line = report.line(opts.no_audio, session.inbound_audio_snapshot());
         let _ = writeln!(std::io::stderr(), "{line}");
         if let Some(observe) = observe {
-            observe(SessionEvent::Log(line));
+            observe(SessionEvent::Log(sanitize_terminal_text(&creds.redact(&line))));
         }
     }
     result
@@ -5583,10 +5813,31 @@ pub(crate) mod tests {
             .unwrap();
         close_after_results(ev_tx, session.results_watcher(), 1);
 
-        run_event_loop(&mut session, &runner, &overlay, &mut frame_rx, &mut stdin_rx, std::future::pending())
-            .await
-            .unwrap();
-
+        let (config, mut events) = observed_config();
+        run_event_loop_with_config(
+            &mut session,
+            &runner,
+            &overlay,
+            None,
+            None,
+            &mut frame_rx,
+            &mut stdin_rx,
+            config,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        let cancelled: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                SessionEvent::CommandResult { command_id, ok: false, error: Some(reason), .. }
+                    if reason == "command cancelled" =>
+                {
+                    Some(command_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cancelled, ["c2", "c3"]);
         assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["c1"]);
         let sent = session.sent_results.lock().unwrap();
         assert_eq!(sent.len(), 1);
@@ -6396,8 +6647,7 @@ pub(crate) mod tests {
                 data_channel_open_to_session_created_ms: 17,
             }),
             redactor: TokenRedactor::new(Some(secret_token.into())),
-            confirm_observer: None,
-            observe: None,
+            ..Default::default()
         };
 
         run_managed_session(
@@ -7570,6 +7820,526 @@ pub(crate) mod tests {
 
     fn commands(seq: u64, updates: Vec<CommandUpdate>) -> ServerEvent {
         ServerEvent::ComputerCommands { batch_seq: Some(seq), updates }
+    }
+
+    const HOOK_TEXT: &str = "synthetic-test-token\nacct-synthetic\x1b[31m";
+    const SAFE_TEXT: &str = "<redacted>\\n<redacted>\\u{1b}[31m";
+
+    fn observed_config() -> (EventLoopConfig, mpsc::UnboundedReceiver<SessionEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let config = EventLoopConfig {
+            observe: Some(Arc::new(move |event| tx.send(event).unwrap())),
+            redactor: TokenRedactor(Some(test_creds())),
+            quiet_stdout: true,
+            ..Default::default()
+        };
+        (config, rx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hook_quiet_stdout_and_structured_events_with_mock_peer() {
+        use clap::Parser;
+
+        const CHILD: &str = "OPENDYV_TEST_QUIET_HOOKS";
+        const WAIT: Duration = Duration::from_secs(10);
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runner::tests::hook_quiet_stdout_and_structured_events_with_mock_peer",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains("<begin><end>"), "{stdout}");
+            return;
+        }
+
+        let peer = MockPeer::new();
+        let server =
+            MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+        let crate::Commands::Run(args) = crate::Cli::try_parse_from([
+            "opendyv",
+            "run",
+            "inspect",
+            "--dry-run",
+            "--no-video",
+            "--no-audio",
+            "--no-ice-servers",
+            "--signaling-url",
+            &server.signaling_url(),
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!()
+        };
+        let opts = RunOptions::from(args);
+        let auth_opts = opts.clone();
+        let hooks = |observe| SessionHooks {
+            observe,
+            input: mpsc::channel(1).1,
+            overlay: Arc::default(),
+            quiet_stdout: true,
+            confirm: Some(Arc::new(|_| panic!("dry run prompted"))),
+        };
+        peer.push_reply(vec![
+            PeerAction::Event(ServerEvent::ComputerLabelUpdated { label_id: None, title: Some(HOOK_TEXT.into()) }),
+            PeerAction::Event(ServerEvent::ComputerSafetyFinished {
+                check_id: None,
+                outcome: SafetyOutcome::Allowed,
+                explanation: Some(HOOK_TEXT.into()),
+            }),
+            PeerAction::commands(
+                1,
+                vec![
+                    ready_update("ask", CommandBody::empty(CommandKind::Confirm)),
+                    ready_update(HOOK_TEXT, CommandBody::empty(CommandKind::TaskFinish)),
+                ],
+            ),
+        ]);
+        let (config, mut events) = observed_config();
+        let drive = async {
+            let ClientEvent::ComputerCommandResults { results, .. } = peer.wait_for_received(2, WAIT).await.unwrap()
+            else {
+                panic!("missing results")
+            };
+            assert_eq!(results.len(), 2);
+            assert!(results.iter().all(|r| r.ok));
+            assert_eq!(results[1].command_id, HOOK_TEXT);
+            peer.act(vec![PeerAction::session_closed(CloseReason::ServerClosed, HOOK_TEXT)]).await.unwrap();
+        };
+        std::io::stdout().write_all(b"<begin>").unwrap();
+        let run = run_with_hooks(
+            opts.clone(),
+            async { Ok(test_creds()) },
+            Some(hooks(config.observe.unwrap())),
+            std::future::pending(),
+        );
+        let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();
+        result.unwrap();
+        let mut seen = vec![];
+        while let Ok(event) = events.try_recv() {
+            match event {
+                SessionEvent::Status(title) if title == "<redacted> <redacted>" => seen.push("status"),
+                SessionEvent::Safety { outcome: SafetyOutcome::Allowed, explanation: Some(s) }
+                    if s == "<redacted> <redacted>" =>
+                {
+                    seen.push("safety")
+                }
+                SessionEvent::CommandResult { kind: CommandKind::TaskFinish, seq: 2, command_id, ok: true, .. }
+                    if command_id == SAFE_TEXT =>
+                {
+                    seen.push("result")
+                }
+                SessionEvent::TaskFinished { seq: 2 } => seen.push("finished"),
+                SessionEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: Some(s) }
+                    if s == SAFE_TEXT =>
+                {
+                    seen.push("closed")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(seen, ["status", "safety", "result", "finished", "closed"]);
+        peer.push_reply(vec![PeerAction::error(HOOK_TEXT, HOOK_TEXT)]);
+        let (config, mut events) = observed_config();
+        let err = tokio::time::timeout(
+            WAIT,
+            run_with_hooks(
+                opts,
+                async { Ok(test_creds()) },
+                Some(hooks(config.observe.unwrap())),
+                std::future::pending(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(format!("{err:#}"), format!("Skydive server error ({SAFE_TEXT}): {SAFE_TEXT}"));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, SessionEvent::Error(s) if s == err.to_string()))
+        );
+        let err = run_with_hooks(
+            auth_opts,
+            async { Err(AuthError::AppServer(HOOK_TEXT.into())) },
+            Some(hooks(Arc::new(|_| panic!("authentication failed")))),
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(format!("{err:#}"), "Could not load session credentials. Check `opendyv auth status`.");
+        std::io::stdout().write_all(b"<end>").unwrap();
+        peer.shutdown().await;
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn hook_redacts_command_fields_and_teardown_diagnostics() {
+        let (config, mut events) = observed_config();
+        config.command_result(
+            7,
+            &CommandKind::Other(HOOK_TEXT.into()),
+            &CommandExecutionResult {
+                command_id: HOOK_TEXT.into(),
+                ok: false,
+                output: Some(HOOK_TEXT.into()),
+                error: Some(HOOK_TEXT.into()),
+                timing: None,
+            },
+        );
+        assert!(matches!(events.try_recv().unwrap(), SessionEvent::CommandResult {
+            seq: 7, command_id, kind: CommandKind::Other(name), ok: false, error: Some(error), output: Some(output)
+        } if [&command_id, &name, &error, &output].into_iter().all(|s| s == SAFE_TEXT)));
+        config.emit(SessionEvent::Log(HOOK_TEXT.into()));
+        assert!(matches!(events.try_recv().unwrap(), SessionEvent::Log(line) if line == SAFE_TEXT));
+
+        let (_tx, rx) = mpsc::channel(1);
+        let (mut session, _closed) = FakeSession::new(rx);
+        let mut pending = PendingEvents::new();
+        pending.push_event(ServerEvent::SessionClosed { reason: None, message: Some(HOOK_TEXT.into()) });
+        session.disconnect_diagnostics.lock().unwrap().extend([
+            ServerEvent::Error { code: Some(HOOK_TEXT.into()), message: Some(HOOK_TEXT.into()) },
+            ServerEvent::SessionClosed { reason: Some(CloseReason::Expired), message: Some(HOOK_TEXT.into()) },
+        ]);
+        let err = drain_teardown_diagnostics(&mut session, &config, &mut pending).unwrap();
+        assert_eq!(err.to_string(), format!("Skydive server error ({SAFE_TEXT}): {SAFE_TEXT}"));
+        assert!(
+            matches!(events.try_recv().unwrap(), SessionEvent::SessionClosed { reason: None, message: Some(s) } if s == SAFE_TEXT)
+        );
+        assert!(matches!(events.try_recv().unwrap(), SessionEvent::Error(s) if s == err.to_string()));
+        assert!(
+            matches!(events.try_recv().unwrap(), SessionEvent::SessionClosed { reason: Some(CloseReason::Expired), message: Some(s) } if s == SAFE_TEXT)
+        );
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn hook_task_finished_waits_for_result_send_before_shutdown() {
+        let (tx, rx) = mpsc::channel(2);
+        let (mut session, _closed) = FakeSession::new(rx);
+        let (release, gate) = oneshot::channel();
+        *session.result_gate.lock().unwrap() = Some(gate);
+        let mut sent = session.results_watcher();
+        let (config, mut events) = observed_config();
+        let runner = FakeRunner::default();
+        tx.try_send(commands(
+            1,
+            vec![
+                ready_update("done", CommandBody::empty(CommandKind::TaskFinish)),
+                ready_update("late", CommandBody::empty(CommandKind::Click)),
+            ],
+        ))
+        .unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let drive = async {
+            sent.wait_for(|&n| n == 1).await.unwrap();
+            let mut results = vec![];
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    SessionEvent::TaskFinished { .. } => panic!("send still pending"),
+                    SessionEvent::CommandResult { seq, ok, .. } => results.push((seq, ok)),
+                    _ => {}
+                }
+            }
+            assert_eq!(results, [(1, true), (2, false)]);
+            release.send(()).unwrap();
+            assert!(matches!(events.recv().await, Some(SessionEvent::TaskFinished { seq: 1 })));
+            stop.send(()).unwrap();
+        };
+        let overlay = OverlayState::new();
+        let (_, mut frames) = mpsc::channel(1);
+        let (_, mut stdin) = mpsc::channel(1);
+        let run = run_event_loop_with_config(
+            &mut session,
+            &runner,
+            &overlay,
+            None,
+            None,
+            &mut frames,
+            &mut stdin,
+            config,
+            async { stopped.await.unwrap() },
+        );
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, drive) }).await.unwrap();
+        result.unwrap();
+        assert!(runner.executed.lock().unwrap().is_empty());
+        assert!(matches!(events.try_recv().unwrap(), SessionEvent::Stopping));
+        assert!(matches!(events.try_recv().unwrap(), SessionEvent::Ended { ok: false }));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn hook_does_not_report_finish_when_results_do_not_fit() {
+        let (_tx, rx) = mpsc::channel(1);
+        let (session, _closed) = FakeSession::new(rx);
+        let (config, mut events) = observed_config();
+        let result = CommandExecutionResult {
+            command_id: "x".repeat(MAX_EVENT_BYTES),
+            ok: true,
+            error: None,
+            output: None,
+            timing: None,
+        };
+        send_batch_reports(&session, Some(1), vec![result], vec![], false, Some(1), &config).await;
+        assert!(session.sent_results.lock().unwrap().is_empty());
+        assert!(matches!(events.try_recv(), Ok(SessionEvent::Error(_))));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn hook_confirmation_uses_sanitized_requests_and_suppresses_denied_work() {
+        for approve in [true, false] {
+            let (tx, rx) = mpsc::channel(4);
+            let (mut session, _closed) = FakeSession::new(rx);
+            let (mut config, mut events) = observed_config();
+            let mut cmd = CommandBody::empty(CommandKind::Confirm);
+            cmd.title = Some(HOOK_TEXT.into());
+            tx.try_send(commands(
+                1,
+                vec![ready_update(HOOK_TEXT, cmd), ready_update("guarded", CommandBody::empty(CommandKind::Click))],
+            ))
+            .unwrap();
+            tx.try_send(commands(2, vec![ready_update("queued", CommandBody::empty(CommandKind::Press))])).unwrap();
+            close_after_results(tx, session.results_watcher(), if approve { 2 } else { 1 });
+            let runner = Arc::new(FakeRunner::default());
+            let pre_prompt = runner.clone();
+            config.confirm = Some(Arc::new(move |request| {
+                assert_eq!(pre_prompt.release_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(request.command_id, SAFE_TEXT);
+                assert_eq!(request.prompt, SAFE_TEXT);
+                Box::pin(async move {
+                    if approve {
+                        ConfirmResponse::Approved
+                    } else {
+                        ConfirmResponse::Denied { reason: HOOK_TEXT.into() }
+                    }
+                })
+            }));
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                run_event_loop_with_config(
+                    &mut session,
+                    runner.as_ref(),
+                    &OverlayState::new(),
+                    None,
+                    None,
+                    &mut mpsc::channel(1).1,
+                    &mut mpsc::channel(1).1,
+                    config,
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let mut results = vec![];
+            while let Ok(event) = events.try_recv() {
+                if let SessionEvent::CommandResult { seq, ok, command_id, error, output, .. } = event {
+                    if seq == 1 {
+                        assert_eq!(command_id, SAFE_TEXT);
+                        assert_eq!(output.as_deref(), Some(if approve { "confirmed" } else { "denied" }));
+                        assert_eq!(error.as_deref(), (!approve).then_some(SAFE_TEXT));
+                    }
+                    results.push((seq, ok));
+                }
+            }
+            assert_eq!(results, [(1, approve), (2, approve), (3, approve)]);
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent[0].1[0].command_id, HOOK_TEXT);
+            assert_eq!(sent[0].1[0].ok, approve);
+            if approve {
+                assert_eq!(*runner.executed_ids.lock().unwrap(), ["guarded", "queued"]);
+            } else {
+                assert_eq!(sent[0].1.len(), 1);
+                assert_eq!(sent[0].1[0].error.as_deref(), Some(SAFE_TEXT));
+                assert!(runner.executed.lock().unwrap().is_empty());
+                assert!(runner.cancel_owned_calls.load(Ordering::SeqCst) > 0);
+            }
+        }
+    }
+
+    fn revocation(trigger: &str) -> ServerEvent {
+        match trigger {
+            "safety" => ServerEvent::ComputerSafetyFinished {
+                check_id: None,
+                outcome: SafetyOutcome::Blocked,
+                explanation: None,
+            },
+            "stream" | "earlier" => commands(2, vec![stream_update(CommandUpdateOp::Cancelled, trigger)]),
+            "cancel" => commands(2, vec![ready_update("cancel", CommandBody::empty(CommandKind::CancelConfirmation))]),
+            "stop" => commands(2, vec![ready_update("stop", CommandBody::empty(CommandKind::Stop))]),
+            "hangup" => commands(2, vec![ready_update("hangup", CommandBody::empty(CommandKind::Hangup))]),
+            "error" => ServerEvent::Error { code: Some("fatal".into()), message: None },
+            "close" => ServerEvent::SessionClosed { reason: None, message: None },
+            _ => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_confirmation_drops_pending_response_on_interruption() {
+        for trigger in [
+            "shutdown",
+            "transport",
+            "quit",
+            "error",
+            "close",
+            "stop",
+            "hangup",
+            "cancel",
+            "stream",
+            "earlier",
+            "safety",
+        ] {
+            let (tx, rx) = mpsc::channel(4);
+            let (mut session, closed) = FakeSession::new(rx);
+            let (mut config, mut events) = observed_config();
+            let runner = FakeRunner::default();
+            let (input, mut stdin) = mpsc::channel(2);
+            let (video, mut frames) = mpsc::channel(1);
+            let mut pushed = session.sent_video.subscribe();
+            let mut cleared = session.audio_clear_watcher();
+            let (requests, mut prompts) = mpsc::unbounded_channel();
+            config.confirm = Some(Arc::new(move |request| {
+                let requests = requests.clone();
+                Box::pin(async move {
+                    if request.command_id == "earlier" {
+                        return ConfirmResponse::Approved;
+                    }
+                    let (answer, pending) = oneshot::channel();
+                    requests.send(answer).unwrap();
+                    pending.await.unwrap()
+                })
+            }));
+            tx.try_send(commands(
+                1,
+                vec![
+                    ready_update("earlier", CommandBody::empty(CommandKind::Confirm)),
+                    ready_update("stream", CommandBody::empty(CommandKind::Confirm)),
+                    ready_update("guarded", CommandBody::empty(CommandKind::Click)),
+                ],
+            ))
+            .unwrap();
+            let (stop, stopped) = oneshot::channel();
+            let drive = async {
+                let mut answer = prompts.recv().await.unwrap();
+                video.send(numbered_frame(42)).await.unwrap();
+                input.send(StdinLine::now("/audio-clear")).await.unwrap();
+                cleared.wait_for(|n| *n == 1).await.unwrap();
+                pushed.wait_for(|ids| ids == &[42]).await.unwrap();
+                match trigger {
+                    "shutdown" => stop.send(()).unwrap(),
+                    "transport" => {
+                        closed.send_replace(true);
+                    }
+                    "quit" => input.send(StdinLine::now("/quit")).await.unwrap(),
+                    other => tx.send(revocation(other)).await.unwrap(),
+                }
+                answer.closed().await;
+                if matches!(trigger, "stream" | "earlier" | "cancel" | "safety") {
+                    let _ = tx.send(revocation("close")).await;
+                }
+            };
+            let overlay = OverlayState::new();
+            let run = run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                &mut frames,
+                &mut stdin,
+                config,
+                async {
+                    let _ = stopped.await;
+                },
+            );
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, drive) })
+                .await
+                .unwrap_or_else(|_| panic!("hung on {trigger}"));
+            assert_eq!(result.is_err(), trigger == "error");
+            assert!(!runner.executed_ids.lock().unwrap().iter().any(|id| id == "guarded"));
+            let mut cancelled = false;
+            let mut explicit_close = false;
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    SessionEvent::CommandResult { command_id, ok, .. } if command_id == "stream" => {
+                        assert!(!ok, "{trigger}");
+                        cancelled = true;
+                    }
+                    SessionEvent::SessionClosed { .. } => explicit_close = true,
+                    _ => {}
+                }
+            }
+            assert!(cancelled, "{trigger}");
+            if matches!(trigger, "transport" | "close") {
+                assert_eq!(explicit_close, trigger == "close");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_approval_drains_late_revocations_and_skips_queued_terminal_prompts() {
+        for trigger in ["stream", "safety", "cancel", "close", "stop", "error"] {
+            let (tx, rx) = mpsc::channel(4);
+            let (mut session, _closed) = FakeSession::new(rx);
+            let runner = FakeRunner::default();
+            let (mut config, mut events) = observed_config();
+            tx.try_send(commands(
+                1,
+                vec![
+                    ready_update("stream", CommandBody::empty(CommandKind::Confirm)),
+                    ready_update("guarded", CommandBody::empty(CommandKind::Click)),
+                ],
+            ))
+            .unwrap();
+            if matches!(trigger, "close" | "stop" | "error") {
+                tx.try_send(revocation(trigger)).unwrap();
+                config.confirm = Some(Arc::new(|_| panic!("terminal already queued")));
+            } else {
+                let late = tx.clone();
+                config.confirm = Some(Arc::new(move |_| {
+                    let late = late.clone();
+                    Box::pin(async move {
+                        late.try_send(revocation(trigger)).unwrap();
+                        ConfirmResponse::Approved
+                    })
+                }));
+                close_after_results(tx.clone(), session.results_watcher(), 1);
+            }
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                run_event_loop_with_config(
+                    &mut session,
+                    &runner,
+                    &OverlayState::new(),
+                    None,
+                    None,
+                    &mut mpsc::channel(1).1,
+                    &mut mpsc::channel(1).1,
+                    config,
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.is_err(), trigger == "error");
+            assert!(!runner.executed_ids.lock().unwrap().iter().any(|id| id == "guarded"));
+            while let Ok(event) = events.try_recv() {
+                assert!(!matches!(event, SessionEvent::CommandResult { kind: CommandKind::Confirm, ok: true, .. }));
+            }
+            if matches!(trigger, "stream" | "cancel" | "safety") {
+                assert_eq!(
+                    session.sent_results.lock().unwrap()[0].1[0].output.as_deref(),
+                    Some("confirmation_cancelled")
+                );
+            }
+        }
     }
 
     #[tokio::test]
