@@ -20,6 +20,31 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+pub(super) fn winget_owns(exe: &Path) -> io::Result<bool> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+
+    for (hive, view) in [
+        (HKEY_CURRENT_USER, KEY_WOW64_64KEY),
+        (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY),
+        (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY),
+    ] {
+        let entries = match RegKey::predef(hive)
+            .open_subkey_with_flags(r"Software\Microsoft\Windows\CurrentVersion\Uninstall", KEY_READ | view)
+        {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        for name in entries.enum_keys() {
+            let entry = entries.open_subkey_with_flags(name?, KEY_READ | view)?;
+            if super::install::portable_install(exe, |key| entry.get_value(key))? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn preflight(dir: &Path, image: &File) -> Result<(File, File)> {
     let directory = File::options()
         .read(true)

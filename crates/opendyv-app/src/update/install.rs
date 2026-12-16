@@ -30,6 +30,10 @@ pub(super) fn detect() -> Result<Install> {
     ) {
         return Ok(Install::Managed(manager));
     }
+    #[cfg(windows)]
+    if super::windows::winget_owns(&path).context("cannot establish WinGet ownership, update manually")? {
+        return Ok(Install::Managed("WinGet (winget upgrade)"));
+    }
     let dir = path.parent().context("missing installation directory")?;
     #[cfg(target_os = "linux")]
     let image = Handle::from_path("/proc/self/exe")?;
@@ -186,6 +190,26 @@ fn classify(
     None
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn portable_install(exe: &Path, value: impl Fn(&str) -> std::io::Result<OsString>) -> std::io::Result<bool> {
+    let kind = match value("WinGetInstallerType") {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    if !kind.eq_ignore_ascii_case(std::ffi::OsStr::new("portable")) {
+        return Ok(false);
+    }
+    let location = PathBuf::from(value("InstallLocation")?);
+    if !location.is_absolute() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    match location.canonicalize() {
+        Ok(root) => Ok(exe.starts_with(root)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 fn cargo_installed(root: &Path, exe: &Path) -> bool {
     let Some(name) = exe.file_name().and_then(|n| n.to_str()) else { return false };
     let file = match File::open(root.join(".crates2.json")) {
@@ -251,6 +275,22 @@ mod tests {
         let absolute = env::current_dir().unwrap().canonicalize().unwrap().join("src/release/opendyv");
         let env = |key: &str| (key == "CARGO_TARGET_DIR").then(|| "src".into());
         assert_eq!(classify(&absolute, env, |_, _| false), Some("Cargo (rebuild from source)"));
+    }
+
+    #[test]
+    fn winget_portable_install_in_a_custom_path_needs_no_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let location = root.join("custom").join("example");
+        fs::create_dir_all(&location).unwrap();
+        let registered = |key: &str| match key {
+            "WinGetInstallerType" => Ok("Portable".into()),
+            "InstallLocation" => Ok(location.clone().into_os_string()),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        };
+        assert!(portable_install(&location.join("opendyv.exe"), registered).unwrap());
+        assert!(!portable_install(&root.join("other/opendyv.exe"), registered).unwrap());
+        assert!(portable_install(&location, |_| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
     }
 
     #[test]
