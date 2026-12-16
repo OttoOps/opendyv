@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1](https://github.com/OttoOps/opendyv/compare/v0.24.0...v0.24.1) - 2026-12-16
+
+### Fixed
+
+- *(platform)* share drawing colors with preview
+- *(platform)* draw annotations into streamed frames
+- *(app)* scale preview annotations by the picture
+- *(platform)* draw annotation pixels on picture
+- *(platform)* charge three passes per shape paint
+- *(platform)* count every raster pass in budget
+- *(platform)* bound annotation raster work
+
 ## [0.24.0](https://github.com/OttoOps/opendyv/compare/v0.23.0...v0.24.0) - 2026-12-16
 
 ### Added
