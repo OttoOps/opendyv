@@ -48,6 +48,34 @@ session, so a successful decode and a failed one can appear together.
   A short session can end with samples still `queued` before that check
   completes.
 
+## Check outbound audio
+
+If speaking gets no response, start `opendyv run --dry-run --no-video --outbound-audio-summary`
+or add `--outbound-audio-summary` to `opendyv gui`. The microphone still sends
+audio during a dry run. Look for `Outbound audio` in the terminal. If you set
+`RUST_LOG`, make sure it allows info messages.
+
+| Capture state | What to check |
+| --- | --- |
+| `disabled` | Remove `--no-audio` to use the microphone. |
+| `not-negotiated` | The peer did not accept outbound audio. Check `negotiated_send`. |
+| `starting` | The device is opening or has yet to produce a full frame. |
+| `unavailable` | Capture could not open or ended. Check the default input and permissions. |
+| `stalled` | No new 20 ms frame completed over a reporting interval, or the last callback was at least five seconds ago. Check whether `callbacks` and `input_sample_frames` still advance. |
+| `silent` | The latest complete frame was digital silence. Check mute and input selection. |
+| `active` | The latest frame had a nonzero peak. Check `silent_frames` and `non_silent_frames` for intermittent input. |
+
+`peak` and `rms` describe the last complete frame before encoding, with 1.0
+as full scale. `none` means no measurement. Counts accumulate over the session.
+Compare `captured_frames`, `encoded_packets` and `local_writes` across reports.
+`callback_drops` counts input chunks and `channel_drops` counts encoded packets,
+including those left queued at shutdown. Check `encode_failures`,
+`write_failures` and `canceled_writes` if the counts diverge. A successful
+local write does not prove remote receipt.
+
+Summaries contain no audio, transcripts, device names or prompts. Other log
+lines can contain session details. Review them before sharing.
+
 ## No Wayland input backend
 
 `opendyv doctor` reports the input backend as `Unavailable` with the note

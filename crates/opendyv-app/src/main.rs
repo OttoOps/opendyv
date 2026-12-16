@@ -104,6 +104,8 @@ struct SessionArgs {
     no_audio: bool,
     #[arg(long, help = "Show one local inbound audio summary when the session ends")]
     audio_summary: bool,
+    #[arg(long, help = "Log local outbound audio counters every five seconds and at session end")]
+    outbound_audio_summary: bool,
     /// Emit batched startup/command timing telemetry.report events over the DataChannel
     #[arg(long)]
     telemetry_report: bool,
@@ -130,6 +132,7 @@ impl From<SessionArgs> for RunOptions {
             no_video: args.no_video,
             no_audio: args.no_audio,
             audio_summary: args.audio_summary,
+            outbound_audio_summary: args.outbound_audio_summary,
             send_telemetry_reports: args.telemetry_report,
             ice_servers: ice_server_override(args.ice_servers, args.no_ice_servers),
         }
@@ -1075,6 +1078,7 @@ mod tests {
         assert_eq!(opts.reasoning_effort, Some(ReasoningEffort::High));
         assert_eq!((opts.fps, opts.max_width), (6, 800));
         assert!(opts.dry_run && opts.no_video && opts.no_audio && opts.audio_summary && opts.send_telemetry_reports);
+        assert!(!opts.outbound_audio_summary);
         assert_eq!(opts.ice_servers.unwrap(), ["stun:localhost:3478"]);
         assert!(Cli::try_parse_from(["opendyv", "gui", "--ice-server", "stun:localhost", "--no-ice-servers"]).is_err());
     }
@@ -1164,6 +1168,24 @@ mod tests {
         assert_eq!(backend_url.as_deref(), Some("http://127.0.0.1:9000/backend-api"));
         assert!(no_discovery);
         assert!(!no_audio);
+    }
+
+    #[test]
+    fn outbound_audio_summary_is_opt_in_for_run_and_gui() {
+        for command in ["run", "gui"] {
+            for enabled in [false, true] {
+                let mut args = vec!["opendyv", command, "--no-audio"];
+                if enabled {
+                    args.push("--outbound-audio-summary");
+                }
+                let (Commands::Run(args) | Commands::Gui(args)) = Cli::try_parse_from(args).unwrap().command else {
+                    unreachable!()
+                };
+                let opts = RunOptions::from(args);
+                assert_eq!(opts.outbound_audio_summary, enabled);
+                assert!(opts.no_audio && !opts.audio_summary && !opts.send_telemetry_reports);
+            }
+        }
     }
 
     #[test]

@@ -30,7 +30,9 @@ use opendyv_protocol::{
     CommandUpdateOp, MAX_EVENT_BYTES, ReasoningEffort, SafetyOutcome, ServerEvent, StartupTiming, TelemetryRecord,
     TelemetryReport,
 };
-use opendyv_transceiver::{InboundAudioReceiver, PeerConfig, SessionConfig, SkydiveSession, TransceiverError};
+use opendyv_transceiver::{
+    AudioSendDiagnostics, InboundAudioReceiver, PeerConfig, SessionConfig, SkydiveSession, TransceiverError,
+};
 
 const MAX_PENDING_EVENTS: usize = 64;
 const MAX_PENDING_EVENT_BYTES: usize = 512 * 1024;
@@ -57,6 +59,7 @@ pub struct RunOptions {
     pub no_video: bool,
     pub no_audio: bool,
     pub audio_summary: bool,
+    pub outbound_audio_summary: bool,
     pub send_telemetry_reports: bool,
     pub ice_servers: Option<Vec<String>>,
 }
@@ -304,6 +307,7 @@ trait SessionTransport {
     fn push_video_frame(&self, frame: EncodedVideoFrame) -> impl Future<Output = Result<()>> + Send + 'static;
     fn push_audio_frame(&self, frame: EncodedAudioFrame) -> impl Future<Output = Result<()>> + Send + 'static;
     fn clear_audio(&self) -> impl Future<Output = Result<()>> + Send + 'static;
+    fn audio_send_diagnostics(&self) -> AudioSendDiagnostics;
     fn audio_clear_epoch(&self) -> u64;
     fn send_text(&self, text: String) -> impl Future<Output = Result<()>>;
     fn send_event(&self, ev: &ClientEvent) -> impl Future<Output = Result<()>>;
@@ -343,6 +347,10 @@ impl SessionTransport for SkydiveSession {
     fn clear_audio(&self) -> impl Future<Output = Result<()>> + Send + 'static {
         let clear = SkydiveSession::clear_audio(self);
         async move { clear.await.map_err(Into::into) }
+    }
+
+    fn audio_send_diagnostics(&self) -> AudioSendDiagnostics {
+        SkydiveSession::audio_send_diagnostics(self)
     }
 
     fn audio_clear_epoch(&self) -> u64 {
@@ -634,6 +642,10 @@ impl AudioCaptureHandle {
         Self { stream: Some(Box::new(stream)) }
     }
 
+    fn diagnostics(&self) -> Option<AudioCaptureDiagnostics> {
+        self.stream.as_ref().map(|stream| stream.diagnostics())
+    }
+
     fn last_error(&self) -> Option<String> {
         self.stream.as_ref().and_then(|s| s.last_error())
     }
@@ -887,7 +899,97 @@ type PendingPlaybackOutput =
     Option<std::result::Result<(AudioPlaybackHandle, opendyv_platform::AudioStreamFormat), PlatformError>>;
 type PendingPlaybackTask = tokio::task::JoinHandle<PendingPlaybackOutput>;
 
+const AUDIO_SUMMARY_PERIOD: Duration = Duration::from_secs(5);
+
+struct OutboundAudioSummary {
+    next: tokio::time::Instant,
+    stopped_at: Option<tokio::time::Instant>,
+    capture_ended: bool,
+    previous_frames: u64,
+    stalled: bool,
+}
+
+impl OutboundAudioSummary {
+    fn new() -> Self {
+        Self {
+            next: tokio::time::Instant::now() + AUDIO_SUMMARY_PERIOD,
+            stopped_at: None,
+            capture_ended: false,
+            previous_frames: 0,
+            stalled: false,
+        }
+    }
+
+    fn emit(&mut self, send: AudioSendDiagnostics, capture: Option<AudioCaptureDiagnostics>, status: CaptureStatus) {
+        let now = self.stopped_at.unwrap_or_else(tokio::time::Instant::now);
+        let stats = capture.unwrap_or_default();
+        let frames = stats.frames;
+        if frames.captured_frames != self.previous_frames {
+            self.stalled = false;
+        } else if now >= self.next {
+            self.stalled = true;
+        }
+        self.previous_frames = frames.captured_frames;
+        self.next = now + AUDIO_SUMMARY_PERIOD;
+        let state = if !send.enabled {
+            "disabled"
+        } else if !send.negotiated.send {
+            "not-negotiated"
+        } else if matches!(status, CaptureStatus::Starting) {
+            "starting"
+        } else if self.capture_ended || matches!(status, CaptureStatus::Unavailable) || capture.is_none() {
+            "unavailable"
+        } else if self.stalled || stats.last_callback_age.is_some_and(|age| age >= AUDIO_SUMMARY_PERIOD) {
+            "stalled"
+        } else {
+            match frames.last_peak {
+                None => "starting",
+                Some(0.0) => "silent",
+                Some(_) => "active",
+            }
+        };
+        let level = |value: Option<f32>| value.map_or_else(|| "none".into(), |v| v.to_string());
+        let phase = if self.stopped_at.is_some() { "final" } else { "periodic" };
+        info!(
+            "Outbound audio {phase} capture={state} negotiated_send={} peak={} rms={} callbacks={} \
+             input_sample_frames={} captured_frames={} silent_frames={} non_silent_frames={} encoded_packets={} \
+             local_writes={} callback_drops={} channel_drops={} encode_failures={} write_failures={} \
+             canceled_writes={} disabled_sends={} unaccepted_sends={} (local writes do not prove remote receipt)",
+            send.negotiated.send,
+            level(frames.last_peak),
+            level(frames.last_rms),
+            stats.callbacks,
+            stats.input_sample_frames,
+            frames.captured_frames,
+            frames.silent_frames,
+            frames.non_silent_frames,
+            frames.encoded_packets,
+            send.successful_writes,
+            stats.callback_drops,
+            stats.channel_drops,
+            frames.encode_failures,
+            send.write_failures,
+            send.canceled_writes,
+            send.disabled_sends,
+            send.unaccepted_sends
+        );
+    }
+}
+
+enum CaptureStatus {
+    Starting,
+    Open,
+    Unavailable,
+}
+
+enum AudioActivity {
+    Frame(EncodedAudioFrame),
+    Summary,
+    Idle,
+}
+
 struct SessionAudio {
+    summary: Option<OutboundAudioSummary>,
     capture: Option<AudioCaptureHandle>,
     capture_rx: mpsc::Receiver<EncodedAudioFrame>,
     capture_open: bool,
@@ -903,6 +1005,7 @@ impl SessionAudio {
         let (tx, rx) = mpsc::channel(1);
         drop(tx);
         Self {
+            summary: None,
             capture: None,
             capture_rx: rx,
             capture_open: false,
@@ -921,6 +1024,7 @@ impl SessionAudio {
         playback: Option<AudioPlaybackHandle>,
     ) -> Self {
         Self {
+            summary: None,
             capture_open: capture.is_some(),
             pending_write: None,
             capture,
@@ -944,10 +1048,31 @@ impl SessionAudio {
 
     fn has_activity(&self) -> bool {
         !self.startup_aborted.load(std::sync::atomic::Ordering::Acquire)
-            && (self.pending_capture.is_some()
+            && (self.summary.is_some()
+                || self.pending_capture.is_some()
                 || self.capture_open
                 || self.pending_write.is_some()
                 || self.pending_playback.is_some())
+    }
+
+    fn handle_activity(&mut self, session: &impl SessionTransport, activity: AudioActivity) {
+        match activity {
+            AudioActivity::Frame(frame) => self.start_write(session, frame),
+            AudioActivity::Summary => {
+                let stats = self.capture.as_ref().and_then(AudioCaptureHandle::diagnostics);
+                let status = if self.pending_capture.is_some() {
+                    CaptureStatus::Starting
+                } else if self.capture_rx.is_closed() {
+                    CaptureStatus::Unavailable
+                } else {
+                    CaptureStatus::Open
+                };
+                if let Some(summary) = &mut self.summary {
+                    summary.emit(session.audio_send_diagnostics(), stats, status);
+                }
+            }
+            AudioActivity::Idle => {}
+        }
     }
 
     fn start_write(&mut self, session: &impl SessionTransport, frame: EncodedAudioFrame) {
@@ -957,17 +1082,20 @@ impl SessionAudio {
 
     /// Drives pending audio device startup and yields outbound encoded microphone frames as soon
     /// as capture is ready. Cancel-safe for use inside `tokio::select!`.
-    async fn next_activity(&mut self) -> Option<EncodedAudioFrame> {
+    async fn next_activity(&mut self) -> AudioActivity {
         loop {
             let poll_pending_cap = self.pending_capture.is_some();
             let writing = self.pending_write.is_some();
             let poll_cap_rx = !poll_pending_cap && self.capture_open && !writing;
             let poll_pending_play = self.pending_playback.is_some();
-            if !poll_pending_cap && !poll_cap_rx && !poll_pending_play && !writing {
-                return None;
+            if !poll_pending_cap && !poll_cap_rx && !poll_pending_play && !writing && self.summary.is_none() {
+                return AudioActivity::Idle;
             }
             tokio::select! {
                 biased;
+                _ = async { tokio::time::sleep_until(self.summary.as_ref().expect("guarded").next).await }, if self.summary.is_some() => {
+                    return AudioActivity::Summary;
+                }
                 res = async { self.pending_playback.as_mut().expect("guarded").await }, if poll_pending_play => {
                     self.pending_playback = None;
                     match res {
@@ -975,7 +1103,6 @@ impl SessionAudio {
                             info!(
                                 sample_rate = fmt.sample_rate,
                                 channels = fmt.channels,
-                                device = ?fmt.device_name,
                                 "Started audio playback output"
                             );
                             self.playback = Some(handle);
@@ -998,19 +1125,21 @@ impl SessionAudio {
                             info!(
                                 sample_rate = fmt.sample_rate,
                                 channels = fmt.channels,
-                                device = ?fmt.device_name,
                                 "Started microphone audio capture"
                             );
+                            if let Some(summary) = &mut self.summary {
+                                summary.stalled = false;
+                            }
                             self.capture = Some(cap);
                             self.capture_rx = rx;
                             self.capture_open = true;
                         }
-                        Ok(Some(Err(PlatformError::AudioUnavailable(reason)))) => {
-                            warn!("Microphone audio capture unavailable ({reason}); continuing without microphone input");
+                        Ok(Some(Err(PlatformError::AudioUnavailable(_)))) => {
+                            warn!("Microphone audio capture unavailable; continuing without microphone input");
                             self.capture_open = false;
                         }
-                        Ok(Some(Err(err))) => {
-                            warn!("Microphone audio capture failed to start ({err}); continuing without microphone input");
+                        Ok(Some(Err(_))) => {
+                            warn!("Microphone audio capture failed to start; continuing without microphone input");
                             self.capture_open = false;
                         }
                         Ok(None) | Err(_) => {
@@ -1027,12 +1156,12 @@ impl SessionAudio {
                 }
                 maybe_frame = self.capture_rx.recv(), if poll_cap_rx => {
                     match maybe_frame {
-                        Some(frame) => return Some(frame),
+                        Some(frame) => return AudioActivity::Frame(frame),
                         None => {
                             self.capture_open = false;
-                            if let Some(err) = self.capture.as_ref().and_then(AudioCaptureHandle::last_error) {
+                            if self.capture.as_ref().and_then(AudioCaptureHandle::last_error).is_some() {
                                 warn!(
-                                    "Microphone audio capture stopped after device error ({err}); continuing without microphone input"
+                                    "Microphone audio capture stopped after device error; continuing without microphone input"
                                 );
                             }
                         }
@@ -1043,6 +1172,12 @@ impl SessionAudio {
     }
 
     fn signal_stop(&mut self) {
+        if let Some(summary) = &mut self.summary
+            && summary.stopped_at.is_none()
+        {
+            summary.stopped_at = Some(tokio::time::Instant::now());
+            summary.capture_ended = self.capture.is_some() && self.capture_rx.is_closed();
+        }
         self.startup_aborted.store(true, std::sync::atomic::Ordering::Release);
         self.capture_open = false;
         self.capture_rx.close();
@@ -1186,6 +1321,7 @@ where
     let (tx, rx) = mpsc::channel(1);
     drop(tx);
     SessionAudio {
+        summary: None,
         capture: None,
         capture_rx: rx,
         capture_open: false,
@@ -2770,10 +2906,8 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
                 result = &mut work => return Some(result),
                 event = self.config.next_event(self.session) => self.receive(event).await,
                 line = self.stdin.recv(), if self.can_read_stdin() => self.line(line).await,
-                frame = self.audio.next_activity(), if self.audio.has_activity() => {
-                    if let Some(frame) = frame {
-                        self.audio.start_write(self.session, frame);
-                    }
+                activity = self.audio.next_activity(), if self.audio.has_activity() => {
+                    self.audio.handle_activity(self.session, activity);
                 }
             }
             if let Some((id, approved)) = active
@@ -3115,21 +3249,21 @@ enum VideoActivity {
 
 enum MediaItem {
     Video(VideoActivity),
-    Audio(Option<EncodedAudioFrame>),
+    Audio(AudioActivity),
 }
 
 async fn next_media_item(video: &mut SessionVideo<'_>, audio: &mut SessionAudio) -> MediaItem {
     let item = if video.prefer_audio {
         tokio::select! {
             biased;
-            frame = audio.next_activity(), if audio.has_activity() => MediaItem::Audio(frame),
+            activity = audio.next_activity(), if audio.has_activity() => MediaItem::Audio(activity),
             activity = video.next_activity(), if video.open => MediaItem::Video(activity),
         }
     } else {
         tokio::select! {
             biased;
             activity = video.next_activity(), if video.open => MediaItem::Video(activity),
-            frame = audio.next_activity(), if audio.has_activity() => MediaItem::Audio(frame),
+            activity = audio.next_activity(), if audio.has_activity() => MediaItem::Audio(activity),
         }
     };
     video.prefer_audio = matches!(item, MediaItem::Video(_));
@@ -3151,7 +3285,7 @@ fn handle_media_item(
                 warn!("Failed to push H.264 frame");
             }
         }
-        MediaItem::Audio(Some(frame)) => audio.start_write(session, frame),
+        MediaItem::Audio(activity) => audio.handle_activity(session, activity),
         _ => {}
     }
 }
@@ -3318,9 +3452,8 @@ where
     // Unwind active and ready-but-uninstalled audio streams immediately in parallel with input
     // release, peer close, and screen capture teardown so a ready microphone never stays open
     // while `executor.shutdown()` or `session.close()` is pending.
-    let audio_teardown = tokio::spawn(async move {
-        audio.stop_and_join().await;
-    });
+    let summary = audio.summary.take();
+    let audio_teardown = tokio::spawn(audio.stop_and_join());
     if let Err(err) = executor.shutdown().await {
         warn!("Failed to release held inputs during session teardown: {err}");
         config.emit(SessionEvent::Error("Could not release all held inputs".into()));
@@ -3333,7 +3466,10 @@ where
         Some(worker) => worker.stop_and_join().await.err(),
         None => None,
     };
-    let _ = audio_teardown.await;
+    let stats = audio_teardown.await.ok().flatten();
+    if let Some(mut summary) = summary {
+        summary.emit(session.audio_send_diagnostics(), stats, CaptureStatus::Open);
+    }
     if let Some(stdin_handle) = stdin_handle {
         stdin_handle.stop_and_join().await;
     }
@@ -3454,10 +3590,8 @@ async fn drive_startup_step(
                 result?;
                 step_done = true;
             }
-            frame = audio.next_activity(), if audio.has_activity() => {
-                if let Some(frame) = frame {
-                    audio.start_write(session, frame);
-                }
+            activity = audio.next_activity(), if audio.has_activity() => {
+                audio.handle_activity(session, activity);
             }
         }
     }
@@ -4083,7 +4217,7 @@ pub async fn run_with_hooks(
 
     let summary = opts.audio_summary.then(PlaybackResult::default);
     let clear_epoch_atomic = session.audio_clear_epoch_atomic();
-    let audio = start_session_audio_with(
+    let mut audio = start_session_audio_with(
         !opts.no_audio && negotiated_audio.send,
         !opts.no_audio && negotiated_audio.recv,
         session.take_audio_receiver(),
@@ -4109,6 +4243,8 @@ pub async fn run_with_hooks(
             })
         },
     );
+
+    audio.summary = opts.outbound_audio_summary.then(OutboundAudioSummary::new);
 
     let (mut stdin_rx, stdin_handle, interactive_stdin, observe) = if let Some(hooks) = hooks {
         (hooks.input, None, false, Some(hooks.observe))
@@ -4364,6 +4500,10 @@ pub(crate) mod tests {
                 epoch.send_modify(|v| *v = v.saturating_add(1));
                 send.await
             }
+        }
+
+        fn audio_send_diagnostics(&self) -> AudioSendDiagnostics {
+            AudioSendDiagnostics::default()
         }
 
         fn audio_clear_epoch(&self) -> u64 {
@@ -10147,45 +10287,182 @@ pub(crate) mod tests {
         }
     }
 
+    struct MeasuredCapture(AudioCaptureDiagnostics);
+
+    impl AudioCaptureControl for MeasuredCapture {
+        fn diagnostics(&self) -> AudioCaptureDiagnostics {
+            self.0
+        }
+        fn last_error(&self) -> Option<String> {
+            None
+        }
+        fn stop(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn outbound_audio_summary_matches_mock_peer_decoding_and_failed_write() {
+        use opendyv_platform::{AudioCapturePipeline, OPUS_FRAME_SAMPLES_PER_CHANNEL, OPUS_SAMPLE_RATE};
+
+        let wait = Duration::from_secs(10);
+        for amplitude in [0.0_f32, 0.5] {
+            let (server, peer, mut session) = connect_mock_lab(MockPeer::new()).await;
+            let (_guard, logs) = LogCaptureGuard::start();
+            let samples: Vec<_> = (0..8 * OPUS_FRAME_SAMPLES_PER_CHANNEL)
+                .map(|i| amplitude * (std::f32::consts::TAU * 500.0 * i as f32 / OPUS_SAMPLE_RATE as f32).sin())
+                .collect();
+            let mut pipeline = AudioCapturePipeline::new(OPUS_SAMPLE_RATE, 1).unwrap();
+            let (tx, rx) = mpsc::channel(10);
+            tx.try_send(EncodedAudioFrame::new(Default::default())).unwrap();
+            for frame in pipeline.push_interleaved_f32(&samples).unwrap() {
+                tx.try_send(frame).unwrap();
+            }
+            let mic = MeasuredCapture(AudioCaptureDiagnostics {
+                frames: pipeline.diagnostics(),
+                callbacks: 1,
+                input_sample_frames: samples.len() as u64,
+                ..Default::default()
+            });
+            let mut audio = start_session_audio_with(
+                true,
+                false,
+                None,
+                session.audio_clear_watcher(),
+                None,
+                move |_| {
+                    Ok((
+                        mic,
+                        rx,
+                        opendyv_platform::AudioStreamFormat {
+                            sample_rate: OPUS_SAMPLE_RATE,
+                            channels: 1,
+                            device_name: Some("private-device".into()),
+                        },
+                    ))
+                },
+                |_| -> std::result::Result<(FakeAudioPlayback, _), _> { unreachable!() },
+            );
+            audio.summary = Some(OutboundAudioSummary::new());
+            let (_video, mut video_rx) = mpsc::channel(1);
+            let (_input, mut input_rx) = mpsc::channel(1);
+            run_managed_session_with_audio(
+                &mut session,
+                &FakeRunner::default(),
+                &OverlayState::new(),
+                Some("private-prompt".into()),
+                None,
+                audio,
+                None,
+                &mut video_rx,
+                &mut input_rx,
+                EventLoopConfig::default(),
+                async {
+                    peer.wait_until(wait, |o| o.audio.first().is_some_and(|a| a.frames >= 8)).await.unwrap();
+                },
+            )
+            .await
+            .unwrap();
+            let observed = peer.observation();
+            let decoded = &observed.audio[0];
+            assert_eq!((decoded.frames, decoded.error_count), (8, 0));
+            let text = logs.contents();
+            let reports: Vec<_> = text.lines().filter(|line| line.contains("Outbound audio final")).collect();
+            assert_eq!(reports.len(), 1, "{text}");
+            let line = reports[0];
+            let state = if amplitude == 0.0 { "silent" } else { "active" };
+            assert!(line.contains(&format!("capture={state} negotiated_send=true")), "{line}");
+            assert!(line.contains("captured_frames=8 ") && line.contains("encoded_packets=8 "), "{line}");
+            assert!(line.contains(&format!("local_writes={} ", decoded.frames)), "{line}");
+            assert!(line.contains("write_failures=1 "), "{line}");
+            assert!(line.contains("local writes do not prove remote receipt"));
+            for (field, expected, decoded_level) in [
+                ("peak=", amplitude, decoded.last_peak_amplitude.unwrap()),
+                ("rms=", amplitude / 2.0_f32.sqrt(), decoded.last_rms.unwrap()),
+            ] {
+                let value: f32 =
+                    line.split_whitespace().find_map(|part| part.strip_prefix(field)).unwrap().parse().unwrap();
+                assert!((value - expected).abs() < 0.0001, "{line}");
+                assert!((value - decoded_level).abs() < if amplitude == 0.0 { 0.001 } else { 0.06 });
+            }
+            assert!(!text.contains("private-device"));
+            assert!(!line.contains("private-prompt") && !line.contains("synthetic") && line.len() < 1024);
+            assert!(observed.received.iter().all(|ev| matches!(ev, ClientEvent::InputTextAppend { .. })));
+            peer.shutdown().await;
+            server.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_audio_summary_wakes_on_idle_capture_without_bursting_or_losing_stall_at_stop() {
+        let (server, peer, mut session) = connect_mock_lab(MockPeer::new()).await;
+        let (_guard, logs) = LogCaptureGuard::start();
+        let (_tx, rx) = mpsc::channel(1);
+        let mic = MeasuredCapture(AudioCaptureDiagnostics::default());
+        let mut audio = SessionAudio::from_ready(Some(AudioCaptureHandle::new(mic)), rx, None);
+        let mut summary = OutboundAudioSummary::new();
+        summary.next -= AUDIO_SUMMARY_PERIOD * 10;
+        audio.summary = Some(summary);
+        let activity = tokio::time::timeout(Duration::from_secs(1), audio.next_activity()).await.unwrap();
+        audio.handle_activity(&session, activity);
+        assert!(tokio::time::timeout(Duration::from_millis(20), audio.next_activity()).await.is_err());
+        let (_video, mut video_rx) = mpsc::channel(1);
+        let (_input, mut input_rx) = mpsc::channel(1);
+        run_managed_session_with_audio(
+            &mut session,
+            &FakeRunner::default(),
+            &OverlayState::new(),
+            None,
+            None,
+            audio,
+            None,
+            &mut video_rx,
+            &mut input_rx,
+            EventLoopConfig::default(),
+            std::future::ready(()),
+        )
+        .await
+        .unwrap();
+        let text = logs.contents();
+        assert_eq!(text.matches("Outbound audio ").count(), 2, "{text}");
+        assert!(text.contains("Outbound audio periodic capture=stalled"), "{text}");
+        assert!(text.contains("Outbound audio final capture=stalled"), "{text}");
+        assert_eq!(text.matches("peak=none rms=none").count(), 2);
+        peer.shutdown().await;
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn audio_teardown_counts_buffered_packets_and_cancels_the_pending_write() {
-        struct Capture(AudioCaptureDiagnostics);
-        impl AudioCaptureControl for Capture {
-            fn diagnostics(&self) -> AudioCaptureDiagnostics {
-                self.0
-            }
-            fn last_error(&self) -> Option<String> {
-                None
-            }
-            fn stop(&mut self) {}
-        }
-
-        let peer = MockPeer::new();
-        let server =
-            MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
-        let cfg = SessionConfig {
-            signaling_url: Some(server.signaling_url()),
-            enable_audio: true,
-            peer: PeerConfig { ice_servers: vec![], loopback_only: true, ..PeerConfig::default() },
-            ..SessionConfig::default()
-        };
-        let session = SkydiveSession::connect(&test_creds(), cfg).await.unwrap();
+        let (server, peer, mut session) = connect_mock_lab(MockPeer::new()).await;
+        let (_guard, logs) = LogCaptureGuard::start();
         let (tx, rx) = mpsc::channel(2);
         let mut pipeline = opendyv_platform::AudioCapturePipeline::new(48_000, 1).unwrap();
         for frame in pipeline.push_interleaved_f32(&[0.0; 1920]).unwrap() {
             tx.try_send(frame).unwrap();
         }
-        let capture = Capture(AudioCaptureDiagnostics { frames: pipeline.diagnostics(), ..Default::default() });
+        let capture = MeasuredCapture(AudioCaptureDiagnostics { frames: pipeline.diagnostics(), ..Default::default() });
         let mut audio = SessionAudio::from_ready(Some(AudioCaptureHandle::new(capture)), rx, None);
-        let first = audio.next_activity().await.unwrap();
+        let AudioActivity::Frame(first) = audio.next_activity().await else { panic!("expected a frame") };
         audio.start_write(&session, first);
+        audio.summary = Some(OutboundAudioSummary::new());
         audio.signal_stop();
-        let stats = audio.stop_and_join().await.unwrap();
-        let send = session.audio_send_diagnostics();
-        assert_eq!((stats.channel_drops, send.canceled_writes), (1, 1));
-        assert_eq!(stats.frames.encoded_packets, stats.channel_drops + send.canceled_writes);
-        assert_eq!(send.successful_writes, 0);
-        session.close().await.unwrap();
+        let (_input, mut input_rx) = mpsc::channel(1);
+        let err = teardown_session(
+            &mut session,
+            &FakeRunner::default(),
+            None,
+            audio,
+            &mut input_rx,
+            None,
+            &EventLoopConfig::default(),
+            &mut PendingEvents::new(),
+        )
+        .await;
+        assert!(err.is_none(), "{err:?}");
+        let text = logs.contents();
+        let line = text.lines().find(|line| line.contains("Outbound audio final")).unwrap();
+        assert!(line.contains("encoded_packets=2 local_writes=0 "), "{line}");
+        assert!(line.contains("channel_drops=1 ") && line.contains("canceled_writes=1 "), "{line}");
+        assert_eq!(session.audio_send_diagnostics().canceled_writes, 1);
         peer.shutdown().await;
         assert!(peer.observation().audio.is_empty());
         server.shutdown().await;
@@ -10227,7 +10504,7 @@ pub(crate) mod tests {
             },
         );
         // Drive startup tasks to completion without blocking a session loop.
-        assert!(audio.next_activity().await.is_none());
+        assert!(matches!(audio.next_activity().await, AudioActivity::Idle));
         let logs = log_buf.contents();
 
         assert!(audio.capture.is_none());
