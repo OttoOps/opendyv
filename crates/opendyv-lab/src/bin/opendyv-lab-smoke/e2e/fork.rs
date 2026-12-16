@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, ensure};
 use opendyv_lab::fiducial::{Frame, Rgb};
 use opendyv_lab::mock::{MockConfig, MockPeer, MockServer, PeerAction};
-use opendyv_lab::notes;
 use opendyv_lab::record::{Button, Event, Record};
+use opendyv_lab::{glyphs, notes};
 use opendyv_protocol::{ClientEvent, CloseReason, CommandBody, CommandKind, CommandUpdate, parse_dsl_line};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -31,7 +31,8 @@ const ORIGINAL: &str = "Plan";
 const NOTES: &str = "notes.txt";
 const APP_LOG: &str = "app/state/opendyv-lab-notes.jsonl";
 const LANDLOCK_ABI: i64 = 9;
-const BAND: (u32, u32, u32, u32) = (64, 16, 1216, 144);
+const BAND_ROWS: (u32, u32) = (16, 144);
+const BAND_INSET: u32 = 32;
 const BAND_TOLERANCE: i32 = 24;
 
 type Marker<'a> = &'a mut dyn FnMut(&mut Supervisor, u64) -> Result<()>;
@@ -361,12 +362,16 @@ impl Peers {
             .wait_for(self.wait, &format!("peer {peer} to see its own notes screen"), |_, _| {
                 let seen = observed.observation();
                 let Some(frame) = seen.video.last().and_then(|video| video.rgb.clone()) else { return Ok(None) };
-                let color = band(&frame);
-                last = Some(color);
-                Ok(close(color, expected).then_some(()))
+                let seen = bands(&frame);
+                last = seen;
+                Ok(seen.is_some_and(|seen| same(&seen, &expected)).then_some(()))
             })
             .with_context(|| format!("expected band {expected:?}, last decoded {last:?}"))?;
-        let seen = observed.observation();
+        self.clean(peer)
+    }
+
+    fn clean(&self, peer: usize) -> Result<()> {
+        let seen = self.peer(peer).observation();
         let errors: Vec<_> = seen.video.iter().flat_map(|video| &video.errors).collect();
         ensure!(seen.video.iter().all(|video| video.error_count == 0), "peer {peer} decoded {errors:?}");
         Ok(())
@@ -389,26 +394,39 @@ impl Peers {
     }
 }
 
-fn band(frame: &Frame) -> Rgb {
-    let (x0, y0, x1, y1) = BAND;
-    let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
-    for y in (y0..y1).step_by(8) {
-        for x in (x0..x1).step_by(8) {
+type Bands = [Rgb; notes::SEGMENTS];
+
+fn segment_samples(segment: usize) -> impl Iterator<Item = (u32, u32)> {
+    let width = (glyphs::WIDTH / notes::SEGMENTS) as u32;
+    let (x0, x1) = (segment as u32 * width + BAND_INSET, (segment as u32 + 1) * width - BAND_INSET);
+    (BAND_ROWS.0..BAND_ROWS.1).step_by(8).flat_map(move |y| (x0..x1).step_by(8).map(move |x| (x, y)))
+}
+
+fn bands(frame: &Frame) -> Option<Bands> {
+    if frame.width as usize != glyphs::WIDTH || frame.height < BAND_ROWS.1 {
+        return None;
+    }
+    Some(std::array::from_fn(|segment| {
+        let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+        for (x, y) in segment_samples(segment) {
             let pixel = frame.pixel(x, y);
             (r, g, b, n) = (r + u64::from(pixel.r), g + u64::from(pixel.g), b + u64::from(pixel.b), n + 1);
         }
-    }
-    Rgb::new((r / n) as u8, (g / n) as u8, (b / n) as u8)
+        Rgb::new((r / n) as u8, (g / n) as u8, (b / n) as u8)
+    }))
 }
 
-fn uniform_band(frame: &Frame) -> Option<Rgb> {
-    let (x0, y0, x1, y1) = BAND;
-    if frame.width < x1 || frame.height < y1 {
-        return None;
-    }
-    let mean = band(frame);
-    let uniform = (y0..y1).step_by(8).all(|y| (x0..x1).step_by(8).all(|x| close(frame.pixel(x, y), mean)));
-    uniform.then_some(mean)
+fn uniform_bands(frame: &Frame) -> Option<Bands> {
+    let means = bands(frame)?;
+    let uniform = means
+        .iter()
+        .enumerate()
+        .all(|(segment, &mean)| segment_samples(segment).all(|(x, y)| close(frame.pixel(x, y), mean)));
+    uniform.then_some(means)
+}
+
+fn same(a: &Bands, b: &Bands) -> bool {
+    a.iter().zip(b).all(|(&a, &b)| close(a, b))
 }
 
 fn timelines() -> [(usize, String); 3] {
@@ -419,16 +437,31 @@ fn timelines() -> [(usize, String); 3] {
     ]
 }
 
-fn own_screen<const PEER: usize>(frame: &Frame) -> Result<()> {
-    let Some(color) = uniform_band(frame) else { return Ok(()) };
-    let bands = |text: &str| -> Vec<Rgb> {
-        (ORIGINAL.len()..=text.len()).filter(|&n| text.is_char_boundary(n)).map(|n| notes::band(&text[..n])).collect()
+fn states(peer: usize, own: bool) -> BTreeSet<String> {
+    let prefixes = |text: &str| -> Vec<String> {
+        (ORIGINAL.len()..=text.len()).filter(|&n| text.is_char_boundary(n)).map(|n| text[..n].to_owned()).collect()
     };
-    let (own, foreign): (Vec<_>, Vec<_>) = timelines().into_iter().partition(|(peer, _)| *peer == PEER);
-    let own: Vec<Rgb> = own.iter().flat_map(|(_, text)| bands(text)).collect();
-    let foreign: Vec<Rgb> = foreign.iter().flat_map(|(_, text)| bands(text)).collect();
-    let theirs = !own.iter().any(|&b| close(color, b)) && foreign.iter().any(|&b| close(color, b));
-    ensure!(!theirs, "peer {PEER} decoded another branch's notes band {color:?}");
+    let all = |own: bool| -> BTreeSet<String> {
+        timelines().iter().filter(|(p, _)| (*p == peer) == own).flat_map(|(_, text)| prefixes(text)).collect()
+    };
+    let mine = all(true);
+    if own { mine } else { all(false).difference(&mine).cloned().collect() }
+}
+
+fn distinct_timelines() -> Result<()> {
+    for peer in [COMPACT.peer, COLUMNS.peer, OUTLINE.peer] {
+        for theirs in states(peer, false) {
+            let collision = states(peer, true).into_iter().find(|mine| same(&notes::band(mine), &notes::band(&theirs)));
+            ensure!(collision.is_none(), "{theirs:?} and {collision:?} share a notes band, so pick other texts");
+        }
+    }
+    Ok(())
+}
+
+fn own_screen<const PEER: usize>(frame: &Frame) -> Result<()> {
+    let Some(seen) = uniform_bands(frame) else { return Ok(()) };
+    let theirs = states(PEER, false).into_iter().find(|text| same(&seen, &notes::band(text)));
+    ensure!(theirs.is_none(), "peer {PEER} decoded another branch's notes screen for {theirs:?}");
     Ok(())
 }
 
@@ -649,6 +682,7 @@ fn check_completed(
 }
 
 fn compare(supervisor: &mut Supervisor, lab: &Lab, outer: &mut Outer) -> Result<()> {
+    distinct_timelines()?;
     let checks: [fn(&Frame) -> Result<()>; 3] = [own_screen::<0>, own_screen::<1>, own_screen::<2>];
     let mut peers = Peers::with(checks.into_iter().map(MockPeer::checking_frames).collect(), lab.wait())?;
     let mut fork = Fork::start(supervisor, lab, &peers, "fork-compare", 3, &[])?;
@@ -783,6 +817,9 @@ fn compare(supervisor: &mut Supervisor, lab: &Lab, outer: &mut Outer) -> Result<
     let mut expected = lab.original.clone();
     expected.insert(NOTES.into(), Some(corrected.clone().into_bytes()));
     ensure!(tree(&destination)? == expected, "the export differs from the reviewed preview");
+    for branch in [&COMPACT, &COLUMNS, &OUTLINE] {
+        peers.clean(branch.peer)?;
+    }
     peers.shutdown()?;
     lab.say("compare: kept columns; the export matches its reviewed version byte for byte");
     outer.settled(supervisor, lab, "compare")

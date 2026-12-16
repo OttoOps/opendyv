@@ -8,20 +8,26 @@ use crate::glyphs::{self, HEIGHT, WIDTH};
 use crate::record::Event;
 
 pub const BAND_HEIGHT: usize = 160;
+pub const SEGMENTS: usize = 4;
 const BACKGROUND: u32 = 0x1a1a1a;
 const LINE_HEIGHT: usize = 34;
 
-pub fn band(text: &str) -> Rgb {
+pub fn band(text: &str) -> [Rgb; SEGMENTS] {
     let hash = text
         .bytes()
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3));
-    let level = |shift: u32| 40 + ((hash >> shift) & 3) as u8 * 60;
-    Rgb::new(level(0), level(8), level(16))
+    let level = |index: usize| 40 + ((hash >> (index * 5)) & 3) as u8 * 60;
+    std::array::from_fn(|segment| Rgb::new(level(segment * 3), level(segment * 3 + 1), level(segment * 3 + 2)))
 }
 
 pub fn render(text: &str, dirty: bool, buffer: &mut [u32]) {
     buffer.fill(BACKGROUND);
-    buffer[..WIDTH * BAND_HEIGHT].fill(band(text).to_xrgb());
+    let colors = band(text);
+    for row in buffer[..WIDTH * BAND_HEIGHT].as_chunks_mut::<WIDTH>().0 {
+        for (segment, color) in row.as_chunks_mut::<{ WIDTH / SEGMENTS }>().0.iter_mut().zip(colors) {
+            segment.fill(color.to_xrgb());
+        }
+    }
     let title = if dirty { "notes.txt *" } else { "notes.txt" };
     glyphs::draw(buffer, 64, BAND_HEIGHT + 16, title);
     let mut y = BAND_HEIGHT + 16 + LINE_HEIGHT * 2;
