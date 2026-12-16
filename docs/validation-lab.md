@@ -341,7 +341,14 @@ with Linux 7.3, and they measure machine time with a scripted mock peer.
 They do not include a person's review time, and peak RSS sums `VmRSS` over
 the process tree sampled every 50 ms.
 
-| Run | Wall time | Peak RSS | Setup | Edits | Review | Correction |
+The phases end at different points in the two runs. Fork setup lasts until
+every branch's application has drawn its window, so it includes the ghost
+and application start, and the edit phase covers only the typing until
+every branch completes. Manual setup covers only the copies, so its edit
+phase includes three whole sessions, each with its own ghost start and
+stop.
+
+| Run | Wall time | Peak RSS | Setup | Edit | Review | Correction |
 | --- | --- | --- | --- | --- | --- | --- |
 | `fork`, 1 branch | 0.9 s | 140 MiB | 0.38 s | 0.09 s | 0.02 s | 0.42 s |
 | `fork`, 3 branches | 1.0 s | 265 MiB | 0.39 s | 0.13 s | 0.02 s | 0.43 s |
@@ -349,8 +356,8 @@ the process tree sampled every 50 ms.
 
 Three concurrent branches took about the same wall time as one and used
 about twice the memory. The manual baseline used less memory because it
-ran one unconfined ghost at a time, and its edits took about ten times as
-long as three branches in parallel.
+ran one unconfined ghost at a time, and it took about twice the wall time
+of three branches because it ran its sessions one after another.
 
 ## GUI, capture and input checks
 
