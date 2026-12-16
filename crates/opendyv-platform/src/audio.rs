@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc as std_mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -942,6 +942,7 @@ struct PlaybackDecoderState {
 }
 
 struct PlaybackRing {
+    shutdown_queue: Option<(usize, u64)>,
     samples: VecDeque<f32>,
     epoch: (u64, u64),
     server_epoch: Option<(u64, u64)>,
@@ -1021,6 +1022,7 @@ impl AudioPlaybackBuffer {
                     reset_count: 0,
                 }),
                 ring: Mutex::new(PlaybackRing {
+                    shutdown_queue: None,
                     samples: VecDeque::with_capacity(max_samples.min(OPUS_SAMPLE_RATE as usize * ch)),
                     epoch: initial_epoch,
                     server_epoch: None,
@@ -1172,7 +1174,7 @@ impl AudioPlaybackBuffer {
         }
         let ch = usize::from(self.inner.output_channels);
         let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
-        if self.current_epoch_pair() != epoch {
+        if ring.shutdown_queue.is_some() || self.current_epoch_pair() != epoch {
             return None;
         }
         if ring.epoch != epoch {
@@ -1201,13 +1203,23 @@ impl AudioPlaybackBuffer {
 
     /// Immediately flushes all queued playback audio and invalidates any in-flight decode from before the clear.
     pub fn clear(&self) {
-        self.clear_and_count();
+        let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
+        self.clear_locked(&mut ring);
     }
 
-    fn clear_and_count(&self) -> (usize, u64) {
+    fn flush_for_shutdown(&self) -> (usize, u64) {
+        let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(counts) = ring.shutdown_queue {
+            return counts;
+        }
+        let counts = self.clear_locked(&mut ring);
+        ring.shutdown_queue = Some(counts);
+        counts
+    }
+
+    fn clear_locked(&self, ring: &mut PlaybackRing) -> (usize, u64) {
         // Hold `ring` while advancing `clear_epoch` and emptying the queue so a concurrent push
         // observing the new epoch cannot enqueue samples before `ring.samples.clear()` runs.
-        let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
         let previous = self.inner.clear_epoch.fetch_add(1, Ordering::AcqRel);
         let external = self.current_external_epoch();
         let queued = if ring.epoch == (previous, external) { ring.samples.len() } else { 0 };
@@ -1903,7 +1915,6 @@ struct PlaybackState {
 
 struct PlaybackSignal {
     failed: AtomicBool,
-    shutdown_queue: OnceLock<(usize, u64)>,
     state: Mutex<PlaybackState>,
     condvar: Condvar,
     running: AtomicBool,
@@ -1927,7 +1938,6 @@ impl PlaybackSignal {
     ) -> Self {
         Self {
             failed: AtomicBool::new(false),
-            shutdown_queue: OnceLock::new(),
             state: Mutex::new(PlaybackState { stopped: false, last_error: None }),
             condvar: Condvar::new(),
             running: AtomicBool::new(true),
@@ -1955,10 +1965,6 @@ impl PlaybackSignal {
 
     fn notify_flush(&self) {
         self.flush_notify.notify_one();
-    }
-
-    fn flush_for_shutdown(&self, buffer: &AudioPlaybackBuffer) -> (usize, u64) {
-        *self.shutdown_queue.get_or_init(|| buffer.clear_and_count())
     }
 
     fn begin_activation(&self) -> bool {
@@ -2209,7 +2215,7 @@ impl AudioPlaybackSink {
                 }
                 drop(state);
 
-                worker_signal.flush_for_shutdown(&buffer);
+                buffer.flush_for_shutdown();
                 drop(stream);
                 worker_signal.running.store(false, Ordering::Release);
             })
@@ -2355,7 +2361,7 @@ impl AudioPlaybackSink {
     /// callback totals. The clear count excludes the flushes performed by shutdown.
     pub fn stop_with_snapshot(&mut self) -> (AudioPlaybackSinkSnapshot, usize) {
         let running = self.is_running();
-        let (queued, clears) = self.signal.flush_for_shutdown(&self.buffer);
+        let (queued, clears) = self.buffer.flush_for_shutdown();
         self.stop_worker();
         let mut snapshot = self.snapshot();
         if running && snapshot.state == AudioPlaybackSinkState::Stopped {
@@ -2367,7 +2373,7 @@ impl AudioPlaybackSink {
 
     /// Deterministically flushes playback audio, drops the native audio stream, and joins the worker thread.
     pub fn stop(&mut self) {
-        self.signal.flush_for_shutdown(&self.buffer);
+        self.buffer.flush_for_shutdown();
         self.stop_worker();
     }
 
@@ -6316,6 +6322,29 @@ mod tests {
         assert_eq!(capture4.last_error().as_deref(), Some("microphone unplugged"));
         assert!(rx4.blocking_recv().is_none(), "runtime device error must close capture frame receiver");
         capture4.stop();
+    }
+
+    #[test]
+    fn failure_between_admission_and_decode_cannot_refill_the_shutdown_queue() {
+        let mut encoder = OpusAudioEncoder::new().unwrap();
+        let frame =
+            encoder.encode_frame(&stereo_sine_frames(OPUS_SAMPLE_RATE, 440.0, OPUS_FRAME_SAMPLES_PER_CHANNEL)).unwrap();
+        let mut sink = AudioPlaybackSink::start_with_opener(AudioPlaybackConfig::default(), |max_dur, _| {
+            let buffer = AudioPlaybackBuffer::new(OPUS_SAMPLE_RATE, 2, max_dur)?;
+            Ok((AudioStreamFormat { sample_rate: OPUS_SAMPLE_RATE, channels: 2, device_name: None }, buffer, ()))
+        })
+        .unwrap();
+
+        // Pause the admitted push between the sink's running check and the buffer's epoch read.
+        assert!(sink.is_running());
+        sink.signal.fail("speaker disconnected".into());
+        sink.thread.take().unwrap().join().unwrap();
+        let accepted = sink.buffer.push_opus_for_epoch(&frame.opus, 0).unwrap();
+        let (snapshot, queued) = sink.stop_with_snapshot();
+        assert_eq!(snapshot.state, AudioPlaybackSinkState::Failed);
+        assert_eq!((accepted, sink.buffered_samples(), queued), (0, 0, 0));
+        assert_eq!(snapshot.playback.stale_after_decode, 1);
+        assert_eq!(snapshot.playback.buffer_clears, 0);
     }
 
     #[test]
