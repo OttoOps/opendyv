@@ -6,20 +6,24 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::GhostTarget;
+use super::{GhostTarget, WriterPause};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+const STARTUP: Duration = Duration::from_millis(50);
 
 #[derive(Serialize, Deserialize)]
 struct Identity {
     pid: u32,
     start: u64,
     scope: Option<String>,
+    #[serde(default)]
+    apps: Option<PathBuf>,
 }
 
 fn stat(pid: u32) -> io::Result<(u8, u32, u64)> {
@@ -78,71 +82,6 @@ fn signal(pid: u32, matches: impl FnOnce(u32, u64) -> bool, sig: i32) -> Result<
     Ok(true)
 }
 
-fn children(pid: u32) -> Result<Vec<u32>> {
-    let tasks = match fs::read_dir(format!("/proc/{pid}/task")) {
-        Ok(tasks) => tasks,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err.into()),
-    };
-    let mut result = Vec::new();
-    for task in tasks {
-        match fs::read_to_string(task?.path().join("children")) {
-            Ok(list) => {
-                for child in list.split_whitespace() {
-                    result.push(child.parse()?);
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(result)
-}
-
-pub struct WriterPause(Vec<OwnedFd>);
-
-impl Drop for WriterPause {
-    fn drop(&mut self) {
-        for fd in &self.0 {
-            if let Err(err) = send(fd, libc::SIGCONT) {
-                tracing::warn!("cannot resume ghost process: {err}");
-            }
-        }
-    }
-}
-
-impl WriterPause {
-    fn stop_descendants(root: u32) -> Result<Self> {
-        let mut pause = Self(Vec::new());
-        let mut stopped = std::collections::HashSet::new();
-        let until = Instant::now() + TIMEOUT;
-        loop {
-            let mut settled = true;
-            let mut parents = vec![root];
-            while let Some(parent) = parents.pop() {
-                for child in children(parent)? {
-                    let Some((fd, state, start)) = pin(child, |actual, _| actual == parent)? else {
-                        continue;
-                    };
-                    parents.push(child);
-                    if !matches!(state, b'T' | b't') {
-                        settled = false;
-                    }
-                    if !matches!(state, b'T' | b't') && stopped.insert((child, start)) {
-                        send(&fd, libc::SIGSTOP)?;
-                        pause.0.push(fd);
-                    }
-                }
-            }
-            if settled {
-                return Ok(pause);
-            }
-            ensure!(Instant::now() < until, "ghost applications did not pause");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-}
-
 fn systemctl(args: &[&str]) -> bool {
     let mut command = Command::new("systemctl");
     scrub(&mut command);
@@ -165,6 +104,10 @@ fn systemctl(args: &[&str]) -> bool {
 
 impl Identity {
     fn terminate(&self, dir: &Path) -> Result<()> {
+        if let Some(apps) = &self.apps {
+            ensure!(super::cgroup::owned(apps, &apps_name(dir)), "unexpected ghost application cgroup");
+            super::cgroup::kill(apps)?;
+        }
         if let Some(scope) = &self.scope {
             ensure!(scope == &scope_name(dir), "unexpected ghost scope");
             if systemctl(&["kill", "--signal=KILL", scope]) {
@@ -196,6 +139,10 @@ impl Identity {
 
 fn scope_name(dir: &Path) -> String {
     format!("opendyv-{}.scope", dir.file_name().unwrap().to_string_lossy())
+}
+
+fn apps_name(dir: &Path) -> String {
+    format!("opendyv-{}", dir.file_name().unwrap().to_string_lossy())
 }
 
 fn runtime_root() -> Result<PathBuf> {
@@ -295,10 +242,17 @@ fn scrub(command: &mut Command) {
     }
 }
 
+struct Confined {
+    workspace: PathBuf,
+    apps: Arc<super::cgroup::Apps>,
+    confinement: Option<super::confine::Confinement>,
+    launched: Vec<Child>,
+}
+
 pub(super) struct Supervisor {
     dir: PathBuf,
     _lock: File,
-    confine: Option<(super::confine::Ruleset, PathBuf)>,
+    confined: Option<Confined>,
     child: Option<Child>,
     identity: Option<Identity>,
     channel: Option<BufReader<UnixStream>>,
@@ -311,17 +265,20 @@ impl Supervisor {
             (16..=8192).contains(&width) && (16..=8192).contains(&height) && width * height <= 16_777_216,
             "invalid ghost dimensions"
         );
+        if writable.is_some() {
+            super::confine::check()?;
+        }
         let root = runtime_root()?;
         let (dir, lock) = reserve(&root)?;
         let mut this =
-            Self { dir, _lock: lock, confine: None, child: None, identity: None, channel: None, stopped: false };
+            Self { dir, _lock: lock, confined: None, child: None, identity: None, channel: None, stopped: false };
         let dir = &this.dir;
         ensure!(
             dir.to_str().is_some_and(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)))
                 && dir.as_os_str().len() < 72,
             "unsupported ghost runtime path"
         );
-        for sub in ["config", "data", "cache", "state", "home", "tmp"] {
+        for sub in ["config", "data", "cache", "state"] {
             fs::create_dir(dir.join(sub))?;
         }
         if let Some(workspace) = writable {
@@ -331,7 +288,13 @@ impl Supervisor {
                 !dir.starts_with(&workspace) && !workspace.starts_with(dir),
                 "ghost workspace overlaps the ghost runtime directory"
             );
-            this.confine = Some((super::confine::Ruleset::new(&[dir, &workspace])?, workspace));
+            for sub in ["", "home", "tmp", "run", "config", "data", "cache", "state"] {
+                fs::DirBuilder::new().mode(0o700).create(dir.join("app").join(sub))?;
+            }
+            let bus = dir.join("bus");
+            fs::write(dir.join("dbus.conf"), include_str!("dbus.conf").replace("BUS_PATH", &bus.to_string_lossy()))?;
+            let apps = super::cgroup::Apps::create(&apps_name(dir))?;
+            this.confined = Some(Confined { workspace, apps, confinement: None, launched: Vec::new() });
         }
         let dir = &this.dir;
         fs::write(
@@ -341,13 +304,25 @@ impl Supervisor {
             ),
         )?;
         fs::write(dir.join("supervisor.sh"), include_str!("supervisor.sh"))?;
-        let scope = (this.confine.is_none()
-            && crate::probe_ghost_readiness().systemd_run
-            && systemctl(&["show", "--property=Version"]))
-        .then(|| scope_name(dir));
+        let scope = (crate::probe_ghost_readiness().systemd_run && systemctl(&["show", "--property=Version"]))
+            .then(|| scope_name(dir));
         this.spawn(scope)?;
         let target = this.wait_for_display(width, height)?;
+        if let Some(confined) = &mut this.confined {
+            let app = this.dir.join("app");
+            let bus = this.dir.join("bus");
+            confined.confinement = Some(super::confine::Confinement::new(
+                &[&app, &confined.workspace],
+                &[&target.wayland, &bus],
+                &confined.apps.path().join("cgroup.procs"),
+            )?);
+        }
         Ok((this, target))
+    }
+
+    /// Where launches keep private browser and editor profiles.
+    pub fn profiles(&self) -> PathBuf {
+        if self.confined.is_some() { self.dir.join("app") } else { self.dir.clone() }
     }
 
     fn handshake(&mut self, scope: Option<&str>) -> Result<(u32, BufReader<UnixStream>)> {
@@ -363,22 +338,21 @@ impl Supervisor {
         control.set_read_timeout(Some(TIMEOUT))?;
         control.set_write_timeout(Some(TIMEOUT))?;
         command.arg(self.dir.join("supervisor.sh")).arg(&self.dir);
-        if let Some((_, workspace)) = &self.confine {
-            command.arg("confined").current_dir(workspace);
+        if self.confined.is_some() {
+            command.arg("confined");
         }
         command
             .stdin(OwnedFd::from(remote.try_clone()?))
             .stdout(OwnedFd::from(remote))
             .stderr(Stdio::null())
             .process_group(0);
-        let confine = self.confine.as_ref().map(|(ruleset, _)| ruleset.fd());
         // Only the dedicated child adopts orphaned descendants. Never change the GUI's reaping policy.
         unsafe {
-            command.pre_exec(move || {
+            command.pre_exec(|| {
                 if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                confine.map_or(Ok(()), super::confine::enforce)
+                Ok(())
             });
         }
         let child = command.spawn()?;
@@ -404,7 +378,8 @@ impl Supervisor {
             }
             result => result?,
         };
-        let identity = Identity { pid, start: process(pid)?.1, scope };
+        let apps = self.confined.as_ref().map(|confined| confined.apps.path().to_owned());
+        let identity = Identity { pid, start: process(pid)?.1, scope, apps };
         fs::write(self.dir.join("owner.tmp"), serde_json::to_vec(&identity)?)?;
         fs::rename(self.dir.join("owner.tmp"), self.dir.join("owner.json"))?;
         self.identity = Some(identity);
@@ -439,37 +414,96 @@ impl Supervisor {
         }
     }
 
-    pub fn launch(&mut self, wayland: &Path, args: &[String]) -> Result<()> {
+    fn request(&mut self, request: &str) -> Result<String> {
         let mut channel = self.channel.take().context("ghost supervisor unavailable")?;
+        channel.get_mut().write_all(request.as_bytes())?;
+        let mut response = String::new();
+        channel.read_line(&mut response)?;
+        self.channel = Some(channel);
+        Ok(response.trim().to_owned())
+    }
+
+    pub fn launch(&mut self, wayland: &Path, args: &[String]) -> Result<()> {
+        if self.confined.is_some() {
+            return self.launch_confined(wayland, args);
+        }
         let mut request = format!("{}\n{}\n", wayland.display(), args.len());
         for arg in args {
             request.push_str(arg);
             request.push('\n');
         }
-        channel.get_mut().write_all(request.as_bytes())?;
-        let mut response = String::new();
-        channel.read_line(&mut response)?;
-        self.channel = Some(channel);
+        let response = self.request(&request)?;
         ensure!(
-            response.trim() != "delay-failed",
+            response != "delay-failed",
             "cannot check ghost application startup, ensure sleep supports fractional seconds on PATH"
         );
-        if let Some(code) = response.trim().strip_prefix("failed ") {
-            anyhow::bail!("ghost application failed at startup with exit status {code}");
+        if let Some(code) = response.strip_prefix("failed ") {
+            bail!("ghost application failed at startup with exit status {code}");
         }
-        response.trim().parse::<u32>().context("ghost session ended before launch")?;
+        response.parse::<u32>().context("ghost session ended before launch")?;
+        Ok(())
+    }
+
+    fn launch_confined(&mut self, wayland: &Path, args: &[String]) -> Result<()> {
+        ensure!(!self.stopped, "ghost desktop stopped");
+        let confined = self.confined.as_ref().context("ghost desktop is not confined")?;
+        ensure!(!confined.apps.paused(), "cannot launch a ghost application while its writers are paused");
+        ensure!(self.request("\n")? == "alive", "ghost session ended before launch");
+        let confined = self.confined.as_mut().context("ghost desktop is not confined")?;
+        let confinement = confined.confinement.as_ref().context("ghost confinement is not ready")?;
+        let (program, args) = args.split_first().context("empty ghost launch command")?;
+        let (dir, app) = (&self.dir, self.dir.join("app"));
+        let mut command = Command::new(program);
+        scrub(&mut command);
+        command
+            .args(args)
+            .env("XDG_RUNTIME_DIR", app.join("run"))
+            .env("HOME", app.join("home"))
+            .env("TMPDIR", app.join("tmp"))
+            .env("XDG_CONFIG_HOME", app.join("config"))
+            .env("XDG_DATA_HOME", app.join("data"))
+            .env("XDG_CACHE_HOME", app.join("cache"))
+            .env("XDG_STATE_HOME", app.join("state"))
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("XDG_CURRENT_DESKTOP", "sway")
+            .env("WAYLAND_DISPLAY", wayland)
+            .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", dir.join("bus").display()))
+            .current_dir(&confined.workspace)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        // SAFETY: the hook only makes async-signal-safe syscalls, and the confinement outlives the spawn.
+        unsafe {
+            command.pre_exec(confinement.hook());
+        }
+        let mut child = command.spawn().context("cannot start the confined ghost application")?;
+        std::thread::sleep(STARTUP);
+        let status = child.try_wait()?;
+        confined.launched.push(child);
+        if let Some(status) = status.filter(|status| !status.success()) {
+            let code = status.code().map_or_else(|| status.to_string(), |code| code.to_string());
+            bail!("ghost application failed at startup with exit status {code}");
+        }
         Ok(())
     }
 
     pub fn pause(&self) -> Result<WriterPause> {
         ensure!(!self.stopped, "ghost desktop stopped");
-        let identity = self.identity.as_ref().context("ghost supervisor unavailable")?;
-        WriterPause::stop_descendants(identity.pid)
+        let confined = self.confined.as_ref().context("only a confined ghost can pause its writers")?;
+        confined.apps.freeze()
     }
 
     pub fn stop(&mut self) -> Result<()> {
         if self.stopped {
             return Ok(());
+        }
+        if let Some(confined) = &mut self.confined {
+            super::cgroup::kill(confined.apps.path())?;
+            for child in &mut confined.launched {
+                child.wait()?;
+            }
+            confined.launched.clear();
         }
         if let Some(identity) = &self.identity {
             identity.terminate(&self.dir)?;
@@ -663,7 +697,7 @@ setsid -f sh -c 'echo "$$" > "$OPENDYV_GHOST_TEST_DIR/detached"; exec sleep 60'
         let stale = root.path().join("ghost-stale");
         fs::create_dir(&stale).unwrap();
         let mut unrelated = Command::new("sleep").arg("10").spawn().unwrap();
-        let fake = Identity { pid: unrelated.id(), start: 0, scope: None };
+        let fake = Identity { pid: unrelated.id(), start: 0, scope: None, apps: None };
         fs::write(stale.join("owner.json"), serde_json::to_vec(&fake).unwrap()).unwrap();
         let (_new, _guard2) = reserve(root.path()).unwrap();
         assert!(unrelated.try_wait().unwrap().is_none());

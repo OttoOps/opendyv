@@ -1,4 +1,4 @@
-# 0004. Confine fork branch ghosts with Landlock
+# 0004. Confine fork branch applications with Landlock, seccomp and a cgroup
 
 Date: 2026-12-16
 
@@ -9,46 +9,78 @@ Status: Accepted
 A fork branch runs its applications in a ghost desktop (ADR-0003) and
 edits a private copy of one checkpoint. The user compares the branches
 and exports one. ADR-0003 leaves the user's home directory writable, so
-an edit could land outside the copy and survive a discarded branch. The
-confinement has to work in unprivileged containers and without new
-dependencies or helper binaries.
+an edit could land outside the copy and survive a discarded branch.
+Review and export also need the branch to hold still: an application
+that keeps writing after the user approves a preview could change what
+gets exported. The confinement has to work in unprivileged containers
+and without new dependencies or helper binaries.
 
 ## Decision
 
-Start each branch ghost under one Landlock domain, applied between fork
-and exec of its supervisor and inherited by sway, the private bus and
-every application. The domain allows writes only below the branch
-workspace and the ghost's private runtime directory, plus regular files
-in `/dev/shm`, which wlroots needs for its buffers, and `/dev/null`.
-`HOME` and `TMPDIR` point into the runtime directory and applications
-start in the workspace.
+Confine each application, not the whole ghost. The supervisor, sway and
+the private bus run as ADR-0003 describes. opendyv starts every branch
+application itself, and between fork and exec it:
 
-Require Landlock ABI 9. Earlier ABIs cannot stop a branch process from
-connecting to a pathname socket outside the ghost, such as the user's
-session bus, and asking a service there to write on its behalf. The
-domain also scopes abstract sockets and signals to the ghost. When the
-kernel lacks Landlock or reports an older ABI, starting a branch fails
-with an error that names the missing ABI. Nothing falls back to an
-unconfined ghost. A confined ghost skips the systemd scope, because
-systemd-run cannot reach the user manager from inside the domain. The
-supervisor remains a child subreaper for cleanup.
+1. moves the process into a cgroup that holds only that ghost's
+   applications,
+2. marks every inherited descriptor close-on-exec,
+3. sets no-new-privileges and enters a Landlock domain, and
+4. installs a seccomp filter.
 
-Pause a branch's writers by stopping every descendant of the supervisor
-with SIGSTOP until a full pass finds them all stopped, then resume them
-with SIGCONT. Each process is held by a pidfd so a reused PID never
-receives a signal. A completed branch stays paused until it continues,
-so its review and export see the bytes the user approved.
+The Landlock domain allows writes only below the branch workspace and
+an application directory inside the ghost, which holds `HOME`, `TMPDIR`,
+`XDG_RUNTIME_DIR` and the XDG data directories, plus writes to
+`/dev/null`. It allows connections to only two pathname sockets: the
+ghost's Wayland display and its private bus. Sway's IPC socket, the
+user's session bus and every other socket stay out of reach, and so do
+abstract sockets and processes outside the domain. Applications start
+in the workspace.
+
+Landlock does not cover file metadata, so the seccomp filter refuses
+the calls that change it on any file: `chmod`, `chown`, timestamp and
+extended attribute calls, and the filesystem flag, attribute and btrfs
+`ioctl` families. It also refuses `io_uring`, which could reach those
+operations without a system call. A system call from another
+architecture ABI kills the process.
+
+The private bus of a confined ghost loads a configuration with no
+service directories, so an application cannot get a service activated
+outside the confinement.
+
+Require Landlock ABI 9, x86_64 or aarch64, and a writable cgroup v2
+below opendyv's own cgroup with the freezer and kill files (Linux 5.14).
+Earlier Landlock ABIs cannot stop an application from connecting to a
+pathname socket outside the ghost, such as the user's session bus, and
+asking a service there to write on its behalf. When any requirement is
+missing, starting a branch fails with an error that names it. Nothing
+falls back to an unconfined application.
+
+Pause a branch's writers by freezing its application cgroup and waiting
+until the kernel reports it frozen. A frozen process cannot run, so no
+signal it sent itself or arranged in advance can resume it. Sway keeps
+running, so the final preview frame shows the frozen state. Launching
+an application while a pause is held fails. A completed branch stays
+frozen from before its final frame until it continues, so the preview,
+the review and the export all see the bytes the user approved.
+
+Stop a branch with `cgroup.kill`, which reaches every application
+however it detached. The cgroup path is recorded with the ghost's owner
+identity, so stale cleanup after a crash kills and removes it too.
 
 ## Consequences
 
-Fork comparisons need a kernel with Landlock ABI 9 or newer. Hosts and
-CI runners on older kernels refuse to start branches.
+Fork comparisons need Linux with Landlock ABI 9, cgroup v2 delegated to
+the user, and an x86_64 or aarch64 CPU. Hosts, containers and CI
+runners without them refuse to start branches. Docker containers need a
+writable cgroup namespace to run the confined tests.
 
-Applications cannot write to `/tmp`, `/dev/shm` directories or devices
-other than `/dev/null`. Programs that need GPU device nodes, a system
-bus or the user's audio server lose those features inside a branch.
-Network access is unchanged, so a branch can still reach local TCP
-services.
+Applications cannot write to `/tmp`, `/dev/shm` or devices other than
+`/dev/null`, and cannot connect to the user's audio server, system bus,
+or other local services on pathname or abstract sockets. Programs lose
+those features inside a branch. Programs that change file modes,
+timestamps or extended attributes get `EPERM`, also inside the
+workspace, so an editor that preserves a file's mode on save may report
+an error.
 
-Files written to `/dev/shm` outside the branch are volatile but shared
-with the user's other processes.
+Network access is unchanged, so a branch can still reach local TCP and
+UDP services, and a service listening there could write on its behalf.

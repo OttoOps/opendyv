@@ -155,10 +155,12 @@ impl BranchRunner for GhostRunner {
             Some(Ending::Failed(error)) => bail!("{error}"),
             Some(Ending::Closed) | None => bail!("session ended before the task finished"),
         }
+        {
+            let mut desktop = workspace.guard.lock();
+            desktop.parked = Some(desktop.ghost.pause_writers()?);
+        }
         let width = self.size.0;
         let frame = tokio::task::spawn_blocking(move || final_frame(&target, width)).await??;
-        let mut desktop = workspace.guard.lock();
-        desktop.parked = Some(desktop.ghost.pause_writers()?);
         Ok(encode_frame(branch.id, &frame))
     }
 }
@@ -305,7 +307,10 @@ mod tests {
     fn ready() -> bool {
         let setsid = std::env::var_os("PATH")
             .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("setsid").is_file()));
-        setsid && probe_ghost_readiness().check.status == ReadinessStatus::Ready
+        let workspace = tempfile::tempdir().unwrap();
+        setsid
+            && probe_ghost_readiness().check.status == ReadinessStatus::Ready
+            && GhostDesktop::start_confined(SIZE.0, SIZE.1, workspace.path()).is_ok()
     }
 
     fn update(id: &str, command: CommandBody) -> CommandUpdate {
@@ -355,18 +360,19 @@ mod tests {
                 &app,
                 r#"#!/bin/sh
 w="$4"
+ghost=${WAYLAND_DISPLAY%/*}
 echo edited > "$w/draft"
-echo leak > "$5/leak"
-printf '%s' "$XDG_RUNTIME_DIR" > "$w/runtime"
+(echo leak > "$5/leak") 2>/dev/null
+printf '%s' "$ghost" > "$w/runtime"
 setsid -f sh -c '
 echo $$ > "$0/writer"
 n=0
 while :; do
-    [ -S "$XDG_RUNTIME_DIR/eis" ] && : > "$0/input-opened"
+    [ -S "$1/eis" ] && : > "$0/input-opened"
     n=$((n+1))
     echo $n > "$0/counter"
     sleep 0.01
-done' "$w"
+done' "$w" "$ghost"
 exec sleep 60
 "#,
             )
