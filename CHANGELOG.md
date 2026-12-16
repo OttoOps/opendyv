@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0](https://github.com/OttoOps/opendyv/compare/v0.15.0...v0.16.0) - 2026-12-16
+
+### Added
+
+- *(cli)* verify and apply standalone updates
+
+### Fixed
+
+- *(cli)* respect WinGet portable install roots
+- *(cli)* guard update staging and cancellation
+- count visible marks and drawing anchors
+- render text1 labels and report ink outcomes
+- decode ink streams and redact wire errors
+- scope Wayland warnings to capture sessions
+
 ## [0.15.0](https://github.com/OttoOps/opendyv/compare/v0.14.0...v0.15.0) - 2026-12-16
 
 ### Added
