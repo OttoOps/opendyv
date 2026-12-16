@@ -22,9 +22,9 @@ use opendyv_auth::{
 };
 use opendyv_platform::{
     AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot, DesktopCommandExecutor,
-    DisplayDiscovery, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, GhostDesktop, GhostPreview,
-    GhostTarget, H264ScreenCapturer, InputBackendKind, OverlayState, PictureSize, PlatformError, detect_display_server,
-    detect_input_backend, list_displays_detailed,
+    DesktopOverlay, DisplayDiscovery, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, GhostDesktop,
+    GhostPreview, GhostTarget, H264ScreenCapturer, InputBackendKind, OverlayLink, OverlayState, PictureSize,
+    PlatformError, detect_display_server, detect_input_backend, list_displays_detailed,
 };
 use opendyv_protocol::{
     ClientEvent, CloseReason, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming,
@@ -70,6 +70,7 @@ pub struct RunOptions {
     pub max_width: u32,
     pub dry_run: bool,
     pub no_video: bool,
+    pub desktop_overlay: bool,
     pub no_audio: bool,
     pub audio_summary: bool,
     pub outbound_audio_summary: bool,
@@ -589,7 +590,7 @@ impl SessionCapture {
     fn open(
         target: ExecutorConfig,
         preview: GhostPreview,
-        overlay: Arc<OverlayState>,
+        overlay: (Arc<OverlayState>, Option<OverlayLink>),
         max_width: u32,
         fps: u32,
         cancel: &AtomicBool,
@@ -600,7 +601,11 @@ impl SessionCapture {
             None => H264ScreenCapturer::open_display_cancellable(&display, max_width, fps, Some(cancel))?,
         };
         let mut capture = Self { video, display };
+        let (overlay, desktop) = overlay;
         capture.video.set_annotations(overlay);
+        if let Some(link) = desktop {
+            capture.video.set_desktop_overlay(link);
+        }
         let frame = capture.frame(cancel)?;
         if target.ghost.is_some() && (frame.width, frame.height) != (capture.display.width, capture.display.height) {
             info!(
@@ -4506,6 +4511,29 @@ async fn run_authenticated(
     Ok(())
 }
 
+fn start_desktop_overlay(
+    display: &DisplayInfo,
+    overlay: &Arc<OverlayState>,
+    observe: Option<&Observer>,
+) -> Option<DesktopOverlay> {
+    match DesktopOverlay::start(display, Arc::clone(overlay)) {
+        Ok(window) => {
+            info!(backend = window.backend(), "Showing annotations on the shared display");
+            Some(window)
+        }
+        Err(reason) => {
+            let line = sanitize_terminal_text(&format!(
+                "Annotations stay off the local screen ({reason}); the video and the launcher preview still show them"
+            ));
+            warn!("{line}");
+            if let Some(observe) = observe {
+                observe(SessionEvent::Log(line));
+            }
+            None
+        }
+    }
+}
+
 fn finish_ghost(session: Result<()>, cleanup: Result<(), PlatformError>) -> Result<()> {
     match (session, cleanup) {
         (result, Ok(())) => result,
@@ -4523,6 +4551,7 @@ async fn run_on_desktop(
     ghost: Option<(Option<&mut GhostDesktop>, GhostOptions)>,
     recording: &mut Option<crate::procedure::SessionTrace>,
 ) -> Result<()> {
+    let on_desktop = ghost.is_none();
     let (config, preview) = match ghost {
         Some((desktop, ghost)) => {
             let target = match desktop {
@@ -4550,6 +4579,9 @@ async fn run_on_desktop(
     let primary = &config.display;
     let overlay = hooks.as_ref().map(|hooks| hooks.overlay.clone()).unwrap_or_default();
     let executor = DesktopCommandExecutor::new(config.clone(), Arc::clone(&overlay))?;
+    let desktop_overlay = (on_desktop && opts.desktop_overlay)
+        .then(|| start_desktop_overlay(primary, &overlay, hooks.as_ref().map(|hooks| &hooks.observe)))
+        .flatten();
 
     info!(
         display_width = primary.width,
@@ -4584,7 +4616,7 @@ async fn run_on_desktop(
 
     let (frame_tx, mut frame_rx) = mpsc::channel(4);
     let fps = opts.fps.max(1);
-    let annotations = Arc::clone(&overlay);
+    let annotations = (Arc::clone(&overlay), desktop_overlay.as_ref().map(DesktopOverlay::link));
     let startup = connect_with_capture(
         opts.no_video,
         Duration::from_secs_f64(1.0 / f64::from(fps)),

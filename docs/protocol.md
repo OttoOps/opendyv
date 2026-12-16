@@ -181,7 +181,7 @@ pixels of the last picture it sent, which can be smaller than the desktop. The c
 moves the pointer to the desktop point under each pixel and scales relative offsets
 by the same ratio. A point with both coordinates between `0` and `1` stays a fraction
 of the display. Pixel coordinates in drawing commands address the same picture, and
-both the launcher preview and the video draw them there. The eraser compares
+the launcher preview, the desktop overlay window and the video draw them there. The eraser compares
 points in pixels of that picture, so it treats a point between `0` and `1` as the
 same fraction of the picture. Before the client sends video, the eraser uses the
 display's own size as the picture size.
