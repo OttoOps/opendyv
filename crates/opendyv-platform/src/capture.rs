@@ -26,7 +26,6 @@ const H264_LEVEL_3_1_MAX_MBPS: u64 = 108_000;
 const H264_LEVEL_3_1_MAX_AXIS_PX: u32 = 169 * 16;
 const MIN_TARGET_BITRATE_BPS: u32 = 250_000;
 const MAX_TARGET_BITRATE_BPS: u32 = 8_000_000;
-const FIXED_WEIGHT_SCALE: u32 = 1 << 16;
 
 #[derive(Debug, Clone)]
 pub struct EncodedVideoFrame {
@@ -661,74 +660,6 @@ fn validate_rgba_frame(width: usize, height: usize, rgba: &[u8]) -> Result<(), P
     Ok(())
 }
 
-struct AxisTaps {
-    start: usize,
-    weights: Vec<u32>,
-}
-
-fn build_triangle_taps(src_len: usize, dst_len: usize) -> Vec<AxisTaps> {
-    let scale = src_len as f64 / dst_len as f64;
-    // Triangle (bilinear) filter: radius 1.0 for 1:1/upscaling, widened to `scale` for downscaling
-    // so >2x HiDPI reductions sample every contributing pixel without aliasing thin UI text.
-    let support = scale.max(1.0);
-    let inv_support = 1.0 / support;
-    let mut taps = Vec::with_capacity(dst_len);
-
-    for dst in 0..dst_len {
-        let center = (dst as f64 + 0.5) * scale - 0.5;
-        let left = (center - support).floor() as isize;
-        let right = (center + support).ceil() as isize;
-
-        let clamped_start = left.clamp(0, src_len as isize - 1) as usize;
-        let clamped_end = right.clamp(0, src_len as isize - 1) as usize;
-        let span = clamped_end - clamped_start + 1;
-        let mut raw = vec![0.0_f64; span];
-        let mut sum = 0.0_f64;
-
-        for idx in left..=right {
-            let dist = ((idx as f64) - center).abs() * inv_support;
-            let weight = (1.0 - dist).max(0.0);
-            if weight > 0.0 {
-                let clamped = idx.clamp(0, src_len as isize - 1) as usize;
-                raw[clamped - clamped_start] += weight;
-                sum += weight;
-            }
-        }
-
-        if sum <= 0.0 {
-            let nearest = center.round().clamp(0.0, (src_len - 1) as f64) as usize;
-            taps.push(AxisTaps { start: nearest, weights: vec![FIXED_WEIGHT_SCALE] });
-            continue;
-        }
-
-        let first_nz = raw.iter().position(|&w| w > 0.0).unwrap_or(0);
-        let last_nz = raw.iter().rposition(|&w| w > 0.0).unwrap_or(raw.len() - 1);
-        let trimmed = &raw[first_nz..=last_nz];
-        let start = clamped_start + first_nz;
-
-        // Quantize to fixed-point weights summing to exactly FIXED_WEIGHT_SCALE so uniform colors
-        // round-trip bit-exactly.
-        let mut weights = Vec::with_capacity(trimmed.len());
-        let mut weight_sum: u32 = 0;
-        let mut max_idx = 0usize;
-        let mut max_val = 0.0_f64;
-        for (i, &w) in trimmed.iter().enumerate() {
-            if w > max_val {
-                max_val = w;
-                max_idx = i;
-            }
-            let q = ((w / sum) * f64::from(FIXED_WEIGHT_SCALE)).floor() as u32;
-            weight_sum += q;
-            weights.push(q);
-        }
-        let remainder = FIXED_WEIGHT_SCALE.saturating_sub(weight_sum);
-        weights[max_idx] += remainder;
-
-        taps.push(AxisTaps { start, weights });
-    }
-    taps
-}
-
 /// Resamples an RGBA8 buffer from `src_w x src_h` to `dst_w x dst_h` using a separable
 /// bilinear/triangle filter. Returns `PlatformError::Capture` on invalid dimensions or buffer size.
 fn resample_rgba_triangle(
@@ -746,72 +677,23 @@ fn resample_rgba_triangle(
         return Ok(src.to_vec());
     }
 
-    let x_taps = build_triangle_taps(src_w, dst_w);
-    let y_taps = build_triangle_taps(src_h, dst_h);
+    use fast_image_resize::{
+        FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+        images::{Image, ImageRef},
+    };
 
-    let tmp_len = src_h
-        .checked_mul(dst_w)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| PlatformError::Capture("resampler intermediate buffer overflow".into()))?;
-    let dst_len = dst_h
-        .checked_mul(dst_w)
-        .and_then(|px| px.checked_mul(4))
+    let dimension = |n| u32::try_from(n).map_err(|_| PlatformError::Capture("image dimension overflow".into()));
+    dst_w
+        .checked_mul(dst_h)
+        .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| PlatformError::Capture("resampler output buffer overflow".into()))?;
-
-    let mut tmp = vec![0u8; tmp_len];
-    let half = FIXED_WEIGHT_SCALE / 2;
-
-    // Horizontal pass: src_w x src_h -> dst_w x src_h
-    for y in 0..src_h {
-        let src_row = &src[y * src_w * 4..(y + 1) * src_w * 4];
-        let tmp_row = &mut tmp[y * dst_w * 4..(y + 1) * dst_w * 4];
-        for (dx, tap) in x_taps.iter().enumerate() {
-            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
-            let base = tap.start * 4;
-            for (k, &w) in tap.weights.iter().enumerate() {
-                if w == 0 {
-                    continue;
-                }
-                let idx = base + k * 4;
-                r += u32::from(src_row[idx]) * w;
-                g += u32::from(src_row[idx + 1]) * w;
-                b += u32::from(src_row[idx + 2]) * w;
-                a += u32::from(src_row[idx + 3]) * w;
-            }
-            let di = dx * 4;
-            tmp_row[di] = ((r + half) >> 16) as u8;
-            tmp_row[di + 1] = ((g + half) >> 16) as u8;
-            tmp_row[di + 2] = ((b + half) >> 16) as u8;
-            tmp_row[di + 3] = ((a + half) >> 16) as u8;
-        }
-    }
-
-    // Vertical pass: dst_w x src_h -> dst_w x dst_h
-    let mut dst = vec![0u8; dst_len];
-    let row_bytes = dst_w * 4;
-    for (dy, tap) in y_taps.iter().enumerate() {
-        let dst_row = &mut dst[dy * row_bytes..(dy + 1) * row_bytes];
-        for dx in 0..dst_w {
-            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
-            let col_off = dx * 4;
-            for (k, &w) in tap.weights.iter().enumerate() {
-                if w == 0 {
-                    continue;
-                }
-                let idx = (tap.start + k) * row_bytes + col_off;
-                r += u32::from(tmp[idx]) * w;
-                g += u32::from(tmp[idx + 1]) * w;
-                b += u32::from(tmp[idx + 2]) * w;
-                a += u32::from(tmp[idx + 3]) * w;
-            }
-            dst_row[col_off] = ((r + half) >> 16) as u8;
-            dst_row[col_off + 1] = ((g + half) >> 16) as u8;
-            dst_row[col_off + 2] = ((b + half) >> 16) as u8;
-            dst_row[col_off + 3] = ((a + half) >> 16) as u8;
-        }
-    }
-
-    Ok(dst)
+    let src = ImageRef::new(dimension(src_w)?, dimension(src_h)?, src, PixelType::U8x4)
+        .map_err(|err| PlatformError::Capture(err.to_string()))?;
+    let mut dst = Image::new(dimension(dst_w)?, dimension(dst_h)?, PixelType::U8x4);
+    // Desktop alpha can be undefined. Filter RGB independently before converting to I420.
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)).use_alpha(false);
+    Resizer::new().resize(&src, &mut dst, &options).map_err(|err| PlatformError::Capture(err.to_string()))?;
+    Ok(dst.into_vec())
 }
 
 fn open_platform_backend_cancellable(

@@ -12,6 +12,7 @@ publish.workspace = true
 bytes.workspace = true
 cpal.workspace = true
 enigo.workspace = true
+fast_image_resize.workspace = true
 opendyv-protocol = { path = "../opendyv-protocol" }
 openh264.workspace = true
 opus-pure.workspace = true
