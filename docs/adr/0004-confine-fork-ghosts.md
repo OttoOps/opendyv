@@ -42,7 +42,10 @@ extended attribute calls, and every `ioctl` of the generic, XFS, btrfs,
 f2fs, FAT, bcachefs and OCFS2 filesystem families. Some of those change
 metadata without the write direction bit, such as setting an fscrypt
 policy, so the filter refuses the read-only ones too. It also refuses `io_uring`, which could reach those
-operations without a system call. A system call from another
+operations without a system call, and answers `clone3` with `ENOSYS`,
+because `CLONE_INTO_CGROUP` could start a process outside the ghost's
+cgroup, beyond freeze and kill. libc then falls back to `clone`, which
+cannot choose a cgroup. A system call from another
 architecture ABI kills the process.
 
 The private bus of a confined ghost loads a configuration with no
