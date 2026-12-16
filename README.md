@@ -92,21 +92,53 @@ opendyv does with your token, screen and input is in the
 
 ## Roadmap
 
-[Epic #15](https://github.com/OttoOps/opendyv/issues/15) tracks Linux bring-up.
-This table covers `main`. See the [release notes](https://github.com/OttoOps/opendyv/releases)
-for what shipped in each version.
+✅ available · 🆕 new in 0.21 or 0.22 · 🚧 in progress · 🗓️ planned · ⏸️ paused · ➖ not applicable
 
-| Area | Status | Details |
+This section covers `main`. Versions 0.21 and 0.22 are tagged and listed in
+the [changelog](CHANGELOG.md), but they have no GitHub Release yet, so the
+[latest release](https://github.com/OttoOps/opendyv/releases/latest) is still v0.20.0.
+
+### Platforms
+
+| | Linux x86_64 | Windows x64 | macOS |
+|---|---|---|---|
+| Build and CI | ✅ [CI and lab](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) | ✅ [CI with mock peer](https://ottoops.com/opendyv/platforms.html#windows) | ⏸️ [#199](https://github.com/OttoOps/opendyv/issues/199) |
+| Release download | ✅ `.tar.gz`, `.deb`, `.rpm` | ✅ portable ZIP | ⏸️ [#199](https://github.com/OttoOps/opendyv/issues/199) |
+| Verified downloads | ✅ [`SHA256SUMS`, provenance](https://ottoops.com/opendyv/getting-started.html#install-a-release) | ✅ [`SHA256SUMS`, provenance](https://ottoops.com/opendyv/getting-started.html#windows-zip) | ⏸️ [#199](https://github.com/OttoOps/opendyv/issues/199) |
+| Signed binaries | ➖ | 🗓️ [#197](https://github.com/OttoOps/opendyv/issues/197) | ⏸️ [#200](https://github.com/OttoOps/opendyv/issues/200) |
+| Store | ➖ | 🗓️ [#198](https://github.com/OttoOps/opendyv/issues/198) | ➖ |
+| Native desktop check | 🗓️ [checklist](https://ottoops.com/opendyv/validation-lab.html#native-ubuntu-desktop-smoke-checklist), unrecorded | 🗓️ [mixed DPI, audio](https://ottoops.com/opendyv/platforms.html#windows), unverified | ⏸️ |
+
+The Windows ZIP is unsigned until [#197](https://github.com/OttoOps/opendyv/issues/197) lands.
+The release workflow already builds the Store package, and
+[#198](https://github.com/OttoOps/opendyv/issues/198) covers the listing. macOS builds stay paused until
+[#199](https://github.com/OttoOps/opendyv/issues/199) and [#200](https://github.com/OttoOps/opendyv/issues/200).
+
+### What works today
+
+| Area | Feature | Notes |
 |---|---|---|
-| Linux sessions | Available | Sign in, stream H.264 video and control the desktop on X11 or Wayland. The client rechecks the display layout before sending input. |
-| Launcher | Available | Paste prompts on Wayland and preview streamed drawings and text labels in the launcher. |
-| Session audio | Available | The client sends microphone audio and plays incoming Opus audio. Spoken replies from Skydive remain unverified. |
-| Audio diagnostics | Available on `main` | Use `--outbound-audio-summary` for [microphone and send statistics](https://github.com/OttoOps/opendyv/issues/129) and `--audio-summary` for [receive and playback statistics](https://github.com/OttoOps/opendyv/issues/130). |
-| Linux distribution | Available | Choose a tarball, `.deb` or `.rpm` for Linux x86_64. `opendyv update` can upgrade standalone binaries. |
-| Automated Linux tests | Running in CI | The [offline lab](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) runs six scenarios against a mock Skydive server on X11 and headless Wayland. |
-| Native Ubuntu tests | Results unrecorded | The [desktop checklist](https://ottoops.com/opendyv/validation-lab.html#native-ubuntu-desktop-smoke-checklist) covers GNOME Wayland and native X11, including portal consent on Wayland and real audio devices on both desktops. |
-| Windows x64 | Portable ZIP available, Store packaging in CI | CI checks the [Windows client](https://ottoops.com/opendyv/platforms.html#windows) against a local mock peer. Mixed-DPI input and physical audio still need desktop verification. |
-| macOS | CI and releases paused | The source tree includes native capture and input backends. |
+| Sessions | ✅ Linux sessions | Sign in, stream H.264 video and control the desktop on X11 or Wayland. The client rechecks the display layout before sending input. |
+| | 🆕 Ghost desktops | Skydive works in a [private Sway desktop](https://ottoops.com/opendyv/platforms.html#ghost-desktops) while you keep yours. See the [launch options](https://ottoops.com/opendyv/cli.html#ghost-desktop-options). Linux only. |
+| | 🚧 Fork sessions | 0.22 adds checkpoint, export and recovery of fork workspaces. You can start a fork once the branch runner, GUI and CLI land in [#156](https://github.com/OttoOps/opendyv/issues/156). |
+| Launcher | ✅ Launcher | Paste prompts on Wayland and preview streamed drawings and text labels. |
+| | 🆕 Sharing choices | The [launcher](https://ottoops.com/opendyv/cli.html#opendyv-gui) says whether you share your screen, microphone or both before you connect. |
+| Automation | 🆕 Procedures | [Teach, run and verify](https://ottoops.com/opendyv/cli.html#opendyv-procedure) recorded procedures from the CLI or the launcher. |
+| | 🆕 MCP server | [`opendyv mcp`](https://ottoops.com/opendyv/cli.html#opendyv-mcp) serves Skydive tasks over stdio. Read the [trust boundary](https://ottoops.com/opendyv/security.html#mcp-trust-boundary) first. |
+| | 🆕 Runner events | Sessions report progress events and ask for confirmation asynchronously, which MCP progress and approvals use. |
+| Audio | ✅ Session audio | The client sends microphone audio and plays incoming Opus audio. Spoken replies from Skydive remain unverified. |
+| | ✅ Diagnostics | `--outbound-audio-summary` and `--audio-summary` report [send](https://ottoops.com/opendyv/troubleshooting.html#check-outbound-audio) and [playback](https://ottoops.com/opendyv/troubleshooting.html#visual-replies-without-sound) statistics. |
+| Install | ✅ Linux packages | Choose a tarball, `.deb` or `.rpm`. [`opendyv update`](https://ottoops.com/opendyv/cli.html#opendyv-update) upgrades standalone binaries. |
+| | 🆕 Windows packages | The packaged (MSIX) client [opens an idle launcher in dry run](https://ottoops.com/opendyv/cli.html#opendyv-gui) from the Start menu, ready for the Store listing in [#198](https://github.com/OttoOps/opendyv/issues/198). |
+| Testing | ✅ Offline lab | CI runs [six scenarios](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) against a mock Skydive server on X11 and headless Wayland. |
+| | 🗓️ Native Ubuntu | The [desktop checklist](https://ottoops.com/opendyv/validation-lab.html#native-ubuntu-desktop-smoke-checklist) covers GNOME Wayland and native X11, but no results are recorded yet. |
+
+### Up next
+
+- 🗓️ [Epic #196](https://github.com/OttoOps/opendyv/issues/196): signed macOS and Windows releases, 4 sub-issues
+- 🗓️ [Epic #180](https://github.com/OttoOps/opendyv/issues/180): pre-encoder privacy firewall, 12 sub-issues (#181-#192)
+- 🚧 [#156](https://github.com/OttoOps/opendyv/issues/156): fork sessions, with the branch runner in [PR #204](https://github.com/OttoOps/opendyv/pull/204)
+- 🗓️ Ghost desktop follow-ups: input takeover [#170](https://github.com/OttoOps/opendyv/issues/170), copy-on-write home [#171](https://github.com/OttoOps/opendyv/issues/171), concurrent ghosts [#172](https://github.com/OttoOps/opendyv/issues/172)
 
 ## Contributing
 
