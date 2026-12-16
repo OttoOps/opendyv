@@ -28,7 +28,8 @@ docs/build.sh
 
 To run the isolated Linux X11 and Wayland lab smoke tests locally, see
 [Validation lab](validation-lab.md). When changing `.github/workflows/`, run
-`actionlint` and `bash .github/scripts/test_ai_review_gate.sh`.
+`actionlint`, `bash .github/scripts/test_ai_review_gate.sh` and
+`python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'`.
 
 ## This site
 

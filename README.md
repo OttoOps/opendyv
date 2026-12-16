@@ -102,7 +102,7 @@ the [changelog](CHANGELOG.md), but they have no GitHub Release yet, so the
 
 | | Linux x86_64 | Windows x64 | macOS |
 |---|---|---|---|
-| Build and CI | ✅ [CI and lab](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) | ✅ [CI with mock peer](https://ottoops.com/opendyv/platforms.html#windows) | ⏸️ [#199](https://github.com/OttoOps/opendyv/issues/199) |
+| Build and CI | ✅ [CI and lab](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) | ✅ [CI with mock peer](https://ottoops.com/opendyv/platforms.html#windows) | ✅ [CI when a change touches macOS](https://ottoops.com/opendyv/platforms.html#macos) |
 | Release download | ✅ `.tar.gz`, `.deb`, `.rpm` | ✅ portable ZIP | ⏸️ [#199](https://github.com/OttoOps/opendyv/issues/199) |
 | Verified downloads | ✅ [`SHA256SUMS`, provenance](https://ottoops.com/opendyv/getting-started.html#install-a-release) | ✅ [`SHA256SUMS`, provenance](https://ottoops.com/opendyv/getting-started.html#windows-zip) | ⏸️ [#199](https://github.com/OttoOps/opendyv/issues/199) |
 | Signed binaries | ➖ | 🗓️ [#197](https://github.com/OttoOps/opendyv/issues/197) | ⏸️ [#200](https://github.com/OttoOps/opendyv/issues/200) |
@@ -111,7 +111,7 @@ the [changelog](CHANGELOG.md), but they have no GitHub Release yet, so the
 
 The Windows ZIP is unsigned until [#197](https://github.com/OttoOps/opendyv/issues/197) lands.
 The release workflow already builds the Store package, and
-[#198](https://github.com/OttoOps/opendyv/issues/198) covers the listing. macOS builds stay paused until
+[#198](https://github.com/OttoOps/opendyv/issues/198) covers the listing. macOS release builds stay paused until
 [#199](https://github.com/OttoOps/opendyv/issues/199) and [#200](https://github.com/OttoOps/opendyv/issues/200).
 
 ### What works today

@@ -9,11 +9,12 @@ Built by reverse-engineering the macOS-exclusive `Skydive.app`
 extracted specification.
 
 Status: early prototype (`0.x`), so CLI flags, crate APIs and internal wire
-adapters may still change. CI builds and tests Linux and Windows x64.
+adapters may still change. CI builds and tests Linux and Windows x64, and
+macOS arm64 when a change can behave differently there.
 The Linux lab checks the GUI, capture and input on X11 and headless Wayland.
 The Windows job streams the runner desktop to a local mock peer and checks
-the packaged executable. macOS CI and release builds remain paused
-([#15](https://github.com/OttoOps/opendyv/issues/15)).
+the packaged executable. macOS release builds remain paused
+([#199](https://github.com/OttoOps/opendyv/issues/199)).
 
 [Getting started](getting-started.md#install-a-release) explains how to
 verify and install the latest release. For changes between versions, see

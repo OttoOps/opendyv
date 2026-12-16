@@ -163,5 +163,6 @@ input on a mixed-DPI desktop.
 
 Grant **Screen Recording** and **Accessibility** permissions to your terminal
 or `opendyv` binary in **System Settings > Privacy & Security** before running
-a live capture or input session. CI does not build macOS during Linux bring-up
-([#15](https://github.com/OttoOps/opendyv/issues/15)).
+a live capture or input session. CI checks macOS arm64 on `macos-15` on every
+push to `main` and on pull requests whose diff can behave differently on macOS
+([ADR-0005](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0005-macos-ci-scope.md)).
