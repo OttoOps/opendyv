@@ -213,7 +213,8 @@ fn restrict(ruleset: RawFd, filter: &[libc::sock_filter]) -> io::Result<()> {
 /// Landlock does not cover metadata, so a seccomp filter refuses the calls that change it on any file.
 /// Some filesystem ioctls change metadata without the write direction bit, so whole ioctl families are refused.
 /// `clone3` could start a process in another cgroup, beyond freeze and kill, so it reports ENOSYS and libc falls
-/// back to `clone`, which cannot choose a cgroup. Terminal input injection is refused as well.
+/// back to `clone`, which cannot choose a cgroup. Native AIO reports ENOSYS too, because a request
+/// submitted before a freeze can still write afterwards. Terminal input injection is refused as well.
 mod filter {
     use anyhow::{Result, bail};
 
@@ -293,7 +294,10 @@ mod filter {
         if cfg!(target_arch = "x86_64") {
             body.push((JGE, X32, To::Kill, To::Next));
         }
-        body.push((JEQ, libc::SYS_clone3 as u32, To::Unsupported, To::Next));
+        body.extend(
+            [libc::SYS_clone3, libc::SYS_io_setup, libc::SYS_io_submit]
+                .map(|call| (JEQ, call as u32, To::Unsupported, To::Next)),
+        );
         body.extend(denied().into_iter().map(|call| (JEQ, call as u32, To::Deny, To::Next)));
         body.extend([
             (JEQ, libc::SYS_ioctl as u32, To::Next, To::Allow),
@@ -458,7 +462,12 @@ mod tests {
                 let mut args = [0u64; 11];
                 args[0] = 0x2_0000_0000;
                 args[10] = raw as u64;
-                let clone3 = errno(libc::syscall(libc::SYS_clone3, args.as_mut_ptr(), size_of_val(&args)));
+                let mut context: libc::c_ulong = 0;
+                let clone3 = [
+                    errno(libc::syscall(libc::SYS_clone3, args.as_mut_ptr(), size_of_val(&args))),
+                    errno(libc::syscall(libc::SYS_io_setup, 1, &mut context)),
+                    errno(libc::syscall(libc::SYS_io_submit, context, 0, std::ptr::null::<usize>())),
+                ];
                 let spawned = std::process::Command::new("/bin/true").status().unwrap().success();
                 (errors, clone3, spawned)
             }
@@ -468,7 +477,7 @@ mod tests {
         drop(ruleset);
         let (errors, clone3, spawned) = errors;
         assert_eq!(errors, [Some(libc::EPERM); 17]);
-        assert_eq!(clone3, Some(libc::ENOSYS));
+        assert_eq!(clone3, [Some(libc::ENOSYS); 3]);
         assert!(spawned);
         let after = fs::metadata(&outside).unwrap();
         assert_eq!(after.permissions(), before.permissions());

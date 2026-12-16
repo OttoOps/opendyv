@@ -48,7 +48,9 @@ policy, so the filter refuses the read-only ones too. It also refuses `io_uring`
 operations without a system call, and answers `clone3` with `ENOSYS`,
 because `CLONE_INTO_CGROUP` could start a process outside the ghost's
 cgroup, beyond freeze and kill. libc then falls back to `clone`, which
-cannot choose a cgroup. The filter also refuses `TIOCSTI` and
+cannot choose a cgroup. Native AIO (`io_setup`, `io_submit`) also
+reports `ENOSYS`, because a request submitted before a freeze could
+still write afterwards. The filter also refuses `TIOCSTI` and
 `TIOCLINUX`, which could type commands into a terminal outside the
 ghost. A system call from another
 architecture ABI kills the process.
