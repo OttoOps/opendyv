@@ -3,8 +3,9 @@
 The lab runs the compiled `opendyv` client against a local mock Skydive
 backend and WebRTC peer. It starts a private X11 desktop with Xvfb and
 Openbox or a headless Wayland desktop with Sway, PipeWire, a ScreenCast
-portal and an in-lab EIS server. Both run the same six
-[end-to-end scenarios](#automated-end-to-end-scenarios) without a Skydive
+portal and an in-lab EIS server. Both test the
+[order export procedure](#order-export-procedure) and the same six
+[session scenarios](#automated-end-to-end-scenarios) without a Skydive
 account. A separate [ghost isolation test](#ghost-isolation) runs two
 desktops at once. The [native Ubuntu checklist](#native-ubuntu-desktop-smoke-checklist)
 requires a separate pass on each desktop.
@@ -119,6 +120,86 @@ remove a device on every call. The seat then gains and loses its pointer
 before the lab window binds a `wl_pointer`, so the window never sees the
 events.
 
+## Order export procedure
+
+`lab/container x11` and `lab/container wayland` each test whether a
+procedure recorded on one desktop still works on another with different
+orders and a moved Export button. Only the procedure JSON crosses between
+the two desktops.
+
+### Order table and CSV dialog
+
+To try the Linux fixture yourself, use a disposable desktop with one
+1280x720 display at scale 1 and an empty working directory. Use synthetic
+data because the lab logs input events, including what you type.
+
+```sh
+cat > orders.csv <<'CSV'
+order_id,quantity,status,notes
+r38,41,open,pickup
+r52,9,closed,fragile
+r14,2,open,private
+CSV
+opendyv-lab --orders orders.csv --observer-port-file orders.port --export-x 918
+```
+
+`--orders` takes a CSV with that exact header and 1 to 10 unquoted rows.
+Each row needs four fields, a nonempty ID, an unsigned 32-bit quantity
+and status `open` or `closed`. The table runs fullscreen and conflicts
+with `--windowed`, `--invert` and `--redraw-ms`. Use `--export-x` to move
+the left edge of Export between 0 and 1040 pixels. It defaults to 64.
+`--duplicate-export` adds a second button with the same role and name.
+
+Click Export or press F2. Type a new absolute `.csv` path beside the
+source file into Filename. The dialog selects `order_id` and `quantity`
+by default. You can toggle either column or add `notes`. Save appears
+when the path has the right directory and extension and at least one
+column is selected. Click Save or press Enter to export the open orders.
+Esc cancels the dialog. The fixture refuses to overwrite a file.
+
+`--observer-port-file` is required with `--orders`. It names a new file
+where the fixture writes its loopback TCP port. Pass that number to
+`--ui-port` and use `--ui-scope orders/main/table`. For each control the
+observer checks which window owns its center. On X11 it follows the
+window tree at that point. On Wayland it queries Sway over `SWAYSOCK`
+and requires the focused fullscreen lab window with no other visible
+window covering the point. A live click requires `owns_center: true`.
+
+### Checks on both desktops
+
+1. On the author desktop, the mock peer receives video with audio off.
+   The runner approves a confirmation in a terminal, then the peer clicks
+   Export, types a path, clicks Save and sends `stop`. The runner checks
+   the CSV and the exact draft JSON. The draft contains two clicks and
+   a private text placeholder, with no targets or checks yet.
+2. The runner adds the targets, explanations, expected results and a
+   `csv_projection` check. It runs `procedure validate --reviewed` with
+   a new destination. A separate keyboard driver presses F2, types the
+   filename and presses Enter as each target appears. The verified copy
+   must match the edited draft except for its status. The runner checks
+   both files for the seeded token, approval, example data, paths and
+   media markers, then shuts down the desktop and removes its files.
+3. The import desktop starts with the rows above and Export at x=918
+   instead of 64. Review must print the imported procedure as a draft.
+   `procedure run --dry-run` must list all three actions. Teach must
+   advance on the alternate keyboard route. The event log must contain
+   only the learner's keys during guidance, with no input backend opened
+   by Teach or Validate.
+4. Live Run must show the steps and scope without the private path.
+   A wrong code must leave input closed. After fresh approval, the runner
+   checks both click locations and compares the CSV with the exact
+   header `order_id,quantity` and rows `r38,41` and `r14,2`. Interrupting
+   another run after step one must leave balanced input events and no
+   export. With duplicate Export buttons, Run must stop before either click.
+5. Verify must pass the correct export, fail a missing row and an extra
+   `notes` column, and report a missing source or output as unverifiable.
+   For Review, dry run and Verify, the runner checks for no input backend
+   activity, no input events and unchanged file contents and modification
+   times in the data directory.
+
+The [procedure smoke test](https://github.com/OttoOps/opendyv/blob/main/crates/opendyv-lab/src/bin/opendyv-lab-smoke/e2e/procedure.rs)
+contains the exact commands and expected results.
+
 ## Automated end-to-end scenarios
 
 The X11 and Wayland runs each perform these six checks. The runner
@@ -163,6 +244,9 @@ to `run` and `mcp` so WebRTC uses only host candidates.
    track, DataChannel and peer connection without a decode or connection
    failure. On Wayland the runner also checks for EIS disconnects and
    waits for the session's PipeWire video nodes to disappear.
+   A separate `SIGINT` case holds the same inputs during
+   `--record-procedure`. It must release them, exit nonzero and leave
+   no draft at the requested path.
 6. **`opendyv mcp`** runs a live `skydive_task` over stdio after
    `opendyv_doctor` reports readiness. The lab client approves the mock's
    `confirm` through `elicitation/create`, then checks the target log for
