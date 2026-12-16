@@ -61,10 +61,10 @@ such as `/etc/userdb`, must hold no records. If GDM's service is registered
 there, opendyv also asks GDM whether any greeter account uses the group, and
 the update stops if GDM doesn't answer. On a system opendyv can't confirm,
 such as one using `sss` or `ldap`, remove the group write permission
-instead. opendyv refuses setuid, setgid and hard-linked binaries, and a
-binary or directory with an extended access ACL. Each refusal names the path
-and the check that failed, and if opendyv can't lock the installation or
-preserve its permissions, the update stops.
+instead. opendyv refuses setuid, setgid and hard-linked binaries, and on
+Linux it also refuses a binary or directory with an extended access ACL.
+Each refusal names the path and the check that failed, and if opendyv can't
+lock the installation or preserve its permissions, the update stops.
 
 1. opendyv downloads the matching archive and checks its SHA-256 digest
    against the release's `SHA256SUMS`.
