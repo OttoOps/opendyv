@@ -22,6 +22,7 @@ on:
       - .github/SECURITY.md
       - .github/CODE_OF_CONDUCT.md
       - .github/scripts/is_release_bump.py
+      - .github/scripts/macos_scope.py
       - .github/scripts/changelog_notes.py
       - .github/scripts/package-linux.sh
       - .github/scripts/check_windows_release.py
@@ -45,6 +46,8 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       build: ${{ steps.scope.outputs.build }}
+      macos: ${{ steps.targets.outputs.macos }}
+      targets: ${{ steps.targets.outputs.targets }}
       sign: ${{ steps.sign.outputs.enabled }}
     steps:
       - uses: actions/checkout@v7
@@ -93,6 +96,27 @@ jobs:
             fi
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
+      - name: Build macOS when the change can differ there
+        id: targets
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TARGETS: >-
+            [
+            {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-24.04"},
+            {"target": "x86_64-pc-windows-msvc", "os": "windows-latest"},
+            {"target": "aarch64-apple-darwin", "os": "macos-15"},
+            {"target": "x86_64-apple-darwin", "os": "macos-15"}
+            ]
+        run: |
+          macos=true
+          if [ "$EVENT" = "pull_request" ] && [ -n "$BASE" ]; then
+            macos=$(python3 -B .github/scripts/macos_scope.py "$BASE")
+          fi
+          echo "macos=$macos"
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+          targets=$(jq -c --argjson macos "$macos" 'map(select($macos or .os != "macos-15"))' <<< "$TARGETS")
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
 
   build:
     name: build (${{ matrix.target }})
@@ -103,16 +127,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-          # macOS remains paused during Linux bring-up (#15).
-          # - target: aarch64-apple-darwin
-          #   os: macos-latest
-          # - target: x86_64-apple-darwin
-          #   os: macos-latest
+        include: ${{ fromJSON(needs.version.outputs.targets) }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -282,10 +297,15 @@ jobs:
         working-directory: dist
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          MACOS: ${{ needs.version.outputs.macos }}
         run: |
           shopt -s nullglob
           test -f "opendyv-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
           test -f "opendyv-$VERSION-x86_64-pc-windows-msvc.zip"
+          if [ "$MACOS" = true ]; then
+            test -f "opendyv-$VERSION-aarch64-apple-darwin.tar.gz"
+            test -f "opendyv-$VERSION-x86_64-apple-darwin.tar.gz"
+          fi
           assets=(opendyv-*.tar.gz opendyv-*.zip "opendyv_${VERSION}-1_amd64.deb" "opendyv-$VERSION-1.x86_64.rpm")
           sha256sum "${assets[@]}" > SHA256SUMS
           cat SHA256SUMS
