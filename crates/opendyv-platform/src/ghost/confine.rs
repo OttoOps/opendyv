@@ -22,6 +22,7 @@ const MAKE_BLOCK: u64 = 1 << 11;
 const MAKE_SYM: u64 = 1 << 12;
 const REFER: u64 = 1 << 13;
 const TRUNCATE: u64 = 1 << 14;
+const IOCTL_DEV: u64 = 1 << 15;
 const RESOLVE_UNIX: u64 = 1 << 16;
 const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 const SCOPE_SIGNAL: u64 = 1 << 1;
@@ -92,10 +93,11 @@ pub(super) struct Ruleset(OwnedFd);
 
 impl Ruleset {
     /// Allows writes below `trees` and connections to the pathname `sockets`, nothing else.
+    /// Device ioctls are refused on every device opened inside the domain, so a terminal stays untouched.
     pub fn new(trees: &[&Path], sockets: &[&Path]) -> Result<Self> {
         check()?;
         let attr = RulesetAttr {
-            handled_access_fs: TREE_WRITES | RESOLVE_UNIX,
+            handled_access_fs: TREE_WRITES | IOCTL_DEV | RESOLVE_UNIX,
             handled_access_net: 0,
             scoped: SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL,
         };
@@ -332,6 +334,7 @@ mod filter {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
@@ -518,6 +521,53 @@ mod tests {
         assert_eq!(errors, [io::ErrorKind::PermissionDenied; 3]);
         neighbour.kill().unwrap();
         neighbour.wait().unwrap();
+    }
+
+    #[test]
+    fn terminals_opened_inside_the_domain_cannot_be_changed() {
+        if !supported() {
+            return;
+        }
+        let (mut leader, mut follower) = (0, 0);
+        // SAFETY: openpty fills both descriptors, and the null name, termios and size arguments are optional.
+        let opened = unsafe {
+            libc::openpty(&mut leader, &mut follower, std::ptr::null_mut(), std::ptr::null(), std::ptr::null())
+        };
+        assert_eq!(opened, 0);
+        // SAFETY: openpty returned these descriptors and nothing else owns them.
+        let (leader, follower) = unsafe { (OwnedFd::from_raw_fd(leader), OwnedFd::from_raw_fd(follower)) };
+        let name = fs::read_link(format!("/proc/self/fd/{}", follower.as_raw_fd())).unwrap();
+        let mut before = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+        // SAFETY: TIOCGWINSZ fills a winsize.
+        assert_eq!(unsafe { libc::ioctl(follower.as_raw_fd(), libc::TIOCGWINSZ, &mut before) }, 0);
+        let ruleset = Ruleset::new(&[], &[]).unwrap();
+        let (fd, filter) = (ruleset.0.as_raw_fd(), filter::program().unwrap());
+        let errors = std::thread::spawn(move || {
+            restrict(fd, &filter).unwrap();
+            let terminal = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOCTTY).open(&name).unwrap();
+            let size = libc::winsize { ws_row: 51, ws_col: 132, ws_xpixel: 0, ws_ypixel: 0 };
+            // SAFETY: termios is plain integers and arrays, so all zero bytes is a valid value.
+            let mut attributes: libc::termios = unsafe { std::mem::zeroed() };
+            let errno = |result: i32| if result < 0 { io::Error::last_os_error().raw_os_error() } else { Some(0) };
+            // SAFETY: each request gets a valid descriptor and a buffer of the type it expects.
+            unsafe {
+                [
+                    errno(libc::ioctl(terminal.as_raw_fd(), libc::TIOCSWINSZ, &size)),
+                    errno(libc::ioctl(terminal.as_raw_fd(), libc::TCGETS, &mut attributes)),
+                    errno(libc::ioctl(terminal.as_raw_fd(), libc::TCSETS, &attributes)),
+                    errno(libc::ioctl(terminal.as_raw_fd(), libc::TCFLSH, libc::TCIOFLUSH)),
+                ]
+            }
+        })
+        .join()
+        .unwrap();
+        drop(ruleset);
+        assert_eq!(errors, [Some(libc::EACCES); 4]);
+        let mut after = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+        // SAFETY: TIOCGWINSZ fills a winsize.
+        assert_eq!(unsafe { libc::ioctl(follower.as_raw_fd(), libc::TIOCGWINSZ, &mut after) }, 0);
+        assert_eq!((after.ws_row, after.ws_col), (before.ws_row, before.ws_col));
+        drop(leader);
     }
 
     #[test]

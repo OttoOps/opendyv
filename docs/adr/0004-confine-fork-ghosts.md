@@ -34,8 +34,10 @@ an application directory inside the ghost, which holds `HOME`, `TMPDIR`,
 `/dev/null`. It allows connections to only two pathname sockets: the
 ghost's Wayland display and its private bus. Sway's IPC socket, the
 user's session bus and every other socket stay out of reach, and so do
-abstract sockets and processes outside the domain. Applications start
-in the workspace.
+abstract sockets and processes outside the domain. The domain also
+refuses device `ioctl` requests on every device an application opens,
+so it cannot change a terminal, input device or display it can read.
+Applications start in the workspace.
 
 Landlock does not cover file metadata, so the seccomp filter refuses
 the calls that change it on any file: `chmod`, `chown`, timestamp and
