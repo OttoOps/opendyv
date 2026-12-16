@@ -156,10 +156,15 @@ impl Confinement {
     }
 
     /// A `pre_exec` hook that only makes async-signal-safe syscalls on data prepared here.
+    /// It starts a new session, so the application has no controlling terminal.
     /// It stays valid while this confinement lives.
     pub fn hook(&self) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
         let (ruleset, filter, procs) = (self.ruleset.0.as_raw_fd(), self.filter.clone(), self.procs.clone());
         move || {
+            // SAFETY: setsid takes no arguments. The child is not a group leader, so it gets a new session.
+            if unsafe { libc::setsid() } < 0 {
+                return Err(io::Error::last_os_error());
+            }
             join(&procs)?;
             restrict(ruleset, &filter)
         }
@@ -206,7 +211,7 @@ fn restrict(ruleset: RawFd, filter: &[libc::sock_filter]) -> io::Result<()> {
 /// Landlock does not cover metadata, so a seccomp filter refuses the calls that change it on any file.
 /// Some filesystem ioctls change metadata without the write direction bit, so whole ioctl families are refused.
 /// `clone3` could start a process in another cgroup, beyond freeze and kill, so it reports ENOSYS and libc falls
-/// back to `clone`, which cannot choose a cgroup.
+/// back to `clone`, which cannot choose a cgroup. Terminal input injection is refused as well.
 mod filter {
     use anyhow::{Result, bail};
 
@@ -291,6 +296,8 @@ mod filter {
         body.extend([
             (JEQ, libc::SYS_ioctl as u32, To::Next, To::Allow),
             (LOAD, ARG1_LOW, To::Next, To::Next),
+            (JEQ, libc::TIOCSTI as u32, To::Deny, To::Next),
+            (JEQ, libc::TIOCLINUX as u32, To::Deny, To::Next),
             (AND, IOC_TYPE, To::Next, To::Next),
         ]);
         body.extend(FILESYSTEM_IOCTLS.map(|kind| (JEQ, kind, To::Deny, To::Next)));
@@ -442,6 +449,8 @@ mod tests {
                     errno(libc::ioctl(dir.as_raw_fd(), 0x800c_6613, policy.as_mut_ptr()).into()),
                     errno(libc::ioctl(raw, 0x8008_6601, &mut flags).into()),
                     errno(libc::ioctl(raw, 0x4004_7211, &mut flags).into()),
+                    errno(libc::ioctl(raw, libc::TIOCSTI, c"x".as_ptr()).into()),
+                    errno(libc::ioctl(raw, libc::TIOCLINUX, c"\x03".as_ptr()).into()),
                 ];
                 let mut args = [0u64; 11];
                 args[0] = 0x2_0000_0000;
@@ -455,7 +464,7 @@ mod tests {
         .unwrap();
         drop(ruleset);
         let (errors, clone3, spawned) = errors;
-        assert_eq!(errors, [Some(libc::EPERM); 15]);
+        assert_eq!(errors, [Some(libc::EPERM); 17]);
         assert_eq!(clone3, Some(libc::ENOSYS));
         assert!(spawned);
         let after = fs::metadata(&outside).unwrap();

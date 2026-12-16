@@ -299,6 +299,7 @@ for sock in "$ghost"/sway-ipc.*.sock; do
     swaymsg -s "$sock" exec "touch $5/escaped" >/dev/null 2>&1 && echo reached > "$4/sway"
 done
 kill -0 "$PPID" 2>/dev/null && echo reached > "$4/signal"
+[ "$(cut -d' ' -f6 /proc/$$/stat)" = "$$" ] && echo leader > "$4/session"
 echo private > "$HOME/private" && printf '%s\n%s\n%s\n%s' "$HOME" "$TMPDIR" "$XDG_RUNTIME_DIR" "$PWD" > "$4/env"
 setsid -f sh -c 'n=0; while :; do n=$((n+1)); echo $n > "$0/counter"; sleep 0.01; done' "$4"
 setsid -f sh -c 'while :; do kill -CONT -1 2>/dev/null; sleep 0.005; done'
@@ -331,6 +332,7 @@ exec sleep 60
         assert!(!std::path::Path::new("/dev/shm/opendyv-ghost-leak").exists());
         assert_eq!(std::fs::read(runtime.join("supervisor.sh")).unwrap(), std::fs::read(&script).unwrap());
         assert!(!workspace.join("sway").exists() && !workspace.join("signal").exists());
+        assert_eq!(std::fs::read_to_string(workspace.join("session")).unwrap(), "leader\n");
         let env = std::fs::read_to_string(workspace.join("env")).unwrap();
         let workspace_real = workspace.canonicalize().unwrap();
         let expected = [runtime.join("app/home"), runtime.join("app/tmp"), runtime.join("app/run"), workspace_real];

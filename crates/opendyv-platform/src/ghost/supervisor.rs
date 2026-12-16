@@ -477,8 +477,7 @@ impl Supervisor {
             .current_dir(&confined.workspace)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0);
+            .stderr(Stdio::null());
         // SAFETY: the hook only makes async-signal-safe syscalls, and the confinement outlives the spawn.
         unsafe {
             command.pre_exec(confinement.hook());

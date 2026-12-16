@@ -21,7 +21,8 @@ Confine each application, not the whole ghost. The supervisor, sway and
 the private bus run as ADR-0003 describes. opendyv starts every branch
 application itself, and between fork and exec it:
 
-1. moves the process into a cgroup that holds only that ghost's
+1. starts a new session, so the application has no controlling
+   terminal, and moves it into a cgroup that holds only that ghost's
    applications,
 2. marks every inherited descriptor close-on-exec,
 3. sets no-new-privileges and enters a Landlock domain, and
@@ -45,7 +46,9 @@ policy, so the filter refuses the read-only ones too. It also refuses `io_uring`
 operations without a system call, and answers `clone3` with `ENOSYS`,
 because `CLONE_INTO_CGROUP` could start a process outside the ghost's
 cgroup, beyond freeze and kill. libc then falls back to `clone`, which
-cannot choose a cgroup. A system call from another
+cannot choose a cgroup. The filter also refuses `TIOCSTI` and
+`TIOCLINUX`, which could type commands into a terminal outside the
+ghost. A system call from another
 architecture ABI kills the process.
 
 The private bus of a confined ghost loads a configuration with no
@@ -90,3 +93,10 @@ mode on save may report an error.
 
 Network access is unchanged, so a branch can still reach local TCP and
 UDP services, and a service listening there could write on its behalf.
+
+Reading a file outside the workspace can still update its access time,
+as any read by the user's own processes does under the mount's
+`relatime` or `strictatime` option. Preventing that would need a mount
+namespace with read-only, `noatime` views of everything else, and
+unprivileged user namespaces are often disabled where branches must
+run. Contents, modes, owners and modification times stay unchanged.
