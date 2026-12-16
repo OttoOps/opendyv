@@ -11,6 +11,7 @@ enum Family {
 
 fn family(name: &str) -> Result<Family> {
     let name = name.to_ascii_lowercase();
+    let name = name.strip_suffix(".sh").unwrap_or(&name);
     let matches =
         |prefix: &str| name == prefix || name.strip_prefix(prefix).is_some_and(|suffix| suffix.starts_with('-'));
     if ["firefox", "librewolf", "waterfox", "floorp", "zen", "thunderbird"].into_iter().any(matches) {
@@ -47,6 +48,20 @@ fn family(name: &str) -> Result<Family> {
         "idea",
         "pycharm",
         "webstorm",
+        "phpstorm",
+        "goland",
+        "datagrip",
+        "clion",
+        "rider",
+        "rubymine",
+        "rustrover",
+        "dataspell",
+        "aqua",
+        "fleet",
+        "gateway",
+        "writerside",
+        "studio",
+        "android-studio",
         "zed",
         "slack",
         "discord",
@@ -120,6 +135,33 @@ pub(super) fn prepare(dir: &Path, argv: &[String]) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refuse_jetbrains_launchers() {
+        for name in [
+            "idea",
+            "pycharm",
+            "webstorm",
+            "phpstorm",
+            "goland",
+            "datagrip",
+            "clion",
+            "rider",
+            "rubymine",
+            "rustrover",
+            "dataspell",
+            "aqua",
+            "fleet",
+            "jetbrains-gateway",
+            "writerside",
+            "studio",
+            "android-studio",
+            "idea-community",
+        ] {
+            assert!(family(name).is_err(), "{name}");
+            assert!(family(&format!("{name}.sh")).is_err(), "{name}.sh");
+        }
+    }
+
     #[test]
     fn private_profiles_are_mandatory_and_disjoint() {
         let dir = tempfile::tempdir().unwrap();

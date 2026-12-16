@@ -168,6 +168,11 @@ fn reserve(root: &Path) -> Result<(PathBuf, File)> {
 }
 
 fn scrub(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().ends_with(b"_PROPERTIES") {
+            command.env_remove(key);
+        }
+    }
     for key in [
         "DISPLAY",
         "WAYLAND_DISPLAY",
@@ -179,6 +184,10 @@ fn scrub(command: &mut Command) {
         "XDG_ACTIVATION_TOKEN",
         "OPENDYV_ACCESS_TOKEN",
         "OPENDYV_ACCOUNT_ID",
+        "MYDIVE_ACCESS_TOKEN",
+        "MYDIVE_ACCOUNT_ID",
+        "AT_SPI_BUS_ADDRESS",
+        "AT_SPI_DISPLAY",
         "VSCODE_IPC_HOOK_CLI",
         "VSCODE_IPC_HOOK",
         "VSCODE_PORTABLE",
@@ -248,8 +257,8 @@ impl Supervisor {
         Ok((this, target))
     }
 
-    fn spawn(&mut self, scope: Option<String>) -> Result<()> {
-        let mut command = if let Some(unit) = &scope {
+    fn handshake(&mut self, scope: Option<&str>) -> Result<(u32, BufReader<UnixStream>)> {
+        let mut command = if let Some(unit) = scope {
             let mut cmd = Command::new("systemd-run");
             cmd.args(["--user", "--scope", "--quiet", "--collect", "--unit", unit, "/bin/sh"]);
             cmd
@@ -277,12 +286,28 @@ impl Supervisor {
             });
         }
         let child = command.spawn()?;
+        drop(command);
         let pid = child.id();
         self.child = Some(child);
         let mut channel = BufReader::new(control);
         let mut response = String::new();
         channel.read_line(&mut response)?;
         ensure!(response.trim() == pid.to_string(), "failed to start ghost supervisor");
+        Ok((pid, channel))
+    }
+
+    fn spawn(&mut self, mut scope: Option<String>) -> Result<()> {
+        let (pid, mut channel) = match self.handshake(scope.as_deref()) {
+            Err(_) if scope.is_some() => {
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    child.wait()?;
+                }
+                scope = None;
+                self.handshake(None)?
+            }
+            result => result?,
+        };
         let identity = Identity { pid, start: process(pid)?.1, scope };
         fs::write(self.dir.join("owner.tmp"), serde_json::to_vec(&identity)?)?;
         fs::rename(self.dir.join("owner.tmp"), self.dir.join("owner.json"))?;
@@ -376,8 +401,14 @@ mod tests {
         "XDG_ACTIVATION_TOKEN",
         "OPENDYV_ACCESS_TOKEN",
         "OPENDYV_ACCOUNT_ID",
+        "MYDIVE_ACCESS_TOKEN",
+        "MYDIVE_ACCOUNT_ID",
+        "AT_SPI_BUS_ADDRESS",
+        "AT_SPI_DISPLAY",
         "VSCODE_IPC_HOOK_CLI",
         "SWAYSOCK",
+        "IDEA_PROPERTIES",
+        "GOLAND_PROPERTIES",
     ];
 
     fn wait_until(mut check: impl FnMut() -> bool) {
@@ -397,6 +428,10 @@ mod tests {
         assert!(!ghost.target().eis_socket().exists());
         let identity: Identity =
             serde_json::from_slice(&fs::read(ghost.runtime_dir().join("owner.json")).unwrap()).unwrap();
+        if fixture.join("systemd-run").exists() {
+            assert!(fixture.join("rejected").exists());
+            assert!(identity.scope.is_none());
+        }
         if let Some(scope) = identity.scope {
             assert!(fs::read_to_string(format!("/proc/{}/cgroup", identity.pid)).unwrap().contains(&scope));
         }
@@ -418,6 +453,8 @@ test "${WAYLAND_DISPLAY%/*}" = "$XDG_RUNTIME_DIR"
 test "$DBUS_SESSION_BUS_ADDRESS" = "unix:path=$XDG_RUNTIME_DIR/bus"
 test -S "$XDG_RUNTIME_DIR/bus"
 test -z "${OPENDYV_ACCESS_TOKEN+x}${OPENDYV_ACCOUNT_ID+x}${DISPLAY+x}${WAYLAND_SOCKET+x}${LIBEI_SOCKET+x}"
+test -z "${MYDIVE_ACCESS_TOKEN+x}${MYDIVE_ACCOUNT_ID+x}${AT_SPI_BUS_ADDRESS+x}${AT_SPI_DISPLAY+x}"
+test -z "${IDEA_PROPERTIES+x}${GOLAND_PROPERTIES+x}"
 test -z "${DESKTOP_STARTUP_ID+x}${XDG_ACTIVATION_TOKEN+x}${VSCODE_IPC_HOOK_CLI+x}${SWAYSOCK+x}"
 setsid -f sh -c 'echo "$$" > "$OPENDYV_GHOST_TEST_DIR/detached"; exec sleep 60'
 "#,
@@ -445,13 +482,26 @@ setsid -f sh -c 'echo "$$" > "$OPENDYV_GHOST_TEST_DIR/detached"; exec sleep 60'
         {
             return;
         }
-        for crash in [false, true] {
+        for (crash, reject_scope) in [(false, false), (true, false), (false, true)] {
             let fixture = tempfile::tempdir().unwrap();
             let dir = fixture.path();
             if crash {
                 File::create(dir.join("crash")).unwrap();
             }
-            let mut child = Command::new(std::env::current_exe().unwrap())
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            if reject_scope {
+                for (name, script) in
+                    [("systemctl", "exit 0"), ("systemd-run", r#": > "$OPENDYV_GHOST_TEST_DIR/rejected"; exit 1"#)]
+                {
+                    let file = dir.join(name);
+                    fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+                    fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+                }
+                let path = std::env::var_os("PATH").unwrap();
+                let paths = std::iter::once(dir.to_owned()).chain(std::env::split_paths(&path));
+                command.env("PATH", std::env::join_paths(paths).unwrap());
+            }
+            let mut child = command
                 .args(["--exact", OWNER, "--nocapture"])
                 .env(FIXTURE, dir)
                 .env("EXPECTED_HOME", std::env::var_os("HOME").unwrap())
