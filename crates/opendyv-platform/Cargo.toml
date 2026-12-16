@@ -9,10 +9,12 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+ab_glyph.workspace = true
 arc-swap.workspace = true
 bytes.workspace = true
 cpal.workspace = true
 enigo.workspace = true
+epaint_default_fonts.workspace = true
 fast_image_resize.workspace = true
 opendyv-protocol = { path = "../opendyv-protocol" }
 openh264.workspace = true

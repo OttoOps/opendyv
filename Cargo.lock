@@ -3384,6 +3384,7 @@ dependencies = [
 name = "opendyv-platform"
 version = "0.24.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "arc-swap",
  "ashpd",
@@ -3391,6 +3392,7 @@ dependencies = [
  "cpal",
  "dbus",
  "enigo",
+ "epaint_default_fonts",
  "fast_image_resize",
  "libc",
  "opendyv-protocol",

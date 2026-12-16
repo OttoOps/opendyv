@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use opendyv_lab::fiducial::Pattern;
+use opendyv_lab::fiducial::{Cell, Pattern, Rgb};
 use opendyv_lab::mock::{
     Endpoint, Fault, MockConfig, MockPeer, MockServer, PeerAction, PeerObservation, RequestOutcome, SIGNALING_PATH,
     TBO_PRIMARY_PATH, USAGE_PATH,
@@ -20,7 +20,7 @@ use tokio::runtime::Runtime;
 use tokio::time::timeout;
 use webrtc::peer_connection::RTCPeerConnectionState;
 
-use crate::capture::compare_cells_tolerant;
+use crate::capture::{Frame, cell_mean, color_delta, compare_cells_except, compare_cells_tolerant};
 use crate::expect::LogTail;
 use crate::input_verify::{self, InputSession, all_desktop_input_commands, assert_no_trailing_events_via_barrier};
 use crate::supervisor::{Supervisor, ToolOutput, deadline, describe_status, process_group_empty};
@@ -164,7 +164,24 @@ pub fn overlay_commands() -> [Value; 8] {
 }
 
 fn update(command: &Value) -> serde_json::Result<CommandUpdate> {
-    serde_json::from_value(json!({"op":"ready", "id":command["type"], "command":command}))
+    ready_json(&command["type"], command)
+}
+
+fn ready_json(id: &Value, command: &Value) -> serde_json::Result<CommandUpdate> {
+    serde_json::from_value(json!({"op":"ready", "id":id, "command":command}))
+}
+
+fn callout_updates() -> serde_json::Result<Vec<CommandUpdate>> {
+    [
+        ("callout", json!({"type":"ink","ink":{"tool":"text1","gesture":"stroke","points":[{"x":850,"y":660}],"text":"Click here"}})),
+        (
+            "pen",
+            json!({"type":"ink","ink":{"tool":"pen","gesture":"stroke","points":[{"x":850,"y":700},{"x":920,"y":700}],"color":"#0000ff"}}),
+        ),
+    ]
+    .iter()
+    .map(|(id, command)| ready_json(&json!(id), command))
+    .collect()
 }
 
 fn ready(id: &str, command: CommandBody) -> CommandUpdate {
@@ -224,11 +241,18 @@ pub async fn verify_batch(
     })
 }
 
-fn verify_frame(supervisor: &mut Supervisor, context: &Context, peer: &MockPeer) -> Result<()> {
-    let previous = peer.observation().video.first().map_or(0, |v| v.frames);
-    let pattern = Pattern::new(WIDTH, HEIGHT).unwrap();
+type FrameCheck<'a> = &'a dyn Fn(&Frame) -> Result<Result<String, String>>;
 
-    let video = supervisor.wait_for(context.timeout, "a new decoded screen frame", |_, _| {
+fn wait_frame(
+    supervisor: &mut Supervisor,
+    context: &Context,
+    peer: &MockPeer,
+    what: &str,
+    check: FrameCheck,
+) -> Result<()> {
+    let mut checked = peer.observation().video.first().map_or(0, |v| v.frames);
+    let mut last = format!("no decoded frame after frame {checked}");
+    let found = supervisor.wait_for(context.timeout, what, |_, _| {
         let seen = peer.observation();
         let Some(video) = seen.video.first() else { return Ok(None) };
         ensure!(
@@ -236,15 +260,81 @@ fn verify_frame(supervisor: &mut Supervisor, context: &Context, peer: &MockPeer)
             "expected one live screen track"
         );
         ensure!(video.error_count == 0, "screen decode failed: {:?}", video.errors);
-        Ok((video.frames > previous).then(|| video.clone()))
-    })?;
-    let frame_number = video.frames;
-    ensure!(video.mime_type.eq_ignore_ascii_case("video/H264"), "unexpected codec {}", video.mime_type);
-    let frame = video.rgb.as_ref().context("missing decoded RGB")?;
-    let comparison = compare_cells_tolerant(frame, &pattern, H264_CELL_TOLERANCE)?;
-    ensure!(comparison.matches(), "screen frame {frame_number}: {comparison}");
-    (context.say)(&format!("e2e H.264 frame {frame_number}: {comparison}"));
+        if video.frames <= checked {
+            return Ok(None);
+        }
+        checked = video.frames;
+        ensure!(video.mime_type.eq_ignore_ascii_case("video/H264"), "unexpected codec {}", video.mime_type);
+        let frame = video.rgb.as_ref().context("missing decoded RGB")?;
+        Ok(match check(frame)? {
+            Ok(report) => Some((video.frames, report)),
+            Err(mismatch) => {
+                last = format!("last frame {}: {mismatch}", video.frames);
+                None
+            }
+        })
+    });
+    let (frame_number, report) = found.with_context(|| last.clone())?;
+    (context.say)(&format!("e2e H.264 frame {frame_number}: {report}"));
     Ok(())
+}
+
+fn verdict(matches: bool, report: String) -> Result<String, String> {
+    if matches { Ok(report) } else { Err(report) }
+}
+
+fn verify_frame(supervisor: &mut Supervisor, context: &Context, peer: &MockPeer) -> Result<()> {
+    let pattern = Pattern::new(WIDTH, HEIGHT).unwrap();
+    wait_frame(supervisor, context, peer, "a decoded screen frame matching the fiducial", &|frame| {
+        let comparison = compare_cells_tolerant(frame, &pattern, H264_CELL_TOLERANCE)?;
+        Ok(verdict(comparison.matches(), comparison.to_string()))
+    })
+}
+
+fn verify_drawings(supervisor: &mut Supervisor, context: &Context, peer: &MockPeer) -> Result<()> {
+    let pattern = Pattern::new(WIDTH, HEIGHT).unwrap();
+    let magenta = Rgb::new(255, 0, 255);
+    wait_frame(supervisor, context, peer, "the drawn fill in a decoded screen frame", &|frame| {
+        let filled = (1..=2).flat_map(|row| (2..=13).map(move |column| Cell { column, row }));
+        let off: Vec<_> = filled
+            .map(|cell| (cell, cell_mean(frame, &pattern, cell)))
+            .filter(|(_, found)| color_delta(*found, magenta) > H264_CELL_TOLERANCE)
+            .collect();
+        Ok(verdict(off.is_empty(), format!("{} of 24 fill cells off magenta {off:?}", off.len())))
+    })
+}
+
+fn count(
+    frame: &Frame,
+    columns: std::ops::Range<u32>,
+    rows: std::ops::Range<u32>,
+    test: impl Fn(Rgb) -> bool,
+) -> usize {
+    rows.flat_map(|y| columns.clone().map(move |x| (x, y))).filter(|&(x, y)| test(frame.pixel(x, y))).count()
+}
+
+fn verify_callout(supervisor: &mut Supervisor, context: &Context, peer: &MockPeer) -> Result<()> {
+    let pattern = Pattern::new(WIDTH, HEIGHT).unwrap();
+    let blue = |p: Rgb| p.b > 160 && p.r < 100 && p.g < 100;
+    let callout = |p: Rgb| p.b > 150 && p.g > 100 && p.r < 140;
+    let touched = |cell: Cell| cell.row >= 8 && (9..=12).contains(&cell.column);
+    wait_frame(supervisor, context, peer, "the #216 callout and pen stroke in a decoded screen frame", &|frame| {
+        let stroke = count(frame, 856..915, 700..701, blue);
+        let near: Vec<_> = (856..915)
+            .step_by(4)
+            .flat_map(|x| [(x, 692), (x, 708)])
+            .filter(|&(x, y)| color_delta(frame.pixel(x, y), pattern.color_at(x, y).unwrap()) > 48)
+            .collect();
+        let text = count(frame, 850..960, 660..684, callout);
+        let stray = count(frame, 780..848, 640..700, callout) + count(frame, 850..960, 620..656, callout);
+        let rest = compare_cells_except(frame, &pattern, H264_CELL_TOLERANCE, touched)?;
+        let report = format!(
+            "{stroke}/59 stroke pixels blue on y=700, {} changed pixels beside it, {text} callout pixels at (850, 660), \
+             {stray} outside it, {rest}",
+            near.len()
+        );
+        Ok(verdict(stroke == 59 && near.is_empty() && text >= 40 && stray == 0 && rest.matches(), report))
+    })
 }
 
 pub fn verify(
@@ -438,9 +528,13 @@ pub fn verify_live(
             if scenario == Scenario::Live {
                 input_verify::verify_input_commands(supervisor, log, &mut session, wait, "live", context.say)?;
                 session.commands(supervisor, drawing_updates()?)?;
-                verify_frame(supervisor, context, peer)?;
+                verify_drawings(supervisor, context, peer)?;
                 assert_no_trailing_events_via_barrier(supervisor, log, wait, "live drawings", request_marker)?;
                 session.execute_ok(supervisor, "clear", CommandBody::empty(CommandKind::ClearAnnotations))?;
+                verify_frame(supervisor, context, peer)?;
+                session.commands(supervisor, callout_updates()?)?;
+                verify_callout(supervisor, context, peer)?;
+                session.execute_ok(supervisor, "clear-callout", CommandBody::empty(CommandKind::ClearAnnotations))?;
             } else {
                 let holds = [("button", "hold left"), ("shift", "hold shift"), ("control", "hold ctrl")];
                 let updates =

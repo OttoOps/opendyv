@@ -274,9 +274,11 @@ commands look right, and drop `--no-audio` when you want live voice audio. On
 Wayland, screen sharing can prompt even in dry run. Live control can
 prompt separately for [input permission](platforms.md#portal-and-eis).
 
-To see annotations as Skydive draws them, open the [floating launcher](cli.md#opendyv-gui)
-with `opendyv gui --dry-run --no-audio` and send a prompt. This shares your
-screen. Add `--no-video` to keep the session text only.
+`opendyv` draws Skydive's annotations into the screen video it sends, so
+Skydive sees its own callouts and ink. To see them yourself, open the
+[floating launcher](cli.md#opendyv-gui) with `opendyv gui --dry-run --no-audio`
+and send a prompt. This shares your screen. Add `--no-video` to keep the
+session text only.
 
 To exercise scripted commands without an account, run the
 [validation lab](validation-lab.md#automated-end-to-end-scenarios).
