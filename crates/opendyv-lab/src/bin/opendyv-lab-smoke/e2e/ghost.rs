@@ -62,7 +62,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     Ok(())
 }
 
-fn outer_hash(supervisor: &mut Supervisor, context: &Context, name: &str) -> Result<u64> {
+pub(super) fn outer_hash(supervisor: &mut Supervisor, context: &Context, name: &str) -> Result<u64> {
     let path = supervisor.dir().join(format!("outer-{name}.ppm"));
     let frame = wayland::capture_screen(supervisor, deadline(context.timeout)?, &path)?;
     let comparison = compare(&frame, &Pattern::new(WIDTH, HEIGHT).unwrap().inverted())?;
@@ -72,7 +72,7 @@ fn outer_hash(supervisor: &mut Supervisor, context: &Context, name: &str) -> Res
     Ok(hash.finish())
 }
 
-fn children() -> Result<BTreeSet<i32>> {
+pub(super) fn children() -> Result<BTreeSet<i32>> {
     let children = fs::read_to_string("/proc/thread-self/children")?;
     Ok(children.split_whitespace().map(str::parse).collect::<Result<_, _>>()?)
 }
