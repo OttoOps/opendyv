@@ -255,7 +255,8 @@ to `run` and `mcp` so WebRTC uses only host candidates.
    unchanged 8 rows above and below the stroke, callout-colored pixels
    between (850, 660) and (960, 684) and none to their left or above,
    and every cell outside that corner of the grid matching. A second
-   `annotations.clear` must bring back the full grid.
+   `annotations.clear` must leave no blue pixel on the stroke row and no
+   callout-colored pixel in the corner, with the full grid back.
 5. **Shutdown** starts a fresh live session for each of `stop`, `hangup`,
    `session.closed` and `SIGINT`. The target must see the left mouse button,
    Shift and Control go down before the trigger and come up on exit.
