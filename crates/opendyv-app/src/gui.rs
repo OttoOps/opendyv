@@ -170,6 +170,12 @@ impl OpenDyvGui {
             };
             ui.small(format!("{:?} / {backend:?}", self.server));
         });
+        if !active {
+            ui.horizontal_wrapped(|ui| {
+                ui.small(self.session.sharing_notice());
+                ui.hyperlink_to("Privacy", "https://ottoops.com/opendyv/privacy.html");
+            });
+        }
         ui.horizontal(|ui| {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut PromptBuffer(&mut self.prompt))

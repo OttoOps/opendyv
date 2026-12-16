@@ -97,6 +97,15 @@ impl Session {
         self.worker.is_some()
     }
 
+    pub fn sharing_notice(&self) -> &'static str {
+        match (self.options.no_video, self.options.no_audio) {
+            (false, false) => "Connect or Send shares your screen and microphone with the session.",
+            (false, true) => "Connect or Send shares your screen with the session.",
+            (true, false) => "Connect or Send shares your microphone with the session.",
+            (true, true) => "Send shares your prompts with the session.",
+        }
+    }
+
     pub fn can_change_mode(&self) -> bool {
         !self.active() && !self.options.dry_run
     }
@@ -231,6 +240,23 @@ mod tests {
             account_id: Some("synthetic-account".into()),
             source: AuthSource::EnvVar,
         })
+    }
+
+    #[test]
+    fn dry_run_notice_respects_capture_flags() {
+        let crate::Commands::Gui(args) = crate::Cli::try_parse_from(["opendyv", "gui", "--dry-run"]).unwrap().command
+        else {
+            unreachable!()
+        };
+        let mut session = Session::new(args.into());
+        for video in [true, false] {
+            for audio in [true, false] {
+                session.options.no_video = !video;
+                session.options.no_audio = !audio;
+                assert_eq!(session.sharing_notice().contains("screen"), video);
+                assert_eq!(session.sharing_notice().contains("microphone"), audio);
+            }
+        }
     }
 
     async fn launcher(peer: &MockPeer) -> (MockServer, Session, egui::Context) {
