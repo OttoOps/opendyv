@@ -42,6 +42,10 @@ On older Debian or Ubuntu releases, or if your repositories lack
 `libxdo.so.3`, [build from source](https://ottoops.com/opendyv/getting-started.html#build-from-source).
 The archive uses the same binary and requires the same libraries.
 
+You can [check for updates](https://ottoops.com/opendyv/getting-started.html#upgrade-an-existing-installation)
+with `opendyv update --check` in v0.15.0 and later. Starting with v0.16.0,
+`opendyv update` can replace a standalone binary in place.
+
 Run `opendyv doctor` in the desktop session you want to share to check your
 display server, input backend, monitors, audio and sign-in.
 
@@ -64,6 +68,8 @@ see [Build from source](https://ottoops.com/opendyv/getting-started.html#build-f
 
 | Command | What it does |
 |---|---|
+| `opendyv update --check` | [Compares versions](https://ottoops.com/opendyv/cli.html#opendyv-update) without changing the installation. Exits `10` when an update is available. |
+| `opendyv update` | Verifies and replaces a standalone binary or tells you which package manager to use. |
 | `opendyv doctor` | [Reports](https://ottoops.com/opendyv/cli.html#opendyv-doctor) the display server, input backend, monitors, audio devices and sign-in, with notes on what is missing. |
 | `opendyv auth status`, `login` | [Shows or creates](https://ottoops.com/opendyv/authentication.html) the ChatGPT/Codex sign-in that opendyv reuses. |
 | `opendyv probe` | [Checks](https://ottoops.com/opendyv/cli.html#opendyv-probe) your Skydive engine, plan and rate limits. Exits nonzero if either request fails. |

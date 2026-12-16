@@ -1,9 +1,68 @@
 # CLI and GUI
 
-The `opendyv` binary provides diagnostic, authentication, local execution, live
-session, and GUI subcommands.
+Run `opendyv --help` to list the subcommands. For the options on a
+specific command, run it with `--help`, as in `opendyv update --help`.
 
 ## Subcommands
+
+### `opendyv update`
+
+`opendyv update` and its alias `opendyv upgrade` compare the installed
+version with the latest stable release. If a newer release is available,
+opendyv updates a standalone binary or tells you how to update a managed
+installation. It never downgrades unless you ask it to.
+
+- `--check` prints both versions without inspecting or locking the
+  installation. It reads the release's `SHA256SUMS` to find the archive
+  for your platform, even if you installed a package. It never downloads
+  the archive or runs `gh`.
+- `--version <vX.Y.Z>` selects a stable version and skips the latest
+  release lookup. You can omit the `v`, but the version must have three
+  numbers without leading zeros, prerelease labels or build metadata.
+  Selecting an older version requests a downgrade. To check first, run
+  `opendyv update --check --version v0.15.0`.
+
+| Exit code | `opendyv update --check` | `opendyv update` |
+| --- | --- | --- |
+| `0` | You're current, ahead of the latest stable release, or already on the requested version. | opendyv found no change necessary, installed the release or printed package manager instructions. |
+| `10` | A newer release or a requested downgrade is available. | Unused. |
+| `1` | The lookup failed, the platform is unsupported, or the release lacks a valid checksum for its archive. | The release lookup, installation checks, download, verification or replacement failed. |
+| `2` | Invalid command line, including a malformed version. | Same as `--check`. |
+
+#### Package managers and source builds
+
+When opendyv detects a managed installation and the version needs to
+change, it prints instructions and leaves the binary in place. Use the
+original installer or package manager. For a Cargo build, rebuild from
+source. opendyv treats system paths such as `/usr/local/bin` as managed.
+On a managed installation, `update` skips the archive lookup unless you
+pass `--check`. Neither command checks your package manager's repositories.
+
+#### Standalone updates
+
+For a standalone [archive installation](getting-started.md#manual-install),
+opendyv locks the installation before looking up the release. On Linux,
+you must own the binary and its directory and be able to write to both.
+Neither can be writable by the group or other users. opendyv refuses
+hard-linked binaries and files with extended access ACLs. If it can't
+lock the installation or preserve its permissions, the update stops.
+
+1. opendyv downloads the matching archive and checks its SHA-256 digest
+   against the release's `SHA256SUMS`.
+2. If `gh` is signed in to github.com, opendyv runs `gh attestation verify`
+   on the archive for `OttoOps/opendyv`. If `gh` is missing or confirms
+   you're signed out, opendyv prints why it skipped this check and
+   continues. The update stops if `gh` is broken, reports an unknown
+   version or one older than 2.49.0, can't determine your sign-in status
+   or fails to verify the attestation.
+3. opendyv hashes the extracted binary, then runs it with `--version`.
+   The output must match the target version exactly. opendyv checks the
+   staged copy against that hash before replacing the installed binary.
+
+opendyv checks that the installation path still points to the same file,
+then replaces it with an atomic rename in the same directory. If the
+update fails or stops before the rename, the previous binary stays in
+place. opendyv keeps no backup after the rename.
 
 ### `opendyv doctor`
 
@@ -285,6 +344,13 @@ opendyv exec "move 640,360" --dry-run
 
 | Variable | Effect |
 | --- | --- |
+| `OPENDYV_RELEASES_URL` | Overrides `https://github.com/OttoOps/opendyv/releases`. Use a trusted HTTPS base URL without credentials, query or fragment. HTTP works only on `localhost` or `127.0.0.1`. |
+| `OPENDYV_GH` | Selects the GitHub CLI executable for build verification. An empty or unset value uses `gh` on `PATH`. |
+| `GH_TOKEN`, `GITHUB_TOKEN` | If you set either variable, opendyv treats a failed `gh` token lookup as an error even if you appear signed out. |
+| `SNAP`, `FLATPAK_ID` | Identify a Snap or Flatpak installation for `update`. |
+| `CARGO_TARGET_DIR` | Identifies Cargo build output that you need to rebuild from source. |
+| `LOCALAPPDATA`, `SCOOP`, `SCOOP_GLOBAL` | Help `update` recognize WinGet links and Scoop installations. |
+| `ProgramFiles`, `ProgramFiles(x86)`, `ProgramData`, `SystemRoot` | Identify system directories where `update` defers to the original installer. |
 | `OPENDYV_ACCESS_TOKEN` | Bearer token override (skips Codex file/RPC discovery) |
 | `OPENDYV_ACCOUNT_ID` | Optional ChatGPT account ID used alongside `OPENDYV_ACCESS_TOKEN` |
 | `OPENDYV_BACKEND_URL` | Default for `--backend-url` in `probe`, `run` and `gui` |

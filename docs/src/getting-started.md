@@ -65,6 +65,30 @@ and copy the extracted `opendyv` binary to a directory on your `PATH`.
 If switching to a package, check `command -v opendyv` for an older copy
 that takes precedence over `/usr/bin/opendyv`.
 
+## Upgrade an existing installation
+
+Releases currently ship binaries only for Linux x86_64 GNU. If you run
+v0.14.0 or earlier, [install a release](#install-a-release) to get the
+`update` command. The v0.15.0 standalone binary can check for updates,
+but you still need to install the next release manually.
+
+Run `opendyv update --check` to compare your installed version with the
+latest stable release. It leaves your installation alone and exits `10`
+when a newer release is available. Exit `0` means you're current or ahead.
+
+If a newer release is available, run `opendyv update`.
+
+- If you copied the binary from the archive to a directory you own, such
+  as `~/.local/bin`, opendyv verifies the download and replaces the binary.
+  Sign in to GitHub with `gh` 2.49.0 or newer before you update if you want
+  opendyv to [verify the build attestation](cli.md#opendyv-update).
+- If a package manager owns the binary, opendyv tells you which manager
+  to use and exits `0` without installing anything. For a downloaded
+  `.deb` or `.rpm`, [verify the new package and install it](#install-a-release)
+  with apt or DNF.
+
+Run `opendyv --version` to confirm which version is on your `PATH`.
+
 ## Build from source
 
 Use Git and stable Rust 1.95 or later on Linux, Windows, or macOS.
