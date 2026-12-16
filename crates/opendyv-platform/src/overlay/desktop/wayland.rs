@@ -1,0 +1,458 @@
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::FileExt;
+use std::time::{Duration, Instant};
+
+use wayland_client::backend::ReadEventsGuard;
+use wayland_client::backend::WaylandError;
+use wayland_client::protocol::{
+    wl_buffer::{self, WlBuffer},
+    wl_callback::{self, WlCallback},
+    wl_compositor::WlCompositor,
+    wl_output::{self, WlOutput},
+    wl_region::WlRegion,
+    wl_registry::{self, WlRegistry},
+    wl_shm::{Format, WlShm},
+    wl_shm_pool::WlShmPool,
+    wl_surface::WlSurface,
+};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+};
+
+use super::{Rect, Sheet, Surface};
+use crate::display::{DisplayInfo, poll_fd_io_cancellable};
+
+const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
+const NAMESPACE: &str = "opendyv-annotations";
+
+fn failed(what: &str, err: impl std::fmt::Display) -> String {
+    format!("Wayland {what}: {err}")
+}
+
+struct Output {
+    output: WlOutput,
+    global: u32,
+    name: Option<String>,
+    scale: i32,
+}
+
+#[derive(Default)]
+struct State {
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
+    shell: Option<ZwlrLayerShellV1>,
+    outputs: Vec<Output>,
+    configure: Option<(u32, u32, u32)>,
+    synced: bool,
+    closed: bool,
+    busy: [bool; 2],
+}
+
+impl Dispatch<WlRegistry, ()> for State {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global { name, interface, version } = event else { return };
+        match interface.as_str() {
+            "wl_compositor" => state.compositor = Some(registry.bind(name, version.min(4), qh, ())),
+            "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+            "zwlr_layer_shell_v1" => state.shell = Some(registry.bind(name, version.min(4), qh, ())),
+            "wl_output" => {
+                let output = registry.bind(name, version.min(4), qh, state.outputs.len());
+                state.outputs.push(Output { output, global: name, name: None, scale: 1 });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlOutput, usize> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(output) = state.outputs.get_mut(*index) else { return };
+        match event {
+            wl_output::Event::Name { name } => output.name = Some(name),
+            wl_output::Event::Scale { factor } => output.scale = factor.max(1),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
+                state.configure = Some((serial, width, height))
+            }
+            zwlr_layer_surface_v1::Event::Closed => state.closed = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlBuffer, usize> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlBuffer,
+        event: wl_buffer::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            state.busy[*index] = false;
+        }
+    }
+}
+
+impl Dispatch<WlCallback, ()> for State {
+    fn event(state: &mut Self, _: &WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        state.synced = true;
+    }
+}
+
+delegate_noop!(State: WlCompositor);
+delegate_noop!(State: ignore WlShm);
+delegate_noop!(State: WlShmPool);
+delegate_noop!(State: ignore WlSurface);
+delegate_noop!(State: WlRegion);
+delegate_noop!(State: ZwlrLayerShellV1);
+
+pub(super) struct LayerSurface {
+    conn: Connection,
+    queue: EventQueue<State>,
+    state: State,
+    surface: WlSurface,
+    layer: ZwlrLayerSurfaceV1,
+    fallback: (u32, u32),
+    scale: u32,
+    size: (usize, usize),
+    storage: Option<File>,
+    buffers: Vec<WlBuffer>,
+    unsent: bool,
+}
+
+impl LayerSurface {
+    pub(super) fn open(display: &DisplayInfo) -> Result<Self, String> {
+        let conn = match crate::display::inherited_wayland_connection() {
+            Some(conn) => conn,
+            None => Connection::connect_to_env().map_err(|e| failed("connection", e))?,
+        };
+        Self::open_on(conn, display, Instant::now() + SETUP_TIMEOUT)
+    }
+
+    fn open_on(conn: Connection, display: &DisplayInfo, deadline: Instant) -> Result<Self, String> {
+        let mut queue = conn.new_event_queue();
+        let qh = queue.handle();
+        conn.display().get_registry(&qh, ());
+        let mut state = State::default();
+        for _ in 0..2 {
+            roundtrip(&conn, &mut queue, &mut state, deadline)?;
+        }
+        let (Some(compositor), Some(_)) = (state.compositor.clone(), &state.shm) else {
+            return Err("the compositor offers no wl_compositor or wl_shm".into());
+        };
+        let Some(shell) = state.shell.clone() else {
+            return Err("the compositor has no wlr-layer-shell (GNOME has none) to draw above other windows".into());
+        };
+        let matching = state
+            .outputs
+            .iter()
+            .position(|o| o.global == display.id)
+            .or_else(|| state.outputs.iter().position(|o| o.name.as_deref() == Some(display.name.as_str())));
+        let output = match matching {
+            Some(index) => &state.outputs[index],
+            None if state.outputs.len() == 1 => &state.outputs[0],
+            None => return Err(format!("no Wayland output is named {}", display.name)),
+        };
+        let surface = compositor.create_surface(&qh, ());
+        let region = compositor.create_region(&qh, ());
+        surface.set_input_region(Some(&region));
+        region.destroy();
+        let scale = if surface.version() >= 3 { output.scale.max(1) as u32 } else { 1 };
+        if scale > 1 {
+            surface.set_buffer_scale(scale as i32);
+        }
+        let layer = shell.get_layer_surface(&surface, Some(&output.output), Layer::Overlay, NAMESPACE.into(), &qh, ());
+        layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+        layer.set_size(0, 0);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        surface.commit();
+        let fallback = (display.width, display.height);
+        let mut opened = Self {
+            conn,
+            queue,
+            state,
+            surface,
+            layer,
+            fallback,
+            scale,
+            size: (0, 0),
+            storage: None,
+            buffers: Vec::new(),
+            unsent: false,
+        };
+        while opened.state.configure.is_none() && !opened.state.closed {
+            dispatch(&opened.conn, &mut opened.queue, &mut opened.state, deadline)?;
+        }
+        if opened.state.closed {
+            return Err("the compositor closed the overlay surface".into());
+        }
+        opened.configure()?;
+        Ok(opened)
+    }
+
+    fn flush(&mut self) -> Result<bool, String> {
+        self.unsent = match self.conn.flush() {
+            Ok(()) => false,
+            Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => true,
+            Err(err) => return Err(failed("connection", err)),
+        };
+        Ok(!self.unsent)
+    }
+
+    fn configure(&mut self) -> Result<bool, String> {
+        let Some((serial, width, height)) = self.state.configure.take() else { return Ok(false) };
+        self.layer.ack_configure(serial);
+        let width = if width == 0 { self.fallback.0 } else { width };
+        let height = if height == 0 { self.fallback.1 } else { height };
+        let size = ((width * self.scale) as usize, (height * self.scale) as usize);
+        if size == self.size {
+            return Ok(true);
+        }
+        for buffer in self.buffers.drain(..) {
+            buffer.destroy();
+        }
+        let frame = size.0.checked_mul(size.1).and_then(|n| n.checked_mul(4)).ok_or("the output is too large")?;
+        let total = i32::try_from(frame * 2).map_err(|_| "the output is too large")?;
+        let storage = tempfile::tempfile().map_err(|e| failed("buffer", e))?;
+        storage.set_len(total as u64).map_err(|e| failed("buffer", e))?;
+        let qh = self.queue.handle();
+        let shm = self.state.shm.as_ref().ok_or("the compositor offers no wl_shm")?;
+        let pool = shm.create_pool(storage.as_fd(), total, &qh, ());
+        let (w, h, stride) = (size.0 as i32, size.1 as i32, size.0 as i32 * 4);
+        self.buffers = (0..2)
+            .map(|i| pool.create_buffer(i * frame as i32, w, h, stride, Format::Argb8888, &qh, i as usize))
+            .collect();
+        pool.destroy();
+        self.state.busy = [false; 2];
+        self.storage = Some(storage);
+        self.size = size;
+        Ok(true)
+    }
+}
+
+fn roundtrip(
+    conn: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+) -> Result<(), String> {
+    state.synced = false;
+    conn.display().sync(&queue.handle(), ());
+    while !state.synced {
+        dispatch(conn, queue, state, deadline)?;
+    }
+    Ok(())
+}
+
+fn dispatch(
+    conn: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+) -> Result<(), String> {
+    queue.dispatch_pending(state).map_err(|e| failed("dispatch", e))?;
+    match conn.flush() {
+        Ok(()) => {}
+        Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(err) => return Err(failed("connection", err)),
+    }
+    if let Some(guard) = queue.prepare_read() {
+        poll_fd_io_cancellable(guard.connection_fd().as_raw_fd(), libc::POLLIN, deadline, None).map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                "the compositor did not answer in time".into()
+            } else {
+                failed("connection", e)
+            }
+        })?;
+        read(guard)?;
+    }
+    queue.dispatch_pending(state).map_err(|e| failed("dispatch", e))?;
+    Ok(())
+}
+
+fn read(guard: ReadEventsGuard) -> Result<(), String> {
+    match guard.read() {
+        Ok(_) => Ok(()),
+        Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Err(err) => Err(failed("connection", err)),
+    }
+}
+
+impl Surface for LayerSurface {
+    fn size(&self) -> (usize, usize) {
+        self.size
+    }
+
+    fn pump(&mut self) -> Result<bool, String> {
+        self.queue.dispatch_pending(&mut self.state).map_err(|e| failed("dispatch", e))?;
+        if let Some(guard) = self.queue.prepare_read() {
+            let fd = guard.connection_fd().as_raw_fd();
+            if poll_fd_io_cancellable(fd, libc::POLLIN, Instant::now() + Duration::from_millis(1), None).is_ok() {
+                read(guard)?;
+            }
+        }
+        self.queue.dispatch_pending(&mut self.state).map_err(|e| failed("dispatch", e))?;
+        if self.state.closed {
+            return Err("the compositor closed the overlay surface".into());
+        }
+        if self.unsent {
+            self.flush()?;
+        }
+        self.configure()
+    }
+
+    fn present(&mut self, sheet: &Sheet, _: Rect) -> Result<bool, String> {
+        let Some(index) = (0..2).find(|&i| !self.state.busy[i]) else { return Ok(false) };
+        let Some(storage) = &self.storage else { return Ok(false) };
+        if sheet.width() != self.size.0 {
+            return Ok(false);
+        }
+        let bytes: Vec<u8> = sheet.rgba().as_chunks::<4>().0.iter().flat_map(|&[r, g, b, a]| [b, g, r, a]).collect();
+        storage.write_all_at(&bytes, (index * bytes.len()) as u64).map_err(|e| failed("buffer", e))?;
+        self.surface.attach(Some(&self.buffers[index]), 0, 0);
+        if self.surface.version() >= 4 {
+            self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        } else {
+            self.surface.damage(0, 0, i32::MAX, i32::MAX);
+        }
+        self.surface.commit();
+        self.state.busy[index] = true;
+        self.flush()
+    }
+}
+
+impl Drop for LayerSurface {
+    fn drop(&mut self) {
+        for buffer in self.buffers.drain(..) {
+            buffer.destroy();
+        }
+        self.layer.destroy();
+        self.surface.destroy();
+        let _ = self.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    use super::*;
+
+    fn message(object: u32, opcode: u32, args: &[u8]) -> Vec<u8> {
+        let mut bytes = object.to_ne_bytes().to_vec();
+        bytes.extend_from_slice(&(((8 + args.len()) as u32) << 16 | opcode).to_ne_bytes());
+        bytes.extend_from_slice(args);
+        bytes
+    }
+
+    fn global(name: u32, interface: &str, version: u32) -> Vec<u8> {
+        let mut args = name.to_ne_bytes().to_vec();
+        args.extend_from_slice(&(interface.len() as u32 + 1).to_ne_bytes());
+        args.extend_from_slice(interface.as_bytes());
+        args.resize(args.len() + (interface.len() + 1).div_ceil(4) * 4 - interface.len(), 0);
+        args.extend_from_slice(&version.to_ne_bytes());
+        args
+    }
+
+    fn serve(mut stream: UnixStream, globals: &[(&str, u32)]) {
+        let mut header = [0; 8];
+        while stream.read_exact(&mut header).is_ok() {
+            let object = u32::from_ne_bytes(header[..4].try_into().unwrap());
+            let word = u32::from_ne_bytes(header[4..].try_into().unwrap());
+            let mut body = vec![0; (word >> 16) as usize - 8];
+            if stream.read_exact(&mut body).is_err() {
+                return;
+            }
+            let id = || u32::from_ne_bytes(body[..4].try_into().unwrap());
+            let replies = match (object, word & 0xffff) {
+                (1, 1) => globals
+                    .iter()
+                    .zip(1..)
+                    .flat_map(|(&(interface, version), name)| message(id(), 0, &global(name, interface, version)))
+                    .collect(),
+                (1, 0) => [message(id(), 0, &0u32.to_ne_bytes()), message(1, 1, &id().to_ne_bytes())].concat(),
+                _ => Vec::new(),
+            };
+            if stream.write_all(&replies).is_err() {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn compositors_without_layer_shell_get_no_window() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let globals = [("wl_compositor", 4), ("wl_shm", 1), ("wl_output", 4), ("xdg_wm_base", 2)];
+        let compositor = std::thread::spawn(move || serve(server, &globals));
+        let display = DisplayInfo {
+            id: 1,
+            name: "Meta-0".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let conn = Connection::from_socket(client).unwrap();
+        let error = LayerSurface::open_on(conn, &display, Instant::now() + SETUP_TIMEOUT).err().unwrap();
+        assert!(error.contains("no wlr-layer-shell"), "{error}");
+        compositor.join().unwrap();
+    }
+
+    #[test]
+    fn silent_compositors_time_out() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let display = DisplayInfo {
+            id: 1,
+            name: "HEADLESS-1".into(),
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let conn = Connection::from_socket(client).unwrap();
+        let started = Instant::now();
+        let error = LayerSurface::open_on(conn, &display, started + Duration::from_millis(100)).err().unwrap();
+        assert!(error.contains("did not answer in time"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+}

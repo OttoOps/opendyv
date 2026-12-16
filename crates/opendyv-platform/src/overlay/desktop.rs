@@ -1,0 +1,307 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::OverlayState;
+#[cfg(target_os = "linux")]
+use super::raster::{Rect, Sheet};
+use crate::display::{DisplayInfo, PictureSize};
+
+#[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(target_os = "linux")]
+mod x11;
+
+#[cfg(target_os = "linux")]
+const TICK: Duration = Duration::from_millis(33);
+/// Captures can lag the compositor, so the capturer paints again only once no frame can still show
+/// the closed window.
+#[cfg(target_os = "linux")]
+const HIDE_GRACE: Duration = Duration::from_millis(250);
+const START_TIMEOUT: Duration = Duration::from_secs(3);
+const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// What a capturer needs to know about the desktop overlay window.
+#[derive(Clone)]
+pub struct OverlayLink(Arc<Link>);
+
+struct Link {
+    showing: AtomicBool,
+    picture: AtomicU64,
+    shown_until: Mutex<Option<Instant>>,
+}
+
+impl OverlayLink {
+    pub(crate) fn new(picture: PictureSize) -> Self {
+        let link = Self(Arc::new(Link {
+            showing: AtomicBool::new(false),
+            picture: AtomicU64::new(0),
+            shown_until: Mutex::new(None),
+        }));
+        link.set_picture(picture);
+        link
+    }
+
+    /// `true` while the window is on screen and draws the annotations itself, so a capture of
+    /// its display already holds them.
+    pub fn shows_annotations(&self) -> bool {
+        self.0.showing.load(Ordering::Acquire)
+    }
+
+    /// Sets the picture whose pixels drawing coordinates address.
+    pub fn set_picture(&self, picture: PictureSize) {
+        self.0.picture.store(u64::from(picture.width) << 32 | u64::from(picture.height), Ordering::Release);
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn picture(&self) -> (usize, usize) {
+        let packed = self.0.picture.load(Ordering::Acquire);
+        ((packed >> 32) as usize, (packed & u64::from(u32::MAX)) as usize)
+    }
+
+    pub(crate) fn show(&self, showing: bool) {
+        self.0.showing.store(showing, Ordering::Release);
+    }
+
+    /// Set once the window has closed: the last moment it was known to be up with drawings on
+    /// the screen. A frame the source delivered by then can still show them.
+    pub(crate) fn shown_until(&self) -> Option<Instant> {
+        *self.0.shown_until.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn closed(&self, shown_until: Instant) {
+        *self.0.shown_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(shown_until);
+    }
+}
+
+/// A transparent, click-through window over one display that draws the annotations in
+/// `OverlayState`. It never takes focus or input.
+pub struct DesktopOverlay {
+    link: OverlayLink,
+    backend: &'static str,
+    stop: mpsc::Sender<()>,
+    finished: mpsc::Receiver<()>,
+}
+
+impl DesktopOverlay {
+    /// Opens the window over `display`, or says why this desktop cannot show one.
+    pub fn start(display: &DisplayInfo, overlay: Arc<OverlayState>) -> Result<Self, String> {
+        let link = OverlayLink::new(PictureSize { width: display.width, height: display.height });
+        let (stop, stopped) = mpsc::channel();
+        let (ready_tx, ready) = mpsc::sync_channel(1);
+        let (done, finished) = mpsc::sync_channel(1);
+        let shared = link.clone();
+        let display = display.clone();
+        thread::Builder::new()
+            .name("opendyv-overlay".into())
+            .spawn(move || {
+                run(&display, overlay, &shared, &stopped, &ready_tx);
+                shared.show(false);
+                let _ = done.send(());
+            })
+            .map_err(|err| format!("cannot start the overlay thread: {err}"))?;
+        let started = ready.recv_timeout(START_TIMEOUT);
+        let backend = match started {
+            Ok(Ok(backend)) => backend,
+            Ok(Err(reason)) => return Err(reason),
+            Err(_) => {
+                let _ = stop.send(());
+                return Err("the display server did not answer in time".into());
+            }
+        };
+        Ok(Self { link, backend, stop, finished })
+    }
+
+    pub fn backend(&self) -> &'static str {
+        self.backend
+    }
+
+    pub fn link(&self) -> OverlayLink {
+        self.link.clone()
+    }
+}
+
+impl Drop for DesktopOverlay {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if self.finished.recv_timeout(STOP_TIMEOUT).is_err() {
+            tracing::warn!("Desktop overlay window did not close in time");
+        }
+    }
+}
+
+type Ready = mpsc::SyncSender<Result<&'static str, String>>;
+
+#[cfg(not(target_os = "linux"))]
+fn run(_: &DisplayInfo, _: Arc<OverlayState>, _: &OverlayLink, _: &mpsc::Receiver<()>, ready: &Ready) {
+    let _ = ready.send(Err("desktop annotations are only drawn on Linux so far".into()));
+}
+
+#[cfg(target_os = "linux")]
+trait Surface {
+    fn size(&self) -> (usize, usize);
+    /// Handles pending events; returns `true` when the window must be drawn again in full.
+    fn pump(&mut self) -> Result<bool, String>;
+    /// Shows `sheet`, whose `dirty` area changed; returns `false` to be asked again later.
+    fn present(&mut self, sheet: &Sheet, dirty: Rect) -> Result<bool, String>;
+}
+
+#[cfg(target_os = "linux")]
+fn open(display: &DisplayInfo) -> Result<(Box<dyn Surface>, &'static str), String> {
+    match crate::detect_display_server() {
+        crate::DisplayServer::X11 => Ok((Box::new(x11::X11Surface::open(display)?), "x11")),
+        crate::DisplayServer::Wayland => Ok((Box::new(wayland::LayerSurface::open(display)?), "wlr-layer-shell")),
+        _ => Err("no X11 or Wayland desktop to draw on".into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run(
+    display: &DisplayInfo,
+    overlay: Arc<OverlayState>,
+    link: &OverlayLink,
+    stop: &mpsc::Receiver<()>,
+    ready: &Ready,
+) {
+    let (mut surface, backend) = match open(display) {
+        Ok(opened) => opened,
+        Err(reason) => {
+            let _ = ready.send(Err(reason));
+            return;
+        }
+    };
+    if ready.send(Ok(backend)).is_err() {
+        return;
+    }
+    let mut sheet = Sheet::new(overlay);
+    let mut shown = None;
+    if let Err(reason) = show(surface.as_mut(), &mut sheet, link, stop, &mut shown) {
+        drop(surface);
+        if let Some(until) = shown {
+            link.closed(until);
+        }
+        thread::sleep(HIDE_GRACE);
+        tracing::warn!(backend, "Desktop overlay window closed: {reason}. Annotations are drawn into the video again");
+    }
+}
+
+/// Keeps the window in step with the annotations until `stop`. `shown` follows the last moment
+/// the window was known to be up after it first showed drawings; the window may have gone at any
+/// time after that.
+#[cfg(target_os = "linux")]
+fn show(
+    surface: &mut dyn Surface,
+    sheet: &mut Sheet,
+    link: &OverlayLink,
+    stop: &mpsc::Receiver<()>,
+    shown: &mut Option<Instant>,
+) -> Result<(), String> {
+    let mut pending: Option<Rect> = None;
+    let mut held = false;
+    loop {
+        let checked = Instant::now();
+        let repaint = surface.pump()?;
+        let (width, height) = surface.size();
+        let changed = sheet.update(width, height, link.picture());
+        let whole = Rect { x: 0, y: 0, width, height };
+        for area in [changed, repaint.then_some(whole)].into_iter().flatten() {
+            pending = Some(pending.map_or(area, |old| union(old, area)));
+        }
+        if let Some(dirty) = pending
+            && surface.present(sheet, dirty)?
+        {
+            pending = None;
+            held |= sheet.drawn();
+            link.show(true);
+        }
+        if held {
+            *shown = Some(checked);
+        }
+        match stop.recv_timeout(TICK) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            _ => return Ok(()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn union(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect { x, y, width: (a.x + a.width).max(b.x + b.width) - x, height: (a.y + a.height).max(b.y + b.height) - y }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_report_the_picture_and_window_state() {
+        let link = OverlayLink::new(PictureSize { width: 1920, height: 1080 });
+        assert_eq!(link.picture(), (1920, 1080));
+        assert!(!link.shows_annotations());
+        link.set_picture(PictureSize { width: 1280, height: 720 });
+        link.show(true);
+        assert_eq!(link.picture(), (1280, 720));
+        assert!(link.clone().shows_annotations());
+    }
+
+    struct Flaky {
+        pumps: usize,
+        presents: Result<bool, String>,
+    }
+
+    impl Surface for Flaky {
+        fn size(&self) -> (usize, usize) {
+            (64, 36)
+        }
+
+        fn pump(&mut self) -> Result<bool, String> {
+            self.pumps += 1;
+            if self.pumps == 3 { Err("gone".into()) } else { Ok(false) }
+        }
+
+        fn present(&mut self, _: &Sheet, _: Rect) -> Result<bool, String> {
+            self.presents.clone()
+        }
+    }
+
+    fn shown_until(drawings: bool, presents: Result<bool, String>) -> (Instant, Option<Instant>) {
+        use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle};
+
+        let overlay = Arc::new(OverlayState::new());
+        if drawings {
+            let mut fill = CommandBody::empty(CommandKind::Fill);
+            fill.from = Some(CommandPoint { x: 0.25, y: 0.25 });
+            fill.to = Some(CommandPoint { x: 0.75, y: 0.75 });
+            fill.style = Some(CommandStyle { color: Some("#0000ff".into()), ..Default::default() });
+            overlay.apply_command(&fill);
+        }
+        let link = OverlayLink::new(PictureSize { width: 64, height: 36 });
+        let (_running, stop) = mpsc::channel();
+        let mut shown = None;
+        let started = Instant::now();
+        let mut surface = Flaky { pumps: 0, presents };
+        assert!(show(&mut surface, &mut Sheet::new(overlay), &link, &stop, &mut shown).is_err());
+        (started, shown)
+    }
+
+    #[test]
+    fn closed_windows_report_when_they_were_last_seen_with_drawings() {
+        let (started, shown) = shown_until(true, Ok(true));
+        let until = shown.expect("the window showed drawings");
+        assert!(until - started >= TICK, "not the last time the window was seen: {:?}", until - started);
+        assert_eq!(shown_until(false, Ok(true)).1, None, "an empty window covered nothing");
+        assert_eq!(shown_until(true, Ok(false)).1, None, "the drawings never reached the screen");
+        assert_eq!(shown_until(true, Err("lost".into())).1, None, "the drawings never reached the screen");
+    }
+
+    #[test]
+    fn dirty_areas_merge() {
+        let a = Rect { x: 10, y: 20, width: 5, height: 5 };
+        let b = Rect { x: 0, y: 22, width: 4, height: 10 };
+        assert_eq!(union(a, b), Rect { x: 0, y: 20, width: 15, height: 12 });
+    }
+}

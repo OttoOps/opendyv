@@ -3,9 +3,11 @@ use std::sync::Mutex;
 
 use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle, InkGesture, InkTool};
 
+mod desktop;
 mod erase;
 mod raster;
 
+pub use desktop::{DesktopOverlay, OverlayLink};
 use erase::Eraser;
 pub(crate) use raster::Annotations;
 

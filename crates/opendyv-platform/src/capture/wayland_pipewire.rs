@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -655,6 +655,7 @@ pub(super) struct SharedPipeWireState {
     pub(super) ever_connected: bool,
     pub(super) ever_streamed: bool,
     pub(super) latest_frame: Option<Arc<DecodedRgbaFrame>>,
+    latest_at: Option<Instant>,
     pub(super) frame_seq: u64,
     generation: u64,
     pub(super) portal_close_verified: bool,
@@ -670,6 +671,7 @@ impl SharedPipeWireState {
             ever_connected: false,
             ever_streamed: false,
             latest_frame: None,
+            latest_at: None,
             frame_seq: 0,
             generation: 0,
             portal_close_verified: false,
@@ -732,6 +734,7 @@ impl SharedPipeWireState {
             return;
         }
         self.latest_frame = Some(Arc::new(frame));
+        self.latest_at = Some(Instant::now());
         self.frame_seq = self.frame_seq.saturating_add(1);
     }
 
@@ -2125,6 +2128,7 @@ struct WaylandPipeWireBackend {
     target: CaptureTarget,
     stream_info: PortalStreamInfo,
     bound_display: DisplayInfo,
+    received: Cell<Option<Instant>>,
 }
 
 impl WaylandPipeWireBackend {
@@ -2225,6 +2229,7 @@ impl WaylandPipeWireBackend {
                 }
                 PipeWireStreamPhase::Streaming => {
                     if let Some(frame) = guard.latest_frame.as_ref() {
+                        self.received.set(guard.latest_at);
                         return Ok((guard.generation, Arc::clone(frame)));
                     }
                 }
@@ -2259,6 +2264,10 @@ impl CaptureBackend for WaylandPipeWireBackend {
 
     fn source_frames_received(&self) -> Option<u64> {
         self.shared.0.lock().ok().map(|guard| guard.frame_seq)
+    }
+
+    fn frame_received_at(&self) -> Option<Instant> {
+        self.received.get()
     }
 
     fn teardown_verified(&self) -> Option<bool> {
@@ -2375,6 +2384,7 @@ pub(super) fn open_wayland_backend(
         target: target.clone(),
         stream_info,
         bound_display: matched_display.clone(),
+        received: Cell::new(None),
     };
 
     // Wait for the PipeWire stream to negotiate format and deliver its first frame so
@@ -3003,6 +3013,7 @@ mod tests {
                 mapping_id: Some("DP-1".into()),
             },
             bound_display: multi_monitor_discovery().displays[0].clone(),
+            received: Cell::new(None),
         }
     }
 

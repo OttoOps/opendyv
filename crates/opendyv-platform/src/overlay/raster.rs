@@ -9,6 +9,7 @@ const LABEL_SIZE: f64 = 20.0;
 const MAX_LABEL_BYTES: usize = 1024;
 const MAX_RASTER_WORK: usize = 1 << 25;
 const HALO_ALPHA: u8 = 160;
+const SHOWN_TOLERANCE: u8 = 8;
 const TRANSPARENT: Rgba = [0; 4];
 
 type Rgba = [u8; 4];
@@ -28,21 +29,119 @@ impl Annotations {
     }
 
     pub(crate) fn paint(&mut self, rgba: &mut [u8], width: usize, height: usize, picture: (usize, usize)) {
-        if let Some((revision, drawables)) = self.overlay.snapshot_since(self.revision) {
-            self.revision = revision;
-            self.drawables = drawables;
-            self.layer = None;
-        }
+        self.refresh();
         if self.drawables.is_empty() || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
             return;
         }
+        self.layer(Space::new(width, height, picture)).blend(rgba);
+    }
+
+    /// Whether `rgba` already shows every opaque pixel these annotations paint, as a frame taken
+    /// with the desktop window on screen does; `None` when no opaque pixel can tell.
+    pub(crate) fn shown_in(
+        &mut self,
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        picture: (usize, usize),
+    ) -> Option<bool> {
+        self.refresh();
+        if self.drawables.is_empty() || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
+            return None;
+        }
+        self.layer(Space::new(width, height, picture)).shown_in(rgba)
+    }
+
+    fn refresh(&mut self) -> bool {
+        let Some((revision, drawables)) = self.overlay.snapshot_since(self.revision) else { return false };
+        self.revision = revision;
+        self.drawables = drawables;
+        self.layer = None;
+        true
+    }
+
+    fn layer(&mut self, space: Space) -> &Layer {
+        let layer = self.layer.take().filter(|layer| layer.space == space);
+        self.layer.insert(layer.unwrap_or_else(|| Layer::render(&self.drawables, space)))
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rect {
+    pub(crate) x: usize,
+    pub(crate) y: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
+impl From<Bounds> for Rect {
+    fn from(bounds: Bounds) -> Self {
+        Self { x: bounds.x0, y: bounds.y0, width: bounds.width(), height: bounds.height() }
+    }
+}
+
+/// The drawings as a transparent, premultiplied RGBA picture for a window over the display.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct Sheet {
+    annotations: Annotations,
+    space: Option<Space>,
+    bounds: Option<Bounds>,
+    rgba: Vec<u8>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Sheet {
+    pub(crate) fn new(overlay: Arc<OverlayState>) -> Self {
+        Self { annotations: Annotations::new(overlay), space: None, bounds: None, rgba: Vec::new() }
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        self.space.map_or(0, |space| space.width)
+    }
+
+    pub(crate) fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+
+    pub(crate) fn drawn(&self) -> bool {
+        self.bounds.is_some()
+    }
+
+    #[cfg(test)]
+    fn bounds(&self) -> Option<Rect> {
+        self.bounds.map(Rect::from)
+    }
+
+    /// Redraws for a `width` x `height` window showing `picture`, returning the area that changed.
+    pub(crate) fn update(&mut self, width: usize, height: usize, picture: (usize, usize)) -> Option<Rect> {
+        let changed = self.annotations.refresh();
         let space = Space::new(width, height, picture);
-        let layer = match self.layer.take() {
-            Some(layer) if layer.space == space => layer,
-            _ => Layer::render(&self.drawables, space),
+        if !changed && self.space == Some(space) {
+            return None;
+        }
+        let whole = Bounds { x0: 0, y0: 0, x1: width, y1: height };
+        let dirty = if self.space.is_some_and(|old| (old.width, old.height) == (width, height)) {
+            if let Some(old) = self.bounds {
+                for row in self.rgba.chunks_exact_mut(width * 4).take(old.y1).skip(old.y0) {
+                    row[old.x0 * 4..old.x1 * 4].fill(0);
+                }
+            }
+            self.bounds
+        } else {
+            self.rgba = vec![0; width.checked_mul(height)?.checked_mul(4)?];
+            Some(whole)
         };
-        layer.blend(rgba);
-        self.layer = Some(layer);
+        self.space = Some(space);
+        let layer = self.annotations.layer(space);
+        layer.write(&mut self.rgba);
+        self.bounds = layer.bounds;
+        match (dirty, self.bounds) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (area, None) | (None, area) => area,
+        }
+        .filter(|area| area.width() > 0 && area.height() > 0)
+        .map(Rect::from)
     }
 }
 
@@ -218,6 +317,8 @@ struct Span {
 
 struct Layer {
     space: Space,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    bounds: Option<Bounds>,
     spans: Vec<Span>,
     pixels: Vec<Rgba>,
 }
@@ -246,8 +347,9 @@ impl Layer {
         if skipped > 0 {
             tracing::warn!(skipped, "left drawings out of the video that would take too long to draw");
         }
-        let mut layer = Self { space, spans: Vec::new(), pixels: Vec::new() };
+        let mut layer = Self { space, bounds: None, spans: Vec::new(), pixels: Vec::new() };
         let Some(bounds) = shapes.iter().map(|(bounds, _)| *bounds).reduce(Bounds::union) else { return layer };
+        layer.bounds = Some(bounds);
         let mut canvas = Canvas { bounds, pixels: vec![TRANSPARENT; bounds.width() * bounds.height()] };
         for (bounds, shape) in &shapes {
             shape.draw(&mut canvas, &space, *bounds);
@@ -272,6 +374,31 @@ impl Layer {
             }
         }
         layer
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn write(&self, rgba: &mut [u8]) {
+        let frame = rgba.as_chunks_mut::<4>().0;
+        for span in &self.spans {
+            frame[span.start..span.start + span.len].copy_from_slice(&self.pixels[span.offset..span.offset + span.len]);
+        }
+    }
+
+    fn shown_in(&self, rgba: &[u8]) -> Option<bool> {
+        let frame = rgba.as_chunks::<4>().0;
+        let mut opaque = false;
+        for span in &self.spans {
+            let source = &self.pixels[span.offset..span.offset + span.len];
+            for (pixel, paint) in frame[span.start..span.start + span.len].iter().zip(source) {
+                if paint[3] == u8::MAX {
+                    if pixel.iter().zip(paint).take(3).any(|(a, b)| a.abs_diff(*b) > SHOWN_TOLERANCE) {
+                        return Some(false);
+                    }
+                    opaque = true;
+                }
+            }
+        }
+        opaque.then_some(true)
     }
 
     fn blend(&self, rgba: &mut [u8]) {
@@ -695,6 +822,63 @@ mod tests {
             let [r, g, b, _] = frame.at(x, y);
             b >= g && g >= r
         }));
+    }
+
+    #[test]
+    fn sheets_hold_the_video_drawings_and_report_what_changed() {
+        let overlay = issue_annotations();
+        let mut sheet = Sheet::new(Arc::clone(&overlay));
+        let whole = Rect { x: 0, y: 0, width: 1280, height: 720 };
+        assert_eq!(sheet.update(1280, 720, picture(1280, 720)), Some(whole));
+        assert_eq!(sheet.update(1280, 720, picture(1280, 720)), None);
+
+        let mut frame = Frame::new(1280, 720, BLACK);
+        frame.paint(&mut Annotations::new(Arc::clone(&overlay)), picture(1280, 720));
+        let over_black: Vec<u8> =
+            sheet.rgba().as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b, 255]).collect();
+        assert!(over_black == frame.rgba, "the window and the video disagree");
+        let drawn = sheet.bounds().unwrap();
+        let (right, bottom) = (drawn.x + drawn.width, drawn.y + drawn.height);
+        assert!((840..=850).contains(&drawn.x) && (650..=670).contains(&drawn.y), "{drawn:?}");
+        assert!((920..1010).contains(&right) && (702..710).contains(&bottom), "{drawn:?}");
+
+        overlay.apply_command(&CommandBody::empty(CommandKind::ClearAnnotations));
+        assert_eq!(sheet.update(1280, 720, picture(1280, 720)), Some(drawn));
+        assert!(sheet.rgba().iter().all(|&byte| byte == 0));
+        assert_eq!(sheet.bounds(), None);
+        assert_eq!(sheet.update(640, 360, picture(1280, 720)), Some(Rect { x: 0, y: 0, width: 640, height: 360 }));
+        assert_eq!(sheet.width(), 640);
+    }
+
+    #[test]
+    fn frames_tell_whether_they_already_show_the_solid_drawings() {
+        let mut annotations = Annotations::new(issue_annotations());
+        let black = Frame::new(1280, 720, BLACK);
+        let mut shown = Frame::new(1280, 720, BLACK);
+        shown.paint(&mut Annotations::new(issue_annotations()), picture(1280, 720));
+        assert_eq!(annotations.shown_in(&shown.rgba, 1280, 720, picture(1280, 720)), Some(true));
+        assert_eq!(annotations.shown_in(&black.rgba, 1280, 720, picture(1280, 720)), Some(false));
+        let mut partly = Frame::new(1280, 720, BLACK);
+        partly.paint(&mut Annotations::new(issue_annotations()), picture(1280, 720));
+        let i = (700 * 1280 + 885) * 4;
+        partly.rgba[i..i + 4].copy_from_slice(&BLACK);
+        assert_eq!(
+            annotations.shown_in(&partly.rgba, 1280, 720, picture(1280, 720)),
+            Some(false),
+            "one solid pixel missing"
+        );
+
+        let veil = Arc::new(OverlayState::new());
+        let mut fill = CommandBody::empty(CommandKind::Fill);
+        fill.from = Some(CommandPoint { x: 0.25, y: 0.25 });
+        fill.to = Some(CommandPoint { x: 0.75, y: 0.75 });
+        fill.style = Some(CommandStyle { color: Some("#00ff0080".into()), ..Default::default() });
+        veil.apply_command(&fill);
+        assert_eq!(Annotations::new(veil).shown_in(&black.rgba, 1280, 720, picture(1280, 720)), None);
+        assert_eq!(
+            Annotations::new(Arc::new(OverlayState::new())).shown_in(&black.rgba, 1280, 720, picture(1280, 720)),
+            None
+        );
     }
 
     #[test]
