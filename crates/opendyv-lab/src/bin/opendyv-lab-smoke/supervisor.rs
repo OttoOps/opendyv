@@ -297,6 +297,35 @@ impl Supervisor {
         Ok((pid, input, output))
     }
 
+    pub fn start_terminal(
+        &mut self,
+        name: &str,
+        program: &Path,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<(i32, File)> {
+        use std::os::fd::FromRawFd;
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty initializes two owned descriptors on success. Null arguments select defaults.
+        let (terminal, child) = unsafe {
+            if libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            (File::from_raw_fd(master), File::from_raw_fd(slave))
+        };
+        // SAFETY: both descriptors remain live through the calls.
+        if unsafe { libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+            || unsafe { libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+            || unsafe { libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK) } < 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut command = self.command(program.as_os_str(), args, extra_env, None);
+        command.stdin(child.try_clone()?);
+        let pid = self.start_daemon(name, command, Some(child.into()))?;
+        Ok((pid, terminal))
+    }
+
     fn start_daemon(&mut self, name: &str, mut command: Command, stdout: Option<Stdio>) -> Result<i32> {
         check_interrupt()?;
         let log = self.dir.join("logs").join(format!("{name}.log"));
@@ -454,6 +483,10 @@ impl Supervisor {
 
     pub fn finish_expected_daemon(&mut self, daemon: ExpectedDaemon, deadline: Instant) -> Result<i32> {
         self.wait_for_exit(daemon, deadline, |status| libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0)
+    }
+
+    pub fn finish_rejected(&mut self, daemon: ExpectedDaemon, until: Instant) -> Result<()> {
+        self.wait_for_exit(daemon, until, |status| libc::WIFEXITED(status) && libc::WEXITSTATUS(status) != 0).map(drop)
     }
 
     fn wait_for_exit(

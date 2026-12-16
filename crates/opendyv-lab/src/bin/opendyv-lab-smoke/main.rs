@@ -1022,6 +1022,27 @@ mod linux {
                 say: &say,
                 gap: &gap,
             };
+            if matches!(args.session, Session::X11 | Session::Wayland) {
+                let display = if args.session == Session::X11 {
+                    opendyv_platform::DisplayServer::X11
+                } else {
+                    opendyv_platform::DisplayServer::Wayland
+                };
+                let mut saved = None;
+                for phase in ["author", "import"] {
+                    let desktop = WorkDir::create(phase)?;
+                    let mut lab =
+                        Supervisor::new(&desktop.root, desktop.env(supervisor.env("PATH").unwrap().to_owned()))?;
+                    say(&format!("procedure {phase} desktop {}", desktop.root.display()));
+                    let result = crate::e2e::procedure::exercise(&mut lab, &context, display, &mut saved);
+                    let stopped = lab.shutdown();
+                    if !stopped.left.is_empty() {
+                        bail!("procedure {phase} desktop cleanup failed: {stopped}");
+                    }
+                    result.with_context(|| format!("procedure {phase} desktop {}", desktop.root.display()))?;
+                    fs::remove_dir_all(&desktop.root)?;
+                }
+            }
             match args.session {
                 Session::X11 => x11::run(supervisor, &context),
                 Session::Wayland => wayland::run(supervisor, &context),
@@ -1129,7 +1150,7 @@ mod linux {
             for dir in ["home", "home/.config", "home/.cache", "home/.local/share", "home/.local/state", "tmp"] {
                 builder.recursive(true).create(root.join(dir))?;
             }
-            let runtime = PathBuf::from(format!("/tmp/odv-{stamp}-{}", std::process::id()));
+            let runtime = PathBuf::from(format!("/tmp/odv-{session}-{stamp}-{}", std::process::id()));
             builder.recursive(false).create(&runtime).context("cannot create the private runtime directory")?;
             Ok(Self { root, runtime })
         }

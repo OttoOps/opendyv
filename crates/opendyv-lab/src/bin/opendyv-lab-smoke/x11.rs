@@ -19,7 +19,7 @@ use crate::{
 
 pub const TOOLS: &[&str] = &["Xvfb", "openbox", "xprop", "xdpyinfo", "xwininfo", "xwd", "xdotool", "wmctrl"];
 
-pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
+pub fn start(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let display = start_xvfb(supervisor, context)?;
     supervisor.set_env("DISPLAY", &display);
     supervisor.set_env("XDG_SESSION_TYPE", "x11");
@@ -57,6 +57,11 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     })?;
     (context.say)("session: openbox manages the screen");
 
+    Ok(())
+}
+
+pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
+    start(supervisor, context)?;
     crate::gui::verify(supervisor, context, capture_screen, close_gui)?;
 
     let log_path = supervisor.dir().join("lab-x11.jsonl");

@@ -47,7 +47,10 @@ opendyv-platform = { path = "../opendyv-platform" }
 reqwest.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ab_glyph = "0.2"
 base64.workspace = true
+epaint_default_fonts = "0.38"
 libc.workspace = true
-shlex = "2"
 opendyv-platform = { path = "../opendyv-platform" }
+shlex = "2"
+x11rb.workspace = true

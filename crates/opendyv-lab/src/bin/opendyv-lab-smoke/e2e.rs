@@ -28,6 +28,7 @@ use crate::{Context, H264_CELL_TOLERANCE, HEIGHT, WIDTH};
 
 pub mod ghost;
 pub mod mcp;
+pub mod procedure;
 
 fn synthetic_token() -> Result<String> {
     let exp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 3600;
@@ -400,6 +401,7 @@ enum Scenario {
     Hangup,
     SessionClosed,
     Sigint,
+    CancelRecording,
 }
 
 pub fn verify_live(
@@ -410,16 +412,23 @@ pub fn verify_live(
     mut after_exit: impl FnMut(&mut Supervisor, Instant) -> Result<()>,
 ) -> Result<()> {
     let wait = context.timeout;
-    for scenario in [Scenario::Live, Scenario::Stop, Scenario::Hangup, Scenario::SessionClosed, Scenario::Sigint] {
+    for scenario in [
+        Scenario::Live,
+        Scenario::Stop,
+        Scenario::Hangup,
+        Scenario::SessionClosed,
+        Scenario::Sigint,
+        Scenario::CancelRecording,
+    ] {
         let name = format!("opendyv-e2e-{scenario:?}");
         with_mock(wait, MockPeer::new(), None, |runtime, server, peer, token| {
-            let pid = supervisor.start_with(
-                &name,
-                context.app_bin,
-                ["run", "--no-audio", "--no-ice-servers", "--backend-url", &server.backend_base_url()],
-                &[("OPENDYV_ACCESS_TOKEN", token)],
-                None,
-            )?;
+            let base = server.backend_base_url();
+            let mut args = vec!["run", "--no-audio", "--no-ice-servers", "--backend-url", &base];
+            let draft = supervisor.dir().join("cancelled.json");
+            if scenario == Scenario::CancelRecording {
+                args.extend(["--record-procedure", "--save-as-procedure", draft.to_str().context("draft path")?]);
+            }
+            let pid = supervisor.start_with(&name, context.app_bin, args, &[("OPENDYV_ACCESS_TOKEN", token)], None)?;
             supervisor
                 .wait_for(wait, "live DataChannel", |_, _| Ok(peer.observation().channel_opened.then_some(())))?;
             check_requests(server, 0, &[(TBO_PRIMARY_PATH, 200), (SIGNALING_PATH, 200)])?;
@@ -461,9 +470,14 @@ pub fn verify_live(
                 Scenario::SessionClosed => {
                     session.send(PeerAction::session_closed(CloseReason::ServerClosed, "lab complete"))?
                 }
-                Scenario::Sigint => child.interrupt()?,
+                Scenario::Sigint | Scenario::CancelRecording => child.interrupt()?,
             }
-            supervisor.finish_expected_daemon(child, until)?;
+            if scenario == Scenario::CancelRecording {
+                supervisor.finish_rejected(child, until)?;
+                ensure!(!draft.try_exists()?, "cancelled recording saved a draft");
+            } else {
+                supervisor.finish_expected_daemon(child, until)?;
+            }
             expect_closed(supervisor, peer, pid, until)?;
             let seen = peer.observation();
             ensure!(results_complete(&seen, 0, &session.ids)?, "missing live command result");

@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod orders;
+
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::num::NonZeroU32;
@@ -40,6 +43,10 @@ struct Args {
 
     #[arg(long, help = "Optional Unix socket path for ordered Event::Marker acknowledgments")]
     barrier_sock: Option<PathBuf>,
+
+    #[cfg(target_os = "linux")]
+    #[command(flatten)]
+    orders: orders::Options,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -55,6 +62,8 @@ struct Graphics {
 }
 
 struct Lab {
+    #[cfg(target_os = "linux")]
+    orders: Option<orders::Orders>,
     invert: bool,
     windowed: bool,
     started: Instant,
@@ -81,6 +90,8 @@ impl Lab {
     fn new(args: &Args) -> Self {
         let redraw_interval = (args.redraw_ms > 0).then(|| Duration::from_millis(args.redraw_ms));
         Self {
+            #[cfg(target_os = "linux")]
+            orders: None,
             invert: args.invert,
             windowed: args.windowed,
             started: Instant::now(),
@@ -105,6 +116,12 @@ impl Lab {
     }
 
     fn emit(&mut self, event: Event) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(orders) = &mut self.orders
+            && orders.handle(&event)?
+        {
+            self.graphics.as_ref().unwrap().window.request_redraw();
+        }
         let t_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.log.write_all(Record { t_us, event }.to_line().as_bytes()).context("cannot write input log")
     }
@@ -122,7 +139,11 @@ impl Lab {
             attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
         }
         let window = Rc::new(event_loop.create_window(attributes).context("cannot create window")?);
-        window.set_cursor_visible(false);
+        #[cfg(target_os = "linux")]
+        let interactive = self.orders.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let interactive = false;
+        window.set_cursor_visible(interactive);
         let context = Context::new(window.clone()).map_err(|e| anyhow!("cannot open display for drawing: {e}"))?;
         let surface = Surface::new(&context, window.clone()).map_err(|e| anyhow!("cannot create surface: {e}"))?;
         self.log = open_log(self.log_path.as_deref())?;
@@ -144,6 +165,12 @@ impl Lab {
             Some(pattern) if self.invert => pattern.inverted().fill_xrgb(&mut buffer),
             Some(pattern) => pattern.fill_xrgb(&mut buffer),
             None => buffer.fill(0),
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(orders) = &self.orders
+            && size == PhysicalSize::new(1280, 720)
+        {
+            orders.draw(&mut buffer);
         }
         buffer.present().map_err(|e| anyhow!("cannot present frame: {e}"))?;
         let scale = graphics.window.scale_factor();
@@ -278,6 +305,11 @@ impl ApplicationHandler<u64> for Lab {
         if let Err(error) = self.log.flush() {
             self.fail(event_loop, anyhow::Error::new(error).context("cannot flush input log"));
             return;
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(orders), Some(graphics)) = (&self.orders, &self.graphics) {
+            orders.observe(&graphics.window);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(10)));
         }
         if let (Some(interval), Some(graphics)) = (self.redraw_interval, self.graphics.as_ref()) {
             let now = Instant::now();
@@ -429,6 +461,10 @@ fn main() -> Result<()> {
     let _barrier =
         args.barrier_sock.clone().map(|path| BarrierServer::start(path, event_loop.create_proxy())).transpose()?;
     let mut lab = Lab::new(&args);
+    #[cfg(target_os = "linux")]
+    {
+        lab.orders = orders::Orders::open(args.orders)?;
+    }
     event_loop.set_control_flow(ControlFlow::Wait);
     event_loop.listen_device_events(DeviceEvents::Always);
     event_loop.run_app(&mut lab).context("event loop failed")?;
