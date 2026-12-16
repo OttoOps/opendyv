@@ -5,8 +5,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 use anyhow::{Result, ensure};
+use opendyv_lab::glyphs::draw as text;
 use opendyv_lab::record::{Button, Event};
 use opendyv_platform::list_displays_detailed;
 use serde_json::json;
@@ -261,30 +261,6 @@ impl Orders {
                 name => name.to_string(),
             };
             text(buffer, c.x as usize + 16, c.y as usize + 12, &label);
-        }
-    }
-}
-
-fn text(buffer: &mut [u32], x: usize, y: usize, label: &str) {
-    let font = FontRef::try_from_slice(epaint_default_fonts::HACK_REGULAR).unwrap();
-    let scaled = font.as_scaled(PxScale::from(23.0));
-    let mut pos = point(x as f32, y as f32 + scaled.ascent());
-    for ch in label.chars() {
-        let mut glyph = scaled.scaled_glyph(ch);
-        glyph.position = pos;
-        pos.x += scaled.h_advance(glyph.id);
-        if pos.x > 1280.0 {
-            break;
-        }
-        if let Some(outline) = font.outline_glyph(glyph) {
-            let bounds = outline.px_bounds();
-            outline.draw(|dx, dy, coverage| {
-                let x = bounds.min.x as usize + dx as usize;
-                let y = bounds.min.y as usize + dy as usize;
-                if coverage > 0.35 && x < 1280 && y < 720 {
-                    buffer[1280 * y + x] = 0xffffff;
-                }
-            });
         }
     }
 }
