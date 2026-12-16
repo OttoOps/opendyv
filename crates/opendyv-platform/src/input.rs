@@ -9,10 +9,10 @@ use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 use unicode_segmentation::UnicodeSegmentation;
 
-use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandTiming};
+use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandTiming, InkTool};
 
 use crate::display::DisplayInfo;
-use crate::overlay::OverlayState;
+use crate::overlay::{OverlayError, OverlayOutcome, OverlayState, normalized};
 use crate::{DisplayServer, PlatformError, detect_display_server};
 
 /// Standard pixels per discrete X11 mouse wheel detent (`WHEEL_DELTA` = 120 px).
@@ -1016,7 +1016,15 @@ impl DesktopCommandExecutor {
                 command_id: command_id.to_string(),
                 ok: false,
                 error: Some(err.to_string()),
-                output: None,
+                output: match err {
+                    PlatformError::Overlay(
+                        OverlayError::UnsupportedKind
+                        | OverlayError::UnsupportedTool
+                        | OverlayError::UnsupportedGesture,
+                    ) => Some("unsupported_drawing".into()),
+                    PlatformError::Overlay(_) => Some("malformed_drawing".into()),
+                    _ => None,
+                },
                 timing: Some(CommandTiming {
                     command_id: command_id.to_string(),
                     input_video_capture_ntp_ms: None,
@@ -1065,11 +1073,8 @@ impl DesktopCommandExecutor {
 
         // Overlay / annotation and control commands are handled in-process across all platforms.
         match &cmd.kind {
-            CommandKind::ClearAnnotations => {
-                self.overlay.clear();
-                return Ok(None);
-            }
-            CommandKind::Box
+            CommandKind::ClearAnnotations
+            | CommandKind::Box
             | CommandKind::Rect
             | CommandKind::Fill
             | CommandKind::Circle
@@ -1080,8 +1085,34 @@ impl DesktopCommandExecutor {
             | CommandKind::Platter
             | CommandKind::Arc
             | CommandKind::Angle => {
-                self.overlay.apply_command(cmd);
-                return Ok(None);
+                let ink = cmd.ink.as_ref();
+                let points = ink.map(|ink| ink.points.as_slice()).or(cmd.points.as_deref()).unwrap_or_default();
+                let anchors = if ink.is_some_and(|ink| ink.tool == InkTool::Text1) {
+                    points.first().map(std::slice::from_ref).unwrap_or_default()
+                } else {
+                    points
+                };
+                let coordinate_space = if anchors.is_empty() {
+                    "none"
+                } else if anchors.iter().all(normalized) {
+                    "normalized"
+                } else {
+                    "pixel"
+                };
+                debug!(
+                    command_kind = command_kind_label(&cmd.kind),
+                    tool = ink.map(|ink| tracing::field::debug(ink.tool)),
+                    gesture = ink.map(|ink| tracing::field::debug(ink.gesture)),
+                    point_count = points.len(),
+                    coordinate_space,
+                    "Received annotation"
+                );
+                return match self.overlay.apply_command(cmd) {
+                    OverlayOutcome::Applied => Ok(Some("overlay_updated".into())),
+                    OverlayOutcome::Cleared => Ok(Some("annotations_cleared".into())),
+                    OverlayOutcome::NonDrawing => Ok(Some("non_drawing".into())),
+                    OverlayOutcome::Rejected(reason) => Err(reason.into()),
+                };
             }
             CommandKind::Sleep => {
                 let ms = cmd.ms.unwrap_or(100).min(10_000);

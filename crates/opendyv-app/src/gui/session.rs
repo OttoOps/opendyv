@@ -312,7 +312,9 @@ mod tests {
                 vec![
                     ready("ask", json!({"type":"confirm","title":"Continue?"})),
                     ready("move", json!({"type":"move","at":{"x":10,"y":20}})),
-                    ready("draw", json!({"type":"label","text":"Here"})),
+                    ready("draw", json!({"type":"computer.ink","tool":"text1","points":[[10,20]],"text":"Here"})),
+                    ready("lift", json!({"type":"computer.ink","tool":"pen","gesture":"lift"})),
+                    ready("empty", json!({"type":"computer.ink","tool":"pen","points":[]})),
                 ],
             ),
         ])
@@ -322,16 +324,28 @@ mod tests {
         let ClientEvent::ComputerCommandResults { results, .. } = peer.wait_for_received(2, WAIT).await.unwrap() else {
             panic!("missing command results")
         };
-        assert_eq!(results.len(), 3);
-        assert!(results.iter().all(|r| r.ok), "{results:?}");
+        assert_eq!(results.len(), 5);
+        assert!(results[..4].iter().all(|r| r.ok));
+        assert!(!results[4].ok);
+        assert_eq!(results[4].error.as_deref(), Some("missing drawing points"));
         assert_eq!(results[1].command_id, "move");
         assert_eq!(results[1].output, None);
         session.poll(&ctx);
         assert_eq!(session.view.status, "Inspecting <redacted>");
         assert_eq!(session.view.safety.trim(), "Allowed <redacted>");
         assert!(session.view.log.iter().any(|line| line.contains("Confirmation simulated")));
-        assert!(session.view.log.iter().any(|line| line.contains("move -> ok=true")));
-        assert_eq!(session.overlay.snapshot().len(), 1);
+        for message in [
+            "move -> ok=true",
+            "ink -> ok=true (overlay updated)",
+            "ink -> ok=true (non-drawing gesture)",
+            "ink -> ok=false (malformed drawing)",
+        ] {
+            assert!(session.view.log.iter().any(|line| line.contains(message)));
+        }
+        assert!(session.view.log.iter().all(|line| !line.contains("Here")));
+        assert!(
+            matches!(session.overlay.snapshot().as_slice(), [opendyv_platform::OverlayDrawable::Label {text, ..}] if text == "Here")
+        );
         session.submit(&ctx, Some("/clear"), credentials()).unwrap();
         assert!(matches!(peer.wait_for_received(3, WAIT).await.unwrap(), ClientEvent::AnnotationsClear {}));
         assert!(session.overlay.snapshot().is_empty());

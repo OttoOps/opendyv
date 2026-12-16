@@ -263,8 +263,16 @@ impl EventLoopConfig {
         Some(event)
     }
 
-    fn command(&self, seq: u64, kind: &CommandKind, ok: bool) {
-        let line = format!("[cmd #{seq}] {} -> ok={ok}", command_kind_label(kind));
+    fn command(&self, seq: u64, kind: &CommandKind, result: &CommandExecutionResult) {
+        let detail = match result.output.as_deref() {
+            Some("overlay_updated") => " (overlay updated)",
+            Some("annotations_cleared") => " (annotations cleared)",
+            Some("non_drawing") => " (non-drawing gesture)",
+            Some("unsupported_drawing") => " (unsupported drawing)",
+            Some("malformed_drawing") => " (malformed drawing)",
+            _ => "",
+        };
+        let line = format!("[cmd #{seq}] {} -> ok={}{detail}", command_kind_label(kind), result.ok);
         println!("{line}");
         self.emit(SessionEvent::Log(line));
     }
@@ -2997,7 +3005,7 @@ async fn acknowledge_terminal_batch<S, E>(
     );
     log_command_timing(command_seq, &cmd.kind, res.ok, &timing);
     res.timing = Some(timing.clone());
-    config.command(command_seq, &cmd.kind, res.ok);
+    config.command(command_seq, &cmd.kind, &res);
     let mut records = Vec::new();
     if config.send_telemetry_reports
         && let Some(record) = command_timing_record(command_seq, &timing)
@@ -3786,7 +3794,7 @@ where
                         timing_records.push(record);
                     }
                     res.timing = Some(timing);
-                    config.command(command_seq, &cmd.kind, res.ok);
+                    config.command(command_seq, &cmd.kind, &res);
                     results.push(res);
                     if busy.exit.is_some() || terminal_executed {
                         break;
@@ -4086,7 +4094,7 @@ pub async fn run_with_hooks(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4489,6 +4497,11 @@ mod tests {
             let target = TEST_LOG_BUFFER.with(|slot| slot.borrow().as_ref().map(|b| Arc::clone(&b.0)));
             ThreadLocalLogWriter(target)
         }
+    }
+
+    pub(crate) fn capture_logs() -> (impl Drop, impl Fn() -> String) {
+        let (guard, buffer) = LogCaptureGuard::start();
+        (guard, move || buffer.contents())
     }
 
     struct LogCaptureGuard;

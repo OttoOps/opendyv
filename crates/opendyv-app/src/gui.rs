@@ -50,6 +50,7 @@ struct OpenDyvGui {
     error: Option<String>,
     revision: u64,
     drawables: Vec<OverlayDrawable>,
+    last_paint: Option<(u64, PaintCounts)>,
 }
 
 impl OpenDyvGui {
@@ -66,6 +67,7 @@ impl OpenDyvGui {
             error: None,
             revision: 0,
             drawables: Vec::new(),
+            last_paint: None,
         };
         if let Some(prompt) = initial {
             app.prompt = prompt;
@@ -97,7 +99,21 @@ impl OpenDyvGui {
         let (area, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::hover());
         painter.rect_filled(area.rect, 6, egui::Color32::from_rgb(10, 13, 19));
         if let Some((display, _)) = self.session.view.target {
-            paint_annotations(&painter, area.rect.shrink(6.0), display, &self.drawables);
+            let counts = paint_annotations(&painter, area.rect.shrink(6.0), display, &self.drawables);
+            if self.last_paint != Some((self.revision, counts)) {
+                self.last_paint = Some((self.revision, counts));
+                tracing::debug!(
+                    revision = self.revision,
+                    painted = counts.in_bounds + counts.partial,
+                    skipped = counts.off_canvas + counts.invalid_canvas + counts.invisible,
+                    invisible = counts.invisible,
+                    in_bounds = counts.in_bounds,
+                    partial = counts.partial,
+                    off_canvas = counts.off_canvas,
+                    invalid_canvas = counts.invalid_canvas,
+                    "Painted annotations"
+                );
+            }
         }
     }
 
@@ -191,13 +207,39 @@ fn color(value: &str) -> egui::Color32 {
     }
 }
 
-fn paint_annotations(painter: &egui::Painter, bounds: egui::Rect, display: egui::Vec2, items: &[OverlayDrawable]) {
-    if !bounds.is_positive() || display.min_elem() <= 0.0 {
-        return;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PaintCounts {
+    in_bounds: usize,
+    partial: usize,
+    off_canvas: usize,
+    invalid_canvas: usize,
+    invisible: usize,
+}
+
+fn path_intersects(path: &egui::epaint::PathShape, clip: egui::Rect) -> bool {
+    let clip = clip.expand(path.stroke.width * 0.5);
+    path.points.array_windows().any(|&[a, b]| {
+        let normal = (b - a).rot90();
+        clip.intersects(egui::Rect::from_two_pos(a, b))
+            && (clip.center() - a).dot(normal).abs() <= clip.size().dot(normal.abs()) * 0.5
+    })
+}
+
+fn paint_annotations(
+    painter: &egui::Painter,
+    bounds: egui::Rect,
+    display: egui::Vec2,
+    items: &[OverlayDrawable],
+) -> PaintCounts {
+    let mut counts = PaintCounts::default();
+    if !bounds.is_positive() || !bounds.is_finite() || !display.is_finite() || display.min_elem() <= 0.0 {
+        counts.invalid_canvas = items.len();
+        return counts;
     }
     let scale = (bounds.size() / display).min_elem();
     let canvas = egui::Rect::from_center_size(bounds.center(), display * scale);
     let painter = painter.with_clip_rect(canvas);
+    let clip = painter.clip_rect();
     let point = |p: &CommandPoint, unit: bool| {
         let pos = egui::vec2(p.x as f32, p.y as f32);
         canvas.min + if unit { pos * canvas.size() } else { pos * scale }
@@ -211,41 +253,67 @@ fn paint_annotations(painter: &egui::Painter, bounds: egui::Rect, display: egui:
         (fill, edge)
     };
     for item in items {
-        match item {
+        let shape = match item {
             OverlayDrawable::Rect { origin, normalized_origin, width, height, style, .. } => {
                 let normalized_size = *normalized_origin && *width <= 1.0 && *height <= 1.0;
                 let size = egui::vec2(*width as f32, *height as f32);
                 let size = if normalized_size { size * canvas.size() } else { size * scale };
                 let rect = egui::Rect::from_min_size(point(origin, *normalized_origin), size);
                 let (fill, edge) = paints(style);
-                painter.rect(rect, 0, fill, edge, egui::StrokeKind::Middle);
+                egui::Shape::Rect(egui::epaint::RectShape::new(rect, 0, fill, edge, egui::StrokeKind::Middle))
             }
             OverlayDrawable::Circle { center, radius, style, .. } => {
                 let unit = normalized(center);
                 let radius_scale = if unit && *radius <= 1.0 { canvas.size().min_elem() } else { scale };
                 let (fill, edge) = paints(style);
-                painter.circle(point(center, unit), *radius as f32 * radius_scale, fill, edge);
+                egui::Shape::Circle(egui::epaint::CircleShape {
+                    center: point(center, unit),
+                    radius: *radius as f32 * radius_scale,
+                    fill,
+                    stroke: edge,
+                })
             }
             OverlayDrawable::Polyline { points, color, width, .. } => {
                 let unit = points.iter().all(normalized);
                 let pen = stroke(*width, color);
                 if let [p] = points.as_slice() {
-                    painter.circle_filled(point(p, unit), pen.width / 2.0, pen.color);
+                    egui::Shape::circle_filled(point(p, unit), pen.width / 2.0, pen.color)
                 } else {
-                    painter.add(egui::Shape::line(points.iter().map(|p| point(p, unit)).collect(), pen));
+                    egui::Shape::line(points.iter().map(|p| point(p, unit)).collect(), pen)
                 }
             }
             OverlayDrawable::Label { at, text, color: value, .. } => {
-                painter.text(
-                    point(at, normalized(at)),
-                    egui::Align2::LEFT_TOP,
-                    &text[..text.floor_char_boundary(MAX_PREVIEW_LABEL_BYTES)],
+                let color = color(value);
+                let galley = painter.layout_no_wrap(
+                    text[..text.floor_char_boundary(MAX_PREVIEW_LABEL_BYTES)].to_owned(),
                     egui::FontId::proportional(13.0),
-                    color(value),
+                    color,
                 );
+                egui::Shape::galley(point(at, normalized(at)), galley, color)
             }
+        };
+        let extent = shape.visual_bounding_rect();
+        if !extent.is_positive()
+            || matches!(&shape, egui::Shape::Text(t) if t.fallback_color == egui::Color32::TRANSPARENT)
+        {
+            counts.invisible += 1;
+            continue;
         }
+        if !clip.intersects(extent) {
+            counts.off_canvas += 1;
+            continue;
+        }
+        if clip.contains_rect(extent) {
+            counts.in_bounds += 1;
+        } else if matches!(&shape, egui::Shape::Path(path) if !path_intersects(path, clip)) {
+            counts.off_canvas += 1;
+            continue;
+        } else {
+            counts.partial += 1;
+        }
+        painter.add(shape);
     }
+    counts
 }
 
 fn launcher_viewport(server: DisplayServer) -> egui::ViewportBuilder {
@@ -314,9 +382,10 @@ mod tests {
     use super::*;
     use clap::Parser;
     use egui::{Color32, Event, Key, Modifiers, Rect, Shape, Stroke, epaint::color::ColorMode, pos2, vec2};
-    use opendyv_platform::OverlayState;
-    use opendyv_protocol::{CommandBody, CommandKind};
+    use opendyv_platform::{DesktopCommandExecutor, DisplayInfo, ExecutorConfig, OverlayState};
+    use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind};
     use serde_json::json;
+    use std::sync::Arc;
 
     fn launcher() -> (egui::Context, OpenDyvGui) {
         let crate::Commands::Gui(args) =
@@ -400,6 +469,210 @@ mod tests {
                 item.shape
             })
             .collect()
+    }
+
+    fn dry_executor(overlay: Arc<OverlayState>) -> DesktopCommandExecutor {
+        let display = DisplayInfo {
+            id: 0,
+            name: "Synthetic".into(),
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 200,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        DesktopCommandExecutor::new(ExecutorConfig { display, dry_run: true, force_backend: None }, overlay).unwrap()
+    }
+
+    async fn execute(executor: &DesktopCommandExecutor, command: serde_json::Value) -> CommandExecutionResult {
+        executor.execute("synthetic", &serde_json::from_value(command).unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn dry_run_text_ink_paints_at_the_first_anchor_and_clears() {
+        let state = Arc::new(OverlayState::new());
+        let executor = dry_executor(state.clone());
+        let result =
+            execute(&executor, json!({"type":"computer.ink","tool":"text1","points":[[10,20]],"text":"test"})).await;
+        assert!(result.ok);
+        assert_eq!(result.output.as_deref(), Some("overlay_updated"));
+        let (revision, items) = state.snapshot_since(0).unwrap();
+        assert_eq!(revision, 1);
+        assert!(matches!(items.as_slice(), [OverlayDrawable::Label { at, text, .. }]
+            if *at == CommandPoint { x: 10.0, y: 20.0 } && text == "test"));
+        let shapes = render(&state);
+        let [Shape::Text(label)] = shapes.as_slice() else { panic!("expected text ink") };
+        assert_eq!(label.galley.text(), "test");
+        assert_eq!(label.pos, pos2(15.0, 80.0));
+
+        let result = execute(
+            &executor,
+            json!({"type":"ink","drawing_id":"sample","ink":{
+            "tool":"text1","gesture":"down","points":[{"x":0.25,"y":0.75},{"x":0.5,"y":0.5}],
+            "color":"#0f0","text":"second"}}),
+        )
+        .await;
+        assert!(result.ok);
+        let (revision, items) = state.snapshot_since(revision).unwrap();
+        assert_eq!(revision, 2);
+        assert!(
+            matches!(&items[1], OverlayDrawable::Label {id: Some(id), color, ..} if id == "sample" && color == "#0f0")
+        );
+        let shapes = render(&state);
+        let [_, Shape::Text(label)] = shapes.as_slice() else { panic!("expected second label") };
+        assert_eq!(label.galley.text(), "second");
+        assert_eq!(label.pos, pos2(60.0, 145.0));
+        assert_eq!(label.fallback_color, Color32::GREEN);
+
+        let result = execute(&executor, json!({"type":"annotations.clear"})).await;
+        assert!(result.ok);
+        assert_eq!(result.output.as_deref(), Some("annotations_cleared"));
+        assert_eq!(state.snapshot_since(revision), Some((3, vec![])));
+        assert!(render(&state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_pen_ink_paints_paths_and_dots() {
+        let state = Arc::new(OverlayState::new());
+        let executor = dry_executor(state.clone());
+        for command in [
+            json!({"type":"computer.ink","tool":"pen","points":[[10,20],[60,80]]}),
+            json!({"type":"computer.ink","tool":"pen7","points":[[0.25,0.5],[0.75,0.25]]}),
+            json!({"type":"computer.ink","tool":"pen","gesture":"down","points":[[100,50]]}),
+        ] {
+            let result = execute(&executor, command).await;
+            assert!(result.ok);
+            assert_eq!(result.output.as_deref(), Some("overlay_updated"));
+        }
+        assert!(state.snapshot().iter().all(|item| matches!(item, OverlayDrawable::Polyline { .. })));
+        let shapes = render(&state);
+        let [Shape::Path(pixel), Shape::Path(unit), Shape::Circle(dot)] = shapes.as_slice() else {
+            panic!("expected two paths and a dot")
+        };
+        assert_eq!(pixel.points, [pos2(15.0, 80.0), pos2(40.0, 110.0)]);
+        assert_eq!(unit.points, [pos2(60.0, 120.0), pos2(160.0, 95.0)]);
+        assert_eq!(dot.center, pos2(60.0, 95.0));
+    }
+
+    #[tokio::test]
+    async fn dry_run_separates_gestures_from_rejected_drawings_without_advancing_revision() {
+        let state = Arc::new(OverlayState::new());
+        let executor = dry_executor(state.clone());
+        for gesture in ["lift", "move", "hold", "on", "off"] {
+            let result =
+                execute(&executor, json!({"type":"ink","tool":"pen","gesture":gesture,"points":[[10,20]]})).await;
+            assert!(result.ok);
+            assert_eq!(result.output.as_deref(), Some("non_drawing"));
+        }
+        for (command, reason) in [
+            (json!({"type":"ink"}), "missing ink body"),
+            (json!({"type":"ink","tool":"pen","points":[]}), "missing drawing points"),
+            (json!({"type":"ink","tool":"text1","text":"sample"}), "missing drawing points"),
+            (json!({"type":"ink","tool":"text1","points":[[1,2]]}), "missing label text"),
+            (json!({"type":"ink","tool":"text1","points":[[1,2]],"text":""}), "missing label text"),
+            (json!({"type":"ink","tool":"pen","points":[[1,2],[1e25,3]]}), "invalid drawing point"),
+            (json!({"type":"ink","tool":"pen","points":[[1,2]],"size":-1}), "invalid drawing dimensions"),
+            (
+                json!({"type":"ink","tool":"text1","text":"sample","points":[[1,2]],"size":0}),
+                "invalid drawing dimensions",
+            ),
+            (json!({"type":"ink","tool":"pen","points":[[1,2]],"size":"bad"}), "invalid drawing dimensions"),
+            (json!({"type":"rect","size":[4,0]}), "invalid drawing dimensions"),
+            (json!({"type":"circle","center":{"x":1,"y":2},"radius":-3}), "invalid drawing dimensions"),
+        ] {
+            let result = execute(&executor, command).await;
+            assert!(!result.ok);
+            assert_eq!(result.output.as_deref(), Some("malformed_drawing"));
+            assert_eq!(result.error.unwrap(), reason);
+        }
+        for tool in ["bg", "eraser", "selection"] {
+            let result = execute(&executor, json!({"type":"ink","tool":tool,"points":[[10,20]]})).await;
+            assert!(!result.ok);
+            assert_eq!(result.output.as_deref(), Some("unsupported_drawing"));
+            assert_eq!(result.error.unwrap(), "unsupported ink tool");
+        }
+        for gesture in ["copy", "cut", "paste"] {
+            let result = execute(&executor, json!({"type":"ink","tool":"pen","gesture":gesture})).await;
+            assert!(!result.ok);
+            assert!(result.error.unwrap().ends_with("unsupported ink gesture"));
+        }
+        for kind in ["platter", "arc", "angle"] {
+            let result = execute(&executor, json!({"type":kind})).await;
+            assert!(!result.ok);
+            assert!(result.error.unwrap().ends_with("unsupported drawing kind"));
+        }
+        let mut invalid: CommandBody =
+            serde_json::from_value(json!({"type":"ink","tool":"text1","points":[[1,2]],"text":"sample"})).unwrap();
+        invalid.ink.as_mut().unwrap().points[0].y = f64::NAN;
+        let result = executor.execute("bad", &invalid).await;
+        assert!(!result.ok);
+        assert!(result.error.unwrap().ends_with("invalid drawing point"));
+        assert!(state.snapshot_since(0).is_none());
+        assert!(render(&state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_launcher_reports_clipping_once_per_revision_without_payloads() {
+        let (_guard, logs) = crate::runner::tests::capture_logs();
+        let (ctx, mut app) = launcher();
+        app.session.view.target = Some((vec2(400.0, 200.0), InputBackendKind::DryRun));
+        let executor = dry_executor(app.session.overlay.clone());
+        let private = "private-sample";
+        for command in [
+            json!({"type":"computer.ink","tool":"pen","points":[[123456789,456789123],[987654321,432109876]]}),
+            json!({"type":"computer.ink","tool":"pen","points":[[-100,30],[30,-100]]}),
+            json!({"type":"computer.ink","tool":"pen","points":[[-20,100],[420,100]]}),
+            json!({"type":"computer.ink","tool":"text1","points":[[0.25,0.25]],"text":private,"drawing_id":private}),
+        ] {
+            let result = execute(&executor, command).await;
+            assert!(result.ok);
+            assert_eq!(result.output.as_deref(), Some("overlay_updated"));
+        }
+        let rejected = execute(&executor, json!({"type":"ink","tool":"text1","text":private})).await;
+        assert!(!rejected.ok);
+        assert!(!rejected.error.unwrap().contains(private));
+        let shapes = render(&app.session.overlay);
+        let [Shape::Path(crossing), Shape::Text(_)] = shapes.as_slice() else {
+            panic!("expected clipped stroke and label")
+        };
+        assert_eq!(crossing.points, [pos2(0.0, 120.0), pos2(220.0, 120.0)]);
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(Default::default(), |ui| app.preview(ui));
+            output.textures_delta.clear();
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == private)));
+            assert_eq!(output.shapes.iter().filter(|s| matches!(s.shape, Shape::Path(_))).count(), 1);
+        }
+        assert_eq!(
+            app.last_paint,
+            Some((4, PaintCounts { in_bounds: 1, partial: 1, off_canvas: 2, ..Default::default() }))
+        );
+        let logs = logs();
+        for expected in [
+            "Received annotation",
+            "command_kind=\"ink\"",
+            "tool=Text1",
+            "gesture=Stroke",
+            "point_count=2",
+            "coordinate_space=\"normalized\"",
+            "coordinate_space=\"pixel\"",
+            "coordinate_space=\"none\"",
+            "Converted annotation",
+            "outcome=Applied",
+            "revision=4",
+            "skip_reason=missing drawing points",
+            "painted=2",
+            "skipped=2",
+            "in_bounds=1",
+            "partial=1",
+            "off_canvas=2",
+        ] {
+            assert!(logs.contains(expected), "missing {expected}");
+        }
+        assert_eq!(logs.matches("Painted annotations").count(), 1);
+        for sensitive in [private, "123456789", "456789123", "987654321", "432109876", "computer.ink", "drawing_id"] {
+            assert!(!logs.contains(sensitive));
+        }
     }
 
     #[test]

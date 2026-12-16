@@ -35,7 +35,7 @@ pub use linux_probe::{
     LinuxUinputProbe, LinuxX11Probe, LinuxYdotoolProbe, PlatformReadiness, PortalRemoteDesktopProbe,
     PortalScreenCastProbe, ReadinessCheck, ReadinessStatus, evaluate_platform_readiness,
 };
-pub use overlay::{OverlayDrawable, OverlayState};
+pub use overlay::{OverlayDrawable, OverlayError, OverlayOutcome, OverlayState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -224,6 +224,8 @@ pub enum PlatformError {
     Encode(String),
     #[error("input execution error: {0}")]
     Input(String),
+    #[error(transparent)]
+    Overlay(#[from] OverlayError),
     #[error("audio device error: {0}")]
     Audio(String),
     #[error("audio unavailable: {0}")]

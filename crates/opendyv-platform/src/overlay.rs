@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle};
+use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle, InkGesture, InkTool};
 
 const DEFAULT_COLOR: &str = "#38BDF8";
 const MAX_DRAWINGS: usize = 256;
@@ -55,106 +55,184 @@ pub fn normalized(point: &CommandPoint) -> bool {
     (0.0..=1.0).contains(&point.x) && (0.0..=1.0).contains(&point.y)
 }
 
-fn rectangle(cmd: &CommandBody, style: OverlayStyle) -> Option<OverlayDrawable> {
+fn rectangle(cmd: &CommandBody, style: OverlayStyle) -> Result<OverlayDrawable, OverlayError> {
     let mut origin =
         cmd.origin.or(cmd.from).or(cmd.at).unwrap_or(CommandPoint { x: cmd.x.unwrap_or(0.0), y: cmd.y.unwrap_or(0.0) });
+    if !valid_point(&origin) || cmd.to.as_ref().is_some_and(|p| !valid_point(p)) {
+        return Err(OverlayError::InvalidPoint);
+    }
     let normalized_origin = normalized(&origin) && cmd.to.as_ref().is_none_or(normalized);
+    let dimensions = || {
+        let size = cmd.size.as_ref()?;
+        if let Some(side) = size.as_f64() {
+            Some((side, side))
+        } else if let Some(pair) = size.as_array() {
+            let [w, h] = pair.as_slice() else { return None };
+            Some((w.as_f64()?, h.as_f64()?))
+        } else {
+            let w = size.get("width").or_else(|| size.get("w")).or_else(|| size.get("x"))?;
+            let h = size.get("height").or_else(|| size.get("h")).or_else(|| size.get("y"))?;
+            Some((w.as_f64()?, h.as_f64()?))
+        }
+    };
     let (width, height) = if let Some(to) = cmd.to {
         let dimensions = ((to.x - origin.x).abs(), (to.y - origin.y).abs());
         origin.x = origin.x.min(to.x);
         origin.y = origin.y.min(to.y);
         dimensions
-    } else if let Some(size) = &cmd.size {
-        if let Some(side) = size.as_f64() {
-            (side, side)
-        } else if let Some(pair) = size.as_array() {
-            let [w, h] = pair.as_slice() else { return None };
-            (w.as_f64()?, h.as_f64()?)
-        } else {
-            let w = size.get("width").or_else(|| size.get("w")).or_else(|| size.get("x"))?;
-            let h = size.get("height").or_else(|| size.get("h")).or_else(|| size.get("y"))?;
-            (w.as_f64()?, h.as_f64()?)
-        }
+    } else if cmd.size.is_some() {
+        dimensions().ok_or(OverlayError::InvalidDimensions)?
     } else {
         (120.0, 60.0)
     };
-    (valid_point(&origin) && valid_length(width) && valid_length(height)).then(|| OverlayDrawable::Rect {
-        id: cmd.drawing_id.clone(),
-        origin,
-        normalized_origin,
-        width,
-        height,
-        style,
-    })
+    if !valid_length(width) || !valid_length(height) {
+        return Err(OverlayError::InvalidDimensions);
+    }
+    Ok(OverlayDrawable::Rect { id: cmd.drawing_id.clone(), origin, normalized_origin, width, height, style })
 }
 
-impl OverlayDrawable {
-    fn from_command(cmd: &CommandBody) -> Option<Self> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayOutcome {
+    Applied,
+    Cleared,
+    NonDrawing,
+    Rejected(OverlayError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OverlayError {
+    #[error("unsupported drawing kind")]
+    UnsupportedKind,
+    #[error("unsupported ink tool")]
+    UnsupportedTool,
+    #[error("unsupported ink gesture")]
+    UnsupportedGesture,
+    #[error("missing ink body")]
+    MissingInk,
+    #[error("missing drawing points")]
+    MissingPoints,
+    #[error("missing label text")]
+    MissingText,
+    #[error("invalid drawing point")]
+    InvalidPoint,
+    #[error("invalid drawing dimensions")]
+    InvalidDimensions,
+}
+
+fn checked_length(value: Option<f64>, default: f64) -> Result<f64, OverlayError> {
+    let value = value.unwrap_or(default);
+    valid_length(value).then_some(value).ok_or(OverlayError::InvalidDimensions)
+}
+
+enum OverlayAction {
+    Add(OverlayDrawable),
+    Clear,
+    NonDrawing,
+}
+
+impl OverlayAction {
+    fn from_command(cmd: &CommandBody) -> Result<Self, OverlayError> {
+        use OverlayError::*;
         let default = CommandStyle::default();
         let style = cmd.style.as_ref().unwrap_or(&default);
         let color = style.color.as_deref().unwrap_or(DEFAULT_COLOR);
         let stroke = style.stroke.as_deref().unwrap_or(color);
-        let width = style.width.filter(|w| valid_length(*w)).unwrap_or(3.0);
-        let shape_style = || {
+        let shape_style = || -> Result<OverlayStyle, OverlayError> {
             let filled = cmd.kind == CommandKind::Fill;
-            OverlayStyle {
+            Ok(OverlayStyle {
                 stroke: if filled { style.stroke.clone() } else { Some(stroke.into()) },
                 fill: style.fill.clone().or_else(|| filled.then(|| color.into())),
-                width,
-            }
+                width: checked_length(style.width, 3.0)?,
+            })
         };
         let xy = || Some(CommandPoint { x: cmd.x?, y: cmd.y? });
         let path = |points: &[CommandPoint], color: &str, width| {
-            (!points.is_empty() && points.iter().all(valid_point)).then(|| Self::Polyline {
+            if points.is_empty() {
+                return Err(MissingPoints);
+            }
+            if !points.iter().all(valid_point) {
+                return Err(InvalidPoint);
+            }
+            Ok(OverlayDrawable::Polyline {
                 id: cmd.drawing_id.clone(),
                 points: points.to_vec(),
                 color: color.into(),
-                width,
+                width: checked_length(width, 3.0)?,
             })
         };
-        match cmd.kind {
-            CommandKind::Box | CommandKind::Rect | CommandKind::Fill => rectangle(cmd, shape_style()),
+        let label = |at: CommandPoint, text: Option<&String>, color: &str| {
+            if !valid_point(&at) {
+                return Err(InvalidPoint);
+            }
+            let text = text.filter(|text| !text.trim().is_empty()).ok_or(MissingText)?;
+            Ok(OverlayDrawable::Label { id: cmd.drawing_id.clone(), at, text: text.clone(), color: color.into() })
+        };
+        let drawable = match cmd.kind {
+            CommandKind::Box | CommandKind::Rect | CommandKind::Fill => rectangle(cmd, shape_style()?)?,
             CommandKind::Circle => {
-                let center = cmd.center.or(cmd.at).or_else(xy).filter(valid_point)?;
-                let radius = cmd.radius.unwrap_or(32.0);
-                valid_length(radius).then(|| Self::Circle {
+                let center = cmd.center.or(cmd.at).or_else(xy).ok_or(MissingPoints)?;
+                if !valid_point(&center) {
+                    return Err(InvalidPoint);
+                }
+                OverlayDrawable::Circle {
                     id: cmd.drawing_id.clone(),
                     center,
-                    radius,
-                    style: shape_style(),
-                })
+                    radius: checked_length(cmd.radius, 32.0)?,
+                    style: shape_style()?,
+                }
             }
-            CommandKind::Line => path(&[cmd.from?, cmd.to?], stroke, width),
-            CommandKind::Polyline => path(cmd.points.as_deref()?, stroke, width),
+            CommandKind::Line => {
+                path(&[cmd.from.ok_or(MissingPoints)?, cmd.to.ok_or(MissingPoints)?], stroke, style.width)?
+            }
+            CommandKind::Polyline => path(cmd.points.as_deref().unwrap_or_default(), stroke, style.width)?,
             CommandKind::Ink => {
-                let ink = cmd.ink.as_ref()?;
-                path(
-                    &ink.points,
-                    ink.color.as_deref().unwrap_or(stroke),
-                    ink.size.filter(|size| valid_length(*size)).unwrap_or(width),
-                )
+                let ink = cmd.ink.as_ref().ok_or(MissingInk)?;
+                match ink.gesture {
+                    InkGesture::Lift | InkGesture::Move | InkGesture::Hold | InkGesture::On | InkGesture::Off => {
+                        return Ok(Self::NonDrawing);
+                    }
+                    InkGesture::Copy | InkGesture::Cut | InkGesture::Paste => return Err(UnsupportedGesture),
+                    InkGesture::Stroke | InkGesture::Down => {}
+                }
+                if ink.size.is_some_and(|size| !valid_length(size)) || (ink.size.is_none() && cmd.size.is_some()) {
+                    return Err(InvalidDimensions);
+                }
+                let color = ink.color.as_deref().unwrap_or(stroke);
+                match ink.tool {
+                    InkTool::Text1 => {
+                        let (anchor, rest) = ink.points.split_first().ok_or(MissingPoints)?;
+                        if !rest.iter().all(valid_point) {
+                            return Err(InvalidPoint);
+                        }
+                        label(*anchor, ink.text.as_ref(), color)?
+                    }
+                    InkTool::Pen
+                    | InkTool::Pen2
+                    | InkTool::Pen3
+                    | InkTool::Pen4
+                    | InkTool::Pen5
+                    | InkTool::Pen6
+                    | InkTool::Pen7 => path(&ink.points, color, ink.size.or(style.width))?,
+                    InkTool::Bg | InkTool::Eraser | InkTool::Selection => return Err(UnsupportedTool),
+                }
             }
             CommandKind::Label => {
                 let at = cmd
                     .at
                     .or(cmd.origin)
                     .unwrap_or(CommandPoint { x: cmd.x.unwrap_or(40.0), y: cmd.y.unwrap_or(40.0) });
-                let text = cmd.text.as_ref().or(cmd.title.as_ref())?;
                 let color = style
                     .color
                     .as_deref()
                     .or(style.stroke.as_deref())
                     .or(style.fill.as_deref())
                     .unwrap_or(DEFAULT_COLOR);
-                (valid_point(&at) && !text.is_empty()).then(|| Self::Label {
-                    id: cmd.drawing_id.clone(),
-                    at,
-                    text: text.clone(),
-                    color: color.into(),
-                })
+                label(at, cmd.text.as_ref().or(cmd.title.as_ref()), color)?
             }
-            _ => None,
-        }
+            CommandKind::ClearAnnotations => return Ok(Self::Clear),
+            _ => return Err(UnsupportedKind),
+        };
+        Ok(Self::Add(drawable))
     }
 }
 
@@ -202,17 +280,40 @@ impl OverlayState {
         (drawings.revision != revision).then(|| (drawings.revision, drawings.items.iter().cloned().collect()))
     }
 
-    pub fn apply_command(&self, cmd: &CommandBody) {
-        if cmd.kind == CommandKind::ClearAnnotations {
-            self.clear();
-        } else if let Some(item) = OverlayDrawable::from_command(cmd) {
-            let mut drawings = self.drawings.lock().unwrap();
-            if drawings.items.len() == MAX_DRAWINGS {
-                drawings.items.pop_front();
+    pub fn apply_command(&self, cmd: &CommandBody) -> OverlayOutcome {
+        let action = OverlayAction::from_command(cmd);
+        let mut drawings = self.drawings.lock().unwrap();
+        let outcome = match action {
+            Ok(OverlayAction::Clear) => {
+                drawings.items.clear();
+                OverlayOutcome::Cleared
             }
-            drawings.items.push_back(item);
+            Ok(OverlayAction::Add(item)) => {
+                if drawings.items.len() == MAX_DRAWINGS {
+                    drawings.items.pop_front();
+                }
+                drawings.items.push_back(item);
+                OverlayOutcome::Applied
+            }
+            Ok(OverlayAction::NonDrawing) => OverlayOutcome::NonDrawing,
+            Err(error) => OverlayOutcome::Rejected(error),
+        };
+        if matches!(outcome, OverlayOutcome::Applied | OverlayOutcome::Cleared) {
             drawings.revision = drawings.revision.wrapping_add(1);
         }
+        let revision = drawings.revision;
+        drop(drawings);
+        let skip_reason = match outcome {
+            OverlayOutcome::Rejected(reason) => Some(reason),
+            _ => None,
+        };
+        tracing::debug!(
+            ?outcome,
+            revision,
+            skip_reason = skip_reason.map(tracing::field::display),
+            "Converted annotation"
+        );
+        outcome
     }
 }
 
