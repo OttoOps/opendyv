@@ -592,8 +592,11 @@ mod tests {
             assert!(result.ok);
             assert_eq!(result.output.as_deref(), Some("non_drawing"));
         }
+        let missing = executor.execute("missing", &CommandBody::empty(CommandKind::Ink)).await;
+        assert!(!missing.ok);
+        assert_eq!(missing.output.as_deref(), Some("malformed_drawing"));
+        assert_eq!(missing.error.as_deref(), Some("missing ink body"));
         for (command, reason) in [
-            (json!({"type":"ink"}), "missing ink body"),
             (json!({"type":"ink","tool":"pen","points":[]}), "missing drawing points"),
             (json!({"type":"ink","tool":"text1","text":"sample"}), "missing drawing points"),
             (json!({"type":"ink","tool":"text1","points":[[1,2]]}), "missing label text"),
