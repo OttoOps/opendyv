@@ -313,20 +313,27 @@ fn count(
     rows.flat_map(|y| columns.clone().map(move |x| (x, y))).filter(|&(x, y)| test(frame.pixel(x, y))).count()
 }
 
+fn stroke_blue(p: Rgb) -> bool {
+    p.b > 160 && p.r < 100 && p.g < 100
+}
+
+fn callout_colored(p: Rgb) -> bool {
+    p.b > 150 && p.g > 100 && p.r < 140
+}
+
 fn verify_callout(supervisor: &mut Supervisor, context: &Context, peer: &MockPeer) -> Result<()> {
     let pattern = Pattern::new(WIDTH, HEIGHT).unwrap();
-    let blue = |p: Rgb| p.b > 160 && p.r < 100 && p.g < 100;
-    let callout = |p: Rgb| p.b > 150 && p.g > 100 && p.r < 140;
     let touched = |cell: Cell| cell.row >= 8 && (9..=12).contains(&cell.column);
     wait_frame(supervisor, context, peer, "the #216 callout and pen stroke in a decoded screen frame", &|frame| {
-        let stroke = count(frame, 856..915, 700..701, blue);
+        let stroke = count(frame, 856..915, 700..701, stroke_blue);
         let near: Vec<_> = (856..915)
             .step_by(4)
             .flat_map(|x| [(x, 692), (x, 708)])
             .filter(|&(x, y)| color_delta(frame.pixel(x, y), pattern.color_at(x, y).unwrap()) > 48)
             .collect();
-        let text = count(frame, 850..960, 660..684, callout);
-        let stray = count(frame, 780..848, 640..700, callout) + count(frame, 850..960, 620..656, callout);
+        let text = count(frame, 850..960, 660..684, callout_colored);
+        let stray =
+            count(frame, 780..848, 640..700, callout_colored) + count(frame, 850..960, 620..656, callout_colored);
         let rest = compare_cells_except(frame, &pattern, H264_CELL_TOLERANCE, touched)?;
         let report = format!(
             "{stroke}/59 stroke pixels blue on y=700, {} changed pixels beside it, {text} callout pixels at (850, 660), \
@@ -335,6 +342,23 @@ fn verify_callout(supervisor: &mut Supervisor, context: &Context, peer: &MockPee
         );
         Ok(verdict(stroke == 59 && near.is_empty() && text >= 40 && stray == 0 && rest.matches(), report))
     })
+}
+
+fn verify_callout_cleared(supervisor: &mut Supervisor, context: &Context, peer: &MockPeer) -> Result<()> {
+    let pattern = Pattern::new(WIDTH, HEIGHT).unwrap();
+    wait_frame(
+        supervisor,
+        context,
+        peer,
+        "the #216 callout and pen stroke cleared from a decoded screen frame",
+        &|frame| {
+            let stroke = count(frame, 850..925, 696..705, stroke_blue);
+            let text = count(frame, 780..960, 620..700, callout_colored);
+            let grid = compare_cells_tolerant(frame, &pattern, H264_CELL_TOLERANCE)?;
+            let report = format!("after clear, {stroke} stroke pixels and {text} callout pixels left, {grid}");
+            Ok(verdict(stroke == 0 && text == 0 && grid.matches(), report))
+        },
+    )
 }
 
 pub fn verify(
@@ -535,6 +559,7 @@ pub fn verify_live(
                 session.commands(supervisor, callout_updates()?)?;
                 verify_callout(supervisor, context, peer)?;
                 session.execute_ok(supervisor, "clear-callout", CommandBody::empty(CommandKind::ClearAnnotations))?;
+                verify_callout_cleared(supervisor, context, peer)?;
             } else {
                 let holds = [("button", "hold left"), ("shift", "hold shift"), ("control", "hold ctrl")];
                 let updates =
