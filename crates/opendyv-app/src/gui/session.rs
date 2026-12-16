@@ -112,6 +112,11 @@ impl Session {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn options(&self) -> &RunOptions {
+        &self.options
+    }
+
     pub fn active(&self) -> bool {
         self.worker.is_some()
     }

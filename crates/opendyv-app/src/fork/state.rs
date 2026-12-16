@@ -19,6 +19,12 @@ pub(crate) struct Review {
     attempt: Uuid,
 }
 
+impl Review {
+    pub fn attempt(&self) -> Uuid {
+        self.attempt
+    }
+}
+
 pub(crate) struct Completed<G> {
     pub artifact: Vec<u8>,
     pub preview: Preview,

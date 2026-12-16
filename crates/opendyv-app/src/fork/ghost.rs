@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -21,12 +22,14 @@ const SESSION_STOP: std::time::Duration = std::time::Duration::from_secs(10);
 
 type CredentialFuture = Pin<Box<dyn Future<Output = Result<Credentials, AuthError>> + Send>>;
 pub(crate) type CredentialSource = Arc<dyn Fn() -> CredentialFuture + Send + Sync>;
+pub(crate) type Endpoints = Arc<Mutex<HashMap<String, String>>>;
 
 pub(crate) struct GhostRunner {
     session: RunOptions,
     size: (u32, u32),
     launch: Vec<Box<[String]>>,
     credentials: CredentialSource,
+    endpoints: Endpoints,
 }
 
 impl GhostRunner {
@@ -40,7 +43,11 @@ impl GhostRunner {
         launch: Vec<Box<[String]>>,
         credentials: CredentialSource,
     ) -> Self {
-        Self { session, size, launch, credentials }
+        Self { session, size, launch, credentials, endpoints: Endpoints::default() }
+    }
+
+    pub fn endpoints(&self) -> Endpoints {
+        self.endpoints.clone()
     }
 }
 
@@ -141,6 +148,12 @@ impl BranchRunner for GhostRunner {
         options.initial_prompt = Some(branch.instruction.clone());
         options.record_procedure = false;
         options.save_as_procedure = None;
+        options.no_audio = true;
+        let endpoint = self.endpoints.lock().unwrap_or_else(|err| err.into_inner()).get(&branch.name).cloned();
+        if let Some(url) = endpoint {
+            options.signaling_url = Some(url);
+            options.no_discovery = true;
+        }
         options.ghost = Some(GhostOptions {
             size: self.size,
             launch: Vec::new(),

@@ -67,6 +67,10 @@ where
         Ok(id)
     }
 
+    pub fn closed(&self) -> bool {
+        self.checkpoint.is_none()
+    }
+
     pub fn comparison(&self) -> &[Comparison<R::Guard>] {
         &self.branches
     }
@@ -168,6 +172,7 @@ where
         self.stop_all().await.context("export succeeded but fork cleanup failed")
     }
 
+    #[cfg(test)]
     pub async fn discard_all(mut self) -> Result<()> {
         self.stop_all().await
     }
