@@ -1211,7 +1211,16 @@ impl DesktopCommandExecutor {
                     OverlayOutcome::Applied => Ok(Some("overlay_updated".into())),
                     OverlayOutcome::Cleared => Ok(Some("annotations_cleared".into())),
                     OverlayOutcome::NonDrawing => Ok(Some("non_drawing".into())),
-                    OverlayOutcome::Rejected(reason) => Err(reason.into()),
+                    OverlayOutcome::Rejected(reason) => {
+                        warn!(
+                            command_kind = command_kind_label(&cmd.kind),
+                            tool = ink.map(|ink| tracing::field::debug(ink.tool)),
+                            gesture = ink.map(|ink| tracing::field::debug(ink.gesture)),
+                            reason = %reason,
+                            "Rejected annotation"
+                        );
+                        Err(reason.into())
+                    }
                 };
             }
             CommandKind::Sleep => {

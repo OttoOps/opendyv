@@ -304,8 +304,19 @@ impl OpenDyvGui {
 }
 
 fn color(value: &str) -> egui::Color32 {
-    match value.trim() {
+    match value.trim().to_ascii_lowercase().as_str() {
         "none" | "transparent" => egui::Color32::TRANSPARENT,
+        "red" => egui::Color32::from_rgb(239, 68, 68),
+        "orange" => egui::Color32::from_rgb(249, 115, 22),
+        "yellow" => egui::Color32::from_rgb(234, 179, 8),
+        "green" => egui::Color32::from_rgb(34, 197, 94),
+        "cyan" => egui::Color32::from_rgb(6, 182, 212),
+        "blue" => egui::Color32::from_rgb(59, 130, 246),
+        "purple" => egui::Color32::from_rgb(168, 85, 247),
+        "pink" => egui::Color32::from_rgb(236, 72, 153),
+        "white" | "primary" => egui::Color32::WHITE,
+        "black" => egui::Color32::BLACK,
+        "gray" | "grey" | "secondary" => egui::Color32::from_rgb(156, 163, 175),
         hex => egui::Color32::from_hex(hex).unwrap_or(egui::Color32::from_rgb(56, 189, 248)),
     }
 }
@@ -1112,6 +1123,15 @@ mod tests {
         assert_eq!(dot.center, pos2(60.0, 95.0));
         assert_eq!(dot.radius, 2.0);
         assert_eq!(dot.fill, Color32::from_rgb(56, 189, 248));
+    }
+
+    #[test]
+    fn parses_named_and_semantic_ink_colors_with_default_fallback() {
+        assert_eq!(color("blue"), Color32::from_rgb(59, 130, 246));
+        assert_eq!(color("primary"), Color32::WHITE);
+        assert_eq!(color(" RED "), Color32::from_rgb(239, 68, 68));
+        assert_eq!(color("transparent"), Color32::TRANSPARENT);
+        assert_eq!(color("invalid"), Color32::from_rgb(56, 189, 248));
     }
 
     #[test]

@@ -134,7 +134,7 @@ complete command. If any update fails to decode, the client rejects the whole ba
 | `type` | Purpose |
 | --- | --- |
 | `input.text.append` | Send user prompt/message (`event_id`, `source: "typed"`, `text`, optional `submission_id`) |
-| `computer.command.results` | Report executed command outcomes (`event_id`, `results[]` with `command_id`/`status`/optional `code`/optional JSON-object `output`, optional `held_modifiers`) |
+| `computer.command.results` | Report executed command outcomes (`event_id`, `results[]` with `command_id`/`status`/`code` (omitted when `succeeded`; required and matching `^[a-z][a-z0-9._-]{0,31}$` when `failed`)/optional JSON-object `output`, optional `held_modifiers`) |
 | `computer.input.nack` | Reject stale/conflicting command batch (`event_id`, `nack`, optional `held_modifiers`) |
 | `tool.result.submit` | Submit tool execution result (`event_id`, `call_id`, `status`, `output`) |
 | `audio_clear` | Interrupt/clear queued assistant audio playback (`{"type":"audio_clear"}`) |

@@ -526,6 +526,60 @@ mod wire_command_results {
         timing: Option<crate::telemetry::CommandTiming>,
     }
 
+    const MAX_WIRE_CODE_LEN: usize = 32;
+
+    pub(super) fn is_valid_wire_code(code: &str) -> bool {
+        let bytes = code.as_bytes();
+        (1..=MAX_WIRE_CODE_LEN).contains(&bytes.len())
+            && bytes[0].is_ascii_lowercase()
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'))
+    }
+
+    fn wire_failure_code(result: &CommandExecutionResult) -> &str {
+        // The live endpoint requires `code` on every failed result and rejects anything
+        // outside `^[a-z][a-z0-9._-]{0,31}$` with `invalid_event`. Keep local diagnostic
+        // prose off the wire by mapping structured markers and known failure messages to
+        // stable codes.
+        match result.output.as_deref() {
+            Some("denied") => return "confirmation_denied",
+            Some("confirmation_cancelled") => return "confirmation_cancelled",
+            Some("unsupported_drawing") => return "unsupported_drawing",
+            Some("malformed_drawing") => return "malformed_drawing",
+            _ => {}
+        }
+
+        if let Some(error) = result.error.as_deref() {
+            if is_valid_wire_code(error) {
+                return error;
+            }
+            return match error {
+                "skipped after task finish" => "skipped_after_task_finish",
+                "skipped after earlier command failure" => "skipped_after_failure",
+                "skipped after failed confirmation" => "skipped_after_confirmation",
+                "command cancelled by safety outcome" => "safety_cancelled",
+                "command cancelled"
+                | "input execution error: input command cancelled"
+                | "input execution error: pf command cancelled"
+                | "input execution error: pf script cancelled"
+                | "input execution error: input session interrupted" => "command_cancelled",
+                "failed to release held inputs" => "release_failed",
+                "no display found" => "no_display",
+                _ if error.starts_with("input execution error:") => "input_failed",
+                _ if error.starts_with("screen capture error:") => "capture_failed",
+                _ if error.starts_with("audio device error:") || error.starts_with("audio unavailable:") => {
+                    "audio_failed"
+                }
+                _ if error.starts_with("ghost desktop:") => "ghost_failed",
+                _ if error.starts_with("H.264 encoding error:") => "encode_failed",
+                _ => "execution_failed",
+            };
+        }
+
+        "execution_failed"
+    }
+
     pub fn serialize<S: Serializer>(results: &[CommandExecutionResult], serializer: S) -> Result<S::Ok, S::Error> {
         let wire: Vec<OutgoingResult<'_>> = results
             .iter()
@@ -537,16 +591,12 @@ mod wire_command_results {
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
                     .filter(|v| v.is_object());
+                let code = (!r.ok).then(|| wire_failure_code(r));
+                debug_assert!(code.is_none_or(is_valid_wire_code));
                 OutgoingResult {
                     command_id: &r.command_id,
                     status: if r.ok { "succeeded" } else { "failed" },
-                    // The runner's confirmation reasons are local diagnostics, not wire codes.
-                    code: match (r.ok, r.output.as_deref()) {
-                        (true, _) => None,
-                        (false, Some("denied")) => Some("confirmation_denied"),
-                        (false, Some("confirmation_cancelled")) => Some("confirmation_cancelled"),
-                        (false, _) => r.error.as_deref().filter(|s| !s.is_empty()),
-                    },
+                    code,
                     output,
                 }
             })
@@ -869,6 +919,77 @@ mod tests {
             };
             let wire = serde_json::to_value(ClientEvent::command_results(vec![result])).unwrap();
             assert_eq!(wire["results"][0], serde_json::json!({"command_id":"cf","status":"failed","code":code}));
+        }
+    }
+
+    #[test]
+    fn failed_results_always_serialize_valid_wire_codes() {
+        let cases: &[(&str, Option<&str>, Option<&str>, &str)] = &[
+            (
+                "overlay_unsupported_tool",
+                Some("unsupported_drawing"),
+                Some("unsupported ink tool"),
+                "unsupported_drawing",
+            ),
+            (
+                "overlay_unsupported_gesture",
+                Some("unsupported_drawing"),
+                Some("unsupported ink gesture"),
+                "unsupported_drawing",
+            ),
+            (
+                "overlay_unsupported_kind",
+                Some("unsupported_drawing"),
+                Some("unsupported drawing kind"),
+                "unsupported_drawing",
+            ),
+            ("overlay_malformed", Some("malformed_drawing"), Some("missing drawing points"), "malformed_drawing"),
+            ("skip_task", None, Some("skipped after task finish"), "skipped_after_task_finish"),
+            ("skip_fail", None, Some("skipped after earlier command failure"), "skipped_after_failure"),
+            ("skip_confirm", None, Some("skipped after failed confirmation"), "skipped_after_confirmation"),
+            ("safety_cancel", None, Some("command cancelled by safety outcome"), "safety_cancelled"),
+            ("cmd_cancel", None, Some("command cancelled"), "command_cancelled"),
+            ("input_cancel", None, Some("input execution error: input command cancelled"), "command_cancelled"),
+            ("pf_cancel", None, Some("input execution error: pf script cancelled"), "command_cancelled"),
+            ("release_fail", None, Some("failed to release held inputs"), "release_failed"),
+            ("no_display", None, Some("no display found"), "no_display"),
+            ("input_err", None, Some("input execution error: unsupported Linux evdev key: F99"), "input_failed"),
+            ("capture_err", None, Some("screen capture error: pipewire stream closed"), "capture_failed"),
+            ("audio_err", None, Some("audio device error: device lost"), "audio_failed"),
+            ("audio_unavail", None, Some("audio unavailable: no default sink"), "audio_failed"),
+            ("ghost_err", None, Some("ghost desktop: compositor exited"), "ghost_failed"),
+            ("encode_err", None, Some("H.264 encoding error: invalid dimensions"), "encode_failed"),
+            ("missing_error", None, None, "execution_failed"),
+            ("empty_error", None, Some(""), "execution_failed"),
+            ("uppercase_code", None, Some("UNSUPPORTED_DRAWING"), "execution_failed"),
+            ("leading_digit", None, Some("1_error"), "execution_failed"),
+            ("leading_underscore", None, Some("_error"), "execution_failed"),
+            ("too_long", None, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "execution_failed"),
+            ("arbitrary_prose", None, Some("something went wrong: /home/user/secret"), "execution_failed"),
+            ("valid_snake", None, Some("inspection_timeout"), "inspection_timeout"),
+            ("valid_dot", None, Some("drawing.unsupported"), "drawing.unsupported"),
+            ("valid_hyphen", None, Some("unsupported-drawing"), "unsupported-drawing"),
+            ("valid_max_len", None, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ];
+
+        for &(id, output, error, expected_code) in cases {
+            assert!(
+                wire_command_results::is_valid_wire_code(expected_code),
+                "expected code {expected_code:?} must itself be valid"
+            );
+            let result = CommandExecutionResult {
+                command_id: id.into(),
+                ok: false,
+                error: error.map(str::to_string),
+                output: output.map(str::to_string),
+                timing: None,
+            };
+            let wire = serde_json::to_value(ClientEvent::command_results(vec![result])).unwrap();
+            let entry = &wire["results"][0];
+            assert_eq!(entry["command_id"], id);
+            assert_eq!(entry["status"], "failed");
+            assert_eq!(entry["code"], expected_code, "case {id}");
+            assert!(wire_command_results::is_valid_wire_code(entry["code"].as_str().unwrap()), "case {id}");
         }
     }
 
