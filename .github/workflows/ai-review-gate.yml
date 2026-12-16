@@ -55,7 +55,10 @@ jobs:
               --jq ".[] | select(.head.sha == \"$RUN_HEAD_SHA\") | .number")
             if [[ -z $PR ]]; then echo "No open pull request has head $RUN_HEAD_SHA"; exit 0; fi
             if [[ $PR == *$'\n'* ]]; then
-              echo "Open pull requests ${PR//$'\n'/ } share head $RUN_HEAD_SHA; not choosing one"
+              description="Open pull requests #${PR//$'\n'/, #} share ${RUN_HEAD_SHA:0:7}; a maintainer must settle ai-review"
+              gh api -X POST "repos/$REPO/statuses/$RUN_HEAD_SHA" -f state=pending -f context=ai-review \
+                -f description="${description:0:140}" >/dev/null
+              echo "ai-review: pending - $description"
               exit 0
             fi
           fi
@@ -350,7 +353,7 @@ jobs:
             local reviewed
             reviewed=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" \
               --jq ".[] | select(.user.login == \"copilot-pull-request-reviewer[bot]\" and .commit_id == \"$head\" and .state != \"PENDING\")
-                    | .id" | sed -n 1p || true)
+                    | .id") || lookup_failed Copilot
             if [[ -n $reviewed ]]; then
               set_result pass "Copilot reviewed $short; resolve its threads to merge"
             else
