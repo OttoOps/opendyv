@@ -38,7 +38,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    #[command(visible_alias = "upgrade", about = "Check for an opendyv release and show how to update")]
+    #[command(visible_alias = "upgrade", about = "Check for or install an opendyv release")]
     Update(update::Args),
     /// Inspect OS, display server (Wayland/X11/Windows/macOS), monitors, audio, input backend, and auth
     Doctor {

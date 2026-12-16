@@ -1,14 +1,32 @@
 use std::env;
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{Client, Response, Url, header::LOCATION, redirect::Policy};
 use semver::Version;
+use sha2::{Digest, Sha256};
 
 use super::stable;
 
 const DEFAULT_RELEASES: &str = "https://github.com/OttoOps/opendyv/releases";
 const MAX_REDIRECTS: usize = 5;
 const MAX_SUMS: usize = 1024 * 1024;
+
+const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
+
+pub(super) struct Release {
+    pub version: Version,
+    pub asset: Option<Asset>,
+}
+
+pub(super) struct Asset {
+    pub name: String,
+    pub url: Url,
+    pub digest: String,
+}
 
 pub(super) struct Releases {
     base: Url,
@@ -111,8 +129,7 @@ impl Releases {
         Url::parse(&format!("{}/{path}", self.base.as_str().trim_end_matches('/'))).context("invalid release URL")
     }
 
-    async fn checksums(&self, version: &Version) -> Result<Vec<u8>> {
-        let url = self.endpoint(&format!("download/v{version}/SHA256SUMS"))?;
+    async fn asset_response(&self, url: Url, name: &str) -> Result<Response> {
         let mut response = self.get(url).await?;
         for _ in 0..MAX_REDIRECTS {
             if !response.status().is_redirection() {
@@ -121,7 +138,36 @@ impl Releases {
             response = self.get(self.next(&response)?).await?;
         }
         ensure!(!response.status().is_redirection(), "too many release redirects");
-        ensure!(response.status() == 200, "SHA256SUMS returned HTTP {}", response.status());
+        ensure!(response.status() == 200, "{name} returned HTTP {}", response.status());
+        Ok(response)
+    }
+
+    pub(super) async fn download(&self, asset: &Asset, path: &Path) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            let mut response = self.asset_response(asset.url.clone(), &asset.name).await?;
+            let mut file = File::create_new(path)?;
+            let mut hash = Sha256::new();
+            let mut remaining = MAX_ARCHIVE;
+            while let Some(chunk) = response.chunk().await.map_err(|_| anyhow!("cannot read release archive"))? {
+                remaining = remaining.checked_sub(chunk.len()).context("release archive exceeds 256 MiB")?;
+                file.write_all(&chunk)?;
+                hash.update(&chunk);
+            }
+            file.sync_all()?;
+            ensure!(
+                format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&asset.digest),
+                "SHA-256 mismatch for {}",
+                asset.name
+            );
+            Ok(())
+        })
+        .await
+        .context("archive download timed out")?
+    }
+
+    async fn checksums(&self, version: &Version) -> Result<Vec<u8>> {
+        let url = self.endpoint(&format!("download/v{version}/SHA256SUMS"))?;
+        let mut response = self.asset_response(url, "SHA256SUMS").await?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| anyhow!("cannot read SHA256SUMS"))? {
             ensure!(chunk.len() <= MAX_SUMS - bytes.len(), "SHA256SUMS exceeds 1 MiB");
@@ -130,23 +176,25 @@ impl Releases {
         Ok(bytes)
     }
 
-    pub(super) async fn resolve(&self, version: Option<Version>, archive_target: Option<&str>) -> Result<Version> {
+    pub(super) async fn resolve(&self, version: Option<Version>, archive_target: Option<&str>) -> Result<Release> {
         let version = match version {
             Some(v) => v,
             None => self.latest().await.context("cannot determine latest stable release")?,
         };
-        if let Some(target) = archive_target {
-            self.require_asset(&version, target).await?;
-        }
-        Ok(version)
+        let asset = match archive_target {
+            Some(target) => Some(self.asset(&version, target).await?),
+            None => None,
+        };
+        Ok(Release { version, asset })
     }
 
-    async fn require_asset(&self, version: &Version, target: &str) -> Result<()> {
+    async fn asset(&self, version: &Version, target: &str) -> Result<Asset> {
         let ext = if target.contains("windows") { "zip" } else { "tar.gz" };
-        let archive = format!("opendyv-{version}-{target}.{ext}");
+        let name = format!("opendyv-{version}-{target}.{ext}");
+        let url = self.endpoint(&format!("download/v{version}/{name}"))?;
         let sums = self.checksums(version).await.with_context(|| format!("cannot fetch SHA256SUMS for v{version}"))?;
-        listed_sum(std::str::from_utf8(&sums).context("invalid SHA256SUMS encoding")?, &archive)?;
-        Ok(())
+        let digest = listed_sum(std::str::from_utf8(&sums).context("invalid SHA256SUMS encoding")?, &name)?;
+        Ok(Asset { name, url, digest: digest.to_owned() })
     }
 }
 

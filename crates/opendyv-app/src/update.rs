@@ -1,10 +1,14 @@
+mod apply;
+mod archive;
 mod install;
 mod release;
+mod verify;
 
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+use install::Install;
 use semver::Version;
 
 #[derive(Debug, clap::Args)]
@@ -14,7 +18,7 @@ pub struct Args {
         help = "Report versions only. Exit 10 if an update is available, 0 if current, 1 on error, 2 on invalid usage"
     )]
     check: bool,
-    #[arg(long, value_name = "vX.Y.Z", value_parser = stable, help = "Compare against a specific release, including an older one")]
+    #[arg(long, value_name = "vX.Y.Z", value_parser = stable, help = "Target a specific release, including an older one")]
     version: Option<Version>,
 }
 
@@ -29,11 +33,13 @@ pub async fn run(args: Args) -> Result<ExitCode> {
     let installed = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let releases = release::Releases::from_env()?;
     let requested = args.version.is_some();
-    let manager = if args.check { None } else { install::manager()? };
-    let archive_target = if manager.is_none() { Some(release::current_target()?) } else { None };
-    let target = tokio::time::timeout(Duration::from_secs(30), releases.resolve(args.version, archive_target))
+    let install = if args.check { None } else { Some(install::detect()?) };
+    let archive_target =
+        if matches!(install, Some(Install::Managed(_))) { None } else { Some(release::current_target()?) };
+    let release = tokio::time::timeout(Duration::from_secs(30), releases.resolve(args.version, archive_target))
         .await
         .context("release lookup timed out")??;
+    let target = release.version;
     let label = if requested { "requested" } else { "latest stable" };
     println!("opendyv installed: {installed}, {label}: {target}");
 
@@ -42,17 +48,19 @@ pub async fn run(args: Args) -> Result<ExitCode> {
         println!("opendyv is up to date{ahead}.");
         return Ok(ExitCode::SUCCESS);
     }
-    if args.check {
-        println!("{} available.", if installed > target { "Requested downgrade" } else { "Update" });
-        return Ok(ExitCode::from(10));
+    match install {
+        None => {
+            println!("{} available.", if installed > target { "Requested downgrade" } else { "Update" });
+            return Ok(ExitCode::from(10));
+        }
+        Some(Install::Managed(manager)) => println!("Use {manager} to update this installation of opendyv."),
+        Some(Install::Standalone(install)) => {
+            let asset = release.asset.context("missing release archive")?;
+            apply::apply(install, &releases, &asset, &target).await?;
+            println!("Updated opendyv to {target}.");
+        }
     }
-    if let Some(manager) = manager {
-        println!("Use {manager} to update this installation of opendyv.");
-        return Ok(ExitCode::SUCCESS);
-    }
-    bail!(
-        "Standalone in-place installation is planned for the next PR. Use `opendyv update --check` or download v{target} manually."
-    )
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
