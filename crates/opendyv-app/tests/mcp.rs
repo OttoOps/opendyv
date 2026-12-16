@@ -251,6 +251,18 @@ async fn default_audio_off_progress_and_dry_run_confirmation_until_task_finish()
 }
 
 #[tokio::test]
+async fn peer_disconnect_cancels_without_a_protocol_close_reason() {
+    let mut client = Client::start(true).await;
+    client.call(10, json!({"prompt":"test"})).await;
+    client.peer.wait_for_received(1, WAIT).await.unwrap();
+    client.peer.act(vec![PeerAction::Disconnect]).await.unwrap();
+    let result = client.task_result("cancelled").await;
+    assert_eq!(result.get("close_reason"), Some(&Value::Null));
+    assert!(result.get("error").is_none());
+    client.finish().await;
+}
+
+#[tokio::test]
 async fn server_error_close_safety_and_terminal_commands() {
     for (action, outcome) in [
         (PeerAction::error(TOKEN, ACCOUNT), "error"),

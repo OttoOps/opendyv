@@ -302,12 +302,8 @@ impl Active {
                 Some(outcome @ ("timeout" | "cancelled")) => outcome,
                 _ if summary.error.is_some() => "error",
                 _ if summary.outcome == "denied" => "denied",
-                Some("closed") => "cancelled",
+                Some("closed") | None => "cancelled",
                 Some(outcome) => outcome,
-                None => {
-                    summary.error = Some("Session ended unexpectedly".into());
-                    "error"
-                }
             };
             output.tool(&request_id, json!(*summary), summary.outcome != "finished");
         });
