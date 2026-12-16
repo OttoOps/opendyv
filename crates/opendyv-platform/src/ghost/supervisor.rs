@@ -354,6 +354,10 @@ impl Supervisor {
         let mut response = String::new();
         channel.read_line(&mut response)?;
         self.channel = Some(channel);
+        ensure!(
+            response.trim() != "delay-failed",
+            "cannot check ghost application startup, ensure sleep supports fractional seconds on PATH"
+        );
         if let Some(code) = response.trim().strip_prefix("failed ") {
             anyhow::bail!("ghost application failed at startup with exit status {code}");
         }
@@ -434,6 +438,17 @@ mod tests {
         if fixture.join("systemd-run").exists() {
             assert!(fixture.join("rejected").exists());
             assert!(identity.scope.is_none());
+            let sleep = fixture.join("sleep");
+            let app = fixture.join("opendyv-lab");
+            fs::write(&sleep, "#!/bin/sh\nexit 1\n").unwrap();
+            fs::write(&app, "#!/bin/sh\necho $$ > \"$OPENDYV_GHOST_TEST_DIR/started\"\nexec /bin/sleep 30\n").unwrap();
+            for path in [&sleep, &app] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let err = ghost.launch(&[app.display().to_string()]).unwrap_err();
+            assert!(err.to_string().contains("sleep"), "{err}");
+            fs::remove_file(sleep).unwrap();
+            wait_until(|| fs::read_to_string(fixture.join("started")).is_ok_and(|s| !s.is_empty()));
         }
         if let Some(scope) = identity.scope {
             assert!(fs::read_to_string(format!("/proc/{}/cgroup", identity.pid)).unwrap().contains(&scope));
@@ -532,6 +547,10 @@ setsid -f sh -c 'echo "$$" > "$OPENDYV_GHOST_TEST_DIR/detached"; exec sleep 60'
             }
             assert!(!old.exists());
             wait_until(|| !process(detached).is_ok_and(|(_, _, zombie)| !zombie));
+            if reject_scope {
+                let started = fs::read_to_string(dir.join("started")).unwrap().trim().parse().unwrap();
+                wait_until(|| !process(started).is_ok_and(|(_, _, zombie)| !zombie));
+            }
         }
     }
 

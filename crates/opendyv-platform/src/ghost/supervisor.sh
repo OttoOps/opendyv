@@ -7,12 +7,19 @@ printf '%s\n' "$$"
 IFS= read -r start || exit 0
 [ "$start" = start ] || exit 1
 trap 'kill -STOP "$$"' PIPE
+IFS= read -r supervisor_name < "/proc/$$/comm"
+wait_for_launch() {
+    # The forked child retains the shell's name until exec. The caller bounds this wait.
+    while IFS= read -r name 2>/dev/null < "/proc/$1/comm" && [ "$name" = "$supervisor_name" ]; do
+        sleep 0.01 || return 1
+    done
+    sleep 0.05
+}
 dbus-daemon --session --nofork --nopidfile --address="$DBUS_SESSION_BUS_ADDRESS" </dev/null >/dev/null &
 bus=$!
 WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
     sway --unsupported-gpu --config "$1/sway.conf" </dev/null >/dev/null &
 sway=$!
-IFS= read -r supervisor_name < "/proc/$$/comm"
 while IFS= read -r WAYLAND_DISPLAY; do
     export WAYLAND_DISPLAY
     IFS= read -r count || break
@@ -25,12 +32,9 @@ while IFS= read -r WAYLAND_DISPLAY; do
     if kill -0 "$bus" "$sway" 2>/dev/null; then
         "$@" </dev/null >/dev/null &
         app=$!
-        # The forked child retains the shell's name until exec. The caller bounds this wait.
-        while IFS= read -r name 2>/dev/null < "/proc/$app/comm" && [ "$name" = "$supervisor_name" ]; do
-            sleep 0.01
-        done
-        sleep 0.05
-        if kill -0 "$app" 2>/dev/null || wait "$app"; then
+        if ! wait_for_launch "$app"; then
+            printf 'delay-failed\n'
+        elif kill -0 "$app" 2>/dev/null || wait "$app"; then
             printf '%s\n' "$app"
         else
             printf 'failed %s\n' "$?"
