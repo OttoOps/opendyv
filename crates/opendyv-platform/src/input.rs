@@ -994,10 +994,7 @@ impl DesktopCommandExecutor {
         #[cfg(not(target_os = "linux"))]
         let _ = server;
         #[cfg(not(target_os = "linux"))]
-        if matches!(
-            backend,
-            InputBackendKind::LinuxPerfuncted | InputBackendKind::LinuxWaylandPortal | InputBackendKind::LinuxYdotool
-        ) {
+        if backend == InputBackendKind::LinuxPerfuncted {
             return Err(PlatformError::Input(format!("{backend:?} requires Linux")));
         }
 
@@ -3372,6 +3369,20 @@ mod tests {
         let res = unavail.execute("unsup-u", &CommandBody::empty(CommandKind::Other("nope".into()))).await;
         assert!(!res.ok);
         assert!(res.error.as_deref().unwrap().contains("unsupported desktop command"));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn real_executor_rejects_linux_only_backends() {
+        for backend in
+            [InputBackendKind::LinuxPerfuncted, InputBackendKind::LinuxWaylandPortal, InputBackendKind::LinuxYdotool]
+        {
+            let result = DesktopCommandExecutor::new(
+                ExecutorConfig { dry_run: false, display: test_display(), force_backend: Some(backend) },
+                Arc::new(OverlayState::new()),
+            );
+            assert!(matches!(result, Err(PlatformError::Input(msg)) if msg == format!("{backend:?} requires Linux")));
+        }
     }
 
     #[tokio::test]
