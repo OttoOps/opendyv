@@ -370,8 +370,9 @@ handles Wayland input so a stalled compositor cannot block cleanup.
 
 Run the checklist twice on Ubuntu GNOME, once logged into Wayland and once
 into a native X11 session. An Xwayland window inside GNOME Wayland still
-belongs to the Wayland pass. Both results are pending on
-[#24](https://github.com/OttoOps/opendyv/issues/24).
+belongs to the Wayland pass. [Issue #24](https://github.com/OttoOps/opendyv/issues/24)
+closed after the automated scenarios and this checklist landed. Its closeout
+doesn't record the results of either native desktop run.
 
 Use a disposable desktop with a blank editor, no private windows or
 notifications, and a headset. Live sessions share the screen and can open

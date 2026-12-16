@@ -87,19 +87,19 @@ opendyv does with your token, screen and input is in the
 ## Roadmap
 
 [Epic #15](https://github.com/OttoOps/opendyv/issues/15) tracks Linux bring-up.
-Implemented features are available on `main`.
-The [validation lab](docs/validation-lab.md) runs five end-to-end scenarios
-on X11 and headless Wayland in CI. [Issue #24](https://github.com/OttoOps/opendyv/issues/24)
-stays open until both native Ubuntu desktop results are recorded.
+This table covers `main`. See the [release notes](https://github.com/OttoOps/opendyv/releases)
+for what shipped in each version.
 
-| # | Step | Status |
-|:-:|---|:-:|
-| 1 | Offline test lab: a mock Skydive server and isolated X11 and Wayland desktops | Done |
-| 2 | Live sessions on Linux: screen streaming, input and sign-in on X11 and Wayland | Implemented, hardening underway |
-| 3 | Audio in sessions | Implemented |
-| 4 | A launcher that runs sessions and draws Skydive's annotations | Implemented |
-| 5 | End-to-end verification on Linux | Lab running in CI, native GNOME Wayland and X11 checks pending |
-| 6 | Windows and macOS builds and releases | Paused during Linux bring-up |
+| Area | Status | Details |
+|---|---|---|
+| Linux sessions | Available | Sign in, stream H.264 video and control the desktop on X11 or Wayland. The client rechecks the display layout before sending input. |
+| Launcher | Available | Paste prompts on Wayland and preview streamed drawings and text labels in the launcher. |
+| Session audio | Available | The client sends microphone audio and plays incoming Opus audio. Spoken replies from Skydive remain unverified. |
+| Audio diagnostics | In review | Audio counters are on `main`. The next step is to show [microphone and send statistics](https://github.com/OttoOps/opendyv/issues/129) and [receive and playback statistics](https://github.com/OttoOps/opendyv/issues/130) on request. |
+| Linux distribution | Available | Choose a tarball, `.deb` or `.rpm` for Linux x86_64. `opendyv update` can upgrade standalone binaries. |
+| Automated Linux tests | Running in CI | The [offline lab](docs/validation-lab.md#automated-end-to-end-scenarios) runs five scenarios against a mock Skydive server on X11 and headless Wayland. |
+| Native Ubuntu tests | Results unrecorded | The [desktop checklist](docs/validation-lab.md#native-ubuntu-desktop-smoke-checklist) covers GNOME Wayland and native X11, including portal consent on Wayland and real audio devices on both desktops. |
+| Windows and macOS | CI and releases paused | The source tree includes native capture and input backends for both platforms. |
 
 ## Contributing
 
