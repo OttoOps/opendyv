@@ -68,7 +68,7 @@ pub enum SessionEvent {
     Target { width: u32, height: u32, backend: InputBackendKind },
     Connected,
     Stopping,
-    Action { seq: u64, kind: CommandKind },
+    Action { seq: u64, kind: CommandKind, non_default_click: bool },
     Result { seq: u64, ok: bool },
     Label { title: String },
     Safety { outcome: SafetyOutcome, explanation: String },
@@ -280,13 +280,16 @@ impl EventLoopConfig {
         }
     }
 
-    fn action(&self, seq: u64, kind: &CommandKind) {
+    fn action(&self, seq: u64, command: &CommandBody) {
         if let Some(observe) = &self.observe {
-            let kind = match kind {
+            let kind = match &command.kind {
                 CommandKind::Other(_) => CommandKind::Other(String::new()),
                 known => known.clone(),
             };
-            observe(SessionEvent::Action { seq, kind });
+            let non_default_click = kind == CommandKind::Click
+                && (command.button.as_deref().is_some_and(|b| !b.trim().eq_ignore_ascii_case("left"))
+                    || command.action.as_deref().is_some_and(|a| !a.trim().eq_ignore_ascii_case("single")));
+            observe(SessionEvent::Action { seq, kind, non_default_click });
         }
     }
 
@@ -3193,7 +3196,7 @@ async fn acknowledge_terminal_batch<S, E>(
     };
     *next_command_seq = next_command_seq.saturating_add(1);
     let command_seq = *next_command_seq;
-    config.action(command_seq, &cmd.kind);
+    config.action(command_seq, cmd);
     let start_at = Instant::now();
     let mut res = executor.execute_cancellable(&item.update.id, cmd, None).await;
     let execution_ms = res.timing.as_ref().map_or_else(|| start_at.elapsed().as_millis() as u64, |t| t.execution_ms);
@@ -3755,10 +3758,11 @@ where
     }
     *busy.stdin_open &= !input.closed;
     drop(input);
-    if matches!(started, Ok(true)) && busy.exit.is_none() {
+    let connected = matches!(started, Ok(true)) && busy.exit.is_none();
+    if connected {
         config.emit(SessionEvent::Connected);
     }
-    while matches!(started, Ok(true)) && busy.exit.is_none() {
+    while connected && busy.exit.is_none() {
         if capture.as_ref().is_some_and(|worker| worker.finished.has_changed().is_err()) {
             break;
         }
@@ -3897,7 +3901,7 @@ where
 
                     next_command_seq = next_command_seq.saturating_add(1);
                     let command_seq = next_command_seq;
-                    config.action(command_seq, &cmd.kind);
+                    config.action(command_seq, cmd);
                     let start_at = Instant::now();
                     let mut res = if matches!(cmd.kind, CommandKind::Stop | CommandKind::Hangup) {
                         busy.audio.signal_stop();
@@ -4076,7 +4080,7 @@ where
     let teardown_err =
         teardown_session(session, executor, capture, audio, stdin_rx, stdin_handle, &config, &mut pending_events).await;
     let result = exit_result.and(teardown_err.map_or(Ok(()), Err));
-    config.emit(SessionEvent::Ended { ok: result.is_ok() && !cancelled });
+    config.emit(SessionEvent::Ended { ok: connected && result.is_ok() && !cancelled });
     result
 }
 
@@ -7031,7 +7035,13 @@ pub(crate) mod tests {
             let (frames, mut frame_rx) = mpsc::channel(1);
             let (capture, finished) = spawn_slow_capture_probe(frames).await;
             let (stdin, mut lines) = mpsc::channel(1);
+            let (ended, mut endings) = mpsc::unbounded_channel();
             let config = EventLoopConfig {
+                observe: Some(Arc::new(move |event| {
+                    if let SessionEvent::Ended { ok } = event {
+                        ended.send(ok).unwrap();
+                    }
+                })),
                 send_telemetry_reports: true,
                 startup_timing: Some(StartupTiming {
                     offer_to_data_channel_open_ms: 42,
@@ -7063,6 +7073,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
+            assert!(!endings.try_recv().unwrap());
             assert_eq!(*session.writes.lock().unwrap(), ["video"]);
             assert_eq!(session.close_calls.load(Ordering::Acquire), 1);
             assert!(finished.load(Ordering::Acquire));

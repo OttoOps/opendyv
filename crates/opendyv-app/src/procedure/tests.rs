@@ -11,7 +11,7 @@ fn session() -> (SessionTrace, SessionHooks) {
 }
 
 fn command(hooks: &SessionHooks, seq: u64, kind: CommandKind) {
-    (hooks.observe)(SessionEvent::Action { seq, kind });
+    (hooks.observe)(SessionEvent::Action { seq, kind, non_default_click: false });
     (hooks.observe)(SessionEvent::Result { seq, ok: true });
 }
 
@@ -144,7 +144,7 @@ fn rejects_incomplete_failed_cancelled_or_oversized_recordings() {
         SessionEvent::Safety { outcome: SafetyOutcome::Blocked, explanation: "example".into() },
         SessionEvent::SessionClosed { reason: Some(CloseReason::Expired) },
         SessionEvent::Ended { ok: false },
-        SessionEvent::Action { seq: 2, kind: CommandKind::Text },
+        SessionEvent::Action { seq: 2, kind: CommandKind::Text, non_default_click: false },
     ] {
         let (trace, hooks) = session();
         command(&hooks, 1, CommandKind::Click);
@@ -256,4 +256,24 @@ fn input_free_procedures_require_fresh_session_evidence() {
     assert!(!procedure.to_json().unwrap().contains(&fresh.to_string()));
     assert!(procedure.review().unwrap().validate_in_session(example, example, |_, _| panic!()).is_err());
     assert_eq!(procedure.status(), Status::Draft);
+}
+
+#[test]
+fn task_finish_cannot_replace_a_clean_end_or_hide_a_failed_action() {
+    for failed_action in [false, true] {
+        let (trace, hooks) = session();
+        command(&hooks, 1, CommandKind::Click);
+        if failed_action {
+            (hooks.observe)(SessionEvent::Action { seq: 2, kind: CommandKind::Text, non_default_click: false });
+            (hooks.observe)(SessionEvent::Result { seq: 2, ok: false });
+        }
+        (hooks.observe)(SessionEvent::Action { seq: 3, kind: CommandKind::TaskFinish, non_default_click: false });
+        (hooks.observe)(SessionEvent::Result { seq: 3, ok: false });
+        (hooks.observe)(SessionEvent::TaskFinished { seq: 3 });
+        if failed_action {
+            command(&hooks, 4, CommandKind::Stop);
+        }
+        (hooks.observe)(SessionEvent::Ended { ok: true });
+        assert!(trace.draft().is_err());
+    }
 }

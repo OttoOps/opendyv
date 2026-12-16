@@ -60,6 +60,7 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Gesture {
+    Click,
     Move,
     Drag,
     Scroll,

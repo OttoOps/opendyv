@@ -12,11 +12,13 @@ enum Recorded {
     Text,
     Gesture(Gesture),
     Finish,
+    TaskFinish,
 }
 
 impl Recorded {
-    fn from_command(kind: &CommandKind) -> Option<Self> {
+    fn from_command(kind: &CommandKind, non_default_click: bool) -> Option<Self> {
         Some(match kind {
+            CommandKind::Click if non_default_click => Self::Gesture(Gesture::Click),
             CommandKind::Click => Self::Click,
             CommandKind::Text => Self::Text,
             CommandKind::Move => Self::Gesture(Gesture::Move),
@@ -26,7 +28,8 @@ impl Recorded {
             CommandKind::Hold => Self::Gesture(Gesture::Hold),
             CommandKind::Hotkey => Self::Gesture(Gesture::Hotkey),
             CommandKind::Release => Self::Gesture(Gesture::Release),
-            CommandKind::Stop | CommandKind::Hangup | CommandKind::TaskFinish => Self::Finish,
+            CommandKind::Stop | CommandKind::Hangup => Self::Finish,
+            CommandKind::TaskFinish => Self::TaskFinish,
             _ => return None,
         })
     }
@@ -62,15 +65,21 @@ struct Recording {
 }
 
 impl Recording {
+    fn pending_task_finish(&self, seq: u64) -> bool {
+        matches!(self.pending, Some((pending, Recorded::TaskFinish)) if pending == seq)
+    }
+
     fn observe(&mut self, event: &SessionEvent) {
         if self.ended || self.invalid {
             return;
         }
         match event {
-            SessionEvent::Action { seq, kind } => {
+            SessionEvent::Action { seq, kind, non_default_click } => {
                 self.invalid = self.pending.is_some();
-                self.pending = Recorded::from_command(kind).map(|action| (*seq, action));
+                self.pending = Recorded::from_command(kind, *non_default_click).map(|action| (*seq, action));
             }
+            SessionEvent::Result { seq, .. } if self.pending_task_finish(*seq) => {}
+            SessionEvent::TaskFinished { seq } if self.pending_task_finish(*seq) => self.pending = None,
             SessionEvent::Result { seq, ok } => {
                 if !ok {
                     self.invalid = true;
@@ -117,7 +126,7 @@ impl Recording {
                     Action::Type { input }
                 }
                 Recorded::Gesture(gesture) => Action::Unresolved { gesture: *gesture },
-                Recorded::Finish => unreachable!(),
+                Recorded::Finish | Recorded::TaskFinish => unreachable!(),
             };
             steps.push(Step { action, target: None, explanation: String::new(), expected: None });
         }

@@ -73,7 +73,7 @@ async fn opted_in_mock_session_records_only_portable_actions() {
     let mut safety = Vec::new();
     while let Ok(event) = events.try_recv() {
         match event {
-            SessionEvent::Action { seq, kind } => actions.push((seq, kind)),
+            SessionEvent::Action { seq, kind, .. } => actions.push((seq, kind)),
             SessionEvent::Result { seq, ok } => results.push((seq, ok)),
             SessionEvent::Label { title } => labels.push(title),
             SessionEvent::Safety { outcome, explanation } => safety.push((outcome, explanation)),
@@ -118,6 +118,7 @@ async fn finish_signal_is_distinct_from_execution_and_teardown_close() {
     tx.send(commands(
         1,
         vec![
+            ready_update("click", parse_dsl_line("click").unwrap()),
             ready_update("finish", CommandBody::empty(CommandKind::TaskFinish)),
             ready_update("stop", CommandBody::empty(CommandKind::Stop)),
         ],
@@ -125,19 +126,20 @@ async fn finish_signal_is_distinct_from_execution_and_teardown_close() {
     .await
     .unwrap();
     let (send, mut events) = mpsc::unbounded_channel();
-    let config = EventLoopConfig { observe: Some(Arc::new(move |e| send.send(e).unwrap())), ..Default::default() };
-    let overlay = Arc::new(OverlayState::new());
-    let executor = dry_run_executor(Arc::clone(&overlay));
+    let (_stdin, input) = mpsc::channel(1);
+    let mut hooks = SessionHooks { overlay: Arc::default(), input, observe: Arc::new(move |e| send.send(e).unwrap()) };
+    let trace = SessionTrace::attach(&mut hooks);
+    let config = EventLoopConfig { observe: Some(hooks.observe), dry_run: true, ..Default::default() };
+    let executor = dry_run_executor(Arc::clone(&hooks.overlay));
     let (_frames, mut frames) = mpsc::channel(1);
-    let (_stdin, mut input) = mpsc::channel(1);
     run_event_loop_with_config(
         &mut session,
         &executor,
-        &overlay,
+        &hooks.overlay,
         None,
         None,
         &mut frames,
-        &mut input,
+        &mut hooks.input,
         config,
         std::future::pending(),
     )
@@ -146,11 +148,55 @@ async fn finish_signal_is_distinct_from_execution_and_teardown_close() {
     let mut seen = Vec::new();
     while let Ok(event) = events.try_recv() {
         match event {
-            SessionEvent::Result { seq: 1, ok: false } => seen.push("unsupported"),
-            SessionEvent::TaskFinished { seq: 1 } => seen.push("finish"),
+            SessionEvent::Result { seq: 2, ok: false } => seen.push("unsupported"),
+            SessionEvent::TaskFinished { seq: 2 } => seen.push("finish"),
             SessionEvent::SessionClosed { reason: Some(CloseReason::ServerClosed) } => seen.push("closed"),
             _ => {}
         }
     }
     assert_eq!(seen, ["unsupported", "finish", "closed"]);
+    let draft = trace.draft().unwrap();
+    assert!(matches!(draft.steps(), [crate::procedure::Step { action: Action::Click {}, .. }]));
+}
+
+#[tokio::test]
+async fn non_default_clicks_need_author_review() {
+    let (tx, rx) = mpsc::channel(1);
+    let (mut session, _closed) = FakeSession::new(rx);
+    let mut updates = Vec::new();
+    for (id, button, action) in [
+        ("context", "right", None),
+        ("middle", "Middle", None),
+        ("double", "left", Some(" Double ")),
+        ("triple", "left", Some("triple")),
+    ] {
+        let mut click = parse_dsl_line("click").unwrap();
+        click.button = Some(button.into());
+        click.action = action.map(String::from);
+        updates.push(ready_update(id, click));
+    }
+    updates.push(ready_update("stop", CommandBody::empty(CommandKind::Stop)));
+    tx.send(commands(1, updates)).await.unwrap();
+    let (_stdin, input) = mpsc::channel(1);
+    let mut hooks = SessionHooks { overlay: Arc::default(), input, observe: Arc::new(|_| {}) };
+    let trace = SessionTrace::attach(&mut hooks);
+    let config = EventLoopConfig { observe: Some(hooks.observe), dry_run: true, ..Default::default() };
+    let (_frames, mut frames) = mpsc::channel(1);
+    run_event_loop_with_config(
+        &mut session,
+        &dry_run_executor(Arc::clone(&hooks.overlay)),
+        &hooks.overlay,
+        None,
+        None,
+        &mut frames,
+        &mut hooks.input,
+        config,
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    let json = trace.draft().unwrap().to_json().unwrap();
+    let draft = Procedure::load(json.as_bytes()).unwrap();
+    assert_eq!(draft.steps().len(), 4);
+    assert!(draft.steps().iter().all(|step| matches!(step.action, Action::Unresolved { .. })));
 }
