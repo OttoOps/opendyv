@@ -22,6 +22,7 @@ engine=${CONTAINER_ENGINE:-$(command -v docker || command -v podman || true)}
 [ -n "$engine" ] || { echo "lab/container needs docker or podman" >&2; exit 1; }
 image=${OPENDYV_LAB_IMAGE:-opendyv-lab:local}
 cache=${OPENDYV_LAB_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/opendyv-lab}
+cargo_home=${OPENDYV_LAB_CARGO_HOME:-$cache/cargo}
 
 uid=$(id -u)
 gid=$(id -g)
@@ -48,14 +49,14 @@ namespace=()
 if [ "${engine##*/}" = podman ]; then
   namespace=(--userns=keep-id)
 fi
-mkdir -p "$cache/cargo" "$cache/target" "$cache/runs"
+mkdir -p "$cargo_home" "$cache/target" "$cache/runs"
 tty=()
 [ -t 0 ] && [ "${command[0]}" = bash ] && tty=(--interactive --tty)
 echo "lab/container: work directories are kept under $cache/runs (/runs in the container)" >&2
 exec "$engine" run --rm --init "${tty[@]}" \
   "${namespace[@]}" --user "$uid:$gid" \
   --volume "$root:/src:ro" \
-  --volume "$cache/cargo:/cache/cargo" \
+  --volume "$cargo_home:/cache/cargo" \
   --volume "$cache/target:/cache/target" \
   --volume "$cache/runs:/runs" \
   --env CARGO_TERM_COLOR --env CARGO_INCREMENTAL \

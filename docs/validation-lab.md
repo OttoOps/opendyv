@@ -24,7 +24,8 @@ The wrapper builds `opendyv-lab:local` from `lab/Containerfile` and runs
 `lab/smoke` inside it. Later runs can reuse cached image layers and Cargo
 builds. The Cargo registry, build output and kept work directories live under
 `$OPENDYV_LAB_CACHE`, which defaults to `$XDG_CACHE_HOME/opendyv-lab` or
-`~/.cache/opendyv-lab`. The container
+`~/.cache/opendyv-lab`. `$OPENDYV_LAB_CARGO_HOME` moves the Cargo registry
+alone and defaults to `$OPENDYV_LAB_CACHE/cargo`. The container
 mounts the repository read-only and runs as your user. It gets no display
 socket, no session bus and no runtime directory from the host, and it has its
 own network namespace, so the abstract X11 sockets of your desktop are out of
@@ -70,8 +71,11 @@ Pull requests and merge groups have read-only package access. If the tag
 is missing or inaccessible, each job builds from its checkout without
 publishing. This also tests dependency changes before merge. Each job
 reuses its selected image ID for all commands. `Swatinem/rust-cache`
-includes that ID in its cache key and caches the Cargo registry and build
-output under `lab-cache/`. The platform job uploads
+includes that ID in its cache key and caches the build output under
+`lab-cache/` and the Cargo registry under `$RUNNER_TEMP/lab-cargo`. The
+registry stays outside the checkout because `rust-cache` treats every
+package under the workspace root as a workspace crate and drops its build
+output before saving. The platform job uploads
 `lab-cache/target/release/opendyv` as `opendyv-linux-x86_64`.
 
 The `lab-smoke` job appears as `lab smoke (ubuntu-latest)` and runs as the

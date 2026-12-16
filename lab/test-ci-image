@@ -3,7 +3,8 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+runner=$(mktemp -d)
+trap 'rm -rf "$tmp" "$runner"' EXIT
 cd "$tmp"
 mkdir lab .cargo-lane
 cp "$root"/lab/{ci-image,container,Containerfile,install-deps.sh} lab/
@@ -11,7 +12,7 @@ cp "$root"/.cargo-lane/golden-setup.sh .cargo-lane/
 
 export PATH="$tmp:$PATH" CONTAINER_ENGINE=docker GITHUB_WORKSPACE="$tmp" GITHUB_ENV="$tmp/env"
 export GITHUB_RUN_ID=42 GITHUB_RUN_ATTEMPT=1 GITHUB_OUTPUT="$tmp/outputs"
-export GITHUB_REPOSITORY=Owner/Project GITHUB_ACTOR=ci GH_TOKEN=test
+export GITHUB_REPOSITORY=Owner/Project GITHUB_ACTOR=ci GH_TOKEN=test RUNNER_TEMP="$runner"
 cat > docker <<'DOCKER'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -36,6 +37,7 @@ case "$1" in
     [[ -z ${FAIL_BUILD:-} ]]
     ;;
   push) echo "$2" > tag ;;
+  run) printf '%s\n' "$@" > run ;;
   *) exit 1 ;;
 esac
 DOCKER
@@ -51,6 +53,9 @@ run_image() {
 
 HIT=yes run_image prepare 'login pull image'
 grep -qx OPENDYV_LAB_IMAGE_ID=sha256:remote env
+grep -qx "OPENDYV_LAB_CARGO_HOME=$RUNNER_TEMP/lab-cargo" env
+grep -qx "CARGO_HOME=$RUNNER_TEMP/lab-cargo" env
+if grep -q "CARGO_HOME=$GITHUB_WORKSPACE/" env; then exit 1; fi
 original=$(<tag)
 [[ $original == ghcr.io/owner/project-lab:* ]]
 run_image prepare 'login pull build'
@@ -79,4 +84,11 @@ done
 : > calls
 if FAIL_BUILD=yes lab/ci-image stage; then exit 1; fi
 if grep -qx push calls; then exit 1; fi
+mounts() {
+  OPENDYV_LAB_IMAGE_ID=sha256:remote OPENDYV_LAB_CACHE="$tmp/cache" lab/container cargo true 2> /dev/null
+  grep -qx -- "$1:/cache/cargo" run
+  [[ -d $1 ]]
+}
+mounts "$tmp/cache/cargo"
+OPENDYV_LAB_CARGO_HOME="$RUNNER_TEMP/lab-cargo" mounts "$RUNNER_TEMP/lab-cargo"
 echo 'Linux CI image tests passed'
