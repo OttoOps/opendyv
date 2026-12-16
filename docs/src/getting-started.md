@@ -98,8 +98,13 @@ that takes precedence over `/usr/bin/opendyv`.
 
 ## Upgrade an existing installation
 
-Releases currently ship binaries only for Linux x86_64 GNU. If you run
-v0.14.0 or earlier, [install a release](#install-a-release) to get the
+Standalone updates support Linux x86_64 GNU and Windows x64 MSVC.
+On Windows, open PowerShell in the private directory where you extracted
+the [Windows ZIP](#windows-zip). Run `.\opendyv.exe update --check` to check
+for a newer version and `.\opendyv.exe update` to install it. If the release
+has no Windows ZIP, [build with MSVC](#windows).
+
+If you run v0.14.0 or earlier, [install a release](#install-a-release) to get the
 `update` command. The v0.15.0 standalone binary can check for updates,
 but you still need to install the next release manually.
 

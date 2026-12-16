@@ -21,9 +21,9 @@ Documentation: https://ottoops.com/opendyv/
 
 ## Install
 
-On Windows x64, follow the [Windows ZIP instructions](docs/src/getting-started.md#windows-zip)
+On Windows x64, follow the [Windows ZIP instructions](https://ottoops.com/opendyv/getting-started.html#windows-zip)
 to verify the download and run `opendyv.exe doctor`. If your release predates
-Windows ZIPs, [build with MSVC](docs/src/getting-started.md#windows).
+Windows ZIPs, [build with MSVC](https://ottoops.com/opendyv/getting-started.html#windows).
 
 On Linux x86_64, open the [latest release](https://github.com/OttoOps/opendyv/releases/latest).
 Download `SHA256SUMS` and one Linux asset into an empty directory, then
@@ -55,7 +55,7 @@ display server, input backend, monitors, audio and sign-in.
 
 - **X11** uses MIT-SHM for capture with a `GetImage` fallback. Input uses
   XTEST through `enigo`. You can opt into
-  [Perfuncted](docs/src/perfuncted.md) with `OPENDYV_INPUT_BACKEND=perfuncted`.
+  [Perfuncted](https://ottoops.com/opendyv/perfuncted.html) with `OPENDYV_INPUT_BACKEND=perfuncted`.
 - **Wayland** needs a session bus, a ScreenCast portal and PipeWire for
   capture. Input uses the RemoteDesktop portal with EIS or a direct EIS
   socket. The `ydotool` fallback needs a compatible 1.x CLI and a reachable
@@ -63,7 +63,7 @@ display server, input backend, monitors, audio and sign-in.
 
 `--dry-run` prevents pointer and keyboard input. It still shares your screen
 and can use your microphone. `--no-audio` omits audio negotiation, which
-[can prevent a live connection](docs/src/troubleshooting.md#live-session-rejected-before-sessioncreated).
+[can prevent a live connection](https://ottoops.com/opendyv/troubleshooting.html#live-session-rejected-before-sessioncreated).
 [Getting started](https://ottoops.com/opendyv/getting-started.html) walks
 you through your first session. For Windows, macOS or a local Linux build,
 see [Build from source](https://ottoops.com/opendyv/getting-started.html#build-from-source).
@@ -101,9 +101,9 @@ for what shipped in each version.
 | Session audio | Available | The client sends microphone audio and plays incoming Opus audio. Spoken replies from Skydive remain unverified. |
 | Audio diagnostics | Available on `main` | Use `--outbound-audio-summary` for [microphone and send statistics](https://github.com/OttoOps/opendyv/issues/129) and `--audio-summary` for [receive and playback statistics](https://github.com/OttoOps/opendyv/issues/130). |
 | Linux distribution | Available | Choose a tarball, `.deb` or `.rpm` for Linux x86_64. `opendyv update` can upgrade standalone binaries. |
-| Automated Linux tests | Running in CI | The [offline lab](docs/validation-lab.md#automated-end-to-end-scenarios) runs five scenarios against a mock Skydive server on X11 and headless Wayland. |
-| Native Ubuntu tests | Results unrecorded | The [desktop checklist](docs/validation-lab.md#native-ubuntu-desktop-smoke-checklist) covers GNOME Wayland and native X11, including portal consent on Wayland and real audio devices on both desktops. |
-| Windows x64 | MSVC builds and ZIP packaging | CI checks the [Windows client](docs/src/platforms.md#windows) against a local mock peer. Mixed-DPI input and physical audio still need desktop verification. |
+| Automated Linux tests | Running in CI | The [offline lab](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) runs five scenarios against a mock Skydive server on X11 and headless Wayland. |
+| Native Ubuntu tests | Results unrecorded | The [desktop checklist](https://ottoops.com/opendyv/validation-lab.html#native-ubuntu-desktop-smoke-checklist) covers GNOME Wayland and native X11, including portal consent on Wayland and real audio devices on both desktops. |
+| Windows x64 | MSVC builds and ZIP packaging | CI checks the [Windows client](https://ottoops.com/opendyv/platforms.html#windows) against a local mock peer. Mixed-DPI input and physical audio still need desktop verification. |
 | macOS | CI and releases paused | The source tree includes native capture and input backends. |
 
 ## Contributing
