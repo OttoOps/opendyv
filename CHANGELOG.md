@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0](https://github.com/OttoOps/opendyv/compare/v0.20.0...v0.21.0) - 2026-12-16
+
+### Added
+
+- show sharing choices before connecting
+- launch packaged Windows clients safely
+
+### Fixed
+
+- report Store update checks as unsupported
+
 ## [0.20.0](https://github.com/OttoOps/opendyv/compare/v0.19.0...v0.20.0) - 2026-12-16
 
 ### Added
