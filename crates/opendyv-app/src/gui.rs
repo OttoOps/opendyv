@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod fork;
 mod procedures;
 mod session;
 
@@ -71,6 +73,8 @@ struct OpenDyvGui {
     prompt: String,
     session: Session,
     procedures: procedures::Panel,
+    #[cfg(target_os = "linux")]
+    fork: fork::Panel,
     server: DisplayServer,
     backend: InputBackendKind,
     error: Option<String>,
@@ -96,6 +100,8 @@ impl OpenDyvGui {
         }
         let mut app = Self {
             procedures,
+            #[cfg(target_os = "linux")]
+            fork: fork::Panel::default(),
             video: None,
             icon,
             prompt: String::new(),
@@ -242,6 +248,14 @@ impl OpenDyvGui {
             ui.add_enabled(!active, egui::Checkbox::new(&mut self.session.record, "Record procedure"));
             if ui.add_enabled(!active, egui::Button::new("Procedures")).clicked() {
                 self.procedures.open = true;
+            }
+            #[cfg(target_os = "linux")]
+            if ui
+                .add_enabled(!active, egui::Button::new(if self.fork.running() { "Fork (running)" } else { "Fork" }))
+                .on_hover_text("Try several instructions on copies of one saved workspace and keep one")
+                .clicked()
+            {
+                self.fork.open = true;
             }
             if let Some((id, draft)) = &self.session.draft
                 && ui.button("Save as procedure").clicked()
@@ -450,6 +464,13 @@ impl eframe::App for OpenDyvGui {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "linux")]
+        if self.fork.open || self.fork.running() {
+            self.fork.poll(ctx);
+            if self.fork.open {
+                return;
+            }
+        }
         self.session.poll(ctx);
         self.procedures.poll(ctx);
     }
@@ -457,6 +478,8 @@ impl eframe::App for OpenDyvGui {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.session.stop();
         self.procedures.stop();
+        #[cfg(target_os = "linux")]
+        self.fork.stop();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -469,6 +492,11 @@ impl eframe::App for OpenDyvGui {
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(ui, |ui| {
+                #[cfg(target_os = "linux")]
+                if self.fork.open {
+                    self.fork.show(ui, self.session.dry_run, self.session.options());
+                    return;
+                }
                 if self.procedures.open {
                     self.procedures.show(ui, !self.session.dry_run && !self.session.ghost());
                     return;

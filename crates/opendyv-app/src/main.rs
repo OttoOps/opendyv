@@ -68,6 +68,11 @@ enum Commands {
     Gui(SessionArgs),
     #[command(about = "Serve Skydive tasks and diagnostics over MCP stdio (live input unless --dry-run)")]
     Mcp(McpArgs),
+    #[command(
+        about = "Fork a saved workspace into confined ghost branches, compare them, and keep one (Linux)",
+        after_long_help = FORK_HELP
+    )]
+    Fork(ForkArgs),
     /// Parse and execute one Skydive DSL command locally (for testing input/overlay backends)
     Exec {
         command: String,
@@ -94,6 +99,74 @@ struct SessionArgs {
     no_audio: bool,
     #[command(flatten)]
     session: SessionFlags,
+}
+
+const FORK_HELP: &str = r#"Each branch edits a private copy of one checkpoint in its own confined ghost desktop. Audio stays off.
+`{workspace}` in --launch becomes the branch's copy, and apps can write only there.
+
+Commands are JSON, one per line on stdin. Events are JSON lines on stdout.
+  {"cmd":"branch","name":"compact","instruction":"Make it compact"}  add a branch (optional "signaling_url")
+  {"cmd":"cancel","branch":"compact"}                              cancel a queued or running branch
+  {"cmd":"continue","branch":"compact","instruction":"..."}        continue a completed branch
+  {"cmd":"approve","branch":"compact","review":"<review>"}         approve the review a completed event names
+  {"cmd":"keep","branch":"compact","review":"<review>","destination":"DIR"}
+                                                                   export one approved branch to a new DIR and exit
+  {"cmd":"discard"}  discard every branch and exit
+  {"cmd":"stop"}     stop every branch and exit (also on end of input or Ctrl-C)
+  {"cmd":"status"}   repeat every branch event
+Branches are named or addressed by the id their events carry. Events: checkpoint, branch, rejected, kept, closed."#;
+
+#[derive(Debug, clap::Args)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "fork refuses to run off Linux"))]
+#[command(
+    mut_arg("ghost", |arg| arg.hide(true)),
+    mut_arg("ghost_size", |arg| arg.requires(clap::builder::Resettable::Reset)),
+    mut_arg("launch", |arg| arg.requires(clap::builder::Resettable::Reset))
+)]
+struct ForkArgs {
+    #[arg(long, value_name = "DIR", help = "Saved workspace to checkpoint; it is never written")]
+    workspace: std::path::PathBuf,
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Private directory for branch copies [default: $XDG_STATE_HOME/opendyv/fork]"
+    )]
+    storage: Option<std::path::PathBuf>,
+    #[arg(long, value_name = "N", default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..=16),
+          help = "Run at most N branches at once and queue the rest")]
+    max_concurrent: u16,
+    #[arg(long = "branch", value_name = "NAME=INSTRUCTION", value_parser = parse_branch,
+          help = "Start a branch before reading commands (repeatable)")]
+    branches: Vec<(String, String)>,
+    #[command(flatten)]
+    session: SessionFlags,
+}
+
+fn parse_branch(raw: &str) -> Result<(String, String), &'static str> {
+    let (name, instruction) = raw.split_once('=').ok_or("expected NAME=INSTRUCTION")?;
+    if name.trim().is_empty() || instruction.trim().is_empty() || name.contains(['\n', '\0']) {
+        return Err("expected a single-line name and an instruction");
+    }
+    Ok((name.trim().to_owned(), instruction.trim().to_owned()))
+}
+
+#[cfg(target_os = "linux")]
+impl ForkArgs {
+    fn options(self) -> Result<fork::cli::Options> {
+        let storage = match self.storage {
+            Some(storage) => storage,
+            None => fork::cli::default_storage()?,
+        };
+        let setup = fork::control::Setup {
+            workspace: self.workspace,
+            storage,
+            max_concurrent: self.max_concurrent.into(),
+            dry_run: self.session.dry_run,
+        };
+        let (size, launch) = (self.session.ghost_size, self.session.launch.clone());
+        let session = self.session.options(None, true);
+        Ok(fork::cli::Options { setup, session, size, launch, branches: self.branches })
+    }
 }
 
 #[derive(Debug, clap::Args)]
@@ -312,6 +385,10 @@ async fn main() -> Result<ExitCode> {
     {
         check_ghost_prerequisites(&probe_ghost_readiness())?;
     }
+    #[cfg(target_os = "linux")]
+    if matches!(command, Commands::Fork(_)) {
+        check_ghost_prerequisites(&probe_ghost_readiness())?;
+    }
 
     match command {
         Commands::Update(_) if packaged => {
@@ -331,6 +408,12 @@ async fn main() -> Result<ExitCode> {
         Commands::Procedure(command) => procedure::cli::run(command).await?,
         Commands::Run(args) => run_session(args.into()).await?,
         Commands::Gui(args) => gui::launch_gui(args.into())?,
+        #[cfg(target_os = "linux")]
+        Commands::Fork(args) => return fork::cli::run(args.options()?).await,
+        #[cfg(not(target_os = "linux"))]
+        Commands::Fork(_) => {
+            anyhow::bail!("opendyv fork needs Linux: branch write confinement uses Landlock and cgroups")
+        }
         Commands::Exec { command, dry_run } => {
             let parsed = parse_dsl_line(&command)?;
             let detected_backend = (!dry_run).then(|| detect_input_backend(detect_display_server()));
@@ -1187,6 +1270,54 @@ fn entitlement_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_takes_ghost_flags_without_ghost_and_validates_branches() {
+        let fork = |args: &[&str]| {
+            let argv = ["opendyv", "fork", "--workspace", "draft"].into_iter().chain(args.iter().copied());
+            let Commands::Fork(args) = Cli::try_parse_from(argv)?.command else { unreachable!() };
+            Ok::<_, clap::Error>(args)
+        };
+        let args = fork(&[
+            "--storage",
+            "copies",
+            "--launch",
+            "editor {workspace}/page",
+            "--ghost-size",
+            "960x640",
+            "--max-concurrent",
+            "3",
+            "--branch",
+            " compact = make it short",
+            "--branch",
+            "tall=a=b",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert_eq!(args.workspace, std::path::Path::new("draft"));
+        assert_eq!(args.storage.as_deref(), Some(std::path::Path::new("copies")));
+        assert_eq!(args.max_concurrent, 3);
+        assert_eq!(args.branches, [("compact".into(), "make it short".into()), ("tall".into(), "a=b".into())]);
+        assert!(args.session.dry_run);
+        assert_eq!(args.session.ghost_size, (960, 640));
+        assert_eq!(&*args.session.launch[0], ["editor", "{workspace}/page"]);
+        assert_eq!(fork(&[]).unwrap().max_concurrent, 2);
+        for invalid in [
+            &["--max-concurrent", "0"][..],
+            &["--max-concurrent", "17"],
+            &["--branch", "compact"],
+            &["--branch", "=short"],
+            &["--branch", "compact= "],
+        ] {
+            assert!(fork(invalid).is_err(), "{invalid:?}");
+        }
+        assert!(Cli::try_parse_from(["opendyv", "fork"]).is_err());
+        let help = Cli::try_parse_from(["opendyv", "fork", "--help"]).unwrap_err().to_string();
+        for command in ["\"branch\"", "\"approve\"", "\"keep\"", "\"discard\"", "\"stop\"", "{workspace}"] {
+            assert!(help.contains(command), "{command}");
+        }
+        assert!(!help.contains("--ghost "));
+    }
 
     #[test]
     fn run_and_gui_parse_ghost_size_and_launch_argv() {

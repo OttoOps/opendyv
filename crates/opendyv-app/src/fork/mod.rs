@@ -1,12 +1,14 @@
-#![cfg_attr(not(test), allow(dead_code, reason = "the ghost runner and UI land separately"))]
-
 pub(crate) mod checkpoint;
+pub(crate) mod cli;
+pub(crate) mod control;
 pub(crate) mod diff;
 pub(crate) mod export;
 pub(crate) mod ghost;
 pub(crate) mod manager;
 mod recovery;
 pub(crate) mod state;
+#[cfg(test)]
+pub(crate) mod testing;
 pub(crate) mod workspace;
 
 use std::ffi::CString;
@@ -413,127 +415,18 @@ mod tests {
 #[cfg(test)]
 mod session_tests {
     use std::os::unix::fs::symlink;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::mpsc;
     use tokio::time::timeout;
     use uuid::Uuid;
 
     use super::checkpoint::{Checkpoint, Manifest};
-    use super::manager::{BranchRunner, Manager};
-    use super::state::{Branch, Completed, Status};
-    use super::workspace::{IsolationProvider, Workspace};
+    use super::manager::Manager;
+    use super::state::{Completed, Status};
+    use super::testing::{Fixture, Runner};
     use super::*;
-
-    struct Edit {
-        branch: Branch,
-        path: PathBuf,
-        before: String,
-        live: bool,
-        finish: oneshot::Sender<Result<()>>,
-    }
-
-    impl Edit {
-        fn finish(self) {
-            self.finish.send(Ok(())).unwrap();
-        }
-    }
-
-    #[derive(Default)]
-    struct Inputs {
-        opened: AtomicUsize,
-        released: AtomicUsize,
-    }
-
-    struct Held(Arc<Inputs>);
-
-    impl Drop for Held {
-        fn drop(&mut self) {
-            self.0.released.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    struct Runner {
-        inputs: Arc<Inputs>,
-        started: mpsc::UnboundedSender<Edit>,
-    }
-
-    impl IsolationProvider for Runner {
-        type Guard = Mutex<()>;
-
-        fn restrict_writes_to(&self, _: &Path) -> Result<Self::Guard> {
-            Ok(Mutex::new(()))
-        }
-    }
-
-    impl BranchRunner for Runner {
-        type Input = Held;
-
-        fn open_input(&self, _: &Branch, _: &Workspace<Self::Guard>) -> Result<Held> {
-            self.inputs.opened.fetch_add(1, Ordering::SeqCst);
-            Ok(Held(self.inputs.clone()))
-        }
-
-        async fn run(
-            &self,
-            branch: &Branch,
-            workspace: &Workspace<Self::Guard>,
-            input: Option<Held>,
-        ) -> Result<Vec<u8>> {
-            let path = workspace.path().to_path_buf();
-            let before = fs::read_to_string(path.join("draft"))?;
-            fs::write(path.join("draft"), &branch.instruction)?;
-            let (finish, wait) = oneshot::channel();
-            self.started.send(Edit { branch: branch.clone(), path, before, live: input.is_some(), finish }).unwrap();
-            wait.await??;
-            Ok(branch.name.as_bytes().to_vec())
-        }
-    }
-
-    struct Fixture {
-        base: TempDir,
-        inputs: Arc<Inputs>,
-        edits: mpsc::UnboundedReceiver<Edit>,
-        runner: Runner,
-    }
-
-    impl Fixture {
-        fn new() -> Result<Self> {
-            let base = tempfile::tempdir()?;
-            fs::create_dir(base.path().join("source"))?;
-            fs::write(base.path().join("source/draft"), "original")?;
-            let storage = base.path().join("storage");
-            fs::create_dir(&storage)?;
-            fs::set_permissions(storage, Permissions::from_mode(0o700))?;
-            let (started, edits) = mpsc::unbounded_channel();
-            let inputs = Arc::new(Inputs::default());
-            Ok(Self { base, inputs: inputs.clone(), edits, runner: Runner { inputs, started } })
-        }
-
-        fn storage(&self) -> PathBuf {
-            self.base.path().join("storage")
-        }
-
-        fn session(&self, limit: usize, dry_run: bool) -> Result<Manager<Runner>> {
-            let checkpoint = Checkpoint::capture(&self.base.path().join("source"), &self.storage())?;
-            let runner = Runner { inputs: self.inputs.clone(), started: self.runner.started.clone() };
-            Manager::new(checkpoint, runner, limit, dry_run)
-        }
-
-        async fn edit(&mut self) -> Edit {
-            timeout(Duration::from_secs(5), self.edits.recv()).await.unwrap().unwrap()
-        }
-
-        fn clean(&self, opened: usize) -> Result<()> {
-            assert_eq!(self.inputs.opened.load(Ordering::SeqCst), opened);
-            assert_eq!(self.inputs.released.load(Ordering::SeqCst), opened);
-            assert_eq!(fs::read_dir(self.storage())?.count(), 0);
-            assert_eq!(fs::read_to_string(self.base.path().join("source/draft"))?, "original");
-            Ok(())
-        }
-    }
 
     fn completed(manager: &Manager<Runner>, id: Uuid) -> &Completed<Mutex<()>> {
         let row = manager.comparison().iter().find(|row| row.branch.id == id).unwrap();
