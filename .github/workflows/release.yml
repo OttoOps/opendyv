@@ -134,10 +134,6 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
       - run: cargo build --profile dist --locked --target "$TARGET" --bin opendyv
 
       - name: Locate the binary
