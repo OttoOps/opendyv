@@ -2,6 +2,7 @@
 mod fork;
 mod gui;
 mod mcp;
+mod preferences;
 pub mod procedure;
 mod runner;
 mod update;
@@ -22,11 +23,12 @@ use opendyv_auth::{
 };
 use opendyv_platform::{
     DesktopCommandExecutor, ExecutorConfig, GhostReadiness, LinuxCapabilities, OverlayState, PlatformDiagnostics,
-    ReadinessCheck, ReadinessStatus, collect_diagnostics, detect_display_server, detect_input_backend,
-    list_displays_detailed, primary_display, probe_ghost_readiness,
+    ReadinessCheck, ReadinessStatus, WindowTrackingCapability, collect_diagnostics, detect_display_server,
+    detect_input_backend, list_displays_detailed, primary_display, probe_ghost_readiness,
 };
 use opendyv_protocol::{ReasoningEffort, parse_dsl_line};
 
+use crate::preferences::{PreferencesStatus, PrivacyDiagnostics};
 use crate::runner::{GhostOptions, RunOptions, run_session};
 
 #[derive(Debug, Parser)]
@@ -517,16 +519,17 @@ struct DoctorReport {
     platform: PlatformDiagnostics,
     auth: DoctorAuthReport,
     readiness: DoctorReadiness,
+    privacy: PrivacyDiagnostics,
 }
 
 impl DoctorReport {
-    fn new(platform: PlatformDiagnostics, auth: DoctorAuthReport) -> Self {
+    fn new(platform: PlatformDiagnostics, auth: DoctorAuthReport, privacy: PrivacyDiagnostics) -> Self {
         let readiness = DoctorReadiness::from_parts(&platform, &auth);
         let mut ghost = probe_ghost_readiness();
         if ghost.check.status == ReadinessStatus::Ready {
             ghost.check.summary.push_str(". Compositor capabilities and versions are unverified");
         }
-        Self { platform, auth, readiness, ghost }
+        Self { platform, auth, readiness, ghost, privacy }
     }
 
     fn to_json(&self) -> serde_json::Value {
@@ -535,7 +538,14 @@ impl DoctorReport {
             "ghost": self.ghost,
             "auth": self.auth.to_json(),
             "readiness": self.readiness.to_json(),
+            "privacy": self.privacy.to_json(),
         })
+    }
+
+    fn to_mcp_json(&self) -> serde_json::Value {
+        let mut value = self.to_json();
+        value["privacy"] = self.privacy.summary_json();
+        value
     }
 }
 
@@ -957,6 +967,8 @@ fn format_doctor_report_human(report: &DoctorReport) -> String {
         }
     }
 
+    format_privacy_human(&mut out, &report.privacy);
+
     let ghost = &report.ghost;
     let _ = writeln!(
         out,
@@ -976,11 +988,39 @@ fn format_doctor_report_human(report: &DoctorReport) -> String {
     out
 }
 
+fn format_privacy_human(out: &mut String, privacy: &PrivacyDiagnostics) {
+    let path = privacy.path.as_ref().map(|path| sanitize_diagnostic_text(&path.display().to_string()));
+    let path = path.as_deref().unwrap_or("(unresolved)");
+    let preferences = match &privacy.status {
+        PreferencesStatus::Missing => format!("none saved, using defaults ({path})"),
+        PreferencesStatus::Loaded => format!("loaded ({path})"),
+        PreferencesStatus::Error(error) => format!("unusable: {}", sanitize_diagnostic_text(error)),
+    };
+    let _ = writeln!(out, "  Privacy        :");
+    let _ = writeln!(out, "    Preferences  : {preferences}");
+    if let Some(summary) = privacy.summary {
+        let presence = |present: bool| if present { "yes" } else { "no" };
+        let _ = writeln!(
+            out,
+            "    Profile      : {} (app rules: {}, regions: {})",
+            summary.active_profile,
+            presence(summary.has_app_rules),
+            presence(summary.has_regions)
+        );
+    }
+    let tracking = match &privacy.window_tracking {
+        WindowTrackingCapability::Full => "full".into(),
+        WindowTrackingCapability::IdentityOnly => "identity only".into(),
+        WindowTrackingCapability::Unavailable { reason } => format!("unavailable ({reason})"),
+    };
+    let _ = writeln!(out, "    Tracking     : {tracking}");
+}
+
 async fn cmd_doctor(as_json: bool) -> Result<()> {
     // Keep platform diagnostics on the OS main thread (macOS AppKit/NSScreen enumeration requires it).
     let diag = collect_diagnostics();
     let auth = inspect_doctor_auth(|_| {}).await;
-    let report = DoctorReport::new(diag, auth);
+    let report = DoctorReport::new(diag, auth, PrivacyDiagnostics::inspect());
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report.to_json())?);
@@ -1766,6 +1806,115 @@ mod tests {
         ]
     }
 
+    fn sample_privacy(status: PreferencesStatus) -> PrivacyDiagnostics {
+        let summary = (!matches!(status, PreferencesStatus::Error(_))).then_some(crate::preferences::PolicySummary {
+            active_profile: opendyv_platform::PrivacyProfile::Strict,
+            has_app_rules: true,
+            has_regions: false,
+        });
+        PrivacyDiagnostics {
+            path: Some(std::path::PathBuf::from("/synthetic-home/opendyv/preferences.json")),
+            status,
+            summary,
+            window_tracking: WindowTrackingCapability::Unavailable { reason: "not built".into() },
+        }
+    }
+
+    #[test]
+    fn doctor_json_keeps_its_fields_and_adds_privacy_without_degrading_readiness() {
+        let auth = || {
+            let creds = Credentials {
+                access_token: synthetic_jwt(r#"{"exp":2000003600}"#),
+                account_id: None,
+                source: AuthSource::EnvVar,
+            };
+            evaluate_doctor_auth(Ok(creds), true, false, Some(2_000_000_000), None, None)
+        };
+        let linux = LinuxCapabilities {
+            session: opendyv_platform::LinuxSessionProbe {
+                xdg_session_type: Some("x11".into()),
+                wayland_display_set: false,
+                wayland_socket_inherited: false,
+                wayland_named_socket_present: false,
+                x11_display_set: true,
+            },
+            portal: opendyv_platform::LinuxPortalProbe::default(),
+            pipewire: opendyv_platform::LinuxPipeWireProbe::default(),
+            x11: opendyv_platform::LinuxX11Probe {
+                display_set: true,
+                server_reachable: true,
+                xtest_available: true,
+                mit_shm_available: true,
+            },
+            ydotool: opendyv_platform::LinuxYdotoolProbe::default(),
+            perfuncted: opendyv_platform::LinuxPerfunctedProbe::default(),
+            audio: opendyv_platform::LinuxAudioProbe { accessible_input_nodes: 1, accessible_output_nodes: 1 },
+        };
+        let error = "cannot parse privacy preferences /synthetic-home/opendyv/preferences.json: unknown field `bank`";
+        for status in [PreferencesStatus::Missing, PreferencesStatus::Loaded, PreferencesStatus::Error(error.into())] {
+            let diag = simulated_platform_diag(
+                opendyv_platform::DisplayServer::X11,
+                opendyv_platform::InputBackendKind::Enigo,
+                vec![sample_display()],
+                sample_audio(),
+                linux.clone(),
+            );
+            let report = DoctorReport::new(diag, auth(), sample_privacy(status.clone()));
+            let json = report.to_json();
+            let keys: Vec<_> = json.as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(keys, ["auth", "ghost", "platform", "privacy", "readiness"]);
+            let readiness: Vec<_> = json["readiness"].as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(readiness, ["audio", "auth", "capture", "input", "overall"]);
+            assert_eq!(json["readiness"]["overall"], "ready", "{status:?}");
+
+            let privacy = &json["privacy"];
+            assert_eq!(privacy["preferences"]["path"], "/synthetic-home/opendyv/preferences.json");
+            assert_eq!(
+                privacy["window_tracking"],
+                serde_json::json!({"capability": "unavailable", "reason": "not built"})
+            );
+            let human = format_doctor_report_human(&report);
+            assert!(human.contains("Tracking     : unavailable (not built)"), "{human}");
+            match &status {
+                PreferencesStatus::Error(error) => {
+                    assert_eq!(privacy["preferences"]["status"], "error");
+                    assert_eq!(privacy["preferences"]["error"], error.as_str());
+                    assert_eq!(privacy["active_profile"], serde_json::Value::Null);
+                    assert_eq!(privacy["has_app_rules"], serde_json::Value::Null);
+                    assert!(human.contains("Preferences  : unusable: cannot parse"), "{human}");
+                    assert!(!human.contains("Profile      :"), "{human}");
+                }
+                _ => {
+                    assert_eq!(privacy["preferences"]["status"], status_label(&status));
+                    assert_eq!(privacy["preferences"]["error"], serde_json::Value::Null);
+                    assert_eq!(privacy["active_profile"], "Strict");
+                    assert_eq!(
+                        (&privacy["has_app_rules"], &privacy["has_regions"]),
+                        (&serde_json::json!(true), &serde_json::json!(false))
+                    );
+                    assert!(human.contains("Profile      : Strict (app rules: yes, regions: no)"), "{human}");
+                }
+            }
+
+            let mcp = report.to_mcp_json();
+            for key in ["platform", "ghost", "auth", "readiness"] {
+                assert_eq!(mcp[key], json[key]);
+            }
+            assert!(mcp["privacy"].get("preferences").is_none() && mcp["privacy"].get("active_profile").is_none());
+            assert_eq!(mcp["privacy"]["has_app_rules"], privacy["has_app_rules"]);
+            let rendered = mcp.to_string();
+            assert!(!rendered.contains("synthetic-home") && !rendered.contains("bank"), "{rendered}");
+        }
+    }
+
+    fn status_label(status: &PreferencesStatus) -> &'static str {
+        match status {
+            PreferencesStatus::Missing => "missing",
+            PreferencesStatus::Loaded => "loaded",
+            PreferencesStatus::Error(_) => "error",
+        }
+    }
+
     #[test]
     fn doctor_report_wayland_ready_never_exposes_tokens_account_id_claims_or_paths() {
         let jwt = synthetic_jwt(r#"{"exp":2000003600,"secret":"synthetic-claim-secret"}"#);
@@ -1815,7 +1964,7 @@ mod tests {
             linux,
         );
 
-        let mut report = DoctorReport::new(diag, auth);
+        let mut report = DoctorReport::new(diag, auth, sample_privacy(PreferencesStatus::Missing));
         report.ghost = GhostReadiness {
             check: ReadinessCheck {
                 status: ReadinessStatus::Unavailable,
@@ -1960,7 +2109,7 @@ mod tests {
             sample_audio(),
             x11_linux,
         );
-        let x11_report = DoctorReport::new(x11_diag, valid_auth);
+        let x11_report = DoctorReport::new(x11_diag, valid_auth, sample_privacy(PreferencesStatus::Missing));
         assert_eq!(x11_report.readiness.overall, ReadinessStatus::Unavailable);
         let x11_human = format_doctor_report_human(&x11_report);
         assert!(x11_human.contains("XTEST=no, MIT-SHM=yes"), "{x11_human}");
@@ -1981,7 +2130,8 @@ mod tests {
             Vec::new(),
             LinuxCapabilities::default(),
         );
-        let headless_report = DoctorReport::new(headless_diag, headless_auth);
+        let headless_report =
+            DoctorReport::new(headless_diag, headless_auth, sample_privacy(PreferencesStatus::Missing));
         let headless_human = format_doctor_report_human(&headless_report);
         assert!(headless_human.contains("Overall      : UNAVAILABLE"), "{headless_human}");
         assert!(headless_human.contains("opendyv run --no-video --dry-run"), "{headless_human}");
