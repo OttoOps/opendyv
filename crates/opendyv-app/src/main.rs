@@ -217,7 +217,7 @@ async fn main() -> Result<ExitCode> {
 
     match command {
         Commands::Update(_) if packaged => {
-            println!("Use Microsoft Store > Library to check for and install updates to opendyv.");
+            anyhow::bail!("Use Microsoft Store > Library to check for and install updates to opendyv.");
         }
         Commands::Update(args) => return update::run(args).await,
         Commands::Doctor { json } => cmd_doctor(json).await?,
