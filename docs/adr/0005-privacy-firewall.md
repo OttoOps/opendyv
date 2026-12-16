@@ -193,7 +193,8 @@ convolution resizes widen the kernel when downscaling. A source rectangle
 2, and painting that range overwrites every encoded pixel a protected
 source pixel touched. The extra pixel on each side absorbs floating-point
 rounding in the resampler. At the same size or when downscaling, the
-range stays inside `[floor(x0 / k) - 3, ceil(x1 / k) + 2)`. When
+range of step 2 stays inside `[floor(x0 / k) - 3, ceil(x1 / k) + 2)`,
+and the even snap of step 3 adds at most one pixel on each side. When
 upscaling, as for a lens crop smaller than the 16-pixel minimum, one
 source pixel spreads over about `1 / k` encoded pixels, and the margin
 grows with it.
@@ -221,12 +222,16 @@ spotlight rectangle maps inward instead. To source pixels, ceil the start
 and floor the end. To encoded pixels, keep only the pixels whose whole
 source window lies inside it,
 `[ceil((x0 + r) / k - 0.5) + 1, floor((x1 - r) / k - 0.5))`, then snap
-inward to even. The visible box never shows a pixel that read from
-outside it. The curtain paints the whole frame.
+inward to even. An edge that lies on the captured area's edge stays on
+the frame's edge, since the resampler clamps its windows to the frame.
+The visible box never shows a pixel that read from outside it. The
+curtain paints the whole frame.
 
 Mask styles are `SolidBlack` and `OpaqueLabeled`. A label is ASCII,
 drawn with a built-in bitmap font, sanitized and clipped inside its
-rectangle, and left out when it does not fit.
+rectangle. A label too long for its rectangle is shortened with an
+ellipsis, then replaced by a bare `[REDACTED]`, and left out when even
+that does not fit.
 
 #### IDR rule
 
