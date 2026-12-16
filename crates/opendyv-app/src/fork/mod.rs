@@ -1,8 +1,11 @@
-#![cfg_attr(not(test), allow(dead_code, reason = "the fork session manager lands separately"))]
+#![cfg_attr(not(test), allow(dead_code, reason = "the ghost runner and UI land separately"))]
 
 pub(crate) mod checkpoint;
 pub(crate) mod diff;
 pub(crate) mod export;
+pub(crate) mod manager;
+mod recovery;
+pub(crate) mod state;
 pub(crate) mod workspace;
 
 use std::ffi::CString;
@@ -42,6 +45,7 @@ fn pin(parent: Option<&File>, path: &Path) -> Result<File> {
 }
 
 struct Root {
+    lease: Option<recovery::Lease>,
     handle: File,
     path: PathBuf,
 }
@@ -50,7 +54,7 @@ impl Root {
     fn open(path: &Path) -> Result<Self> {
         let handle = pin(None, path)?;
         let path = fs::read_link(fd_path(&handle))?;
-        Ok(Self { handle, path })
+        Ok(Self { handle, path, lease: None })
     }
 
     fn check_path(&self) -> Result<()> {
@@ -72,6 +76,9 @@ impl Root {
 
     fn private_dir(&self) -> Result<TempDir> {
         self.check_path()?;
+        if let Some(lease) = &self.lease {
+            return lease.workspace();
+        }
         Ok(tempfile::Builder::new()
             .prefix(".opendyv-fork-")
             .permissions(Permissions::from_mode(0o700))
@@ -399,5 +406,332 @@ mod tests {
         assert!(branch.export(&preview, &export).is_err());
         assert!(!export.exists());
         fixture.assert_unchanged(&checkpoint)
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::timeout;
+    use uuid::Uuid;
+
+    use super::checkpoint::{Checkpoint, Manifest};
+    use super::manager::{BranchRunner, Manager};
+    use super::state::{Branch, Completed, Status};
+    use super::workspace::{IsolationProvider, Workspace};
+    use super::*;
+
+    struct Edit {
+        branch: Branch,
+        path: PathBuf,
+        before: String,
+        live: bool,
+        finish: oneshot::Sender<Result<()>>,
+    }
+
+    impl Edit {
+        fn finish(self) {
+            self.finish.send(Ok(())).unwrap();
+        }
+    }
+
+    #[derive(Default)]
+    struct Inputs {
+        opened: AtomicUsize,
+        released: AtomicUsize,
+    }
+
+    struct Held(Arc<Inputs>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.released.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct Runner {
+        inputs: Arc<Inputs>,
+        started: mpsc::UnboundedSender<Edit>,
+    }
+
+    impl IsolationProvider for Runner {
+        type Guard = Mutex<()>;
+
+        fn restrict_writes_to(&self, _: &Path) -> Result<Self::Guard> {
+            Ok(Mutex::new(()))
+        }
+    }
+
+    impl BranchRunner for Runner {
+        type Input = Held;
+
+        fn open_input(&self, _: &Branch, _: &Workspace<Self::Guard>) -> Result<Held> {
+            self.inputs.opened.fetch_add(1, Ordering::SeqCst);
+            Ok(Held(self.inputs.clone()))
+        }
+
+        async fn run(
+            &self,
+            branch: &Branch,
+            workspace: &Workspace<Self::Guard>,
+            input: Option<Held>,
+        ) -> Result<Vec<u8>> {
+            let path = workspace.path().to_path_buf();
+            let before = fs::read_to_string(path.join("draft"))?;
+            fs::write(path.join("draft"), &branch.instruction)?;
+            let (finish, wait) = oneshot::channel();
+            self.started.send(Edit { branch: branch.clone(), path, before, live: input.is_some(), finish }).unwrap();
+            wait.await??;
+            Ok(branch.name.as_bytes().to_vec())
+        }
+    }
+
+    struct Fixture {
+        base: TempDir,
+        inputs: Arc<Inputs>,
+        edits: mpsc::UnboundedReceiver<Edit>,
+        runner: Runner,
+    }
+
+    impl Fixture {
+        fn new() -> Result<Self> {
+            let base = tempfile::tempdir()?;
+            fs::create_dir(base.path().join("source"))?;
+            fs::write(base.path().join("source/draft"), "original")?;
+            let storage = base.path().join("storage");
+            fs::create_dir(&storage)?;
+            fs::set_permissions(storage, Permissions::from_mode(0o700))?;
+            let (started, edits) = mpsc::unbounded_channel();
+            let inputs = Arc::new(Inputs::default());
+            Ok(Self { base, inputs: inputs.clone(), edits, runner: Runner { inputs, started } })
+        }
+
+        fn storage(&self) -> PathBuf {
+            self.base.path().join("storage")
+        }
+
+        fn session(&self, limit: usize, dry_run: bool) -> Result<Manager<Runner>> {
+            let checkpoint = Checkpoint::capture(&self.base.path().join("source"), &self.storage())?;
+            let runner = Runner { inputs: self.inputs.clone(), started: self.runner.started.clone() };
+            Manager::new(checkpoint, runner, limit, dry_run)
+        }
+
+        async fn edit(&mut self) -> Edit {
+            timeout(Duration::from_secs(5), self.edits.recv()).await.unwrap().unwrap()
+        }
+
+        fn clean(&self, opened: usize) -> Result<()> {
+            assert_eq!(self.inputs.opened.load(Ordering::SeqCst), opened);
+            assert_eq!(self.inputs.released.load(Ordering::SeqCst), opened);
+            assert_eq!(fs::read_dir(self.storage())?.count(), 0);
+            assert_eq!(fs::read_to_string(self.base.path().join("source/draft"))?, "original");
+            Ok(())
+        }
+    }
+
+    fn completed(manager: &Manager<Runner>, id: Uuid) -> &Completed<Mutex<()>> {
+        let row = manager.comparison().iter().find(|row| row.branch.id == id).unwrap();
+        let Status::Completed(result) = &row.status else { panic!("expected a completed branch") };
+        result
+    }
+
+    async fn next(manager: &mut Manager<Runner>) -> Uuid {
+        timeout(Duration::from_secs(5), manager.next()).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn reverse_completion_and_mid_edit_cancel_keep_only_the_selected_review() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let mut session = fixture.session(3, false)?;
+        let a = session.submit("compact".into(), "short".into())?;
+        let b = session.submit("columns".into(), "two".into())?;
+        let c = session.submit("large".into(), "tall".into())?;
+        let mut edits = std::collections::HashMap::new();
+        for _ in 0..3 {
+            let edit = fixture.edit().await;
+            assert_eq!(edit.before, "original");
+            assert!(edit.live);
+            edits.insert(edit.branch.id, edit);
+        }
+        edits.remove(&c).unwrap().finish();
+        assert_eq!(next(&mut session).await, c);
+        let winner = completed(&session, c);
+        assert_eq!(winner.artifact, b"large");
+        assert!(winner.preview.changes()[0].text.as_ref().unwrap().contains("+tall"));
+        let digest = winner.preview.digest();
+        let review = winner.review;
+        session.approve(c, review)?;
+        session.cancel(b)?;
+        assert_eq!(next(&mut session).await, b);
+        assert!(!edits[&b].path.exists());
+        assert!(edits[&b].finish.is_closed());
+        assert!(matches!(session.comparison()[1].status, Status::Cancelled));
+        edits.remove(&a).unwrap().finish();
+        assert_eq!(next(&mut session).await, a);
+        assert!(session.next().await.is_none());
+        let other = completed(&session, a);
+        assert_eq!(other.artifact, b"compact");
+        assert!(!other.approved);
+        assert!(other.preview.changes()[0].text.as_ref().unwrap().contains("+short"));
+        let unapproved = other.review;
+        let export = fixture.base.path().join("winner");
+        assert!(session.approve(a, review).is_err());
+        assert!(session.keep(a, unapproved, &export).await.is_err());
+        assert!(session.keep(a, review, &export).await.is_err());
+        assert!(!export.exists());
+        session.keep(c, review, &export).await?;
+        assert_eq!(Manifest::read(&File::open(export)?)?.digest(), digest);
+        fixture.clean(3)
+    }
+
+    #[tokio::test]
+    async fn fifo_refills_after_failure_and_cancellation_without_starting_cancelled_queue_entries() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        assert!(fixture.session(0, false).is_err());
+        let mut session = fixture.session(2, false)?;
+        let a = session.submit("a".into(), "1".into())?;
+        let b = session.submit("b".into(), "2".into())?;
+        let c = session.submit("c".into(), "3".into())?;
+        let d = session.submit("d".into(), "4".into())?;
+        let e = session.submit("e".into(), "5".into())?;
+        let first = fixture.edit().await;
+        let second = fixture.edit().await;
+        assert!([a, b].contains(&first.branch.id) && [a, b].contains(&second.branch.id));
+        assert!(matches!(session.comparison()[2].status, Status::Queued));
+        session.cancel(d)?;
+        first.finish.send(Err(anyhow::anyhow!("edit failed"))).unwrap();
+        assert_eq!(next(&mut session).await, first.branch.id);
+        let row = session.comparison().iter().find(|r| r.branch.id == first.branch.id).unwrap();
+        assert!(matches!(&row.status, Status::Failed(error) if error.to_string() == "edit failed"));
+        let third = fixture.edit().await;
+        assert_eq!(third.branch.id, c);
+        session.cancel(second.branch.id)?;
+        assert_eq!(next(&mut session).await, second.branch.id);
+        let last = fixture.edit().await;
+        assert_eq!(last.branch.id, e);
+        third.finish();
+        last.finish();
+        while session.next().await.is_some() {}
+        assert_eq!(completed(&session, c).artifact, b"c");
+        assert_eq!(completed(&session, e).artifact, b"e");
+        session.discard_all().await?;
+        assert_eq!(fs::read_dir(fixture.base.path())?.count(), 2);
+        fixture.clean(4)
+    }
+
+    #[tokio::test]
+    async fn continuation_invalidates_even_an_identical_preview_and_dry_run_never_opens_input() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let mut session = fixture.session(1, true)?;
+        let id = session.submit("draft".into(), "same".into())?;
+        let first = fixture.edit().await;
+        assert!(!first.live);
+        let path = first.path.clone();
+        first.finish();
+        assert_eq!(next(&mut session).await, id);
+        let old = completed(&session, id);
+        let digest = old.preview.digest();
+        let review = old.review;
+        session.approve(id, review)?;
+        session.continue_branch(id, "same".into())?;
+        assert!(session.approve(id, review).is_err());
+        let second = fixture.edit().await;
+        assert_eq!(second.path, path);
+        assert_eq!(second.before, "same");
+        assert!(!second.live);
+        second.finish();
+        assert_eq!(next(&mut session).await, id);
+        let fresh = completed(&session, id);
+        assert_eq!(fresh.preview.digest(), digest);
+        assert!(!fresh.approved);
+        let current = fresh.review;
+        let destination = fixture.base.path().join("kept");
+        assert!(session.approve(id, review).is_err());
+        assert!(session.keep(id, current, &destination).await.is_err());
+        session.approve(id, current)?;
+        assert!(session.keep(id, review, &destination).await.is_err());
+        fs::write(path.join("draft"), "changed")?;
+        assert!(session.keep(id, current, &destination).await.is_err());
+        assert!(!destination.exists());
+        session.discard_all().await?;
+        fixture.clean(0)
+    }
+
+    #[tokio::test]
+    async fn stop_all_releases_inputs_and_drops_queued_continuations_without_launching_them() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let mut session = fixture.session(1, false)?;
+        let id = session.submit("first".into(), "one".into())?;
+        fixture.edit().await.finish();
+        assert_eq!(next(&mut session).await, id);
+        session.submit("running".into(), "two".into())?;
+        let running = fixture.edit().await;
+        session.continue_branch(id, "again".into())?;
+        session.submit("queued".into(), "three".into())?;
+        assert!(matches!(session.comparison()[0].status, Status::Queued));
+        session.stop_all().await?;
+        assert!(running.finish.is_closed());
+        assert!(session.comparison().is_empty());
+        assert!(session.submit("late".into(), "later".into()).is_err());
+        session.stop_all().await?;
+        fixture.clean(2)
+    }
+
+    #[tokio::test]
+    async fn restart_reaps_only_the_dead_sessions_workspaces() -> Result<()> {
+        const CHILD: &str = "OPENDYV_TEST_FORK_CRASH";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let base = PathBuf::from(path);
+            let checkpoint = Checkpoint::capture(&base.join("source"), &base.join("storage"))?;
+            let (started, mut edits) = mpsc::unbounded_channel();
+            let runner = Runner { started, inputs: Arc::default() };
+            let mut manager = Manager::new(checkpoint, runner, 2, true)?;
+            manager.submit("first".into(), "one".into())?;
+            manager.submit("second".into(), "two".into())?;
+            let edit = edits.recv().await.unwrap();
+            let other = edits.recv().await.unwrap();
+            symlink(base.join("source"), edit.path.join("link"))?;
+            fs::set_permissions(other.path, Permissions::from_mode(0o000))?;
+            std::process::exit(0);
+        }
+
+        let fixture = Fixture::new()?;
+        let storage = fixture.storage();
+        let unrelated = storage.join(".opendyv-fork-unrelated");
+        fs::create_dir(&unrelated)?;
+        fs::write(unrelated.join("draft"), "unrelated")?;
+        let alias = storage.join(format!(".opendyv-lease-v1-{}", Uuid::new_v4()));
+        symlink(fixture.base.path().join("source/draft"), &alias)?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "fork::session_tests::restart_reaps_only_the_dead_sessions_workspaces"])
+            .env(CHILD, fixture.base.path())
+            .status()?;
+        assert!(status.success());
+        assert_eq!(fs::read_dir(&storage)?.count(), 5);
+        let session = fixture.session(1, true)?;
+        assert_eq!(fs::read_dir(&storage)?.count(), 3);
+        session.discard_all().await?;
+        assert_eq!(fs::read_dir(&storage)?.count(), 2);
+        assert_eq!(fs::read_to_string(unrelated.join("draft"))?, "unrelated");
+        assert_eq!(fs::read_to_string(alias)?, "original");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_lease_prevents_a_second_manager_from_sweeping_running_work() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let mut session = fixture.session(1, false)?;
+        session.submit("active".into(), "editing".into())?;
+        let edit = fixture.edit().await;
+        assert!(fixture.session(1, true).is_err());
+        assert_eq!(fs::read_to_string(edit.path.join("draft"))?, "editing");
+        session.discard_all().await?;
+        fixture.session(1, true)?.discard_all().await?;
+        fixture.clean(1)
     }
 }
