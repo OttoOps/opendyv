@@ -360,8 +360,13 @@ fn open_log(path: Option<&Path>) -> Result<Box<dyn Write>> {
         .open(path)
         .with_context(|| format!("cannot create log file {} (it must not exist yet)", path.display()))?;
     #[cfg(unix)]
-    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
-        .with_context(|| format!("cannot set mode 0600 on log file {}", path.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("cannot set mode 0600 on log file {}", path.display()))?;
+        }
+    }
     Ok(Box::new(BufWriter::new(file)))
 }
 
