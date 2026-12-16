@@ -8,8 +8,11 @@ use openh264::encoder::{
 };
 use openh264::formats::{RgbaSliceU8, YUVBuffer};
 
+use std::sync::Arc;
+
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo};
+use crate::overlay::{Annotations, OverlayState};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod screencopy;
@@ -169,6 +172,7 @@ pub struct H264ScreenCapturer {
     last_source_frames_received: Option<u64>,
     teardown_verified: Option<bool>,
     pipewire_identity: Option<PipeWireStreamIdentity>,
+    annotations: Option<Annotations>,
 }
 
 impl H264ScreenCapturer {
@@ -255,7 +259,13 @@ impl H264ScreenCapturer {
             last_source_frames_received: None,
             teardown_verified: None,
             pipewire_identity,
+            annotations: None,
         })
+    }
+
+    /// Draws the drawings in `overlay` into every frame this capturer encodes from now on.
+    pub fn set_annotations(&mut self, overlay: Arc<OverlayState>) {
+        self.annotations = Some(Annotations::new(overlay));
     }
 
     /// Returns the name of the active capture backend (e.g. `"wayland-pipewire"`, `"x11-shm"`,
@@ -345,7 +355,7 @@ impl H264ScreenCapturer {
         cancel: Option<&AtomicBool>,
     ) -> Result<EncodedVideoFrame, PlatformError> {
         let captured_at = Instant::now();
-        let frame = {
+        let mut frame = {
             let backend = self
                 .backend
                 .as_mut()
@@ -386,6 +396,10 @@ impl H264ScreenCapturer {
             self.frames_since_reinit = 0;
         } else if self.encoded_generation.is_some_and(|previous| previous != frame.generation) {
             self.request_keyframe();
+        }
+
+        if let Some(annotations) = &mut self.annotations {
+            annotations.paint(&mut frame.rgba, frame.width, frame.height, &self.display);
         }
 
         let scaled;
@@ -2692,6 +2706,105 @@ mod tests {
         assert!(capturer.capture_and_encode().unwrap().is_keyframe);
         assert!(!capturer.capture_and_encode().unwrap().is_keyframe);
         assert_independent_idr_and_cadence(&mut capturer);
+    }
+
+    #[test]
+    fn annotations_reach_the_decoded_stream_until_cleared() {
+        use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, InkCommand, InkGesture, InkTool};
+
+        let ink = |tool, points: &[(f64, f64)], text: Option<&str>, color: Option<&str>| {
+            let mut cmd = CommandBody::empty(CommandKind::Ink);
+            cmd.ink = Some(InkCommand {
+                tool,
+                gesture: InkGesture::Stroke,
+                color: color.map(Into::into),
+                size: None,
+                speed: None,
+                points: points.iter().map(|&(x, y)| CommandPoint { x, y }).collect(),
+                text: text.map(Into::into),
+            });
+            cmd
+        };
+        let pixel = |rgb: &[u8], x: usize, y: usize| {
+            let i = (y * 1280 + x) * 3;
+            [rgb[i], rgb[i + 1], rgb[i + 2]]
+        };
+        let background = |[r, g, b]: [u8; 3]| [r, g, b].iter().all(|c| c.abs_diff(40) <= 20);
+        for (width, height) in [(1280, 720), (2560, 1440)] {
+            let frames = (0..2)
+                .map(|_| {
+                    Ok(CapturedFrame {
+                        width,
+                        height,
+                        rgba: make_solid_rgba(width, height, 40, 40, 40),
+                        updated_display: None,
+                        generation: 0,
+                    })
+                })
+                .collect();
+            let display = DisplayInfo {
+                id: 1,
+                name: "Test-1".into(),
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                scale_factor: width as f32 / 1280.0,
+                is_primary: true,
+            };
+            let mut capturer = H264ScreenCapturer::from_opened(
+                OpenedBackend {
+                    backend: Box::new(MockBackend::new(frames, Arc::new(AtomicBool::new(false)))),
+                    display,
+                    coordinate_space: DisplayCoordinateSpace::Logical,
+                    initial_source_size: (width as u32, height as u32),
+                },
+                1280,
+                4,
+            )
+            .unwrap();
+            let overlay = Arc::new(OverlayState::new());
+            capturer.set_annotations(Arc::clone(&overlay));
+            overlay.apply_command(&ink(InkTool::Text1, &[(850.0, 660.0)], Some("Click here"), None));
+            overlay.apply_command(&ink(InkTool::Pen, &[(850.0, 700.0), (920.0, 700.0)], None, Some("#0000ff")));
+
+            let mut decoder = Decoder::new().unwrap();
+            let mut decode = |capturer: &mut H264ScreenCapturer| {
+                let frame = capturer.capture_and_encode().unwrap();
+                assert_eq!((frame.width, frame.height), (1280, 720));
+                let yuv = decoder.decode(&frame.annex_b).unwrap().expect("decodable frame");
+                let mut rgb = vec![0; 1280 * 720 * 3];
+                yuv.write_rgb8(&mut rgb);
+                rgb
+            };
+
+            let drawn = decode(&mut capturer);
+            for x in (856..=914).step_by(6) {
+                let [r, g, b] = pixel(&drawn, x, 700);
+                assert!(
+                    b > 180 && r < 90 && g < 90,
+                    "{width}x{height}: stroke at ({x}, 700) decoded as ({r}, {g}, {b})"
+                );
+                assert!(background(pixel(&drawn, x, 690)), "{width}x{height}: ({x}, 690) changed");
+            }
+            let callout = (660..684)
+                .flat_map(|y| (850..940).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let [r, _, b] = pixel(&drawn, x, y);
+                    b > 120 && b > r.saturating_add(50)
+                })
+                .count();
+            assert!(callout > 60, "{width}x{height}: {callout} callout pixels decoded");
+            for (x, y) in [(845, 655), (840, 670), (800, 700), (885, 640)] {
+                assert!(background(pixel(&drawn, x, y)), "{width}x{height}: ({x}, {y}) changed");
+            }
+
+            overlay.apply_command(&CommandBody::empty(CommandKind::ClearAnnotations));
+            let cleared = decode(&mut capturer);
+            for (x, y) in [(856, 700), (885, 700), (914, 700), (860, 670), (880, 672)] {
+                assert!(background(pixel(&cleared, x, y)), "{width}x{height}: ({x}, {y}) kept an annotation");
+            }
+        }
     }
 
     fn assert_independent_idr_and_cadence(capturer: &mut H264ScreenCapturer) {

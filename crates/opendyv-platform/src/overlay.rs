@@ -3,6 +3,10 @@ use std::sync::Mutex;
 
 use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle, InkGesture, InkTool};
 
+mod raster;
+
+pub(crate) use raster::Annotations;
+
 const DEFAULT_COLOR: &str = "#38BDF8";
 const MAX_DRAWINGS: usize = 256;
 

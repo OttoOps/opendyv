@@ -233,9 +233,10 @@ to `run` and `mcp` so WebRTC uses only host candidates.
 3. **`opendyv run --dry-run --no-audio`** discovers the signaling URL,
    connects over WebRTC and receives scripted input, drawing and clear
    commands. The peer checks `computer.command.results` for exactly one
-   `succeeded` result per command ID and decodes two successive samples of
-   the H.264 screen track. Each sample must match all 160 color cells in
-   the fullscreen `opendyv-lab` grid within the codec tolerance. After
+   `succeeded` result per command ID and waits twice for a newer decoded
+   sample of the H.264 screen track that matches all 160 color cells in
+   the fullscreen `opendyv-lab` grid within the codec tolerance. Frames
+   encoded before the clear can still arrive with the drawings in them. After
    `stop`, the runner asks the target to write a marker to its JSONL log.
    No input events may precede that marker during the dry run.
    On Wayland the runner also checks for zero new EIS connections,
@@ -244,9 +245,17 @@ to `run` and `mcp` so WebRTC uses only host candidates.
    live input. The runner compares `move`, `click`, `drag`, `scroll`, `text`,
    `press`, `hold`, `hotkey` and `release` against the ordered pointer,
    button, wheel and key events in the JSONL log. It checks the results
-   for eight drawing commands, waits for a newer matching frame and checks
-   for stray input before sending `annotations.clear` separately. The CLI
-   keeps annotations in memory. The GUI check below verifies visible pixels.
+   for eight drawing commands and waits for a decoded frame whose 24 cells
+   under the `fill` are magenta. It checks for stray input, sends
+   `annotations.clear` separately and waits for the full grid. Then it
+   sends a `text1` callout at (850, 660) and a blue pen stroke from
+   (850, 700) to (920, 700), as in
+   [#216](https://github.com/OttoOps/opendyv/issues/216), and waits for a
+   frame with every pixel of row 700 from x 856 to 914 blue, the grid
+   unchanged 8 rows above and below the stroke, callout-colored pixels
+   between (850, 660) and (960, 684) and none to their left or above,
+   and every cell outside that corner of the grid matching. A second
+   `annotations.clear` must bring back the full grid.
 5. **Shutdown** starts a fresh live session for each of `stop`, `hangup`,
    `session.closed` and `SIGINT`. The target must see the left mouse button,
    Shift and Control go down before the trigger and come up on exit.

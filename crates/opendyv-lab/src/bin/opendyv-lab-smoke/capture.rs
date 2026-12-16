@@ -96,10 +96,48 @@ impl fmt::Display for CellComparison {
     }
 }
 
+/// Returns the mean color of a cell's interior, inset by 1/6 of its extent to avoid chroma-subsampling
+/// and deblocking transitions along cell borders.
+pub fn cell_mean(frame: &Frame, pattern: &Pattern, cell: Cell) -> Rgb {
+    let bounds = pattern.cell_bounds(cell).expect("cell lies within COLUMNS x ROWS");
+    let cell_w = bounds.right - bounds.left;
+    let cell_h = bounds.bottom - bounds.top;
+    let inset_x = if cell_w >= 4 { (cell_w / 6).max(1) } else { 0 };
+    let inset_y = if cell_h >= 4 { (cell_h / 6).max(1) } else { 0 };
+    let x0 = bounds.left + inset_x;
+    let x1 = bounds.right.saturating_sub(inset_x).max(x0 + 1);
+    let y0 = bounds.top + inset_y;
+    let y1 = bounds.bottom.saturating_sub(inset_y).max(y0 + 1);
+
+    let (mut r_sum, mut g_sum, mut b_sum, mut count) = (0u64, 0u64, 0u64, 0u64);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let px = frame.pixel(x, y);
+            r_sum += u64::from(px.r);
+            g_sum += u64::from(px.g);
+            b_sum += u64::from(px.b);
+            count += 1;
+        }
+    }
+    Rgb::new(
+        ((r_sum + count / 2) / count) as u8,
+        ((g_sum + count / 2) / count) as u8,
+        ((b_sum + count / 2) / count) as u8,
+    )
+}
+
+pub fn color_delta(a: Rgb, b: Rgb) -> u8 {
+    a.r.abs_diff(b.r).max(a.g.abs_diff(b.g)).max(a.b.abs_diff(b.b))
+}
+
 /// Compares the interior mean color of every cell in a lossy (e.g. H.264 YUV420) frame against the
-/// fiducial pattern. Insets each cell by 1/6 of its extent to avoid chroma-subsampling and
-/// deblocking transitions along cell borders.
-pub fn compare_cells_tolerant(frame: &Frame, pattern: &Pattern, max_channel_delta: u8) -> Result<CellComparison> {
+/// fiducial pattern, skipping the cells `skip` accepts.
+pub fn compare_cells_except(
+    frame: &Frame,
+    pattern: &Pattern,
+    max_channel_delta: u8,
+    skip: impl Fn(Cell) -> bool,
+) -> Result<CellComparison> {
     ensure!(
         (frame.width, frame.height) == (pattern.width(), pattern.height()),
         "capture is {}x{}, the fiducial is {}x{}",
@@ -112,34 +150,12 @@ pub fn compare_cells_tolerant(frame: &Frame, pattern: &Pattern, max_channel_delt
     for row in 0..ROWS {
         for column in 0..COLUMNS {
             let cell = Cell { column, row };
-            let bounds = pattern.cell_bounds(cell).expect("cell lies within COLUMNS x ROWS");
-            let expected = pattern.cell_color(cell);
-            let cell_w = bounds.right - bounds.left;
-            let cell_h = bounds.bottom - bounds.top;
-            let inset_x = if cell_w >= 4 { (cell_w / 6).max(1) } else { 0 };
-            let inset_y = if cell_h >= 4 { (cell_h / 6).max(1) } else { 0 };
-            let x0 = bounds.left + inset_x;
-            let x1 = bounds.right.saturating_sub(inset_x).max(x0 + 1);
-            let y0 = bounds.top + inset_y;
-            let y1 = bounds.bottom.saturating_sub(inset_y).max(y0 + 1);
-
-            let (mut r_sum, mut g_sum, mut b_sum, mut count) = (0u64, 0u64, 0u64, 0u64);
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let px = frame.pixel(x, y);
-                    r_sum += u64::from(px.r);
-                    g_sum += u64::from(px.g);
-                    b_sum += u64::from(px.b);
-                    count += 1;
-                }
+            if skip(cell) {
+                continue;
             }
-            let found = Rgb::new(
-                ((r_sum + count / 2) / count) as u8,
-                ((g_sum + count / 2) / count) as u8,
-                ((b_sum + count / 2) / count) as u8,
-            );
-            let delta =
-                found.r.abs_diff(expected.r).max(found.g.abs_diff(expected.g)).max(found.b.abs_diff(expected.b));
+            let expected = pattern.cell_color(cell);
+            let found = cell_mean(frame, pattern, cell);
+            let delta = color_delta(found, expected);
             comparison.checked += 1;
             comparison.max_delta = comparison.max_delta.max(delta);
             if delta > max_channel_delta {
@@ -151,6 +167,12 @@ pub fn compare_cells_tolerant(frame: &Frame, pattern: &Pattern, max_channel_delt
         }
     }
     Ok(comparison)
+}
+
+/// Compares the interior mean color of every cell in a lossy (e.g. H.264 YUV420) frame against the
+/// fiducial pattern.
+pub fn compare_cells_tolerant(frame: &Frame, pattern: &Pattern, max_channel_delta: u8) -> Result<CellComparison> {
+    compare_cells_except(frame, pattern, max_channel_delta, |_| false)
 }
 
 pub fn parse_ppm(bytes: &[u8]) -> Result<Frame> {

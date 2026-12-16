@@ -223,7 +223,8 @@ cancel that prompt, `opendyv` does not fall back to `ydotool`. A direct
 
 Passing `--dry-run` to `opendyv run`, `gui`, `mcp` or `exec` processes commands
 without initializing live input backends or injecting pointer or keyboard
-events. Ink and annotation commands still update `opendyv`'s overlay state.
+events. Ink and annotation commands still update `opendyv`'s overlay state,
+and the shared screen video shows the drawings.
 
 `--dry-run` does not turn off screen sharing or microphone capture:
 `opendyv run --dry-run` streams your screen whenever capture starts unless you

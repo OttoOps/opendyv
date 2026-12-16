@@ -588,6 +588,7 @@ impl SessionCapture {
     fn open(
         target: ExecutorConfig,
         preview: GhostPreview,
+        overlay: Arc<OverlayState>,
         max_width: u32,
         fps: u32,
         cancel: &AtomicBool,
@@ -598,6 +599,7 @@ impl SessionCapture {
             None => H264ScreenCapturer::open_display_cancellable(&display, max_width, fps, Some(cancel))?,
         };
         let mut capture = Self { video, display };
+        capture.video.set_annotations(overlay);
         let frame = capture.frame(cancel)?;
         if target.ghost.is_some() && (frame.width, frame.height) != (capture.display.width, capture.display.height) {
             info!(
@@ -4581,11 +4583,12 @@ async fn run_on_desktop(
 
     let (frame_tx, mut frame_rx) = mpsc::channel(4);
     let fps = opts.fps.max(1);
+    let annotations = Arc::clone(&overlay);
     let startup = connect_with_capture(
         opts.no_video,
         Duration::from_secs_f64(1.0 / f64::from(fps)),
         frame_tx,
-        move |cancel| SessionCapture::open(config, preview, opts.max_width, fps, cancel),
+        move |cancel| SessionCapture::open(config, preview, annotations, opts.max_width, fps, cancel),
         async |shutdown| {
             SkydiveSession::connect_cancellable(creds, cfg, shutdown)
                 .await

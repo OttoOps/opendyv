@@ -156,6 +156,11 @@ unmasked view.
 With no active rule, shield, lens or curtain, step 3 is one load and one
 check, and steps 4, 6 and 7 do nothing.
 
+Annotations from `OverlayState` (#216) are painted onto the source frame
+in step 2, before resampling. The mask in step 6 therefore covers any
+annotation inside a protected rectangle, and a fail-closed frame drops
+the annotations with the captured pixels.
+
 `request_keyframe()` calls `force_intra_frame()`, so the next `encode`
 produces an IDR. Steps 7 and 10 run in the same call, so the IDR is the
 frame whose input first carries the new mask.

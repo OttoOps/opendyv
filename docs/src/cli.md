@@ -666,8 +666,8 @@ The annotation preview places pixel coordinates on the picture the session
 last sent, which `--max-width` can make smaller than the desktop. Before the
 first frame, and with `--no-video`, it treats them as desktop units.
 
-Clear or `/clear` clears the annotation preview and sends `annotations.clear`
-when connected. To end the session, choose Disconnect or STOP, press Esc
+Clear or `/clear` removes the annotations from the preview and the shared
+video and sends `annotations.clear` when connected. To end the session, choose Disconnect or STOP, press Esc
 with the launcher focused, or close the window. The launcher waits for
 input release and for capture and audio workers to exit before you can
 connect again.
