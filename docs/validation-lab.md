@@ -293,15 +293,16 @@ processes or session directories.
 `lab/container fork` runs the `opendyv fork` experiment against the outer
 Wayland desktop from the ghost test, with three mock peers in place of
 Skydive. Each branch launches `opendyv-lab --notes {workspace}/notes.txt`,
-a small editor that paints a color band from the file's contents, so the
-peers can tell the branches apart from their video.
+a small editor that paints four color bands from a hash of the file's
+text, so the peers can tell the branches apart from their video.
 
 The runner checks these steps:
 
 1. The three branches start from identical checkpoint hashes. Each peer
-   types into its own branch, and no frame it decodes shows a band from
-   another branch's text. Each ghost's event log shows only its own peer's
-   keys.
+   types into its own branch, and no frame it decodes shows the bands of a
+   text that only another branch reaches. The runner first checks that no
+   two branches' texts share bands. Each ghost's event log shows only its
+   own peer's keys.
 2. The branches finish in reverse order, and the runner cancels the third
    while it has an unsaved edit. Each completed preview's `rgba_sha256`
    matches the expected render, and each diff belongs to the right branch.
