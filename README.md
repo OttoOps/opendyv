@@ -92,7 +92,7 @@ opendyv does with your token, screen and input is in the
 
 ## Roadmap
 
-✅ available · 🆕 new in 0.21 or 0.22 · 🚧 in progress · 🗓️ planned · ⏸️ paused · ➖ not applicable
+✅ available · 🆕 new in 0.21 or 0.22 · 🚧 in progress · 🗓️ planned · ➖ not applicable
 
 This section covers `main`. Versions 0.21 and 0.22 are tagged and listed in
 the [changelog](CHANGELOG.md), but they have no GitHub Release yet, so the
@@ -103,16 +103,16 @@ the [changelog](CHANGELOG.md), but they have no GitHub Release yet, so the
 | | Linux x86_64 | Windows x64 | macOS |
 |---|---|---|---|
 | Build and CI | ✅ [CI and lab](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) | ✅ [CI with mock peer](https://ottoops.com/opendyv/platforms.html#windows) | ✅ [CI when a change touches macOS](https://ottoops.com/opendyv/platforms.html#macos) |
-| Release download | ✅ `.tar.gz`, `.deb`, `.rpm` | ✅ portable ZIP | ⏸️ [#199](https://github.com/OttoOps/opendyv/issues/199) |
-| Verified downloads | ✅ [`SHA256SUMS`, provenance](https://ottoops.com/opendyv/getting-started.html#install-a-release) | ✅ [`SHA256SUMS`, provenance](https://ottoops.com/opendyv/getting-started.html#windows-zip) | ⏸️ [#199](https://github.com/OttoOps/opendyv/issues/199) |
-| Signed binaries | ➖ | 🗓️ [#197](https://github.com/OttoOps/opendyv/issues/197) | ⏸️ [#200](https://github.com/OttoOps/opendyv/issues/200) |
+| Release download | ✅ `.tar.gz`, `.deb`, `.rpm` | ✅ portable ZIP | 🚧 `.tar.gz` for arm64 and x86_64, from the next release |
+| Verified downloads | ✅ [`SHA256SUMS`, provenance](https://ottoops.com/opendyv/getting-started.html#install-a-release) | ✅ [`SHA256SUMS`, provenance](https://ottoops.com/opendyv/getting-started.html#windows-zip) | 🚧 [`SHA256SUMS`, provenance](https://ottoops.com/opendyv/getting-started.html#macos-archive), from the next release |
+| Signed binaries | ➖ | 🗓️ [#197](https://github.com/OttoOps/opendyv/issues/197) | 🗓️ [#200](https://github.com/OttoOps/opendyv/issues/200) |
 | Store | ➖ | 🗓️ [#198](https://github.com/OttoOps/opendyv/issues/198) | ➖ |
-| Native desktop check | 🗓️ [checklist](https://ottoops.com/opendyv/validation-lab.html#native-ubuntu-desktop-smoke-checklist), unrecorded | 🗓️ [mixed DPI, audio](https://ottoops.com/opendyv/platforms.html#windows), unverified | ⏸️ |
+| Native desktop check | 🗓️ [checklist](https://ottoops.com/opendyv/validation-lab.html#native-ubuntu-desktop-smoke-checklist), unrecorded | 🗓️ [mixed DPI, audio](https://ottoops.com/opendyv/platforms.html#windows), unverified | 🗓️ [permissions](https://ottoops.com/opendyv/platforms.html#macos), unverified |
 
 The Windows ZIP is unsigned until [#197](https://github.com/OttoOps/opendyv/issues/197) lands.
 The release workflow already builds the Store package, and
-[#198](https://github.com/OttoOps/opendyv/issues/198) covers the listing. macOS release builds stay paused until
-[#199](https://github.com/OttoOps/opendyv/issues/199) and [#200](https://github.com/OttoOps/opendyv/issues/200).
+[#198](https://github.com/OttoOps/opendyv/issues/198) covers the listing. The macOS archives are unsigned and not
+notarized until [#200](https://github.com/OttoOps/opendyv/issues/200) lands.
 
 ### What works today
 

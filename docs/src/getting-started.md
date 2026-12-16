@@ -3,8 +3,7 @@
 ## Install a release
 
 On Windows x64, follow the [Windows ZIP instructions](#windows-zip).
-On macOS, [build from source](#build-from-source) while release builds
-are [paused](https://github.com/OttoOps/opendyv/issues/15).
+On macOS, follow the [macOS archive instructions](#macos-archive).
 
 ### Linux packages and archives
 
@@ -69,6 +68,31 @@ See the [Code signing policy](code-signing.md) and [privacy policy](privacy.md).
 To uninstall the portable build, exit opendyv, delete the extracted directory
 and remove any PATH entry you added for it. Shared Codex credentials remain.
 
+### macOS archive
+
+Download `SHA256SUMS` and one archive from the
+[same release](https://github.com/OttoOps/opendyv/releases/latest) into an
+empty directory: `opendyv-<version>-aarch64-apple-darwin.tar.gz` for Apple
+silicon, or `opendyv-<version>-x86_64-apple-darwin.tar.gz` for an Intel Mac.
+`uname -m` prints `arm64` on Apple silicon. If the release has no macOS
+archive, [build from source](#build-from-source).
+
+In that directory, check the checksum and verify the build attestation with
+the GitHub CLI (`gh`). Continue only if both checks pass.
+
+```sh
+shasum -a 256 --check --ignore-missing SHA256SUMS &&
+  gh attestation verify ./opendyv-*-apple-darwin.tar.gz --repo OttoOps/opendyv
+```
+
+Run `tar -xzf opendyv-*-apple-darwin.tar.gz`. The binary is unsigned and not
+notarized until [#200](https://github.com/OttoOps/opendyv/issues/200) lands,
+so when a browser downloaded the archive, macOS refuses to run the binary
+until you remove its quarantine flag with
+`xattr -d com.apple.quarantine opendyv-*-apple-darwin/opendyv`. Copy the
+extracted `opendyv` binary to a directory on your `PATH`, and grant the
+[macOS permissions](platforms.md#macos) before a live session.
+
 ### Manual install
 
 The archive does not bundle shared libraries. Even on Wayland, the loader
@@ -102,7 +126,8 @@ that takes precedence over `/usr/bin/opendyv`.
 
 ## Upgrade an existing installation
 
-Standalone updates support Linux x86_64 GNU and Windows x64 MSVC.
+Standalone updates support Linux x86_64 GNU, Windows x64 MSVC, and macOS
+arm64 and x86_64 from the first release with macOS archives.
 On Windows, open PowerShell in the private directory where you extracted
 the [Windows ZIP](#windows-zip). Run `.\opendyv.exe update --check` to check
 for a newer version and `.\opendyv.exe update` to install it. If the release
