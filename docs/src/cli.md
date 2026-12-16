@@ -97,7 +97,8 @@ those preferences yet, and the `privacy` fields never change `readiness`.
   directory other accounts cannot read.
 - `privacy.preferences.status`: `missing` when there is no file and the
   defaults apply, `loaded`, or `error` when the file cannot be used, with
-  the reason in `privacy.preferences.error`. A file that cannot be read or
+  the reason in `privacy.preferences.error`, which can quote the file,
+  including rule and region IDs. A file that cannot be read or
   parsed, uses a newer schema or has a field this build does not know is
   an error, and opendyv does not fall back to the defaults for it. On Linux
   and macOS, so is a file or directory that another user owns or that its
