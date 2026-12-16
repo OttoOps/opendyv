@@ -1,3 +1,5 @@
+mod audio_summary;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
@@ -13,14 +15,15 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use audio_summary::{CallbackProgress, PlaybackReport, PlaybackResult};
 use opendyv_auth::{
     AuthError, BackendClient, BackendHttpDiagnostic, Credentials, EngineDiscovery, resolve_credentials,
     sanitize_diagnostic_text, validate_discovered_signaling_url,
 };
 use opendyv_platform::{
-    AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, DesktopCommandExecutor, DisplayDiscovery,
-    DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, H264ScreenCapturer, InputBackendKind,
-    OverlayState, PlatformError, detect_display_server, detect_input_backend, list_displays_detailed,
+    AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot, DesktopCommandExecutor,
+    DisplayDiscovery, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, H264ScreenCapturer,
+    InputBackendKind, OverlayState, PlatformError, detect_display_server, detect_input_backend, list_displays_detailed,
 };
 use opendyv_protocol::{
     ClientEvent, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming, CommandUpdate,
@@ -53,6 +56,7 @@ pub struct RunOptions {
     pub dry_run: bool,
     pub no_video: bool,
     pub no_audio: bool,
+    pub audio_summary: bool,
     pub send_telemetry_reports: bool,
     pub ice_servers: Option<Vec<String>>,
 }
@@ -662,6 +666,9 @@ impl Drop for AudioCaptureHandle {
 }
 
 trait AudioPlaybackControl: Send + 'static {
+    fn snapshot(&self) -> AudioPlaybackSinkSnapshot;
+    fn stop_with_snapshot(&mut self) -> (AudioPlaybackSinkSnapshot, usize);
+    fn buffered_samples(&self) -> usize;
     fn push_opus_for_epoch(
         &self,
         opus_packet: &[u8],
@@ -669,11 +676,22 @@ trait AudioPlaybackControl: Send + 'static {
     ) -> std::result::Result<usize, PlatformError>;
     fn clear(&self);
     fn is_running(&self) -> bool;
-    fn last_error(&self) -> Option<String>;
     fn stop(&mut self);
 }
 
 impl AudioPlaybackControl for AudioPlaybackSink {
+    fn snapshot(&self) -> AudioPlaybackSinkSnapshot {
+        AudioPlaybackSink::snapshot(self)
+    }
+
+    fn buffered_samples(&self) -> usize {
+        AudioPlaybackSink::buffered_samples(self)
+    }
+
+    fn stop_with_snapshot(&mut self) -> (AudioPlaybackSinkSnapshot, usize) {
+        AudioPlaybackSink::stop_with_snapshot(self)
+    }
+
     fn push_opus_for_epoch(
         &self,
         opus_packet: &[u8],
@@ -688,10 +706,6 @@ impl AudioPlaybackControl for AudioPlaybackSink {
 
     fn is_running(&self) -> bool {
         AudioPlaybackSink::is_running(self)
-    }
-
-    fn last_error(&self) -> Option<String> {
-        AudioPlaybackSink::last_error(self)
     }
 
     fn stop(&mut self) {
@@ -710,6 +724,7 @@ impl AudioPlaybackHandle {
         mut sink: P,
         mut inbound_audio: InboundAudioReceiver,
         mut session_clear_rx: watch::Receiver<u64>,
+        summary: Option<PlaybackResult>,
     ) -> Self {
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let initial_epoch = (*session_clear_rx.borrow_and_update()).max(inbound_audio.min_clear_epoch());
@@ -723,6 +738,13 @@ impl AudioPlaybackHandle {
                 last_applied_clear_epoch = initial_epoch;
             }
 
+            let mut progress = CallbackProgress::default();
+            let mut runner_clear_discards = 0;
+            let mut sample = summary.as_ref().map(|_| {
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval
+            });
             let mut session_clear_open = true;
             let mut local_clear_open = true;
 
@@ -772,6 +794,9 @@ impl AudioPlaybackHandle {
                             }
                         }
                     }
+                    _ = async { sample.as_mut().expect("guarded").tick().await }, if sample.is_some() => {
+                        progress.sample(&sink, last_applied_clear_epoch, runner_clear_discards);
+                    }
                     maybe_pkt = inbound_audio.recv() => {
                         let Some(pkt) = maybe_pkt else {
                             break;
@@ -784,17 +809,12 @@ impl AudioPlaybackHandle {
                             last_applied_clear_epoch = latest_epoch;
                         }
                         if pkt.clear_epoch < last_applied_clear_epoch {
+                            runner_clear_discards += 1;
                             continue;
                         }
-                        if let Err(err) = sink.push_opus_for_epoch(&pkt.opus, pkt.clear_epoch) {
-                            if !sink.is_running() {
-                                let detail = sink.last_error().unwrap_or_else(|| err.to_string());
-                                warn!(
-                                    "Audio playback output stopped after device error ({detail}); continuing without speaker playback"
-                                );
-                                break;
-                            }
-                            debug!("Dropped undecodable inbound Opus audio packet: {err}");
+                        if sink.push_opus_for_epoch(&pkt.opus, pkt.clear_epoch).is_err() && !sink.is_running() {
+                            warn!("Audio playback output stopped after device error, continuing without speaker playback");
+                            break;
                         }
                         let post_epoch =
                             (*session_clear_rx.borrow_and_update()).max(*local_clear_rx.borrow_and_update());
@@ -810,8 +830,16 @@ impl AudioPlaybackHandle {
             // Drop the inbound receiver before stopping the native output stream so the WebRTC
             // track task switches to drain-only immediately while playback unwinds.
             drop(inbound_audio);
+            let stopped_at = tokio::time::Instant::now();
             let _ = tokio::task::spawn_blocking(move || {
-                sink.stop();
+                if let Some(summary) = summary {
+                    let (snapshot, queued) = sink.stop_with_snapshot();
+                    let report =
+                        progress.record(snapshot, queued, last_applied_clear_epoch, runner_clear_discards, stopped_at);
+                    let _ = summary.set(report);
+                } else {
+                    sink.stop();
+                }
             })
             .await;
         });
@@ -1071,6 +1099,7 @@ fn start_session_audio_with<C, P, Fc, Fp>(
     enable_playback: bool,
     inbound_audio: Option<InboundAudioReceiver>,
     clear_watcher: watch::Receiver<u64>,
+    summary: Option<PlaybackResult>,
     open_capture: Fc,
     open_playback: Fp,
 ) -> SessionAudio
@@ -1126,6 +1155,7 @@ where
                         }
                         Some(Ok((sink, fmt)))
                     }
+                    Err(_) if open_aborted.load(Ordering::Acquire) => None,
                     Err(err) => Some(Err(err)),
                 })
                 .await;
@@ -1136,9 +1166,14 @@ where
                             let _ = tokio::task::spawn_blocking(move || sink.stop()).await;
                             return None;
                         }
-                        Some(Ok((AudioPlaybackHandle::spawn(sink, inbound_rx, clear_watcher), fmt)))
+                        Some(Ok((AudioPlaybackHandle::spawn(sink, inbound_rx, clear_watcher, summary), fmt)))
                     }
-                    Ok(Some(Err(err))) => Some(Err(err)),
+                    Ok(Some(Err(err))) => {
+                        if let Some(summary) = summary {
+                            let _ = summary.set(PlaybackReport::from_start_error(&err));
+                        }
+                        Some(Err(err))
+                    }
                     Ok(None) | Err(_) => None,
                 }
             })
@@ -4046,12 +4081,14 @@ pub async fn run_with_hooks(
         }
     }
 
+    let summary = opts.audio_summary.then(PlaybackResult::default);
     let clear_epoch_atomic = session.audio_clear_epoch_atomic();
     let audio = start_session_audio_with(
         !opts.no_audio && negotiated_audio.send,
         !opts.no_audio && negotiated_audio.recv,
         session.take_audio_receiver(),
         session.audio_clear_watcher(),
+        summary.clone(),
         move |cancel| {
             AudioCaptureStream::start_default_cancellable(cancel).map(|(stream, rx)| {
                 let format = stream.format().clone();
@@ -4089,7 +4126,7 @@ pub async fn run_with_hooks(
     };
 
     let loop_config = EventLoopConfig {
-        observe,
+        observe: observe.clone(),
         dry_run: opts.dry_run,
         interactive_stdin,
         send_telemetry_reports: opts.send_telemetry_reports,
@@ -4099,7 +4136,7 @@ pub async fn run_with_hooks(
         confirm_observer: None,
     };
 
-    run_managed_session_with_audio(
+    let result = run_managed_session_with_audio(
         &mut session,
         &executor,
         &overlay,
@@ -4112,11 +4149,22 @@ pub async fn run_with_hooks(
         loop_config,
         shutdown,
     )
-    .await
+    .await;
+    if let Some(summary) = summary {
+        let report = summary.get().copied().unwrap_or_default();
+        let line = report.line(opts.no_audio, session.inbound_audio_snapshot());
+        let _ = writeln!(std::io::stderr(), "{line}");
+        if let Some(observe) = observe {
+            observe(SessionEvent::Log(line));
+        }
+    }
+    result
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod inbound_audio;
+
     use std::io;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9914,6 +9962,28 @@ pub(crate) mod tests {
     }
 
     impl AudioPlaybackControl for FakeAudioPlayback {
+        fn snapshot(&self) -> AudioPlaybackSinkSnapshot {
+            use opendyv_platform::AudioPlaybackSinkState;
+            let state = if self.is_running() {
+                AudioPlaybackSinkState::Running
+            } else if self.last_error.lock().unwrap().is_some() {
+                AudioPlaybackSinkState::Failed
+            } else {
+                AudioPlaybackSinkState::Stopped
+            };
+            AudioPlaybackSinkSnapshot { state, playback: self.buffer.snapshot() }
+        }
+
+        fn buffered_samples(&self) -> usize {
+            self.buffer.buffered_samples()
+        }
+
+        fn stop_with_snapshot(&mut self) -> (AudioPlaybackSinkSnapshot, usize) {
+            let stats = (self.snapshot(), self.buffered_samples());
+            self.stop();
+            stats
+        }
+
         fn push_opus_for_epoch(
             &self,
             opus_packet: &[u8],
@@ -9941,10 +10011,6 @@ pub(crate) mod tests {
             self.running.load(Ordering::Acquire)
         }
 
-        fn last_error(&self) -> Option<String> {
-            self.last_error.lock().unwrap().clone()
-        }
-
         fn stop(&mut self) {
             self.buffer.clear();
             self.running.store(false, Ordering::Release);
@@ -9967,6 +10033,7 @@ pub(crate) mod tests {
                 false,
                 None,
                 clear_rx,
+                None,
                 move |_cancel| -> std::result::Result<
                     (FakeAudioCapture, mpsc::Receiver<EncodedAudioFrame>, opendyv_platform::AudioStreamFormat),
                     PlatformError,
@@ -10021,6 +10088,7 @@ pub(crate) mod tests {
                 enable_playback,
                 inbound_audio,
                 clear_rx,
+                None,
                 move |_cancel| {
                     cap_opens_bg.fetch_add(1, Ordering::SeqCst);
                     let (_tx, rx) = mpsc::channel(4);
@@ -10149,6 +10217,7 @@ pub(crate) mod tests {
             true,
             inbound_audio,
             clear_rx,
+            None,
             |_cancel| -> std::result::Result<
                 (FakeAudioCapture, mpsc::Receiver<EncodedAudioFrame>, opendyv_platform::AudioStreamFormat),
                 PlatformError,
@@ -10223,6 +10292,7 @@ pub(crate) mod tests {
             true,
             Some(inbound_audio),
             clear_rx,
+            None,
             move |_cancel| {
                 let rx = cap_rx_slot.lock().unwrap().take().unwrap();
                 Ok((
@@ -10338,7 +10408,7 @@ pub(crate) mod tests {
         let audio = SessionAudio::from_ready(
             None,
             audio_cap_rx,
-            Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, session.audio_clear_watcher())),
+            Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, session.audio_clear_watcher(), None)),
         );
 
         let (confirm_obs_tx, mut confirm_obs_rx) = mpsc::unbounded_channel();
@@ -10436,7 +10506,7 @@ pub(crate) mod tests {
                 last_error: None,
             })),
             audio_cap_rx,
-            Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, clear_rx)),
+            Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, clear_rx, None)),
         );
 
         let executor = FakeRunner::default();
@@ -10576,6 +10646,7 @@ pub(crate) mod tests {
                 sink,
                 session.take_audio_receiver().unwrap(),
                 session.audio_clear_watcher(),
+                None,
             )),
         );
         peer.act(vec![PeerAction::commands(
@@ -10662,7 +10733,7 @@ pub(crate) mod tests {
                     last_error: None,
                 })),
                 audio_cap_rx,
-                Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, session.audio_clear_watcher())),
+                Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, session.audio_clear_watcher(), None)),
             );
 
             let initial_prompt = match path {
@@ -10756,7 +10827,7 @@ pub(crate) mod tests {
                 last_error: None,
             })),
             audio_cap_rx,
-            Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, session.audio_clear_watcher())),
+            Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, session.audio_clear_watcher(), None)),
         );
 
         // Start a 300 ms Sleep command so we can exercise audio streaming and `/audio-clear` mid-command.
@@ -10840,7 +10911,7 @@ pub(crate) mod tests {
         let audio = SessionAudio::from_ready(
             None,
             audio_cap_rx,
-            Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, clear_rx)),
+            Some(AudioPlaybackHandle::spawn(playback_sink, inbound_audio, clear_rx, None)),
         );
 
         let executor = FakeRunner::default();
@@ -10903,6 +10974,7 @@ pub(crate) mod tests {
             false,
             None,
             clear_rx,
+            None,
             move |_cancel| {
                 let rx = cap_rx_slot.lock().unwrap().take().unwrap();
                 Ok((
@@ -11045,6 +11117,7 @@ pub(crate) mod tests {
             false,
             None,
             clear_rx,
+            None,
             move |_cancel| {
                 let rx = cap_rx_slot.lock().unwrap().take().unwrap();
                 let _ = opened_tx.send(());

@@ -102,6 +102,8 @@ struct SessionArgs {
     /// Disable microphone capture, remote audio playback, and WebRTC audio track negotiation (use --dry-run --no-video without a display)
     #[arg(long)]
     no_audio: bool,
+    #[arg(long, help = "Show one local inbound audio summary when the session ends")]
+    audio_summary: bool,
     /// Emit batched startup/command timing telemetry.report events over the DataChannel
     #[arg(long)]
     telemetry_report: bool,
@@ -127,6 +129,7 @@ impl From<SessionArgs> for RunOptions {
             dry_run: args.dry_run,
             no_video: args.no_video,
             no_audio: args.no_audio,
+            audio_summary: args.audio_summary,
             send_telemetry_reports: args.telemetry_report,
             ice_servers: ice_server_override(args.ice_servers, args.no_ice_servers),
         }
@@ -1056,6 +1059,7 @@ mod tests {
             "--dry-run",
             "--no-video",
             "--no-audio",
+            "--audio-summary",
             "--telemetry-report",
             "--ice-server",
             "stun:localhost:3478",
@@ -1070,7 +1074,7 @@ mod tests {
         assert_eq!(opts.model.as_deref(), Some("example"));
         assert_eq!(opts.reasoning_effort, Some(ReasoningEffort::High));
         assert_eq!((opts.fps, opts.max_width), (6, 800));
-        assert!(opts.dry_run && opts.no_video && opts.no_audio && opts.send_telemetry_reports);
+        assert!(opts.dry_run && opts.no_video && opts.no_audio && opts.audio_summary && opts.send_telemetry_reports);
         assert_eq!(opts.ice_servers.unwrap(), ["stun:localhost:3478"]);
         assert!(Cli::try_parse_from(["opendyv", "gui", "--ice-server", "stun:localhost", "--no-ice-servers"]).is_err());
     }

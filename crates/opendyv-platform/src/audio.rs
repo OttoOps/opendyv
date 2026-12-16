@@ -948,10 +948,10 @@ struct PlaybackRing {
 }
 
 impl PlaybackRing {
-    fn clear_for_epoch(&mut self, epoch: (u64, u64), counters: &PlaybackCounters) {
+    fn clear_for_epoch(&mut self, epoch: (u64, u64), counters: &PlaybackCounters) -> u64 {
         self.samples.clear();
         self.epoch = epoch;
-        counters.buffer_clears.fetch_add(1, Ordering::Relaxed);
+        counters.buffer_clears.fetch_add(1, Ordering::Relaxed)
     }
 }
 
@@ -1201,11 +1201,18 @@ impl AudioPlaybackBuffer {
 
     /// Immediately flushes all queued playback audio and invalidates any in-flight decode from before the clear.
     pub fn clear(&self) {
+        self.clear_and_count();
+    }
+
+    fn clear_and_count(&self) -> (usize, u64) {
         // Hold `ring` while advancing `clear_epoch` and emptying the queue so a concurrent push
         // observing the new epoch cannot enqueue samples before `ring.samples.clear()` runs.
         let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
-        let local = self.inner.clear_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        ring.clear_for_epoch((local, self.current_external_epoch()), &self.inner.counters);
+        let previous = self.inner.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        let external = self.current_external_epoch();
+        let queued = if ring.epoch == (previous, external) { ring.samples.len() } else { 0 };
+        let clears = ring.clear_for_epoch((previous.wrapping_add(1), external), &self.inner.counters);
+        (queued, clears)
     }
 
     #[cfg(target_os = "linux")]
@@ -2338,9 +2345,27 @@ impl AudioPlaybackSink {
         self.buffer.buffered_samples()
     }
 
+    /// Stops playback and returns the pre-stop state and queued sample count with final
+    /// callback totals. The clear count excludes the flushes performed by shutdown.
+    pub fn stop_with_snapshot(&mut self) -> (AudioPlaybackSinkSnapshot, usize) {
+        let running = self.is_running();
+        let (queued, clears) = self.buffer.clear_and_count();
+        self.stop_worker();
+        let mut snapshot = self.snapshot();
+        if running && snapshot.state == AudioPlaybackSinkState::Stopped {
+            snapshot.state = AudioPlaybackSinkState::Running;
+        }
+        snapshot.playback.buffer_clears = clears;
+        (snapshot, queued)
+    }
+
     /// Deterministically flushes playback audio, drops the native audio stream, and joins the worker thread.
     pub fn stop(&mut self) {
         self.buffer.clear();
+        self.stop_worker();
+    }
+
+    fn stop_worker(&mut self) {
         self.signal.stop();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -6285,6 +6310,37 @@ mod tests {
         assert_eq!(capture4.last_error().as_deref(), Some("microphone unplugged"));
         assert!(rx4.blocking_recv().is_none(), "runtime device error must close capture frame receiver");
         capture4.stop();
+    }
+
+    #[test]
+    fn terminal_snapshot_includes_callback_accounting_completed_during_stop() {
+        struct FinishingCallback(AudioPlaybackBuffer);
+
+        impl Drop for FinishingCallback {
+            fn drop(&mut self) {
+                self.0.inner.counters.record_output(64, 64, 64);
+            }
+        }
+
+        let mut sink = AudioPlaybackSink::start_with_opener(AudioPlaybackConfig::default(), |max_dur, _| {
+            let buffer = AudioPlaybackBuffer::new(OPUS_SAMPLE_RATE, 2, max_dur)?;
+            Ok((
+                AudioStreamFormat { sample_rate: OPUS_SAMPLE_RATE, channels: 2, device_name: None },
+                buffer.clone(),
+                FinishingCallback(buffer),
+            ))
+        })
+        .unwrap();
+        sink.push_pcm_48k_stereo(&[0.5; 128]).unwrap();
+        let (drained, non_silent, _) = sink.buffer.drain_into_output_with_epoch(&mut [0.0f32; 64]);
+        assert_eq!((drained, non_silent), (64, 64));
+        let (snapshot, queued) = sink.stop_with_snapshot();
+        assert_eq!(snapshot.state, AudioPlaybackSinkState::Running);
+        assert_eq!(queued, 64);
+        assert_eq!(sink.buffered_samples(), 0);
+        assert_eq!(snapshot.playback.buffer_clears, 0);
+        assert_eq!(snapshot.playback.output_callbacks, 1);
+        assert_eq!(snapshot.playback.non_silent_samples, 64);
     }
 
     #[test]

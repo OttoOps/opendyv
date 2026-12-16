@@ -194,7 +194,8 @@ impl OpenDyvGui {
         }
         egui::ScrollArea::vertical().max_height(72.0).stick_to_bottom(true).show(ui, |ui| {
             for line in &view.log {
-                ui.add(egui::Label::new(egui::RichText::new(line).monospace().size(11.5)).truncate());
+                let label = egui::Label::new(egui::RichText::new(line).monospace().size(11.5));
+                ui.add(if line.starts_with("inbound_audio ") { label.wrap() } else { label.truncate() });
             }
         });
     }

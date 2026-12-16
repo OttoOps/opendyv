@@ -83,6 +83,15 @@ Extracted directly from `SkydiveTransceiver.LocalPeer` (`0x100bd5478` and `0x100
   - Message size limit: 65,536 bytes (`64 KiB`) UTF-8 JSON.
 - **ICE servers**: opendyv defaults to `stun:stun.l.google.com:19302`. `opendyv run --ice-server stun:<host>[:<port>]` (repeatable, STUN only) replaces it. `--no-ice-servers` (`PeerConfig.ice_servers = vec![]`) uses none and gathers host candidates only, loopback included, for offline local use.
 
+Skydive can reply with ink commands alone. In the
+[18-second probe for issue #130](https://github.com/OttoOps/opendyv/issues/130#issuecomment-7754296584),
+the client negotiated bidirectional audio. The client received drawing
+commands without a remote audio track callback or a single Opus packet at
+the receiver. Spoken replies remain unverified for this interaction mode.
+
+The `--audio-summary` flag on `run` and `gui` reports local receive and playback
+counts at disconnect. It adds no DataChannel events.
+
 ## 4. DataChannel JSON Events (`SkydiveAppEvent`)
 
 ### Server -> Client

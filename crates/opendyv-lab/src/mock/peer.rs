@@ -350,6 +350,12 @@ impl MockPeer {
         self.act(vec![PeerAction::audio_frame(opus, duration)]).await
     }
 
+    pub async fn send_opus_tone(&self, hz: f32, amplitude: f32, frames: usize) -> anyhow::Result<()> {
+        let packets = audio::encode_synthetic_opus_tone(hz, amplitude, frames)?;
+        self.act(packets.into_iter().map(|p| PeerAction::audio_frame(p, audio::MOCK_OPUS_FRAME_DURATION)).collect())
+            .await
+    }
+
     pub fn observation(&self) -> PeerObservation {
         self.shared.observed.borrow().clone()
     }

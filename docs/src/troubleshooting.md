@@ -17,6 +17,35 @@ the server's `code`, `message`, and `param`, and you can use the
 The same endpoint rejected offers without an audio media section with HTTP 400.
 `--no-audio` intentionally omits that section and remains suitable for the lab.
 
+## Visual replies without sound
+
+Skydive can answer with text or drawings alone. In an
+[isolated test](https://github.com/OttoOps/opendyv/issues/130#issuecomment-7754296584),
+a request for speech and a drawing produced ink commands and no incoming
+Opus packets in 18 seconds. That result leaves spoken output unverified.
+A visual reply alone gives us no evidence of a playback failure.
+
+Add `--audio-summary` to your usual `opendyv run` or `opendyv gui` command
+and disconnect after the reply. The `inbound_audio` line covers the whole
+session, so a successful decode and a failed one can appear together.
+
+- `disabled` means you passed `--no-audio`. With `not-negotiated`, the SDP
+  answer didn't enable receive. With `absent`, the client could receive audio
+  but saw zero RTP packets. Check `tracks` for remote track arrivals.
+- If `rtp` is positive, check the codec, size, depacketization and queue
+  counters for drops. `decode_failures` counts invalid Opus packets.
+  `clears` counts local and remote interruptions. The discard and stale
+  counters show where the client skipped old packets.
+- `decoded-silence` means the output callback received silent samples beyond
+  the padding it adds for an empty buffer. `non-silent` means samples reached
+  the callback at or above one 16-bit PCM step. Check the system volume and
+  output route if you still hear nothing.
+- Check `sink` even when `outcome=absent`. The output can be `unavailable`
+  or `failed` independently of what the peer sent. With `stalled`, samples
+  remained queued across checks at least two seconds apart without a new
+  callback or a clear. A short session can end with samples still `queued`
+  before that check completes.
+
 ## No Wayland input backend
 
 `opendyv doctor` reports the input backend as `Unavailable` with the note

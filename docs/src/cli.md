@@ -156,6 +156,11 @@ session ends the run.
   session without a display, use `--dry-run --no-video --no-audio` with
   the mock peer. The default endpoint has
   [rejected offers without audio](troubleshooting.md#live-session-rejected-before-sessioncreated).
+- `--audio-summary` writes one `inbound_audio` line to stderr when a connected
+  session ends. The GUI also shows it in the session log. The summary stays
+  local even with `--telemetry-report` enabled. It contains counts and status
+  only, with no audio, transcripts or identifiers. See
+  [Visual replies without sound](troubleshooting.md#visual-replies-without-sound).
 - `--telemetry-report`: send batched startup and command timing as
   `telemetry.report` events over the DataChannel. Off by default.
 - `--ice-server <URL>`: repeatable `stun:host[:port]` URL replacing the default

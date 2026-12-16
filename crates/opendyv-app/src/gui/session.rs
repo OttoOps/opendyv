@@ -284,6 +284,7 @@ mod tests {
     async fn prompt_connects_and_tracks_live_events_until_escape() {
         let peer = MockPeer::new();
         let (server, mut session, ctx) = launcher(&peer).await;
+        session.options.audio_summary = true;
         assert!(!session.can_change_mode());
         assert!(session.submit(&ctx, Some(&"a".repeat(MAX_EVENT_BYTES)), credentials()).is_err());
         assert!(!session.active());
@@ -380,6 +381,7 @@ mod tests {
         assert!(!session.active());
         assert!(session.view.error.is_none());
         assert_eq!(session.overlay.snapshot().len(), 1);
+        assert!(session.view.log.back().unwrap().starts_with("inbound_audio outcome=disabled sink=off recv=false"));
         peer.wait_until(WAIT, |seen| seen.channel_closed).await.unwrap();
         peer.shutdown().await;
         server.shutdown().await;
