@@ -166,3 +166,11 @@ or `opendyv` binary in **System Settings > Privacy & Security** before running
 a live capture or input session. CI checks macOS arm64 on `macos-15` on every
 push to `main` and on pull requests whose diff can behave differently on macOS
 ([ADR-0005](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0005-macos-ci-scope.md)).
+
+Each release tag also builds `.tar.gz` archives for `aarch64-apple-darwin`
+and `x86_64-apple-darwin` on `macos-15`, listed in `SHA256SUMS` with build
+provenance. The release workflow runs the arm64 binary's `--version`. It
+cross-compiles the x86_64 binary on the arm64 runner and checks only its
+architecture. Both binaries are unsigned until
+[#200](https://github.com/OttoOps/opendyv/issues/200).
+[Install a release](getting-started.md#macos-archive) covers the download.
