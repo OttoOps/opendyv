@@ -20,13 +20,13 @@ use opendyv_auth::{
     validate_discovered_signaling_url,
 };
 use opendyv_platform::{
-    DesktopCommandExecutor, ExecutorConfig, LinuxCapabilities, OverlayState, PlatformDiagnostics, ReadinessCheck,
-    ReadinessStatus, collect_diagnostics, detect_display_server, detect_input_backend, list_displays_detailed,
-    primary_display,
+    DesktopCommandExecutor, ExecutorConfig, GhostReadiness, LinuxCapabilities, OverlayState, PlatformDiagnostics,
+    ReadinessCheck, ReadinessStatus, collect_diagnostics, detect_display_server, detect_input_backend,
+    list_displays_detailed, primary_display, probe_ghost_readiness,
 };
 use opendyv_protocol::{ReasoningEffort, parse_dsl_line};
 
-use crate::runner::{RunOptions, run_session};
+use crate::runner::{GhostOptions, RunOptions, run_session};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -99,6 +99,14 @@ struct SessionArgs {
     /// Do not execute real mouse/keyboard actions; log commands only
     #[arg(long)]
     dry_run: bool,
+    #[arg(long, help = "Run on a private Linux desktop with access to your home directory")]
+    ghost: bool,
+    #[arg(long, requires = "ghost", value_name = "WxH", value_parser = parse_ghost_size,
+          default_value = "1280x800", help = "Set the ghost desktop size in pixels")]
+    ghost_size: (u32, u32),
+    #[arg(long, requires = "ghost", value_name = "COMMAND", value_parser = parse_launch,
+          help = "Launch an app in the ghost before connecting (repeatable, shell quoting without shell expansion)")]
+    launch: Vec<Box<[String]>>,
     /// Disable screen capture/video stream (audio stays enabled unless --no-audio is also passed)
     #[arg(long)]
     no_video: bool,
@@ -120,9 +128,39 @@ struct SessionArgs {
     no_ice_servers: bool,
 }
 
+fn parse_ghost_size(raw: &str) -> Result<(u32, u32), &'static str> {
+    let dimension = |s: &str| {
+        if s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse::<u32>().ok().filter(|n| (16..=8192).contains(n))
+        } else {
+            None
+        }
+    };
+    raw.split_once(['x', 'X'])
+        .and_then(|(w, h)| Some((dimension(w)?, dimension(h)?)))
+        .filter(|(w, h)| w * h <= 16_777_216)
+        .ok_or("expected WxH with sides of 16 to 8192 pixels and at most 16777216 pixels total")
+}
+
+fn parse_launch(raw: &str) -> Result<Box<[String]>, &'static str> {
+    if raw.contains(['\n', '\0']) {
+        return Err("expected a single-line command");
+    }
+    let argv = shlex::split(raw).ok_or("unclosed quote or incomplete escape in command")?;
+    if argv.first().is_none_or(|name| name.trim().is_empty()) {
+        return Err("expected an executable name");
+    }
+    Ok(argv.into_boxed_slice())
+}
+
 impl From<SessionArgs> for RunOptions {
     fn from(args: SessionArgs) -> Self {
         Self {
+            ghost: args.ghost.then(|| GhostOptions {
+                size: args.ghost_size,
+                launch: args.launch,
+                preview: Default::default(),
+            }),
             initial_prompt: args.prompt,
             signaling_url: args.signaling_url,
             backend_url: args.backend_url,
@@ -216,6 +254,12 @@ async fn main() -> Result<ExitCode> {
     if !matches!(command, Commands::Update(_)) {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    }
+
+    if let Commands::Run(args) | Commands::Gui(args) = &command
+        && args.ghost
+    {
+        check_ghost_prerequisites(&probe_ghost_readiness())?;
     }
 
     match command {
@@ -326,7 +370,20 @@ impl DoctorReadiness {
     }
 }
 
+fn check_ghost_prerequisites(ghost: &GhostReadiness) -> Result<()> {
+    if ghost.check.status != ReadinessStatus::Ready {
+        let hint = if ghost.check.remediation.is_empty() {
+            "Use --ghost on a Linux system with sway and dbus-daemon".into()
+        } else {
+            ghost.check.remediation.join(". ")
+        };
+        anyhow::bail!("Cannot start --ghost. {}. {hint}.", ghost.check.summary);
+    }
+    Ok(())
+}
+
 struct DoctorReport {
+    ghost: GhostReadiness,
     platform: PlatformDiagnostics,
     auth: DoctorAuthReport,
     readiness: DoctorReadiness,
@@ -335,12 +392,13 @@ struct DoctorReport {
 impl DoctorReport {
     fn new(platform: PlatformDiagnostics, auth: DoctorAuthReport) -> Self {
         let readiness = DoctorReadiness::from_parts(&platform, &auth);
-        Self { platform, auth, readiness }
+        Self { platform, auth, readiness, ghost: probe_ghost_readiness() }
     }
 
     fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "platform": self.platform,
+            "ghost": self.ghost,
             "auth": self.auth.to_json(),
             "readiness": self.readiness.to_json(),
         })
@@ -762,6 +820,18 @@ fn format_doctor_report_human(report: &DoctorReport) -> String {
         }
     }
 
+    let ghost = &report.ghost;
+    let _ = writeln!(
+        out,
+        "  Ghost desktop  : [{}] {} (systemd-run {})",
+        ghost.check.status.as_label(),
+        ghost.check.summary,
+        if ghost.systemd_run { "found" } else { "not found" }
+    );
+    for hint in &ghost.check.remediation {
+        let _ = writeln!(out, "    - {hint}");
+    }
+
     for note in &diag.notes {
         let _ = writeln!(out, "  Note           : {note}");
     }
@@ -1057,6 +1127,44 @@ fn entitlement_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_and_gui_parse_ghost_size_and_launch_argv() {
+        for command in ["run", "gui"] {
+            let options = |args: &[&str]| {
+                let cli = Cli::try_parse_from(["opendyv", command].into_iter().chain(args.iter().copied()))?;
+                let (Commands::Run(args) | Commands::Gui(args)) = cli.command else { unreachable!() };
+                Ok::<_, clap::Error>(RunOptions::from(args))
+            };
+            assert!(options(&[]).unwrap().ghost.is_none());
+            assert_eq!(options(&["--ghost"]).unwrap().ghost.unwrap().size, (1280, 800));
+            let opts = options(&[
+                "--ghost",
+                "--ghost-size",
+                "960x640",
+                "--launch",
+                r#"editor "a b" '' path\ with\ spaces"#,
+                "--launch",
+                "browser '$HOME; $(false)'",
+                "inspect",
+            ])
+            .unwrap();
+            assert_eq!(opts.initial_prompt.as_deref(), Some("inspect"));
+            let ghost = opts.ghost.unwrap();
+            assert_eq!(ghost.size, (960, 640));
+            assert_eq!(ghost.launch.len(), 2);
+            assert_eq!(&*ghost.launch[0], &["editor", "a b", "", "path with spaces"]);
+            assert_eq!(&*ghost.launch[1], &["browser", "$HOME; $(false)"]);
+            assert!(options(&["--ghost-size", "1280x800"]).is_err());
+            assert!(options(&["--launch", "editor"]).is_err());
+            for invalid in ["0x640", "15x16", "1x", "12", "800x800x1", "8193x16", "4096x4097", "4294967296x16"] {
+                assert!(options(&["--ghost", "--ghost-size", invalid]).is_err(), "{invalid}");
+            }
+            for invalid in ["", " ", "'' arg", "app 'unclosed", "app\\", "app\nother"] {
+                assert!(options(&["--ghost", "--launch", invalid]).is_err(), "{invalid:?}");
+            }
+        }
+    }
 
     #[test]
     fn packaged_start_menu_launch_is_idle_and_starts_in_dry_run() {
@@ -1514,11 +1622,23 @@ mod tests {
             linux,
         );
 
-        let report = DoctorReport::new(diag, auth);
+        let mut report = DoctorReport::new(diag, auth);
+        report.ghost = GhostReadiness {
+            check: ReadinessCheck {
+                status: ReadinessStatus::Unavailable,
+                summary: "Missing sway".into(),
+                remediation: vec!["Install sway on PATH".into()],
+            },
+            systemd_run: false,
+        };
         let json_val = report.to_json();
         let json_str = serde_json::to_string_pretty(&json_val).unwrap();
         let human = format_doctor_report_human(&report);
 
+        assert_eq!(json_val["ghost"]["check"]["status"], "unavailable");
+        assert_eq!(json_val["ghost"]["systemd_run"], false);
+        assert!(human.contains("Ghost desktop  : [UNAVAILABLE] Missing sway"));
+        assert!(human.contains("Install sway on PATH"));
         assert_eq!(json_val["readiness"]["overall"], serde_json::json!("ready"));
         assert_eq!(json_val["readiness"]["capture"]["status"], serde_json::json!("ready"));
         assert_eq!(json_val["readiness"]["input"]["status"], serde_json::json!("ready"));

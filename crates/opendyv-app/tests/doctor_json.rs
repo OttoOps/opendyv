@@ -411,3 +411,19 @@ fn doctor_probes_simulated_linux_wayland_x11_and_headless_states_offline() {
     assert!(headless_human.contains("Overall      : UNAVAILABLE"), "{headless_human}");
     assert!(headless_human.contains("opendyv run --no-video --dry-run"), "{headless_human}");
 }
+
+#[test]
+fn ghost_prerequisites_are_checked_before_authentication_or_gui_startup() {
+    let temp = TempDirGuard::new("opendyv-ghost-missing");
+    let output = isolated_doctor_cmd(temp.path()).args(["doctor", "--json"]).output().unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ghost"]["check"]["status"], "unavailable");
+    let summary = report["ghost"]["check"]["summary"].as_str().unwrap();
+    for command in ["run", "gui"] {
+        let result = isolated_doctor_cmd(temp.path()).args([command, "--ghost"]).output().unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(error.contains(summary) && error.contains("sway") && error.contains("dbus-daemon"), "{error}");
+    }
+}

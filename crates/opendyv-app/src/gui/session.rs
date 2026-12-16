@@ -5,7 +5,7 @@ use std::thread;
 use anyhow::{Result, bail};
 use eframe::egui;
 use opendyv_auth::{AuthError, Credentials, sanitize_diagnostic_text};
-use opendyv_platform::{InputBackendKind, OverlayState};
+use opendyv_platform::{GhostPreview, InputBackendKind, OverlayState};
 use opendyv_protocol::{ClientEvent, MAX_EVENT_BYTES};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -79,6 +79,7 @@ impl Drop for Publisher {
 }
 
 struct Worker {
+    preview: Option<GhostPreview>,
     input: mpsc::Sender<StdinLine>,
     stop: Option<oneshot::Sender<()>>,
     updates: watch::Receiver<View>,
@@ -102,7 +103,24 @@ impl Session {
         self.worker.is_some()
     }
 
+    pub fn ghost(&self) -> bool {
+        self.options.ghost.is_some()
+    }
+
+    pub fn preview(&self) -> Option<(&GhostPreview, std::time::Duration)> {
+        let preview = self.worker.as_ref()?.preview.as_ref()?;
+        let fps = self.options.fps.clamp(1, 60);
+        Some((preview, std::time::Duration::from_secs_f64(1.0 / f64::from(fps))))
+    }
+
     pub fn sharing_notice(&self) -> &'static str {
+        if self.ghost() && !self.options.no_video {
+            return if self.options.no_audio {
+                "Connect or Send shares the ghost desktop with the session."
+            } else {
+                "Connect or Send shares the ghost desktop and your microphone with the session."
+            };
+        }
         match (self.options.no_video, self.options.no_audio) {
             (false, false) => "Connect or Send shares your screen and microphone with the session.",
             (false, true) => "Connect or Send shares your screen with the session.",
@@ -192,6 +210,10 @@ impl Session {
         }
 
         let mut options = self.options.clone();
+        let preview = options.ghost.as_mut().filter(|_| !options.no_video).map(|ghost| {
+            ghost.preview = GhostPreview::default();
+            ghost.preview.clone()
+        });
         options.dry_run |= self.dry_run;
         options.initial_prompt = prompt.map(str::to_owned);
         self.overlay.clear();
@@ -213,7 +235,7 @@ impl Session {
                 let _ = stopped.await;
             }))
         })?;
-        self.worker = Some(Worker { input: tx, stop: Some(stop), updates: rx, thread });
+        self.worker = Some(Worker { preview, input: tx, stop: Some(stop), updates: rx, thread });
         Ok(())
     }
 }

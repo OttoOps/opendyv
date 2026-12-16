@@ -1,11 +1,13 @@
 mod session;
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use eframe::egui;
 
 use opendyv_auth::resolve_credentials;
 use opendyv_platform::{
-    DisplayServer, InputBackendKind, OverlayDrawable, detect_display_server, detect_input_backend,
+    DisplayServer, GhostFrame, InputBackendKind, OverlayDrawable, detect_display_server, detect_input_backend,
     overlay::{OverlayStyle, normalized},
 };
 use opendyv_protocol::{CommandPoint, MAX_EVENT_BYTES};
@@ -41,7 +43,29 @@ impl egui::TextBuffer for PromptBuffer<'_> {
     }
 }
 
+struct GhostTexture {
+    frame: Arc<GhostFrame>,
+    texture: egui::TextureHandle,
+}
+
+fn ghost_image(frame: &GhostFrame, limit: usize) -> egui::ColorImage {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let step = w.max(h).div_ceil(limit);
+    if step == 1 {
+        return egui::ColorImage::from_rgba_unmultiplied([w, h], &frame.rgba);
+    }
+    let pixels = frame
+        .rgba
+        .chunks_exact(w * 4)
+        .step_by(step)
+        .flat_map(|row| row.as_chunks::<4>().0.iter().step_by(step))
+        .map(|p| egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
+        .collect();
+    egui::ColorImage::new([w.div_ceil(step), h.div_ceil(step)], pixels)
+}
+
 struct OpenDyvGui {
+    video: Option<GhostTexture>,
     icon: egui::TextureHandle,
     prompt: String,
     session: Session,
@@ -57,8 +81,15 @@ impl OpenDyvGui {
     fn new(icon: egui::TextureHandle, mut options: RunOptions, ctx: &egui::Context) -> Self {
         let initial = options.initial_prompt.take();
         let server = detect_display_server();
-        let backend = if options.dry_run { InputBackendKind::DryRun } else { detect_input_backend(server) };
+        let backend = if options.dry_run {
+            InputBackendKind::DryRun
+        } else if options.ghost.is_some() {
+            InputBackendKind::LinuxGhost
+        } else {
+            detect_input_backend(server)
+        };
         let mut app = Self {
+            video: None,
             icon,
             prompt: String::new(),
             session: Session::new(options),
@@ -83,9 +114,33 @@ impl OpenDyvGui {
         }
     }
 
+    fn update_video(&mut self, ctx: &egui::Context, frame: Option<Arc<GhostFrame>>) {
+        let Some(frame) = frame else {
+            self.video = None;
+            return;
+        };
+        if self.video.as_ref().is_some_and(|video| Arc::ptr_eq(&video.frame, &frame)) {
+            return;
+        }
+        let image = ghost_image(&frame, ctx.input(|i| i.max_texture_side));
+        let options = egui::TextureOptions::LINEAR;
+        if let Some(video) = &mut self.video {
+            video.texture.set(image, options);
+            video.frame = frame;
+        } else {
+            let texture = ctx.load_texture("ghost", image, options);
+            self.video = Some(GhostTexture { frame, texture });
+        }
+    }
+
     fn preview(&mut self, ui: &mut egui::Ui) {
+        let frame = self.session.preview().and_then(|(preview, interval)| {
+            ui.ctx().request_repaint_after(interval);
+            preview.latest()
+        });
+        self.update_video(ui.ctx(), frame);
         ui.horizontal(|ui| {
-            ui.strong("Annotations");
+            ui.strong(if self.session.preview().is_some() { "Ghost preview (watch only)" } else { "Annotations" });
             if ui.add_enabled(self.ready(), egui::Button::new("Clear").small()).clicked() {
                 self.error =
                     self.session.submit(ui.ctx(), Some("/clear"), resolve_credentials()).err().map(|e| e.to_string());
@@ -99,7 +154,8 @@ impl OpenDyvGui {
         let (area, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::hover());
         painter.rect_filled(area.rect, 6, egui::Color32::from_rgb(10, 13, 19));
         if let Some((display, _)) = self.session.view.target {
-            let counts = paint_annotations(&painter, area.rect.shrink(6.0), display, &self.drawables);
+            let texture = self.video.as_ref().map(|v| v.texture.id());
+            let counts = paint_preview(&painter, area.rect.shrink(6.0), display, texture, &self.drawables);
             if self.last_paint != Some((self.revision, counts)) {
                 self.last_paint = Some((self.revision, counts));
                 tracing::debug!(
@@ -168,7 +224,12 @@ impl OpenDyvGui {
             } else {
                 self.backend
             };
-            ui.small(format!("{:?} / {backend:?}", self.server));
+            if self.session.ghost() {
+                ui.strong("GHOST DESKTOP");
+                ui.small("Uses your home files");
+            } else {
+                ui.small(format!("{:?} / {backend:?}", self.server));
+            }
         });
         if !active {
             ui.horizontal_wrapped(|ui| {
@@ -248,10 +309,11 @@ fn intersects_clip(shape: &egui::Shape, clip: egui::Rect) -> bool {
     }
 }
 
-fn paint_annotations(
+fn paint_preview(
     painter: &egui::Painter,
     bounds: egui::Rect,
     display: egui::Vec2,
+    video: Option<egui::TextureId>,
     items: &[OverlayDrawable],
 ) -> PaintCounts {
     let mut counts = PaintCounts::default();
@@ -262,6 +324,14 @@ fn paint_annotations(
     let scale = (bounds.size() / display).min_elem();
     let canvas = egui::Rect::from_center_size(bounds.center(), display * scale);
     let painter = painter.with_clip_rect(canvas);
+    if let Some(texture) = video {
+        painter.image(
+            texture,
+            canvas,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
     let clip = painter.clip_rect();
     let point = |p: &CommandPoint, unit: bool| {
         let pos = egui::vec2(p.x as f32, p.y as f32);
@@ -435,6 +505,117 @@ mod tests {
     }
 
     #[test]
+    fn ghost_texture_refreshes_once_per_frame_and_clears_on_disconnect() {
+        let (ctx, mut app) = launcher();
+        let frame = Arc::new(GhostFrame { width: 2, height: 1, rgba: vec![255, 0, 0, 255, 0, 0, 255, 255] });
+        assert_eq!(ghost_image(&frame, 1).pixels(), [Color32::RED]);
+        let draw = |app: &mut OpenDyvGui, frame: Arc<GhostFrame>| {
+            let mut output = ctx.run_ui(Default::default(), |ui| app.update_video(ui.ctx(), Some(frame.clone())));
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            output.textures_delta.clear();
+            uploads
+        };
+        let uploads = draw(&mut app, frame.clone());
+        let id = app.video.as_ref().unwrap().texture.id();
+        let image = &uploads[&id][0].image;
+        let egui::ImageData::Color(image) = image;
+        assert_eq!(image.pixels(), [Color32::RED, Color32::BLUE]);
+        assert!(!draw(&mut app, frame).contains_key(&id));
+        let next = Arc::new(GhostFrame { width: 2, height: 1, rgba: vec![255; 8] });
+        assert!(draw(&mut app, next).contains_key(&id));
+        app.update_video(&ctx, None);
+        assert!(app.video.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ghost_preview_is_watch_only_with_ink_on_top() {
+        use opendyv_auth::{AuthSource, Credentials};
+        use opendyv_lab::mock::{MockConfig, MockPeer, MockServer};
+        if opendyv_platform::probe_ghost_readiness().check.status != opendyv_platform::ReadinessStatus::Ready {
+            return;
+        }
+        let peer = MockPeer::new();
+        let server =
+            MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+        let args = crate::Cli::try_parse_from([
+            "opendyv",
+            "gui",
+            "--ghost",
+            "--ghost-size",
+            "640x400",
+            "--dry-run",
+            "--no-audio",
+            "--no-ice-servers",
+            "--signaling-url",
+            &server.signaling_url(),
+        ])
+        .unwrap();
+        let crate::Commands::Gui(args) = args.command else { unreachable!() };
+        let (ctx, mut app) = launcher();
+        app.session = Session::new(args.into());
+        assert!(app.session.sharing_notice().contains("ghost desktop"));
+        app.session
+            .submit(&ctx, Some("inspect"), async {
+                Ok(Credentials { access_token: "synthetic".into(), account_id: None, source: AuthSource::EnvVar })
+            })
+            .unwrap();
+        peer.wait_for_received(1, std::time::Duration::from_secs(15)).await.unwrap();
+        app.session.poll(&ctx);
+        let executor = dry_executor(app.session.overlay.clone());
+        assert!(
+            execute(&executor, json!({"type":"computer.ink","tool":"pen","points":[[0.25,0.5],[0.75,0.5]]})).await.ok
+        );
+        let render = |app: &mut OpenDyvGui, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(520., 520.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.preview(ui),
+            )
+        };
+        let mut output = render(&mut app, vec![]);
+        output.textures_delta.clear();
+        let texture = app.video.as_ref().unwrap().texture.id();
+        let mut shapes = output.shapes.iter();
+        let canvas = shapes
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(mesh) if mesh.texture_id == texture => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+            .unwrap();
+        assert!((canvas.aspect_ratio() - 1.6).abs() < 0.001);
+        let path = shapes
+            .find_map(|s| match &s.shape {
+                Shape::Path(path) => Some(path),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(path.points, [canvas.lerp_inside(vec2(0.25, 0.5)), canvas.lerp_inside(vec2(0.75, 0.5))]);
+        let pos = canvas.center();
+        render(
+            &mut app,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        )
+        .textures_delta
+        .clear();
+        assert!(!ctx.egui_is_using_pointer());
+        drop(app);
+        peer.shutdown().await;
+        server.shutdown().await;
+    }
+
+    #[test]
     fn paste_edits_only_the_focused_prompt_at_the_caret_or_selection() {
         let (ctx, mut app) = launcher();
         input(&ctx, &mut app, vec![Event::Paste("ignored".into())]);
@@ -488,7 +669,7 @@ mod tests {
         let bounds = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 200.0));
         let canvas = Rect::from_min_size(pos2(10.0, 70.0), vec2(200.0, 100.0));
         let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
-            counts = paint_annotations(ui.painter(), bounds, vec2(400.0, 200.0), &state.snapshot());
+            counts = paint_preview(ui.painter(), bounds, vec2(400.0, 200.0), None, &state.snapshot());
         });
         output.textures_delta.clear();
         let shapes = output

@@ -1,0 +1,136 @@
+use super::*;
+use clap::Parser;
+use opendyv_platform::{ReadinessStatus, probe_ghost_readiness};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+const WAIT: Duration = Duration::from_secs(15);
+
+fn options(server: &MockServer) -> RunOptions {
+    let args = crate::Cli::try_parse_from([
+        "opendyv",
+        "run",
+        "--ghost",
+        "--ghost-size",
+        "640x400",
+        "--no-audio",
+        "--no-ice-servers",
+        "--signaling-url",
+        &server.signaling_url(),
+        "inspect",
+    ])
+    .unwrap();
+    let crate::Commands::Run(args) = args.command else { unreachable!() };
+    args.into()
+}
+
+#[tokio::test]
+async fn failed_launch_never_connects() {
+    if probe_ghost_readiness().check.status != ReadinessStatus::Ready {
+        return;
+    }
+    let server = MockServer::start(MockConfig::default()).await.unwrap();
+    let mut opts = options(&server);
+    opts.ghost.as_mut().unwrap().launch = vec![Box::new(["opendyv-missing-app".into()])];
+    let err = run_with_hooks(opts, async { Ok(synthetic_creds()) }, None, std::future::pending()).await.unwrap_err();
+    assert!(err.to_string().contains("--launch #1 failed"), "{err}");
+    assert!(server.requests().is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ghost_lives_through_input_and_video_then_stops_on_every_exit() {
+    if probe_ghost_readiness().check.status != ReadinessStatus::Ready {
+        return;
+    }
+    for exit in ["stop", "quit", "cancel", "error", "drop"] {
+        tokio::time::timeout(WAIT, session(exit)).await.unwrap_or_else(|_| panic!("timeout during {exit}"));
+    }
+}
+
+async fn session(exit: &str) {
+    let peer = MockPeer::new();
+    let server =
+        MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+    let mut opts = options(&server);
+    let dry = exit == "quit";
+    opts.dry_run = dry;
+    let ghost = opts.ghost.as_mut().unwrap();
+    let preview = ghost.preview.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("fixture");
+    fs::write(
+        &app,
+        r#"#!/bin/sh
+printf '%s' "$XDG_RUNTIME_DIR" > "$1"
+exec sleep 60
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["first", "second app"] {
+        ghost.launch.push(Box::new([app.display().to_string(), dir.path().join(name).display().to_string()]));
+    }
+    let (tx, input) = mpsc::channel(1);
+    let (cancel, stopped) = oneshot::channel();
+    let (events, mut observed) = mpsc::unbounded_channel();
+    let hooks = SessionHooks {
+        confirm: None,
+        quiet_stdout: false,
+        overlay: Arc::default(),
+        input,
+        observe: Arc::new(move |e| events.send(e).unwrap()),
+    };
+    let mut run = Box::pin(run_with_hooks(opts, async { Ok(synthetic_creds()) }, Some(hooks), async {
+        stopped.await.unwrap();
+    }));
+    let exercise = async {
+        let Some(SessionEvent::Target { width, height, backend }) = observed.recv().await else { panic!() };
+        assert_eq!((width, height), (640, 400));
+        assert_eq!(backend, if dry { InputBackendKind::DryRun } else { InputBackendKind::LinuxGhost });
+        assert!(matches!(peer.wait_for_received(1, WAIT).await.unwrap(),
+            ClientEvent::InputTextAppend { text, .. } if text == "inspect"));
+        peer.wait_until(WAIT, |o| o.video.iter().any(|v| v.dimensions == Some((640, 400)))).await.unwrap();
+        let frame = preview.latest().unwrap();
+        assert_eq!((frame.width, frame.height), (640, 400));
+        let runtime = PathBuf::from(fs::read_to_string(dir.path().join("first")).unwrap());
+        assert_eq!(runtime, PathBuf::from(fs::read_to_string(dir.path().join("second app")).unwrap()));
+        assert!(runtime.join("bus").exists());
+        assert_eq!(runtime.join("eis").exists(), !dry);
+        peer.act(vec![PeerAction::commands(1, vec![ready_update("move", parse_dsl_line("move 10,20").unwrap())])])
+            .await
+            .unwrap();
+        peer.wait_until(WAIT, |o| !o.command_result_messages.is_empty()).await.unwrap();
+        while let Some(event) = observed.recv().await {
+            if let SessionEvent::CommandResult { ok, .. } = event {
+                assert!(ok);
+                break;
+            }
+        }
+        runtime
+    };
+    let runtime = tokio::select! {
+        result = &mut run => panic!("early exit during {exit}: {result:?}"),
+        runtime = exercise => runtime,
+    };
+    match exit {
+        "quit" => tx.send(StdinLine::now("/quit")).await.unwrap(),
+        "cancel" => cancel.send(()).unwrap(),
+        "error" => peer.act(vec![PeerAction::error("fatal", "synthetic failure")]).await.unwrap(),
+        "stop" => peer
+            .act(vec![PeerAction::commands(2, vec![ready_update("stop", CommandBody::empty(CommandKind::Stop))])])
+            .await
+            .unwrap(),
+        "drop" => {}
+        _ => unreachable!(),
+    }
+    if exit != "drop" {
+        let result = (&mut run).await;
+        assert_eq!(result.is_err(), exit == "error", "{exit}: {result:?}");
+    }
+    drop(run);
+    assert!(!runtime.exists(), "ghost survived {exit}");
+    peer.shutdown().await;
+    server.shutdown().await;
+}

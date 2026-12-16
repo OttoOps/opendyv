@@ -22,8 +22,9 @@ use opendyv_auth::{
 };
 use opendyv_platform::{
     AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot, DesktopCommandExecutor,
-    DisplayDiscovery, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, H264ScreenCapturer,
-    InputBackendKind, OverlayState, PlatformError, detect_display_server, detect_input_backend, list_displays_detailed,
+    DisplayDiscovery, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, GhostDesktop, GhostPreview,
+    H264ScreenCapturer, InputBackendKind, OverlayState, PlatformError, detect_display_server, detect_input_backend,
+    list_displays_detailed,
 };
 use opendyv_protocol::{
     ClientEvent, CloseReason, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming,
@@ -46,7 +47,26 @@ const MAX_STDIN_LINE_BYTES: usize = 64 * 1024;
 const NTP_UNIX_EPOCH_OFFSET_MS: u64 = 2_208_988_800_000;
 
 #[derive(Clone)]
+pub struct GhostOptions {
+    pub size: (u32, u32),
+    pub launch: Vec<Box<[String]>>,
+    pub preview: GhostPreview,
+}
+
+impl GhostOptions {
+    async fn start(&self, dry_run: bool) -> Result<GhostDesktop> {
+        let mut desktop = GhostDesktop::start(self.size.0, self.size.1, dry_run)?;
+        for (i, argv) in self.launch.iter().enumerate() {
+            tokio::task::yield_now().await;
+            desktop.launch(argv).map_err(|err| anyhow!("--launch #{} failed: {err}", i + 1))?;
+        }
+        Ok(desktop)
+    }
+}
+
+#[derive(Clone)]
 pub struct RunOptions {
+    pub ghost: Option<GhostOptions>,
     pub initial_prompt: Option<String>,
     pub signaling_url: Option<String>,
     pub backend_url: Option<String>,
@@ -562,8 +582,18 @@ struct SessionCapture {
 }
 
 impl SessionCapture {
-    fn open(display: DisplayInfo, max_width: u32, fps: u32, cancel: &AtomicBool) -> Result<Self, PlatformError> {
-        let video = H264ScreenCapturer::open_display_cancellable(&display, max_width, fps, Some(cancel))?;
+    fn open(
+        target: ExecutorConfig,
+        preview: GhostPreview,
+        max_width: u32,
+        fps: u32,
+        cancel: &AtomicBool,
+    ) -> Result<Self, PlatformError> {
+        let display = target.display;
+        let video = match target.ghost {
+            Some(ghost) => ghost.open_capture(max_width, fps, preview)?,
+            None => H264ScreenCapturer::open_display_cancellable(&display, max_width, fps, Some(cancel))?,
+        };
         let mut capture = Self { video, display };
         capture.frame(cancel)?;
         capture.video.request_keyframe();
@@ -4415,18 +4445,26 @@ async fn run_authenticated(
         result = resolve_session_target(creds, opts.signaling_url, opts.backend_url.as_deref(), opts.no_discovery, opts.model) => result?,
     };
 
-    let detected_backend = (!opts.dry_run).then(|| detect_input_backend(detect_display_server()));
-    let primary = session_display(detected_backend, opts.no_video, list_displays_detailed())?;
+    let desktop = if let Some(ghost) = &opts.ghost {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => return Ok(()),
+            result = ghost.start(opts.dry_run) => Some(result?),
+        }
+    } else {
+        None
+    };
+    let config = match &desktop {
+        Some(ghost) => ghost.target().executor_config(opts.dry_run),
+        None => {
+            let force_backend = (!opts.dry_run).then(|| detect_input_backend(detect_display_server()));
+            let display = session_display(force_backend, opts.no_video, list_displays_detailed())?;
+            ExecutorConfig { dry_run: opts.dry_run, display, ghost: None, force_backend }
+        }
+    };
+    let primary = &config.display;
     let overlay = hooks.as_ref().map(|hooks| hooks.overlay.clone()).unwrap_or_default();
-    let executor = DesktopCommandExecutor::new(
-        ExecutorConfig {
-            dry_run: opts.dry_run,
-            display: primary.clone(),
-            ghost: None,
-            force_backend: detected_backend,
-        },
-        Arc::clone(&overlay),
-    )?;
+    let executor = DesktopCommandExecutor::new(config.clone(), Arc::clone(&overlay))?;
 
     info!(
         display_width = primary.width,
@@ -4461,11 +4499,12 @@ async fn run_authenticated(
 
     let (frame_tx, mut frame_rx) = mpsc::channel(4);
     let fps = opts.fps.max(1);
+    let preview = opts.ghost.map(|ghost| ghost.preview).unwrap_or_default();
     let startup = connect_with_capture(
         opts.no_video,
         Duration::from_secs_f64(1.0 / f64::from(fps)),
         frame_tx,
-        move |cancel| SessionCapture::open(primary, opts.max_width, fps, cancel),
+        move |cancel| SessionCapture::open(config, preview, opts.max_width, fps, cancel),
         async |shutdown| {
             SkydiveSession::connect_cancellable(creds, cfg, shutdown)
                 .await
@@ -4585,6 +4624,8 @@ async fn run_authenticated(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(target_os = "linux")]
+    mod ghost;
     mod inbound_audio;
     mod recording;
 
