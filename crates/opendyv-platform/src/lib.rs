@@ -9,6 +9,7 @@ pub mod linux_probe;
 pub mod overlay;
 #[cfg(target_os = "linux")]
 mod perfuncted;
+pub mod privacy;
 #[cfg(target_os = "linux")]
 mod wayland_portal;
 #[cfg(any(target_os = "linux", test))]
@@ -40,6 +41,12 @@ pub use linux_probe::{
     PortalScreenCastProbe, ReadinessCheck, ReadinessStatus, evaluate_platform_readiness, probe_ghost_readiness,
 };
 pub use overlay::{OverlayDrawable, OverlayError, OverlayOutcome, OverlayState};
+pub use privacy::{
+    AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, Hotkey, InputGate, InputGateConfig,
+    MaskStyle, NormalizedRect, PolicyEdit, PolicyError, PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyPolicy,
+    PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope,
+    SensitiveAppPreset, Shield, WindowIdentity,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
