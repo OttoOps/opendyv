@@ -84,6 +84,7 @@ pub(crate) const KEY_F9: u32 = 67;
 pub(crate) const KEY_F10: u32 = 68;
 pub(crate) const KEY_F11: u32 = 87;
 pub(crate) const KEY_F12: u32 = 88;
+#[cfg(not(target_os = "macos"))]
 pub(crate) const KEY_SYSRQ: u32 = 99;
 pub(crate) const KEY_HOME: u32 = 102;
 pub(crate) const KEY_UP: u32 = 103;
@@ -93,9 +94,11 @@ pub(crate) const KEY_RIGHT: u32 = 106;
 pub(crate) const KEY_END: u32 = 107;
 pub(crate) const KEY_DOWN: u32 = 108;
 pub(crate) const KEY_PAGEDOWN: u32 = 109;
+#[cfg(not(target_os = "macos"))]
 pub(crate) const KEY_INSERT: u32 = 110;
 pub(crate) const KEY_DELETE: u32 = 111;
 pub(crate) const KEY_LEFTMETA: u32 = 125;
+#[cfg(not(target_os = "macos"))]
 pub(crate) const KEY_COMPOSE: u32 = 127;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
