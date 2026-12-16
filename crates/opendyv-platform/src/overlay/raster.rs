@@ -516,7 +516,7 @@ impl Shape {
     fn cost(&self, space: &Space, bounds: Bounds) -> usize {
         let area = bounds.width() * bounds.height();
         match self {
-            Self::Rect { paints, .. } | Self::Circle { paints, .. } => 2 * area * paints.layers(),
+            Self::Rect { paints, .. } | Self::Circle { paints, .. } => 3 * area * paints.layers(),
             Self::Path { points, half, .. } => {
                 segments(points, half + 1.0, space, bounds).fold(2 * area, |cost, (a, b, rows)| {
                     let columns = (row_reach(a, b, half + 1.0).ceil() as usize).min(rows.width());
@@ -828,6 +828,21 @@ mod tests {
         assert_eq!(frame.at(40, 20), BLUE);
         assert_eq!(frame.at(40, 700), BLUE);
         assert_eq!(frame.at(640, 360), BLACK);
+    }
+
+    #[test]
+    fn budget_counts_every_pass_over_a_fill() {
+        let overlay = Arc::new(OverlayState::new());
+        for fill in ["#f00", "#0000ff80"] {
+            let mut rect = CommandBody::empty(CommandKind::Fill);
+            rect.from = Some(CommandPoint { x: 0.0, y: 0.0 });
+            rect.to = Some(CommandPoint { x: 1279.0, y: 719.0 });
+            rect.style = Some(CommandStyle { fill: Some(fill.into()), ..Default::default() });
+            overlay.apply_command(&rect);
+        }
+        let mut frame = Frame::new(3840, 2160, BLACK);
+        frame.paint(&mut Annotations::new(overlay), &display(1280, 720));
+        assert_eq!(frame.at(1920, 1080), [0, 0, 128, 255]);
     }
 
     #[test]
