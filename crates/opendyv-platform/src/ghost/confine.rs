@@ -205,6 +205,8 @@ fn restrict(ruleset: RawFd, filter: &[libc::sock_filter]) -> io::Result<()> {
 
 /// Landlock does not cover metadata, so a seccomp filter refuses the calls that change it on any file.
 /// Some filesystem ioctls change metadata without the write direction bit, so whole ioctl families are refused.
+/// `clone3` could start a process in another cgroup, beyond freeze and kill, so it reports ENOSYS and libc falls
+/// back to `clone`, which cannot choose a cgroup.
 mod filter {
     use anyhow::{Result, bail};
 
@@ -233,6 +235,7 @@ mod filter {
         Allow,
         Deny,
         Kill,
+        Unsupported,
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -283,6 +286,7 @@ mod filter {
         if cfg!(target_arch = "x86_64") {
             body.push((JGE, X32, To::Kill, To::Next));
         }
+        body.push((JEQ, libc::SYS_clone3 as u32, To::Unsupported, To::Next));
         body.extend(denied().into_iter().map(|call| (JEQ, call as u32, To::Deny, To::Next)));
         body.extend([
             (JEQ, libc::SYS_ioctl as u32, To::Next, To::Allow),
@@ -298,6 +302,7 @@ mod filter {
                 To::Allow => end,
                 To::Deny => end + 1,
                 To::Kill => end + 2,
+                To::Unsupported => end + 3,
             };
             (target - at - 1) as u8
         };
@@ -310,6 +315,7 @@ mod filter {
             libc::sock_filter { code: RET, jt: 0, jf: 0, k: libc::SECCOMP_RET_ALLOW },
             libc::sock_filter { code: RET, jt: 0, jf: 0, k: libc::SECCOMP_RET_ERRNO | libc::EPERM as u32 },
             libc::sock_filter { code: RET, jt: 0, jf: 0, k: libc::SECCOMP_RET_KILL_PROCESS },
+            libc::sock_filter { code: RET, jt: 0, jf: 0, k: libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32 },
         ]);
         Ok(program)
     }
@@ -420,7 +426,7 @@ mod tests {
             let mut policy = [0u8; 12];
             // SAFETY: every call gets a valid descriptor, a valid C string or a valid out buffer.
             unsafe {
-                [
+                let errors = [
                     errno(libc::fchmod(raw, 0o600).into()),
                     errno(libc::fchown(raw, libc::getuid(), libc::getgid()).into()),
                     errno(libc::futimens(raw, std::ptr::null()).into()),
@@ -436,13 +442,22 @@ mod tests {
                     errno(libc::ioctl(dir.as_raw_fd(), 0x800c_6613, policy.as_mut_ptr()).into()),
                     errno(libc::ioctl(raw, 0x8008_6601, &mut flags).into()),
                     errno(libc::ioctl(raw, 0x4004_7211, &mut flags).into()),
-                ]
+                ];
+                let mut args = [0u64; 11];
+                args[0] = 0x2_0000_0000;
+                args[10] = raw as u64;
+                let clone3 = errno(libc::syscall(libc::SYS_clone3, args.as_mut_ptr(), size_of_val(&args)));
+                let spawned = std::process::Command::new("/bin/true").status().unwrap().success();
+                (errors, clone3, spawned)
             }
         })
         .join()
         .unwrap();
         drop(ruleset);
+        let (errors, clone3, spawned) = errors;
         assert_eq!(errors, [Some(libc::EPERM); 15]);
+        assert_eq!(clone3, Some(libc::ENOSYS));
+        assert!(spawned);
         let after = fs::metadata(&outside).unwrap();
         assert_eq!(after.permissions(), before.permissions());
         assert_eq!(after.modified().unwrap(), before.modified().unwrap());
