@@ -676,7 +676,7 @@ fn validate_rgba_frame(width: usize, height: usize, rgba: &[u8]) -> Result<(), P
 
 /// Resamples an RGBA8 buffer from `src_w x src_h` to `dst_w x dst_h` using a separable
 /// bilinear/triangle filter. Returns `PlatformError::Capture` on invalid dimensions or buffer size.
-fn resample_rgba_triangle(
+pub(crate) fn resample_rgba_triangle(
     src: &[u8],
     src_w: usize,
     src_h: usize,

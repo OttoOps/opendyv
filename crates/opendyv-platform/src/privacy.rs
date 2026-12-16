@@ -6,6 +6,12 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
+mod masker;
+
+pub use masker::{
+    CURTAIN_CAPTION, DesktopRect, ExclusionRect, LABEL_INK, MASK_FILL, MaskGeometry, MaskPlan, Masker, PixelRect,
+};
+
 const RECT_EDGE_TOLERANCE: f64 = 1e-9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
