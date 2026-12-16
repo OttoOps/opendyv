@@ -98,6 +98,7 @@ async fn cli_run_exits_cleanly_on_stop_disconnect_and_quit_against_mock_peer() {
         assert!(!stdout.contains("synthetic-cli-token"), "token leaked in stdout: {stdout}");
         assert!(!stderr.contains("synthetic-cli-token"), "token leaked in stderr: {stderr}");
         assert!(!stderr.contains("inbound_audio "));
+        assert!(!stderr.contains("Outbound audio "), "{stderr}");
         assert!(stderr.contains("startup_timing"), "expected startup_timing log in stderr: {stderr}");
         assert!(stderr.contains("command_timing"), "expected command_timing log in stderr: {stderr}");
 
@@ -340,7 +341,7 @@ async fn cli_run_no_audio_negotiates_headless_without_audio_track() {
         MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
     let runtime = empty_runtime_dir();
     let child = headless_audio_command(&server, &runtime)
-        .args(["--no-audio", "--audio-summary"])
+        .args(["--no-audio", "--audio-summary", "--outbound-audio-summary"])
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
@@ -362,6 +363,10 @@ async fn cli_run_no_audio_negotiates_headless_without_audio_track() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(stderr.matches("inbound_audio ").count(), 1);
     assert!(stderr.contains("inbound_audio outcome=disabled sink=off recv=false"));
+    assert!(
+        stderr.contains("Outbound audio final capture=disabled negotiated_send=false peak=none rms=none"),
+        "{stderr}"
+    );
     assert!(stderr.contains("Audio disabled (--no-audio)"), "expected --no-audio log in stderr: {stderr}");
     assert!(!stderr.contains("Started microphone audio capture"), "must not open capture under --no-audio: {stderr}");
     assert!(!stderr.contains("Started audio playback output"), "must not open playback under --no-audio: {stderr}");
@@ -378,8 +383,11 @@ async fn cli_run_degrades_gracefully_without_audio_devices_and_handles_audio_cle
     let server =
         MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
     let runtime = empty_runtime_dir();
-    let mut child =
-        headless_audio_command(&server, &runtime).arg("--audio-summary").stdin(Stdio::piped()).spawn().unwrap();
+    let mut child = headless_audio_command(&server, &runtime)
+        .args(["--audio-summary", "--outbound-audio-summary"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
 
     let mut stdin = child.stdin.take().unwrap();
     let stderr_pipe = child.stderr.take().unwrap();
@@ -431,6 +439,10 @@ async fn cli_run_degrades_gracefully_without_audio_devices_and_handles_audio_cle
         .expect("opendyv run did not exit on /quit after headless audio degradation")
         .unwrap();
     let stderr = tokio::time::timeout(WAIT, stderr_task).await.unwrap().unwrap();
+    assert!(
+        stderr.contains("Outbound audio final capture=unavailable negotiated_send=true peak=none rms=none"),
+        "{stderr}"
+    );
     assert!(status.success(), "opendyv run exited with {status:?}, stderr:\n{stderr}");
     let summaries: Vec<_> = stderr.lines().filter(|line| line.starts_with("inbound_audio ")).collect();
     assert_eq!(summaries.len(), 1, "{stderr}");

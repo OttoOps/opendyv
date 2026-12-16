@@ -161,6 +161,9 @@ session ends the run.
   local even with `--telemetry-report` enabled. It contains counts and status
   only, with no audio, transcripts or identifiers. See
   [Visual replies without sound](troubleshooting.md#visual-replies-without-sound).
+- `--outbound-audio-summary` logs [microphone levels and local Opus writes](troubleshooting.md#check-outbound-audio)
+  to stderr at info level every five seconds and once at shutdown. This flag is
+  off by default. It works with `--no-audio` and sends no diagnostics to the peer.
 - `--telemetry-report`: send batched startup and command timing as
   `telemetry.report` events over the DataChannel. Off by default.
 - `--ice-server <URL>`: repeatable `stun:host[:port]` URL replacing the default

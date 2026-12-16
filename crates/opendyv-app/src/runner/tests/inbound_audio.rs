@@ -30,7 +30,7 @@ impl Loopback {
                 None => Ok((sink, AudioStreamFormat { sample_rate: 48_000, channels: 2, device_name: None })),
             },
         );
-        assert!(timeout(WAIT, audio.next_activity()).await.unwrap().is_none());
+        assert!(matches!(timeout(WAIT, audio.next_activity()).await.unwrap(), AudioActivity::Idle));
         Self { server, peer, session, audio, summary, output }
     }
 
