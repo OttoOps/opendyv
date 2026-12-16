@@ -40,20 +40,30 @@ so it cannot change a terminal, input device or display it can read.
 Applications start in the workspace.
 
 Landlock does not cover file metadata, so the seccomp filter refuses
-the calls that change it on any file: `chmod`, `chown`, timestamp and
-extended attribute calls, and every `ioctl` of the generic, XFS, btrfs,
-f2fs, FAT, bcachefs and OCFS2 filesystem families. Some of those change
-metadata without the write direction bit, such as setting an fscrypt
-policy, so the filter refuses the read-only ones too. It also refuses `io_uring`, which could reach those
-operations without a system call, and answers `clone3` with `ENOSYS`,
-because `CLONE_INTO_CGROUP` could start a process outside the ghost's
-cgroup, beyond freeze and kill. libc then falls back to `clone`, which
-cannot choose a cgroup. Native AIO (`io_setup`, `io_submit`) also
-reports `ENOSYS`, because a request submitted before a freeze could
-still write afterwards. The filter also refuses `TIOCSTI` and
-`TIOCLINUX`, which could type commands into a terminal outside the
-ghost. A system call from another
-architecture ABI kills the process.
+the calls that change it on any file: `chmod`, `chown`, and the
+timestamp and extended attribute calls. Filesystems keep adding `ioctl`
+requests that change metadata through a read-only descriptor, such as
+setting an fscrypt or CephFS layout policy. So the filter lets through
+only the `ioctl` families that cannot reach file metadata: terminal and
+`FIO*` requests, sockets, wireless, namespaces, dma-buf, sync files,
+userfaultfd, seccomp notification and the generic block size query.
+Every other `ioctl` reports `ENOTTY`, as if the file did not support it.
+
+The filter also:
+
+- refuses `io_uring`, which could reach those operations without a
+  system call;
+- answers `clone3` with `ENOSYS`, because `CLONE_INTO_CGROUP` could
+  start a process outside the ghost's cgroup, beyond freeze and kill;
+  libc then falls back to `clone`, which cannot choose a cgroup;
+- answers native AIO (`io_setup`, `io_submit`) with `ENOSYS`, because a
+  request submitted before a freeze could still write afterwards;
+- refuses System V shared memory, message queues and semaphores, and
+  POSIX message queues, which Landlock does not scope and which reach
+  other processes of the same user;
+- refuses `TIOCSTI` and `TIOCLINUX`, which could type commands into a
+  terminal outside the ghost;
+- kills the process on a system call from another architecture ABI.
 
 The private bus of a confined ghost loads a configuration with no
 service directories, so an application cannot get a service activated
@@ -91,9 +101,10 @@ Applications cannot write to `/tmp`, `/dev/shm` or devices other than
 `/dev/null`, and cannot connect to the user's audio server, system bus,
 or other local services on pathname or abstract sockets. Programs lose
 those features inside a branch. Programs that change file modes,
-timestamps or extended attributes, or read filesystem flags, get
-`EPERM`, also inside the workspace, so an editor that preserves a file's
-mode on save may report an error.
+timestamps or extended attributes get `EPERM`, and filesystem
+`ioctl` requests such as reading file flags get `ENOTTY`, also inside
+the workspace. An editor that preserves a file's mode on save may report
+an error. Programs that need System V or POSIX IPC lose it.
 
 Network access is unchanged, so a branch can still reach local TCP and
 UDP services, and a service listening there could write on its behalf.
