@@ -116,6 +116,9 @@ impl GhostDesktop {
     pub fn start_confined(_: u32, _: u32, _: &Path) -> Result<Self, PlatformError> {
         Err(unsupported())
     }
+    pub fn reap_stale() -> Result<(), PlatformError> {
+        Err(unsupported())
+    }
     pub fn open_input(&self) -> Result<GhostInput, PlatformError> {
         Err(unsupported())
     }
@@ -134,6 +137,10 @@ impl GhostDesktop {
 impl GhostDesktop {
     pub fn start(width: u32, height: u32, dry_run: bool) -> Result<Self, PlatformError> {
         Self::start_inner(width, height, dry_run, None).map_err(ghost_error)
+    }
+
+    pub fn reap_stale() -> Result<(), PlatformError> {
+        supervisor::reap_stale().map_err(ghost_error)
     }
 
     /// Starts a ghost whose applications can write only below `workspace` and their private ghost directory.

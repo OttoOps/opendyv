@@ -10,13 +10,12 @@ use uuid::Uuid;
 
 use super::ghost_image;
 use crate::fork::cli::default_storage;
-use crate::fork::control::{Closing, Command, Event, Outcome, Row, Setup, State, View, drive};
-use crate::fork::ghost::GhostRunner;
+use crate::fork::control::{Closing, Command, Event, Outcome, Prepare, Row, Setup, State, View, drive};
+use crate::fork::ghost::{GhostRunner, preflight};
 use crate::fork::manager::BranchRunner;
 use crate::runner::RunOptions;
 
 const THUMBNAIL: usize = 160;
-const LISTED_FILES: usize = 200;
 const STOP_WAIT: Duration = Duration::from_secs(30);
 const DEFAULT_SIZE: (u32, u32) = (1280, 800);
 
@@ -97,10 +96,10 @@ impl Panel {
         let setup = self.setup(dry_run)?;
         let size = session.ghost.as_ref().map_or(DEFAULT_SIZE, |ghost| ghost.size);
         let runner = GhostRunner::new(session.clone(), size, self.launch()?);
-        self.start_with(ctx, setup, runner)
+        self.start_with(ctx, setup, runner, Box::new(preflight))
     }
 
-    pub fn start_with<R>(&mut self, ctx: &egui::Context, setup: Setup, runner: R) -> Result<()>
+    pub fn start_with<R>(&mut self, ctx: &egui::Context, setup: Setup, runner: R, prepare: Prepare) -> Result<()>
     where
         R: BranchRunner,
         R::Guard: Send + Sync + 'static,
@@ -112,7 +111,7 @@ impl Panel {
         let runtime = tokio::runtime::Handle::current();
         let dry_run = setup.dry_run;
         let thread = thread::Builder::new().name("opendyv-fork".into()).spawn(move || {
-            runtime.block_on(drive(setup, runner, None, received, move |event| {
+            runtime.block_on(drive(setup, runner, None, prepare, received, move |event| {
                 let _ = sender.send(event);
                 repaint.request_repaint();
             }));
@@ -291,15 +290,18 @@ impl Panel {
                 );
                 egui::CollapsingHeader::new(header).id_salt("fork_checkpoint").show(ui, |ui| {
                     ui.small(format!("From {}", summary.source.display()));
-                    egui::ScrollArea::vertical().id_salt("fork_files").max_height(96.0).show(ui, |ui| {
-                        for file in summary.files.iter().take(LISTED_FILES) {
-                            let line = format!("{}  {}  {}", &file.sha256[..12], bytes(file.size), file.path);
-                            ui.label(egui::RichText::new(line).monospace().size(11.0));
-                        }
-                        if summary.files.len() > LISTED_FILES {
-                            ui.small(format!("and {} more", summary.files.len() - LISTED_FILES));
-                        }
-                    });
+                    let height = ui.text_style_height(&egui::TextStyle::Monospace);
+                    egui::ScrollArea::vertical().id_salt("fork_files").max_height(96.0).show_rows(
+                        ui,
+                        height,
+                        summary.files.len(),
+                        |ui, rows| {
+                            for file in &summary.files[rows] {
+                                let line = format!("{}  {}  {}", &file.sha256[..12], bytes(file.size), file.path);
+                                ui.label(egui::RichText::new(line).monospace().size(11.0));
+                            }
+                        },
+                    );
                 });
             }
             None => {
@@ -487,7 +489,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut fixture = Fixture::new().unwrap();
         let mut panel = Panel { open: true, ..Default::default() };
-        panel.start_with(&ctx, fixture.setup(3, false), fixture.runner()).unwrap();
+        panel.start_with(&ctx, fixture.setup(3, false), fixture.runner(), Box::new(|| Ok(()))).unwrap();
         until(&ctx, &mut panel, |panel| panel.view.summary.is_some()).await;
         let summary = panel.view.summary.as_ref().unwrap();
         assert_eq!((summary.files.len(), summary.bytes), (1, 8));
@@ -525,7 +527,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut fixture = Fixture::new().unwrap();
         let mut panel = Panel::default();
-        panel.start_with(&ctx, fixture.setup(1, true), fixture.runner()).unwrap();
+        panel.start_with(&ctx, fixture.setup(1, true), fixture.runner(), Box::new(|| Ok(()))).unwrap();
         branch(&mut fixture, &mut panel, "draft", "one").await.finish();
         until(&ctx, &mut panel, |panel| panel.view.completed().count() == 1).await;
         let (draft, review) = (id(&panel, "draft"), outcome(&panel, "draft").review);
@@ -553,7 +555,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut fixture = Fixture::new().unwrap();
             let mut panel = Panel::default();
-            panel.start_with(&ctx, fixture.setup(1, false), fixture.runner()).unwrap();
+            panel.start_with(&ctx, fixture.setup(1, false), fixture.runner(), Box::new(|| Ok(()))).unwrap();
             let running = branch(&mut fixture, &mut panel, "running", "one").await;
             panel.name = "queued".into();
             panel.instruction = "two".into();
@@ -579,7 +581,7 @@ mod tests {
         fs::write(fixture.source().join("draft.swp"), "").unwrap();
         let mut panel = Panel::default();
         assert!(panel.setup(false).unwrap_err().to_string().contains("workspace"));
-        panel.start_with(&ctx, fixture.setup(1, false), fixture.runner()).unwrap();
+        panel.start_with(&ctx, fixture.setup(1, false), fixture.runner(), Box::new(|| Ok(()))).unwrap();
         until(&ctx, &mut panel, |panel| !panel.running()).await;
         assert!(matches!(&panel.view.closed, Some(Closing::Failed(error)) if error.contains("save and close")));
         panel.launch = "\"unclosed".into();

@@ -385,10 +385,6 @@ async fn main() -> Result<ExitCode> {
     {
         check_ghost_prerequisites(&probe_ghost_readiness())?;
     }
-    #[cfg(target_os = "linux")]
-    if matches!(command, Commands::Fork(_)) {
-        check_ghost_prerequisites(&probe_ghost_readiness())?;
-    }
 
     match command {
         Commands::Update(_) if packaged => {

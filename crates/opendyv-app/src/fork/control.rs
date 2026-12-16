@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use opendyv_platform::GhostFrame;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use super::checkpoint::{Checkpoint, Manifest};
@@ -127,7 +127,7 @@ pub(crate) fn message(error: &anyhow::Error) -> String {
     opendyv_auth::sanitize_diagnostic_text(&format!("{error:#}"))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
         out
@@ -235,6 +235,15 @@ where
         Ok((row.branch.id, result.review))
     }
 
+    async fn step(&mut self, command: Command) -> Option<Closing> {
+        let closing = self.handle(command).await;
+        self.publish();
+        closing.unwrap_or_else(|error| {
+            (self.emit)(Event::Rejected(message(&error)));
+            None
+        })
+    }
+
     async fn handle(&mut self, command: Command) -> Result<Option<Closing>> {
         match command {
             Command::Branch { name, instruction, endpoint } => {
@@ -297,10 +306,32 @@ where
     }
 }
 
+pub(crate) type Prepare = Box<dyn FnOnce() -> Result<()> + Send>;
+
+type Started<R> = Result<(Summary, Manager<R>)>;
+
+fn start<R>(setup: Setup, runner: R, prepare: Prepare) -> Result<oneshot::Receiver<Started<R>>>
+where
+    R: BranchRunner,
+    R::Guard: Send + Sync + 'static,
+{
+    let (done, started) = oneshot::channel();
+    std::thread::Builder::new().name("fork-checkpoint".into()).spawn(move || {
+        let started = prepare().and_then(|()| {
+            let checkpoint = Checkpoint::capture(&setup.workspace, &setup.storage)?;
+            let summary = summary(&setup, checkpoint.manifest());
+            Ok((summary, Manager::new(checkpoint, runner, setup.max_concurrent, setup.dry_run)?))
+        });
+        let _ = done.send(started);
+    })?;
+    Ok(started)
+}
+
 pub(crate) async fn drive<R, F>(
     setup: Setup,
     runner: R,
     endpoints: Option<Endpoints>,
+    prepare: Prepare,
     mut commands: mpsc::UnboundedReceiver<Command>,
     mut emit: F,
 ) where
@@ -308,40 +339,37 @@ pub(crate) async fn drive<R, F>(
     R::Guard: Send + Sync + 'static,
     F: FnMut(Event) + Send,
 {
-    let started = {
-        let setup = setup.clone();
-        tokio::task::spawn_blocking(move || {
-            let checkpoint = Checkpoint::capture(&setup.workspace, &setup.storage)?;
-            let summary = summary(&setup, checkpoint.manifest());
-            Ok::<_, anyhow::Error>((summary, Manager::new(checkpoint, runner, setup.max_concurrent, setup.dry_run)?))
-        })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|started| started)
-    };
-    let (summary, manager) = match started {
+    let mut started = match start(setup, runner, prepare) {
         Ok(started) => started,
-        Err(error) => {
-            emit(Event::Closed(Closing::Failed(message(&error))));
-            return;
+        Err(error) => return emit(Event::Closed(Closing::Failed(message(&error)))),
+    };
+    let mut pending = VecDeque::new();
+    let (summary, manager) = loop {
+        tokio::select! {
+            started = &mut started => match started.context("fork checkpoint stopped").and_then(|started| started) {
+                Ok(started) => break started,
+                Err(error) => return emit(Event::Closed(Closing::Failed(message(&error)))),
+            },
+            command = commands.recv() => match command {
+                None | Some(Command::Stop) => return emit(Event::Closed(Closing::Stopped)),
+                Some(Command::Discard) => return emit(Event::Closed(Closing::Discarded)),
+                Some(command) => pending.push_back(command),
+            },
         }
     };
     emit(Event::Checkpoint(summary));
     let mut driver = Driver { manager, endpoints, emit, seen: HashMap::new() };
+    for command in pending {
+        if let Some(closing) = driver.step(command).await {
+            return (driver.emit)(Event::Closed(closing));
+        }
+    }
     let mut idle = false;
     loop {
         tokio::select! {
             command = commands.recv() => {
-                let command = command.unwrap_or(Command::Stop);
-                let closing = driver.handle(command).await;
-                driver.publish();
-                match closing {
-                    Ok(None) => {}
-                    Ok(Some(closing)) => {
-                        (driver.emit)(Event::Closed(closing));
-                        return;
-                    }
-                    Err(error) => (driver.emit)(Event::Rejected(message(&error))),
+                if let Some(closing) = driver.step(command.unwrap_or(Command::Stop)).await {
+                    return (driver.emit)(Event::Closed(closing));
                 }
                 idle = false;
             }
@@ -419,11 +447,15 @@ mod tests {
         }
 
         fn with_endpoints(limit: usize, dry_run: bool, endpoints: Option<Endpoints>) -> Self {
+            Self::with(limit, dry_run, endpoints, Box::new(|| Ok(())))
+        }
+
+        fn with(limit: usize, dry_run: bool, endpoints: Option<Endpoints>, prepare: Prepare) -> Self {
             let fixture = Fixture::new().unwrap();
             let setup = fixture.setup(limit, dry_run);
             let (commands, received) = mpsc::unbounded_channel();
             let (sender, events) = mpsc::unbounded_channel();
-            let driver = tokio::spawn(drive(setup, fixture.runner(), endpoints, received, move |event| {
+            let driver = tokio::spawn(drive(setup, fixture.runner(), endpoints, prepare, received, move |event| {
                 let _ = sender.send(event);
             }));
             Self { fixture, commands, events, view: View::default(), driver }
@@ -496,10 +528,62 @@ mod tests {
         fs::write(fixture.source().join(".~lock.draft#"), "").unwrap();
         let (_commands, received) = mpsc::unbounded_channel();
         let mut events = Vec::new();
-        drive(fixture.setup(1, false), fixture.runner(), None, received, |event| events.push(event)).await;
+        drive(fixture.setup(1, false), fixture.runner(), None, Box::new(|| Ok(())), received, |event| {
+            events.push(event)
+        })
+        .await;
         let [Event::Closed(Closing::Failed(reason))] = events.as_slice() else { panic!("expected one refusal") };
         assert!(reason.contains("save and close"), "{reason}");
         assert_eq!(fs::read_dir(fixture.storage()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_preflight_closes_before_any_checkpoint() {
+        let prepare: Prepare = Box::new(|| anyhow::bail!("ghost desktops are unavailable: sway is missing"));
+        let harness = Harness::with(1, false, None, prepare);
+        let (fixture, view) = harness.closed().await;
+        assert!(view.summary.is_none());
+        assert!(matches!(view.closed, Some(Closing::Failed(error)) if error.contains("sway is missing")));
+        fixture.clean(0).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_during_the_checkpoint_closes_at_once_and_commands_wait_for_it() {
+        for stop in [true, false] {
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let (entered, inside) = std::sync::mpsc::channel::<()>();
+            let prepare: Prepare = Box::new(move || {
+                entered.send(()).unwrap();
+                let _ = gate.recv();
+                Ok(())
+            });
+            let mut harness = Harness::with(1, false, None, prepare);
+            inside.recv_timeout(Duration::from_secs(5)).unwrap();
+            harness.send(Command::Branch { name: "early".into(), instruction: "one".into(), endpoint: None });
+            if stop {
+                harness.send(Command::Stop);
+                let (fixture, view) = harness.closed().await;
+                assert!(view.summary.is_none());
+                assert_eq!(view.closed, Some(Closing::Stopped));
+                release.send(()).unwrap();
+                timeout(Duration::from_secs(5), async {
+                    while fs::read_dir(fixture.storage()).unwrap().count() > 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                fixture.clean(0).unwrap();
+            } else {
+                release.send(()).unwrap();
+                let edit = harness.edit().await;
+                assert_eq!(edit.branch.name, "early");
+                harness.until(|view| view.summary.is_some() && view.pending().count() == 1).await;
+                edit.finish();
+                harness.send(Command::Discard);
+                harness.closed().await.0.clean(1).unwrap();
+            }
+        }
     }
 
     #[tokio::test]
