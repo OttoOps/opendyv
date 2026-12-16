@@ -4,7 +4,8 @@ Thank you to the people who build and maintain opendyv.
 
 - Paul Otto created the [original Rust client](https://github.com/OttoOps/opendyv/commit/3da65ce4bbe2926175719d7f6c7ee2956920eafd) and maintains the project.
 - Nicholas Skaggs added [opt-in Perfuncted input for X11 and Wayland](https://github.com/OttoOps/opendyv/pull/44).
-- Falk Pfisterer [diagnosed a Windows build failure and tested a fix](https://github.com/OttoOps/opendyv/pull/141) with MSVC.
+- Falk Pfisterer [diagnosed a Windows build failure and tested a fix](https://github.com/OttoOps/opendyv/pull/141) with MSVC,
+  and [vectorized frame resampling](https://github.com/OttoOps/opendyv/pull/145), cutting it by about 5x.
 
 ## Keeping this list current
 
