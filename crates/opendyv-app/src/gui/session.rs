@@ -17,6 +17,7 @@ const LOG_CAPACITY: usize = 100;
 #[derive(Clone, Default)]
 pub(super) struct View {
     pub target: Option<(egui::Vec2, InputBackendKind)>,
+    pub picture: Option<egui::Vec2>,
     pub connected: bool,
     pub status: String,
     pub safety: String,
@@ -31,6 +32,10 @@ impl View {
         let line = match event {
             SessionEvent::Target { width, height, backend } => {
                 self.target = Some((egui::vec2(width as f32, height as f32), backend));
+                return;
+            }
+            SessionEvent::Picture { width, height } => {
+                self.picture = Some(egui::vec2(width as f32, height as f32));
                 return;
             }
             SessionEvent::Connected => {
@@ -302,6 +307,14 @@ mod tests {
         });
         assert_eq!(view.safety, "Blocked denied");
         assert_eq!(view.log, ["Safety: Blocked denied", "Closed Some(Expired)"]);
+    }
+
+    #[test]
+    fn picture_events_set_the_preview_picture_without_logging() {
+        let mut view = View::default();
+        view.apply(SessionEvent::Picture { width: 1280, height: 720 });
+        assert_eq!(view.picture, Some(egui::vec2(1280.0, 720.0)));
+        assert!(view.log.is_empty());
     }
 
     #[test]

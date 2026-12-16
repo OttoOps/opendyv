@@ -161,4 +161,5 @@ Once the client has sent video, `move`, `click`, and `drag` coordinates address
 pixels of the last picture it sent, which can be smaller than the desktop. The client
 moves the pointer to the desktop point under each pixel and scales relative offsets
 by the same ratio. A point with both coordinates between `0` and `1` stays a fraction
-of the display.
+of the display. Pixel coordinates in drawing commands address the same picture, and
+the launcher preview draws them there.

@@ -185,7 +185,7 @@ impl Panel {
                 let scale = (area.rect.size() / size).min_elem();
                 let rect = egui::Rect::from_center_size(area.rect.center(), size * scale);
                 painter.rect_filled(rect, 0, egui::Color32::BLACK);
-                paint_preview(&painter, rect, size, None, &task.overlay.snapshot());
+                paint_preview(&painter, rect, size, None, None, &task.overlay.snapshot());
             }
             if task.consent.is_some() {
                 ui.label("Review the actions below. Live control uses your current desktop.");
