@@ -383,26 +383,95 @@ fn apply_primary_hint(
 }
 
 #[cfg(any(target_os = "linux", test))]
-#[derive(Default)]
-struct LayoutWarning(Option<String>);
+#[derive(Debug, PartialEq)]
+enum AlignmentWarning {
+    InvalidLayout(DisplayDiscovery),
+    QueryFailed(String),
+    NoUniquePrimary(DisplayDiscovery),
+    Unmatched(PrimaryHint),
+    Mismatch { index: usize, hint: PrimaryHint },
+}
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
+#[derive(PartialEq)]
+enum LayoutWarning {
+    WaylandFallback { error: String, x11: Result<DisplayDiscovery, String> },
+    InheritedSocket { wayland: DisplayDiscovery, single_output_scale: Option<u32> },
+    Alignment { reason: AlignmentWarning, wayland: DisplayDiscovery, complete: bool, single_output_scale: Option<u32> },
+}
+
+#[cfg(target_os = "linux")]
 impl LayoutWarning {
-    fn update(&mut self, warning: Option<String>) -> Option<&str> {
-        if self.0 == warning {
-            return None;
+    fn warn(&self) {
+        match self {
+            Self::WaylandFallback { error, .. } => {
+                tracing::warn!("Wayland display enumeration failed ({error}); falling back to X11 via $DISPLAY");
+            }
+            Self::InheritedSocket { .. } => {
+                tracing::warn!("Inherited WAYLAND_SOCKET active alongside $DISPLAY; marking layout non-authoritative");
+            }
+            Self::Alignment { reason, wayland, complete, single_output_scale } => match reason {
+                AlignmentWarning::InvalidLayout(_) => {
+                    tracing::warn!("XWayland RandR layout is non-authoritative or empty")
+                }
+                AlignmentWarning::QueryFailed(err) => tracing::warn!("Could not verify XWayland RandR primary ({err})"),
+                AlignmentWarning::NoUniquePrimary(_) => tracing::warn!("XWayland RandR has no unique primary"),
+                AlignmentWarning::Unmatched(hint) => {
+                    tracing::warn!("Could not match XWayland RandR primary {hint:?} to a unique Wayland output")
+                }
+                AlignmentWarning::Mismatch { index, hint } => {
+                    let matched = &wayland.displays[*index];
+                    tracing::warn!(
+                        output_id = matched.id,
+                        scale = matched.scale_factor,
+                        ?single_output_scale,
+                        complete,
+                        "Wayland output {:?} logical rect ({},{} {}x{}), mode {:?} differs from XWayland {hint:?}; XWayland input disabled (native HiDPI match={})",
+                        matched.name,
+                        matched.x,
+                        matched.y,
+                        matched.width,
+                        matched.height,
+                        wayland.physical_size(matched),
+                        wayland.wayland_hidpi_geometry_authoritative,
+                    );
+                }
+            },
         }
-        self.0 = warning;
-        self.0.as_deref()
     }
 }
 
 #[cfg(target_os = "linux")]
-fn report_layout_warning(warning: Option<String>) {
-    static LAST: std::sync::Mutex<LayoutWarning> = std::sync::Mutex::new(LayoutWarning(None));
-    let changed = LAST.lock().unwrap_or_else(|e| e.into_inner()).update(warning).map(str::to_owned);
-    if let Some(message) = changed {
-        tracing::warn!("{message}");
+#[derive(Default)]
+pub(crate) struct DisplayWarnings {
+    layout: Option<LayoutWarning>,
+    randr: Option<x11::RandrFallback>,
+}
+
+#[cfg(target_os = "linux")]
+impl DisplayWarnings {
+    pub(crate) fn discover(&mut self) -> Result<DisplayDiscovery, PlatformError> {
+        self.observe(list_linux_displays)
+    }
+
+    fn observe(
+        &mut self,
+        query: impl FnOnce(&mut Self) -> Result<DisplayDiscovery, PlatformError>,
+    ) -> Result<DisplayDiscovery, PlatformError> {
+        let mut current = Self::default();
+        let result = query(&mut current);
+        if let Some(fallback) = &current.randr
+            && current.randr != self.randr
+        {
+            fallback.warn();
+        }
+        if let Some(warning) = &current.layout
+            && current.layout != self.layout
+        {
+            warning.warn();
+        }
+        *self = current;
+        result
     }
 }
 
@@ -411,20 +480,20 @@ fn reconcile_xwayland_alignment(
     discovery: &mut DisplayDiscovery,
     x11_result: Result<DisplayDiscovery, PlatformError>,
     single_output_scale: Option<u32>,
-) -> Option<String> {
+) -> Option<AlignmentWarning> {
     let complete = std::mem::take(&mut discovery.geometry_authoritative);
     discovery.wayland_hidpi_geometry_authoritative = false;
     let x11 = match x11_result {
         Ok(x11) if x11.geometry_authoritative && !x11.displays.is_empty() => x11,
-        Ok(_) => return Some("XWayland RandR layout is non-authoritative or empty".into()),
-        Err(err) => return Some(format!("Could not verify XWayland RandR primary ({err})")),
+        Ok(x11) => return Some(AlignmentWarning::InvalidLayout(x11)),
+        Err(err) => return Some(AlignmentWarning::QueryFailed(err.to_string())),
     };
     let Some(primary) = unique_match(&x11.displays, |d| d.is_primary) else {
-        return Some("XWayland RandR has no unique primary".into());
+        return Some(AlignmentWarning::NoUniquePrimary(x11));
     };
     let hint = PrimaryHint::from(&x11.displays[primary]);
     let Some(idx) = apply_primary_hint(&mut discovery.displays, &discovery.physical_sizes, &hint) else {
-        return Some(format!("Could not match XWayland RandR primary {hint:?} to a unique Wayland output"));
+        return Some(AlignmentWarning::Unmatched(hint));
     };
     let matched = &discovery.displays[idx];
     let same_origin = (matched.x, matched.y) == (hint.x, hint.y);
@@ -449,15 +518,7 @@ fn reconcile_xwayland_alignment(
                 && matched.height.checked_mul(integer) == Some(hint.height)
         });
     discovery.wayland_hidpi_geometry_authoritative = complete && (physical_match || fractional_match);
-    Some(format!(
-        "Wayland output {:?} logical rect ({},{} {}x{}), mode {physical:?} differs from XWayland {hint:?}; XWayland input disabled (native HiDPI match={})",
-        matched.name,
-        matched.x,
-        matched.y,
-        matched.width,
-        matched.height,
-        discovery.wayland_hidpi_geometry_authoritative,
-    ))
+    Some(AlignmentWarning::Mismatch { index: idx, hint })
 }
 
 fn has_distinct_origins(displays: &[DisplayInfo]) -> bool {
@@ -496,7 +557,7 @@ pub(crate) fn has_inherited_wayland_connection() -> bool {
 pub fn list_displays_detailed() -> Result<DisplayDiscovery, PlatformError> {
     #[cfg(target_os = "linux")]
     {
-        list_linux_displays()
+        DisplayWarnings::default().discover()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -546,48 +607,20 @@ pub(crate) fn has_nonempty_env(name: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn list_linux_displays() -> Result<DisplayDiscovery, PlatformError> {
+fn list_linux_displays(warnings: &mut DisplayWarnings) -> Result<DisplayDiscovery, PlatformError> {
     let deadline = std::time::Instant::now() + DISCOVERY_TIMEOUT;
     match crate::detect_display_server() {
-        DisplayServer::Wayland => match wayland::list_wayland_displays(deadline) {
-            Ok((outputs, used_inherited_socket)) => {
-                let (mut discovery, single_output_scale) = outputs.assemble();
-                let warning = if discovery.displays.is_empty() || !has_nonempty_env("DISPLAY") {
-                    None
-                } else if used_inherited_socket {
-                    discovery.geometry_authoritative = false;
-                    Some("Inherited WAYLAND_SOCKET active alongside $DISPLAY; marking layout non-authoritative".into())
-                } else {
-                    let x11_result = x11::list_x11_displays(std::time::Instant::now() + DISCOVERY_TIMEOUT);
-                    reconcile_xwayland_alignment(&mut discovery, x11_result, single_output_scale)
-                };
-                report_layout_warning(warning);
-                Ok(discovery)
-            }
-            Err(wayland_err) => {
-                if has_nonempty_env("DISPLAY") {
-                    report_layout_warning(Some(format!(
-                        "Wayland display enumeration failed ({wayland_err}); falling back to X11 via $DISPLAY"
-                    )));
-                    // Give X11 fallback its own fresh timeout budget so a Wayland timeout does not
-                    // starve a healthy X11 server.
-                    let fallback_deadline = std::time::Instant::now() + DISCOVERY_TIMEOUT;
-                    let mut fallback = x11::list_x11_displays(fallback_deadline)?;
-                    // A Wayland session falling back to $DISPLAY may still route input via
-                    // Wayland (e.g. local ydotool) while $DISPLAY points elsewhere; preserve
-                    // fallback displays for diagnostics/inventory only.
-                    fallback.geometry_authoritative = false;
-                    Ok(fallback)
-                } else {
-                    Err(wayland_err)
-                }
-            }
-        },
+        DisplayServer::Wayland => discover_wayland(
+            wayland::list_wayland_displays(deadline),
+            has_nonempty_env("DISPLAY"),
+            |randr| x11::list_x11_displays(std::time::Instant::now() + DISCOVERY_TIMEOUT, randr),
+            warnings,
+        ),
         DisplayServer::X11 => {
             if !has_nonempty_env("DISPLAY") {
                 return Err(PlatformError::Capture("X11 session detected but $DISPLAY is not set".into()));
             }
-            x11::list_x11_displays(deadline)
+            x11::list_x11_displays(deadline, &mut warnings.randr)
         }
         DisplayServer::Headless | DisplayServer::Windows | DisplayServer::MacOS => Ok(DisplayDiscovery {
             displays: Vec::new(),
@@ -597,6 +630,46 @@ fn list_linux_displays() -> Result<DisplayDiscovery, PlatformError> {
             wayland_hidpi_geometry_authoritative: false,
         }),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn discover_wayland(
+    outputs: Result<(WaylandOutputs, bool), PlatformError>,
+    has_display: bool,
+    query_x11: impl FnOnce(&mut Option<x11::RandrFallback>) -> Result<DisplayDiscovery, PlatformError>,
+    warnings: &mut DisplayWarnings,
+) -> Result<DisplayDiscovery, PlatformError> {
+    let (outputs, inherited) = match outputs {
+        Ok(outputs) => outputs,
+        Err(err) if has_display => {
+            let fallback = query_x11(&mut warnings.randr);
+            warnings.layout = Some(LayoutWarning::WaylandFallback {
+                error: err.to_string(),
+                x11: fallback.as_ref().cloned().map_err(ToString::to_string),
+            });
+            let mut fallback = fallback?;
+            // Input may still route via Wayland while $DISPLAY points elsewhere.
+            fallback.geometry_authoritative = false;
+            return Ok(fallback);
+        }
+        Err(err) => return Err(err),
+    };
+    let (mut discovery, single_output_scale) = outputs.assemble();
+    if discovery.displays.is_empty() || !has_display {
+        return Ok(discovery);
+    }
+    let complete = discovery.geometry_authoritative;
+    if inherited {
+        warnings.layout = Some(LayoutWarning::InheritedSocket { wayland: discovery.clone(), single_output_scale });
+        discovery.geometry_authoritative = false;
+    } else {
+        let x11 = query_x11(&mut warnings.randr);
+        if let Some(reason) = reconcile_xwayland_alignment(&mut discovery, x11, single_output_scale) {
+            warnings.layout =
+                Some(LayoutWarning::Alignment { reason, wayland: discovery.clone(), complete, single_output_scale });
+        }
+    }
+    Ok(discovery)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1192,9 +1265,12 @@ pub(crate) mod x11 {
         )))
     }
 
-    pub(super) fn list_x11_displays(deadline: Instant) -> Result<DisplayDiscovery, PlatformError> {
+    pub(super) fn list_x11_displays(
+        deadline: Instant,
+        fallback: &mut Option<RandrFallback>,
+    ) -> Result<DisplayDiscovery, PlatformError> {
         let (conn, screen_num, _) = connect_x11_with_deadline(deadline)?;
-        list_x11_displays_on_connection(&conn, screen_num)
+        query_displays(&conn, screen_num, fallback)
     }
 
     #[cfg(test)]
@@ -1310,9 +1386,50 @@ pub(crate) mod x11 {
         }
     }
 
+    pub(super) enum RandrFallback {
+        MissingExtension,
+        GetMonitors(x11rb::x11_utils::X11Error),
+    }
+
+    impl PartialEq for RandrFallback {
+        fn eq(&self, other: &Self) -> bool {
+            match (self, other) {
+                (Self::MissingExtension, Self::MissingExtension) => true,
+                (Self::GetMonitors(a), Self::GetMonitors(b)) => a.error_code == b.error_code,
+                _ => false,
+            }
+        }
+    }
+
+    impl RandrFallback {
+        pub(super) fn warn(&self) {
+            match self {
+                Self::MissingExtension => {
+                    tracing::warn!("X11 server does not advertise the RANDR extension; using root screen fallback")
+                }
+                Self::GetMonitors(err) => {
+                    tracing::warn!("X11 RandR GetMonitors unsupported or errored ({err:?}); using root screen fallback")
+                }
+            }
+        }
+    }
+
     pub(crate) fn list_x11_displays_on_connection<C: Connection>(
         conn: &C,
         screen_num: usize,
+    ) -> Result<DisplayDiscovery, PlatformError> {
+        let mut fallback = None;
+        let result = query_displays(conn, screen_num, &mut fallback);
+        if let Some(reason) = fallback {
+            reason.warn();
+        }
+        result
+    }
+
+    fn query_displays<C: Connection>(
+        conn: &C,
+        screen_num: usize,
+        fallback: &mut Option<RandrFallback>,
     ) -> Result<DisplayDiscovery, PlatformError> {
         let screen = conn
             .setup()
@@ -1357,14 +1474,12 @@ pub(crate) mod x11 {
                     return Err(PlatformError::Capture(format!("X11 RandR GetMonitors failed: {err}")));
                 }
                 Err(ReplyError::X11Error(err)) => {
-                    tracing::warn!(
-                        "X11 RandR GetMonitors unsupported or errored ({err:?}); using root screen fallback"
-                    );
+                    *fallback = Some(RandrFallback::GetMonitors(err));
                     None
                 }
             },
             Err(ConnectionError::UnsupportedExtension) => {
-                tracing::warn!("X11 server does not advertise the RANDR extension; using root screen fallback");
+                *fallback = Some(RandrFallback::MissingExtension);
                 None
             }
             Err(err) => {
@@ -1836,6 +1951,52 @@ pub(crate) fn gnome_fractional_discovery() -> DisplayDiscovery {
     discovery
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn count_display_warnings(test: impl FnOnce(&dyn Fn() -> usize)) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing::{Event, Level, Metadata, Subscriber, span};
+
+    #[derive(Default)]
+    struct Counter(AtomicUsize);
+
+    impl Subscriber for Counter {
+        fn enabled(&self, meta: &Metadata<'_>) -> bool {
+            *meta.level() == Level::WARN && meta.target().starts_with(module_path!())
+        }
+        fn event(&self, _: &Event<'_>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    let count = Arc::new(Counter::default());
+    tracing::subscriber::with_default(count.clone(), || test(&|| count.0.load(Ordering::Relaxed)));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn discover_gnome(
+    warnings: &mut DisplayWarnings,
+    id: u32,
+    complete: bool,
+    x11_width: u32,
+) -> Result<DisplayDiscovery, PlatformError> {
+    let raw = vec![RawWaylandOutput { id, ..gnome_output() }];
+    let outputs = WaylandOutputs { raw, has_unbound_live_outputs: !complete };
+    let mut x11 = gnome_randr();
+    x11.displays[0].width = x11_width;
+    if x11_width == 3072 {
+        x11.displays[0].height = 1728;
+    }
+    warnings.observe(|sample| discover_wayland(Ok((outputs, false)), true, |_| Ok(x11), sample))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2153,21 +2314,119 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn layout_warning_tracks_changes_and_recovery() {
-        let frame = |width| {
+    fn layout_warnings_track_geometry_identity_and_completeness() {
+        count_display_warnings(|count| {
+            let mut warnings = DisplayWarnings::default();
+            for _ in 0..2 {
+                let mut one_off = DisplayWarnings::default();
+                assert_eq!(discover_gnome(&mut one_off, 7, true, 6144).unwrap(), gnome_fractional_discovery());
+            }
+            assert_eq!(count(), 2);
+            let mut output = gnome_output();
             let mut x11 = gnome_randr();
-            x11.displays[0].width = width;
-            let mut discovery = assemble_wayland_displays([gnome_output()], false);
-            reconcile_xwayland_alignment(&mut discovery, Ok(x11), Some(2))
-        };
-        let mut last = LayoutWarning::default();
-        assert!(last.update(frame(6144)).is_some());
-        assert!(last.update(frame(6144)).is_none());
-        assert!(last.update(frame(6143)).is_some());
-        assert!(last.update(frame(6143)).is_none());
-        assert!(last.update(None).is_none());
-        assert!(last.update(frame(6143)).is_some());
+            x11.displays[0].width = 6143;
+            let mut check = |output: &RawWaylandOutput, x11: &DisplayDiscovery, incomplete| {
+                let before = count();
+                for _ in 0..2 {
+                    let outputs = WaylandOutputs { raw: vec![output.clone()], has_unbound_live_outputs: incomplete };
+                    let discovery = warnings
+                        .observe(|sample| discover_wayland(Ok((outputs, false)), true, |_| Ok(x11.clone()), sample))
+                        .unwrap();
+                    assert!(!discovery.has_portal_layout());
+                    assert!(discovery.primary_for_input().is_err());
+                    assert_eq!(count(), before + 1);
+                }
+            };
+            check(&output, &x11, false);
+            check(&output, &x11, true);
+            output.id += 1;
+            check(&output, &x11, true);
+            output.wl_scale = Some(3);
+            check(&output, &x11, true);
+            output.xdg_size = Some((3000, 1700));
+            check(&output, &x11, true);
+            output.current_mode = Some((3600, 2040));
+            check(&output, &x11, true);
+            output.xdg_position = Some((-32, 0));
+            check(&output, &x11, true);
+            x11.displays[0].y += 1;
+            check(&output, &x11, true);
+            output.wl_name = Some("DP-1".into());
+            check(&output, &x11, true);
+            x11.geometry_authoritative = false;
+            check(&output, &x11, true);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discovery_failures_and_randr_fallbacks_reset_independently() {
+        use x11::RandrFallback;
+        count_display_warnings(|count| {
+            let mut warnings = DisplayWarnings::default();
+            let outputs = || WaylandOutputs { raw: vec![gnome_output()], has_unbound_live_outputs: false };
+            let error = || PlatformError::Capture("timeout".into());
+            let get_monitors = |sequence| {
+                Some(RandrFallback::GetMonitors(x11rb::x11_utils::X11Error {
+                    error_kind: x11rb::protocol::ErrorKind::Request,
+                    error_code: 1,
+                    sequence,
+                    bad_value: 0,
+                    minor_opcode: 42,
+                    major_opcode: 140,
+                    extension_name: None,
+                    request_name: None,
+                }))
+            };
+            let mut probe = |wayland, has_display, reason, fail_x11: bool| {
+                warnings.observe(|sample| {
+                    discover_wayland(
+                        wayland,
+                        has_display,
+                        |fallback| {
+                            *fallback = reason;
+                            if fail_x11 {
+                                return Err(error());
+                            }
+                            Ok(x11::assemble_x11_discovery(None, Some((6144, 3456)), 0, 1.0))
+                        },
+                        sample,
+                    )
+                })
+            };
+            for _ in 0..2 {
+                let d = probe(Ok((outputs(), false)), true, Some(RandrFallback::MissingExtension), false).unwrap();
+                assert!(!d.has_portal_layout());
+                assert_eq!(count(), 2);
+            }
+            probe(Ok((outputs(), false)), true, get_monitors(1), false).unwrap();
+            assert_eq!(count(), 3);
+            for sequence in 2..4 {
+                let d = probe(Err(error()), true, get_monitors(sequence), false).unwrap();
+                assert!(!d.geometry_authoritative);
+                assert_eq!(count(), 4);
+                assert_eq!(d.coordinate_space, DisplayCoordinateSpace::Physical);
+            }
+            for _ in 0..2 {
+                assert!(probe(Err(error()), true, None, true).is_err());
+                assert_eq!(count(), 5);
+            }
+            assert!(probe(Err(error()), false, None, true).is_err());
+            assert!(probe(Err(error()), true, None, true).is_err());
+            assert_eq!(count(), 6);
+            for _ in 0..2 {
+                assert!(!probe(Ok((outputs(), true)), true, None, true).unwrap().has_portal_layout());
+                assert_eq!(count(), 7);
+            }
+            for _ in 0..2 {
+                assert!(!probe(Ok((outputs(), false)), true, None, true).unwrap().has_portal_layout());
+                assert_eq!(count(), 8);
+            }
+            probe(Ok((outputs(), false)), true, get_monitors(1), false).unwrap();
+            assert_eq!(count(), 10);
+        });
     }
 
     #[test]

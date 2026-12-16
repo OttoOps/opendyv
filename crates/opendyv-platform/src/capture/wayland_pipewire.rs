@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -29,7 +30,7 @@ use super::{
     CaptureBackend, CaptureTarget, CapturedFrame, OpenedBackend, PipeWireStreamIdentity, resolve_capture_target,
 };
 use crate::PlatformError;
-use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, has_nonempty_env, list_displays_detailed};
+use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, DisplayWarnings, has_nonempty_env};
 
 const PORTAL_BUS_NAME: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -2121,6 +2122,7 @@ fn run_pipewire_worker(
 }
 
 struct WaylandPipeWireBackend {
+    warnings: RefCell<DisplayWarnings>,
     shared: Arc<(Mutex<SharedPipeWireState>, Condvar)>,
     cmd_tx: Option<pw::channel::Sender<PwCommand>>,
     worker: Option<JoinHandle<()>>,
@@ -2173,7 +2175,14 @@ impl WaylandPipeWireBackend {
     }
 
     fn verify_live_topology(&self) -> Result<(), PlatformError> {
-        let discovery = list_displays_detailed().map_err(annotate_wayland_capture_error)?;
+        self.verify_topology_with(DisplayWarnings::discover)
+    }
+
+    fn verify_topology_with(
+        &self,
+        discover: impl FnOnce(&mut DisplayWarnings) -> Result<DisplayDiscovery, PlatformError>,
+    ) -> Result<(), PlatformError> {
+        let discovery = discover(&mut self.warnings.borrow_mut()).map_err(annotate_wayland_capture_error)?;
         let (live_display, _) = reconcile_portal_stream_display(&discovery, &self.target, &self.stream_info)?;
         verify_wayland_display_unchanged(&self.bound_display, &live_display)
     }
@@ -2321,7 +2330,8 @@ pub(super) fn open_wayland_backend(
     if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err(PlatformError::Capture("capture shutdown cancelled Wayland portal startup".into()));
     }
-    let discovery_before = list_displays_detailed().map_err(annotate_wayland_capture_error)?;
+    let mut warnings = DisplayWarnings::default();
+    let discovery_before = warnings.discover().map_err(annotate_wayland_capture_error)?;
     if discovery_before.coordinate_space != DisplayCoordinateSpace::Logical {
         return Err(annotate_wayland_capture_error(PlatformError::Capture(
             "native Wayland display discovery failed and fell back to X11/$DISPLAY; \
@@ -2336,7 +2346,7 @@ pub(super) fn open_wayland_backend(
 
     // Re-query Wayland outputs AFTER `Start` returns so an output swap or layout change while the
     // portal dialog was open cannot match a stale snapshot to the wrong monitor.
-    let discovery_after = list_displays_detailed().map_err(annotate_wayland_capture_error)?;
+    let discovery_after = warnings.discover().map_err(annotate_wayland_capture_error)?;
     let (matched_display, fallback_source_size) =
         reconcile_portal_stream_display(&discovery_after, target, &opened_portal.stream)?;
     verify_wayland_display_unchanged(&requested_before, &matched_display)?;
@@ -2362,6 +2372,7 @@ pub(super) fn open_wayland_backend(
         .map_err(|e| PlatformError::Capture(format!("failed to spawn PipeWire capture worker thread: {e}")))?;
 
     let mut backend = WaylandPipeWireBackend {
+        warnings: RefCell::new(warnings),
         shared,
         cmd_tx: Some(cmd_tx),
         worker: Some(worker),
@@ -2982,6 +2993,7 @@ mod tests {
 
     fn test_backend() -> WaylandPipeWireBackend {
         WaylandPipeWireBackend {
+            warnings: RefCell::default(),
             shared: Arc::new((Mutex::new(SharedPipeWireState::new()), Condvar::new())),
             cmd_tx: None,
             worker: None,
@@ -2996,6 +3008,49 @@ mod tests {
             },
             bound_display: multi_monitor_discovery().displays[0].clone(),
         }
+    }
+
+    #[test]
+    fn topology_warnings_span_startup_and_frames_but_reset_on_reconnect() {
+        use crate::display::{count_display_warnings, discover_gnome};
+
+        count_display_warnings(|count| {
+            for _ in 0..2 {
+                let first = count() + 1;
+                let mut backend = test_backend();
+                let mut warnings = DisplayWarnings::default();
+                let before = discover_gnome(&mut warnings, 7, true, 6144).unwrap();
+                let after = discover_gnome(&mut warnings, 7, true, 6144).unwrap();
+                assert_eq!(before, after);
+                backend.bound_display = after.primary_display().unwrap();
+                backend.stream_info.mapping_id = None;
+                backend.stream_info.size = Some((3072, 1728));
+                backend.warnings = RefCell::new(warnings);
+                let verify = |id, complete, width| {
+                    backend.verify_topology_with(|warnings| discover_gnome(warnings, id, complete, width))
+                };
+                assert_eq!(count(), first);
+                for _ in 0..105 {
+                    verify(7, true, 6144).unwrap();
+                    assert_eq!(count(), first);
+                }
+                for _ in 0..2 {
+                    assert!(verify(7, false, 6144).is_err());
+                    assert_eq!(count(), first + 1);
+                }
+                assert!(verify(7, true, 6143).is_err());
+                assert_eq!(count(), first + 2);
+                let err = verify(8, true, 6144).unwrap_err();
+                assert!(err.to_string().contains("layout changed while capturing"));
+                assert_eq!(count(), first + 3);
+                verify(7, true, 6144).unwrap();
+                assert_eq!(count(), first + 4);
+                verify(7, true, 3072).unwrap();
+                assert_eq!(count(), first + 4);
+                verify(7, true, 6144).unwrap();
+                assert_eq!(count(), first + 5);
+            }
+        });
     }
 
     fn solid_frame(value: u8) -> DecodedRgbaFrame {
