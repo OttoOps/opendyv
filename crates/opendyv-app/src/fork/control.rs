@@ -359,7 +359,14 @@ pub(crate) async fn drive<R, F>(
     };
     emit(Event::Checkpoint(summary));
     let mut driver = Driver { manager, endpoints, emit, seen: HashMap::new() };
-    for command in pending {
+    loop {
+        while let Ok(command) = commands.try_recv() {
+            pending.push_back(command);
+        }
+        let urgent = pending.iter().position(|command| matches!(command, Command::Stop | Command::Discard));
+        let Some(command) = urgent.and_then(|at| pending.remove(at)).or_else(|| pending.pop_front()) else {
+            break;
+        };
         if let Some(closing) = driver.step(command).await {
             return (driver.emit)(Event::Closed(closing));
         }
@@ -544,6 +551,28 @@ mod tests {
         let (fixture, view) = harness.closed().await;
         assert!(view.summary.is_none());
         assert!(matches!(view.closed, Some(Closing::Failed(error)) if error.contains("sway is missing")));
+        fixture.clean(0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_sent_with_the_checkpoint_event_runs_before_buffered_branches() {
+        let fixture = Fixture::new().unwrap();
+        let (commands, received) = mpsc::unbounded_channel();
+        for name in ["one", "two"] {
+            commands.send(Command::Branch { name: name.into(), instruction: "edit".into(), endpoint: None }).unwrap();
+        }
+        let interrupt = commands.clone();
+        let mut events = Vec::new();
+        drive(fixture.setup(2, false), fixture.runner(), None, Box::new(|| Ok(())), received, |event| {
+            if matches!(event, Event::Checkpoint(_)) {
+                interrupt.send(Command::Stop).unwrap();
+            }
+            events.push(event);
+        })
+        .await;
+        let [Event::Checkpoint(_), Event::Closed(Closing::Stopped)] = events.as_slice() else {
+            panic!("expected the stop to close before any branch started")
+        };
         fixture.clean(0).unwrap();
     }
 
