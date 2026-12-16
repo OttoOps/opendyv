@@ -8,6 +8,7 @@ mod raster;
 pub(crate) use raster::Annotations;
 
 const DEFAULT_COLOR: &str = "#38BDF8";
+const DEFAULT_RGBA: [u8; 4] = [0x38, 0xbd, 0xf8, 255];
 const MAX_DRAWINGS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +58,46 @@ fn valid_point(point: &CommandPoint) -> bool {
 
 pub fn normalized(point: &CommandPoint) -> bool {
     (0.0..=1.0).contains(&point.x) && (0.0..=1.0).contains(&point.y)
+}
+
+pub fn drawing_color(value: &str) -> [u8; 4] {
+    let [r, g, b] = match value.trim().to_ascii_lowercase().as_str() {
+        "none" | "transparent" => return [0; 4],
+        "red" => [239, 68, 68],
+        "orange" => [249, 115, 22],
+        "yellow" => [234, 179, 8],
+        "green" => [34, 197, 94],
+        "cyan" => [6, 182, 212],
+        "blue" => [59, 130, 246],
+        "purple" => [168, 85, 247],
+        "pink" => [236, 72, 153],
+        "white" | "primary" => [255, 255, 255],
+        "black" => [0, 0, 0],
+        "gray" | "grey" | "secondary" => [156, 163, 175],
+        hex => return hex_color(hex).unwrap_or(DEFAULT_RGBA),
+    };
+    [r, g, b, 255]
+}
+
+fn hex_color(value: &str) -> Option<[u8; 4]> {
+    let digits = value.strip_prefix('#')?;
+    let spread = |nibble: u8| (nibble << 4) | nibble;
+    match digits.len() {
+        3 => {
+            let [r, gb] = u16::from_str_radix(digits, 16).ok()?.to_be_bytes();
+            Some([spread(r), spread(gb >> 4), spread(gb & 15), 255])
+        }
+        4 => {
+            let [rg, ba] = u16::from_str_radix(digits, 16).ok()?.to_be_bytes();
+            Some([spread(rg >> 4), spread(rg & 15), spread(ba >> 4), spread(ba & 15)])
+        }
+        6 => {
+            let [_, r, g, b] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
+            Some([r, g, b, 255])
+        }
+        8 => Some(u32::from_str_radix(digits, 16).ok()?.to_be_bytes()),
+        _ => None,
+    }
 }
 
 fn rectangle_origin(cmd: &CommandBody) -> CommandPoint {
@@ -368,6 +409,24 @@ mod tests {
 
     fn point(x: f64, y: f64) -> CommandPoint {
         CommandPoint { x, y }
+    }
+
+    #[test]
+    fn drawing_colors_follow_the_preview_palette() {
+        assert_eq!(drawing_color("#abc"), [0xaa, 0xbb, 0xcc, 255]);
+        assert_eq!(drawing_color("#1234"), [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(drawing_color(" #112233 "), [0x11, 0x22, 0x33, 255]);
+        assert_eq!(drawing_color("#11223344"), [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(drawing_color("#+1f"), [0x00, 0x11, 0xff, 255]);
+        assert_eq!(drawing_color(" RED "), [239, 68, 68, 255]);
+        assert_eq!(drawing_color("Grey"), [156, 163, 175, 255]);
+        assert_eq!(drawing_color("primary"), [255, 255, 255, 255]);
+        for clear in ["none", "Transparent", "#fff0"] {
+            assert_eq!(drawing_color(clear)[3], 0, "{clear}");
+        }
+        for invalid in ["", "invalid", "#12345", "112233", "#gg0000"] {
+            assert_eq!(drawing_color(invalid), [56, 189, 248, 255], "{invalid}");
+        }
     }
 
     #[test]
