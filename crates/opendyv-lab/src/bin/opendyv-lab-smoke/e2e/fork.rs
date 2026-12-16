@@ -263,11 +263,14 @@ struct Peers {
 
 impl Peers {
     fn start(count: usize, wait: Duration) -> Result<Self> {
+        Self::with(std::iter::repeat_with(MockPeer::new).take(count).collect(), wait)
+    }
+
+    fn with(peers: Vec<MockPeer>, wait: Duration) -> Result<Self> {
         let token = synthetic_token()?;
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let mut mocks = Vec::new();
-        for _ in 0..count {
-            let peer = MockPeer::new();
+        for peer in peers {
             let server = runtime.block_on(MockServer::start(MockConfig {
                 answerer: Arc::new(peer.clone()),
                 expected_token: Some(token.clone()),
@@ -362,7 +365,11 @@ impl Peers {
                 last = Some(color);
                 Ok(close(color, expected).then_some(()))
             })
-            .with_context(|| format!("expected band {expected:?}, last decoded {last:?}"))
+            .with_context(|| format!("expected band {expected:?}, last decoded {last:?}"))?;
+        let seen = observed.observation();
+        let errors: Vec<_> = seen.video.iter().flat_map(|video| &video.errors).collect();
+        ensure!(seen.video.iter().all(|video| video.error_count == 0), "peer {peer} decoded {errors:?}");
+        Ok(())
     }
 
     fn shutdown(self) -> Result<()> {
@@ -392,6 +399,37 @@ fn band(frame: &Frame) -> Rgb {
         }
     }
     Rgb::new((r / n) as u8, (g / n) as u8, (b / n) as u8)
+}
+
+fn uniform_band(frame: &Frame) -> Option<Rgb> {
+    let (x0, y0, x1, y1) = BAND;
+    if frame.width < x1 || frame.height < y1 {
+        return None;
+    }
+    let mean = band(frame);
+    let uniform = (y0..y1).step_by(8).all(|y| (x0..x1).step_by(8).all(|x| close(frame.pixel(x, y), mean)));
+    uniform.then_some(mean)
+}
+
+fn timelines() -> [(usize, String); 3] {
+    [
+        (COMPACT.peer, edited(&[COMPACT.text])),
+        (COLUMNS.peer, edited(&[COLUMNS.text, SUMMARY])),
+        (OUTLINE.peer, edited(&[OUTLINE_TYPED])),
+    ]
+}
+
+fn own_screen<const PEER: usize>(frame: &Frame) -> Result<()> {
+    let Some(color) = uniform_band(frame) else { return Ok(()) };
+    let bands = |text: &str| -> Vec<Rgb> {
+        (ORIGINAL.len()..=text.len()).filter(|&n| text.is_char_boundary(n)).map(|n| notes::band(&text[..n])).collect()
+    };
+    let (own, foreign): (Vec<_>, Vec<_>) = timelines().into_iter().partition(|(peer, _)| *peer == PEER);
+    let own: Vec<Rgb> = own.iter().flat_map(|(_, text)| bands(text)).collect();
+    let foreign: Vec<Rgb> = foreign.iter().flat_map(|(_, text)| bands(text)).collect();
+    let theirs = !own.iter().any(|&b| close(color, b)) && foreign.iter().any(|&b| close(color, b));
+    ensure!(!theirs, "peer {PEER} decoded another branch's notes band {color:?}");
+    Ok(())
 }
 
 fn close(a: Rgb, b: Rgb) -> bool {
@@ -563,6 +601,7 @@ const COMPACT: Branch =
 const COLUMNS: Branch = Branch { peer: 1, name: "columns", instruction: "Split the plan in two", text: "two columns" };
 const OUTLINE: Branch = Branch { peer: 2, name: "outline", instruction: "Outline the plan", text: "outline first" };
 const SUMMARY: &str = "summary below";
+const OUTLINE_TYPED: &str = "outline f";
 
 fn edited(lines: &[&str]) -> String {
     std::iter::once(ORIGINAL).chain(lines.iter().copied()).collect::<Vec<_>>().join("\n")
@@ -610,7 +649,8 @@ fn check_completed(
 }
 
 fn compare(supervisor: &mut Supervisor, lab: &Lab, outer: &mut Outer) -> Result<()> {
-    let mut peers = Peers::start(3, lab.wait())?;
+    let checks: [fn(&Frame) -> Result<()>; 3] = [own_screen::<0>, own_screen::<1>, own_screen::<2>];
+    let mut peers = Peers::with(checks.into_iter().map(MockPeer::checking_frames).collect(), lab.wait())?;
     let mut fork = Fork::start(supervisor, lab, &peers, "fork-compare", 3, &[])?;
     for branch in [&COMPACT, &COLUMNS, &OUTLINE] {
         fork.branch(&peers, branch.peer, branch.name, branch.instruction)?;
@@ -639,10 +679,12 @@ fn compare(supervisor: &mut Supervisor, lab: &Lab, outer: &mut Outer) -> Result<
 
     type_line(supervisor, &mut peers, COMPACT.peer, COMPACT.text, true)?;
     type_line(supervisor, &mut peers, COLUMNS.peer, COLUMNS.text, true)?;
-    type_line(supervisor, &mut peers, OUTLINE.peer, "outline f", false)?;
+    type_line(supervisor, &mut peers, OUTLINE.peer, OUTLINE_TYPED, false)?;
     let compact = edited(&[COMPACT.text]);
     let columns = edited(&[COLUMNS.text]);
-    for (branch, text) in [(&COMPACT, compact.as_str()), (&COLUMNS, columns.as_str()), (&OUTLINE, "Plan\noutline f")] {
+    for (branch, text) in
+        [(&COMPACT, compact.as_str()), (&COLUMNS, columns.as_str()), (&OUTLINE, edited(&[OUTLINE_TYPED]).as_str())]
+    {
         peers.screen(supervisor, branch.peer, text)?;
     }
     let mut owners = HashMap::new();
@@ -650,7 +692,7 @@ fn compare(supervisor: &mut Supervisor, lab: &Lab, outer: &mut Outer) -> Result<
         let input = typed(&records(&ghost.join(APP_LOG))?);
         let owner = [&COMPACT, &COLUMNS, &OUTLINE]
             .into_iter()
-            .find(|branch| input == format!("\n{}", if branch.name == "outline" { "outline f" } else { branch.text }))
+            .find(|branch| input == format!("\n{}", if branch.name == "outline" { OUTLINE_TYPED } else { branch.text }))
             .with_context(|| format!("ghost {} received {input:?}", ghost.display()))?;
         ensure!(owners.insert(owner.name, ghost.clone()).is_none(), "two ghosts received {}'s input", owner.name);
     }
@@ -747,35 +789,38 @@ fn compare(supervisor: &mut Supervisor, lab: &Lab, outer: &mut Outer) -> Result<
 }
 
 fn discard(supervisor: &mut Supervisor, lab: &Lab, outer: &mut Outer) -> Result<()> {
-    let mut peers = Peers::start(3, lab.wait())?;
-    let mut fork = Fork::start(supervisor, lab, &peers, "fork-discard", 2, &[])?;
-    let names = ["finished", "failing", "queued"];
+    let mut peers = Peers::start(4, lab.wait())?;
+    let mut fork = Fork::start(supervisor, lab, &peers, "fork-discard", 1, &[])?;
+    let names = ["finished", "failing", "running", "queued"];
     for (peer, name) in names.into_iter().enumerate() {
         fork.branch(&peers, peer, name, &format!("Try {name}"))?;
     }
-    fork.status(supervisor, 0, "queued", "queued")?;
-    for (peer, name) in names[..2].iter().enumerate() {
-        fork.status(supervisor, 0, name, "running")?;
-        peers.prompted(supervisor, peer, &format!("Try {name}"), 1)?;
-    }
-    lab.apps(supervisor, 2)?;
+    fork.status(supervisor, 0, "finished", "running")?;
+    peers.prompted(supervisor, 0, "Try finished", 1)?;
+    lab.apps(supervisor, 1)?;
     type_line(supervisor, &mut peers, 0, "draft a", true)?;
     peers.finish(0)?;
-    fork.status(supervisor, 0, "finished", "completed")?;
+    let (mark, _) = fork.status(supervisor, 0, "finished", "completed")?;
+    fork.status(supervisor, mark, "failing", "running")?;
+    peers.prompted(supervisor, 1, "Try failing", 1)?;
     peers.act(1, vec![PeerAction::session_closed(CloseReason::ServerClosed, "lab failure")])?;
-    let (_, failed) = fork.status(supervisor, 0, "failing", "failed")?;
+    let (mark, failed) = fork.status(supervisor, mark, "failing", "failed")?;
     ensure!(failed["error"].as_str().is_some_and(|e| !e.is_empty()), "missing failure reason");
-    fork.status(supervisor, 0, "queued", "running")?;
-    peers.prompted(supervisor, 2, "Try queued", 1)?;
+    fork.status(supervisor, mark, "running", "running")?;
+    peers.prompted(supervisor, 2, "Try running", 1)?;
     lab.apps(supervisor, 2)?;
+    let mark = fork.send(json!({"cmd":"status"}))?;
+    fork.status(supervisor, mark, "queued", "queued")?;
+    ensure!(peers.prompts(3) == 0, "the queued branch reached its peer");
     lab.unchanged()?;
     let before: Vec<_> = fs::read_dir(&lab.base)?.map(|e| e.map(|e| e.file_name())).collect::<Result<_, _>>()?;
     fork.last(supervisor, json!({"cmd":"discard"}))?;
     fork.close(supervisor, "discarded")?;
     let after: Vec<_> = fs::read_dir(&lab.base)?.map(|e| e.map(|e| e.file_name())).collect::<Result<_, _>>()?;
     ensure!(before == after, "discard exported something");
+    ensure!(peers.prompts(3) == 0, "the queued branch started during discard");
     peers.shutdown()?;
-    lab.say("discard: one completed, one failed and one running branch discarded with nothing exported");
+    lab.say("discard: one completed, one failed, one running and one queued branch discarded with nothing exported");
     outer.settled(supervisor, lab, "discard")
 }
 

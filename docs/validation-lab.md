@@ -299,8 +299,9 @@ peers can tell the branches apart from their video.
 The runner checks these steps:
 
 1. The three branches start from identical checkpoint hashes. Each peer
-   types into its own branch and sees only that branch's band, and each
-   ghost's event log shows only its own peer's keys.
+   types into its own branch, and no frame it decodes shows a band from
+   another branch's text. Each ghost's event log shows only its own peer's
+   keys.
 2. The branches finish in reverse order, and the runner cancels the third
    while it has an unsaved edit. Each completed preview's `rgba_sha256`
    matches the expected render, and each diff belongs to the right branch.
@@ -309,8 +310,9 @@ The runner checks these steps:
    are all refused. Export refuses an existing destination and a parent it
    cannot write, and leaves nothing behind.
 4. The kept directory matches the approved preview byte for byte.
-5. Discard-all with a completed, a failed and a queued branch exports
-   nothing and leaves storage empty.
+5. Discard-all with a completed, a failed, a running and a queued branch
+   exports nothing and leaves storage empty, and the queued branch never
+   reaches its peer.
 6. `stop` with held keys and buttons releases them and cleans up the
    running and queued branches.
 7. After a `SIGKILL`, a restart with `--dry-run` removes the stale ghosts
