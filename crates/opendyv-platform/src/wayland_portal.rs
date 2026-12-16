@@ -1579,9 +1579,8 @@ impl PortalEisDriver {
         ) {
             match connect_unix_stream_with_timeout(&path, EIS_SETUP_TIMEOUT) {
                 Ok(stream) => {
-                    let eis = EisClient::from_stream(stream, expected_display, EIS_SETUP_TIMEOUT)
-                        .map_err(|error| PortalConnectError { error, unsupported_eis: false })?;
-                    return Ok(Self { eis: Some(eis), portal: None, just_torn_down: false });
+                    return Self::from_stream(stream, expected_display, None, crate::list_displays_detailed)
+                        .map_err(|error| PortalConnectError { error, unsupported_eis: false });
                 }
                 Err(err) => {
                     warn!(
@@ -1602,10 +1601,22 @@ impl PortalEisDriver {
         let (fd, session) = runtime.block_on(open_portal_eis_session(shutdown_flag))?;
         let stream = UnixStream::from(fd);
         let guard = PortalSessionGuard { runtime, session };
-        let eis = EisClient::from_stream(stream, expected_display, EIS_SETUP_TIMEOUT)
-            .map_err(|error| PortalConnectError { error, unsupported_eis: false })?;
+        Self::from_stream(stream, expected_display, Some(guard), crate::list_displays_detailed)
+            .map_err(|error| PortalConnectError { error, unsupported_eis: false })
+    }
 
-        Ok(Self { eis: Some(eis), portal: Some(guard), just_torn_down: false })
+    fn from_stream(
+        stream: UnixStream,
+        expected_display: DisplayInfo,
+        portal: Option<PortalSessionGuard>,
+        discover: impl FnOnce() -> Result<crate::DisplayDiscovery, PlatformError>,
+    ) -> Result<Self, PlatformError> {
+        let eis = EisClient::from_stream(stream, expected_display, EIS_SETUP_TIMEOUT)?;
+        let live = discover()?.primary_for_input_backend(crate::InputBackendKind::LinuxWaylandPortal)?;
+        if live != eis.expected_display {
+            return Err(PlatformError::Input("Wayland display changed during EIS setup; restart the session".into()));
+        }
+        Ok(Self { eis: Some(eis), portal, just_torn_down: false })
     }
 
     fn eis_ref(&self) -> Result<&EisClient, PlatformError> {
@@ -3326,6 +3337,22 @@ xkb_symbols "test" {
         std::thread::spawn(move || drop(exec)).join().unwrap();
         let events = server.finish();
         assert!(events.contains(&RecordedEisEvent::TextUtf8("hello!".into())));
+    }
+
+    #[test]
+    fn eis_setup_rejects_a_replacement_output_with_the_same_region() {
+        let mut live = crate::display::gnome_fractional_discovery();
+        let expected = live.primary_for_input_backend(InputBackendKind::LinuxWaylandPortal).unwrap();
+        let (stream, server) = MockEisServer::spawn(false, false, vec![(0, 0, 3072, 1728)]);
+        let result = PortalEisDriver::from_stream(stream, expected, None, || {
+            live.displays[0].name = "DP-1".into();
+            Ok(live)
+        });
+        assert!(matches!(result, Err(PlatformError::Input(ref msg)) if msg.contains("display changed")));
+        let events = server.finish();
+        assert!(events.contains(&RecordedEisEvent::StartEmulating));
+        assert_eq!(events.last(), Some(&RecordedEisEvent::Disconnect));
+        assert!(input_events(events).is_empty());
     }
 
     #[tokio::test]
