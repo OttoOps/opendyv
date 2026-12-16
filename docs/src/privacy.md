@@ -46,8 +46,9 @@ credentials and logs out of public issues.
 Use the account provider's sign-out and access controls to manage them.
 Closing or uninstalling opendyv does not delete that account or data held
 by a service. For access, retention and deletion requests, contact the
-service you used. See [OpenAI's privacy policy](https://openai.com/policies/privacy-policy/)
-and [privacy portal](https://privacy.openai.com/) for the default service.
+service you used. For the default service, see the data controls in
+[OpenAI's privacy policy](https://openai.com/policies/privacy-policy/)
+for instructions on exporting or deleting your data and a link to the privacy portal.
 
 For questions about the client, contact the
 [project maintainers](https://github.com/OttoOps/opendyv). Report sensitive
