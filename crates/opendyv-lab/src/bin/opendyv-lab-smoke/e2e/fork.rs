@@ -367,14 +367,7 @@ impl Peers {
                 Ok(seen.is_some_and(|seen| same(&seen, &expected)).then_some(()))
             })
             .with_context(|| format!("expected band {expected:?}, last decoded {last:?}"))?;
-        self.clean(peer)
-    }
-
-    fn clean(&self, peer: usize) -> Result<()> {
-        let seen = self.peer(peer).observation();
-        let errors: Vec<_> = seen.video.iter().flat_map(|video| &video.errors).collect();
-        ensure!(seen.video.iter().all(|video| video.error_count == 0), "peer {peer} decoded {errors:?}");
-        Ok(())
+        clean(peer, self.peer(peer))
     }
 
     fn shutdown(self) -> Result<()> {
@@ -392,6 +385,13 @@ impl Peers {
         self.runtime.shutdown_timeout(wait);
         done.context("timed out shutting down the fork peers")
     }
+}
+
+fn clean(peer: usize, observed: &MockPeer) -> Result<()> {
+    let seen = observed.observation();
+    let errors: Vec<_> = seen.video.iter().flat_map(|video| &video.errors).collect();
+    ensure!(seen.video.iter().all(|video| video.error_count == 0), "peer {peer} decoded {errors:?}");
+    Ok(())
 }
 
 type Bands = [Rgb; notes::SEGMENTS];
@@ -817,10 +817,11 @@ fn compare(supervisor: &mut Supervisor, lab: &Lab, outer: &mut Outer) -> Result<
     let mut expected = lab.original.clone();
     expected.insert(NOTES.into(), Some(corrected.clone().into_bytes()));
     ensure!(tree(&destination)? == expected, "the export differs from the reviewed preview");
-    for branch in [&COMPACT, &COLUMNS, &OUTLINE] {
-        peers.clean(branch.peer)?;
-    }
+    let observed: Vec<_> = (0..3).map(|peer| peers.peer(peer).clone()).collect();
     peers.shutdown()?;
+    for (peer, observed) in observed.iter().enumerate() {
+        clean(peer, observed)?;
+    }
     lab.say("compare: kept columns; the export matches its reviewed version byte for byte");
     outer.settled(supervisor, lab, "compare")
 }
