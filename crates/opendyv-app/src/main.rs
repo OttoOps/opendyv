@@ -152,20 +152,18 @@ fn parse_branch(raw: &str) -> Result<(String, String), &'static str> {
 
 #[cfg(target_os = "linux")]
 impl ForkArgs {
-    fn options(self) -> Result<fork::cli::Options> {
-        let storage = match self.storage {
-            Some(storage) => storage,
-            None => fork::cli::default_storage()?,
-        };
-        let setup = fork::control::Setup {
+    fn options(self) -> fork::cli::Options {
+        let (size, launch) = (self.session.ghost_size, self.session.launch.clone());
+        fork::cli::Options {
             workspace: self.workspace,
-            storage,
+            storage: self.storage,
             max_concurrent: self.max_concurrent.into(),
             dry_run: self.session.dry_run,
-        };
-        let (size, launch) = (self.session.ghost_size, self.session.launch.clone());
-        let session = self.session.options(None, true);
-        Ok(fork::cli::Options { setup, session, size, launch, branches: self.branches })
+            session: self.session.options(None, true),
+            size,
+            launch,
+            branches: self.branches,
+        }
     }
 }
 
@@ -405,7 +403,7 @@ async fn main() -> Result<ExitCode> {
         Commands::Run(args) => run_session(args.into()).await?,
         Commands::Gui(args) => gui::launch_gui(args.into())?,
         #[cfg(target_os = "linux")]
-        Commands::Fork(args) => return fork::cli::run(args.options()?).await,
+        Commands::Fork(args) => return fork::cli::run(args.options()).await,
         #[cfg(not(target_os = "linux"))]
         Commands::Fork(_) => {
             anyhow::bail!("opendyv fork needs Linux: branch write confinement uses Landlock and cgroups")
