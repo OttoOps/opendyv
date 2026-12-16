@@ -12,6 +12,7 @@ mod perfuncted;
 pub mod privacy;
 #[cfg(target_os = "linux")]
 mod wayland_portal;
+pub mod window_tracking;
 #[cfg(any(target_os = "linux", test))]
 mod ydotool;
 
@@ -47,6 +48,7 @@ pub use privacy::{
     PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope,
     SensitiveAppPreset, Shield, WindowIdentity,
 };
+pub use window_tracking::{WindowTrackingCapability, probe_window_tracking};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
