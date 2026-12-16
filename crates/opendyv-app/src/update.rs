@@ -3,6 +3,8 @@ mod archive;
 mod install;
 mod release;
 mod verify;
+#[cfg(windows)]
+mod windows;
 
 use std::process::ExitCode;
 use std::time::Duration;

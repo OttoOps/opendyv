@@ -240,6 +240,7 @@ esac
         root: tempfile::TempDir,
         exe: PathBuf,
         inode: u64,
+        gid: u32,
     }
 
     impl Sandbox {
@@ -247,6 +248,7 @@ esac
             let root = tempfile::tempdir().unwrap();
             let bin = root.path().join("bin");
             fs::create_dir(&bin).unwrap();
+            fs::set_permissions(&bin, Permissions::from_mode(0o755)).unwrap();
             let exe = bin.join("opendyv");
             fs::copy(BIN, &exe).unwrap();
             fs::set_permissions(&exe, Permissions::from_mode(0o750)).unwrap();
@@ -254,7 +256,8 @@ esac
             let gh = root.path().join("gh");
             fs::write(&gh, GH).unwrap();
             fs::set_permissions(gh, Permissions::from_mode(0o700)).unwrap();
-            Self { root, exe, inode }
+            let gid = exe.metadata().unwrap().gid();
+            Self { root, exe, inode, gid }
         }
 
         fn update(&self) -> Command {
@@ -277,6 +280,7 @@ esac
             assert_eq!(check(output, 0).trim(), format!("opendyv {version}"));
             let metadata = self.exe.metadata().unwrap();
             assert_eq!(metadata.mode() & 0o777, 0o750);
+            assert_eq!(metadata.gid(), self.gid);
             assert_eq!(metadata.ino() == self.inode, version == CURRENT);
             assert_eq!(fs::read_dir(self.exe.parent().unwrap()).unwrap().count(), 1);
         }
@@ -337,6 +341,24 @@ esac
     }
 
     #[tokio::test]
+    async fn preserves_a_different_execution_group_when_available() {
+        let mut sandbox = Sandbox::new();
+        let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+        let Some(gid) = std::str::from_utf8(&groups.stdout)
+            .unwrap()
+            .split_whitespace()
+            .filter_map(|group| group.parse::<u32>().ok())
+            .find(|gid| *gid != sandbox.gid)
+        else {
+            return;
+        };
+        std::os::unix::fs::chown(&sandbox.exe, None, Some(gid)).unwrap();
+        sandbox.gid = gid;
+        mock(sandbox.update(), package(GOOD), 0).await;
+        sandbox.installed(NEWER).await;
+    }
+
+    #[tokio::test]
     async fn provenance_failure_or_ambiguity_never_runs_the_candidate() {
         let sandbox = Sandbox::new();
         for (key, value, message) in [
@@ -388,6 +410,7 @@ esac
             (release(&tar(&[("nested/opendyv", GOOD)])), "missing"),
             (release(&tar(&[("opendyv", GOOD), ("opendyv", GOOD)])), "duplicate"),
             (package(&format!("{GOOD}rm \"$0\" && ln -s /dev/null \"$0\"")), "staged executable changed"),
+            (package(&format!("{GOOD}echo changed > \"$0\"")), "staged executable changed"),
             (package("broken"), "cannot run extracted"),
             (package("#!/bin/sh\necho opendyv 1.0.0"), "failed --version"),
             (package(&format!("{GOOD}echo private")), "failed --version"),
@@ -427,6 +450,13 @@ esac
         let err = mock(sandbox.update(), vec![], 1).await;
         fs::set_permissions(dir, Permissions::from_mode(0o755)).unwrap();
         assert!(err.contains("unwritable"), "{err}");
+        for (path, mode) in [(dir, 0o775), (sandbox.exe.as_path(), 0o770)] {
+            let original = path.metadata().unwrap().permissions();
+            fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+            let err = mock(sandbox.update(), vec![], 1).await;
+            fs::set_permissions(path, original).unwrap();
+            assert!(err.contains("unsafe"), "{err}");
+        }
         sandbox.installed(CURRENT).await;
         mock(sandbox.update(), latest(CURRENT), 0).await;
         sandbox.installed(CURRENT).await;

@@ -16,6 +16,8 @@ pub(super) struct Standalone {
     pub path: PathBuf,
     image: Handle,
     _lock: File,
+    #[cfg(windows)]
+    _directory: File,
 }
 
 pub(super) fn detect() -> Result<Install> {
@@ -43,26 +45,54 @@ pub(super) fn detect() -> Result<Install> {
         ensure!(
             metadata.uid() == uid
                 && metadata.nlink() == 1
-                && metadata.mode() & 0o6102 == 0o100
+                && metadata.mode() & 0o6122 == 0o100
                 && parent.uid() == uid
-                && parent.mode() & 0o302 == 0o300,
+                && parent.mode() & 0o322 == 0o300,
             "unsafe or unwritable installation directory or binary, update manually"
         );
     }
+    #[cfg(target_os = "linux")]
+    plain_permissions(image.as_file())?;
     #[cfg(unix)]
     let lock = File::open(dir)?;
     #[cfg(windows)]
-    let lock = File::options().create(true).truncate(false).write(true).open(dir.join(".opendyv-update.lock"))?;
+    let (directory, lock) = super::windows::preflight(dir, image.as_file())?;
     lock.try_lock().context("cannot lock installation, another opendyv update may be running")?;
-    let install = Standalone { path, image, _lock: lock };
+    let install = Standalone {
+        path,
+        image,
+        _lock: lock,
+        #[cfg(windows)]
+        _directory: directory,
+    };
     install.check_target()?;
     Ok(Install::Standalone(install))
 }
 
+#[cfg(target_os = "linux")]
+fn plain_permissions(file: &File) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let size =
+        unsafe { libc::fgetxattr(file.as_raw_fd(), c"system.posix_acl_access".as_ptr(), std::ptr::null_mut(), 0) };
+    ensure!(
+        size < 0 && matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)),
+        "cannot safely preserve installation access controls, update manually"
+    );
+    Ok(())
+}
+
 impl Standalone {
     #[cfg(unix)]
-    pub fn permissions(&self) -> Result<fs::Permissions> {
-        Ok(self.image.as_file().metadata()?.permissions())
+    pub fn preserve_permissions(&self, file: &File) -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, fchown};
+        #[cfg(target_os = "linux")]
+        plain_permissions(file)?;
+        let original = self.image.as_file().metadata()?;
+        if original.gid() != file.metadata()?.gid() {
+            fchown(file, None, Some(original.gid())).context("cannot preserve installation group")?;
+        }
+        file.set_permissions(original.permissions())?;
+        Ok(())
     }
 
     pub fn check_target(&self) -> Result<()> {
@@ -100,6 +130,31 @@ fn classify(
     if exe.ancestors().any(|dir| dir.ends_with("Cellar") || dir.ends_with("Caskroom")) {
         return Some("Homebrew (brew)");
     }
+    let in_tree = |manager: &str, folders: &[&str]| {
+        exe.ancestors().any(|dir| {
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| folders.iter().any(|name| name.eq_ignore_ascii_case(s)))
+                && dir
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(std::ffi::OsStr::new(manager)))
+        })
+    };
+    let under = |root: OsString| {
+        !root.is_empty() && (exe.starts_with(&root) || fs::canonicalize(root).is_ok_and(|dir| exe.starts_with(dir)))
+    };
+    if in_tree("WinGet", &["Packages", "Links"])
+        || env("LOCALAPPDATA").is_some_and(|root| {
+            let link = Path::new(&root).join("Microsoft/WinGet/Links/opendyv.exe");
+            same_file::is_same_file(link, exe).unwrap_or(false)
+        })
+    {
+        return Some("WinGet (winget upgrade)");
+    }
+    if in_tree("scoop", &["apps", "shims"]) || ["SCOOP", "SCOOP_GLOBAL"].iter().filter_map(|key| env(key)).any(under) {
+        return Some("Scoop (scoop update)");
+    }
     if owns("/usr/bin/dpkg-query", "-S") {
         return Some("apt (dpkg)");
     }
@@ -112,8 +167,7 @@ fn classify(
         || ["ProgramFiles", "ProgramFiles(x86)", "ProgramData", "SystemRoot"]
             .iter()
             .filter_map(|key| env(key))
-            .filter(|root| !root.is_empty())
-            .any(|root| exe.starts_with(&root) || fs::canonicalize(root).is_ok_and(|dir| exe.starts_with(dir)))
+            .any(under)
     {
         return Some("your system package manager or the original installer");
     }
@@ -202,6 +256,8 @@ mod tests {
     #[test]
     fn managed_layouts_and_sandbox_environments() {
         for (path, manager) in [
+            ("local/Microsoft/WinGet/Packages/example/opendyv.exe", "WinGet"),
+            ("local/scoop/apps/opendyv/current/opendyv.exe", "Scoop"),
             ("/snap/opendyv/current/bin/opendyv", "snap"),
             ("/app/bin/opendyv", "flatpak"),
             ("/usr/local/Cellar/opendyv/1.0/bin/opendyv", "Homebrew"),

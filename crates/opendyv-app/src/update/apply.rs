@@ -1,11 +1,15 @@
-#[cfg(windows)]
 use std::fs::File;
+use std::io::{self, Read, Seek};
+#[cfg(unix)]
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use same_file::Handle;
 use semver::Version;
-use tempfile::{Builder, TempPath};
+use sha2::{Digest, Sha256};
+use tempfile::Builder;
+#[cfg(unix)]
+use tempfile::NamedTempFile;
 
 use super::install::Standalone;
 use super::release::{Asset, Releases};
@@ -27,18 +31,11 @@ pub(super) async fn apply(install: Standalone, releases: &Releases, asset: &Asse
         }
     };
     #[cfg(windows)]
-    let interrupted = tokio::signal::ctrl_c();
+    let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
+    #[cfg(windows)]
+    let interrupted = ctrl_c.recv();
+    tokio::pin!(interrupted);
 
-    let staged = tokio::select! {
-        biased;
-        _ = interrupted => bail!("update interrupted"),
-        staged = prepare(&install, releases, asset, version) => staged?,
-    };
-    install.check_target()?;
-    replace(staged, &install.path).context("cannot replace opendyv, previous installation unchanged")
-}
-
-async fn prepare(install: &Standalone, releases: &Releases, asset: &Asset, version: &Version) -> Result<TempPath> {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let dir = install.path.parent().context("missing installation directory")?;
@@ -48,61 +45,67 @@ async fn prepare(install: &Standalone, releases: &Releases, asset: &Asset, versi
     builder.permissions(std::fs::Permissions::from_mode(0o700));
     let scratch =
         builder.tempdir_in(dir).context("cannot create private scratch directory in installation directory")?;
+    #[cfg(windows)]
+    super::windows::private(Handle::from_path(scratch.path())?.as_file())?;
     let path = scratch.path().join(&asset.name);
-    releases.download(asset, &path).await?;
-    verify::provenance(&path).await?;
-    let mut file = Builder::new().prefix(".opendyv-").suffix(std::env::consts::EXE_SUFFIX).tempfile_in(dir)?;
-    archive::extract(&path, &asset.name, file.as_file_mut()).context("cannot extract opendyv")?;
+    tokio::select! {
+        biased;
+        _ = &mut interrupted => bail!("update interrupted"),
+        result = releases.download(asset, &path) => result?,
+    }
+    verify::provenance(&path, &mut interrupted).await?;
+    let probe = scratch.path().join(format!("opendyv{}", std::env::consts::EXE_SUFFIX));
+    let mut file = File::create_new(&probe)?;
+    archive::extract(&path, &asset.name, &mut file).context("cannot extract opendyv")?;
     #[cfg(unix)]
-    file.as_file().set_permissions(std::fs::Permissions::from_mode(0o700))?;
-    file.as_file().sync_all()?;
-    let candidate = Handle::from_path(file.path())?;
-    let staged = file.into_temp_path();
-    verify::binary(&staged, version).await?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    drop(file);
+    let mut candidate = Handle::from_path(&probe)?;
+    let size = candidate.as_file().metadata()?.len();
+    let digest = hash(candidate.as_file_mut(), size)?;
+    verify::binary(&probe, version, &mut interrupted).await?;
     ensure!(
-        staged.symlink_metadata()?.is_file() && Handle::from_path(&staged)? == candidate,
+        probe.symlink_metadata()?.is_file() && Handle::from_path(&probe)? == candidate,
         "staged executable changed during verification"
     );
+    let mut staged = stage(dir)?;
+    candidate.as_file_mut().rewind()?;
+    io::copy(&mut candidate.as_file().take(size + 1), staged.as_file_mut())?;
+    ensure!(hash(staged.as_file_mut(), size)? == digest, "staged executable changed during verification");
     #[cfg(unix)]
-    candidate.as_file().set_permissions(install.permissions()?)?;
-    Ok(staged)
+    install.preserve_permissions(staged.as_file())?;
+    staged.as_file().sync_all()?;
+    drop(candidate);
+    scratch.close().context("cannot clean update scratch directory")?;
+    tokio::select! {
+        biased;
+        _ = &mut interrupted => bail!("update interrupted"),
+        _ = tokio::task::yield_now() => {
+            install.check_target()?;
+            replace(staged, &install.path).context("cannot replace opendyv, previous installation unchanged")
+        }
+    }
+}
+
+fn hash(file: &mut File, size: u64) -> Result<[u8; 32]> {
+    file.rewind()?;
+    let mut hash = Sha256::new();
+    ensure!(io::copy(&mut file.take(size + 1), &mut hash)? == size, "staged executable changed during verification");
+    Ok(hash.finalize().into())
 }
 
 #[cfg(unix)]
-fn replace(staged: TempPath, target: &Path) -> std::io::Result<()> {
-    staged.persist(target).map_err(|error| error.error)
+fn stage(dir: &Path) -> io::Result<NamedTempFile> {
+    Builder::new().prefix(".opendyv-").tempfile_in(dir)
+}
+
+#[cfg(unix)]
+fn replace(staged: NamedTempFile, target: &Path) -> io::Result<()> {
+    staged.into_temp_path().persist(target).map_err(|error| error.error)
 }
 
 #[cfg(windows)]
-fn replace(staged: TempPath, target: &Path) -> std::io::Result<()> {
-    use std::mem::{offset_of, size_of, size_of_val};
-    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_RENAME_INFO, FileRenameInfoEx, SetFileInformationByHandle,
-    };
-    use windows_sys::Win32::System::WindowsProgramming::{
-        FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
-    };
-
-    let file = File::options().access_mode(DELETE).open(&staged)?;
-    let name: Vec<u16> = target.as_os_str().encode_wide().collect();
-    let length = size_of_val(name.as_slice());
-    let bytes = size_of::<FILE_RENAME_INFO>() + length;
-    let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    // FILE_RENAME_INFO ends in a variable-length UTF-16 name. The zeroed allocation is pointer-aligned.
-    let ok = unsafe {
-        (*info).Anonymous.Flags = FILE_RENAME_FLAG_POSIX_SEMANTICS | FILE_RENAME_FLAG_REPLACE_IF_EXISTS;
-        (*info).FileNameLength = length as u32;
-        let dest = info.byte_add(offset_of!(FILE_RENAME_INFO, FileName)).cast::<u16>();
-        dest.copy_from_nonoverlapping(name.as_ptr(), name.len());
-        SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfoEx, info.cast(), bytes as u32)
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
+use super::windows::{replace, stage};
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -116,8 +119,8 @@ mod tests {
         let target = dir.path().join("opendyv");
         fs::write(&target, "#!/bin/sh\necho original\n").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
-        let staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap().into_temp_path();
-        fs::remove_file(&staged).unwrap();
+        let staged = stage(dir.path()).unwrap();
+        fs::remove_file(staged.path()).unwrap();
         assert!(replace(staged, &target).is_err());
         let result = std::process::Command::new(target).output().unwrap();
         assert!(result.status.success());

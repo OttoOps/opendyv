@@ -9,22 +9,31 @@ use semver::Version;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-async fn output(cmd: &mut Command) -> io::Result<Output> {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let mut child =
-            cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut out = child.stdout.take().unwrap().take(65537);
-        let mut err = child.stderr.take().unwrap().take(65537);
-        let (_, _, status) =
-            tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr), child.wait())?;
-        if stdout.len() > 65536 || stderr.len() > 65536 {
-            return Err(io::Error::other("excessive command output"));
-        }
-        Ok(Output { status, stdout, stderr })
-    })
-    .await?
+async fn output(stop: &mut (impl Future + Unpin), cmd: &mut Command) -> io::Result<Output> {
+    let mut child =
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+    let result = tokio::select! {
+        biased;
+        _ = stop => Err(io::Error::new(io::ErrorKind::Interrupted, "update interrupted")),
+        _ = tokio::time::sleep(Duration::from_secs(30)) => Err(io::ErrorKind::TimedOut.into()),
+        result = collect(&mut child) => result,
+    };
+    if result.is_err() {
+        child.kill().await?;
+    }
+    result
+}
+
+async fn collect(child: &mut tokio::process::Child) -> io::Result<Output> {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut out = child.stdout.take().unwrap().take(65537);
+    let mut err = child.stderr.take().unwrap().take(65537);
+    let (_, _, status) = tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr), child.wait())?;
+    if stdout.len() > 65536 || stderr.len() > 65536 {
+        return Err(io::Error::other("excessive command output"));
+    }
+    Ok(Output { status, stdout, stderr })
 }
 
 fn supported_gh(bytes: &[u8]) -> bool {
@@ -53,14 +62,14 @@ fn absent(program: &std::ffi::OsStr) -> bool {
     })
 }
 
-pub(super) async fn provenance(archive: &Path) -> Result<()> {
+pub(super) async fn provenance(archive: &Path, stop: &mut (impl Future + Unpin)) -> Result<()> {
     let program = env::var_os("OPENDYV_GH").filter(|s| !s.is_empty()).unwrap_or_else(|| "gh".into());
     let gh = || {
         let mut command = Command::new(&program);
         command.env("GH_HOST", "github.com").env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1");
         command
     };
-    let version = match output(gh().arg("--version")).await {
+    let version = match output(stop, gh().arg("--version")).await {
         Err(e) if e.kind() == io::ErrorKind::NotFound && absent(&program) => {
             println!("Skipped provenance verification because gh is not installed.");
             return Ok(());
@@ -73,7 +82,7 @@ pub(super) async fn provenance(archive: &Path) -> Result<()> {
     );
 
     let token =
-        output(gh().args(["auth", "token", "--hostname", "github.com"])).await.context("cannot probe gh auth")?;
+        output(stop, gh().args(["auth", "token", "--hostname", "github.com"])).await.context("cannot probe gh auth")?;
     if !token.status.success() {
         let has_token = ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|key| env::var_os(key).is_some());
         if !has_token
@@ -81,7 +90,7 @@ pub(super) async fn provenance(archive: &Path) -> Result<()> {
             && token.stdout.is_empty()
             && matches!(token.stderr.trim_ascii(), b"" | b"no oauth token found for github.com")
         {
-            let config = output(gh().args(["config", "get", "-h", "github.com", "user"]))
+            let config = output(stop, gh().args(["config", "get", "-h", "github.com", "user"]))
                 .await
                 .context("cannot probe gh config")?;
             if config.status.code() == Some(1)
@@ -95,12 +104,10 @@ pub(super) async fn provenance(archive: &Path) -> Result<()> {
         bail!("cannot confirm gh authentication for github.com, fix gh auth before updating");
     }
     ensure!(!token.stdout.trim_ascii().is_empty(), "gh auth returned no token for github.com");
-    let result = output(gh().args(["attestation", "verify"]).arg(archive).args([
-        "-R",
-        "OttoOps/opendyv",
-        "--hostname",
-        "github.com",
-    ]))
+    let result = output(
+        stop,
+        gh().args(["attestation", "verify"]).arg(archive).args(["-R", "OttoOps/opendyv", "--hostname", "github.com"]),
+    )
     .await
     .context("cannot run gh attestation verify")?;
     ensure!(result.status.success(), "build provenance verification failed (gh attestation verify)");
@@ -108,8 +115,9 @@ pub(super) async fn provenance(archive: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn binary(path: &Path, version: &Version) -> Result<()> {
+pub(super) async fn binary(path: &Path, version: &Version, stop: &mut (impl Future + Unpin)) -> Result<()> {
     let result = output(
+        stop,
         Command::new(path)
             .arg("--version")
             .env_remove("GH_TOKEN")
