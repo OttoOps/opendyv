@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use opendyv_platform::{
-    DesktopCommandExecutor, ExecutorConfig, OverlayState, detect_display_server, detect_input_backend,
-    list_displays_detailed,
+    DesktopCommandExecutor, DisplayCoordinateSpace, DisplayInfo, ExecutorConfig, OverlayState, detect_display_server,
+    detect_input_backend, list_displays_detailed,
 };
 use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
 use serde::Deserialize;
@@ -34,8 +34,9 @@ struct Control {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
-    width: u32,
-    height: u32,
+    scope: String,
+    display: DisplayInfo,
+    coordinate_space: DisplayCoordinateSpace,
     controls: Vec<Control>,
 }
 
@@ -51,18 +52,20 @@ impl Snapshot {
         Ok(control)
     }
 
-    fn highlight(&self, target: &Target, overlay: &OverlayState) -> Option<String> {
+    fn highlight(&self, target: &Target, overlay: &OverlayState) -> Result<String> {
         overlay.clear();
-        let control = self.unique(target).ok()?;
+        let control = self.unique(target)?;
         let mut rect = CommandBody::empty(CommandKind::Rect);
-        let point =
-            |x, y| CommandPoint { x: f64::from(x) / f64::from(self.width), y: f64::from(y) / f64::from(self.height) };
+        let point = |x, y| CommandPoint {
+            x: f64::from(x) / f64::from(self.display.width),
+            y: f64::from(y) / f64::from(self.display.height),
+        };
         rect.origin = Some(point(control.x, control.y));
         rect.to = Some(point(control.x + control.width, control.y + control.height));
         overlay.apply_command(&rect);
-        Some(format!(
+        Ok(format!(
             "Target at ({}, {}), {} x {} on {} x {}",
-            control.x, control.y, control.width, control.height, self.width, self.height
+            control.x, control.y, control.width, control.height, self.display.width, self.display.height
         ))
     }
 
@@ -107,13 +110,17 @@ impl Observer for Option<u16> {
                 return None;
             }
             let state: Snapshot = serde_json::from_slice(&bytes).ok()?;
-            (state.width > 0
-                && state.height > 0
+            (state.display.is_primary
+                && !state.display.name.trim().is_empty()
+                && state.display.scale_factor.is_finite()
+                && state.display.scale_factor > 0.
+                && state.display.width > 0
+                && state.display.height > 0
                 && state.controls.iter().all(|c| {
                     c.width > 0
                         && c.height > 0
-                        && c.x.checked_add(c.width).is_some_and(|x| x <= state.width)
-                        && c.y.checked_add(c.height).is_some_and(|y| y <= state.height)
+                        && c.x.checked_add(c.width).is_some_and(|x| x <= state.display.width)
+                        && c.y.checked_add(c.height).is_some_and(|y| y <= state.display.height)
                 }))
             .then_some(state)
         })
@@ -124,29 +131,32 @@ impl Observer for Option<u16> {
 }
 
 trait Input {
-    fn size(&self) -> (u32, u32);
+    fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace);
     async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()>;
     async fn shutdown(&self) -> Result<()>;
 }
 
 struct Desktop {
-    size: (u32, u32),
+    display: DisplayInfo,
+    space: DisplayCoordinateSpace,
     executor: DesktopCommandExecutor,
 }
 
 impl Desktop {
     fn open(overlay: Arc<OverlayState>) -> Result<Self> {
         let backend = detect_input_backend(detect_display_server());
-        let display = list_displays_detailed()?.primary_for_input_backend(backend)?;
-        let size = (display.width, display.height);
-        let config = ExecutorConfig { display, dry_run: false, force_backend: Some(backend), ghost: None };
-        Ok(Self { size, executor: DesktopCommandExecutor::new(config, overlay)? })
+        let discovery = list_displays_detailed()?;
+        let display = discovery.primary_for_input_backend(backend)?;
+        let space = discovery.coordinate_space;
+        let config =
+            ExecutorConfig { display: display.clone(), dry_run: false, force_backend: Some(backend), ghost: None };
+        Ok(Self { display, space, executor: DesktopCommandExecutor::new(config, overlay)? })
     }
 }
 
 impl Input for Desktop {
-    fn size(&self) -> (u32, u32) {
-        self.size
+    fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+        (&self.display, self.space)
     }
 
     async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
@@ -174,6 +184,7 @@ pub(crate) struct Session {
     pub procedure: Procedure,
     pub values: Bindings,
     pub ui_port: Option<u16>,
+    pub scope: String,
     pub overlay: Arc<OverlayState>,
     pub canvas: watch::Sender<(u32, u32)>,
     pub cancel: watch::Receiver<bool>,
@@ -189,18 +200,47 @@ fn describe(step: &Step, index: usize) -> String {
     format!("Step {}. {action} {:?} {:?} - {:?}", index + 1, target.role, target.name, step.explanation)
 }
 
-fn check(check: &Check, values: &Bindings, state: Option<&Snapshot>) -> Finding {
-    if let Check::UiVisible { target } = check {
-        return match state {
-            None => Finding(Outcome::Unverifiable, "UI evidence unavailable"),
-            Some(state) if state.matches(target).next().is_some() => Finding(Outcome::Passed, "control visible"),
-            Some(_) => Finding(Outcome::Failed, "control absent"),
+enum Baseline {
+    None,
+    Existing { len: u64, modified: std::time::SystemTime },
+}
+
+impl Baseline {
+    fn capture(check: &Check, values: &Bindings) -> Result<Self> {
+        let path = match check {
+            Check::FileExists { input } | Check::CsvProjection { output: input, .. } => &values[input],
+            Check::UiVisible { .. } => return Ok(Self::None),
         };
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(Self::Existing { len: meta.len(), modified: meta.modified()? }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::None),
+            _ => bail!("cannot establish previous output state"),
+        }
     }
-    inspect(check, values)
+
+    fn evaluate(&self, check: &Check, values: &Bindings, state: Option<&Snapshot>) -> Finding {
+        if let Self::Existing { len, modified } = self {
+            match Self::capture(check, values) {
+                Ok(Self::Existing { len: now, modified: time }) if now != *len || time != *modified => {}
+                _ => return Finding(Outcome::Unverifiable, "no fresh output observed"),
+            }
+        }
+        if let Check::UiVisible { target } = check {
+            return match state {
+                None => Finding(Outcome::Unverifiable, "UI evidence unavailable"),
+                Some(state) if state.matches(target).next().is_some() => Finding(Outcome::Passed, "control visible"),
+                Some(_) => Finding(Outcome::Failed, "control absent"),
+            };
+        }
+        inspect(check, values)
+    }
 }
 
 impl Session {
+    async fn observe(&self, observer: &mut impl Observer) -> Option<Snapshot> {
+        observer.snapshot().await.filter(|state| state.scope == self.scope)
+    }
+
     pub async fn start(&mut self, report: impl FnMut(String), consent: impl Future<Output = bool>) -> Result<()> {
         let mut observer = self.ui_port;
         self.execute(&mut observer, report, consent, Desktop::open).await
@@ -214,6 +254,12 @@ impl Session {
         open: impl FnOnce(Arc<OverlayState>) -> Result<I>,
     ) -> Result<()> {
         self.procedure.review()?;
+        if self.ui_port.is_some() && !matches!(self.mode, Mode::DryRun) {
+            ensure!(
+                self.scope.split('/').count() >= 3 && self.scope.split('/').all(super::valid_text),
+                "provide the trusted observer scope as application/window/ancestor"
+            );
+        }
         if matches!(self.mode, Mode::Verify) {
             ensure!(
                 self.values.keys().all(|name| self.procedure.inputs().iter().any(|i| &i.name == name)),
@@ -266,6 +312,7 @@ impl Session {
                         return Ok(());
                     }
                     ensure!(self.ui_port.is_some(), "live control requires a trusted UI observer");
+                    report(format!("Live control scope {:?}", self.scope));
                     ensure!(consent.await && !*self.cancel.borrow(), "live control denied");
                     let input = desktop.insert(open(self.overlay.clone())?);
                     // Wait for backend setup (including portal consent) before sampling the first target.
@@ -289,32 +336,51 @@ impl Session {
         input: Option<&impl Input>,
     ) -> Result<()> {
         let mut outcomes = Vec::new();
-        if !matches!(self.mode, Mode::Verify) {
+        let verifying = matches!(self.mode, Mode::Verify);
+        let baselines = self
+            .procedure
+            .checks()
+            .iter()
+            .map(|check| if verifying { Ok(Baseline::None) } else { Baseline::capture(check, &self.values) })
+            .collect::<Result<Vec<_>>>()?;
+        if !verifying {
             for (index, step) in self.procedure.steps().iter().enumerate() {
-                let label = describe(step, index);
-                self.overlay.set_status_label(Some(label.clone()));
-                report(label);
+                let expected = step.expected.as_ref().unwrap();
+                let baseline = Baseline::capture(expected, &self.values)?;
+                let target = step.target.as_ref().unwrap();
+                let Some(initial) = self.observe(observer).await else {
+                    bail!("paused - UI unavailable or scope changed")
+                };
+                let mut highlight = None;
                 if let Some(input) = input {
-                    let Some(state) = observer.snapshot().await else { bail!("paused - UI evidence unavailable") };
-                    ensure!(input.size() == (state.width, state.height), "paused - display changed");
-                    let command = state.command(step, &self.values)?;
+                    ensure!(
+                        input.display() == (&initial.display, initial.coordinate_space),
+                        "paused - display changed"
+                    );
+                    let command = initial.command(step, &self.values)?;
                     ensure!(!*self.cancel.borrow(), "procedure cancelled");
                     input.send(command, &self.cancel).await?;
+                } else {
+                    let label = describe(step, index);
+                    self.canvas.send_replace((initial.display.width, initial.display.height));
+                    self.overlay.set_status_label(Some(label.clone()));
+                    report(label);
+                    let position = initial.highlight(target, &self.overlay)?;
+                    report(position.clone());
+                    highlight = Some(position);
                 }
-                let expected = step.expected.as_ref().unwrap();
                 let started = Instant::now();
-                let mut highlight = None;
                 let mut waiting = None;
                 loop {
                     let state = if input.is_none() || matches!(expected, Check::UiVisible { .. }) {
-                        observer.snapshot().await
+                        self.observe(observer).await
                     } else {
                         None
                     };
                     if input.is_none() {
                         let Some(state) = &state else { bail!("paused - UI observer unavailable") };
-                        self.canvas.send_replace((state.width, state.height));
-                        let position = state.highlight(step.target.as_ref().unwrap(), &self.overlay);
+                        self.canvas.send_replace((state.display.width, state.display.height));
+                        let position = state.highlight(target, &self.overlay).ok();
                         if highlight != position {
                             if let Some(text) = &position {
                                 report(text.clone());
@@ -322,7 +388,7 @@ impl Session {
                             highlight = position;
                         }
                     }
-                    let result = check(expected, &self.values, state.as_ref());
+                    let result = baseline.evaluate(expected, &self.values, state.as_ref());
                     if result.0 == Outcome::Passed {
                         report(format!("Step {} {result}", index + 1));
                         outcomes.push(result.0);
@@ -341,8 +407,8 @@ impl Session {
         }
         for (index, assertion) in self.procedure.checks().iter().enumerate() {
             ensure!(!*self.cancel.borrow(), "procedure cancelled");
-            let state = if matches!(assertion, Check::UiVisible { .. }) { observer.snapshot().await } else { None };
-            let result = check(assertion, &self.values, state.as_ref());
+            let state = if matches!(assertion, Check::UiVisible { .. }) { self.observe(observer).await } else { None };
+            let result = baselines[index].evaluate(assertion, &self.values, state.as_ref());
             report(format!("Check {} {result}", index + 1));
             outcomes.push(result.0);
         }

@@ -531,7 +531,6 @@ async fn cli_procedure_record_review_validate_and_use_one_file_offline() {
     assert!(call(&["review", "edited.json"]).status.success());
     fs::write(path.join("example.json"), r#"{"value_1":"private-example"}"#).unwrap();
     fs::write(path.join("fresh.json"), r#"{"value_1":"private-result.csv"}"#).unwrap();
-    fs::write(path.join("private-result.csv"), "output").unwrap();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     let validate = tokio::process::Command::new(bin)
@@ -547,14 +546,27 @@ async fn cli_procedure_record_review_validate_and_use_one_file_offline() {
             "fresh.json",
             "--ui-port",
             &port,
+            "--ui-scope",
+            "orders/main/table",
             "--save-as",
             "verified.json",
         ])
         .kill_on_drop(true)
         .output();
     let observe = async {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        stream.write_all(br#"{"width":800,"height":600,"controls":[]}"#).await.unwrap();
+        let state = json!({
+            "scope":"orders/main/table","coordinate_space":"physical",
+            "display":{"id":1,"name":"main","x":0,"y":0,"width":800,"height":600,"scale_factor":1,"is_primary":true},
+            "controls":[{"role":"textbox","name":"Filename","x":100,"y":50,"width":200,"height":30}]
+        })
+        .to_string();
+        for i in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            if i == 1 {
+                fs::write(path.join("private-result.csv"), "output").unwrap();
+            }
+            stream.write_all(state.as_bytes()).await.unwrap();
+        }
     };
     let (result, _) = tokio::time::timeout(WAIT, async { tokio::join!(validate, observe) }).await.unwrap();
     let result = result.unwrap();
@@ -564,7 +576,7 @@ async fn cli_procedure_record_review_validate_and_use_one_file_offline() {
     for (mode, flag, success) in
         [("run", "--dry-run", true), ("run", "--ui-port=1", false), ("verify", "--ui-port=1", true)]
     {
-        let out = call(&[mode, "verified.json", "--bindings", "fresh.json", flag]);
+        let out = call(&[mode, "verified.json", "--bindings", "fresh.json", "--ui-scope", "orders/main/table", flag]);
         assert_eq!(out.status.success(), success, "{out:?}");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("private-result"));
         assert!(!String::from_utf8_lossy(&out.stderr).contains("private-result"));

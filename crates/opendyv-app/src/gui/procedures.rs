@@ -33,6 +33,7 @@ pub(super) struct Panel {
     editor: String,
     reviewed: Option<Procedure>,
     observer: String,
+    scope: String,
     values: Bindings,
     example: Bindings,
     example_session: String,
@@ -91,6 +92,7 @@ impl Panel {
             mode,
             values: self.values.clone(),
             ui_port,
+            scope: self.scope.clone(),
             canvas,
             overlay: overlay.clone(),
             cancel,
@@ -249,6 +251,10 @@ impl Panel {
             ui.label("Trusted local UI observer port");
             ui.text_edit_singleline(&mut self.observer);
         });
+        ui.horizontal(|ui| {
+            ui.label("Application/window/ancestor");
+            ui.text_edit_singleline(&mut self.scope);
+        });
         let field = |ui: &mut egui::Ui, values: &mut Bindings| {
             for input in procedure.inputs() {
                 ui.horizontal(|ui| {
@@ -326,6 +332,7 @@ mod tests {
         panel.review().unwrap();
         panel.values.insert("location".into(), "private-location".into());
         panel.observer = "1".into();
+        panel.scope = "orders/main/export".into();
         assert!(panel.start(Mode::Run, false).is_err());
         let dir = tempfile::tempdir().unwrap();
         panel.path = dir.path().join("copy.json").to_str().unwrap().into();
@@ -337,6 +344,9 @@ mod tests {
             let task = panel.task.as_mut().unwrap();
             let Some(Update::Line(line)) = task.updates.recv().await else { panic!() };
             assert!(line.contains("Type input location") && !line.contains("private-location"));
+            assert!(
+                matches!(task.updates.recv().await, Some(Update::Line(line)) if line.contains("orders/main/export"))
+            );
             let Some(Update::Consent(permit)) = task.updates.recv().await else { panic!() };
             panel.stop();
             panel.join();

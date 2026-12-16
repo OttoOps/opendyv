@@ -17,6 +17,8 @@ pub(crate) struct Use {
     bindings: Option<PathBuf>,
     #[arg(long, help = "Trusted local UI observer on 127.0.0.1 (one fresh JSON snapshot per connection)")]
     ui_port: Option<u16>,
+    #[arg(long, default_value = "", help = "Exact trusted observer subtree (application/window/ancestor)")]
+    ui_scope: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -87,6 +89,7 @@ pub(crate) async fn run(command: Command) -> Result<()> {
         procedure: Procedure::open(&args.file)?,
         values: bindings(args.bindings.as_deref())?,
         ui_port: args.ui_port,
+        scope: args.ui_scope,
         overlay: Arc::default(),
         canvas: watch::channel((0, 0)).0,
         cancel,

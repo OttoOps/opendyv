@@ -10,6 +10,12 @@ use super::*;
 use crate::procedure::Status;
 use crate::procedure::tests::{author, bindings};
 
+const SCOPE: &str = "orders/main/table";
+
+fn display() -> DisplayInfo {
+    DisplayInfo { id: 12, name: "main".into(), x: 0, y: 0, width: 800, height: 600, scale_factor: 1., is_primary: true }
+}
+
 const SOURCE: &str =
     "order_id,status,quantity,notes\r\n\"a,b\",open,1,\"line\n2\"\r\nb,closed,2,c\r\nc,open,3,d\r\nc,open,3,e";
 const GOOD: &str = "order_id,quantity\nc,3\n\"a,b\",1\nc,3\n";
@@ -34,6 +40,7 @@ fn session(mode: Mode) -> (tempfile::TempDir, watch::Sender<bool>, Session) {
             mode,
             values,
             ui_port: Some(1),
+            scope: SCOPE.into(),
             cancel,
             overlay: Arc::default(),
             canvas: watch::channel((0, 0)).0,
@@ -56,7 +63,12 @@ struct Screen(VecDeque<Vec<Control>>);
 
 impl Observer for Screen {
     async fn snapshot(&mut self) -> Option<Snapshot> {
-        Some(Snapshot { width: 800, height: 600, controls: self.0.pop_front()? })
+        Some(Snapshot {
+            scope: SCOPE.into(),
+            display: display(),
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            controls: self.0.pop_front()?,
+        })
     }
 }
 
@@ -66,15 +78,20 @@ struct Driver {
     held: Cell<bool>,
     stop: Option<watch::Sender<bool>>,
     shutdown: Cell<bool>,
+    export: Option<&'static str>,
 }
 
 impl Input for &Driver {
-    fn size(&self) -> (u32, u32) {
-        (800, 600)
+    fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+        static DISPLAY: std::sync::LazyLock<DisplayInfo> = std::sync::LazyLock::new(display);
+        (&DISPLAY, DisplayCoordinateSpace::Physical)
     }
 
     async fn send(&self, command: CommandBody, _: &watch::Receiver<bool>) -> Result<()> {
         if command.kind != CommandKind::Release {
+            if let (Some(data), Some(path)) = (self.export, &command.text) {
+                fs::write(path, data)?;
+            }
             self.sent.borrow_mut().push(command);
             if let Some(stop) = &self.stop {
                 self.held.set(true);
@@ -149,15 +166,20 @@ async fn teach_advances_on_shortcut_without_a_click_or_backend_and_validates_fre
     for mode in [Mode::Teach, Mode::Validate { example: bindings("old"), example_session: None }] {
         let (dir, _stop, mut session) = session(mode);
         let overlay = session.overlay.clone();
-        let mut screen =
-            Screen([vec![export()], vec![], vec![], vec![dialog()], vec![control("textbox", "Filename")]].into());
+        let output = session.values["output"].clone();
+        fs::remove_file(&output).unwrap();
+        let mut screen = Screen(
+            [vec![export()], vec![], vec![], vec![dialog()], vec![control("textbox", "Filename")], vec![]].into(),
+        );
         let mut lines = Vec::new();
         session
             .execute(
                 &mut screen,
                 |line| {
                     if line.starts_with("Target at") {
-                        assert!(overlay.status_label().is_some());
+                        if overlay.status_label().unwrap().contains("Step 2") {
+                            fs::write(&output, GOOD).unwrap();
+                        }
                         assert!(matches!(overlay.snapshot().as_slice(), [OverlayDrawable::Rect { .. }]));
                     }
                     lines.push(line);
@@ -195,7 +217,7 @@ async fn dry_run_and_denied_or_cancelled_consent_never_open_a_backend() {
     for cancel in [false, true] {
         lines.borrow_mut().clear();
         let consent = async {
-            assert_eq!(lines.borrow().len(), 2);
+            assert_eq!(lines.borrow().len(), 3);
             stop.send_replace(cancel);
             cancel
         };
@@ -210,7 +232,8 @@ async fn live_run_resolves_moved_target_checks_focus_and_verifies_afterwards() {
         let mut field = control("textbox", "Filename");
         field.focused = focused;
         let mut screen = Screen([vec![export()], vec![dialog()], vec![field]].into());
-        let driver = Driver::default();
+        fs::remove_file(&session.values["output"]).unwrap();
+        let driver = Driver { export: Some(GOOD), ..Default::default() };
         let result = session.execute(&mut screen, |_| {}, async { true }, |_| Ok(&driver)).await;
         assert_eq!(result.is_ok(), focused);
         let sent = driver.sent.borrow();
@@ -251,7 +274,8 @@ async fn observer_rejects_out_of_display_and_malformed_geometry() {
         for x in ["0", "800", "4294967295", "-1"] {
             let (mut stream, _) = listener.accept().await.unwrap();
             let json = format!(
-                r#"{{"width":800,"height":600,"controls":[{{"role":"button","name":"Export","x":{x},"y":50,"width":60,"height":10}}]}}"#
+                r#"{{"display":{},"scope":"{SCOPE}","coordinate_space":"physical","controls":[{{"role":"button","name":"Export","x":{x},"y":50,"width":60,"height":10}}]}}"#,
+                serde_json::to_string(&display()).unwrap()
             );
             stream.write_all(json.as_bytes()).await.unwrap();
         }
@@ -272,12 +296,71 @@ async fn run_rejects_an_aliased_output_and_fails_incorrect_final_assertions() {
     let source = session.values["orders"].clone();
     session.values.insert("output".into(), source);
     assert!(session.execute(&mut None, |_| {}, no_consent(), forbidden).await.is_err());
-    fs::write(&output, "order_id,quantity\nmissing,1").unwrap();
+    fs::remove_file(&output).unwrap();
     session.values.insert("output".into(), output);
     let mut screen = Screen([vec![export()], vec![dialog()], vec![control("textbox", "Filename")]].into());
-    let driver = Driver::default();
+    let driver = Driver { export: Some("order_id,quantity\nmissing,1"), ..Default::default() };
     let mut lines = Vec::new();
     let result = session.execute(&mut screen, |s| lines.push(s), async { true }, |_| Ok(&driver)).await;
     assert!(result.is_err() && driver.shutdown.get());
     assert!(lines.last().unwrap().contains("Check 1 failed"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_files_do_not_prove_a_live_or_validation_step_or_final_result() {
+    let (_dir, _stop, mut session) = session(Mode::Run);
+    let driver = Driver::default();
+    let mut screen = Screen([vec![export()], vec![dialog()], vec![control("textbox", "Filename")]].into());
+    let err = session.execute(&mut screen, |_| {}, async { true }, |_| Ok(&driver)).await.unwrap_err();
+    assert!(err.to_string().contains("no fresh output"));
+    session.procedure.remove_step(1).unwrap();
+    session.mode = Mode::Validate { example: bindings("old"), example_session: None };
+    let mut lines = Vec::new();
+    let mut screen = Screen([vec![export()], vec![dialog()]].into());
+    assert!(session.execute(&mut screen, |s| lines.push(s), no_consent(), forbidden).await.is_err());
+    assert!(lines.last().unwrap().contains("unverifiable - no fresh output"));
+    assert_eq!(session.procedure.status(), Status::Draft);
+}
+
+#[tokio::test]
+async fn teaching_and_validation_require_a_unique_initial_highlight_even_if_the_post_state_exists() {
+    for mode in [Mode::Teach, Mode::Validate { example: bindings("old"), example_session: None }] {
+        let (_dir, _stop, mut session) = session(mode);
+        for controls in [vec![dialog()], vec![export(), export(), dialog()]] {
+            let mut screen = Screen([controls].into());
+            let mut lines = Vec::new();
+            let err = session.execute(&mut screen, |s| lines.push(s), no_consent(), forbidden).await.unwrap_err();
+            assert!(err.to_string().contains("target"));
+            assert!(!lines.iter().any(|line| line.contains("passed")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn same_named_focused_field_in_another_scope_or_display_cannot_receive_text() {
+    struct Once(Option<Snapshot>);
+    impl Observer for Once {
+        async fn snapshot(&mut self) -> Option<Snapshot> {
+            self.0.take()
+        }
+    }
+    for drift in 0..7 {
+        let (_dir, _stop, mut session) = session(Mode::Run);
+        session.procedure.remove_step(0).unwrap();
+        let mut snapshot = Screen([vec![control("textbox", "Filename")]].into()).snapshot().await.unwrap();
+        match drift {
+            0 => snapshot.scope = "other/main/table".into(),
+            1 => snapshot.scope = "orders/other/table".into(),
+            2 => snapshot.scope = "orders/main/other".into(),
+            3 => snapshot.display.id += 1,
+            4 => snapshot.display.x += 800,
+            5 => snapshot.display.scale_factor = 2.,
+            _ => snapshot.coordinate_space = DisplayCoordinateSpace::Logical,
+        }
+        let driver = Driver::default();
+        let err =
+            session.execute(&mut Once(Some(snapshot)), |_| {}, async { true }, |_| Ok(&driver)).await.unwrap_err();
+        assert!(err.to_string().contains("paused"));
+        assert!(driver.sent.borrow().is_empty() && driver.shutdown.get());
+    }
 }
