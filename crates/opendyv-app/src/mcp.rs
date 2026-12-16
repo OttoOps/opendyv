@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+use crate::preferences::PrivacyDiagnostics;
 use crate::runner::{
     ConfirmHandler, ConfirmResponse, RunOptions, SessionEvent, SessionHooks, command_kind_label, run_with_hooks,
 };
@@ -327,8 +328,11 @@ async fn doctor(output: Output, id: Value) {
     let Ok(platform) = tokio::task::spawn_blocking(collect_diagnostics).await else {
         return output.error(&id, -32603, "Could not collect diagnostics");
     };
+    let Ok(privacy) = tokio::task::spawn_blocking(PrivacyDiagnostics::inspect).await else {
+        return output.error(&id, -32603, "Could not inspect privacy preferences");
+    };
     let auth = inspect_doctor_auth(|creds| output.remember(creds)).await;
-    output.tool(&id, DoctorReport::new(platform, auth).to_json(), false);
+    output.tool(&id, DoctorReport::new(platform, auth, privacy).to_mcp_json(), false);
 }
 
 struct Server {

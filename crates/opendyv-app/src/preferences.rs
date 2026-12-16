@@ -1,0 +1,822 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use directories::ProjectDirs;
+use opendyv_platform::{
+    PolicyEdit, PolicyOrigin, PolicyRefusal, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile,
+    RuleScope, WindowTrackingCapability, probe_window_tracking,
+};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
+
+pub const SCHEMA: u64 = 1;
+const FILE_NAME: &str = "preferences.json";
+const CONFIG_DIR_ENV: &str = "OPENDYV_CONFIG_DIR";
+
+#[derive(Debug, thiserror::Error)]
+pub enum PreferencesError {
+    #[error("{CONFIG_DIR_ENV} must be an absolute path, not `{}`", .0.display())]
+    RelativeConfigDir(PathBuf),
+    #[error("no home directory for privacy preferences; set {CONFIG_DIR_ENV} to an absolute path")]
+    NoConfigDir,
+    #[error("cannot read privacy preferences {}: {source}", .path.display())]
+    Read { path: PathBuf, source: io::Error },
+    #[error("cannot parse privacy preferences {}: {source}", .path.display())]
+    Parse { path: PathBuf, source: serde_json::Error },
+    #[error("privacy preferences {} have no `schema` field", .path.display())]
+    MissingSchema { path: PathBuf },
+    #[error("privacy preferences {} use schema {found}, but this build reads only schema {SCHEMA}; update opendyv", .path.display())]
+    NewerSchema { path: PathBuf, found: u64 },
+    #[error("privacy preferences {} use unsupported schema {found}; this build reads schema {SCHEMA}", .path.display())]
+    UnsupportedSchema { path: PathBuf, found: u64 },
+    #[cfg(unix)]
+    #[error("refusing {} for privacy preferences: {reason}", .path.display())]
+    Insecure { path: PathBuf, reason: &'static str },
+    #[cfg(unix)]
+    #[error("cannot restrict privacy preferences {} to their owner: {source}", .path.display())]
+    Restrict { path: PathBuf, source: io::Error },
+    #[error("cannot save privacy preferences {}: {source}", .path.display())]
+    Write { path: PathBuf, source: io::Error },
+}
+
+pub fn preferences_path() -> Result<PathBuf, PreferencesError> {
+    config_dir(std::env::var_os(CONFIG_DIR_ENV)).map(|dir| dir.join(FILE_NAME))
+}
+
+fn config_dir(over: Option<OsString>) -> Result<PathBuf, PreferencesError> {
+    match over.filter(|dir| !dir.is_empty()).map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => Ok(dir),
+        Some(dir) => Err(PreferencesError::RelativeConfigDir(dir)),
+        None => ProjectDirs::from_path(PathBuf::from("opendyv"))
+            .map(|dirs| dirs.config_dir().to_path_buf())
+            .ok_or(PreferencesError::NoConfigDir),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Preferences {
+    pub active_profile: PrivacyProfile,
+    pub profiles: BTreeMap<PrivacyProfile, PrivacyPolicy>,
+}
+
+#[derive(Deserialize)]
+struct SchemaProbe {
+    schema: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    schema: u64,
+    #[serde(default)]
+    active_profile: PrivacyProfile,
+    #[serde(default, deserialize_with = "unique_profiles")]
+    profiles: BTreeMap<PrivacyProfile, PrivacyPolicy>,
+}
+
+fn unique_profiles<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<PrivacyProfile, PrivacyPolicy>, D::Error> {
+    struct Profiles;
+
+    impl<'de> Visitor<'de> for Profiles {
+        type Value = BTreeMap<PrivacyProfile, PrivacyPolicy>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map from profile names to profiles")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut profiles = BTreeMap::new();
+            while let Some((name, policy)) = map.next_entry::<PrivacyProfile, PrivacyPolicy>()? {
+                if profiles.insert(name, policy).is_some() {
+                    return Err(de::Error::custom(format_args!("duplicate profile `{name}`")));
+                }
+            }
+            Ok(profiles)
+        }
+    }
+
+    deserializer.deserialize_map(Profiles)
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CliPrivacy {
+    pub profile: Option<PrivacyProfile>,
+    pub restrictions: Vec<PolicyEdit>,
+}
+
+impl Preferences {
+    pub fn load(path: &Path) -> Result<Option<Self>, PreferencesError> {
+        read_private(path)?.map(|bytes| Self::parse(path, &bytes)).transpose()
+    }
+
+    fn parse(path: &Path, bytes: &[u8]) -> Result<Self, PreferencesError> {
+        let parse_error = |source| PreferencesError::Parse { path: path.to_owned(), source };
+        match serde_json::from_slice::<SchemaProbe>(bytes).map_err(parse_error)?.schema {
+            Some(SCHEMA) => {}
+            None => return Err(PreferencesError::MissingSchema { path: path.to_owned() }),
+            Some(found) if found > SCHEMA => {
+                return Err(PreferencesError::NewerSchema { path: path.to_owned(), found });
+            }
+            Some(found) => return Err(PreferencesError::UnsupportedSchema { path: path.to_owned(), found }),
+        }
+        let document: Document = serde_json::from_slice(bytes).map_err(parse_error)?;
+        Ok(Self { active_profile: document.active_profile, profiles: document.profiles })
+    }
+
+    pub fn profile(&self, profile: PrivacyProfile) -> PrivacyPolicy {
+        self.profiles.get(&profile).cloned().unwrap_or_else(|| profile.template())
+    }
+
+    pub fn policy_handle(&self, cli: &CliPrivacy) -> Result<PrivacyPolicyHandle, PolicyRefusal> {
+        let handle = PrivacyPolicyHandle::new(self.active_profile, self.profile(self.active_profile))?;
+        if let Some(profile) = cli.profile {
+            handle.update(PolicyEdit::SwitchProfile(profile, Box::new(self.profile(profile))), PolicyOrigin::Cli)?;
+        }
+        for restriction in &cli.restrictions {
+            handle.update(restriction.clone(), PolicyOrigin::Cli)?;
+        }
+        Ok(handle)
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code, reason = "the preferences UI (#188) saves edits"))]
+impl Preferences {
+    pub fn remember(&mut self, state: &PrivacyPolicyState) {
+        self.profiles.insert(state.active_profile(), state.persistent_policy().clone());
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), PreferencesError> {
+        let write_error = |source| PreferencesError::Write { path: path.to_owned(), source };
+        let directory = parent(path);
+        create_private_dir(directory)?;
+        let mut profiles = self.profiles.clone();
+        for policy in profiles.values_mut() {
+            policy.app_rules.retain(|rule| rule.scope == RuleScope::Persistent);
+            policy.regions.retain(|region| region.scope == RuleScope::Persistent);
+        }
+        let document = Document { schema: SCHEMA, active_profile: self.active_profile, profiles };
+        let mut bytes = serde_json::to_vec_pretty(&document).map_err(io::Error::other).map_err(write_error)?;
+        bytes.push(b'\n');
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".preferences-").suffix(".tmp");
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
+        let mut temp = builder.tempfile_in(directory).map_err(write_error)?;
+        temp.write_all(&bytes).map_err(write_error)?;
+        temp.as_file().sync_all().map_err(write_error)?;
+        temp.persist(path).map_err(|err| write_error(err.error))?;
+        sync_dir(directory).map_err(write_error)
+    }
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+#[cfg(unix)]
+fn read_private(path: &Path) -> Result<Option<Vec<u8>>, PreferencesError> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let read_error = |source| PreferencesError::Read { path: path.to_owned(), source };
+    let opened = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path);
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(insecure(path, "it is a symbolic link"));
+        }
+        Err(err) => return Err(read_error(err)),
+    };
+    let directory = parent(path);
+    let directory_metadata =
+        fs::metadata(directory).map_err(|source| PreferencesError::Read { path: directory.to_owned(), source })?;
+    check_private(directory, &directory_metadata)?;
+    let metadata = file.metadata().map_err(read_error)?;
+    if !metadata.is_file() {
+        return Err(insecure(path, "it is not a regular file"));
+    }
+    check_private(path, &metadata)?;
+    if metadata.mode() & 0o077 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|source| PreferencesError::Restrict { path: path.to_owned(), source })?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(read_error)?;
+    Ok(Some(bytes))
+}
+
+#[cfg(not(unix))]
+fn read_private(path: &Path) -> Result<Option<Vec<u8>>, PreferencesError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(PreferencesError::Read { path: path.to_owned(), source }),
+    }
+}
+
+#[cfg(unix)]
+fn create_private_dir(directory: &Path) -> Result<(), PreferencesError> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let write_error = |source| PreferencesError::Write { path: directory.to_owned(), source };
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(directory).map_err(write_error)?;
+    check_private(directory, &fs::metadata(directory).map_err(write_error)?)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(directory: &Path) -> Result<(), PreferencesError> {
+    fs::create_dir_all(directory).map_err(|source| PreferencesError::Write { path: directory.to_owned(), source })
+}
+
+#[cfg(unix)]
+fn sync_dir(directory: &Path) -> io::Result<()> {
+    fs::File::open(directory)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_directory: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_private(path: &Path, metadata: &fs::Metadata) -> Result<(), PreferencesError> {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    match ownership_problem(metadata.uid(), metadata.mode(), euid) {
+        Some(reason) => Err(insecure(path, reason)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(unix)]
+fn ownership_problem(uid: u32, mode: u32, euid: u32) -> Option<&'static str> {
+    if uid != euid {
+        Some("another user owns it")
+    } else if mode & 0o022 != 0 {
+        Some("group or others can write to it")
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn insecure(path: &Path, reason: &'static str) -> PreferencesError {
+    PreferencesError::Insecure { path: path.to_owned(), reason }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreferencesStatus {
+    Missing,
+    Loaded,
+    Error(String),
+}
+
+impl PreferencesStatus {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Loaded => "loaded",
+            Self::Error(_) => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PolicySummary {
+    pub active_profile: PrivacyProfile,
+    pub has_app_rules: bool,
+    pub has_regions: bool,
+}
+
+impl PolicySummary {
+    fn of(state: &PrivacyPolicyState) -> Self {
+        let policy = state.policy();
+        Self {
+            active_profile: state.active_profile(),
+            has_app_rules: !policy.app_rules.is_empty() || !policy.presets.is_empty(),
+            has_regions: !policy.regions.is_empty(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrivacyDiagnostics {
+    pub path: Option<PathBuf>,
+    pub status: PreferencesStatus,
+    pub summary: Option<PolicySummary>,
+    pub window_tracking: WindowTrackingCapability,
+}
+
+impl PrivacyDiagnostics {
+    pub fn inspect() -> Self {
+        Self::inspect_at(preferences_path(), probe_window_tracking())
+    }
+
+    fn inspect_at(path: Result<PathBuf, PreferencesError>, window_tracking: WindowTrackingCapability) -> Self {
+        let path = match path {
+            Ok(path) => path,
+            Err(err) => {
+                return Self {
+                    path: None,
+                    status: PreferencesStatus::Error(err.to_string()),
+                    summary: None,
+                    window_tracking,
+                };
+            }
+        };
+        let loaded = Preferences::load(&path).map_err(|err| err.to_string()).and_then(|preferences| {
+            let status = if preferences.is_some() { PreferencesStatus::Loaded } else { PreferencesStatus::Missing };
+            let handle = preferences.unwrap_or_default().policy_handle(&CliPrivacy::default());
+            handle.map(|handle| (status, PolicySummary::of(&handle.load()))).map_err(|err| err.to_string())
+        });
+        let (status, summary) = match loaded {
+            Ok((status, summary)) => (status, Some(summary)),
+            Err(error) => (PreferencesStatus::Error(error), None),
+        };
+        Self { path: Some(path), status, summary, window_tracking }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut value = self.summary_json();
+        let error = match &self.status {
+            PreferencesStatus::Error(error) => Some(error),
+            _ => None,
+        };
+        value["preferences"] = json!({
+            "path": self.path.as_ref().map(|path| path.display().to_string()),
+            "status": self.status.label(),
+            "error": error,
+        });
+        value["active_profile"] = json!(self.summary.map(|summary| summary.active_profile));
+        value
+    }
+
+    pub fn summary_json(&self) -> Value {
+        json!({
+            "has_app_rules": self.summary.map(|summary| summary.has_app_rules),
+            "has_regions": self.summary.map(|summary| summary.has_regions),
+            "window_tracking": self.window_tracking,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use opendyv_platform::{
+        AppMatch, AppPolicyMode, AppRule, NormalizedRect, PolicyLock, RegionKind, RegionMask, RuleMode, RuleScope,
+        SensitiveAppPreset, Shield,
+    };
+
+    use super::*;
+
+    fn rule(id: &str, mode: RuleMode, scope: RuleScope) -> AppRule {
+        AppRule {
+            id: id.into(),
+            label: format!("{id} label"),
+            mode,
+            matcher: AppMatch { app_id: Some(format!("org.example.{id}")), ..AppMatch::default() },
+            scope,
+        }
+    }
+
+    fn region(id: &str) -> RegionMask {
+        RegionMask {
+            id: id.into(),
+            label: "Chat".into(),
+            kind: RegionKind::Exclude,
+            display: Some("DP-1".into()),
+            rect: NormalizedRect::new(0.75, 0.0, 0.25, 0.4).unwrap(),
+            enabled: true,
+            scope: RuleScope::Persistent,
+        }
+    }
+
+    fn saved() -> Preferences {
+        let mut strict = PrivacyProfile::Strict.template();
+        strict.app_rules.push(rule("vault", RuleMode::Deny, RuleScope::Persistent));
+        strict.regions.push(region("z1"));
+        let mut default = PrivacyPolicy::default();
+        default.shields.mask_notifications = true;
+        Preferences {
+            active_profile: PrivacyProfile::Default,
+            profiles: BTreeMap::from([(PrivacyProfile::Default, default), (PrivacyProfile::Strict, strict)]),
+        }
+    }
+
+    fn write(path: &Path, text: &str) {
+        fs::write(path, text).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    }
+
+    fn private_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn load_error(text: &str) -> String {
+        let dir = private_dir();
+        let path = dir.path().join(FILE_NAME);
+        write(&path, text);
+        let error = Preferences::load(&path).unwrap_err().to_string();
+        assert!(error.contains(&path.display().to_string()), "error does not name the file: {error}");
+        error
+    }
+
+    #[test]
+    fn config_dir_takes_an_absolute_override_and_refuses_a_relative_one() {
+        let absolute = std::env::temp_dir().join("opendyv-config");
+        assert_eq!(config_dir(Some(absolute.clone().into())).unwrap(), absolute);
+        let relative = config_dir(Some("relative/dir".into())).unwrap_err().to_string();
+        assert!(relative.contains(CONFIG_DIR_ENV) && relative.contains("relative/dir"), "{relative}");
+        assert_eq!(config_dir(Some(OsString::new())).ok(), config_dir(None).ok());
+    }
+
+    #[test]
+    fn save_then_load_round_trips_and_leaves_no_temporary_file() {
+        let dir = private_dir();
+        let path = dir.path().join("nested").join(FILE_NAME);
+        let preferences = saved();
+        preferences.save(&path).unwrap();
+        assert_eq!(Preferences::load(&path).unwrap(), Some(preferences.clone()));
+        let mut changed = preferences;
+        changed.active_profile = PrivacyProfile::Strict;
+        changed.save(&path).unwrap();
+        assert_eq!(Preferences::load(&path).unwrap(), Some(changed));
+        let names: Vec<_> = fs::read_dir(parent(&path)).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, [FILE_NAME]);
+        let document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document["schema"], 1);
+        assert_eq!(document["active_profile"], "Strict");
+        assert_eq!(document["profiles"]["Strict"]["regions"][0]["rect"], json!([0.75, 0.0, 0.25, 0.4]));
+    }
+
+    #[test]
+    fn save_drops_rules_and_regions_that_are_not_persistent() {
+        let dir = private_dir();
+        let path = dir.path().join(FILE_NAME);
+        let mut preferences = saved();
+        let strict = preferences.profiles.get_mut(&PrivacyProfile::Strict).unwrap();
+        strict.app_rules.push(rule("chat", RuleMode::Deny, RuleScope::Session));
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        strict.regions.push(RegionMask { scope: RuleScope::TemporaryUntil(later), ..region("z2") });
+        preferences.save(&path).unwrap();
+        assert_eq!(Preferences::load(&path).unwrap(), Some(saved()));
+    }
+
+    #[test]
+    fn missing_file_and_missing_directory_load_as_nothing() {
+        let dir = private_dir();
+        assert_eq!(Preferences::load(&dir.path().join(FILE_NAME)).unwrap(), None);
+        assert_eq!(Preferences::load(&dir.path().join("absent").join(FILE_NAME)).unwrap(), None);
+    }
+
+    #[test]
+    fn saving_keeps_only_the_persistent_profile_layer() {
+        let mut preferences = saved();
+        let cli =
+            CliPrivacy { profile: None, restrictions: vec![PolicyEdit::AddPreset(SensitiveAppPreset::Terminals)] };
+        let handle = preferences.policy_handle(&cli).unwrap();
+        handle
+            .update(PolicyEdit::AddAppRule(rule("chat", RuleMode::Deny, RuleScope::Session)), PolicyOrigin::Session)
+            .unwrap();
+        handle.update(PolicyEdit::SetShield(Shield::MaskSelf, true), PolicyOrigin::Session).unwrap();
+        handle.update(PolicyEdit::AddRegion(region("z2")), PolicyOrigin::Profile).unwrap();
+        let state = handle.load();
+        assert!(state.policy().presets.contains(&SensitiveAppPreset::Terminals));
+
+        preferences.remember(&state);
+        let dir = private_dir();
+        let path = dir.path().join(FILE_NAME);
+        preferences.save(&path).unwrap();
+        let stored = Preferences::load(&path).unwrap().unwrap().profile(PrivacyProfile::Default);
+        assert_eq!(&stored, state.persistent_policy());
+        assert_eq!(stored.regions, [region("z2")]);
+        assert!(stored.app_rules.is_empty() && stored.presets.is_empty() && !stored.shields.mask_self);
+    }
+
+    #[test]
+    fn corrupt_files_fail_closed_with_the_file_named() {
+        for text in ["", "{", "[]", "{\"schema\": \"1\"}", "{\"schema\": 1, \"profiles\": []}"] {
+            let error = load_error(text);
+            assert!(error.starts_with("cannot parse privacy preferences"), "{text:?}: {error}");
+        }
+        let invalid_rect = r#"{"schema": 1, "profiles": {"Default": {"regions": [
+            {"id": "z1", "label": "Chat", "kind": "exclude", "rect": [0.5, 0.0, 0.75, 0.5]}]}}}"#;
+        assert!(load_error(invalid_rect).contains("must be finite, inside [0, 1] and non-empty"));
+        let duplicate = r#"{"schema": 1, "profiles": {"Default": {}, "Default": {"mask_style": "solid_black"}}}"#;
+        assert!(load_error(duplicate).contains("duplicate profile `Default`"));
+        assert!(load_error(r#"{"schema": 1, "profiles": {"Paranoid": {}}}"#).contains("unknown variant `Paranoid`"));
+    }
+
+    #[test]
+    fn missing_newer_and_older_schemas_fail_closed() {
+        assert!(load_error(r#"{"active_profile": "Strict"}"#).contains("no `schema` field"));
+        let newer = load_error(r#"{"schema": 2, "profiles": {"Default": {"future_shield": true}}}"#);
+        assert!(newer.contains("schema 2, but this build reads only schema 1"), "{newer}");
+        assert!(load_error(r#"{"schema": 0}"#).contains("unsupported schema 0"));
+    }
+
+    #[test]
+    fn unknown_fields_fail_closed_at_every_level() {
+        for text in [
+            r#"{"schema": 1, "curtain": true}"#,
+            r#"{"schema": 1, "profiles": {"Default": {"future_rule": []}}}"#,
+            r#"{"schema": 1, "profiles": {"Default": {"shields": {"mask_everything": true}}}}"#,
+            r#"{"schema": 1, "profiles": {"Default": {"input_gates": {"confirm_on_paste": true}}}}"#,
+            r#"{"schema": 1, "profiles": {"Default": {"app_rules": [
+                {"id": "r1", "label": "Vault", "mode": "deny", "match": {"app_id": "org.example.Vault", "pid": 4}}]}}}"#,
+        ] {
+            assert!(load_error(text).contains("unknown field"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_adr_example_loads() {
+        let dir = private_dir();
+        let path = dir.path().join(FILE_NAME);
+        write(
+            &path,
+            r#"{
+              "schema": 1,
+              "active_profile": "Default",
+              "profiles": {
+                "Default": {
+                  "app_policy_mode": "denylist",
+                  "presets": ["password_managers", "authenticators", "auth_prompts"],
+                  "app_rules": [
+                    { "id": "r1", "label": "Vault", "mode": "deny", "match": { "app_id": "org.example.Vault" } },
+                    { "id": "r2", "label": "Private window", "mode": "deny", "match": { "title_glob": "*Private Browsing*" } }
+                  ],
+                  "regions": [
+                    { "id": "z1", "label": "Chat", "kind": "exclude", "display": "DP-1", "rect": [0.75, 0.0, 0.25, 0.4], "enabled": true }
+                  ],
+                  "mask_style": "opaque_labeled",
+                  "shields": {
+                    "mask_self": true, "mask_notifications": false, "mask_password_fields": false,
+                    "redact_secret_patterns": false, "mask_unknown_windows": false,
+                    "blank_on_screen_lock": true, "mute_mic_on_curtain": true
+                  },
+                  "input_gates": {
+                    "confirm_on_app_switch": false, "confirm_on_password_field": false,
+                    "confirm_on_terminal_type": false, "denied_hotkeys": ["ctrl+alt+delete", "super+l"]
+                  }
+                }
+              }
+            }"#,
+        );
+        let policy = Preferences::load(&path).unwrap().unwrap().profile(PrivacyProfile::Default);
+        assert_eq!(policy.app_rules.len(), 2);
+        assert_eq!(policy.regions, [region("z1")]);
+        assert_eq!(policy.input_gates.denied_hotkeys.len(), 2);
+    }
+
+    #[test]
+    fn a_profile_missing_from_the_file_uses_its_template() {
+        let preferences = saved();
+        assert_eq!(preferences.profile(PrivacyProfile::Coding), PrivacyProfile::Coding.template());
+        assert_ne!(preferences.profile(PrivacyProfile::Strict), PrivacyProfile::Strict.template());
+    }
+
+    #[test]
+    fn a_cli_profile_overrides_the_saved_active_profile_and_locks_it() {
+        let preferences = saved();
+        let cli = CliPrivacy { profile: Some(PrivacyProfile::Strict), restrictions: Vec::new() };
+        let handle = preferences.policy_handle(&cli).unwrap();
+        let state = handle.load();
+        assert_eq!(state.active_profile(), PrivacyProfile::Strict);
+        assert_eq!(state.persistent_policy(), &preferences.profile(PrivacyProfile::Strict));
+        assert!(state.is_locked(&PolicyLock::Profile));
+        let back =
+            PolicyEdit::SwitchProfile(PrivacyProfile::Default, Box::new(preferences.profile(PrivacyProfile::Default)));
+        assert_eq!(handle.update(back, PolicyOrigin::Session), Err(PolicyRefusal::Locked(PolicyLock::Profile)));
+        assert_eq!(handle.load().active_profile(), PrivacyProfile::Strict);
+    }
+
+    #[test]
+    fn cli_restrictions_beat_the_profile_and_live_session_overrides_cannot_weaken_them() {
+        let preferences = saved();
+        let cli = CliPrivacy {
+            profile: None,
+            restrictions: vec![
+                PolicyEdit::SetShield(Shield::MaskSelf, true),
+                PolicyEdit::AddPreset(SensitiveAppPreset::PasswordManagers),
+                PolicyEdit::AddAppRule(rule("bank", RuleMode::Deny, RuleScope::Session)),
+            ],
+        };
+        let handle = preferences.policy_handle(&cli).unwrap();
+        assert!(!preferences.profile(PrivacyProfile::Default).shields.mask_self);
+        assert!(handle.load().policy().shields.mask_self);
+
+        for (edit, lock) in [
+            (PolicyEdit::SetShield(Shield::MaskSelf, false), PolicyLock::Shield(Shield::MaskSelf)),
+            (
+                PolicyEdit::RemovePreset(SensitiveAppPreset::PasswordManagers),
+                PolicyLock::Preset(SensitiveAppPreset::PasswordManagers),
+            ),
+            (PolicyEdit::RemoveAppRule("bank".into()), PolicyLock::AppRule("bank".into())),
+        ] {
+            for origin in [PolicyOrigin::Session, PolicyOrigin::Profile] {
+                assert_eq!(handle.update(edit.clone(), origin), Err(PolicyRefusal::Locked(lock.clone())));
+            }
+        }
+        let state = handle.load();
+        assert!(state.policy().shields.mask_self);
+        assert!(state.policy().presets.contains(&SensitiveAppPreset::PasswordManagers));
+        assert!(state.policy().app_rules.iter().any(|rule| rule.id == "bank"));
+
+        handle.update(PolicyEdit::SetShield(Shield::MaskNotifications, false), PolicyOrigin::Session).unwrap();
+        assert!(!handle.load().policy().shields.mask_notifications);
+    }
+
+    #[test]
+    fn the_cli_profile_switch_lands_before_the_cli_restrictions() {
+        let mut preferences = saved();
+        let mut single = PrivacyProfile::SingleApp.template();
+        single.app_rules.push(rule("editor", RuleMode::Allow, RuleScope::Persistent));
+        preferences.profiles.insert(PrivacyProfile::SingleApp, single);
+        let cli = CliPrivacy {
+            profile: Some(PrivacyProfile::SingleApp),
+            restrictions: vec![PolicyEdit::SetAppPolicyMode(AppPolicyMode::Allowlist)],
+        };
+        let handle = preferences.policy_handle(&cli).unwrap();
+        let state = handle.load();
+        assert_eq!(state.active_profile(), PrivacyProfile::SingleApp);
+        assert_eq!(state.policy().app_policy_mode, AppPolicyMode::Allowlist);
+        assert!(state.policy().app_rules.iter().any(|rule| rule.id == "editor"));
+        assert!(state.is_locked(&PolicyLock::Profile) && state.is_locked(&PolicyLock::AppPolicyMode));
+
+        let reversed = PrivacyPolicyHandle::new(PrivacyProfile::Default, preferences.profile(PrivacyProfile::Default));
+        let reversed = reversed.unwrap();
+        reversed.update(PolicyEdit::SetAppPolicyMode(AppPolicyMode::Allowlist), PolicyOrigin::Cli).unwrap();
+        let switch = PolicyEdit::SwitchProfile(
+            PrivacyProfile::SingleApp,
+            Box::new(preferences.profile(PrivacyProfile::SingleApp)),
+        );
+        assert_eq!(reversed.update(switch, PolicyOrigin::Cli), Err(PolicyRefusal::Locked(PolicyLock::AppPolicyMode)));
+    }
+
+    #[test]
+    fn a_cli_layer_that_would_weaken_the_policy_is_refused() {
+        let preferences = saved();
+        for edit in [
+            PolicyEdit::SetShield(Shield::MaskNotifications, false),
+            PolicyEdit::RemoveRegion("z1".into()),
+            PolicyEdit::AddAppRule(rule("vault", RuleMode::Deny, RuleScope::Persistent)),
+        ] {
+            let cli = CliPrivacy { profile: None, restrictions: vec![edit] };
+            assert_eq!(
+                preferences.policy_handle(&cli).unwrap_err(),
+                PolicyRefusal::RestrictOnly(PolicyOrigin::Cli),
+                "{cli:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_report_status_and_presence_without_rule_names() {
+        let unavailable = WindowTrackingCapability::Unavailable { reason: "not built".into() };
+        let dir = private_dir();
+        let path = dir.path().join(FILE_NAME);
+
+        let missing = PrivacyDiagnostics::inspect_at(Ok(path.clone()), unavailable.clone());
+        assert_eq!(missing.status, PreferencesStatus::Missing);
+        assert_eq!(missing.to_json()["has_app_rules"], false);
+        assert_eq!(missing.to_json()["active_profile"], "Default");
+
+        let mut preferences = saved();
+        preferences.active_profile = PrivacyProfile::Strict;
+        preferences.save(&path).unwrap();
+        let loaded = PrivacyDiagnostics::inspect_at(Ok(path.clone()), unavailable.clone());
+        let json = loaded.to_json();
+        assert_eq!(json["preferences"]["status"], "loaded");
+        assert_eq!(json["preferences"]["path"], path.display().to_string());
+        assert_eq!(json["preferences"]["error"], Value::Null);
+        assert_eq!(json["active_profile"], "Strict");
+        assert_eq!((json["has_app_rules"].clone(), json["has_regions"].clone()), (json!(true), json!(true)));
+        assert_eq!(json["window_tracking"], json!({"capability": "unavailable", "reason": "not built"}));
+        let summary = loaded.summary_json();
+        assert_eq!(summary.as_object().unwrap().len(), 3, "{summary}");
+        assert!(summary.get("preferences").is_none() && summary.get("active_profile").is_none());
+        for rendered in [json.to_string(), summary.to_string()] {
+            assert!(!rendered.contains("vault") && !rendered.contains("Chat"), "{rendered}");
+        }
+
+        write(&path, r#"{"schema": 1, "profiles": {"Default": {"app_rules": [{"id": "secret-bank"}]}}}"#);
+        let broken = PrivacyDiagnostics::inspect_at(Ok(path.clone()), unavailable.clone());
+        assert!(
+            matches!(&broken.status, PreferencesStatus::Error(error) if error.contains(&path.display().to_string()))
+        );
+        assert_eq!(broken.summary, None);
+        assert_eq!(broken.to_json()["active_profile"], Value::Null);
+        let summary = broken.summary_json().to_string();
+        assert!(!summary.contains("secret-bank") && !summary.contains(&path.display().to_string()), "{summary}");
+
+        let unresolved = PrivacyDiagnostics::inspect_at(Err(PreferencesError::NoConfigDir), unavailable);
+        assert_eq!(unresolved.to_json()["preferences"]["path"], Value::Null);
+        assert_eq!(unresolved.to_json()["preferences"]["status"], "error");
+    }
+
+    #[test]
+    fn the_set_of_presets_survives_a_round_trip() {
+        let dir = private_dir();
+        let path = dir.path().join(FILE_NAME);
+        let mut preferences = Preferences::default();
+        let policy = PrivacyPolicy { presets: BTreeSet::from(SensitiveAppPreset::ALL), ..PrivacyPolicy::default() };
+        preferences.profiles.insert(PrivacyProfile::SingleApp, policy.clone());
+        preferences.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"Single-App\""), "{text}");
+        assert_eq!(Preferences::load(&path).unwrap().unwrap().profile(PrivacyProfile::SingleApp), policy);
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        use super::*;
+
+        fn mode(path: &Path) -> u32 {
+            fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        #[test]
+        fn save_creates_an_owner_only_directory_and_file() {
+            let dir = private_dir();
+            let config = dir.path().join("opendyv");
+            let path = config.join(FILE_NAME);
+            saved().save(&path).unwrap();
+            assert_eq!(mode(&config), 0o700);
+            assert_eq!(mode(&path), 0o600);
+            saved().save(&path).unwrap();
+            assert_eq!(mode(&path), 0o600);
+        }
+
+        #[test]
+        fn a_readable_file_is_tightened_before_it_is_read() {
+            let dir = private_dir();
+            let path = dir.path().join(FILE_NAME);
+            saved().save(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(Preferences::load(&path).unwrap(), Some(saved()));
+            assert_eq!(mode(&path), 0o600);
+        }
+
+        #[test]
+        fn writable_files_and_directories_and_symlinks_are_refused() {
+            let dir = private_dir();
+            let path = dir.path().join(FILE_NAME);
+            saved().save(&path).unwrap();
+
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o620)).unwrap();
+            let error = Preferences::load(&path).unwrap_err().to_string();
+            assert!(error.contains("group or others can write to it"), "{error}");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
+            let error = Preferences::load(&path).unwrap_err().to_string();
+            assert!(error.contains(&dir.path().display().to_string()) && error.contains("can write"), "{error}");
+            assert!(saved().save(&path).unwrap_err().to_string().contains("can write"));
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+            let target = dir.path().join("elsewhere.json");
+            fs::rename(&path, &target).unwrap();
+            symlink(&target, &path).unwrap();
+            let error = Preferences::load(&path).unwrap_err().to_string();
+            assert!(error.contains("symbolic link"), "{error}");
+        }
+
+        #[test]
+        fn a_non_regular_file_is_refused_without_blocking() {
+            let dir = private_dir();
+            let path = dir.path().join(FILE_NAME);
+            let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `fifo` is a valid NUL-terminated path that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            let error = Preferences::load(&path).unwrap_err().to_string();
+            assert!(error.contains("not a regular file"), "{error}");
+        }
+
+        #[test]
+        fn files_owned_by_another_user_are_refused() {
+            assert_eq!(ownership_problem(1000, 0o600, 1000), None);
+            assert_eq!(ownership_problem(1001, 0o600, 1000), Some("another user owns it"));
+            assert_eq!(ownership_problem(1000, 0o602, 1000), Some("group or others can write to it"));
+            assert_eq!(ownership_problem(1000, 0o40755, 1000), None);
+        }
+    }
+}

@@ -302,6 +302,11 @@ before anything is sent to it:
   control characters into spaces. Text-mode output applies that `ESC [` and
   control-character cleanup, without credential redaction, to display names;
   platform fields carry no credential redaction promise.
+- The privacy section of `opendyv doctor` names the preferences file, the
+  active profile and any error loading the file, which can quote text from
+  it. It reports whether app rules and region masks exist and never names
+  them or any window. The MCP `opendyv_doctor` tool leaves out the file,
+  its status and error, and the profile.
 - Other output carries no redaction promise, including `opendyv auth status`,
   `opendyv auth login`, URL validation errors from command-line flags or
   environment variables such as `OPENDYV_BACKEND_URL`, and other logs at

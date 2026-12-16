@@ -3305,6 +3305,7 @@ version = "0.24.1"
 dependencies = [
  "anyhow",
  "clap",
+ "directories",
  "eframe",
  "flate2",
  "libc",
@@ -3322,6 +3323,7 @@ dependencies = [
  "shlex 2.0.1",
  "tar",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",

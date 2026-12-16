@@ -76,13 +76,39 @@ space, input backend and audio devices. It checks local sign-in without
 refreshing credentials or contacting Skydive. It reports whether an account
 ID is present and omits its value. Use `opendyv probe` to check live access.
 
-With `--json`, inspect `platform`, `auth`, `readiness` and `ghost`. A successful
-report can still show degraded or unavailable capture, input, audio or
-authentication. On Linux, `platform.linux` includes X11, portal and PipeWire
-probes. The audio inventory is passive and an idle portal can report
+With `--json`, inspect `platform`, `auth`, `readiness`, `ghost` and `privacy`.
+A successful report can still show degraded or unavailable capture, input,
+audio or authentication. On Linux, `platform.linux` includes X11, portal and
+PipeWire probes. The audio inventory is passive and an idle portal can report
 pending activation. The `platform.input_backend` values are `enigo`,
 `linux_wayland_portal`, `linux_ydotool`, `linux_perfuncted`, `unavailable`
 and `dry_run`. See [Platform support](platforms.md).
+
+`privacy` reports the privacy preferences file for the planned
+[privacy firewall](security.md#planned-privacy-firewall). Nothing enforces
+those preferences yet, and the `privacy` fields never change `readiness`.
+
+- `privacy.preferences.path`: `preferences.json` in the opendyv config
+  directory, which is `$XDG_CONFIG_HOME/opendyv` on Linux,
+  `~/Library/Application Support/opendyv` on macOS and
+  `%APPDATA%\opendyv\config` on Windows, or in `OPENDYV_CONFIG_DIR` when
+  that is set to an absolute path. On Windows the file takes the
+  directory's permissions, so point `OPENDYV_CONFIG_DIR` only at a
+  directory other accounts cannot read.
+- `privacy.preferences.status`: `missing` when there is no file and the
+  defaults apply, `loaded`, or `error` when the file cannot be used, with
+  the reason in `privacy.preferences.error`. A file that cannot be read or
+  parsed, uses a newer schema or has a field this build does not know is
+  an error, and opendyv does not fall back to the defaults for it. On Linux
+  and macOS, so is a file or directory that another user owns or that its
+  group or other users can write, and a symbolic link in place of the file.
+- `privacy.active_profile`, `privacy.has_app_rules` and
+  `privacy.has_regions`: the active profile, whether it has any app rules
+  or presets, and whether it has region masks. They name no rules or
+  windows, and are `null` on an error.
+- `privacy.window_tracking.capability`: `full`, `identity_only` or
+  `unavailable`, with a `reason` when unavailable. Window tracking is not
+  built yet, so it reports `unavailable`.
 
 ### `opendyv auth [status | login]`
 
@@ -529,7 +555,8 @@ The server reads one JSON-RPC message per line on stdin, writes replies and
 notifications to stdout and logs to stderr. It offers two tools.
 
 - `opendyv_doctor` takes no arguments and returns the
-  [doctor JSON report](#opendyv-doctor). You can call it during a task.
+  [doctor JSON report](#opendyv-doctor), with `privacy.preferences` and
+  `privacy.active_profile` left out. You can call it during a task.
 - `skydive_task` starts one session with a nonblank `prompt`. The encoded
   Skydive event, including the prompt, must fit in 65,536 bytes. Set
   `timeout_secs` to a positive number to limit the session, including
