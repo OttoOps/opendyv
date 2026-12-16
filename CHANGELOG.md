@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0](https://github.com/OttoOps/opendyv/compare/v0.21.0...v0.22.0) - 2026-12-16
+
+### Added
+
+- *(app)* teach, run and verify procedures
+- serve Skydive tasks over MCP stdio
+- *(app)* run and preview ghost desktops
+- *(app)* manage and recover fork sessions
+- expose runner events and async confirmation
+- *(platform)* add ghost desktops (ADR-0003)
+- *(app)* checkpoint and export fork workspaces
+- *(app)* draft procedures from session events
+
+### Fixed
+
+- *(app)* ignore zero video capture timestamps in command timing
+- *(app)* guard procedure actions and evidence
+- *(app)* bind UI scope and check fresh outputs
+- report MCP peer disconnects as cancelled
+- *(app)* report ghost video scaling
+- *(app)* report ghost cleanup and probe limits
+- *(platform)* check ghost launches before connect
+- report skipped commands on session exit
+- *(app)* bind fork review to root permissions
+- *(app)* review directory changes before export
+- *(app)* handle click variants and session exits
+- *(app)* require fresh procedure validation
+- *(protocol)* use stable codes for confirmation failures
+- *(protocol)* omit local display diagnostics from inspect results
+- *(platform)* retain ghost on delay failure
+- *(platform)* release held ghost input on exit
+- *(platform)* isolate ghost app launches
+
+### Other
+
+- *(app)* cover skipped input after task.finish
+- *(platform)* vectorize RGBA triangle resampling
+
 ## [0.21.0](https://github.com/OttoOps/opendyv/compare/v0.20.0...v0.21.0) - 2026-12-16
 
 ### Added
