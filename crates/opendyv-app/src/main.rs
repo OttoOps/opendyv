@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod fork;
 mod gui;
 mod runner;
 mod update;

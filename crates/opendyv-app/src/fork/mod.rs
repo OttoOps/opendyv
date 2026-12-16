@@ -1,0 +1,344 @@
+#![cfg_attr(not(test), allow(dead_code, reason = "the fork session manager lands separately"))]
+
+pub(crate) mod checkpoint;
+pub(crate) mod diff;
+pub(crate) mod export;
+pub(crate) mod workspace;
+
+use std::ffi::CString;
+use std::fs::{self, File, Permissions};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use tempfile::TempDir;
+
+fn fd_path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+fn pin(parent: Option<&File>, path: &Path) -> Result<File> {
+    ensure!(!path.components().any(|part| part == Component::ParentDir), "parent traversal in workspace path");
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: open_how is an integer-only ABI struct. Zero reserved fields for openat2.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    if parent.is_some() {
+        how.resolve |= libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV;
+    } else {
+        how.flags |= libc::O_DIRECTORY as u64;
+    }
+    let dir = parent.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
+    // SAFETY: both pointers remain live through the syscall, which returns a new owned fd on success.
+    let fd = unsafe { libc::syscall(libc::SYS_openat2, dir, name.as_ptr(), &how, size_of_val(&how)) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error()).context("cannot safely open workspace path");
+    }
+    Ok(unsafe { File::from_raw_fd(fd as _) })
+}
+
+struct Root {
+    handle: File,
+    path: PathBuf,
+}
+
+impl Root {
+    fn open(path: &Path) -> Result<Self> {
+        let handle = pin(None, path)?;
+        let path = fs::read_link(fd_path(&handle))?;
+        Ok(Self { handle, path })
+    }
+
+    fn check_path(&self) -> Result<()> {
+        ensure!(fs::read_link(fd_path(&self.handle))? == self.path, "workspace root moved");
+        Ok(())
+    }
+
+    fn check_mount(&self, other: &Self) -> Result<()> {
+        fn mount_id(file: &File) -> Result<String> {
+            let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+            info.lines().find_map(|line| line.strip_prefix("mnt_id:")).map(str::to_owned).context("missing mount id")
+        }
+
+        if self.handle.metadata()?.dev() == other.handle.metadata()?.dev() {
+            ensure!(mount_id(&self.handle)? == mount_id(&other.handle)?, "cannot exclude a bind mount alias");
+        }
+        Ok(())
+    }
+
+    fn private_dir(&self) -> Result<TempDir> {
+        self.check_path()?;
+        Ok(tempfile::Builder::new()
+            .prefix(".opendyv-fork-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(fd_path(&self.handle))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+
+    use sha2::{Digest, Sha256};
+
+    use super::checkpoint::{Checkpoint, Manifest};
+    use super::diff::Kind;
+    use super::workspace::{IsolationProvider, WriteIsolation};
+    use super::*;
+
+    #[derive(Default)]
+    struct TestProvider {
+        unavailable: bool,
+    }
+
+    impl IsolationProvider for TestProvider {
+        type Guard = Mutex<()>;
+
+        fn restrict_writes_to(&self, workspace: &Path) -> Result<Self::Guard> {
+            ensure!(!self.unavailable && workspace.is_dir(), "no isolation");
+            Ok(Mutex::new(()))
+        }
+    }
+
+    impl WriteIsolation for Mutex<()> {
+        fn pause_writers(&self) -> Result<impl Drop + '_> {
+            self.try_lock().map_err(|_| anyhow::anyhow!("busy"))
+        }
+    }
+
+    struct Fixture {
+        base: TempDir,
+        source: PathBuf,
+        storage: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Result<Self> {
+            let base = tempfile::tempdir()?;
+            let source = base.path().join("source");
+            let storage = base.path().join("storage");
+            fs::create_dir_all(source.join("docs/empty"))?;
+            fs::create_dir(&storage)?;
+            fs::write(source.join("docs/draft"), "title\nold\nend\n")?;
+            fs::write(source.join("data"), [0, 255, 1])?;
+            Ok(Self { base, source, storage })
+        }
+
+        fn capture(&self) -> Result<Arc<Checkpoint>> {
+            Ok(Arc::new(Checkpoint::capture(&self.source, &self.storage)?))
+        }
+
+        fn assert_unchanged(&self, checkpoint: &Checkpoint) -> Result<()> {
+            assert_eq!(&Manifest::read(&File::open(&self.source)?)?, checkpoint.manifest());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn independent_writable_branches_start_at_one_read_only_checkpoint_and_discard_cleanly() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::set_permissions(fixture.source.join("data"), Permissions::from_mode(0o500))?;
+        let checkpoint = fixture.capture()?;
+        let manifest = checkpoint.manifest();
+        assert_eq!(manifest.files.len(), 2);
+        assert_eq!(manifest.directories.len(), 2);
+        assert_eq!(manifest.bytes, 17);
+        assert_eq!(manifest.files[Path::new("data")].mode, 0o500);
+        assert_eq!(manifest, fixture.capture()?.manifest());
+        let provider = TestProvider::default();
+        let a = checkpoint.branch(&provider)?;
+        let b = checkpoint.branch(&provider)?;
+        assert_ne!(a.path(), b.path());
+        assert_eq!(a.preview()?.digest(), b.preview()?.digest());
+        for branch in [&a, &b] {
+            assert!(branch.preview()?.changes().is_empty());
+            let tree = Manifest::read(&File::open(branch.path())?)?;
+            for (path, entry) in &manifest.files {
+                assert_eq!(tree.files[path].sha256, entry.sha256);
+                assert_eq!(tree.files[path].mode, entry.mode | 0o600);
+            }
+        }
+        fs::write(a.path().join("data"), "different")?;
+        assert_eq!(fs::read(b.path().join("data"))?, [0, 255, 1]);
+        assert_eq!(a.preview()?.changes()[0].text, None);
+        drop((a, b));
+        assert_eq!(fs::read_dir(&fixture.storage)?.count(), 0);
+        fixture.assert_unchanged(&checkpoint)
+    }
+
+    #[test]
+    fn refuses_unsafe_roots_links_special_files_and_open_documents() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let capture = |root: &Path| Checkpoint::capture(root, &fixture.storage);
+        assert!(capture(&fixture.source.join("absent")).is_err());
+        assert!(capture(&fixture.source.join("data")).is_err());
+        assert!(Checkpoint::capture(&fixture.source, &fixture.source.join("docs")).is_err());
+        let alias = fixture.base.path().join("alias");
+        symlink(&fixture.source, &alias)?;
+        assert!(capture(&alias).is_err());
+        let path = fixture.source.join("docs/unsafe");
+        symlink(&fixture.storage, &path)?;
+        assert!(fixture.capture().is_err());
+        fs::remove_file(&path)?;
+        fs::hard_link(fixture.source.join("data"), &path)?;
+        assert!(fixture.capture().is_err());
+        fs::remove_file(&path)?;
+        let socket = UnixListener::bind(&path)?;
+        assert!(fixture.capture().is_err());
+        drop(socket);
+        fs::remove_file(&path)?;
+        let fifo = CString::new(path.as_os_str().as_bytes())?;
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(fixture.capture().is_err());
+        fs::remove_file(&path)?;
+        for name in [".~lock.draft#", "~$draft", ".draft.swp", ".#draft", "draft.lock"] {
+            let lock = fixture.source.join("docs").join(name);
+            fs::write(&lock, "")?;
+            let error = fixture.capture().err().context("accepted a lock")?;
+            assert!(error.to_string().contains("save and close"));
+            fs::remove_file(lock)?;
+        }
+        fixture.capture()?;
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_isolation_and_unsafe_branch_changes_fail_closed() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let checkpoint = fixture.capture()?;
+        assert!(checkpoint.branch(&TestProvider { unavailable: true }).is_err());
+        assert_eq!(fs::read_dir(&fixture.storage)?.count(), 0);
+        let branch = checkpoint.branch(&TestProvider::default())?;
+        let preview = branch.preview()?;
+        let writer = branch.guard.lock().unwrap();
+        assert!(branch.preview().is_err());
+        let export = fixture.base.path().join("export");
+        assert!(branch.export(&preview, &export).is_err());
+        drop(writer);
+        symlink(&fixture.source, branch.path().join("link"))?;
+        assert!(branch.preview().is_err());
+        assert!(branch.export(&preview, &export).is_err());
+        assert!(!export.exists());
+        fixture.assert_unchanged(&checkpoint)
+    }
+
+    #[test]
+    fn preview_reports_sorted_checkpoint_relative_changes_and_bounds_text() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let checkpoint = fixture.capture()?;
+        let branch = checkpoint.branch(&TestProvider::default())?;
+        fs::remove_file(branch.path().join("data"))?;
+        fs::write(branch.path().join("docs/draft"), "title\nnew\nend\n")?;
+        fs::write(branch.path().join("added"), "hello 🌱")?;
+        fs::write(branch.path().join("large"), vec![b'a'; 65537])?;
+        fs::write(branch.path().join("raw"), [0xff])?;
+        let preview = branch.preview()?;
+        let changes = preview.changes();
+        assert_eq!(changes.len(), 5);
+        assert_eq!(changes[0].kind, Kind::Added);
+        assert_eq!(changes[0].path, Path::new("added"));
+        assert!(changes[0].text.as_ref().unwrap().contains("+hello 🌱"));
+        assert_eq!(changes[1].kind, Kind::Deleted);
+        assert_eq!(changes[1].before.as_ref(), checkpoint.manifest().files.get(Path::new("data")));
+        assert_eq!(changes[1].after, None);
+        assert_eq!(changes[2].kind, Kind::Modified);
+        assert_eq!(changes[2].path, Path::new("docs/draft"));
+        assert_eq!(changes[2].text.as_deref(), Some("@@ -2,1 +2,1 @@\n-old\n+new\n"));
+        assert_eq!(changes[2].after.as_ref().unwrap().sha256, <[u8; 32]>::from(Sha256::digest(b"title\nnew\nend\n")));
+        assert!(changes[3..].iter().all(|entry| entry.text.is_none()));
+        assert_eq!(changes, branch.preview()?.changes());
+        assert_eq!(preview.digest(), branch.preview()?.digest());
+        fixture.assert_unchanged(&checkpoint)
+    }
+
+    #[test]
+    fn only_selected_reviewed_bytes_reach_a_new_destination() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let checkpoint = fixture.capture()?;
+        let branch = checkpoint.branch(&TestProvider::default())?;
+        let sibling = checkpoint.branch(&TestProvider::default())?;
+        let export = fixture.base.path().join("export");
+        assert!(branch.export(&sibling.preview()?, &export).is_err());
+        fs::write(branch.path().join("data"), [0, 12, 255])?;
+        fs::remove_file(branch.path().join("docs/draft"))?;
+        fs::write(branch.path().join("docs/new"), "selected")?;
+        let preview = branch.preview()?;
+        branch.export(&preview, &export)?;
+        assert_eq!(Manifest::read(&File::open(&export)?)?.digest(), preview.digest());
+        assert_eq!(fs::read(export.join("data"))?, [0, 12, 255]);
+        assert_eq!(fs::read(export.join("docs/new"))?, b"selected");
+        assert!(!export.join("docs/draft").exists());
+        assert!(export.join("docs/empty").is_dir());
+        fs::write(branch.path().join("data"), "later")?;
+        assert!(branch.export(&branch.preview()?, &export).is_err());
+        assert_eq!(fs::read(export.join("data"))?, [0, 12, 255]);
+        fixture.assert_unchanged(&checkpoint)
+    }
+
+    #[test]
+    fn incomplete_or_corrupt_copy_leaves_no_export_or_staging() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let checkpoint = fixture.capture()?;
+        let branch = checkpoint.branch(&TestProvider::default())?;
+        let destination = fixture.base.path().join("export");
+        for failure in ["incomplete snapshot", "copy verification failed"] {
+            let mut preview = branch.preview()?;
+            let last = preview.snapshot.manifest.files.last_entry().unwrap().into_mut();
+            if failure == "incomplete snapshot" {
+                last.size = u64::MAX;
+            } else {
+                last.sha256[0] ^= 1;
+            }
+            let error = branch.export(&preview, &destination).unwrap_err();
+            assert_eq!(error.to_string(), failure);
+            assert!(!destination.exists());
+            assert_eq!(fs::read_dir(fixture.base.path())?.count(), 2);
+            fixture.assert_unchanged(&checkpoint)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_source_edit_does_not_change_the_checkpoint() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let checkpoint = fixture.capture()?;
+        fs::write(fixture.source.join("data"), "saved later")?;
+        let branch = checkpoint.branch(&TestProvider::default())?;
+        assert_eq!(fs::read(branch.path().join("data"))?, [0, 255, 1]);
+        assert!(branch.preview()?.changes().is_empty());
+        assert_eq!(fs::read(fixture.source.join("data"))?, b"saved later");
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_overlaps_traversal_and_drift_without_leaving_staging() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let checkpoint = fixture.capture()?;
+        let branch = checkpoint.branch(&TestProvider::default())?;
+        let sibling = checkpoint.branch(&TestProvider::default())?;
+        let preview = branch.preview()?;
+        let alias = fixture.base.path().join("alias");
+        symlink(&fixture.source, &alias)?;
+        for parent in
+            [&fixture.source, &fixture.storage, branch.path(), sibling.path(), &alias, &fixture.storage.join("..")]
+        {
+            assert!(branch.export(&preview, &parent.join("output")).is_err());
+        }
+        let export = fixture.base.path().join("output");
+        fs::write(branch.path().join("data"), [0, 255, 2])?;
+        assert!(branch.export(&preview, &export).is_err());
+        assert!(!export.exists());
+        assert_eq!(fs::read_dir(fixture.base.path())?.count(), 3);
+        let preview = branch.preview()?;
+        fs::set_permissions(branch.path().join("data"), Permissions::from_mode(0o700))?;
+        assert!(branch.export(&preview, &export).is_err());
+        assert!(!export.exists());
+        fixture.assert_unchanged(&checkpoint)
+    }
+}
