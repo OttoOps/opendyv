@@ -3,12 +3,18 @@ use std::sync::Mutex;
 
 use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle, InkGesture, InkTool};
 
+mod erase;
 mod raster;
 
+use erase::Eraser;
 pub(crate) use raster::Annotations;
+
+use crate::display::PictureSize;
 
 const DEFAULT_COLOR: &str = "#38BDF8";
 const DEFAULT_RGBA: [u8; 4] = [0x38, 0xbd, 0xf8, 255];
+const DEFAULT_PICTURE: PictureSize = PictureSize { width: 1280, height: 720 };
+const ERASER_WIDTH: f64 = 20.0;
 const MAX_DRAWINGS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -185,6 +191,7 @@ fn rectangle(cmd: &CommandBody, style: OverlayStyle) -> Result<OverlayDrawable, 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayOutcome {
     Applied,
+    Erased(usize),
     Cleared,
     NonDrawing,
     Rejected(OverlayError),
@@ -217,6 +224,7 @@ fn checked_length(value: Option<f64>, default: f64) -> Result<f64, OverlayError>
 
 enum OverlayAction {
     Add(OverlayDrawable),
+    Erase(Eraser),
     Clear,
     NonDrawing,
 }
@@ -303,7 +311,17 @@ impl OverlayAction {
                     | InkTool::Pen5
                     | InkTool::Pen6
                     | InkTool::Pen7 => path(&ink.points, color, ink.size.or(style.width))?,
-                    InkTool::Bg | InkTool::Eraser | InkTool::Selection => return Err(UnsupportedTool),
+                    InkTool::Eraser => {
+                        if ink.points.is_empty() {
+                            return Err(MissingPoints);
+                        }
+                        if !ink.points.iter().all(valid_point) {
+                            return Err(InvalidPoint);
+                        }
+                        let width = checked_length(ink.size.or(style.width), ERASER_WIDTH)?;
+                        return Ok(Self::Erase(Eraser::new(ink.points.clone(), width)));
+                    }
+                    InkTool::Bg | InkTool::Selection => return Err(UnsupportedTool),
                 }
             }
             CommandKind::Label => {
@@ -366,7 +384,12 @@ impl OverlayState {
         (drawings.revision != revision).then(|| (drawings.revision, drawings.items.iter().cloned().collect()))
     }
 
+    /// Erases as if pixel coordinates addressed a 1280 x 720 picture.
     pub fn apply_command(&self, cmd: &CommandBody) -> OverlayOutcome {
+        self.apply_command_on(cmd, DEFAULT_PICTURE)
+    }
+
+    pub fn apply_command_on(&self, cmd: &CommandBody, picture: PictureSize) -> OverlayOutcome {
         let action = OverlayAction::from_command(cmd);
         let mut drawings = self.drawings.lock().unwrap();
         let outcome = match action {
@@ -381,10 +404,11 @@ impl OverlayState {
                 drawings.items.push_back(item);
                 OverlayOutcome::Applied
             }
+            Ok(OverlayAction::Erase(eraser)) => OverlayOutcome::Erased(eraser.sweep(&mut drawings.items, picture)),
             Ok(OverlayAction::NonDrawing) => OverlayOutcome::NonDrawing,
             Err(error) => OverlayOutcome::Rejected(error),
         };
-        if matches!(outcome, OverlayOutcome::Applied | OverlayOutcome::Cleared) {
+        if matches!(outcome, OverlayOutcome::Applied | OverlayOutcome::Erased(1..) | OverlayOutcome::Cleared) {
             drawings.revision = drawings.revision.wrapping_add(1);
         }
         let revision = drawings.revision;

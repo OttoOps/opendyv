@@ -153,6 +153,25 @@ such as `{"x":10,"y":20}`. The string must contain exactly two finite numbers
 separated by one comma. A top-level ink command defaults to the `stroke` gesture
 when it omits `gesture`.
 
+An ink command with `tool: "eraser"` removes every drawing its path touches.
+It removes each drawing whole and never splits a stroke. The path runs through
+the eraser's points, and its width in picture pixels is `size`, else
+`style.width`, else 20. The eraser touches a pen stroke, line or polyline along
+its line. It touches a label, `text1` included, anywhere in the box its text
+fills at the 20-pixel size the video uses. It touches a filled rectangle or
+circle anywhere inside the shape, and an outline-only rectangle or circle only
+on its outline. Fully transparent drawings never count. The client tests the
+newest drawings first and skips any drawing that would take one command past
+about 4 million line-segment comparisons, so that one eraser cannot stall the
+session. A skipped drawing stays, and the log warns about it. The client
+reports `overlay_updated` when the eraser removed a drawing, and succeeds
+without a change when it removed none. The tools `bg` and `selection` still
+fail with `unsupported_drawing`. This repository holds no reverse-engineered
+notes on the macOS Skydive eraser, so whole-drawing erase is opendyv's own
+choice, and nobody has checked it against the macOS app.
+`session.computer.drawing.supported` is unchanged, since it names command kinds
+such as `ink` and no ink tools.
+
 Desktop pointer commands require numeric coordinates. The client rejects coordinate
 strings in `move`, `click`, `drag`, and `scroll`, including in `at`, `from`, `to`,
 `origin`, and `center`.
@@ -162,4 +181,7 @@ pixels of the last picture it sent, which can be smaller than the desktop. The c
 moves the pointer to the desktop point under each pixel and scales relative offsets
 by the same ratio. A point with both coordinates between `0` and `1` stays a fraction
 of the display. Pixel coordinates in drawing commands address the same picture, and
-both the launcher preview and the video draw them there.
+both the launcher preview and the video draw them there. The eraser compares
+points in pixels of that picture, so it treats a point between `0` and `1` as the
+same fraction of the picture. Before the client sends video, the eraser uses the
+display's own size as the picture size.

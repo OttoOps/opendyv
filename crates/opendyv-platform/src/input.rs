@@ -1215,8 +1215,14 @@ impl DesktopCommandExecutor {
                     coordinate_space,
                     "Received annotation"
                 );
-                return match self.overlay.apply_command(cmd) {
-                    OverlayOutcome::Applied => Ok(Some("overlay_updated".into())),
+                let picture = self
+                    .picture
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or(PictureSize { width: self.config.display.width, height: self.config.display.height });
+                return match self.overlay.apply_command_on(cmd, picture) {
+                    OverlayOutcome::Applied | OverlayOutcome::Erased(1..) => Ok(Some("overlay_updated".into())),
+                    OverlayOutcome::Erased(_) => Ok(Some("nothing_erased".into())),
                     OverlayOutcome::Cleared => Ok(Some("annotations_cleared".into())),
                     OverlayOutcome::NonDrawing => Ok(Some("non_drawing".into())),
                     OverlayOutcome::Rejected(reason) => {
