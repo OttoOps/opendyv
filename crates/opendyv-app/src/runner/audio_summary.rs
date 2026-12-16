@@ -15,11 +15,13 @@ pub(super) struct PlaybackReport {
     runner_clear_discards: u64,
     queued: usize,
     stalled: bool,
+    stall_observed: bool,
 }
 
 #[derive(Default)]
 pub(super) struct CallbackProgress {
     waiting: Option<(u64, u64, Instant)>,
+    stall_observed: bool,
 }
 
 impl CallbackProgress {
@@ -37,7 +39,7 @@ impl CallbackProgress {
     ) -> PlaybackReport {
         let callbacks = snapshot.playback.output_callbacks;
         let stalled = match self.waiting {
-            _ if queued == 0 => {
+            _ if queued == 0 || snapshot.state != AudioPlaybackSinkState::Running => {
                 self.waiting = None;
                 false
             }
@@ -49,7 +51,14 @@ impl CallbackProgress {
                 false
             }
         };
-        PlaybackReport { sink: Some(snapshot), runner_clear_discards: discards, queued, stalled }
+        self.stall_observed |= stalled;
+        PlaybackReport {
+            sink: Some(snapshot),
+            runner_clear_discards: discards,
+            queued,
+            stalled,
+            stall_observed: self.stall_observed,
+        }
     }
 }
 
@@ -110,6 +119,7 @@ impl PlaybackReport {
         let codec_drops = inbound.unsupported_codec_drops;
         let runner_clear_discards = self.runner_clear_discards;
         let queued_samples = self.queued;
+        let stall_observed = self.stall_observed;
         let callbacks = playback.output_callbacks;
         let InboundAudioSnapshot {
             oversized_drops,
@@ -141,7 +151,8 @@ impl PlaybackReport {
              runner_clear_discards={runner_clear_discards} stale_decode_skips={stale_decode_skips} \
              stale_after_decode={stale_after_decode} decode_successes={decode_successes} decode_failures={decode_failures} \
              buffer_clears={buffer_clears} overflow_samples={overflow_samples} queued_samples={queued_samples} \
-             callbacks={callbacks} silent_samples={silent_samples} padding_samples={padding_samples} non_silent_samples={non_silent_samples}"
+             callbacks={callbacks} stall_observed={stall_observed} silent_samples={silent_samples} \
+             padding_samples={padding_samples} non_silent_samples={non_silent_samples}"
         )
     }
 }

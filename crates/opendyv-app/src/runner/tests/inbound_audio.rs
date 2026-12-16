@@ -202,6 +202,7 @@ async fn no_callback_progress_with_queued_audio_is_a_stall() {
     tokio::time::resume();
     let line = lab.finish("stalled").await;
     assert!(line.contains("sink=stalled") && line.contains("queued_samples=1856 callbacks=1"), "{line}");
+    assert!(line.contains("stall_observed=true"), "{line}");
 }
 
 #[test]
@@ -212,24 +213,30 @@ fn no_receive_direction_is_distinct_from_no_rtp() {
 
 #[tokio::test]
 async fn callbacks_and_clear_reset_stall_detection() {
-    let (sink, spy) = FakeAudioPlayback::new();
-    let mut progress = CallbackProgress::default();
-    spy.buffer.push_pcm_48k_stereo(&[0.5; 256]).unwrap();
-    tokio::time::pause();
-    progress.sample(&sink, 0, 0);
-    tokio::time::advance(Duration::from_secs(3)).await;
-    spy.buffer.drain_into_output(&mut [0.0f32; 32]);
     let inbound = opendyv_transceiver::InboundAudioSnapshot {
         negotiated: opendyv_transceiver::NegotiatedAudio { send: false, recv: true },
         rtp_packets: 1,
         ..Default::default()
     };
-    assert!(progress.sample(&sink, 0, 0).line(false, inbound).contains("sink=running"));
-    tokio::time::advance(Duration::from_secs(3)).await;
-    sink.clear();
-    spy.buffer.push_pcm_48k_stereo(&[0.5; 256]).unwrap();
-    let line = progress.sample(&sink, 1, 1).line(false, inbound);
-    assert!(line.contains("sink=running") && line.contains("runner_clear_discards=1 "), "{line}");
+    tokio::time::pause();
+    for clear in [false, true] {
+        let (sink, spy) = FakeAudioPlayback::new();
+        let mut progress = CallbackProgress::default();
+        spy.buffer.push_pcm_48k_stereo(&[0.5; 256]).unwrap();
+        let first = progress.sample(&sink, 0, 0).line(false, inbound);
+        assert!(first.contains("sink=running") && first.contains("stall_observed=false"), "{first}");
+        tokio::time::advance(Duration::from_secs(3)).await;
+        progress.sample(&sink, 0, 0);
+        if clear {
+            sink.clear();
+            spy.buffer.push_pcm_48k_stereo(&[0.5; 256]).unwrap();
+        } else {
+            spy.buffer.drain_into_output(&mut [0.0f32; 32]);
+        }
+        let line = progress.sample(&sink, u64::from(clear), 1).line(false, inbound);
+        assert!(line.contains("sink=running") && line.contains("runner_clear_discards=1 "), "{line}");
+        assert!(line.contains("stall_observed=true"), "{line}");
+    }
 }
 
 #[tokio::test]

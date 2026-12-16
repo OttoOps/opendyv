@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc as std_mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -1903,6 +1903,7 @@ struct PlaybackState {
 
 struct PlaybackSignal {
     failed: AtomicBool,
+    shutdown_queue: OnceLock<(usize, u64)>,
     state: Mutex<PlaybackState>,
     condvar: Condvar,
     running: AtomicBool,
@@ -1926,6 +1927,7 @@ impl PlaybackSignal {
     ) -> Self {
         Self {
             failed: AtomicBool::new(false),
+            shutdown_queue: OnceLock::new(),
             state: Mutex::new(PlaybackState { stopped: false, last_error: None }),
             condvar: Condvar::new(),
             running: AtomicBool::new(true),
@@ -1953,6 +1955,10 @@ impl PlaybackSignal {
 
     fn notify_flush(&self) {
         self.flush_notify.notify_one();
+    }
+
+    fn flush_for_shutdown(&self, buffer: &AudioPlaybackBuffer) -> (usize, u64) {
+        *self.shutdown_queue.get_or_init(|| buffer.clear_and_count())
     }
 
     fn begin_activation(&self) -> bool {
@@ -2203,7 +2209,7 @@ impl AudioPlaybackSink {
                 }
                 drop(state);
 
-                buffer.clear();
+                worker_signal.flush_for_shutdown(&buffer);
                 drop(stream);
                 worker_signal.running.store(false, Ordering::Release);
             })
@@ -2349,7 +2355,7 @@ impl AudioPlaybackSink {
     /// callback totals. The clear count excludes the flushes performed by shutdown.
     pub fn stop_with_snapshot(&mut self) -> (AudioPlaybackSinkSnapshot, usize) {
         let running = self.is_running();
-        let (queued, clears) = self.buffer.clear_and_count();
+        let (queued, clears) = self.signal.flush_for_shutdown(&self.buffer);
         self.stop_worker();
         let mut snapshot = self.snapshot();
         if running && snapshot.state == AudioPlaybackSinkState::Stopped {
@@ -2361,7 +2367,7 @@ impl AudioPlaybackSink {
 
     /// Deterministically flushes playback audio, drops the native audio stream, and joins the worker thread.
     pub fn stop(&mut self) {
-        self.buffer.clear();
+        self.signal.flush_for_shutdown(&self.buffer);
         self.stop_worker();
     }
 
@@ -6420,7 +6426,8 @@ mod tests {
             ))
         })
         .unwrap();
-        assert!(sink3.push_opus(&frame.opus).unwrap() > 0);
+        let pending = sink3.push_opus(&frame.opus).unwrap();
+        assert!(pending > 0);
         signal_slot.lock().unwrap().as_ref().unwrap().fail("speaker disconnected".into());
         assert!(
             wait_until(Duration::from_secs(1), || dropped3.load(Ordering::Acquire) && !sink3.is_running()),
@@ -6431,7 +6438,10 @@ mod tests {
         let push_err = sink3.push_opus(&frame.opus).unwrap_err();
         assert!(push_err.to_string().contains("speaker disconnected"), "{push_err}");
         assert_eq!(sink3.snapshot().state, AudioPlaybackSinkState::Failed);
-        sink3.stop();
+        let (failed, queued) = sink3.stop_with_snapshot();
+        assert_eq!(queued, pending);
+        assert_eq!(failed.playback.buffer_clears, 0);
+        assert_eq!(failed.state, AudioPlaybackSinkState::Failed);
         assert_eq!(sink3.snapshot().state, AudioPlaybackSinkState::Failed);
         assert_eq!(sink3.snapshot().playback.decode_successes, 1);
     }

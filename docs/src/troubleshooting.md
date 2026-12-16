@@ -43,8 +43,10 @@ session, so a successful decode and a failed one can appear together.
 - Check `sink` even when `outcome=absent`. The output can be `unavailable`
   or `failed` independently of what the peer sent. With `stalled`, samples
   remained queued across checks at least two seconds apart without a new
-  callback or a clear. A short session can end with samples still `queued`
-  before that check completes.
+  callback or a clear. The summary keeps `stall_observed=true` even if
+  callbacks resume or a clear empties the queue before disconnect.
+  A short session can end with samples still `queued` before that check
+  completes.
 
 ## No Wayland input backend
 
