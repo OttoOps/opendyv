@@ -85,13 +85,19 @@ shasum -a 256 --check --ignore-missing SHA256SUMS &&
   gh attestation verify ./opendyv-*-apple-darwin.tar.gz --repo OttoOps/opendyv
 ```
 
-Run `tar -xzf opendyv-*-apple-darwin.tar.gz`. The binary is unsigned and not
-notarized until [#200](https://github.com/OttoOps/opendyv/issues/200) lands,
-so when a browser downloaded the archive, macOS refuses to run the binary
-until you remove its quarantine flag with
-`xattr -d com.apple.quarantine opendyv-*-apple-darwin/opendyv`. Copy the
-extracted `opendyv` binary to a directory on your `PATH`, and grant the
-[macOS permissions](platforms.md#macos) before a live session.
+Run `tar -xzf opendyv-*-apple-darwin.tar.gz`. From the first release after
+v0.24.0, the release workflow signs the binary with a Developer ID and Apple
+notarizes it, so macOS runs it even when a browser downloaded the archive.
+The first run needs a network connection while Gatekeeper fetches the
+notarization ticket. To check the signature yourself, see the
+[Code signing policy](code-signing.md#macos-releases).
+
+The v0.24.0 binary is unsigned, so when a browser downloaded that archive,
+macOS refuses to run the binary until you remove its quarantine flag with
+`xattr -d com.apple.quarantine opendyv-0.24.0-*-apple-darwin/opendyv`.
+
+Copy the extracted `opendyv` binary to a directory on your `PATH`, and grant
+the [macOS permissions](platforms.md#macos) before a live session.
 
 ### Manual install
 
@@ -153,6 +159,10 @@ If a newer release is available, run `opendyv update`.
   with apt or DNF.
 
 Run `opendyv --version` to confirm which version is on your `PATH`.
+
+On macOS, an update from the unsigned v0.24.0 binary to a signed release can
+drop the permissions you granted to the binary. See
+[Permissions across updates](code-signing.md#permissions-across-updates).
 
 ## Build from source
 

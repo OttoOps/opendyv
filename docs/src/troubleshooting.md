@@ -139,7 +139,8 @@ logs a warning and connects to `https://chatgpt.com/realtime/sd`.
 
 Grant **Screen Recording** and **Accessibility** to your terminal or the
 `opendyv` binary in **System Settings > Privacy & Security**, then start it
-again.
+again. If this started after an update from v0.24.0, see
+[Permissions across updates](code-signing.md#permissions-across-updates).
 
 ## Reporting a bug
 

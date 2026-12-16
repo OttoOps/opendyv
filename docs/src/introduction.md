@@ -13,15 +13,18 @@ adapters may still change. CI builds and tests Linux and Windows x64, and
 macOS arm64 when a change can behave differently there.
 The Linux lab checks the GUI, capture and input on X11 and headless Wayland.
 The Windows job streams the runner desktop to a local mock peer and checks
-the packaged executable. Release tags also build unsigned macOS archives for
-Apple silicon and Intel ([#199](https://github.com/OttoOps/opendyv/issues/199)).
+the packaged executable. Release tags also build macOS archives for Apple
+silicon and Intel ([#199](https://github.com/OttoOps/opendyv/issues/199)).
+The v0.24.0 archives are unsigned, and from the first release after v0.24.0
+the release workflow signs the macOS binaries with a Developer ID and has
+Apple notarize them ([#200](https://github.com/OttoOps/opendyv/issues/200)).
 
 [Getting started](getting-started.md#install-a-release) explains how to
 verify and install the latest release. For changes between versions, see
 the [release notes](https://github.com/OttoOps/opendyv/releases).
 
-Before connecting, read the [privacy policy](privacy.md). For Windows
-downloads, see the [Code signing policy](code-signing.md).
+Before connecting, read the [privacy policy](privacy.md). For Windows and
+macOS downloads, see the [Code signing policy](code-signing.md).
 
 ## Architecture
 
