@@ -4,7 +4,6 @@ use ab_glyph::{Font, FontRef, GlyphId, OutlinedGlyph, PxScale, ScaleFont, point}
 use opendyv_protocol::CommandPoint;
 
 use super::{OverlayDrawable, OverlayState, OverlayStyle, drawing_color, normalized};
-use crate::DisplayInfo;
 
 const LABEL_SIZE: f64 = 20.0;
 const MAX_LABEL_BYTES: usize = 1024;
@@ -27,7 +26,7 @@ impl Annotations {
         Self { overlay, revision: 0, drawables: Vec::new(), layer: None }
     }
 
-    pub(crate) fn paint(&mut self, rgba: &mut [u8], width: usize, height: usize, display: &DisplayInfo) {
+    pub(crate) fn paint(&mut self, rgba: &mut [u8], width: usize, height: usize, picture: (usize, usize)) {
         if let Some((revision, drawables)) = self.overlay.snapshot_since(self.revision) {
             self.revision = revision;
             self.drawables = drawables;
@@ -36,7 +35,7 @@ impl Annotations {
         if self.drawables.is_empty() || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
             return;
         }
-        let space = Space::new(width, height, display);
+        let space = Space::new(width, height, picture);
         let layer = match self.layer.take() {
             Some(layer) if layer.space == space => layer,
             _ => Layer::render(&self.drawables, space),
@@ -55,9 +54,9 @@ struct Space {
 }
 
 impl Space {
-    fn new(width: usize, height: usize, display: &DisplayInfo) -> Self {
-        let (sx, sy) = display.scale_for_frame(width as u32, height as u32);
-        Self { width, height, sx, sy }
+    fn new(width: usize, height: usize, (picture_width, picture_height): (usize, usize)) -> Self {
+        let ratio = |frame: usize, picture: usize| if picture == 0 { 1.0 } else { frame as f64 / picture as f64 };
+        Self { width, height, sx: ratio(width, picture_width), sy: ratio(height, picture_height) }
     }
 
     fn scale(&self) -> f64 {
@@ -578,8 +577,8 @@ mod tests {
     const BLUE: Rgba = [0, 0, 255, 255];
     const BLACK: Rgba = [0, 0, 0, 255];
 
-    fn display(width: u32, height: u32) -> DisplayInfo {
-        DisplayInfo { id: 1, name: "Test-1".into(), x: 0, y: 0, width, height, scale_factor: 1.0, is_primary: true }
+    fn picture(width: usize, height: usize) -> (usize, usize) {
+        (width, height)
     }
 
     fn ink(tool: InkTool, points: &[(f64, f64)], text: Option<&str>, color: Option<&str>) -> CommandBody {
@@ -622,9 +621,9 @@ mod tests {
             self.rgba[i..i + 4].try_into().unwrap()
         }
 
-        fn paint(&mut self, annotations: &mut Annotations, display: &DisplayInfo) {
+        fn paint(&mut self, annotations: &mut Annotations, picture: (usize, usize)) {
             let height = self.height();
-            annotations.paint(&mut self.rgba, self.width, height, display);
+            annotations.paint(&mut self.rgba, self.width, height, picture);
         }
 
         fn changed(&self, background: Rgba) -> Vec<(usize, usize)> {
@@ -641,10 +640,10 @@ mod tests {
     }
 
     #[test]
-    fn issue_callout_and_pen_stroke_land_on_their_display_pixels() {
+    fn issue_callout_and_pen_stroke_land_on_their_picture_pixels() {
         let mut annotations = Annotations::new(issue_annotations());
         let mut frame = Frame::new(1280, 720, BLACK);
-        frame.paint(&mut annotations, &display(1280, 720));
+        frame.paint(&mut annotations, picture(1280, 720));
 
         for x in 851..=919 {
             for y in 699..=701 {
@@ -667,10 +666,10 @@ mod tests {
     }
 
     #[test]
-    fn hidpi_frames_scale_display_coordinates_to_source_pixels() {
+    fn downscaled_pictures_scale_drawings_to_source_pixels() {
         let mut annotations = Annotations::new(issue_annotations());
         let mut frame = Frame::new(2560, 1440, BLACK);
-        frame.paint(&mut annotations, &display(1280, 720));
+        frame.paint(&mut annotations, picture(1280, 720));
         for x in [1704, 1770, 1836] {
             for y in 1398..=1403 {
                 assert_eq!(frame.at(x, y), BLUE, "stroke pixel ({x}, {y})");
@@ -686,7 +685,7 @@ mod tests {
         let overlay = Arc::new(OverlayState::new());
         overlay.apply_command(&ink(InkTool::Pen, &[(0.25, 0.5), (0.75, 0.5)], None, Some("#00f")));
         let mut frame = Frame::new(1000, 400, BLACK);
-        frame.paint(&mut Annotations::new(overlay), &display(500, 200));
+        frame.paint(&mut Annotations::new(overlay), picture(500, 200));
         assert_eq!(frame.at(500, 200), BLUE);
         assert_eq!(frame.at(260, 200), BLUE);
         assert_eq!(frame.at(500, 195), BLACK);
@@ -698,18 +697,18 @@ mod tests {
         let overlay = issue_annotations();
         let mut annotations = Annotations::new(Arc::clone(&overlay));
         let mut frame = Frame::new(1280, 720, BLACK);
-        frame.paint(&mut annotations, &display(1280, 720));
+        frame.paint(&mut annotations, picture(1280, 720));
         assert!(!frame.changed(BLACK).is_empty());
         assert!(annotations.layer.is_some());
 
         overlay.apply_command(&CommandBody::empty(CommandKind::ClearAnnotations));
         let mut frame = Frame::new(1280, 720, BLACK);
-        frame.paint(&mut annotations, &display(1280, 720));
+        frame.paint(&mut annotations, picture(1280, 720));
         assert!(frame.changed(BLACK).is_empty());
         assert!(annotations.layer.is_none() && annotations.drawables.is_empty());
 
         let mut idle = Annotations::new(Arc::new(OverlayState::new()));
-        frame.paint(&mut idle, &display(1280, 720));
+        frame.paint(&mut idle, picture(1280, 720));
         assert!(frame.changed(BLACK).is_empty());
     }
 
@@ -718,16 +717,16 @@ mod tests {
         let overlay = Arc::new(OverlayState::new());
         let mut annotations = Annotations::new(Arc::clone(&overlay));
         let mut frame = Frame::new(320, 180, BLACK);
-        frame.paint(&mut annotations, &display(320, 180));
+        frame.paint(&mut annotations, picture(320, 180));
         assert!(annotations.layer.is_none());
 
         overlay.apply_command(&ink(InkTool::Pen, &[(10.0, 10.0)], None, Some("#00f")));
-        frame.paint(&mut annotations, &display(320, 180));
+        frame.paint(&mut annotations, picture(320, 180));
         assert_eq!(frame.at(10, 10), BLUE);
 
         overlay.apply_command(&ink(InkTool::Pen, &[(100.0, 100.0)], None, Some("#00f")));
         let mut frame = Frame::new(640, 360, BLACK);
-        frame.paint(&mut annotations, &display(320, 180));
+        frame.paint(&mut annotations, picture(320, 180));
         assert_eq!(frame.at(21, 21), BLUE);
         assert_eq!(frame.at(201, 201), BLUE);
         assert_eq!(annotations.layer.as_ref().map(|layer| layer.space.width), Some(640));
@@ -756,7 +755,7 @@ mod tests {
         overlay.apply_command(&ring);
 
         let mut frame = Frame::new(320, 180, BLACK);
-        frame.paint(&mut Annotations::new(overlay), &display(320, 180));
+        frame.paint(&mut Annotations::new(overlay), picture(320, 180));
         let red = [255, 0, 0, 255];
         for y in [30, 40, 50] {
             assert_eq!(frame.at(10, y), red);
@@ -781,7 +780,7 @@ mod tests {
         overlay.apply_command(&ink(InkTool::Text1, &[(-far, 10.0)], Some(&"x".repeat(4096)), None));
         let mut frame = Frame::new(320, 180, BLACK);
         let mut annotations = Annotations::new(Arc::clone(&overlay));
-        frame.paint(&mut annotations, &display(320, 180));
+        frame.paint(&mut annotations, picture(320, 180));
         assert!(frame.changed(BLACK).is_empty());
 
         let mut circle = CommandBody::empty(CommandKind::Circle);
@@ -789,7 +788,7 @@ mod tests {
         circle.radius = Some(far);
         circle.style = Some(CommandStyle { fill: Some("#00f".into()), ..Default::default() });
         overlay.apply_command(&circle);
-        frame.paint(&mut annotations, &display(320, 180));
+        frame.paint(&mut annotations, picture(320, 180));
         assert_eq!(frame.at(0, 0), BLUE);
         assert_eq!(frame.at(319, 179), BLUE);
     }
@@ -803,7 +802,7 @@ mod tests {
         overlay.apply_command(&ink(InkTool::Pen, &zigzag, None, blue));
         overlay.apply_command(&ink(InkTool::Pen, &[(20.0, 700.0), (60.0, 700.0)], None, blue));
         let mut frame = Frame::new(1280, 720, BLACK);
-        frame.paint(&mut Annotations::new(overlay), &display(1280, 720));
+        frame.paint(&mut Annotations::new(overlay), picture(1280, 720));
         assert_eq!(frame.at(40, 20), BLUE);
         assert_eq!(frame.at(40, 700), BLUE);
         assert_eq!(frame.at(640, 360), BLACK);
@@ -820,7 +819,7 @@ mod tests {
             overlay.apply_command(&rect);
         }
         let mut frame = Frame::new(3840, 2160, BLACK);
-        frame.paint(&mut Annotations::new(overlay), &display(1280, 720));
+        frame.paint(&mut Annotations::new(overlay), picture(1280, 720));
         assert_eq!(frame.at(1920, 1080), [0, 0, 128, 255]);
     }
 
@@ -829,7 +828,7 @@ mod tests {
         let overlay = Arc::new(OverlayState::new());
         overlay.apply_command(&ink(InkTool::Text1, &[(10.0, 10.0)], Some("Top\nBottom"), Some("#fff")));
         let mut frame = Frame::new(320, 180, BLACK);
-        frame.paint(&mut Annotations::new(overlay), &display(320, 180));
+        frame.paint(&mut Annotations::new(overlay), picture(320, 180));
         let changed = frame.changed(BLACK);
         assert!(changed.iter().any(|&(_, y)| y < 30));
         assert!(changed.iter().any(|&(_, y)| y > 35));
