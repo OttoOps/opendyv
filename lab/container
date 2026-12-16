@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: lab/container x11|wayland|ghost [opendyv-lab-smoke options]" >&2
+  echo "usage: lab/container x11|wayland|ghost|fork [opendyv-lab-smoke options]" >&2
   echo "       lab/container build|shell" >&2
   echo "       lab/container cargo [args...]" >&2
   exit 2
@@ -10,7 +10,7 @@ usage() {
 
 [ $# -ge 1 ] || usage
 case "$1" in
-  x11|wayland|ghost) command=(lab/smoke "$@") ;;
+  x11|wayland|ghost|fork) command=(lab/smoke "$@") ;;
   shell) command=(bash) ;;
   cargo) command=("$@") ;;
   build) command=() ;;
@@ -46,8 +46,11 @@ if [ "$1" = build ]; then
 fi
 
 namespace=()
+if [ "$1" = fork ]; then
+  namespace=(--privileged --cgroupns=private)
+fi
 if [ "${engine##*/}" = podman ]; then
-  namespace=(--userns=keep-id)
+  namespace+=(--userns=keep-id)
 fi
 mkdir -p "$cargo_home" "$cache/target" "$cache/runs"
 tty=()
