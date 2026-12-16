@@ -616,8 +616,12 @@ The `checkpoint` event lists every file with its size and SHA-256. Each
 `branch` event carries the branch's `status`: `queued`, `running`,
 `cancelled`, `failed` with an `error`, or `completed`. A completed branch
 also carries a `review` token, `approved`, a content `digest`, a `preview`
-with the frame's size and `rgba_sha256`, and a `changes` list with a text
-diff per file. Refused commands produce a `rejected` event with a message
+and a `changes` list. The `preview` holds the frame's size and
+`rgba_sha256`, and it is null when you pass `--no-video`. Each change has a
+`path`, a `kind` of `added`, `modified` or `deleted`, and a text `diff`.
+The `diff` is null for directories, binary files, files over 64 KiB and
+changes that leave the text the same, such as a mode change. It is also
+null once one branch's diffs reach 1 MiB. Refused commands produce a `rejected` event with a message
 and change nothing. The run ends with `kept` when an export succeeds and
 with `closed`, whose `reason` is `kept`, `discarded`, `stopped` or `failed`.
 
