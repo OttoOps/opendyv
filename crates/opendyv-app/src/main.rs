@@ -392,7 +392,11 @@ struct DoctorReport {
 impl DoctorReport {
     fn new(platform: PlatformDiagnostics, auth: DoctorAuthReport) -> Self {
         let readiness = DoctorReadiness::from_parts(&platform, &auth);
-        Self { platform, auth, readiness, ghost: probe_ghost_readiness() }
+        let mut ghost = probe_ghost_readiness();
+        if ghost.check.status == ReadinessStatus::Ready {
+            ghost.check.summary.push_str(". Compositor capabilities and versions are unverified");
+        }
+        Self { platform, auth, readiness, ghost }
     }
 
     fn to_json(&self) -> serde_json::Value {
@@ -823,7 +827,7 @@ fn format_doctor_report_human(report: &DoctorReport) -> String {
     let ghost = &report.ghost;
     let _ = writeln!(
         out,
-        "  Ghost desktop  : [{}] {} (systemd-run {})",
+        "  Ghost tools    : [{}] {} (systemd-run {})",
         ghost.check.status.as_label(),
         ghost.check.summary,
         if ghost.systemd_run { "found" } else { "not found" }
@@ -1637,7 +1641,7 @@ mod tests {
 
         assert_eq!(json_val["ghost"]["check"]["status"], "unavailable");
         assert_eq!(json_val["ghost"]["systemd_run"], false);
-        assert!(human.contains("Ghost desktop  : [UNAVAILABLE] Missing sway"));
+        assert!(human.contains("Ghost tools    : [UNAVAILABLE] Missing sway"));
         assert!(human.contains("Install sway on PATH"));
         assert_eq!(json_val["readiness"]["overall"], serde_json::json!("ready"));
         assert_eq!(json_val["readiness"]["capture"]["status"], serde_json::json!("ready"));

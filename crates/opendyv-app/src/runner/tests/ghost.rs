@@ -25,6 +25,14 @@ fn options(server: &MockServer) -> RunOptions {
     args.into()
 }
 
+#[test]
+fn failed_cleanup_surfaces_alongside_the_session_result() {
+    let failed = || Err(PlatformError::Ghost("could not remove runtime directory".into()));
+    assert!(finish_ghost(Ok(()), failed()).unwrap_err().to_string().contains("runtime directory"));
+    let error = finish_ghost(Err(anyhow!("launch failed")), failed()).unwrap_err().to_string();
+    assert!(error.contains("launch failed") && error.contains("runtime directory"));
+}
+
 #[tokio::test]
 async fn failed_launch_never_connects() {
     if probe_ghost_readiness().check.status != ReadinessStatus::Ready {

@@ -53,17 +53,6 @@ pub struct GhostOptions {
     pub preview: GhostPreview,
 }
 
-impl GhostOptions {
-    async fn start(&self, dry_run: bool) -> Result<GhostDesktop> {
-        let mut desktop = GhostDesktop::start(self.size.0, self.size.1, dry_run)?;
-        for (i, argv) in self.launch.iter().enumerate() {
-            tokio::task::yield_now().await;
-            desktop.launch(argv).map_err(|err| anyhow!("--launch #{} failed: {err}", i + 1))?;
-        }
-        Ok(desktop)
-    }
-}
-
 #[derive(Clone)]
 pub struct RunOptions {
     pub ghost: Option<GhostOptions>,
@@ -4432,7 +4421,7 @@ pub async fn run_with_hooks(
 }
 
 async fn run_authenticated(
-    opts: RunOptions,
+    mut opts: RunOptions,
     creds: &Credentials,
     hooks: Option<SessionHooks>,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
@@ -4442,24 +4431,49 @@ async fn run_authenticated(
     let target = tokio::select! {
         biased;
         _ = &mut shutdown => return Ok(()),
-        result = resolve_session_target(creds, opts.signaling_url, opts.backend_url.as_deref(), opts.no_discovery, opts.model) => result?,
+        result = resolve_session_target(creds, opts.signaling_url.take(), opts.backend_url.as_deref(), opts.no_discovery, opts.model.take()) => result?,
     };
 
-    let desktop = if let Some(ghost) = &opts.ghost {
-        tokio::select! {
-            biased;
-            _ = &mut shutdown => return Ok(()),
-            result = ghost.start(opts.dry_run) => Some(result?),
-        }
-    } else {
-        None
+    let Some(ghost) = opts.ghost.take() else {
+        return run_on_desktop(opts, creds, target, hooks, shutdown, None).await;
     };
-    let config = match &desktop {
-        Some(ghost) => ghost.target().executor_config(opts.dry_run),
+    let mut desktop = GhostDesktop::start(ghost.size.0, ghost.size.1, opts.dry_run)?;
+    let result = run_on_desktop(opts, creds, target, hooks, shutdown, Some((&mut desktop, ghost))).await;
+    finish_ghost(result, desktop.stop())
+}
+
+fn finish_ghost(session: Result<()>, cleanup: Result<(), PlatformError>) -> Result<()> {
+    match (session, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(()), Err(err)) => bail!("Failed to stop ghost desktop: {err}"),
+        (Err(session), Err(err)) => bail!("{session}. Failed to stop ghost desktop: {err}"),
+    }
+}
+
+async fn run_on_desktop(
+    opts: RunOptions,
+    creds: &Credentials,
+    target: ResolvedTarget,
+    hooks: Option<SessionHooks>,
+    mut shutdown: Pin<&mut impl Future<Output = ()>>,
+    ghost: Option<(&mut GhostDesktop, GhostOptions)>,
+) -> Result<()> {
+    let (config, preview) = match ghost {
+        Some((desktop, ghost)) => {
+            for (i, argv) in ghost.launch.iter().enumerate() {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => return Ok(()),
+                    _ = tokio::task::yield_now() => {}
+                }
+                desktop.launch(argv).map_err(|err| anyhow!("--launch #{} failed: {err}", i + 1))?;
+            }
+            (desktop.target().executor_config(opts.dry_run), ghost.preview)
+        }
         None => {
             let force_backend = (!opts.dry_run).then(|| detect_input_backend(detect_display_server()));
             let display = session_display(force_backend, opts.no_video, list_displays_detailed())?;
-            ExecutorConfig { dry_run: opts.dry_run, display, ghost: None, force_backend }
+            (ExecutorConfig { dry_run: opts.dry_run, display, ghost: None, force_backend }, GhostPreview::default())
         }
     };
     let primary = &config.display;
@@ -4499,7 +4513,6 @@ async fn run_authenticated(
 
     let (frame_tx, mut frame_rx) = mpsc::channel(4);
     let fps = opts.fps.max(1);
-    let preview = opts.ghost.map(|ghost| ghost.preview).unwrap_or_default();
     let startup = connect_with_capture(
         opts.no_video,
         Duration::from_secs_f64(1.0 / f64::from(fps)),

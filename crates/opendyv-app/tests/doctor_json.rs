@@ -427,3 +427,24 @@ fn ghost_prerequisites_are_checked_before_authentication_or_gui_startup() {
         assert!(error.contains(summary) && error.contains("sway") && error.contains("dbus-daemon"), "{error}");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ghost_tool_presence_does_not_claim_compositor_compatibility() {
+    let temp = tempfile::tempdir().unwrap();
+    for tool in ["sway", "dbus-daemon"] {
+        std::os::unix::fs::symlink("/bin/false", temp.path().join(tool)).unwrap();
+    }
+    let doctor = |args: &[&str]| {
+        let result =
+            isolated_doctor_cmd(temp.path()).env("PATH", temp.path()).arg("doctor").args(args).output().unwrap();
+        assert!(result.status.success());
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let report: serde_json::Value = serde_json::from_str(&doctor(&["--json"])).unwrap();
+    let check = &report["ghost"]["check"];
+    assert_eq!(check["status"], "ready");
+    assert!(check["summary"].as_str().unwrap().contains("unverified"));
+    let text = doctor(&[]);
+    assert!(text.contains("Ghost tools") && text.contains("unverified"));
+}
