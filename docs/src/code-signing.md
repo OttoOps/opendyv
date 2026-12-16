@@ -1,7 +1,10 @@
 # Code signing policy
 
-The [portable Windows ZIP](https://github.com/OttoOps/opendyv/releases)
-and a Microsoft Store package have different publishers and update paths.
+opendyv connects your desktop to Skydive for screen sharing, voice input,
+annotations and optional keyboard and mouse control. To download the
+portable client, open the [latest release](https://github.com/OttoOps/opendyv/releases/latest)
+and choose the Windows x64 ZIP and `SHA256SUMS`.
+
 Verify the [archive checksum and build provenance](getting-started.md#windows-zip)
 before running a download. These checks cover the archive. Windows checks
 the Authenticode signature on the executable separately.
@@ -9,10 +12,11 @@ the Authenticode signature on the executable separately.
 ## Portable Windows releases
 
 The v0.20.0 ZIP predates Authenticode signing. SignPath signing requires
-approval and configuration. Only rely on a Foundation signature after checking the executable.
+approval and configuration. Check the executable before relying on a
+Foundation signature.
 
 For approved releases, free code signing is provided by
-[SignPath.io](https://about.signpath.io/), with the certificate issued by
+[SignPath.io](https://signpath.io/), with the certificate issued by
 [SignPath Foundation](https://signpath.org/). The Foundation is the
 certificate holder. OttoOps maintains the project.
 
