@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -19,7 +19,7 @@ pub(crate) struct FileInfo {
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct Manifest {
     pub files: BTreeMap<PathBuf, FileInfo>,
-    pub directories: BTreeSet<PathBuf>,
+    pub directories: BTreeMap<PathBuf, u32>,
     pub bytes: u64,
 }
 
@@ -43,7 +43,10 @@ impl Manifest {
                 let metadata = handle.metadata()?;
                 if metadata.is_dir() {
                     pending.push(path.clone());
-                    ensure!(manifest.directories.insert(path), "directory changed during scan");
+                    ensure!(
+                        manifest.directories.insert(path, metadata.mode() & 0o777).is_none(),
+                        "directory changed during scan"
+                    );
                     continue;
                 }
                 ensure!(
@@ -106,8 +109,11 @@ impl Snapshot {
     }
 
     pub fn materialize(&self, destination: &Path, writable: bool) -> Result<()> {
-        for path in &self.manifest.directories {
-            fs::create_dir(destination.join(path))?;
+        for (path, mode) in &self.manifest.directories {
+            let directory = destination.join(path);
+            fs::create_dir(&directory)?;
+            let mode = if writable { mode | 0o700 } else { *mode };
+            fs::set_permissions(directory, Permissions::from_mode(mode))?;
         }
         for (path, info) in &self.manifest.files {
             let mut file = File::create_new(destination.join(path))?;
@@ -122,9 +128,14 @@ impl Snapshot {
     pub fn verify(&self, root: &File, writable: bool) -> Result<()> {
         let actual = Manifest::read(root)?;
         ensure!(
-            actual.directories == self.manifest.directories && actual.files.len() == self.manifest.files.len(),
+            actual.directories.len() == self.manifest.directories.len()
+                && actual.files.len() == self.manifest.files.len(),
             "copy tree mismatch"
         );
+        for (path, mode) in &self.manifest.directories {
+            let expected = if writable { mode | 0o700 } else { *mode };
+            ensure!(actual.directories.get(path) == Some(&expected), "directory verification failed");
+        }
         for (path, file) in &self.manifest.files {
             let mut expected = file.clone();
             if writable {

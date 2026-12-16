@@ -3,7 +3,7 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -21,11 +21,17 @@ pub(crate) enum Kind {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Entry {
+    File(FileInfo),
+    Directory { mode: u32 },
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Change {
     pub path: PathBuf,
     pub kind: Kind,
-    pub before: Option<FileInfo>,
-    pub after: Option<FileInfo>,
+    pub before: Option<Entry>,
+    pub after: Option<Entry>,
     pub text: Option<String>,
 }
 
@@ -47,12 +53,25 @@ impl Preview {
 }
 
 impl Manifest {
+    fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.files.keys().chain(self.directories.keys())
+    }
+
+    fn entry(&self, path: &Path) -> Option<Entry> {
+        self.files
+            .get(path)
+            .cloned()
+            .map(Entry::File)
+            .or_else(|| self.directories.get(path).map(|&mode| Entry::Directory { mode }))
+    }
+
     pub(super) fn digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
-        for path in &self.directories {
+        for (path, mode) in &self.directories {
             hash.update(b"D");
             hash.update(path.as_os_str().as_bytes());
             hash.update([0]);
+            hash.update(mode.to_be_bytes());
         }
         for (path, info) in &self.files {
             hash.update(b"F");
@@ -73,21 +92,30 @@ impl<G: WriteIsolation> Workspace<G> {
             self.root.check_path()?;
             Snapshot::capture(&self.root.handle, &self.checkpoint.storage)?
         };
+        ensure!(
+            snapshot.manifest.directories.values().all(|mode| mode & 0o700 == 0o700),
+            "branch directories must remain readable, writable and searchable by the owner"
+        );
         let base = &self.checkpoint.snapshot;
-        let paths = base.manifest.files.keys().chain(snapshot.manifest.files.keys()).collect::<BTreeSet<_>>();
+        let paths = base.manifest.paths().chain(snapshot.manifest.paths()).collect::<BTreeSet<_>>();
         let mut changes = Vec::new();
         let mut budget = PREVIEW_BUDGET;
         for path in paths {
-            let before = base.manifest.files.get(path);
-            let after = snapshot.manifest.files.get(path);
-            let kind = match (before, after) {
-                (Some(a), Some(b)) if a.sha256 == b.sha256 && (a.mode | 0o600) == b.mode => continue,
+            let before = base.manifest.entry(path);
+            let after = snapshot.manifest.entry(path);
+            let kind = match (&before, &after) {
+                (Some(Entry::Directory { mode: a }), Some(Entry::Directory { mode: b })) if (a | 0o700) == *b => {
+                    continue;
+                }
+                (Some(Entry::File(a)), Some(Entry::File(b))) if a.sha256 == b.sha256 && (a.mode | 0o600) == b.mode => {
+                    continue;
+                }
                 (Some(_), Some(_)) => Kind::Modified,
                 (Some(_), None) => Kind::Deleted,
                 _ => Kind::Added,
             };
             let text = text_diff(base, &snapshot, path, &mut budget)?;
-            changes.push(Change { path: path.clone(), kind, before: before.cloned(), after: after.cloned(), text });
+            changes.push(Change { path: path.clone(), kind, before, after, text });
         }
         Ok(Preview { branch: self.id, digest: snapshot.manifest.digest(), snapshot, changes })
     }

@@ -88,7 +88,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::checkpoint::{Checkpoint, Manifest};
-    use super::diff::Kind;
+    use super::diff::{Entry, Kind};
     use super::workspace::{IsolationProvider, WriteIsolation};
     use super::*;
 
@@ -245,15 +245,54 @@ mod tests {
         assert_eq!(changes[0].path, Path::new("added"));
         assert!(changes[0].text.as_ref().unwrap().contains("+hello 🌱"));
         assert_eq!(changes[1].kind, Kind::Deleted);
-        assert_eq!(changes[1].before.as_ref(), checkpoint.manifest().files.get(Path::new("data")));
+        assert_eq!(changes[1].before, checkpoint.manifest().files.get(Path::new("data")).cloned().map(Entry::File));
         assert_eq!(changes[1].after, None);
         assert_eq!(changes[2].kind, Kind::Modified);
         assert_eq!(changes[2].path, Path::new("docs/draft"));
         assert_eq!(changes[2].text.as_deref(), Some("@@ -2,1 +2,1 @@\n-old\n+new\n"));
-        assert_eq!(changes[2].after.as_ref().unwrap().sha256, <[u8; 32]>::from(Sha256::digest(b"title\nnew\nend\n")));
+        let Some(Entry::File(file)) = &changes[2].after else { panic!("expected a modified file") };
+        assert_eq!(file.sha256, <[u8; 32]>::from(Sha256::digest(b"title\nnew\nend\n")));
         assert!(changes[3..].iter().all(|entry| entry.text.is_none()));
         assert_eq!(changes, branch.preview()?.changes());
         assert_eq!(preview.digest(), branch.preview()?.digest());
+        fixture.assert_unchanged(&checkpoint)
+    }
+
+    #[test]
+    fn empty_directory_changes_and_permissions_are_reviewed_and_verified() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::set_permissions(fixture.source.join("docs"), Permissions::from_mode(0o750))?;
+        let checkpoint = fixture.capture()?;
+        let branch = checkpoint.branch(&TestProvider::default())?;
+        let original = branch.preview()?;
+        let docs = branch.path().join("docs");
+        fs::set_permissions(docs.join("empty"), Permissions::from_mode(0o500))?;
+        assert!(branch.preview().is_err());
+        fs::set_permissions(docs.join("empty"), Permissions::from_mode(0o700))?;
+        fs::rename(docs.join("empty"), docs.join("new"))?;
+        let renamed = branch.preview()?;
+        assert_ne!(renamed.digest(), original.digest());
+        assert_eq!(renamed.changes().len(), 2);
+        assert_eq!(renamed.changes()[0].path, Path::new("docs/empty"));
+        assert_eq!(renamed.changes()[0].kind, Kind::Deleted);
+        assert_eq!(renamed.changes()[1].path, Path::new("docs/new"));
+        assert_eq!(renamed.changes()[1].kind, Kind::Added);
+        fs::set_permissions(&docs, Permissions::from_mode(0o700))?;
+        let destination = fixture.base.path().join("export");
+        assert!(branch.export(&renamed, &destination).is_err());
+        assert!(!destination.exists());
+        let reviewed = branch.preview()?;
+        assert_eq!(reviewed.changes().len(), 3);
+        assert_eq!(reviewed.changes()[0].path, Path::new("docs"));
+        assert_eq!(reviewed.changes()[0].kind, Kind::Modified);
+        assert_eq!(reviewed.changes()[0].before, Some(Entry::Directory { mode: 0o750 }));
+        assert_eq!(reviewed.changes()[0].after, Some(Entry::Directory { mode: 0o700 }));
+        assert!(reviewed.changes().iter().all(|change| change.text.is_none()));
+        branch.export(&reviewed, &destination)?;
+        assert!(destination.join("docs/new").is_dir());
+        assert!(!destination.join("docs/empty").exists());
+        assert_eq!(fs::metadata(destination.join("docs"))?.mode() & 0o777, 0o700);
+        assert_eq!(Manifest::read(&File::open(destination)?)?.digest(), reviewed.digest());
         fixture.assert_unchanged(&checkpoint)
     }
 
