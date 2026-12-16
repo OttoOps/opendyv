@@ -540,7 +540,13 @@ mod wire_command_results {
                 OutgoingResult {
                     command_id: &r.command_id,
                     status: if r.ok { "succeeded" } else { "failed" },
-                    code: (!r.ok).then_some(r.error.as_deref()).flatten().filter(|s| !s.is_empty()),
+                    // The runner's confirmation reasons are local diagnostics, not wire codes.
+                    code: match (r.ok, r.output.as_deref()) {
+                        (true, _) => None,
+                        (false, Some("denied")) => Some("confirmation_denied"),
+                        (false, Some("confirmation_cancelled")) => Some("confirmation_cancelled"),
+                        (false, _) => r.error.as_deref().filter(|s| !s.is_empty()),
+                    },
                     output,
                 }
             })
@@ -844,6 +850,25 @@ mod tests {
                     "{command}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn confirmation_failures_keep_local_reasons_out_of_wire_codes() {
+        for (output, reason, code) in [
+            ("denied", "confirmation denied by user", "confirmation_denied"),
+            ("denied", "confirmation denied: non-interactive stdin", "confirmation_denied"),
+            ("confirmation_cancelled", "confirmation cancelled", "confirmation_cancelled"),
+        ] {
+            let result = CommandExecutionResult {
+                command_id: "cf".into(),
+                ok: false,
+                error: Some(reason.into()),
+                output: Some(output.into()),
+                timing: None,
+            };
+            let wire = serde_json::to_value(ClientEvent::command_results(vec![result])).unwrap();
+            assert_eq!(wire["results"][0], serde_json::json!({"command_id":"cf","status":"failed","code":code}));
         }
     }
 
