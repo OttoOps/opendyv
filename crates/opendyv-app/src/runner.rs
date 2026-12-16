@@ -23,8 +23,9 @@ use opendyv_platform::{
     detect_input_backend, list_displays_detailed, primary_display,
 };
 use opendyv_protocol::{
-    ClientEvent, CommandBody, CommandExecutionResult, CommandKind, CommandTiming, CommandUpdate, CommandUpdateOp,
-    MAX_EVENT_BYTES, ReasoningEffort, SafetyOutcome, ServerEvent, StartupTiming, TelemetryRecord, TelemetryReport,
+    ClientEvent, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming, CommandUpdate,
+    CommandUpdateOp, MAX_EVENT_BYTES, ReasoningEffort, SafetyOutcome, ServerEvent, StartupTiming, TelemetryRecord,
+    TelemetryReport,
 };
 use opendyv_transceiver::{InboundAudioReceiver, PeerConfig, SessionConfig, SkydiveSession, TransceiverError};
 
@@ -2313,7 +2314,11 @@ impl CommandStreamTracker {
                 if update.input_video_capture_ntp_ms.is_some() {
                     entry.input_video_capture_ntp_ms = update.input_video_capture_ntp_ms;
                 }
-                let delta_bytes = update.append.as_ref().map_or(0, String::len);
+                let (delta_bytes, delta_points) = match &update.append {
+                    Some(CommandAppend::Text(text)) => (text.len(), 0),
+                    Some(CommandAppend::Points(points)) => (std::mem::size_of_val(points.as_slice()), points.len()),
+                    None => (0, 0),
+                };
                 entry.preview_bytes = entry.preview_bytes.saturating_add(delta_bytes).min(MAX_PREVIEW_BYTES);
                 entry.delta_chunks = entry.delta_chunks.saturating_add(1);
                 debug!(
@@ -2321,6 +2326,7 @@ impl CommandStreamTracker {
                     op = "delta",
                     field = allowlisted_stream_field(update.field.as_deref()),
                     delta_bytes,
+                    delta_points,
                     delta_chunks = entry.delta_chunks,
                     "Tracked streamed command delta"
                 );
@@ -4438,6 +4444,36 @@ mod tests {
         CommandUpdate { input_video_capture_ntp_ms: capture_ntp_ms, ..ready_update(id, cmd) }
     }
 
+    #[test]
+    fn stream_tracker_counts_decoded_points_and_utf8_text_and_caps_the_preview() {
+        let ServerEvent::ComputerCommands { updates, .. } = ServerEvent::parse_wire(
+            r#"{"type":"computer.commands","updates":[
+            {"op":"begin","command_id":"c","preview":"ab"},
+            {"op":"delta","command_id":"c","field":"points","append":["10,20",[30,40]]},
+            {"op":"delta","command_id":"c","field":"text","append":"é"},
+            {"op":"ready","command_id":"c","command":{"type":"computer.ink","tool":"pen","points":["10,20","30,40"]}}
+        ]}"#
+            .as_bytes(),
+        )
+        .unwrap() else {
+            panic!("expected commands")
+        };
+        let mut tracker = CommandStreamTracker::default();
+        for update in &updates {
+            tracker.apply_non_ready(update);
+        }
+        let state = &tracker.active["c"];
+        assert_eq!(state.delta_chunks, 2);
+        assert_eq!(state.preview_bytes, 4 + 2 * std::mem::size_of::<opendyv_protocol::CommandPoint>());
+        for _ in 0..MAX_PREVIEW_BYTES {
+            tracker.apply_non_ready(&updates[1]);
+        }
+        assert_eq!(tracker.active["c"].preview_bytes, MAX_PREVIEW_BYTES);
+        assert_eq!(tracker.active["c"].delta_chunks, 2 + MAX_PREVIEW_BYTES);
+        tracker.take_ready_capture_ntp_ms("c", None);
+        assert!(tracker.active.is_empty());
+    }
+
     fn stream_update(op: CommandUpdateOp, id: &str) -> CommandUpdate {
         CommandUpdate {
             id: id.into(),
@@ -6030,7 +6066,15 @@ mod tests {
                     },
                     CommandUpdate {
                         field: Some(private_field.into()),
-                        append: Some("x".into()),
+                        append: Some(private_text.into()),
+                        ..stream_update(CommandUpdateOp::Delta, &format!("{private_cmd_id}-{secret_token}"))
+                    },
+                    CommandUpdate {
+                        field: Some("points".into()),
+                        append: Some(CommandAppend::Points(vec![opendyv_protocol::CommandPoint {
+                            x: 12345.6789,
+                            y: 98765.4321,
+                        }])),
                         ..stream_update(CommandUpdateOp::Delta, &format!("{private_cmd_id}-{secret_token}"))
                     },
                     ready_update_with_ntp(
@@ -6074,6 +6118,7 @@ mod tests {
         .unwrap();
 
         let logs = log_buf.contents();
+        assert!(logs.contains("delta_points=1"), "{logs}");
         assert!(logs.contains("startup_timing"), "missing startup_timing log: {logs}");
         assert!(logs.contains("offer_to_data_channel_open_ms=42"), "{logs}");
         assert!(logs.contains("data_channel_open_to_session_created_ms=17"), "{logs}");
@@ -6091,6 +6136,8 @@ mod tests {
             private_cmd_type,
             private_field,
             private_other_kind,
+            "12345.6789",
+            "98765.4321",
         ] {
             assert!(!logs.contains(canary), "canary {canary} leaked in logs: {logs}");
         }
@@ -6116,6 +6163,8 @@ mod tests {
             private_cmd_type,
             private_field,
             private_other_kind,
+            "12345.6789",
+            "98765.4321",
         ] {
             assert!(!serialized.contains(canary), "canary {canary} leaked in telemetry: {serialized}");
         }
@@ -9368,7 +9417,7 @@ mod tests {
                     command_type: Some("move".into()),
                     ..stream_update(CommandUpdateOp::Begin, "c1")
                 },
-                stream_update(CommandUpdateOp::Delta, "c1"),
+                CommandUpdate { append: Some("10".into()), ..stream_update(CommandUpdateOp::Delta, "c1") },
                 ready_update("c1", parse_dsl_line("move 10,20").unwrap()),
                 stream_update(CommandUpdateOp::Begin, "c2"),
                 stream_update(CommandUpdateOp::Cancelled, "c2"),

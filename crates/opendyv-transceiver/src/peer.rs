@@ -1214,6 +1214,7 @@ fn sanitize_wire_parse_error(err: &ProtocolError) -> String {
     match err {
         ProtocolError::EventTooLarge { size } => format!("event exceeds maximum 64 KiB wire limit ({size} bytes)"),
         ProtocolError::OfferTooLarge { size } => format!("offer payload exceeds 10 MiB limit ({size} bytes)"),
+        ProtocolError::InvalidWire(diagnostic) => diagnostic.to_string(),
         ProtocolError::InvalidJson(json_err) => format!(
             "invalid JSON payload ({:?} at line {}, column {})",
             json_err.classify(),
@@ -2387,14 +2388,85 @@ a=end-of-candidates\r\n";
         let _ = remote_pc.close().await;
     }
 
+    #[tokio::test]
+    async fn rejected_batch_does_not_deliver_partial_commands_or_block_the_next_message() {
+        let (client, mut events, remote_pc, remote_dc) = connect_loopback_pair().await;
+        let rejected = r#"{"type":"computer.commands","batch_seq":1,"updates":[
+            {"command_id":"a","op":"ready","command":{"type":"click"}},
+            {"command_id":"b","op":"delta","field":"points","append":"10,20"}
+        ]}"#;
+        let valid = r#"{"type":"computer.commands","batch_seq":2,"updates":[
+            {"command_id":"c","op":"delta","field":"points","append":["10,20"]},
+            {"command_id":"c","op":"ready","command":{"type":"computer.ink","tool":"text1","points":["10,20"],"text":"test"}}
+        ]}"#;
+        remote_dc.send_text(rejected).await.unwrap();
+        remote_dc.send_text(valid).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+        let ServerEvent::ComputerCommands { batch_seq: Some(2), updates } = event else {
+            panic!("expected second batch")
+        };
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[1].command.as_ref().unwrap().ink.as_ref().unwrap().text.as_deref(), Some("test"));
+        assert!(!*client.closed_watcher().borrow());
+        client.close().await.unwrap();
+        let _ = remote_pc.close().await;
+    }
+
     #[test]
     fn sanitize_wire_parse_error_omits_untrusted_payload_values() {
-        let token = "synthetic-secret-token";
-        let payload = format!(r#"{{"type":"session.closed","reason":"{token}"}}"#);
-        let err = ServerEvent::parse_wire(payload.as_bytes()).unwrap_err();
-        let sanitized = sanitize_wire_parse_error(&err);
-        assert!(!sanitized.contains(token), "sanitized error leaked payload token: {sanitized}");
-        assert!(sanitized.contains("invalid JSON payload"), "{sanitized}");
+        for (payload, event, path, category) in [
+            (r#"{"type":"session.closed","reason":"private-token"}"#, "session.closed", "reason", "Data"),
+            (
+                r#"{"type":"telemetry.frame","frame_id":{"private-key":"private-token"}}"#,
+                "telemetry.frame",
+                "frame_id",
+                "Data",
+            ),
+            (
+                r#"{"type":"computer.commands","updates":[{"op":"delta","field":4,"append":"private-text"}]}"#,
+                "computer.commands",
+                "updates[].field",
+                "Data",
+            ),
+            (
+                r#"{"type":"computer.commands","updates":[{"op":"delta","input_video_capture_ntp_ms":"private-token","append":"ok"}]}"#,
+                "computer.commands",
+                "updates[].input_video_capture_ntp_ms",
+                "Data",
+            ),
+            (r#"{"type":"private-type","private-key":"private-text"}"#, "unknown", "type", "Data"),
+            (
+                r#"{"type":"computer.commands","updates":[{"op":"delta","field":"private-field","append":["12345,67890"]}]}"#,
+                "computer.commands",
+                "updates[].append",
+                "Data",
+            ),
+            (
+                r#"{"updates":[{"op":"ready","command":{"type":"computer.ink","tool":"pen","points":["private,0"],"text":"private-text"}}],"type":"computer.commands"}"#,
+                "computer.commands",
+                "updates[].command.points",
+                "Data",
+            ),
+            (
+                r#"{"type":"computer.commands","updates":[{"op":"ready","command":{"type":"ink","ink":{"tool":"pen","gesture":"stroke","points":[false]}}}]}"#,
+                "computer.commands",
+                "updates[].command.ink.points",
+                "Data",
+            ),
+            (r#"{"type":"error","message":"private-text"#, "error", "message", "Eof"),
+            (r#"{"type":"session.closed","private-key":!}"#, "session.closed", "unknown", "Syntax"),
+            (r#"{"type":"private-type","private-key":[{"private-key":"private-token"}"#, "unknown", "unknown", "Eof"),
+        ] {
+            let err = ServerEvent::parse_wire(payload.as_bytes()).unwrap_err();
+            let sanitized = sanitize_wire_parse_error(&err);
+            assert_eq!(sanitized, format!("invalid JSON payload (event={event}, path={path}, category={category})"));
+            assert!(sanitized.len() < 128);
+            assert!(!format!("{err:?} {err} {sanitized}").contains("private"));
+        }
+        let payload = vec![b'!'; opendyv_protocol::MAX_EVENT_BYTES + 1];
+        let err = ServerEvent::parse_wire(&payload).unwrap_err();
+        assert!(matches!(err, ProtocolError::EventTooLarge { .. }));
+        assert_eq!(sanitize_wire_parse_error(&err), "event exceeds maximum 64 KiB wire limit (65537 bytes)");
     }
 
     struct MockRemoteTrack {

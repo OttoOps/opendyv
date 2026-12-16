@@ -1,7 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
-use crate::commands::CommandBody;
+use crate::commands::{CommandBody, CommandPoint, deserialize_ink_points};
 use crate::memory::{
     HistoryAttachmentChunk, HistoryAttachmentRequest, HistoryAttachmentUnavailable, HistoryPageRequest,
     TaskStateMutation, TaskStateMutationChunk,
@@ -88,22 +88,77 @@ pub enum CommandUpdateOp {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CommandAppend {
+    Text(String),
+    Points(#[serde(deserialize_with = "deserialize_ink_points")] Vec<CommandPoint>),
+}
+
+impl From<&str> for CommandAppend {
+    fn from(text: &str) -> Self {
+        Self::Text(text.into())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CommandUpdate {
     pub op: CommandUpdateOp,
-    #[serde(default, alias = "command_id")]
     pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_u64_lenient")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub input_video_capture_ntp_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<CommandBody>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_string_or_json")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub append: Option<String>,
+    pub append: Option<CommandAppend>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_type: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for CommandUpdate {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireUpdate {
+            op: CommandUpdateOp,
+            #[serde(default, alias = "command_id")]
+            id: String,
+            #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+            input_video_capture_ntp_ms: Option<u64>,
+            command: Option<CommandBody>,
+            #[serde(default, deserialize_with = "deserialize_opt_string_or_json")]
+            preview: Option<String>,
+            #[serde(default, deserialize_with = "crate::deserialize_present")]
+            append: Option<CommandAppend>,
+            #[serde(default, deserialize_with = "crate::deserialize_present")]
+            field: Option<String>,
+            command_type: Option<String>,
+        }
+
+        let raw = WireUpdate::deserialize(deserializer)?;
+        if let Some(append) = &raw.append {
+            if matches!(append, CommandAppend::Points(_)) != (raw.field.as_deref() == Some("points")) {
+                return Err(serde::de::Error::custom("append does not match field"));
+            }
+        } else if raw.op == CommandUpdateOp::Delta {
+            return Err(serde::de::Error::missing_field("append"));
+        }
+        if raw.op == CommandUpdateOp::Ready && raw.command.is_none() {
+            return Err(serde::de::Error::missing_field("command"));
+        }
+        Ok(Self {
+            op: raw.op,
+            id: raw.id,
+            input_video_capture_ntp_ms: raw.input_video_capture_ntp_ms,
+            command: raw.command,
+            preview: raw.preview,
+            append: raw.append,
+            field: raw.field,
+            command_type: raw.command_type,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,14 +280,192 @@ pub enum ServerEvent {
     Unknown,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("invalid JSON payload (event={event}, path={path}, category={category:?})")]
+pub struct WireParseError {
+    event: &'static str,
+    path: &'static str,
+    category: serde_json::error::Category,
+}
+
+const WIRE_EVENTS: &[&str] = &[
+    "session.created",
+    "input.accepted",
+    "computer.commands",
+    "computer.label.updated",
+    "computer.safety.started",
+    "computer.safety.finished",
+    "computer.inspect.started",
+    "tool.call",
+    "telemetry.frame",
+    "memory.update",
+    "memory.update.chunk",
+    "memory.history.request",
+    "memory.attachment.request",
+    "memory.attachment.chunk",
+    "memory.attachment.unavailable",
+    "audio_clear",
+    "error",
+    "session.closed",
+];
+
+impl WireParseError {
+    fn diagnose(bytes: &[u8], error: serde_json::Error) -> Self {
+        let mut diagnostic = Self { event: "unknown", path: "unknown", category: error.classify() };
+        let mut parser = serde_json::Deserializer::from_slice(bytes);
+        let _ = parser.deserialize_map(&mut diagnostic);
+        diagnostic
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for &mut WireParseError {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a server event")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        let mut fields = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            self.path = match key.as_str() {
+                "type" => "type",
+                "updates" => "updates",
+                "message" => "message",
+                "reason" => "reason",
+                _ => "unknown",
+            };
+            let value = map.next_value::<serde_json::Value>()?;
+            if key == "type" {
+                self.event =
+                    WIRE_EVENTS.iter().copied().find(|&name| Some(name) == value.as_str()).unwrap_or("unknown");
+            }
+            fields.insert(key, value);
+            self.path = "unknown";
+        }
+        if self.category == serde_json::error::Category::Data {
+            self.path = data_error_path(self.event, &serde_json::Value::Object(fields));
+        }
+        Ok(())
+    }
+}
+
+fn data_error_path(event: &str, fields: &serde_json::Value) -> &'static str {
+    let invalid_string = |keys: &[&'static str]| {
+        keys.iter().copied().find(|key| Option::<String>::deserialize(&fields[*key]).is_err()).unwrap_or("unknown")
+    };
+    match event {
+        "unknown" => "type",
+        "session.created" => "state_revision",
+        "input.accepted" => invalid_string(&["client_event_id", "submission_id"]),
+        "computer.commands" => commands_error_path(fields),
+        "computer.label.updated" => invalid_string(&["label_id", "title"]),
+        "computer.safety.started" => "check_id",
+        "computer.safety.finished" if SafetyOutcome::deserialize(&fields["outcome"]).is_err() => "outcome",
+        "computer.safety.finished" => invalid_string(&["check_id", "explanation"]),
+        "computer.inspect.started" => "id",
+        "tool.call" => "call_id",
+        "telemetry.frame" if deserialize_opt_string_or_u64(&fields["frame_id"]).is_err() => "frame_id",
+        "telemetry.frame" if Option::<FrameTokenTotals>::deserialize(&fields["frame_token_totals"]).is_err() => {
+            "frame_token_totals"
+        }
+        "telemetry.frame" if deserialize_opt_u64_lenient(&fields["input_video_capture_ntp_ms"]).is_err() => {
+            "input_video_capture_ntp_ms"
+        }
+        "telemetry.frame" => invalid_string(&["event_id"]),
+        "memory.update" if Option::<TaskStateMutation>::deserialize(&fields["update"]).is_err() => "update",
+        "memory.update" | "memory.update.chunk" => "chunk",
+        "session.closed" if Option::<CloseReason>::deserialize(&fields["reason"]).is_err() => "reason",
+        "session.closed" => invalid_string(&["message"]),
+        "error" => invalid_string(&["message", "code"]),
+        _ => "unknown",
+    }
+}
+
+fn commands_error_path(fields: &serde_json::Value) -> &'static str {
+    if Option::<u64>::deserialize(&fields["batch_seq"]).is_err() {
+        return "batch_seq";
+    }
+    let Some(updates) = fields["updates"].as_array() else {
+        return "updates";
+    };
+    let Some(update) = updates.iter().find(|v| CommandUpdate::deserialize(*v).is_err()) else {
+        return "unknown";
+    };
+    if CommandUpdateOp::deserialize(&update["op"]).is_err() {
+        return "updates[].op";
+    }
+    if ["id", "command_id"].iter().any(|key| update.get(*key).is_some_and(|v| !v.is_string())) {
+        return "updates[].command_id";
+    }
+    if deserialize_opt_u64_lenient(&update["input_video_capture_ntp_ms"]).is_err() {
+        return "updates[].input_video_capture_ntp_ms";
+    }
+    if update.get("field").is_some_and(|v| !v.is_string()) {
+        return "updates[].field";
+    }
+    if Option::<String>::deserialize(&update["command_type"]).is_err() {
+        return "updates[].command_type";
+    }
+    let command = &update["command"];
+    if (update["op"] == "ready" || !command.is_null()) && CommandBody::deserialize(command).is_err() {
+        return command_error_path(command);
+    }
+    if update["op"] == "delta" || update.get("append").is_some() {
+        return "updates[].append";
+    }
+    "updates[].unknown"
+}
+
+fn command_error_path(command: &serde_json::Value) -> &'static str {
+    if !command.is_object() {
+        return "updates[].command";
+    }
+    if !command["type"].is_string() {
+        return "updates[].command.type";
+    }
+    let ink = matches!(command["type"].as_str(), Some("computer.ink" | "ink"));
+    if let Some(points) = command.get("points") {
+        let invalid = if ink {
+            deserialize_ink_points(points).is_err()
+        } else {
+            Vec::<CommandPoint>::deserialize(points).is_err()
+        };
+        if invalid {
+            return "updates[].command.points";
+        }
+    }
+    if command["ink"].get("points").is_some_and(|v| deserialize_ink_points(v).is_err()) {
+        return "updates[].command.ink.points";
+    }
+    if ink && command["ink"].is_null() {
+        if crate::InkTool::deserialize(&command["tool"]).is_err() {
+            return "updates[].command.tool";
+        }
+        if command.get("gesture").is_some_and(|v| crate::InkGesture::deserialize(v).is_err()) {
+            return "updates[].command.gesture";
+        }
+    }
+    if Option::<String>::deserialize(&command["text"]).is_err() {
+        return "updates[].command.text";
+    }
+    "updates[].command"
+}
+
 impl ServerEvent {
     pub fn parse_wire(bytes: &[u8]) -> Result<Self, ProtocolError> {
         if bytes.len() > MAX_EVENT_BYTES {
             return Err(ProtocolError::EventTooLarge { size: bytes.len() });
         }
-        let mut event = serde_json::from_slice(bytes)?;
+        let mut event = serde_json::from_slice(bytes).map_err(|err| WireParseError::diagnose(bytes, err))?;
+        if matches!(event, Self::Unknown) {
+            return Err(
+                WireParseError { event: "unknown", path: "type", category: serde_json::error::Category::Data }.into()
+            );
+        }
         if let Self::Error { code, message } = &mut event {
-            let value: serde_json::Value = serde_json::from_slice(bytes)?;
+            let value: serde_json::Value =
+                serde_json::from_slice(bytes).map_err(|err| WireParseError::diagnose(bytes, err))?;
             let nested = &value["error"];
             *code = code.take().or_else(|| nested["code"].as_str().map(str::to_owned));
             *message = message.take().or_else(|| nested["message"].as_str().map(str::to_owned));
@@ -496,6 +729,145 @@ mod tests {
                 assert_eq!(updates[0].op, CommandUpdateOp::Ready);
             }
             other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    fn parse_updates(updates: serde_json::Value) -> Result<Vec<CommandUpdate>, ProtocolError> {
+        let wire = serde_json::json!({"type":"computer.commands","batch_seq":1,"updates":updates});
+        let ServerEvent::ComputerCommands { batch_seq: Some(1), updates } =
+            ServerEvent::parse_wire(&serde_json::to_vec(&wire).unwrap())?
+        else {
+            panic!("wrong event");
+        };
+        Ok(updates)
+    }
+
+    #[test]
+    fn ink_deltas_and_ready_commands_decode_independently_and_together() {
+        use serde_json::json;
+        let delta = json!({"command_id":"c","op":"delta","field":"points","append":["10,20"]});
+        let ready = json!({"command_id":"c","op":"ready","command":{"type":"computer.ink","tool":"text1","points":["10,20"],"text":"test"}});
+        let updates = parse_updates(json!([delta, ready])).unwrap();
+        assert_eq!(parse_updates(json!([delta])).unwrap(), updates[..1]);
+        assert_eq!(parse_updates(json!([ready])).unwrap(), updates[1..]);
+        let ink = updates[1].command.as_ref().unwrap().ink.as_ref().unwrap();
+        assert_eq!(ink.tool, crate::InkTool::Text1);
+        assert_eq!(ink.gesture, crate::InkGesture::Stroke);
+        assert_eq!(ink.text.as_deref(), Some("test"));
+        assert_eq!(ink.points, [CommandPoint { x: 10., y: 20. }]);
+        assert_eq!(updates[0].append, Some(CommandAppend::Points(ink.points.clone())));
+    }
+
+    #[test]
+    fn mixed_stream_round_trips_without_changing_point_order() {
+        use serde_json::json;
+        let points = json!(["-1.25,2e1",[3,4],{"x":5,"y":6}]);
+        let updates = parse_updates(json!([
+            {"command_id":"c","op":"begin"},
+            {"command_id":"c","op":"delta","field":"points","append":points},
+            {"command_id":"t","op":"delta","field":"text","append":"a"},
+            {"command_id":"t","op":"delta","append":"b"},
+            {"command_id":"c","op":"ready","command":{"type":"computer.ink","tool":"pen","points":points}},
+            {"command_id":"n","op":"ready","command":{"type":"ink","ink":{"tool":"pen","gesture":"hold","points":points}}},
+            {"command_id":"t","op":"cancelled"}
+        ])).unwrap();
+        let expected =
+            vec![CommandPoint { x: -1.25, y: 20. }, CommandPoint { x: 3., y: 4. }, CommandPoint { x: 5., y: 6. }];
+        assert_eq!(updates[1].append, Some(CommandAppend::Points(expected.clone())));
+        assert_eq!(updates[2].append, Some(CommandAppend::Text("a".into())));
+        assert_eq!(updates[3].append, Some(CommandAppend::Text("b".into())));
+        for update in &updates[4..6] {
+            assert_eq!(update.command.as_ref().unwrap().ink.as_ref().unwrap().points, expected);
+        }
+        let serialized = serde_json::to_value(&updates).unwrap();
+        assert!(serialized[1]["append"].is_array());
+        assert_eq!(serialized[2]["append"], "a");
+        assert_eq!(parse_updates(serialized).unwrap(), updates);
+    }
+
+    #[test]
+    fn malformed_ink_points_reject_the_entire_batch() {
+        use serde_json::json;
+        let valid = json!({"command_id":"ok","op":"ready","command":{"type":"click"}});
+        for point in [
+            json!("10"),
+            json!("10,20,30"),
+            json!("10,20,"),
+            json!("10,"),
+            json!(",1"),
+            json!(""),
+            json!("NaN,1"),
+            json!("inf,2"),
+            json!("1,-inf"),
+            json!("1,1e999"),
+            json!("bad,coord"),
+            json!([1]),
+            json!([1, 2, 3]),
+            json!({"x":"1","y":2}),
+            json!(2),
+            json!(null),
+        ] {
+            let points = json!(["1,2", point]);
+            for update in [
+                json!({"command_id":"c","op":"delta","field":"points","append":points}),
+                json!({"command_id":"c","op":"ready","command":{"type":"computer.ink","tool":"pen","points":points}}),
+                json!({"command_id":"c","op":"ready","command":{"type":"ink","ink":{"tool":"pen","gesture":"stroke","points":points}}}),
+            ] {
+                assert!(parse_updates(json!([valid, update])).is_err(), "{update}");
+            }
+        }
+    }
+
+    #[test]
+    fn append_shape_depends_on_the_field() {
+        use serde_json::json;
+        for delta in [
+            json!({"field":"text","append":["1,2"]}),
+            json!({"append":["1,2"]}),
+            json!({"field":"x","append":[[1,2]]}),
+            json!({"field":"text","append":7}),
+            json!({"field":"points","append":"1,2"}),
+            json!({"field":"points","append":7}),
+            json!({"field":"points","append":null}),
+            json!({"field":"points","append":[1,2]}),
+            json!({"field":{},"append":"ok"}),
+            json!({}),
+        ] {
+            let mut update = delta;
+            update["op"] = json!("delta");
+            update["command_id"] = json!("c");
+            assert!(parse_updates(json!([update])).is_err(), "{update}");
+        }
+        assert!(parse_updates(json!([{"op":"ready","command_id":"c"}])).is_err());
+    }
+
+    #[test]
+    fn ink_rejects_invalid_metadata_and_non_array_geometry() {
+        use serde_json::json;
+        for command in [
+            json!({"type":"computer.ink","points":["1,2"]}),
+            json!({"type":"computer.ink","tool":"unknown","points":["1,2"]}),
+            json!({"type":"computer.ink","tool":"pen","gesture":null,"points":["1,2"]}),
+            json!({"type":"computer.ink","tool":"pen","gesture":"unknown","points":["1,2"]}),
+            json!({"type":"computer.ink","tool":"pen","points":null}),
+            json!({"type":"computer.ink","tool":"pen","points":"1,2"}),
+        ] {
+            assert!(parse_updates(json!([{"command_id":"c","op":"ready","command":command}])).is_err(), "{command}");
+        }
+    }
+
+    #[test]
+    fn coordinate_strings_are_exclusive_to_ink() {
+        use serde_json::json;
+        for kind in ["computer.move", "click", "drag", "scroll", "polyline"] {
+            for field in ["at", "from", "to", "origin", "center", "x", "y", "points"] {
+                let value = if field == "points" { json!(["1,2"]) } else { json!("1,2") };
+                let command = json!({"type":kind,(field):value});
+                assert!(
+                    parse_updates(json!([{"command_id":"c","op":"ready","command":command}])).is_err(),
+                    "{command}"
+                );
+            }
         }
     }
 

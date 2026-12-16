@@ -104,6 +104,23 @@ Extracted directly from `SkydiveTransceiver.LocalPeer` (`0x100bd5478` and `0x100
 | `error` | Protocol or service error (`code`, `message`, optional `param`) |
 | `session.closed` | Session termination (`reason`: `client_closed`/`expired`/`protocol_error`/`server_closed`) |
 
+A `delta` in `computer.commands` carries an `append` value whose shape depends on `field`.
+For `"points"`, send an array of ink points, even for a single point. For `"text"`,
+other fields, or an omitted `field`, send a string. A `ready` update carries the
+complete command. If any update fails to decode, the client rejects the whole batch.
+
+```json
+{
+  "type": "computer.commands",
+  "batch_seq": 1,
+  "updates": [
+    {"command_id": "c", "op": "delta", "field": "points", "append": ["10,20"]},
+    {"command_id": "c", "op": "delta", "field": "text", "append": "test"},
+    {"command_id": "c", "op": "ready", "command": {"type": "computer.ink", "tool": "text1", "points": ["10,20"], "text": "test"}}
+  ]
+}
+```
+
 ### Client -> Server
 | `type` | Purpose |
 | --- | --- |
@@ -120,3 +137,13 @@ Extracted directly from `SkydiveTransceiver.LocalPeer` (`0x100bd5478` and `0x100
 - **Flow / Control**: `sleep`, `wait`, `stop`, `hangup`, `inspect`, `confirm`, `confirm.cancel`
 - **Overlay / Ink**: `box`, `fill`, `rect`, `line`, `platter`, `circle`, `arc`, `polyline`, `label`, `canvas`, `canvas.list`, `ink`, `angle`, `annotations.clear`
 - **Tasks**: `task.activate`, `task.dismiss`, `task.finish`
+
+For `computer.ink`, each point in `points`, nested `ink.points`, or a point delta
+can be a string such as `"10,20"`, a numeric pair such as `[10,20]`, or an object
+such as `{"x":10,"y":20}`. The string must contain exactly two finite numbers
+separated by one comma. A top-level ink command defaults to the `stroke` gesture
+when it omits `gesture`.
+
+Desktop pointer commands require numeric coordinates. The client rejects coordinate
+strings in `move`, `click`, `drag`, and `scroll`, including in `at`, `from`, `to`,
+`origin`, and `center`.

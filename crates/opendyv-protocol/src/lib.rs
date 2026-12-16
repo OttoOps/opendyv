@@ -12,8 +12,8 @@ pub use commands::{
     CommandBody, CommandKind, CommandPoint, CommandStyle, InkCommand, InkGesture, InkTool, Placement, parse_dsl_line,
 };
 pub use events::{
-    ClientEvent, CloseReason, CommandExecutionResult, CommandUpdate, CommandUpdateOp, FrameTelemetry, FrameTokenTotals,
-    SafetyOutcome, ServerEvent,
+    ClientEvent, CloseReason, CommandAppend, CommandExecutionResult, CommandUpdate, CommandUpdateOp, FrameTelemetry,
+    FrameTokenTotals, SafetyOutcome, ServerEvent,
 };
 pub use memory::{
     HistoryAttachment, HistoryAttachmentMediaType, HistoryItem, HistoryItemKind, HistorySession, TaskStateCheckpoint,
@@ -40,12 +40,20 @@ pub const DATACHANNEL_ID: u16 = 0;
 pub const DATACHANNEL_NEGOTIATED: bool = true;
 pub const VIDEO_TRACK_ID: &str = "screen";
 
+fn deserialize_present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
     #[error("event exceeds maximum 64 KiB wire limit ({size} bytes)")]
     EventTooLarge { size: usize },
     #[error("offer payload exceeds 10 MiB limit ({size} bytes)")]
     OfferTooLarge { size: usize },
+    #[error(transparent)]
+    InvalidWire(#[from] events::WireParseError),
     #[error("invalid JSON payload: {0}")]
     InvalidJson(#[from] serde_json::Error),
     #[error("invalid Skydive command: {0}")]

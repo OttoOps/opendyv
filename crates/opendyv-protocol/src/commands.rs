@@ -22,6 +22,31 @@ impl<'de> Deserialize<'de> for CommandPoint {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireInkPoint {
+    Coordinates(String),
+    Numeric(CommandPoint),
+}
+
+impl WireInkPoint {
+    fn decode(self, ink: bool) -> Result<CommandPoint, &'static str> {
+        match self {
+            Self::Numeric(point) => Ok(point),
+            Self::Coordinates(pair) if ink => {
+                let number = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or("invalid ink coordinate");
+                let (x, y) = pair.split_once(',').ok_or("invalid ink point")?;
+                Ok(CommandPoint { x: number(x)?, y: number(y)? })
+            }
+            Self::Coordinates(_) => Err("expected numeric point"),
+        }
+    }
+}
+
+pub(crate) fn deserialize_ink_points<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<CommandPoint>, D::Error> {
+    Vec::<WireInkPoint>::deserialize(d)?.into_iter().map(|p| p.decode(true).map_err(serde::de::Error::custom)).collect()
+}
+
 fn deserialize_opt_string_or_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     Ok(Option::<serde_json::Value>::deserialize(deserializer)?.map(|v| match v {
         serde_json::Value::String(s) => s,
@@ -112,7 +137,7 @@ pub struct InkCommand {
     pub size: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "deserialize_ink_points")]
     pub points: Vec<CommandPoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -403,8 +428,8 @@ impl<'de> Deserialize<'de> for CommandBody {
             center: Option<CommandPoint>,
             #[serde(default)]
             radius: Option<f64>,
-            #[serde(default)]
-            points: Option<Vec<CommandPoint>>,
+            #[serde(default, deserialize_with = "crate::deserialize_present")]
+            points: Option<Vec<WireInkPoint>>,
             #[serde(default, deserialize_with = "deserialize_opt_point_lenient")]
             at: Option<CommandPoint>,
             #[serde(default, deserialize_with = "deserialize_opt_point_lenient")]
@@ -436,7 +461,7 @@ impl<'de> Deserialize<'de> for CommandBody {
             // Top-level ink command fields sent by Skydive.app on `computer.ink`.
             #[serde(default)]
             tool: Option<serde_json::Value>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "crate::deserialize_present")]
             gesture: Option<serde_json::Value>,
             #[serde(default)]
             color: Option<String>,
@@ -475,6 +500,13 @@ impl<'de> Deserialize<'de> for CommandBody {
         let ms = raw.ms.map(WireTimestamp::try_into_u64).transpose().map_err(serde::de::Error::custom)?;
         let timestamp = raw.timestamp.map(WireTimestamp::try_into_u64).transpose().map_err(serde::de::Error::custom)?;
 
+        let points = raw
+            .points
+            .map(|points| {
+                points.into_iter().map(|p| p.decode(raw.kind == CommandKind::Ink)).collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()
+            .map_err(serde::de::Error::custom)?;
         let ink = match raw.ink {
             Some(ink) => Some(ink),
             None if raw.kind == CommandKind::Ink => match raw.tool {
@@ -492,11 +524,11 @@ impl<'de> Deserialize<'de> for CommandBody {
                         color: raw.color,
                         size: raw.size.as_ref().and_then(serde_json::Value::as_f64),
                         speed: raw.speed,
-                        points: raw.points.clone().unwrap_or_default(),
+                        points: points.clone().unwrap_or_default(),
                         text: raw.text.clone(),
                     })
                 }
-                None => None,
+                None => return Err(serde::de::Error::missing_field("tool")),
             },
             None => None,
         };
@@ -519,7 +551,7 @@ impl<'de> Deserialize<'de> for CommandBody {
             to: raw.to,
             center: raw.center,
             radius: raw.radius,
-            points: raw.points,
+            points,
             at: raw.at,
             origin: raw.origin,
             size: raw.size,
