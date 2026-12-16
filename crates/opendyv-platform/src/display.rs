@@ -631,6 +631,11 @@ pub(crate) fn has_inherited_wayland_connection() -> bool {
     wayland::has_inherited_connection()
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn inherited_wayland_connection() -> Option<wayland_client::Connection> {
+    wayland::inherited_connection()
+}
+
 /// Discovers active displays along with coordinate space and layout authority metadata.
 pub fn list_displays_detailed() -> Result<DisplayDiscovery, PlatformError> {
     #[cfg(target_os = "linux")]
@@ -1654,6 +1659,10 @@ mod wayland {
 
     pub(super) fn has_inherited_connection() -> bool {
         INHERITED_WAYLAND_SESSION.lock().ok().is_some_and(|guard| guard.is_some())
+    }
+
+    pub(super) fn inherited_connection() -> Option<Connection> {
+        INHERITED_WAYLAND_SESSION.lock().ok()?.as_ref().map(|session| session.conn.clone())
     }
 
     #[derive(Default)]

@@ -11,8 +11,8 @@ use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use std::sync::Arc;
 
 use crate::PlatformError;
-use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo};
-use crate::overlay::{Annotations, OverlayState};
+use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize};
+use crate::overlay::{Annotations, OverlayLink, OverlayState};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod screencopy;
@@ -115,6 +115,11 @@ trait CaptureBackend: Send {
     fn source_frames_received(&self) -> Option<u64> {
         None
     }
+    /// When the source delivered the pixels of the last capture, for sources that hand back a
+    /// retained frame; `None` means the pixels were read during the capture.
+    fn frame_received_at(&self) -> Option<Instant> {
+        None
+    }
     fn teardown_verified(&self) -> Option<bool> {
         None
     }
@@ -129,6 +134,11 @@ trait CaptureBackend {
     fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError>;
     fn stop(&mut self);
     fn source_frames_received(&self) -> Option<u64> {
+        None
+    }
+    /// When the source delivered the pixels of the last capture, for sources that hand back a
+    /// retained frame; `None` means the pixels were read during the capture.
+    fn frame_received_at(&self) -> Option<Instant> {
         None
     }
     fn teardown_verified(&self) -> Option<bool> {
@@ -173,6 +183,9 @@ pub struct H264ScreenCapturer {
     teardown_verified: Option<bool>,
     pipewire_identity: Option<PipeWireStreamIdentity>,
     annotations: Option<Annotations>,
+    desktop: Option<OverlayLink>,
+    desktop_showed: bool,
+    closed_window_left: bool,
 }
 
 impl H264ScreenCapturer {
@@ -260,12 +273,40 @@ impl H264ScreenCapturer {
             teardown_verified: None,
             pipewire_identity,
             annotations: None,
+            desktop: None,
+            desktop_showed: false,
+            closed_window_left: false,
         })
     }
 
     /// Draws the drawings in `overlay` into every frame this capturer encodes from now on.
     pub fn set_annotations(&mut self, overlay: Arc<OverlayState>) {
         self.annotations = Some(Annotations::new(overlay));
+    }
+
+    /// Leaves the drawings out of encoded frames while `link`'s window shows them on the
+    /// captured display, so they reach the video once, and tells it the picture size.
+    pub fn set_desktop_overlay(&mut self, link: OverlayLink) {
+        self.desktop = Some(link);
+        self.closed_window_left = false;
+    }
+
+    /// After the desktop window closed with drawings on screen, frames can hold them until the
+    /// source delivers one taken after the window went: the first frame without their opaque pixels.
+    fn shows_closed_window(&mut self, rgba: &[u8], width: usize, height: usize) -> bool {
+        if self.closed_window_left || !self.desktop.as_ref().is_some_and(|link| link.shown_until().is_some()) {
+            return false;
+        }
+        let Some(annotations) = &mut self.annotations else { return false };
+        let picture = (self.target_width, self.target_height);
+        match annotations.shown_in(rgba, width, height, picture) {
+            Some(true) => true,
+            Some(false) => {
+                self.closed_window_left = true;
+                false
+            }
+            None => false,
+        }
     }
 
     /// Returns the name of the active capture backend (e.g. `"wayland-pipewire"`, `"x11-shm"`,
@@ -355,14 +396,15 @@ impl H264ScreenCapturer {
         cancel: Option<&AtomicBool>,
     ) -> Result<EncodedVideoFrame, PlatformError> {
         let captured_at = Instant::now();
-        let mut frame = {
+        let showed_before = self.desktop.as_ref().is_some_and(OverlayLink::shows_annotations);
+        let (mut frame, received) = {
             let backend = self
                 .backend
                 .as_mut()
                 .ok_or_else(|| PlatformError::Capture("screen capture has been stopped".into()))?;
             let frame = backend.capture_rgba(cancel)?;
             self.backend_name = backend.backend_name();
-            frame
+            (frame, backend.frame_received_at())
         };
 
         validate_rgba_frame(frame.width, frame.height, &frame.rgba)?;
@@ -398,7 +440,22 @@ impl H264ScreenCapturer {
             self.request_keyframe();
         }
 
-        if let Some(annotations) = &mut self.annotations {
+        let desktop = self.desktop.as_ref().is_some_and(|link| {
+            link.set_picture(PictureSize { width: self.target_width as u32, height: self.target_height as u32 });
+            let stale = received.zip(link.shown_until()).is_some_and(|(received, until)| received <= until);
+            link.shows_annotations() || showed_before || stale
+        }) || self.shows_closed_window(&frame.rgba, frame.width, frame.height);
+        if desktop != self.desktop_showed {
+            self.desktop_showed = desktop;
+            if desktop {
+                tracing::info!("The desktop overlay window shows the annotations, so frames are encoded as captured");
+            } else {
+                tracing::info!("Drawing the annotations into encoded frames");
+            }
+        }
+        if let Some(annotations) = &mut self.annotations
+            && !desktop
+        {
             annotations.paint(&mut frame.rgba, frame.width, frame.height, (self.target_width, self.target_height));
         }
 
@@ -2805,6 +2862,130 @@ mod tests {
                 assert!(background(pixel(&cleared, x, y)), "{width}x{height}: ({x}, {y}) kept an annotation");
             }
         }
+    }
+
+    #[test]
+    fn a_showing_desktop_overlay_keeps_annotations_out_of_the_frames() {
+        use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle};
+
+        struct ClosingMidCapture {
+            inner: MockBackend,
+            link: OverlayLink,
+            captures: usize,
+            before_close: Instant,
+        }
+
+        impl CaptureBackend for ClosingMidCapture {
+            fn backend_name(&self) -> &'static str {
+                "mock"
+            }
+
+            fn capture_rgba(&mut self, cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError> {
+                self.captures += 1;
+                if self.captures == 3 {
+                    self.link.show(false);
+                }
+                self.inner.capture_rgba(cancel)
+            }
+
+            fn stop(&mut self) {
+                self.inner.stop();
+            }
+
+            fn frame_received_at(&self) -> Option<Instant> {
+                match self.captures {
+                    5 => Some(self.before_close),
+                    6.. => Some(Instant::now()),
+                    _ => None,
+                }
+            }
+        }
+
+        let overlay = Arc::new(OverlayState::new());
+        let mut fill = CommandBody::empty(CommandKind::Fill);
+        fill.from = Some(CommandPoint { x: 0.25, y: 0.25 });
+        fill.to = Some(CommandPoint { x: 0.75, y: 0.75 });
+        fill.style = Some(CommandStyle { color: Some("#0000ff".into()), ..Default::default() });
+        overlay.apply_command(&fill);
+        let mut with_window = make_solid_rgba(320, 180, 40, 40, 40);
+        Annotations::new(Arc::clone(&overlay)).paint(&mut with_window, 320, 180, (320, 180));
+        let frames = (0..8)
+            .map(|index| {
+                Ok(CapturedFrame {
+                    width: 320,
+                    height: 180,
+                    rgba: if [5, 7].contains(&index) {
+                        with_window.clone()
+                    } else {
+                        make_solid_rgba(320, 180, 40, 40, 40)
+                    },
+                    updated_display: None,
+                    generation: 0,
+                })
+            })
+            .collect();
+        let display = DisplayInfo {
+            id: 1,
+            name: "Test-1".into(),
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 180,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let link = OverlayLink::new(PictureSize { width: 1, height: 1 });
+        let backend = ClosingMidCapture {
+            inner: MockBackend::new(frames, Arc::new(AtomicBool::new(false))),
+            link: link.clone(),
+            captures: 0,
+            before_close: Instant::now(),
+        };
+        let mut capturer = H264ScreenCapturer::from_opened(
+            OpenedBackend {
+                backend: Box::new(backend),
+                display,
+                coordinate_space: DisplayCoordinateSpace::Physical,
+                initial_source_size: (320, 180),
+            },
+            320,
+            4,
+        )
+        .unwrap();
+        capturer.set_annotations(Arc::clone(&overlay));
+        capturer.set_desktop_overlay(link.clone());
+
+        let mut decoder = Decoder::new().unwrap();
+        let mut center = |capturer: &mut H264ScreenCapturer| {
+            let frame = capturer.capture_and_encode().unwrap();
+            let yuv = decoder.decode(&frame.annex_b).unwrap().expect("decodable frame");
+            let mut rgb = vec![0; 320 * 180 * 3];
+            yuv.write_rgb8(&mut rgb);
+            let i = (90 * 320 + 160) * 3;
+            [rgb[i], rgb[i + 1], rgb[i + 2]]
+        };
+        let painted = |[r, g, b]: [u8; 3]| b > 180 && r < 90 && g < 90;
+
+        assert!(painted(center(&mut capturer)), "the capturer paints while no window shows the drawings");
+        assert_eq!(link.picture(), (320, 180));
+        link.show(true);
+        let captured = center(&mut capturer);
+        assert!(captured.iter().all(|c| c.abs_diff(40) <= 20), "drawn twice: {captured:?}");
+        let closing = center(&mut capturer);
+        assert!(closing.iter().all(|c| c.abs_diff(40) <= 20), "drawn over a frame the window was in: {closing:?}");
+        assert!(painted(center(&mut capturer)), "the capturer paints again once the window closes");
+        link.closed(Instant::now());
+        let retained = center(&mut capturer);
+        assert!(
+            retained.iter().all(|c| c.abs_diff(40) <= 20),
+            "drawn over a frame delivered while the window showed the drawings: {retained:?}"
+        );
+        center(&mut capturer);
+        assert!(capturer.desktop_showed, "drew over a frame that still shows the closed window");
+        assert!(painted(center(&mut capturer)), "the capturer paints a frame taken after the window went");
+        assert!(!capturer.desktop_showed);
+        center(&mut capturer);
+        assert!(!capturer.desktop_showed, "frames stopped showing the window, so the capturer paints them all");
     }
 
     fn assert_independent_idr_and_cadence(capturer: &mut H264ScreenCapturer) {

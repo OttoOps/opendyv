@@ -41,7 +41,7 @@ pub use linux_probe::{
     LinuxSessionProbe, LinuxUinputProbe, LinuxX11Probe, LinuxYdotoolProbe, PlatformReadiness, PortalRemoteDesktopProbe,
     PortalScreenCastProbe, ReadinessCheck, ReadinessStatus, evaluate_platform_readiness, probe_ghost_readiness,
 };
-pub use overlay::{OverlayDrawable, OverlayError, OverlayOutcome, OverlayState};
+pub use overlay::{DesktopOverlay, OverlayDrawable, OverlayError, OverlayLink, OverlayOutcome, OverlayState};
 pub use privacy::{
     AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, DesktopRect, ExclusionRect, Hotkey,
     InputGate, InputGateConfig, MaskGeometry, MaskPlan, MaskStyle, Masker, NormalizedRect, PixelRect, PolicyEdit,
