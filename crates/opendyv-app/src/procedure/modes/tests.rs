@@ -49,7 +49,16 @@ fn session(mode: Mode) -> (tempfile::TempDir, watch::Sender<bool>, Session) {
 }
 
 fn control(role: &str, name: &str) -> Control {
-    Control { role: role.into(), name: name.into(), x: 530, y: 345, width: 100, height: 20, focused: role == "textbox" }
+    Control {
+        role: role.into(),
+        name: name.into(),
+        x: 530,
+        y: 345,
+        width: 100,
+        height: 20,
+        focused: role == "textbox",
+        owns_center: true,
+    }
 }
 
 fn export() -> Control {
@@ -109,7 +118,7 @@ impl Input for &Driver {
     }
 }
 
-fn forbidden(_: Arc<OverlayState>) -> Result<&'static Driver> {
+fn forbidden(_: Arc<OverlayState>, _: bool) -> Result<&'static Driver> {
     panic!("unexpected input backend initialization")
 }
 
@@ -234,7 +243,17 @@ async fn live_run_resolves_moved_target_checks_focus_and_verifies_afterwards() {
         let mut screen = Screen([vec![export()], vec![dialog()], vec![field]].into());
         fs::remove_file(&session.values["output"]).unwrap();
         let driver = Driver { export: Some(GOOD), ..Default::default() };
-        let result = session.execute(&mut screen, |_| {}, async { true }, |_| Ok(&driver)).await;
+        let result = session
+            .execute(
+                &mut screen,
+                |_| {},
+                async { true },
+                |_, private_text| {
+                    assert!(private_text);
+                    Ok(&driver)
+                },
+            )
+            .await;
         assert_eq!(result.is_ok(), focused);
         let sent = driver.sent.borrow();
         assert_eq!(sent[0].kind, CommandKind::Click);
@@ -259,7 +278,7 @@ async fn run_stops_on_missing_or_ambiguous_target_post_state_drift_or_cancellati
         let (_dir, stop, mut session) = session(Mode::Run);
         let driver = Driver { stop: cancel.then(|| stop.clone()), ..Default::default() };
         let mut screen = Screen([controls].into());
-        let error = session.execute(&mut screen, |_| {}, async { true }, |_| Ok(&driver)).await.unwrap_err();
+        let error = session.execute(&mut screen, |_| {}, async { true }, |_, _| Ok(&driver)).await.unwrap_err();
         assert!(error.to_string().contains(if cancel { "cancelled" } else { "paused" }));
         assert_eq!(driver.sent.borrow().len(), count);
         assert!(!driver.held.get() && driver.shutdown.get());
@@ -301,7 +320,7 @@ async fn run_rejects_an_aliased_output_and_fails_incorrect_final_assertions() {
     let mut screen = Screen([vec![export()], vec![dialog()], vec![control("textbox", "Filename")]].into());
     let driver = Driver { export: Some("order_id,quantity\nmissing,1"), ..Default::default() };
     let mut lines = Vec::new();
-    let result = session.execute(&mut screen, |s| lines.push(s), async { true }, |_| Ok(&driver)).await;
+    let result = session.execute(&mut screen, |s| lines.push(s), async { true }, |_, _| Ok(&driver)).await;
     assert!(result.is_err() && driver.shutdown.get());
     assert!(lines.last().unwrap().contains("Check 1 failed"));
 }
@@ -311,7 +330,7 @@ async fn stale_files_do_not_prove_a_live_or_validation_step_or_final_result() {
     let (_dir, _stop, mut session) = session(Mode::Run);
     let driver = Driver::default();
     let mut screen = Screen([vec![export()], vec![dialog()], vec![control("textbox", "Filename")]].into());
-    let err = session.execute(&mut screen, |_| {}, async { true }, |_| Ok(&driver)).await.unwrap_err();
+    let err = session.execute(&mut screen, |_| {}, async { true }, |_, _| Ok(&driver)).await.unwrap_err();
     assert!(err.to_string().contains("no fresh output"));
     session.procedure.remove_step(1).unwrap();
     session.mode = Mode::Validate { example: bindings("old"), example_session: None };
@@ -359,8 +378,61 @@ async fn same_named_focused_field_in_another_scope_or_display_cannot_receive_tex
         }
         let driver = Driver::default();
         let err =
-            session.execute(&mut Once(Some(snapshot)), |_| {}, async { true }, |_| Ok(&driver)).await.unwrap_err();
+            session.execute(&mut Once(Some(snapshot)), |_| {}, async { true }, |_, _| Ok(&driver)).await.unwrap_err();
         assert!(err.to_string().contains("paused"));
         assert!(driver.sent.borrow().is_empty() && driver.shutdown.get());
+    }
+}
+
+#[tokio::test]
+async fn clicks_require_a_positive_cross_window_hit_test_at_the_center() {
+    let (_dir, _stop, mut session) = session(Mode::Run);
+    let mut covered = export();
+    covered.owns_center = false;
+    let unknown =
+        serde_json::from_str(r#"{"role":"button","name":"Export","x":20,"y":50,"width":120,"height":40}"#).unwrap();
+    for button in [covered, unknown] {
+        let driver = Driver::default();
+        let mut screen = Screen([vec![button]].into());
+        let err = session.execute(&mut screen, |_| {}, async { true }, |_, _| Ok(&driver)).await.unwrap_err();
+        assert!(err.to_string().contains("click point"));
+        assert!(driver.sent.borrow().is_empty() && driver.shutdown.get());
+    }
+}
+
+#[tokio::test]
+async fn text_controls_are_rejected_before_consent_or_an_earlier_click() {
+    let (_dir, _stop, mut session) = session(Mode::Run);
+    for key in ['\t', '\n', '\r', '\0', '\u{1b}'] {
+        session.values.insert("output".into(), format!("start{key}private-value"));
+        let err = session.execute(&mut None, |_| panic!(), no_consent(), forbidden).await.unwrap_err();
+        assert_eq!(err.to_string(), "text input contains a control character");
+    }
+}
+
+#[tokio::test]
+async fn existing_ui_postcondition_cannot_certify_a_step_or_trigger_another_click() {
+    for mode in [Mode::Teach, Mode::Validate { example: bindings("old"), example_session: None }, Mode::Run] {
+        let (_dir, _stop, mut session) = session(mode);
+        session.procedure.remove_step(1).unwrap();
+        let mut screen = Screen([vec![export(), dialog()], vec![export(), dialog()]].into());
+        let driver = Driver::default();
+        let err = session.execute(&mut screen, |_| {}, async { true }, |_, _| Ok(&driver)).await.unwrap_err();
+        assert!(err.to_string().contains("already visible"));
+        assert!(driver.sent.borrow().is_empty());
+        assert_eq!(session.procedure.status(), Status::Draft);
+    }
+}
+
+#[tokio::test]
+async fn teaching_and_validation_reject_aliases_before_instructing_the_user() {
+    for mode in [Mode::Teach, Mode::Validate { example: bindings("old"), example_session: None }] {
+        let (_dir, _stop, mut session) = session(mode);
+        let output = &session.values["output"];
+        fs::remove_file(output).unwrap();
+        fs::hard_link(&session.values["orders"], output).unwrap();
+        let err = session.execute(&mut None, |_| panic!(), no_consent(), forbidden).await.unwrap_err();
+        assert!(err.to_string().contains("independent files"));
+        assert!(session.overlay.snapshot().is_empty());
     }
 }

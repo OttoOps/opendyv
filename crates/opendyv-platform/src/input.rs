@@ -945,6 +945,14 @@ pub struct DesktopCommandExecutor {
 
 impl DesktopCommandExecutor {
     pub fn new(config: ExecutorConfig, overlay: Arc<OverlayState>) -> Result<Self, PlatformError> {
+        Self::new_with_text_privacy(config, overlay, false)
+    }
+
+    pub fn new_with_text_privacy(
+        config: ExecutorConfig,
+        overlay: Arc<OverlayState>,
+        private_text: bool,
+    ) -> Result<Self, PlatformError> {
         if let Some(ghost) = config.ghost.clone() {
             #[cfg(not(target_os = "linux"))]
             {
@@ -981,7 +989,7 @@ impl DesktopCommandExecutor {
             config.force_backend.unwrap_or_else(|| detect_input_backend(server))
         };
 
-        let (factory, coord_mode) = build_backend_factory(backend, config.display.clone())?;
+        let (factory, coord_mode) = build_backend_factory(backend, config.display.clone(), private_text)?;
         #[cfg(target_os = "linux")]
         let discover = linux_input_discovery(DisplayWarnings::discover);
         #[cfg(not(target_os = "linux"))]
@@ -1329,6 +1337,7 @@ fn ydotool_fallback_safe(display: &DisplayInfo, live: &crate::DisplayDiscovery) 
 fn build_backend_factory(
     backend: InputBackendKind,
     display: DisplayInfo,
+    private_text: bool,
 ) -> Result<(DriverFactory, CoordMode), PlatformError> {
     match backend {
         InputBackendKind::LinuxGhost => {
@@ -1360,7 +1369,8 @@ fn build_backend_factory(
                             // Only fall back to ydotool when the portal backend definitively lacks
                             // EIS support (e.g. UnknownMethod/RequiresVersion) and a reachable
                             // ydotoold daemon exists; never bypass explicit user consent denial.
-                            if err.unsupported_eis
+                            if !private_text
+                                && err.unsupported_eis
                                 && crate::list_displays_detailed()
                                     .is_ok_and(|live| ydotool_fallback_safe(&display, &live))
                                 && let Ok(ydotool) = crate::ydotool::YdotoolDriver::connect()
@@ -1385,6 +1395,9 @@ fn build_backend_factory(
                 let _ = display;
                 Err(PlatformError::Input("LinuxWaylandPortal requires Linux".into()))
             }
+        }
+        InputBackendKind::LinuxYdotool if private_text => {
+            Err(PlatformError::Input("ydotool cannot enter private text without exposing process arguments".into()))
         }
         InputBackendKind::LinuxYdotool => {
             #[cfg(target_os = "linux")]
@@ -3289,6 +3302,18 @@ mod tests {
         let clear_ok = exec.execute_cancellable("clear-ok", &clear_cmd, Some(&active)).await;
         assert!(clear_ok.ok);
         assert!(overlay.snapshot().is_empty());
+    }
+
+    #[test]
+    fn private_text_refuses_ydotool_before_worker_creation() {
+        let config = ExecutorConfig {
+            dry_run: false,
+            ghost: None,
+            display: test_display(),
+            force_backend: Some(InputBackendKind::LinuxYdotool),
+        };
+        let result = DesktopCommandExecutor::new_with_text_privacy(config, Arc::default(), true);
+        assert!(matches!(result, Err(PlatformError::Input(message)) if message.contains("private text")));
     }
 
     #[cfg(target_os = "linux")]

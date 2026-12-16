@@ -571,6 +571,11 @@ async fn cli_procedure_record_review_validate_and_use_one_file_offline() {
     let (result, _) = tokio::time::timeout(WAIT, async { tokio::join!(validate, observe) }).await.unwrap();
     let result = result.unwrap();
     assert!(result.status.success(), "{result:?}");
+    let guidance = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        guidance.contains("Target (#) on primary display") && guidance.contains("|      ############"),
+        "{guidance}"
+    );
     let saved = fs::read_to_string(path.join("verified.json")).unwrap();
     assert!(saved.contains("\"verified\"") && !saved.contains("private-"));
     for (mode, flag, success) in

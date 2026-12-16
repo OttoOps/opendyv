@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand};
+use opendyv_platform::{OverlayDrawable, OverlayState};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -15,7 +16,10 @@ pub(crate) struct Use {
     file: PathBuf,
     #[arg(long, value_name = "FILE", help = "Local JSON object of input names to strings (never saved)")]
     bindings: Option<PathBuf>,
-    #[arg(long, help = "Trusted local UI observer on 127.0.0.1 (one fresh JSON snapshot per connection)")]
+    #[arg(
+        long,
+        help = "Trusted UI observer on 127.0.0.1. Each snapshot must confirm owns_center for clicks by hit-testing across windows"
+    )]
     ui_port: Option<u16>,
     #[arg(long, default_value = "", help = "Exact trusted observer subtree (application/window/ancestor)")]
     ui_scope: String,
@@ -65,6 +69,30 @@ fn bindings(path: Option<&Path>) -> Result<Bindings> {
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid bindings JSON"))
 }
 
+fn target_map(items: &[OverlayDrawable], (width, height): (u32, u32)) -> Option<String> {
+    let [OverlayDrawable::Rect { origin, normalized_origin: true, width: w, height: h, .. }] = items else {
+        return None;
+    };
+    let cols = 48;
+    let rows = (cols * u64::from(height) / (2 * u64::from(width.max(1)))).clamp(4, 24);
+    let span = |start: f64, length: f64, cells: u64| {
+        (start * cells as f64).floor() as u64..((start + length) * cells as f64).ceil() as u64
+    };
+    let x = span(origin.x, *w, cols);
+    let y = span(origin.y, *h, rows);
+    let edge = format!("+{}+", "-".repeat(cols as usize));
+    let mut map = format!("Target (#) on primary display\n{edge}\n");
+    for row in 0..rows {
+        map.push('|');
+        for col in 0..cols {
+            map.push(if x.contains(&col) && y.contains(&row) { '#' } else { ' ' });
+        }
+        map.push_str("|\n");
+    }
+    map.push_str(&edge);
+    Some(map)
+}
+
 pub(crate) async fn run(command: Command) -> Result<()> {
     let mut destination = None;
     let (args, mode) = match command {
@@ -84,18 +112,31 @@ pub(crate) async fn run(command: Command) -> Result<()> {
         }
     };
     let (stop, cancel) = watch::channel(false);
+    let overlay = Arc::<OverlayState>::default();
+    let (canvas, size) = watch::channel((0, 0));
     let mut session = Session {
         mode,
         procedure: Procedure::open(&args.file)?,
         values: bindings(args.bindings.as_deref())?,
         ui_port: args.ui_port,
         scope: args.ui_scope,
-        overlay: Arc::default(),
-        canvas: watch::channel((0, 0)).0,
+        overlay: overlay.clone(),
+        canvas,
         cancel,
     };
     {
-        let task = session.start(|line| println!("{line}"), crate::runner::confirm_procedure());
+        let mut previous = None;
+        let report = |line| {
+            println!("{line}");
+            let map = target_map(&overlay.snapshot(), *size.borrow());
+            if map != previous {
+                if let Some(target) = &map {
+                    println!("{target}");
+                }
+                previous = map;
+            }
+        };
+        let task = session.start(report, crate::runner::confirm_procedure());
         tokio::pin!(task);
         tokio::select! {
             biased;

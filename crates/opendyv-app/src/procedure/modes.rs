@@ -29,6 +29,8 @@ struct Control {
     height: u32,
     #[serde(default)]
     focused: bool,
+    #[serde(default)]
+    owns_center: bool,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +75,7 @@ impl Snapshot {
         let c = self.unique(step.target.as_ref().unwrap())?;
         match &step.action {
             Action::Click {} => {
+                ensure!(c.owns_center, "paused - observer could not confirm the control owns the click point");
                 let mut click = CommandBody::empty(CommandKind::Click);
                 let x = c.x + c.width / 2;
                 let y = c.y + c.height / 2;
@@ -143,14 +146,18 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn open(overlay: Arc<OverlayState>) -> Result<Self> {
+    fn open(overlay: Arc<OverlayState>, private_text: bool) -> Result<Self> {
         let backend = detect_input_backend(detect_display_server());
         let discovery = list_displays_detailed()?;
         let display = discovery.primary_for_input_backend(backend)?;
         let space = discovery.coordinate_space;
         let config =
             ExecutorConfig { display: display.clone(), dry_run: false, force_backend: Some(backend), ghost: None };
-        Ok(Self { display, space, executor: DesktopCommandExecutor::new(config, overlay)? })
+        Ok(Self {
+            display,
+            space,
+            executor: DesktopCommandExecutor::new_with_text_privacy(config, overlay, private_text)?,
+        })
     }
 }
 
@@ -251,7 +258,7 @@ impl Session {
         observer: &mut impl Observer,
         mut report: impl FnMut(String),
         consent: impl Future<Output = bool>,
-        open: impl FnOnce(Arc<OverlayState>) -> Result<I>,
+        open: impl FnOnce(Arc<OverlayState>, bool) -> Result<I>,
     ) -> Result<()> {
         self.procedure.review()?;
         if self.ui_port.is_some() && !matches!(self.mode, Mode::DryRun) {
@@ -268,7 +275,17 @@ impl Session {
         } else {
             self.procedure.validate_bindings(&self.values)?;
         }
-        if matches!(self.mode, Mode::Run) {
+        let mut private_text = false;
+        if !matches!(self.mode, Mode::Verify) {
+            for step in self.procedure.steps() {
+                if let Action::Type { input } = &step.action {
+                    ensure!(
+                        !self.values[input].chars().any(char::is_control),
+                        "text input contains a control character"
+                    );
+                    private_text |= self.procedure.inputs().iter().any(|i| i.name == *input && i.private);
+                }
+            }
             let checks =
                 self.procedure.checks().iter().chain(self.procedure.steps().iter().filter_map(|s| s.expected.as_ref()));
             for check in checks {
@@ -314,7 +331,7 @@ impl Session {
                     ensure!(self.ui_port.is_some(), "live control requires a trusted UI observer");
                     report(format!("Live control scope {:?}", self.scope));
                     ensure!(consent.await && !*self.cancel.borrow(), "live control denied");
-                    let input = desktop.insert(open(self.overlay.clone())?);
+                    let input = desktop.insert(open(self.overlay.clone(), private_text)?);
                     // Wait for backend setup (including portal consent) before sampling the first target.
                     input.send(CommandBody::empty(CommandKind::Release), &self.cancel).await?;
                 }
@@ -351,6 +368,14 @@ impl Session {
                 let Some(initial) = self.observe(observer).await else {
                     bail!("paused - UI unavailable or scope changed")
                 };
+                if let Check::UiVisible { target: post } = expected {
+                    initial.unique(target)?;
+                    ensure!(
+                        initial.matches(post).next().is_none(),
+                        "paused - step {} expected state is already visible, restore the initial state",
+                        index + 1
+                    );
+                }
                 let mut highlight = None;
                 if let Some(input) = input {
                     ensure!(
@@ -362,6 +387,7 @@ impl Session {
                     input.send(command, &self.cancel).await?;
                 } else {
                     let label = describe(step, index);
+                    self.overlay.clear();
                     self.canvas.send_replace((initial.display.width, initial.display.height));
                     self.overlay.set_status_label(Some(label.clone()));
                     report(label);
