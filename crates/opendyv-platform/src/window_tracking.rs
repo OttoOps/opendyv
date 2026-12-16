@@ -1,4 +1,34 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
 use serde::Serialize;
+
+use crate::display::DisplayInfo;
+use crate::privacy::{AppDecision, AppPolicyMode, PrivacyPolicy, RuleMode, SensitiveAppPreset, WindowIdentity};
+
+const HIDDEN_WINDOW_LABEL: &str = "Hidden window";
+const NEW_WINDOW_LABEL: &str = "New window";
+const NOTIFICATION_LABEL: &str = "Notification";
+const SELF_LABEL: &str = "opendyv";
+const HIDDEN_WORKSPACE_LABEL: &str = "Hidden workspace";
+const HIDDEN_DISPLAY_LABEL: &str = "Hidden display";
+const MAX_VISIBLE_PIECES: usize = 256;
+
+const NOTIFICATION_DAEMONS: &[&str] = &[
+    "dunst",
+    "mako",
+    "fnott",
+    "swaync",
+    "xfce4-notifyd",
+    "notify-osd",
+    "notification-daemon",
+    "mate-notification-daemon",
+    "lxqt-notificationd",
+    "deadd-notification-center",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "capability", rename_all = "snake_case")]
@@ -12,9 +42,992 @@ pub fn probe_window_tracking() -> WindowTrackingCapability {
     WindowTrackingCapability::Unavailable { reason: "window tracking is not implemented in this build".into() }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
+pub struct WindowId(pub u64);
+
+impl fmt::Display for WindowId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#x}", self.0)
+    }
+}
+
+/// A rectangle in desktop coordinates: the bound display's `DisplayCoordinateSpace`, with the
+/// global origin `DisplayInfo` uses. The right and bottom edges are exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl WindowRect {
+    pub fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
+        Self { x, y, width, height }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        let (x, y) = (i64::from(x), i64::from(y));
+        x >= self.left() && x < self.right() && y >= self.top() && y < self.bottom()
+    }
+
+    pub fn intersection_area(&self, other: &WindowRect) -> u64 {
+        let width = (self.right().min(other.right()) - self.left().max(other.left())).max(0);
+        let height = (self.bottom().min(other.bottom()) - self.top().max(other.top())).max(0);
+        width.unsigned_abs().saturating_mul(height.unsigned_abs())
+    }
+
+    /// Grows a client rectangle by the decorations around it, such as `_NET_FRAME_EXTENTS`, so the
+    /// bounds cover the whole window the user sees.
+    pub fn with_frame_extents(&self, extents: FrameExtents) -> WindowRect {
+        Self::from_edges(
+            self.left() - i64::from(extents.left),
+            self.top() - i64::from(extents.top),
+            self.right() + i64::from(extents.right),
+            self.bottom() + i64::from(extents.bottom),
+        )
+    }
+
+    pub fn best_display(&self, displays: &[DisplayInfo]) -> Option<u32> {
+        displays
+            .iter()
+            .map(|display| (display.id, self.intersection_area(&WindowRect::from(display))))
+            .filter(|&(_, overlap)| overlap > 0)
+            .fold(None, |best: Option<(u32, u64)>, candidate| match best {
+                Some((_, overlap)) if overlap >= candidate.1 => best,
+                _ => Some(candidate),
+            })
+            .map(|(id, _)| id)
+    }
+
+    fn left(&self) -> i64 {
+        i64::from(self.x)
+    }
+
+    fn top(&self) -> i64 {
+        i64::from(self.y)
+    }
+
+    fn right(&self) -> i64 {
+        i64::from(self.x) + i64::from(self.width)
+    }
+
+    fn bottom(&self) -> i64 {
+        i64::from(self.y) + i64::from(self.height)
+    }
+
+    fn from_edges(left: i64, top: i64, right: i64, bottom: i64) -> Self {
+        let origin = |edge: i64| edge.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let length = |start: i32, end: i64| (end - i64::from(start)).clamp(0, i64::from(u32::MAX)) as u32;
+        let (x, y) = (origin(left), origin(top));
+        Self { x, y, width: length(x, right), height: length(y, bottom) }
+    }
+
+    fn subtract(&self, cut: &WindowRect) -> Vec<WindowRect> {
+        if self.intersection_area(cut) == 0 {
+            return vec![*self];
+        }
+        let band_top = self.top().max(cut.top());
+        let band_bottom = self.bottom().min(cut.bottom());
+        [
+            (self.left(), self.top(), self.right(), band_top),
+            (self.left(), band_bottom, self.right(), self.bottom()),
+            (self.left(), band_top, cut.left(), band_bottom),
+            (cut.right(), band_top, self.right(), band_bottom),
+        ]
+        .into_iter()
+        .filter(|&(left, top, right, bottom)| left < right && top < bottom)
+        .map(|(left, top, right, bottom)| Self::from_edges(left, top, right, bottom))
+        .collect()
+    }
+}
+
+impl From<&DisplayInfo> for WindowRect {
+    fn from(display: &DisplayInfo) -> Self {
+        WindowRect::new(display.x, display.y, display.width, display.height)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FrameExtents {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowType {
+    #[default]
+    Normal,
+    Dialog,
+    Utility,
+    Toolbar,
+    Splash,
+    Dock,
+    Desktop,
+    Menu,
+    PopupMenu,
+    DropdownMenu,
+    Combo,
+    Tooltip,
+    Dnd,
+    Notification,
+}
+
+impl WindowType {
+    pub fn from_ewmh(atom_name: &str) -> Option<Self> {
+        let kind = match atom_name.strip_prefix("_NET_WM_WINDOW_TYPE_")? {
+            "NORMAL" => Self::Normal,
+            "DIALOG" => Self::Dialog,
+            "UTILITY" => Self::Utility,
+            "TOOLBAR" => Self::Toolbar,
+            "SPLASH" => Self::Splash,
+            "DOCK" => Self::Dock,
+            "DESKTOP" => Self::Desktop,
+            "MENU" => Self::Menu,
+            "POPUP_MENU" => Self::PopupMenu,
+            "DROPDOWN_MENU" => Self::DropdownMenu,
+            "COMBO" => Self::Combo,
+            "TOOLTIP" => Self::Tooltip,
+            "DND" => Self::Dnd,
+            "NOTIFICATION" => Self::Notification,
+            _ => return None,
+        };
+        Some(kind)
+    }
+
+    /// `_NET_WM_WINDOW_TYPE` lists types in order of preference, so the first one this build
+    /// knows wins.
+    pub fn from_ewmh_list<'a>(atom_names: impl IntoIterator<Item = &'a str>) -> Self {
+        atom_names.into_iter().find_map(Self::from_ewmh).unwrap_or_default()
+    }
+
+    pub fn is_popup(self) -> bool {
+        matches!(self, Self::Menu | Self::PopupMenu | Self::DropdownMenu | Self::Combo | Self::Tooltip | Self::Dnd)
+    }
+}
+
+pub fn is_auth_prompt_window(identity: &WindowIdentity<'_>) -> bool {
+    SensitiveAppPreset::AuthPrompts.matches(identity)
+}
+
+pub fn is_notification_window(window_type: WindowType, identity: &WindowIdentity<'_>) -> bool {
+    if window_type == WindowType::Notification {
+        return true;
+    }
+    let executable = identity.executable.map(|path| path.rsplit(['/', '\\']).next().unwrap_or(path));
+    [identity.app_id, identity.wm_class, identity.wm_instance, executable]
+        .into_iter()
+        .flatten()
+        .any(|name| NOTIFICATION_DAEMONS.iter().any(|daemon| daemon.eq_ignore_ascii_case(name)))
+}
+
+pub fn is_own_process(pid: Option<u32>) -> bool {
+    pid == Some(std::process::id())
+}
+
+/// One window as a tracker saw it. `bounds` include frame extents, and `z_index` 0 is the top of
+/// the stack.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub id: WindowId,
+    pub app_id: Option<String>,
+    pub wm_class: Option<String>,
+    pub wm_instance: Option<String>,
+    pub executable: Option<String>,
+    pub bundle_id: Option<String>,
+    pub title: Option<String>,
+    pub pid: Option<u32>,
+    pub bounds: WindowRect,
+    pub display: Option<u32>,
+    pub z_index: u32,
+    pub workspace: Option<String>,
+    pub window_type: WindowType,
+    pub transient_for: Option<WindowId>,
+    pub is_focused: bool,
+    pub is_visible: bool,
+    pub is_minimized: bool,
+    /// The tracker can vouch that nothing beneath this window shows through it, so it hides the
+    /// windows below it.
+    pub is_opaque: bool,
+    pub is_override_redirect: bool,
+    pub is_notification: bool,
+    pub is_auth_prompt: bool,
+    pub is_self: bool,
+}
+
+impl WindowInfo {
+    pub fn identity(&self) -> WindowIdentity<'_> {
+        WindowIdentity {
+            app_id: self.app_id.as_deref(),
+            wm_class: self.wm_class.as_deref(),
+            wm_instance: self.wm_instance.as_deref(),
+            executable: self.executable.as_deref(),
+            bundle_id: self.bundle_id.as_deref(),
+            title: self.title.as_deref(),
+        }
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.is_visible && !self.is_minimized
+    }
+
+    pub fn is_popup(&self) -> bool {
+        self.is_override_redirect || self.window_type.is_popup()
+    }
+}
+
+impl fmt::Debug for WindowInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowInfo")
+            .field("id", &self.id)
+            .field("app_id", &self.app_id)
+            .field("wm_class", &self.wm_class)
+            .field("wm_instance", &self.wm_instance)
+            .field("executable", &self.executable)
+            .field("bundle_id", &self.bundle_id)
+            .field("title", &self.title.as_ref().map(|_| "<redacted>"))
+            .field("pid", &self.pid)
+            .field("bounds", &self.bounds)
+            .field("display", &self.display)
+            .field("z_index", &self.z_index)
+            .field("workspace", &self.workspace)
+            .field("window_type", &self.window_type)
+            .field("transient_for", &self.transient_for)
+            .field("is_focused", &self.is_focused)
+            .field("is_visible", &self.is_visible)
+            .field("is_minimized", &self.is_minimized)
+            .field("is_opaque", &self.is_opaque)
+            .field("is_override_redirect", &self.is_override_redirect)
+            .field("is_notification", &self.is_notification)
+            .field("is_auth_prompt", &self.is_auth_prompt)
+            .field("is_self", &self.is_self)
+            .finish()
+    }
+}
+
+/// A workspace on screen and the desktop area it fills.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownWorkspace {
+    pub name: String,
+    pub bounds: WindowRect,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowQuery {
+    pub taken_at: Instant,
+    pub capability: WindowTrackingCapability,
+    pub windows: Vec<WindowInfo>,
+    pub shown_workspaces: Vec<ShownWorkspace>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SnapshotError {
+    #[error("a window snapshot needs a tracker that reports windows")]
+    Unavailable,
+    #[error("window {0} appears twice in one snapshot")]
+    DuplicateWindow(WindowId),
+    #[error("two windows share stacking position {0}")]
+    DuplicateStacking(u32),
+    #[error("more than one window has keyboard focus")]
+    MultipleFocused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WindowSourceUnavailable {
+    #[error("no window snapshot is available")]
+    Missing,
+    #[error("window tracking is unavailable: {0}")]
+    Failed(String),
+    #[error("window tracking reports app identity only, without window positions")]
+    IdentityOnly,
+    #[error("the window snapshot is {age:?} old, past the {limit:?} limit")]
+    Stale { age: Duration, limit: Duration },
+}
+
+/// One published tracker reading. A failed query is a snapshot whose capability is
+/// `Unavailable`, and it never lists windows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowSnapshot {
+    serial: u64,
+    taken_at: Instant,
+    capability: WindowTrackingCapability,
+    windows: Vec<WindowInfo>,
+    focused: Option<WindowId>,
+    shown_workspaces: Vec<ShownWorkspace>,
+}
+
+impl WindowSnapshot {
+    pub fn new(serial: u64, query: WindowQuery) -> Result<Self, SnapshotError> {
+        if matches!(query.capability, WindowTrackingCapability::Unavailable { .. }) {
+            return Err(SnapshotError::Unavailable);
+        }
+        let mut windows = query.windows;
+        windows.sort_by_key(|window| window.z_index);
+        let stacked = query.capability == WindowTrackingCapability::Full;
+        if let Some(pair) = windows.windows(2).find(|pair| stacked && pair[0].z_index == pair[1].z_index) {
+            return Err(SnapshotError::DuplicateStacking(pair[0].z_index));
+        }
+        let mut ids = BTreeSet::new();
+        if let Some(window) = windows.iter().find(|window| !ids.insert(window.id)) {
+            return Err(SnapshotError::DuplicateWindow(window.id));
+        }
+        let mut focused = windows.iter().filter(|window| window.is_focused).map(|window| window.id);
+        let focus = focused.next();
+        if focused.next().is_some() {
+            return Err(SnapshotError::MultipleFocused);
+        }
+        Ok(Self {
+            serial,
+            taken_at: query.taken_at,
+            capability: query.capability,
+            windows,
+            focused: focus,
+            shown_workspaces: query.shown_workspaces,
+        })
+    }
+
+    pub fn failed(serial: u64, taken_at: Instant, reason: impl Into<String>) -> Self {
+        Self {
+            serial,
+            taken_at,
+            capability: WindowTrackingCapability::Unavailable { reason: reason.into() },
+            windows: Vec::new(),
+            focused: None,
+            shown_workspaces: Vec::new(),
+        }
+    }
+
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    pub fn taken_at(&self) -> Instant {
+        self.taken_at
+    }
+
+    pub fn capability(&self) -> &WindowTrackingCapability {
+        &self.capability
+    }
+
+    pub fn is_failed(&self) -> bool {
+        matches!(self.capability, WindowTrackingCapability::Unavailable { .. })
+    }
+
+    /// Windows from the top of the stack to the bottom.
+    pub fn windows(&self) -> &[WindowInfo] {
+        &self.windows
+    }
+
+    pub fn shown_workspaces(&self) -> &[ShownWorkspace] {
+        &self.shown_workspaces
+    }
+
+    pub fn window(&self, id: WindowId) -> Option<&WindowInfo> {
+        self.windows.iter().find(|window| window.id == id)
+    }
+
+    pub fn focused(&self) -> Option<&WindowInfo> {
+        self.focused.and_then(|id| self.window(id))
+    }
+
+    /// The topmost shown window containing the point, or `Ok(None)` over the bare desktop. A
+    /// snapshot without window positions cannot answer.
+    pub fn window_at(&self, x: i32, y: i32) -> Result<Option<&WindowInfo>, WindowSourceUnavailable> {
+        self.geometry()?;
+        Ok(self.windows.iter().find(|window| window.is_shown() && window.bounds.contains(x, y)))
+    }
+
+    pub fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.taken_at)
+    }
+
+    pub fn check_fresh(&self, now: Instant, limit: Duration) -> Result<(), WindowSourceUnavailable> {
+        self.geometry()?;
+        let age = self.age(now);
+        if age > limit { Err(WindowSourceUnavailable::Stale { age, limit }) } else { Ok(()) }
+    }
+
+    fn geometry(&self) -> Result<(), WindowSourceUnavailable> {
+        match &self.capability {
+            WindowTrackingCapability::Full => Ok(()),
+            WindowTrackingCapability::IdentityOnly => Err(WindowSourceUnavailable::IdentityOnly),
+            WindowTrackingCapability::Unavailable { reason } => Err(WindowSourceUnavailable::Failed(reason.clone())),
+        }
+    }
+}
+
+/// A platform window source. A backend reads the windows; `WindowSnapshotPublisher` numbers and
+/// publishes each reading.
+pub trait WindowTracker: Send + Sync {
+    fn capability(&self) -> WindowTrackingCapability;
+    fn query(&self) -> Result<WindowQuery, String>;
+}
+
+/// Holds the latest `Arc<WindowSnapshot>`. Readers clone the `Arc` and take no lock; every
+/// publish gets the next serial, and a failed or invalid reading publishes a failed snapshot.
+#[derive(Clone)]
+pub struct WindowSnapshotPublisher {
+    inner: Arc<PublisherInner>,
+}
+
+struct PublisherInner {
+    current: ArcSwap<WindowSnapshot>,
+    serial: Mutex<u64>,
+}
+
+impl WindowSnapshotPublisher {
+    pub fn new() -> Self {
+        let first = WindowSnapshot::failed(0, Instant::now(), "no window snapshot has been taken yet");
+        Self { inner: Arc::new(PublisherInner { current: ArcSwap::from_pointee(first), serial: Mutex::new(0) }) }
+    }
+
+    pub fn load(&self) -> Arc<WindowSnapshot> {
+        self.inner.current.load_full()
+    }
+
+    pub fn publish_query(&self, query: WindowQuery) -> Arc<WindowSnapshot> {
+        let taken_at = query.taken_at;
+        self.publish_with(|serial| {
+            WindowSnapshot::new(serial, query)
+                .unwrap_or_else(|error| WindowSnapshot::failed(serial, taken_at, error.to_string()))
+        })
+    }
+
+    pub fn publish_failure(&self, taken_at: Instant, reason: impl Into<String>) -> Arc<WindowSnapshot> {
+        let reason = reason.into();
+        self.publish_with(|serial| WindowSnapshot::failed(serial, taken_at, reason))
+    }
+
+    pub fn refresh(&self, tracker: &dyn WindowTracker) -> Arc<WindowSnapshot> {
+        let started = Instant::now();
+        match tracker.query() {
+            Ok(query) => self.publish_query(query),
+            Err(reason) => self.publish_failure(started, reason),
+        }
+    }
+
+    fn publish_with(&self, build: impl FnOnce(u64) -> WindowSnapshot) -> Arc<WindowSnapshot> {
+        let mut serial = self.inner.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        *serial += 1;
+        let snapshot = Arc::new(build(*serial));
+        self.inner.current.store(Arc::clone(&snapshot));
+        snapshot
+    }
+}
+
+impl Default for WindowSnapshotPublisher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for WindowSnapshotPublisher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowSnapshotPublisher").field("serial", &self.load().serial).finish()
+    }
+}
+
+/// The windows the user has seen and accepted, for the unknown-window shield. A window counts as
+/// known only while its id, process and class still match, so a recycled id is new again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnownWindows {
+    windows: BTreeMap<WindowId, KnownWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KnownWindow {
+    pid: Option<u32>,
+    app_id: Option<String>,
+    wm_class: Option<String>,
+    wm_instance: Option<String>,
+}
+
+impl KnownWindow {
+    fn of(window: &WindowInfo) -> Self {
+        Self {
+            pid: window.pid,
+            app_id: window.app_id.clone(),
+            wm_class: window.wm_class.clone(),
+            wm_instance: window.wm_instance.clone(),
+        }
+    }
+
+    fn matches(&self, window: &WindowInfo) -> bool {
+        self.pid == window.pid
+            && self.app_id == window.app_id
+            && self.wm_class == window.wm_class
+            && self.wm_instance == window.wm_instance
+    }
+}
+
+impl KnownWindows {
+    pub fn seeded_from(snapshot: &WindowSnapshot) -> Self {
+        let mut known = Self::default();
+        for window in snapshot.windows() {
+            known.acknowledge(window);
+        }
+        known
+    }
+
+    pub fn acknowledge(&mut self, window: &WindowInfo) {
+        self.windows.insert(window.id, KnownWindow::of(window));
+    }
+
+    pub fn knows(&self, window: &WindowInfo) -> bool {
+        self.windows.get(&window.id).is_some_and(|known| known.matches(window))
+    }
+
+    pub fn forget_missing(&mut self, snapshot: &WindowSnapshot) {
+        if !snapshot.is_failed() {
+            self.windows.retain(|id, _| snapshot.window(*id).is_some());
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.windows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectionReason {
+    SelfWindow,
+    DeniedApp,
+    NotAllowlisted,
+    ProtectedOwner,
+    UnownedPopup,
+    Notification,
+    UnknownWindow,
+    ExcludedWorkspace,
+    ExcludedDisplay,
+}
+
+/// Why something is protected, and the label a mask may show. The label is a rule's own label or
+/// a generic default, never a window title or app id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Protection {
+    pub reason: ProtectionReason,
+    pub label: String,
+}
+
+impl Protection {
+    fn new(reason: ProtectionReason, label: &str) -> Self {
+        let label = if label.trim().is_empty() { HIDDEN_WINDOW_LABEL } else { label };
+        Self { reason, label: label.to_owned() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedRect {
+    pub rect: WindowRect,
+    pub window: Option<WindowId>,
+    pub protection: Protection,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ResolveContext<'a> {
+    pub now: Instant,
+    pub max_snapshot_age: Duration,
+    pub known_windows: &'a KnownWindows,
+    pub excluded_workspaces: &'a BTreeSet<String>,
+    pub excluded_displays: &'a [DisplayInfo],
+}
+
+/// The window-derived protected set: rectangles in desktop coordinates, the protection decided for
+/// every window in the snapshot, shown or not, and the windows waiting for acknowledgment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProtectedSet {
+    rects: Vec<ProtectedRect>,
+    windows: BTreeMap<WindowId, Protection>,
+    pending: Vec<WindowId>,
+}
+
+impl ProtectedSet {
+    pub fn needs_window_tracking(
+        policy: &PrivacyPolicy,
+        excluded_workspaces: &BTreeSet<String>,
+        excluded_displays: &[DisplayInfo],
+        now: Instant,
+    ) -> bool {
+        let shields = &policy.shields;
+        policy.app_policy_mode == AppPolicyMode::Allowlist
+            || !policy.presets.is_empty()
+            || policy.app_rules.iter().any(|rule| rule.mode == RuleMode::Deny && rule.scope.is_active(now))
+            || shields.mask_self
+            || shields.mask_notifications
+            || shields.mask_unknown_windows
+            || !excluded_workspaces.is_empty()
+            || !excluded_displays.is_empty()
+    }
+
+    /// Resolves the protected set. When the policy needs window data and the snapshot is missing,
+    /// failed, identity-only or stale, it returns the reason instead, and callers fail closed.
+    pub fn resolve(
+        policy: &PrivacyPolicy,
+        snapshot: Option<&WindowSnapshot>,
+        context: &ResolveContext<'_>,
+    ) -> Result<Self, WindowSourceUnavailable> {
+        if !Self::needs_window_tracking(policy, context.excluded_workspaces, context.excluded_displays, context.now) {
+            return Ok(Self::default());
+        }
+        let snapshot = snapshot.ok_or(WindowSourceUnavailable::Missing)?;
+        snapshot.check_fresh(context.now, context.max_snapshot_age)?;
+        Ok(Resolver::new(policy, snapshot, context).resolve())
+    }
+
+    pub fn rects(&self) -> &[ProtectedRect] {
+        &self.rects
+    }
+
+    pub fn window(&self, id: WindowId) -> Option<&Protection> {
+        self.windows.get(&id)
+    }
+
+    pub fn pending(&self) -> &[WindowId] {
+        &self.pending
+    }
+
+    pub fn rect_at(&self, x: i32, y: i32) -> Option<&ProtectedRect> {
+        self.rects.iter().find(|protected| protected.rect.contains(x, y))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rects.is_empty() && self.windows.is_empty()
+    }
+}
+
+struct Resolver<'a> {
+    policy: &'a PrivacyPolicy,
+    snapshot: &'a WindowSnapshot,
+    context: &'a ResolveContext<'a>,
+    own: Vec<Option<Protection>>,
+    owners: Vec<Vec<usize>>,
+    owner_known: Vec<bool>,
+}
+
+impl<'a> Resolver<'a> {
+    fn new(policy: &'a PrivacyPolicy, snapshot: &'a WindowSnapshot, context: &'a ResolveContext<'a>) -> Self {
+        let windows = snapshot.windows();
+        let positions: BTreeMap<WindowId, usize> =
+            windows.iter().enumerate().map(|(index, window)| (window.id, index)).collect();
+        let mut by_pid: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (index, window) in windows.iter().enumerate() {
+            if let Some(pid) = window.pid {
+                by_pid.entry(pid).or_default().push(index);
+            }
+        }
+        let direct_owners: Vec<Vec<usize>> = windows
+            .iter()
+            .enumerate()
+            .map(|(index, window)| {
+                let transient = window.transient_for.and_then(|id| positions.get(&id).copied());
+                let siblings = window.pid.filter(|_| window.is_popup()).and_then(|pid| by_pid.get(&pid));
+                transient
+                    .into_iter()
+                    .chain(siblings.into_iter().flatten().copied())
+                    .filter(|&owner| owner != index)
+                    .collect()
+            })
+            .collect();
+        let owner_known = windows
+            .iter()
+            .zip(&direct_owners)
+            .map(|(window, owners)| {
+                let transient = window
+                    .transient_for
+                    .is_some_and(|id| positions.get(&id).is_some_and(|&o| windows[o].id != window.id));
+                transient || owners.iter().any(|&owner| !windows[owner].is_popup())
+            })
+            .collect();
+        let owners = (0..windows.len()).map(|index| Self::closure(index, &direct_owners)).collect();
+        let own = windows.iter().map(|window| Self::own_protection(policy, context, window)).collect();
+        Self { policy, snapshot, context, own, owners, owner_known }
+    }
+
+    fn closure(index: usize, direct_owners: &[Vec<usize>]) -> Vec<usize> {
+        let mut seen = vec![false; direct_owners.len()];
+        seen[index] = true;
+        let mut queue = direct_owners[index].clone();
+        let mut closure = Vec::new();
+        while let Some(owner) = queue.pop() {
+            if !std::mem::replace(&mut seen[owner], true) {
+                closure.push(owner);
+                queue.extend(&direct_owners[owner]);
+            }
+        }
+        closure
+    }
+
+    fn own_protection(policy: &PrivacyPolicy, context: &ResolveContext<'_>, window: &WindowInfo) -> Option<Protection> {
+        let shields = &policy.shields;
+        if window.is_self && shields.mask_self {
+            return Some(Protection::new(ProtectionReason::SelfWindow, SELF_LABEL));
+        }
+        let decision = policy.app_decision(&window.identity(), context.now);
+        if let AppDecision::Denied(matched) = decision {
+            return Some(Protection::new(ProtectionReason::DeniedApp, matched.label()));
+        }
+        if window.is_auth_prompt && policy.presets.contains(&SensitiveAppPreset::AuthPrompts) {
+            return Some(Protection::new(ProtectionReason::DeniedApp, SensitiveAppPreset::AuthPrompts.label()));
+        }
+        if window.workspace.as_ref().is_some_and(|workspace| context.excluded_workspaces.contains(workspace)) {
+            return Some(Protection::new(ProtectionReason::ExcludedWorkspace, HIDDEN_WORKSPACE_LABEL));
+        }
+        if Self::on_excluded_display(context, window) {
+            return Some(Protection::new(ProtectionReason::ExcludedDisplay, HIDDEN_DISPLAY_LABEL));
+        }
+        if window.is_notification && shields.mask_notifications {
+            return Some(Protection::new(ProtectionReason::Notification, NOTIFICATION_LABEL));
+        }
+        (decision == AppDecision::NotAllowlisted)
+            .then(|| Protection::new(ProtectionReason::NotAllowlisted, HIDDEN_WINDOW_LABEL))
+    }
+
+    fn on_excluded_display(context: &ResolveContext<'_>, window: &WindowInfo) -> bool {
+        context.excluded_displays.iter().any(|display| match window.display {
+            Some(id) => id == display.id,
+            None => window.bounds.intersection_area(&WindowRect::from(display)) > 0,
+        })
+    }
+
+    fn resolve(self) -> ProtectedSet {
+        let windows = self.snapshot.windows();
+        let mut decided: Vec<Option<Protection>> =
+            (0..windows.len()).map(|index| self.owned_protection(index)).collect();
+        let unknown: Vec<bool> = windows
+            .iter()
+            .enumerate()
+            .map(|(index, window)| {
+                self.policy.shields.mask_unknown_windows
+                    && !self.context.known_windows.knows(window)
+                    && !self.allow_rule_covers(index)
+            })
+            .collect();
+        for (protection, &new) in decided.iter_mut().zip(&unknown) {
+            if protection.is_none() && new {
+                *protection = Some(Protection::new(ProtectionReason::UnknownWindow, NEW_WINDOW_LABEL));
+            }
+        }
+        self.inherit(&mut decided, ProtectionReason::UnknownWindow, NEW_WINDOW_LABEL);
+        let focused_protected = self
+            .snapshot
+            .focused()
+            .and_then(|focused| windows.iter().position(|window| window.id == focused.id))
+            .is_some_and(|index| decided[index].is_some());
+        let shown_protected =
+            windows.iter().zip(&decided).any(|(window, protection)| window.is_shown() && protection.is_some());
+        if focused_protected || shown_protected {
+            for (index, window) in windows.iter().enumerate() {
+                if decided[index].is_none() && window.is_popup() && !self.owner_known[index] {
+                    decided[index] = Some(Protection::new(ProtectionReason::UnownedPopup, HIDDEN_WINDOW_LABEL));
+                }
+            }
+            self.inherit(&mut decided, ProtectionReason::UnownedPopup, HIDDEN_WINDOW_LABEL);
+        }
+        let mut set = ProtectedSet::default();
+        for (index, (window, protection)) in windows.iter().zip(decided).enumerate() {
+            let Some(protection) = protection else { continue };
+            if unknown[index] && !self.firmly_held(index) {
+                set.pending.push(window.id);
+            }
+            if window.is_shown() {
+                for rect in self.visible_pieces(index, window.bounds) {
+                    set.rects.push(ProtectedRect { rect, window: Some(window.id), protection: protection.clone() });
+                }
+            }
+            set.windows.insert(window.id, protection);
+        }
+        for workspace in self.snapshot.shown_workspaces() {
+            if self.context.excluded_workspaces.contains(&workspace.name) && !workspace.bounds.is_empty() {
+                let protection = Protection::new(ProtectionReason::ExcludedWorkspace, HIDDEN_WORKSPACE_LABEL);
+                set.rects.push(ProtectedRect { rect: workspace.bounds, window: None, protection });
+            }
+        }
+        for display in self.context.excluded_displays {
+            let rect = WindowRect::from(display);
+            if !rect.is_empty() {
+                let protection = Protection::new(ProtectionReason::ExcludedDisplay, HIDDEN_DISPLAY_LABEL);
+                set.rects.push(ProtectedRect { rect, window: None, protection });
+            }
+        }
+        set
+    }
+
+    fn inherit(&self, decided: &mut [Option<Protection>], reason: ProtectionReason, label: &str) {
+        let sources: Vec<bool> =
+            decided.iter().map(|protection| protection.as_ref().is_some_and(|p| p.reason == reason)).collect();
+        for (index, protection) in decided.iter_mut().enumerate() {
+            if protection.is_none() && self.owners[index].iter().any(|&owner| sources[owner]) {
+                *protection = Some(Protection::new(ProtectionReason::ProtectedOwner, label));
+            }
+        }
+    }
+
+    fn owned_protection(&self, index: usize) -> Option<Protection> {
+        if let Some(protection) = self.firm(index) {
+            return Some(protection.clone());
+        }
+        if let Some(owner) = self.owners[index].iter().copied().find(|&owner| self.masked_on_its_own(owner)) {
+            let label = self.firm(owner).map_or(HIDDEN_WINDOW_LABEL, |protection| protection.label.as_str());
+            return Some(Protection::new(ProtectionReason::ProtectedOwner, label));
+        }
+        (self.not_allowlisted(index) && !self.reaches_allowed(index)).then(|| self.own[index].clone()).flatten()
+    }
+
+    fn firm(&self, index: usize) -> Option<&Protection> {
+        self.own[index].as_ref().filter(|protection| protection.reason != ProtectionReason::NotAllowlisted)
+    }
+
+    fn firmly_held(&self, index: usize) -> bool {
+        std::iter::once(index).chain(self.owners[index].iter().copied()).any(|candidate| self.firm(candidate).is_some())
+    }
+
+    fn not_allowlisted(&self, index: usize) -> bool {
+        self.own[index].as_ref().is_some_and(|protection| protection.reason == ProtectionReason::NotAllowlisted)
+    }
+
+    fn reaches_allowed(&self, index: usize) -> bool {
+        self.owners[index].iter().any(|&owner| self.own[owner].is_none())
+    }
+
+    fn masked_on_its_own(&self, index: usize) -> bool {
+        self.firm(index).is_some() || (self.not_allowlisted(index) && !self.reaches_allowed(index))
+    }
+
+    fn allow_rule_covers(&self, index: usize) -> bool {
+        let windows = self.snapshot.windows();
+        std::iter::once(index).chain(self.owners[index].iter().copied()).any(|candidate| {
+            let identity = windows[candidate].identity();
+            self.policy.app_rules.iter().any(|rule| {
+                rule.mode == RuleMode::Allow
+                    && rule.scope.is_active(self.context.now)
+                    && rule.matcher.matches(&identity)
+            })
+        })
+    }
+
+    fn visible_pieces(&self, index: usize, bounds: WindowRect) -> Vec<WindowRect> {
+        if bounds.is_empty() {
+            return Vec::new();
+        }
+        let above = self.snapshot.windows()[..index].iter().filter(|window| window.is_shown() && window.is_opaque);
+        let mut pieces = vec![bounds];
+        for occluder in above {
+            pieces = pieces.iter().flat_map(|piece| piece.subtract(&occluder.bounds)).collect();
+            if pieces.len() > MAX_VISIBLE_PIECES {
+                return vec![bounds];
+            }
+            if pieces.is_empty() {
+                break;
+            }
+        }
+        pieces
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
+    use crate::privacy::{AppMatch, AppRule, AutoShieldConfig, RuleScope};
+
+    const LIMIT: Duration = Duration::from_millis(250);
+
+    fn window(id: u64, z_index: u32, bounds: WindowRect) -> WindowInfo {
+        WindowInfo { id: WindowId(id), z_index, bounds, is_visible: true, ..WindowInfo::default() }
+    }
+
+    fn app(id: u64, z_index: u32, bounds: WindowRect, app_id: &str) -> WindowInfo {
+        WindowInfo { app_id: Some(app_id.into()), pid: Some(1000 + id as u32), ..window(id, z_index, bounds) }
+    }
+
+    fn query(windows: Vec<WindowInfo>) -> WindowQuery {
+        WindowQuery {
+            taken_at: Instant::now(),
+            capability: WindowTrackingCapability::Full,
+            windows,
+            shown_workspaces: Vec::new(),
+        }
+    }
+
+    fn snapshot(windows: Vec<WindowInfo>) -> WindowSnapshot {
+        WindowSnapshot::new(1, query(windows)).unwrap()
+    }
+
+    fn deny(label: &str, app_id: &str) -> AppRule {
+        let matcher = AppMatch { app_id: Some(app_id.into()), ..AppMatch::default() };
+        AppRule {
+            id: format!("deny-{app_id}"),
+            label: label.into(),
+            mode: RuleMode::Deny,
+            matcher,
+            scope: RuleScope::Session,
+        }
+    }
+
+    fn allow(app_id: &str) -> AppRule {
+        let matcher = AppMatch { app_id: Some(app_id.into()), ..AppMatch::default() };
+        AppRule {
+            id: format!("allow-{app_id}"),
+            label: app_id.into(),
+            mode: RuleMode::Allow,
+            matcher,
+            scope: RuleScope::Session,
+        }
+    }
+
+    fn policy_with(rules: Vec<AppRule>, shields: AutoShieldConfig) -> PrivacyPolicy {
+        PrivacyPolicy { app_rules: rules, shields, ..PrivacyPolicy::default() }
+    }
+
+    fn resolve_with(
+        policy: &PrivacyPolicy,
+        snapshot: &WindowSnapshot,
+        known: &KnownWindows,
+        excluded: &BTreeSet<String>,
+    ) -> ProtectedSet {
+        let context = ResolveContext {
+            now: Instant::now(),
+            max_snapshot_age: LIMIT,
+            known_windows: known,
+            excluded_workspaces: excluded,
+            excluded_displays: &[],
+        };
+        ProtectedSet::resolve(policy, Some(snapshot), &context).unwrap()
+    }
+
+    fn resolve(policy: &PrivacyPolicy, snapshot: &WindowSnapshot) -> ProtectedSet {
+        resolve_with(policy, snapshot, &KnownWindows::seeded_from(snapshot), &BTreeSet::new())
+    }
+
+    fn display(id: u32, x: i32) -> DisplayInfo {
+        DisplayInfo {
+            id,
+            name: format!("OUT-{id}"),
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary: id == 1,
+        }
+    }
+
+    fn reasons(set: &ProtectedSet) -> Vec<(u64, ProtectionReason)> {
+        set.windows.iter().map(|(id, protection)| (id.0, protection.reason)).collect()
+    }
 
     #[test]
     fn capability_serializes_with_its_reason() {
@@ -25,5 +1038,598 @@ mod tests {
             serde_json::to_value(WindowTrackingCapability::IdentityOnly).unwrap()["capability"],
             "identity_only"
         );
+    }
+
+    #[test]
+    fn window_at_returns_the_topmost_shown_window_containing_the_point() {
+        let minimized = WindowInfo { is_minimized: true, ..window(1, 0, WindowRect::new(0, 0, 400, 400)) };
+        let hidden = WindowInfo { is_visible: false, ..window(2, 1, WindowRect::new(0, 0, 400, 400)) };
+        let top = window(3, 2, WindowRect::new(100, 100, 100, 100));
+        let bottom = window(4, 3, WindowRect::new(0, 0, 300, 300));
+        let snapshot = snapshot(vec![bottom, hidden, top, minimized]);
+
+        assert_eq!(snapshot.windows().iter().map(|window| window.id.0).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(snapshot.window_at(150, 150).unwrap().map(|window| window.id.0), Some(3));
+        assert_eq!(snapshot.window_at(199, 199).unwrap().map(|window| window.id.0), Some(3));
+        assert_eq!(snapshot.window_at(200, 200).unwrap().map(|window| window.id.0), Some(4));
+        assert_eq!(snapshot.window_at(50, 50).unwrap().map(|window| window.id.0), Some(4));
+        assert_eq!(snapshot.window_at(300, 300).unwrap(), None);
+        assert_eq!(snapshot.window_at(-1, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn window_at_refuses_to_answer_without_window_positions() {
+        let failed = WindowSnapshot::failed(7, Instant::now(), "tree query timed out");
+        assert_eq!(failed.window_at(0, 0), Err(WindowSourceUnavailable::Failed("tree query timed out".into())));
+        assert!(failed.windows().is_empty());
+        assert!(failed.is_failed());
+
+        let identity_only = WindowQuery {
+            capability: WindowTrackingCapability::IdentityOnly,
+            ..query(vec![
+                window(1, 0, WindowRect::default()),
+                WindowInfo { is_focused: true, ..window(2, 0, WindowRect::default()) },
+            ])
+        };
+        let snapshot = WindowSnapshot::new(1, identity_only).unwrap();
+        assert_eq!(snapshot.window_at(10, 10), Err(WindowSourceUnavailable::IdentityOnly));
+        assert_eq!(snapshot.focused().map(|window| window.id.0), Some(2));
+    }
+
+    #[test]
+    fn snapshots_reject_ambiguous_readings() {
+        let rect = WindowRect::new(0, 0, 10, 10);
+        assert_eq!(
+            WindowSnapshot::new(1, query(vec![window(1, 0, rect), window(2, 0, rect)])),
+            Err(SnapshotError::DuplicateStacking(0))
+        );
+        assert_eq!(
+            WindowSnapshot::new(1, query(vec![window(1, 0, rect), window(1, 1, rect)])),
+            Err(SnapshotError::DuplicateWindow(WindowId(1)))
+        );
+        let focused = |id, z| WindowInfo { is_focused: true, ..window(id, z, rect) };
+        assert_eq!(
+            WindowSnapshot::new(1, query(vec![focused(1, 0), focused(2, 1)])),
+            Err(SnapshotError::MultipleFocused)
+        );
+        let unavailable =
+            WindowQuery { capability: WindowTrackingCapability::Unavailable { reason: "x".into() }, ..query(vec![]) };
+        assert_eq!(WindowSnapshot::new(1, unavailable), Err(SnapshotError::Unavailable));
+
+        let snapshot = snapshot(vec![window(1, 0, rect), focused(2, 1)]);
+        assert_eq!(snapshot.focused().map(|window| window.id.0), Some(2));
+    }
+
+    #[test]
+    fn frame_extents_grow_the_client_rect_on_every_side() {
+        let client = WindowRect::new(100, 50, 640, 480);
+        let extents = FrameExtents { left: 2, right: 3, top: 28, bottom: 4 };
+        let outer = client.with_frame_extents(extents);
+        assert_eq!(outer, WindowRect::new(98, 22, 645, 512));
+        assert!(outer.contains(98, 22));
+        assert!(!client.contains(98, 22));
+        assert!(outer.contains(742, 533));
+        assert!(!outer.contains(743, 534));
+
+        let edge = WindowRect::new(i32::MIN + 1, 0, u32::MAX, 10).with_frame_extents(FrameExtents {
+            left: 10,
+            right: 10,
+            ..FrameExtents::default()
+        });
+        assert_eq!(edge.x, i32::MIN);
+        assert_eq!(edge.width, u32::MAX);
+    }
+
+    #[test]
+    fn best_display_picks_the_largest_overlap() {
+        let displays = [display(1, 0), display(2, 1920)];
+        assert_eq!(WindowRect::new(1800, 100, 400, 300).best_display(&displays), Some(2));
+        assert_eq!(WindowRect::new(1700, 100, 400, 300).best_display(&displays), Some(1));
+        assert_eq!(WindowRect::new(5000, 0, 10, 10).best_display(&displays), None);
+    }
+
+    #[test]
+    fn mask_self_hides_only_opendyv_windows() {
+        let own = WindowInfo {
+            pid: Some(std::process::id()),
+            is_self: is_own_process(Some(std::process::id())),
+            ..window(1, 0, WindowRect::new(0, 0, 300, 200))
+        };
+        let other = app(2, 1, WindowRect::new(400, 0, 300, 200), "org.example.Editor");
+        assert!(own.is_self);
+        assert!(!is_own_process(other.pid));
+        assert!(!is_own_process(None));
+        let snapshot = snapshot(vec![own, other]);
+
+        let off = resolve(&PrivacyPolicy::default(), &snapshot);
+        assert!(off.is_empty());
+
+        let shields = AutoShieldConfig { mask_self: true, ..AutoShieldConfig::default() };
+        let on = resolve(&policy_with(vec![], shields), &snapshot);
+        assert_eq!(reasons(&on), [(1, ProtectionReason::SelfWindow)]);
+        assert_eq!(on.rects().len(), 1);
+        assert_eq!(on.rects()[0].rect, WindowRect::new(0, 0, 300, 200));
+        assert_eq!(on.rects()[0].protection.label, "opendyv");
+        assert!(on.rect_at(10, 10).is_some());
+        assert!(on.rect_at(450, 10).is_none());
+    }
+
+    #[test]
+    fn unknown_windows_stay_masked_until_acknowledged() {
+        let editor = app(1, 1, WindowRect::new(0, 0, 800, 600), "org.example.Editor");
+        let shields = AutoShieldConfig { mask_unknown_windows: true, ..AutoShieldConfig::default() };
+        let policy = policy_with(vec![allow("org.example.Trusted")], shields);
+        let mut known = KnownWindows::seeded_from(&snapshot(vec![editor.clone()]));
+        assert_eq!(known.len(), 1);
+
+        let popup = WindowInfo {
+            is_override_redirect: true,
+            window_type: WindowType::PopupMenu,
+            ..app(2, 0, WindowRect::new(50, 50, 120, 200), "org.example.Editor")
+        };
+        let trusted = app(3, 2, WindowRect::new(900, 0, 200, 200), "org.example.Trusted");
+        let excluded = BTreeSet::new();
+        let after = snapshot(vec![editor.clone(), popup.clone(), trusted]);
+
+        let masked = resolve_with(&policy, &after, &known, &excluded);
+        assert_eq!(reasons(&masked), [(2, ProtectionReason::UnknownWindow)]);
+        assert_eq!(masked.pending(), [WindowId(2)]);
+        assert_eq!(masked.rects()[0].protection.label, "New window");
+        assert_eq!(masked.rect_at(60, 60).map(|protected| protected.window), Some(Some(WindowId(2))));
+
+        known.acknowledge(after.window(WindowId(2)).unwrap());
+        let shown = resolve_with(&policy, &after, &known, &excluded);
+        assert!(shown.is_empty());
+        assert!(shown.pending().is_empty());
+
+        let recycled = WindowInfo { pid: Some(4242), ..popup };
+        let reused = snapshot(vec![editor.clone(), recycled]);
+        assert_eq!(reasons(&resolve_with(&policy, &reused, &known, &excluded)), [(2, ProtectionReason::UnknownWindow)]);
+
+        known.forget_missing(&snapshot(vec![editor]));
+        assert_eq!(known.len(), 1);
+        known.forget_missing(&WindowSnapshot::failed(9, Instant::now(), "lost"));
+        assert_eq!(known.len(), 1);
+    }
+
+    #[test]
+    fn excluded_workspaces_hide_their_windows_and_their_area() {
+        let on_work = WindowInfo { workspace: Some("work".into()), ..window(1, 0, WindowRect::new(0, 0, 400, 300)) };
+        let elsewhere = WindowInfo {
+            workspace: Some("private".into()),
+            is_visible: false,
+            ..window(2, 1, WindowRect::new(0, 0, 400, 300))
+        };
+        let mut query = query(vec![on_work, elsewhere]);
+        query.shown_workspaces =
+            vec![ShownWorkspace { name: "work".into(), bounds: WindowRect::new(0, 0, 1920, 1080) }];
+        let snapshot = WindowSnapshot::new(3, query).unwrap();
+
+        let private: BTreeSet<String> = ["private".to_owned()].into();
+        let set = resolve_with(&PrivacyPolicy::default(), &snapshot, &KnownWindows::default(), &private);
+        assert_eq!(reasons(&set), [(2, ProtectionReason::ExcludedWorkspace)]);
+        assert!(set.rects().is_empty());
+
+        let work: BTreeSet<String> = ["work".to_owned()].into();
+        let set = resolve_with(&PrivacyPolicy::default(), &snapshot, &KnownWindows::default(), &work);
+        assert_eq!(reasons(&set), [(1, ProtectionReason::ExcludedWorkspace)]);
+        let whole = set.rects().iter().find(|protected| protected.window.is_none()).unwrap();
+        assert_eq!(whole.rect, WindowRect::new(0, 0, 1920, 1080));
+        assert_eq!(whole.protection.label, "Hidden workspace");
+        assert!(set.rect_at(1900, 1000).is_some());
+    }
+
+    #[test]
+    fn excluded_displays_hide_their_windows_and_their_area() {
+        let shared = WindowInfo { display: Some(1), ..window(1, 0, WindowRect::new(100, 100, 400, 300)) };
+        let private = WindowInfo { display: Some(2), ..window(2, 1, WindowRect::new(1800, 100, 400, 300)) };
+        let unmatched = window(3, 2, WindowRect::new(1900, 600, 100, 100));
+        let elsewhere = window(4, 3, WindowRect::new(200, 600, 100, 100));
+        let snapshot = snapshot(vec![shared, private, unmatched, elsewhere]);
+        let known = KnownWindows::default();
+        let workspaces = BTreeSet::new();
+        let excluded = [display(2, 1920)];
+        let context = ResolveContext {
+            now: Instant::now(),
+            max_snapshot_age: LIMIT,
+            known_windows: &known,
+            excluded_workspaces: &workspaces,
+            excluded_displays: &excluded,
+        };
+
+        let set = ProtectedSet::resolve(&PrivacyPolicy::default(), Some(&snapshot), &context).unwrap();
+        assert_eq!(reasons(&set), [(2, ProtectionReason::ExcludedDisplay), (3, ProtectionReason::ExcludedDisplay)]);
+        assert!(set.rect_at(1850, 150).is_some_and(|protected| protected.window == Some(WindowId(2))));
+        let whole = set.rects().iter().find(|protected| protected.window.is_none()).unwrap();
+        assert_eq!(whole.rect, WindowRect::new(1920, 0, 1920, 1080));
+        assert_eq!(whole.protection.label, "Hidden display");
+        assert!(set.rect_at(150, 150).is_none());
+    }
+
+    #[test]
+    fn auth_prompts_and_notifications_are_classified() {
+        let identity =
+            |executable: &'static str| WindowIdentity { executable: Some(executable), ..WindowIdentity::default() };
+        assert!(is_auth_prompt_window(&identity("/usr/bin/pinentry-gnome3")));
+        assert!(is_auth_prompt_window(&identity("polkit-gnome-authentication-agent-1")));
+        assert!(is_auth_prompt_window(&WindowIdentity { app_id: Some("gcr-prompter"), ..WindowIdentity::default() }));
+        assert!(!is_auth_prompt_window(&identity("/usr/bin/gedit")));
+
+        assert!(is_notification_window(WindowType::Notification, &WindowIdentity::default()));
+        assert!(is_notification_window(
+            WindowType::Normal,
+            &WindowIdentity { wm_class: Some("Dunst"), ..WindowIdentity::default() }
+        ));
+        assert!(is_notification_window(WindowType::Normal, &identity("/usr/lib/xfce4/notifyd/xfce4-notifyd")));
+        assert!(!is_notification_window(WindowType::Normal, &identity("/usr/bin/gedit")));
+
+        assert_eq!(WindowType::from_ewmh("_NET_WM_WINDOW_TYPE_NOTIFICATION"), Some(WindowType::Notification));
+        assert_eq!(WindowType::from_ewmh("_NET_WM_WINDOW_TYPE_TOOLTIP"), Some(WindowType::Tooltip));
+        assert_eq!(WindowType::from_ewmh("_KDE_NET_WM_WINDOW_TYPE_OVERRIDE"), None);
+        assert_eq!(
+            WindowType::from_ewmh_list(["_KDE_NET_WM_WINDOW_TYPE_OVERRIDE", "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU"]),
+            WindowType::DropdownMenu
+        );
+        assert_eq!(WindowType::from_ewmh_list([]), WindowType::Normal);
+        assert!(WindowType::PopupMenu.is_popup() && WindowType::Tooltip.is_popup());
+        assert!(!WindowType::Dialog.is_popup() && !WindowType::Notification.is_popup());
+    }
+
+    #[test]
+    fn auth_prompt_and_notification_flags_follow_the_policy() {
+        let prompt = WindowInfo { is_auth_prompt: true, ..window(1, 0, WindowRect::new(0, 0, 300, 150)) };
+        let bubble = WindowInfo { is_notification: true, ..window(2, 1, WindowRect::new(1600, 0, 300, 80)) };
+        let snapshot = snapshot(vec![prompt, bubble]);
+
+        let mut policy = PrivacyPolicy::default();
+        policy.presets.insert(SensitiveAppPreset::AuthPrompts);
+        policy.shields.mask_notifications = true;
+        let set = resolve(&policy, &snapshot);
+        assert_eq!(reasons(&set), [(1, ProtectionReason::DeniedApp), (2, ProtectionReason::Notification)]);
+        assert_eq!(set.window(WindowId(1)).unwrap().label, "Authentication prompt");
+        assert_eq!(set.window(WindowId(2)).unwrap().label, "Notification");
+    }
+
+    #[test]
+    fn denied_windows_mask_their_full_rect_unless_an_opaque_window_covers_part() {
+        let vault = |z| app(1, z, WindowRect::new(0, 0, 400, 400), "org.example.Vault");
+        let editor = |z, opaque| WindowInfo {
+            is_opaque: opaque,
+            ..app(2, z, WindowRect::new(200, 0, 400, 400), "org.example.Editor")
+        };
+        let policy = policy_with(vec![deny("Vault", "org.example.Vault")], AutoShieldConfig::default());
+
+        let above = resolve(&policy, &snapshot(vec![vault(0), editor(1, true)]));
+        assert_eq!(
+            above.rects().iter().map(|protected| protected.rect).collect::<Vec<_>>(),
+            [WindowRect::new(0, 0, 400, 400)]
+        );
+        assert_eq!(above.rects()[0].protection.label, "Vault");
+
+        let behind_translucent = resolve(&policy, &snapshot(vec![editor(0, false), vault(1)]));
+        assert_eq!(behind_translucent.rects()[0].rect, WindowRect::new(0, 0, 400, 400));
+
+        let behind_opaque = resolve(&policy, &snapshot(vec![editor(0, true), vault(1)]));
+        assert_eq!(
+            behind_opaque.rects().iter().map(|protected| protected.rect).collect::<Vec<_>>(),
+            [WindowRect::new(0, 0, 200, 400)]
+        );
+
+        let covered =
+            WindowInfo { is_opaque: true, ..app(2, 0, WindowRect::new(0, 0, 800, 800), "org.example.Editor") };
+        let hidden = resolve(&policy, &snapshot(vec![covered, vault(1)]));
+        assert!(hidden.rects().is_empty());
+        assert_eq!(reasons(&hidden), [(1, ProtectionReason::DeniedApp)]);
+    }
+
+    #[test]
+    fn rect_subtraction_keeps_every_uncovered_pixel() {
+        let base = WindowRect::new(0, 0, 10, 10);
+        let pieces = base.subtract(&WindowRect::new(3, 3, 4, 4));
+        let area: u64 = pieces.iter().map(|piece| piece.intersection_area(piece)).sum();
+        assert_eq!(area, 100 - 16);
+        for x in 0..10 {
+            for y in 0..10 {
+                let inside_cut = (3..7).contains(&x) && (3..7).contains(&y);
+                assert_eq!(pieces.iter().any(|piece| piece.contains(x, y)), !inside_cut, "({x}, {y})");
+            }
+        }
+        assert_eq!(base.subtract(&WindowRect::new(20, 20, 5, 5)), [base]);
+        assert!(base.subtract(&WindowRect::new(-5, -5, 30, 30)).is_empty());
+    }
+
+    #[test]
+    fn popups_inherit_protection_from_their_owner() {
+        let vault = app(1, 2, WindowRect::new(0, 0, 400, 400), "org.example.Vault");
+        let menu = WindowInfo {
+            pid: vault.pid,
+            is_override_redirect: true,
+            window_type: WindowType::PopupMenu,
+            ..window(2, 0, WindowRect::new(20, 20, 100, 100))
+        };
+        let dialog = WindowInfo {
+            transient_for: Some(WindowId(1)),
+            ..app(3, 1, WindowRect::new(50, 50, 200, 100), "org.example.Picker")
+        };
+        let policy = policy_with(vec![deny("Vault", "org.example.Vault")], AutoShieldConfig::default());
+        let set = resolve(&policy, &snapshot(vec![vault, menu, dialog]));
+        assert_eq!(
+            reasons(&set),
+            [
+                (1, ProtectionReason::DeniedApp),
+                (2, ProtectionReason::ProtectedOwner),
+                (3, ProtectionReason::ProtectedOwner)
+            ]
+        );
+        assert!(set.windows.values().all(|protection| protection.label == "Vault"));
+    }
+
+    #[test]
+    fn popups_with_unknown_owners_are_masked_while_a_protected_window_is_on_screen() {
+        let tooltip = WindowInfo { window_type: WindowType::Tooltip, ..window(9, 0, WindowRect::new(10, 10, 50, 20)) };
+        let editor = app(2, 2, WindowRect::new(0, 0, 400, 400), "org.example.Editor");
+        let vault = |shown: bool| WindowInfo {
+            is_visible: shown,
+            ..app(1, 1, WindowRect::new(500, 0, 400, 400), "org.example.Vault")
+        };
+        let policy = policy_with(vec![deny("Vault", "org.example.Vault")], AutoShieldConfig::default());
+
+        let set = resolve(&policy, &snapshot(vec![tooltip.clone(), vault(true), editor.clone()]));
+        assert_eq!(reasons(&set), [(1, ProtectionReason::DeniedApp), (9, ProtectionReason::UnownedPopup)]);
+        assert_eq!(set.window(WindowId(9)).unwrap().label, "Hidden window");
+
+        let set = resolve(&policy, &snapshot(vec![tooltip.clone(), vault(false), editor.clone()]));
+        assert_eq!(reasons(&set), [(1, ProtectionReason::DeniedApp)]);
+
+        let focused_vault = WindowInfo { is_focused: true, ..vault(false) };
+        let set = resolve(&policy, &snapshot(vec![tooltip, focused_vault, editor]));
+        assert_eq!(reasons(&set), [(1, ProtectionReason::DeniedApp), (9, ProtectionReason::UnownedPopup)]);
+    }
+
+    #[test]
+    fn allowlist_mode_shows_popups_of_allowed_windows_only() {
+        let editor = app(1, 2, WindowRect::new(0, 0, 400, 400), "org.example.Editor");
+        let menu = WindowInfo {
+            pid: editor.pid,
+            is_override_redirect: true,
+            ..window(2, 0, WindowRect::new(20, 20, 100, 100))
+        };
+        let stray = WindowInfo { is_override_redirect: true, ..window(3, 1, WindowRect::new(600, 20, 100, 100)) };
+        let chat = app(4, 3, WindowRect::new(500, 0, 400, 400), "org.example.Chat");
+        let mut policy = policy_with(vec![allow("org.example.Editor")], AutoShieldConfig::default());
+        policy.app_policy_mode = AppPolicyMode::Allowlist;
+
+        let set = resolve(&policy, &snapshot(vec![editor, menu, stray, chat]));
+        assert_eq!(reasons(&set), [(3, ProtectionReason::NotAllowlisted), (4, ProtectionReason::NotAllowlisted)]);
+        assert!(set.windows.values().all(|protection| protection.label == "Hidden window"));
+    }
+
+    #[test]
+    fn protection_passes_through_every_level_of_ownership() {
+        let vault = WindowInfo { is_visible: false, ..app(1, 3, WindowRect::new(0, 0, 400, 400), "org.example.Vault") };
+        let dialog = WindowInfo {
+            transient_for: Some(WindowId(1)),
+            ..app(2, 2, WindowRect::new(50, 50, 300, 200), "org.example.Picker")
+        };
+        let menu = WindowInfo {
+            pid: dialog.pid,
+            is_override_redirect: true,
+            ..window(3, 0, WindowRect::new(60, 60, 100, 100))
+        };
+        let tooltip =
+            WindowInfo { window_type: WindowType::Tooltip, ..window(4, 1, WindowRect::new(500, 500, 50, 20)) };
+        let policy = policy_with(vec![deny("Vault", "org.example.Vault")], AutoShieldConfig::default());
+        let set = resolve(&policy, &snapshot(vec![vault, dialog, menu, tooltip]));
+        assert_eq!(
+            reasons(&set),
+            [
+                (1, ProtectionReason::DeniedApp),
+                (2, ProtectionReason::ProtectedOwner),
+                (3, ProtectionReason::ProtectedOwner),
+                (4, ProtectionReason::UnownedPopup),
+            ]
+        );
+        assert_eq!(set.window(WindowId(3)).unwrap().label, "Vault");
+    }
+
+    #[test]
+    fn windows_owned_by_a_new_window_stay_masked_with_it() {
+        let shields = AutoShieldConfig { mask_unknown_windows: true, ..AutoShieldConfig::default() };
+        let policy = policy_with(vec![allow("org.example.Picker")], shields);
+        let parent = app(1, 1, WindowRect::new(0, 0, 600, 400), "org.example.Installer");
+        let dialog = WindowInfo {
+            transient_for: Some(WindowId(1)),
+            is_opaque: true,
+            ..app(2, 0, WindowRect::new(100, 100, 200, 100), "org.example.Picker")
+        };
+        let after = snapshot(vec![parent, dialog]);
+        let mut known = KnownWindows::default();
+
+        let set = resolve_with(&policy, &after, &known, &BTreeSet::new());
+        assert_eq!(reasons(&set), [(1, ProtectionReason::UnknownWindow), (2, ProtectionReason::ProtectedOwner)]);
+        assert_eq!(set.pending(), [WindowId(1)]);
+        assert_eq!(set.rect_at(150, 150).map(|protected| protected.window), Some(Some(WindowId(2))));
+        assert_eq!(set.window(WindowId(2)).unwrap().label, "New window");
+
+        known.acknowledge(after.window(WindowId(1)).unwrap());
+        assert!(resolve_with(&policy, &after, &known, &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn single_app_shows_new_menus_of_the_allowed_app_and_lists_other_new_windows() {
+        let editor = app(1, 2, WindowRect::new(0, 0, 800, 600), "org.example.Editor");
+        let mut policy = policy_with(
+            vec![allow("org.example.Editor")],
+            AutoShieldConfig { mask_unknown_windows: true, ..AutoShieldConfig::default() },
+        );
+        policy.app_policy_mode = AppPolicyMode::Allowlist;
+        let known = KnownWindows::seeded_from(&snapshot(vec![editor.clone()]));
+        let menu = WindowInfo {
+            pid: editor.pid,
+            is_override_redirect: true,
+            window_type: WindowType::PopupMenu,
+            ..window(2, 0, WindowRect::new(20, 20, 100, 100))
+        };
+        let chat = app(3, 1, WindowRect::new(900, 0, 300, 300), "org.example.Chat");
+        let after = snapshot(vec![editor, menu, chat]);
+
+        let set = resolve_with(&policy, &after, &known, &BTreeSet::new());
+        assert_eq!(reasons(&set), [(3, ProtectionReason::NotAllowlisted)]);
+        assert_eq!(set.pending(), [WindowId(3)]);
+
+        let mut acknowledged = known.clone();
+        acknowledged.acknowledge(after.window(WindowId(3)).unwrap());
+        let set = resolve_with(&policy, &after, &acknowledged, &BTreeSet::new());
+        assert_eq!(reasons(&set), [(3, ProtectionReason::NotAllowlisted)]);
+        assert!(set.pending().is_empty());
+    }
+
+    #[test]
+    fn new_windows_held_back_only_by_the_allowlist_wait_for_approval() {
+        let mut policy = policy_with(
+            vec![deny("Vault", "org.example.Vault")],
+            AutoShieldConfig { mask_unknown_windows: true, ..AutoShieldConfig::default() },
+        );
+        policy.app_policy_mode = AppPolicyMode::Allowlist;
+        let popup = |id, z, pid| WindowInfo {
+            pid: Some(pid),
+            is_override_redirect: true,
+            window_type: WindowType::PopupMenu,
+            ..window(id, z, WindowRect::new(20, 20, 100, 100))
+        };
+        let chat = app(1, 5, WindowRect::new(0, 0, 400, 400), "org.example.Chat");
+        let vault = app(2, 6, WindowRect::new(500, 0, 400, 400), "org.example.Vault");
+        let known = KnownWindows::seeded_from(&snapshot(vec![chat.clone(), vault.clone()]));
+        let chat_menu = popup(3, 0, 1001);
+        let vault_menu = popup(4, 1, 1002);
+        let menu = popup(5, 2, 77);
+        let submenu = popup(6, 3, 77);
+        let after = snapshot(vec![chat, vault, chat_menu, vault_menu, menu, submenu]);
+
+        let set = resolve_with(&policy, &after, &known, &BTreeSet::new());
+        assert_eq!(
+            reasons(&set),
+            [
+                (1, ProtectionReason::NotAllowlisted),
+                (2, ProtectionReason::DeniedApp),
+                (3, ProtectionReason::ProtectedOwner),
+                (4, ProtectionReason::ProtectedOwner),
+                (5, ProtectionReason::ProtectedOwner),
+                (6, ProtectionReason::ProtectedOwner),
+            ]
+        );
+        assert_eq!(set.window(WindowId(4)).unwrap().label, "Vault");
+        assert_eq!(set.pending(), [WindowId(3), WindowId(5), WindowId(6)]);
+    }
+
+    #[test]
+    fn labels_never_carry_titles_or_app_ids() {
+        let secret = WindowInfo {
+            title: Some("Bank statement - Private Browsing".into()),
+            ..app(1, 0, WindowRect::new(0, 0, 400, 400), "org.example.Browser")
+        };
+        let unlabeled = WindowInfo {
+            title: Some("hunter2".into()),
+            ..app(2, 1, WindowRect::new(0, 0, 10, 10), "org.example.Secret")
+        };
+        let mut policy = policy_with(vec![deny("", "org.example.Secret")], AutoShieldConfig::default());
+        policy.presets.insert(SensitiveAppPreset::PrivateBrowsing);
+        let set = resolve(&policy, &snapshot(vec![secret.clone(), unlabeled]));
+        assert_eq!(set.window(WindowId(1)).unwrap().label, "Private window");
+        assert_eq!(set.window(WindowId(2)).unwrap().label, "Hidden window");
+        assert!(!format!("{secret:?}").contains("Bank statement"));
+    }
+
+    #[test]
+    fn resolving_fails_closed_when_the_policy_needs_windows_it_lacks() {
+        let known = KnownWindows::default();
+        let excluded = BTreeSet::new();
+        let now = Instant::now();
+        let context = ResolveContext {
+            now,
+            max_snapshot_age: LIMIT,
+            known_windows: &known,
+            excluded_workspaces: &excluded,
+            excluded_displays: &[],
+        };
+        let policy = policy_with(vec![deny("Vault", "org.example.Vault")], AutoShieldConfig::default());
+
+        assert_eq!(ProtectedSet::resolve(&policy, None, &context), Err(WindowSourceUnavailable::Missing));
+        let failed = WindowSnapshot::failed(2, now, "sway IPC closed");
+        assert_eq!(
+            ProtectedSet::resolve(&policy, Some(&failed), &context),
+            Err(WindowSourceUnavailable::Failed("sway IPC closed".into()))
+        );
+        let identity =
+            WindowSnapshot::new(3, WindowQuery { capability: WindowTrackingCapability::IdentityOnly, ..query(vec![]) })
+                .unwrap();
+        assert_eq!(
+            ProtectedSet::resolve(&policy, Some(&identity), &context),
+            Err(WindowSourceUnavailable::IdentityOnly)
+        );
+        let old =
+            WindowSnapshot::new(4, WindowQuery { taken_at: now - Duration::from_secs(1), ..query(vec![]) }).unwrap();
+        assert!(matches!(
+            ProtectedSet::resolve(&policy, Some(&old), &context),
+            Err(WindowSourceUnavailable::Stale { limit: LIMIT, .. })
+        ));
+
+        assert_eq!(ProtectedSet::resolve(&PrivacyPolicy::default(), None, &context), Ok(ProtectedSet::default()));
+        let mut allow_only = policy_with(vec![allow("org.example.Editor")], AutoShieldConfig::default());
+        assert!(!ProtectedSet::needs_window_tracking(&allow_only, &excluded, &[], now));
+        allow_only.app_policy_mode = AppPolicyMode::Allowlist;
+        assert!(ProtectedSet::needs_window_tracking(&allow_only, &excluded, &[], now));
+        let expired = AppRule { scope: RuleScope::TemporaryUntil(now), ..deny("Vault", "org.example.Vault") };
+        assert!(!ProtectedSet::needs_window_tracking(
+            &policy_with(vec![expired], AutoShieldConfig::default()),
+            &excluded,
+            &[],
+            now
+        ));
+        assert!(ProtectedSet::needs_window_tracking(&PrivacyPolicy::default(), &["work".to_owned()].into(), &[], now));
+        assert!(ProtectedSet::needs_window_tracking(&PrivacyPolicy::default(), &excluded, &[display(2, 1920)], now));
+    }
+
+    struct FakeTracker {
+        fail: AtomicBool,
+    }
+
+    impl WindowTracker for FakeTracker {
+        fn capability(&self) -> WindowTrackingCapability {
+            WindowTrackingCapability::Full
+        }
+
+        fn query(&self) -> Result<WindowQuery, String> {
+            if self.fail.load(Ordering::Relaxed) {
+                Err("query timed out".into())
+            } else {
+                Ok(query(vec![window(1, 0, WindowRect::new(0, 0, 10, 10))]))
+            }
+        }
+    }
+
+    #[test]
+    fn the_publisher_numbers_readings_and_publishes_failures_as_failed_states() {
+        let publisher = WindowSnapshotPublisher::new();
+        let reader = publisher.clone();
+        assert!(reader.load().is_failed());
+        assert_eq!(reader.load().serial(), 0);
+
+        let tracker = FakeTracker { fail: AtomicBool::new(false) };
+        let first = publisher.refresh(&tracker);
+        assert_eq!((first.serial(), first.capability()), (1, &WindowTrackingCapability::Full));
+        assert_eq!(reader.load().windows().len(), 1);
+
+        tracker.fail.store(true, Ordering::Relaxed);
+        let failed = publisher.refresh(&tracker);
+        assert_eq!(failed.serial(), 2);
+        assert_eq!(failed.capability(), &WindowTrackingCapability::Unavailable { reason: "query timed out".into() });
+        assert!(reader.load().windows().is_empty());
+
+        let rect = WindowRect::new(0, 0, 10, 10);
+        let invalid = publisher.publish_query(query(vec![window(1, 0, rect), window(2, 0, rect)]));
+        assert_eq!(invalid.serial(), 3);
+        assert!(invalid.is_failed());
+        assert!(Arc::ptr_eq(&invalid, &reader.load()));
     }
 }
