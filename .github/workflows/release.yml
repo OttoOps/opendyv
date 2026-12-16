@@ -15,6 +15,7 @@ on:
       - assets/banner.jpg
       - assets/icon.png
       - assets/icon.svg
+      - packaging/windows/**
       - docs/protocol.md
       - .github/CONTRIBUTING.md
       - .github/CONTRIBUTORS.md
@@ -44,6 +45,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       build: ${{ steps.scope.outputs.build }}
+      sign: ${{ steps.sign.outputs.enabled }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,6 +64,20 @@ jobs:
           if [ "$TAG" != "v$VERSION" ]; then
             echo "::error::tag $TAG does not match the Cargo.toml version $VERSION (expected v$VERSION)"
             exit 1
+          fi
+      - name: Select portable Windows signing for release tags
+        id: sign
+        env:
+          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ENABLED }}
+        run: |
+          case "$SIGNPATH_ENABLED" in
+            true|false|'') ;;
+            *) echo "::error::Invalid SIGNPATH_ENABLED"; exit 1 ;;
+          esac
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$SIGNPATH_ENABLED" == true ]]; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
           fi
       - name: Skip the build matrix on pure release version bumps
         id: scope
@@ -145,6 +161,28 @@ jobs:
           sudo apt-get install -y dpkg-dev rpm cpio
           bash .github/scripts/package-linux.sh
 
+      - name: Test the portable signing policy
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/windows/test-signature.ps1
+
+      - name: Pack and validate the Microsoft Store submission
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          STORE_IDENTITY_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && vars.STORE_IDENTITY_NAME || '' }}
+          STORE_PUBLISHER: ${{ startsWith(github.ref, 'refs/tags/v') && vars.STORE_PUBLISHER || '' }}
+          STORE_PUBLISHER_DISPLAY_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && vars.STORE_PUBLISHER_DISPLAY_NAME || '' }}
+        run: ./packaging/windows/build-msix.ps1 -Binary $env:BIN -Version $env:VERSION -Output "$PWD/store.msix"
+
+      - name: Save the unsigned Partner Center submission separately
+        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v') && vars.STORE_IDENTITY_NAME != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: store-submission-${{ env.VERSION }}-x64
+          path: store.msix
+          if-no-files-found: error
+
       - name: Package archives
         env:
           COPYFILE_DISABLE: "1"
@@ -166,17 +204,76 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.ARCHIVE }}
+          name: ${{ runner.os == 'Windows' && needs.version.outputs.sign == 'true' && 'unsigned-windows' || env.ARCHIVE }}
           path: |
             dist/${{ env.ARCHIVE }}.*
             dist/*.deb
             dist/*.rpm
           if-no-files-found: error
 
+  sign-windows:
+    needs: [version, build]
+    if: needs.version.outputs.sign == 'true'
+    environment: windows-signing
+    runs-on: windows-latest
+    permissions:
+      actions: read
+      contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      ARCHIVE: opendyv-${{ needs.version.outputs.version }}-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned-windows
+          path: unsigned
+      - run: Expand-Archive -LiteralPath "unsigned/$env:ARCHIVE.zip" -DestinationPath dist
+      - uses: actions/upload-artifact@v7
+        id: executable
+        with:
+          name: signpath-input
+          path: dist/${{ env.ARCHIVE }}/opendyv.exe
+          if-no-files-found: error
+      - uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.executable.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed
+      - name: Require a trusted timestamped SignPath Foundation signature
+        run: |
+          $tool = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/10.*/x64/signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$tool) { throw 'Missing Windows SDK SignTool' }
+          & $tool.FullName verify /pa /all /tw signed/opendyv.exe
+          if ($LASTEXITCODE) { throw 'SignTool verification failed' }
+          ./packaging/windows/verify-signature.ps1 -Binary signed/opendyv.exe
+          Copy-Item signed/opendyv.exe "dist/$env:ARCHIVE/opendyv.exe" -Force
+          Push-Location dist
+          7z a -tzip "$env:ARCHIVE.zip" $env:ARCHIVE
+          if ($LASTEXITCODE) { throw 'ZIP packaging failed' }
+          Pop-Location
+          python .github/scripts/check_windows_release.py $env:VERSION
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: dist/${{ env.ARCHIVE }}.zip
+          if-no-files-found: error
+
   checksums:
     name: checksums
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    needs: [version, build]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.sign-windows.result == 'success' ||
+       (needs.version.outputs.sign == 'false' && needs.sign-windows.result == 'skipped'))
+    needs: [version, build, sign-windows]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -247,11 +344,12 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           notes="$RUNNER_TEMP/release-notes.md"
-          if python3 .github/scripts/changelog_notes.py CHANGELOG.md "$VERSION" > "$notes"; then
-            gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" \
-              --notes-file "$notes" dist/*
-          else
+          extra=()
+          if ! python3 .github/scripts/changelog_notes.py CHANGELOG.md "$VERSION" > "$notes"; then
             echo "::warning::no CHANGELOG.md entry for $VERSION; falling back to GitHub generated notes"
-            gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" \
-              --generate-notes dist/*
+            : > "$notes"
+            extra+=(--generate-notes)
           fi
+          printf '\n[Code signing policy](https://ottoops.com/opendyv/code-signing.html)\n' >> "$notes"
+          gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" \
+            --notes-file "$notes" "${extra[@]}" dist/*
