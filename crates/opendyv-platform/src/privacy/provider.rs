@@ -247,7 +247,8 @@ impl MaskStage {
                 }
             };
 
-            let growth = self.current.grows_from(self.previous.as_ref());
+            let entering_failure = failure.is_some() && failure != self.fail_closed;
+            let growth = entering_failure || self.current.grows_from(self.previous.as_ref());
             let moved = self.last_epoch.is_some_and(|last| epoch > last);
             let epoch = if growth && !moved {
                 match health.raise_protect_epoch_from(epoch)? {
