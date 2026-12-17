@@ -83,6 +83,10 @@ video and the launcher preview. Ghost desktops never get one.
   layer with an empty input region, on compositors that offer the protocol,
   such as Sway, Hyprland and KDE Plasma. GNOME offers none.
 
+`opendyv doctor` reports whether your desktop can show the window as
+`Screen overlay`, and in `--json` as `platform.desktop_annotations`, without
+opening it.
+
 While the window is on screen, the video carries it as captured, so each
 drawing reaches Skydive once. Without a window, such as on GNOME Wayland or
 an X11 desktop with no compositing manager, the client logs why, and the

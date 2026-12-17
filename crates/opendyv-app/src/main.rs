@@ -22,8 +22,8 @@ use opendyv_auth::{
     validate_discovered_signaling_url,
 };
 use opendyv_platform::{
-    DesktopCommandExecutor, ExecutorConfig, GhostReadiness, LinuxCapabilities, OverlayState, PlatformDiagnostics,
-    ReadinessCheck, ReadinessStatus, WindowSource, WindowTrackingCapability, collect_diagnostics,
+    AnnotationCapability, DesktopCommandExecutor, ExecutorConfig, GhostReadiness, LinuxCapabilities, OverlayState,
+    PlatformDiagnostics, ReadinessCheck, ReadinessStatus, WindowSource, WindowTrackingCapability, collect_diagnostics,
     detect_display_server, detect_input_backend, list_displays_detailed, primary_display, probe_ghost_readiness,
 };
 use opendyv_protocol::{ReasoningEffort, parse_dsl_line};
@@ -913,6 +913,12 @@ fn format_doctor_report_human(report: &DoctorReport) -> String {
     let audio_outputs = diag.audio_devices.iter().filter(|d| !d.is_input).count();
     let _ =
         writeln!(out, "  Audio devices  : {} ({audio_inputs} input, {audio_outputs} output)", diag.audio_devices.len());
+    let overlay = match &diag.desktop_annotations {
+        AnnotationCapability::Available { backend } => format!("available ({backend})"),
+        AnnotationCapability::Unavailable { reason } => format!("unavailable ({})", sanitize_diagnostic_text(reason)),
+        AnnotationCapability::Unknown { reason } => format!("unknown ({})", sanitize_diagnostic_text(reason)),
+    };
+    let _ = writeln!(out, "  Screen overlay : {overlay}");
 
     if let Some(ref linux) = diag.linux {
         format_linux_probes_human(&mut out, linux);
@@ -1796,6 +1802,7 @@ mod tests {
             audio_devices,
             linux: Some(linux),
             readiness,
+            desktop_annotations: AnnotationCapability::Unknown { reason: "not probed".into() },
             notes: Vec::new(),
         }
     }
@@ -1955,6 +1962,52 @@ mod tests {
             let rendered = mcp.to_string();
             assert!(!rendered.contains("synthetic-home") && !rendered.contains("bank"), "{rendered}");
         }
+    }
+
+    #[test]
+    fn doctor_reports_the_screen_overlay_without_changing_readiness() {
+        let creds = Credentials {
+            access_token: synthetic_jwt(r#"{"exp":2000003600}"#),
+            account_id: None,
+            source: AuthSource::EnvVar,
+        };
+        let auth = || evaluate_doctor_auth(Ok(creds.clone()), true, false, Some(2_000_000_000), None, None);
+        let gnome = "the compositor has no wlr-layer-shell (GNOME has none) to draw above other windows";
+        let cases = [
+            (
+                AnnotationCapability::Available { backend: "wlr-layer-shell".into() },
+                serde_json::json!({"status": "available", "backend": "wlr-layer-shell"}),
+                "Screen overlay : available (wlr-layer-shell)".to_string(),
+            ),
+            (
+                AnnotationCapability::Unavailable { reason: gnome.into() },
+                serde_json::json!({"status": "unavailable", "reason": gnome}),
+                format!("Screen overlay : unavailable ({gnome})"),
+            ),
+            (
+                AnnotationCapability::Unknown { reason: "the compositor did not answer in time".into() },
+                serde_json::json!({"status": "unknown", "reason": "the compositor did not answer in time"}),
+                "Screen overlay : unknown (the compositor did not answer in time)".to_string(),
+            ),
+        ];
+        let mut readiness = Vec::new();
+        for (capability, json, line) in cases {
+            let mut diag = simulated_platform_diag(
+                opendyv_platform::DisplayServer::Wayland,
+                opendyv_platform::InputBackendKind::LinuxWaylandPortal,
+                vec![sample_display()],
+                sample_audio(),
+                LinuxCapabilities::default(),
+            );
+            diag.desktop_annotations = capability;
+            let report = DoctorReport::new(diag, auth(), sample_privacy(PreferencesStatus::Missing));
+            assert_eq!(report.to_json()["platform"]["desktop_annotations"], json);
+            assert_eq!(report.to_mcp_json()["platform"]["desktop_annotations"], json);
+            let human = format_doctor_report_human(&report);
+            assert!(human.contains(&line), "{human}");
+            readiness.push(report.to_json()["readiness"].clone());
+        }
+        assert!(readiness.windows(2).all(|pair| pair[0] == pair[1]), "the overlay changed readiness: {readiness:?}");
     }
 
     fn status_label(status: &PreferencesStatus) -> &'static str {
