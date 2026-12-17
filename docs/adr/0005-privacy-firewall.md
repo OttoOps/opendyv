@@ -465,6 +465,41 @@ stream on their own. The service cannot lift it.
   display, the self mask or the notification shield holds it or one of
   its owners, since an approval could not show it. A new window held back
   only by the allowlist, its own or its owners', is listed.
+- `WindowSnapshot::focused()` returns the focused window, no window, or
+  `FocusUnknown` when the tracker cannot tell, as on X11 without an EWMH
+  window manager. While focus is unknown, the focus shield assumes a
+  protected window may hold it, so whenever any window is protected, every
+  popup whose owner the tracker cannot tell is protected too.
+- The X11 tracker is `X11WindowTracker` on its own connection, or
+  `X11WindowReader` on a caller's connection inside `GrabServer`. It lists
+  each child of the root that can show pixels: mapped `InputOutput`
+  windows, and unmapped ones whose client the window manager still manages
+  with `WM_STATE` Normal or Iconic. Under a reparenting window manager the
+  client is the frame's descendant that carries `WM_STATE`, and when no one
+  owns the ICCCM `WM_S<n>` selection, each child of the root is its own
+  client. A window's id is its client's, which is the id
+  `_NET_ACTIVE_WINDOW` and `WM_TRANSIENT_FOR` name.
+- An X11 window's bounds are its client's root rectangle grown by
+  `_NET_FRAME_EXTENTS`. For a frame that holds one client they also take in
+  the frame's outer rectangle, so a client cannot shrink its bounds below
+  what the server reports. A window counts as visible while its frame is
+  mapped, whatever `_NET_WM_STATE_HIDDEN` says, and as minimized only when
+  it is unmapped and iconic or hidden.
+- X11 focus counts only when the root's `_NET_SUPPORTING_WM_CHECK` holds a
+  live window whose own `_NET_SUPPORTING_WM_CHECK` holds its id, and
+  `_NET_SUPPORTED` lists `_NET_ACTIVE_WINDOW`. When the active window is
+  missing from the reading, the tracker reports focus as unknown.
+  Workspaces need the same check. They come from `_NET_WM_DESKTOP` and
+  `_NET_CURRENT_DESKTOP`, take their names from `_NET_DESKTOP_NAMES` or
+  numbers counted from 1, and the shown workspace covers the root window.
+- `_NET_WM_PID` counts only when `WM_CLIENT_MACHINE` is absent or names
+  this host, and the executable is the basename of `/proc/<pid>/exe` when
+  it is readable. A client in another PID namespace can still report a PID
+  that belongs to an unrelated local process.
+- When no grab holds the server, a window can disappear between two
+  requests, and the tracker leaves it out of the reading. Any other failed
+  request fails the whole reading. The X11 tracker never sets `is_opaque`,
+  because it cannot vouch that nothing shows through a window.
 - `PrivacyMaskProvider` is what `H264ScreenCapturer` masks with: the
   handle, the tracker's `WindowSnapshotPublisher`, and the session's
   `WindowScope`, which holds the known windows and the excluded workspaces
@@ -832,7 +867,7 @@ as it was and returns the lock that refused it.
 | Boundary | Data contract | Failure semantics |
 | --- | --- | --- |
 | Policy (#182): store, CLI and GUI to `PrivacyPolicyHandle`, and the handle to every consumer | `PrivacyPolicyState` with `revision`, the effective `PrivacyPolicy` and its locks. `update(edit, origin)` returns the new revision or the lock that refused it. | A bad preferences file stops startup with an actionable error. A refused edit changes nothing, and readers never see a partial edit. |
-| Window tracker (#184): to the resolver, masker, gate, picker and lens | `WindowSnapshot { serial, taken_at, capability, windows, focused }`. Each `WindowInfo` has desktop bounds including frame extents, stacking order, identity, focus and visibility, popup, notification and auth-prompt flags, `is_self`, and `is_opaque`, which a tracker sets only when nothing beneath the window can show through it. | A query error or timeout publishes a failed state, and consumers that need it fail closed. Never an empty `Full` snapshot. `Unavailable` at startup stops a session that needs it, before signaling. |
+| Window tracker (#184): to the resolver, masker, gate, picker and lens | `WindowSnapshot { serial, taken_at, capability, windows, focused }`, where `focused` can be unknown. Each `WindowInfo` has desktop bounds including frame extents, stacking order, identity, focus and visibility, popup, notification and auth-prompt flags, `is_self`, and `is_opaque`, which a tracker sets only when nothing beneath the window can show through it. | A query error or timeout publishes a failed state, and consumers that need it fail closed. Never an empty `Full` snapshot. `Unavailable` at startup stops a session that needs it, before signaling. |
 | Masker (#183): `H264ScreenCapturer` to the transport, gate and UI | Encoded input inside every protected rectangle depends on the policy alone. `FrameMask` after each frame. IDRs per the rule above. The enforced protection epoch on every `EncodedVideoFrame`, and the send path drops frames from an older epoch. | A source failure gives curtain IDRs and sets the fail-closed flag. A masker fault returns `PlatformError::Capture` and encodes nothing. |
 | Shields (#185): AT-SPI, the secret scanner and the lock monitor to the resolver, and AT-SPI to the gate | Timestamped rectangle sets with a kind, `is_focused_node_password()`, and the lock state. | With a shield on, an unreachable source stops startup, and mid-session gives fail-closed frames until it recovers or the user turns the shield off. After an unlock the curtain stays up until the user resumes locally. Matched text never leaves the scanner, including in errors and logs. |
 | Input gate (#186): executor to the runner and the wire | One decision per command before any driver call, with the codes above, and a re-check before each event where delivery is not atomic. Held input released on every refusal. Dry runs gated. | An error while deciding refuses the command. A failed release refuses every command except `release` until a release succeeds. |
