@@ -99,6 +99,13 @@ the drawings. `--no-desktop-overlay` keeps the drawings off your screen.
 Windows and macOS draw them only in the video and the preview so far. See
 [ADR-0007](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0007-desktop-annotation-overlay.md).
 
+The mask editor's [on-screen tools](cli.md#opendyv-gui), a zone selector
+and a zone outline, use the same windows on X11 and on `wlr-layer-shell`
+compositors. They are hidden on GNOME, even with XWayland, and on KDE
+Plasma under Wayland, where opendyv can't keep its own window out of the
+video. See
+[ADR-0016](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0016-on-screen-mask-tools.md).
+
 Each session logs the window's state once, and while the session runs
 `opendyv gui` shows it as `Screen window` beside the annotation preview:
 

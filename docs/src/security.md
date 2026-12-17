@@ -407,6 +407,11 @@ and refuses input aimed at them:
   remote message can start a reveal, and a mask set by a launch flag can't
   be revealed. Turn on the self shield (`--mask-self`) to keep remote
   input off the launcher's controls.
+- The mask editor can [draw a zone on screen](cli.md#opendyv-gui) and
+  outline zones on screen on X11 and on `wlr-layer-shell` compositors. The
+  video is masked and all input refused while you draw, and the outline is
+  masked in the video wherever it shows. On GNOME and KDE Plasma under
+  Wayland both tools are hidden.
 - App and title rules, presets, and the unknown-window, notification and
   self shields need window positions. opendyv reads them on X11 and on
   Sway. Elsewhere, and in `--ghost` sessions for now, a profile that has
