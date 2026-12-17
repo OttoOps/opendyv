@@ -12,6 +12,8 @@ use crate::privacy::{
 };
 
 #[cfg(target_os = "linux")]
+mod probe;
+#[cfg(target_os = "linux")]
 mod sway;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11;
@@ -51,8 +53,41 @@ pub enum WindowTrackingCapability {
     Unavailable { reason: String },
 }
 
-pub fn probe_window_tracking() -> WindowTrackingCapability {
-    WindowTrackingCapability::Unavailable { reason: "window tracking is not implemented in this build".into() }
+/// The window source this session would use, and what it cannot see. A probe that fails says why in
+/// its `Unavailable` reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WindowTrackingProbe {
+    #[serde(flatten)]
+    pub capability: WindowTrackingCapability,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<WindowSource>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowSource {
+    X11,
+    Sway,
+}
+
+/// Picks the session's window source and reads it once, within a bounded time and without prompting.
+pub fn probe_window_tracking() -> WindowTrackingProbe {
+    #[cfg(target_os = "linux")]
+    {
+        probe::probe()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        WindowTrackingProbe {
+            capability: WindowTrackingCapability::Unavailable {
+                reason: "window tracking is not implemented on this platform yet".into(),
+            },
+            source: None,
+            limits: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
@@ -1201,9 +1236,24 @@ mod tests {
 
     #[test]
     fn capability_serializes_with_its_reason() {
-        let json = serde_json::to_value(probe_window_tracking()).unwrap();
-        assert_eq!(json["capability"], "unavailable");
-        assert!(json["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+        let probe = WindowTrackingProbe {
+            capability: WindowTrackingCapability::Unavailable { reason: "no session".into() },
+            source: None,
+            limits: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(probe).unwrap(),
+            serde_json::json!({"capability": "unavailable", "reason": "no session"})
+        );
+        let probe = WindowTrackingProbe {
+            capability: WindowTrackingCapability::Full,
+            source: Some(WindowSource::Sway),
+            limits: vec!["no notifications".into()],
+        };
+        assert_eq!(
+            serde_json::to_value(probe).unwrap(),
+            serde_json::json!({"capability": "full", "source": "sway", "limits": ["no notifications"]})
+        );
         assert_eq!(
             serde_json::to_value(WindowTrackingCapability::IdentityOnly).unwrap()["capability"],
             "identity_only"

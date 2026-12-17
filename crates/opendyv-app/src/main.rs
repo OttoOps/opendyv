@@ -23,8 +23,8 @@ use opendyv_auth::{
 };
 use opendyv_platform::{
     DesktopCommandExecutor, ExecutorConfig, GhostReadiness, LinuxCapabilities, OverlayState, PlatformDiagnostics,
-    ReadinessCheck, ReadinessStatus, WindowTrackingCapability, collect_diagnostics, detect_display_server,
-    detect_input_backend, list_displays_detailed, primary_display, probe_ghost_readiness,
+    ReadinessCheck, ReadinessStatus, WindowSource, WindowTrackingCapability, collect_diagnostics,
+    detect_display_server, detect_input_backend, list_displays_detailed, primary_display, probe_ghost_readiness,
 };
 use opendyv_protocol::{ReasoningEffort, parse_dsl_line};
 
@@ -1012,12 +1012,22 @@ fn format_privacy_human(out: &mut String, privacy: &PrivacyDiagnostics) {
             presence(summary.has_regions)
         );
     }
-    let tracking = match &privacy.window_tracking {
-        WindowTrackingCapability::Full => "full".into(),
-        WindowTrackingCapability::IdentityOnly => "identity only".into(),
-        WindowTrackingCapability::Unavailable { reason } => format!("unavailable ({reason})"),
+    let probe = &privacy.window_tracking;
+    let source = probe.source.map(|source| match source {
+        WindowSource::X11 => "x11",
+        WindowSource::Sway => "sway",
+    });
+    let tracking = match (&probe.capability, source) {
+        (WindowTrackingCapability::Full, Some(source)) => format!("full ({source})"),
+        (WindowTrackingCapability::Full, None) => "full".into(),
+        (WindowTrackingCapability::IdentityOnly, _) => "identity only".into(),
+        (WindowTrackingCapability::Unavailable { reason }, Some(source)) => format!("unavailable ({source}: {reason})"),
+        (WindowTrackingCapability::Unavailable { reason }, None) => format!("unavailable ({reason})"),
     };
-    let _ = writeln!(out, "    Tracking     : {tracking}");
+    let _ = writeln!(out, "    Tracking     : {}", sanitize_diagnostic_text(&tracking));
+    for limit in &probe.limits {
+        let _ = writeln!(out, "    Limit        : {}", sanitize_diagnostic_text(limit));
+    }
 }
 
 async fn cmd_doctor(as_json: bool) -> Result<()> {
@@ -1820,8 +1830,44 @@ mod tests {
             path: Some(std::path::PathBuf::from("/synthetic-home/opendyv/preferences.json")),
             status,
             summary,
-            window_tracking: WindowTrackingCapability::Unavailable { reason: "not built".into() },
+            window_tracking: opendyv_platform::WindowTrackingProbe {
+                capability: WindowTrackingCapability::Unavailable { reason: "not built".into() },
+                source: None,
+                limits: Vec::new(),
+            },
         }
+    }
+
+    #[test]
+    fn doctor_reports_the_window_source_and_its_limits() {
+        let mut privacy = sample_privacy(PreferencesStatus::Missing);
+        privacy.window_tracking = opendyv_platform::WindowTrackingProbe {
+            capability: WindowTrackingCapability::Full,
+            source: Some(WindowSource::Sway),
+            limits: vec!["no notification shield".into()],
+        };
+        let mut human = String::new();
+        format_privacy_human(&mut human, &privacy);
+        assert!(human.contains("Tracking     : full (sway)\n"), "{human}");
+        assert!(human.contains("Limit        : no notification shield\n"), "{human}");
+        assert_eq!(
+            privacy.summary_json()["window_tracking"],
+            serde_json::json!({"capability": "full", "source": "sway", "limits": ["no notification shield"]})
+        );
+
+        privacy.window_tracking = opendyv_platform::WindowTrackingProbe {
+            capability: WindowTrackingCapability::Unavailable { reason: "sway IPC GET_TREE failed".into() },
+            source: Some(WindowSource::Sway),
+            limits: Vec::new(),
+        };
+        let mut human = String::new();
+        format_privacy_human(&mut human, &privacy);
+        assert!(human.contains("Tracking     : unavailable (sway: sway IPC GET_TREE failed)\n"), "{human}");
+        assert!(!human.contains("Limit"), "{human}");
+        assert_eq!(
+            privacy.summary_json()["window_tracking"],
+            serde_json::json!({"capability": "unavailable", "reason": "sway IPC GET_TREE failed", "source": "sway"})
+        );
     }
 
     #[test]

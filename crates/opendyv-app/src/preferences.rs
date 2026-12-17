@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use opendyv_platform::{
     PolicyEdit, PolicyOrigin, PolicyRefusal, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile,
-    RuleScope, WindowTrackingCapability, probe_window_tracking,
+    RuleScope, WindowTrackingProbe, probe_window_tracking,
 };
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -314,7 +314,7 @@ pub struct PrivacyDiagnostics {
     pub path: Option<PathBuf>,
     pub status: PreferencesStatus,
     pub summary: Option<PolicySummary>,
-    pub window_tracking: WindowTrackingCapability,
+    pub window_tracking: WindowTrackingProbe,
 }
 
 impl PrivacyDiagnostics {
@@ -322,7 +322,7 @@ impl PrivacyDiagnostics {
         Self::inspect_at(preferences_path(), probe_window_tracking())
     }
 
-    fn inspect_at(path: Result<PathBuf, PreferencesError>, window_tracking: WindowTrackingCapability) -> Self {
+    fn inspect_at(path: Result<PathBuf, PreferencesError>, window_tracking: WindowTrackingProbe) -> Self {
         let path = match path {
             Ok(path) => path,
             Err(err) => {
@@ -689,7 +689,11 @@ mod tests {
 
     #[test]
     fn diagnostics_report_status_and_presence_without_rule_names() {
-        let unavailable = WindowTrackingCapability::Unavailable { reason: "not built".into() };
+        let unavailable = WindowTrackingProbe {
+            capability: opendyv_platform::WindowTrackingCapability::Unavailable { reason: "not built".into() },
+            source: None,
+            limits: Vec::new(),
+        };
         let dir = private_dir();
         let path = dir.path().join(FILE_NAME);
 

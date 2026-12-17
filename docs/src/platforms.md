@@ -44,6 +44,19 @@ See the [launch options](cli.md#ghost-desktop-options) and
 (or an inherited Wayland connection), and `$DISPLAY`. When Wayland is detected,
 `opendyv` does not silently fall back to rootless XWayland for screen capture.
 
+### Window tracking
+
+The [planned privacy firewall](security.md#planned-privacy-firewall) needs
+to know where windows are. opendyv reads them from the X server on X11
+and from Sway's IPC socket (`$SWAYSOCK`) on Sway. Both report each
+window's position, app, title, process, focus and workspace. Sway leaves
+out menus, tooltips and notifications, so on Sway a protected window
+protects its whole display while it is shown. GNOME, KDE and other
+Wayland desktops tell applications nothing about where windows are, so
+rules that need window positions will be unavailable there, while region
+masks, the curtain and `--ghost` still work. `opendyv doctor` reports
+which source it found under `privacy.window_tracking`.
+
 ### Screen capture
 
 - **Wayland**: uses the XDG Desktop Portal `ScreenCast` interface and PipeWire.
