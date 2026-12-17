@@ -121,6 +121,10 @@ None of these lines repeats for each drawing or frame. A command result such
 as `ink -> ok=true (annotations changed)` means the session took the drawing,
 and only the lines above say whether a window draws it on your screen.
 
+When a newer release is out, the window also shows the
+[update notice](cli.md#update-notices) as a card in the top-right corner
+of the screen, outside `opendyv gui`.
+
 #### GNOME Wayland
 
 At a fractional scale GNOME gives one monitor three sizes. At 125%, a

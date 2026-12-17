@@ -127,6 +127,11 @@ model provider.
    `/quit`. The runner interrupts the current command, releases held keys
    and buttons, and stops capture and audio before the server exits or
    accepts another task.
+10. The client can replace the binary that runs the server.
+    `opendyv_update` installs only the latest stable release, after the
+    same checksum, provenance and version checks as `opendyv update`, and
+    leaves a managed installation to its package manager. Tool arguments
+    can't choose a version or a download location.
 
 ## Ghost desktops
 
