@@ -240,7 +240,10 @@ still copies.
   desktop consent prompt waits for you. They stay off while the peer holds
   keys that repeat a signal key, until it releases them.
 - If `opendyv` can't turn the signal keys off, it doesn't inject that input
-  and tells the peer the command failed.
+  and tells the peer the command failed. It also refuses text that could
+  type a signal key, such as text typed while the peer holds Control, since
+  a long text would keep them off for as long as it takes to type. The peer
+  can send that key with `press` or `hotkey` instead.
 - `opendyv` changes only the terminal's `ISIG` flag, and only while it is
   the terminal's foreground job. It turns the flag back on when the session
   shuts down and when the process exits. If `opendyv` is killed while the

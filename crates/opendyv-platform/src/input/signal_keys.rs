@@ -70,24 +70,8 @@ impl TtySignals {
     /// Turns the signal keys off when the terminal could read one of them in `typed`. Fails when
     /// it could and they can't be turned off.
     fn suspend_for(self: &Arc<Self>, typed: &Typed) -> io::Result<Option<Suspension>> {
-        if typed.is_empty() {
-            return Ok(None);
-        }
         let mut state = self.state();
-        let signals = match &state.suspended {
-            Some(signals) => signals.clone(),
-            None => match state.tty.signal_chars() {
-                Ok(signals) => signals,
-                Err(err) if DEFAULT_SIGNAL_CHARS.iter().any(|&byte| typed.includes(byte)) => return Err(err),
-                Err(err) => {
-                    debug!("Cannot read this terminal's signal keys: {err}");
-                    return Ok(None);
-                }
-            },
-        };
-        if !signals.iter().any(|&byte| typed.includes(byte)) {
-            return Ok(None);
-        }
+        let Some(signals) = state.signals_in(typed)? else { return Ok(None) };
         if state.suspended.is_none() {
             state.tty.set_signals(false)?;
             debug!("Turned this terminal's signal keys off for injected input");
@@ -115,6 +99,27 @@ impl TtySignals {
             }
             Err(err) => warn!("Cannot turn this terminal's signal keys back on: {err}"),
         }
+    }
+}
+
+impl TtyState {
+    /// The terminal's signal keys, when the terminal could read one of them in `typed`.
+    fn signals_in(&mut self, typed: &Typed) -> io::Result<Option<Vec<u8>>> {
+        if typed.is_empty() {
+            return Ok(None);
+        }
+        let signals = match &self.suspended {
+            Some(signals) => signals.clone(),
+            None => match self.tty.signal_chars() {
+                Ok(signals) => signals,
+                Err(err) if DEFAULT_SIGNAL_CHARS.iter().any(|&byte| typed.includes(byte)) => return Err(err),
+                Err(err) => {
+                    debug!("Cannot read this terminal's signal keys: {err}");
+                    return Ok(None);
+                }
+            },
+        };
+        Ok(signals.iter().any(|&byte| typed.includes(byte)).then_some(signals))
     }
 }
 
@@ -160,15 +165,29 @@ impl SignalKeys {
     }
 
     /// Turns the terminal's signal keys off when `cmd`, run with `held` keys down, could type one
-    /// of them. Fails, before anything is injected, when it could and they can't be turned off.
+    /// of them. Fails, before anything is injected, when it could and they can't be turned off, and
+    /// for text that could, which could keep them off for as long as it takes to type.
     pub(crate) fn before(&self, cmd: &CommandBody, held: &[Key]) -> Result<Option<Suspension>, PlatformError> {
         let Some(tty) = &self.tty else { return Ok(None) };
-        tty.suspend_for(&Typed::by(cmd, held)).map_err(|err| {
+        let typed = Typed::by(cmd, held);
+        let unguarded = |err| {
             PlatformError::Input(format!(
                 "refused input that could type a signal key into opendyv's own terminal, since its signal keys \
                  can't be turned off: {err}"
             ))
-        })
+        };
+        if cmd.kind == CommandKind::Text {
+            return match tty.state().signals_in(&typed) {
+                Ok(None) => Ok(None),
+                Ok(Some(_)) => Err(PlatformError::Input(
+                    "refused text that could type a signal key into opendyv's own terminal; send that key with \
+                     press or hotkey"
+                        .into(),
+                )),
+                Err(err) => Err(unguarded(err)),
+            };
+        }
+        tty.suspend_for(&typed).map_err(unguarded)
     }
 
     /// Keeps the signal keys off while the keys still `held` after a command repeat one of them,
@@ -594,6 +613,20 @@ mod tests {
         let keys = SignalKeys::new(Some(failing));
         assert!(keys.before(&parse_dsl_line("hotkey ctrl+c").unwrap(), &[]).is_err());
         assert!(keys.before(&parse_dsl_line("hotkey ctrl+a").unwrap(), &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn text_that_could_type_a_signal_key_is_refused_without_touching_the_terminal() {
+        let changes = Arc::default();
+        let keys = SignalKeys::new(Some(signals(FakeTty::new(&changes))));
+        let mut raw = CommandBody::empty(CommandKind::Text);
+        raw.text = Some("a\u{3}b".into());
+        assert!(keys.before(&raw, &[]).is_err_and(|err| err.to_string().contains("press or hotkey")));
+        assert!(keys.before(&parse_dsl_line("type cat").unwrap(), &[Key::Control]).is_err());
+        assert!(keys.before(&parse_dsl_line("type ab").unwrap(), &[Key::Control]).unwrap().is_none());
+        assert!(keys.before(&parse_dsl_line("type cat").unwrap(), &[]).unwrap().is_none());
+        thread::sleep(TEST_SETTLE * 2);
+        assert!(changes.lock().unwrap().is_empty());
     }
 
     #[test]
