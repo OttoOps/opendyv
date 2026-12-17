@@ -5283,6 +5283,7 @@ pub(crate) mod tests {
             is_keyframe: true,
             captured_at: Instant::now(),
             duration: Duration::from_millis(250),
+            protect_epoch: 0,
         }
     }
 
@@ -7176,6 +7177,7 @@ pub(crate) mod tests {
             is_keyframe: true,
             captured_at: Instant::now(),
             duration: Duration::from_millis(33),
+            protect_epoch: 0,
         }
     }
 
@@ -12590,6 +12592,7 @@ pub(crate) mod tests {
                     height: 64,
                     is_keyframe: true,
                     captured_at: Instant::now(),
+                    protect_epoch: 0,
                 };
                 if frame_tx.send(frame).await.is_err() {
                     break;

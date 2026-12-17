@@ -87,10 +87,12 @@ pub struct ExclusionRect<'a> {
     pub label: &'a str,
 }
 
+/// One frame's masks. `curtain` paints the whole frame, with its caption under `OpaqueLabeled`, and
+/// ignores the rectangles.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MaskPlan<'a> {
     pub style: MaskStyle,
-    pub curtain: bool,
+    pub curtain: Option<&'a str>,
     pub exclusions: &'a [ExclusionRect<'a>],
     pub spotlights: &'a [DesktopRect],
 }
@@ -212,11 +214,11 @@ impl Masker {
         let mut canvas = Canvas::new(rgba, geometry.encoded_size())?;
         self.exclusions.clear();
         self.visible.clear();
-        if plan.curtain {
+        if let Some(caption) = plan.curtain {
             let frame = canvas.bounds();
             canvas.fill(frame);
             if plan.style == MaskStyle::OpaqueLabeled {
-                canvas.draw_fitted(frame, CURTAIN_CAPTION.as_bytes(), CAPTION_MAX_SCALE);
+                canvas.draw_fitted(frame, caption.as_bytes(), CAPTION_MAX_SCALE);
             }
             return Ok(());
         }
@@ -587,7 +589,7 @@ mod tests {
     }
 
     fn plan<'a>(style: MaskStyle, exclusions: &'a [ExclusionRect<'a>], spotlights: &'a [DesktopRect]) -> MaskPlan<'a> {
-        MaskPlan { style, curtain: false, exclusions, spotlights }
+        MaskPlan { style, curtain: None, exclusions, spotlights }
     }
 
     fn frame((width, height): (u32, u32), color: [u8; 4]) -> Vec<u8> {
@@ -851,7 +853,8 @@ mod tests {
     fn curtain_fills_the_whole_frame_with_an_optional_centered_caption() {
         let geometry = geometry((1920, 1080), (1280, 720));
         let exclusions = [excluded(rect(f64::NAN, 0.0, 1.0, 1.0), "ignored")];
-        let curtain = |style| MaskPlan { style, curtain: true, exclusions: &exclusions, spotlights: &[] };
+        let curtain =
+            |style| MaskPlan { style, curtain: Some(CURTAIN_CAPTION), exclusions: &exclusions, spotlights: &[] };
 
         let rgba = paint(&geometry, &curtain(MaskStyle::SolidBlack));
         assert_eq!(count(&rgba, MASK_FILL), 1280 * 720);
@@ -1025,7 +1028,8 @@ mod tests {
         let mut short = vec![0; 1280 * 720 * 4 - 1];
         let mut long = vec![0; 1280 * 720 * 4 + 4];
         for rgba in [&mut short, &mut long] {
-            let curtain = MaskPlan { style: MaskStyle::SolidBlack, curtain: true, exclusions: &[], spotlights: &[] };
+            let curtain =
+                MaskPlan { style: MaskStyle::SolidBlack, curtain: Some(""), exclusions: &[], spotlights: &[] };
             assert!(Masker::new().paint(rgba, &geometry, &curtain).is_err());
             assert!(rgba.iter().all(|&byte| byte == 0));
         }
@@ -1043,7 +1047,12 @@ mod tests {
         let plans = [
             plan(MaskStyle::OpaqueLabeled, &exclusions, &spotlights),
             plan(MaskStyle::SolidBlack, &exclusions, &[]),
-            MaskPlan { style: MaskStyle::OpaqueLabeled, curtain: true, exclusions: &[], spotlights: &[] },
+            MaskPlan {
+                style: MaskStyle::OpaqueLabeled,
+                curtain: Some(CURTAIN_CAPTION),
+                exclusions: &[],
+                spotlights: &[],
+            },
         ];
         let mut rgba = frame((1280, 720), BACKGROUND);
         let mut masker = Masker::new();

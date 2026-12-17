@@ -43,10 +43,12 @@ pub use linux_probe::{
 };
 pub use overlay::{DesktopOverlay, OverlayDrawable, OverlayError, OverlayLink, OverlayOutcome, OverlayState};
 pub use privacy::{
-    AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, DesktopRect, ExclusionRect, Hotkey,
-    InputGate, InputGateConfig, MaskGeometry, MaskPlan, MaskStyle, Masker, NormalizedRect, PixelRect, PolicyEdit,
-    PolicyError, PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState,
-    PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope, SensitiveAppPreset, Shield, WindowIdentity,
+    AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, DesktopRect, EncodedMask,
+    ExclusionRect, FrameMask, Hotkey, InputGate, InputGateConfig, MaskGeometry, MaskPlan, MaskSource, MaskStyle,
+    Masker, NormalizedRect, PixelRect, PolicyEdit, PolicyError, PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyHealth,
+    PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionKind,
+    RegionMask, RuleMode, RuleScope, SensitiveAppPreset, Shield, SourceFault, Unavailable, WindowIdentity, WindowScope,
+    staleness_limit,
 };
 pub use window_tracking::{
     FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason, ResolveContext,

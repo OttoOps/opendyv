@@ -6,11 +6,18 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
+mod health;
 mod masker;
+mod provider;
+mod sources;
 
+pub use health::{EncodedMask, FrameMask, PrivacyHealth};
 pub use masker::{
     CURTAIN_CAPTION, DesktopRect, ExclusionRect, LABEL_INK, MASK_FILL, MaskGeometry, MaskPlan, Masker, PixelRect,
 };
+pub(crate) use provider::{FrameDecision, FramePlan, MaskStage};
+pub use provider::{PrivacyMaskProvider, WindowScope};
+pub use sources::{MaskSource, SourceFault, Unavailable, staleness_limit};
 
 const RECT_EDGE_TOLERANCE: f64 = 1e-9;
 
@@ -1061,6 +1068,21 @@ impl PolicyEdit {
         }
     }
 
+    /// Whether the edit can hide a pixel the stream showed. `false` only for edits that never can.
+    fn may_add_protection(&self) -> bool {
+        !matches!(
+            self,
+            Self::SetInputGate(..)
+                | Self::AddDeniedHotkey(_)
+                | Self::RemoveDeniedHotkey(_)
+                | Self::RemovePreset(_)
+                | Self::SetShield(_, false)
+                | Self::SetCurtain(false)
+                | Self::SetMaskStyle(_)
+                | Self::SetAppPolicyMode(AppPolicyMode::Denylist)
+        )
+    }
+
     fn weakened_lock(&self) -> Option<PolicyLock> {
         Some(match self {
             Self::RemoveAppRule(id) => PolicyLock::AppRule(id.clone()),
@@ -1435,6 +1457,7 @@ pub struct PrivacyPolicyState {
     policy: PrivacyPolicy,
     locks: BTreeSet<PolicyLock>,
     layers: Layers,
+    masks_pixels: bool,
 }
 
 impl PrivacyPolicyState {
@@ -1466,8 +1489,15 @@ impl PrivacyPolicyState {
         self.locks.contains(lock)
     }
 
+    /// Whether anything in this state can hide a pixel. When `false`, the masker has nothing to do.
+    pub fn masks_pixels(&self) -> bool {
+        self.masks_pixels
+    }
+
     fn build(revision: u64, layers: Layers) -> Result<Self, PolicyError> {
-        Ok(Self { revision, policy: layers.effective()?, locks: layers.locks(), layers })
+        let policy = layers.effective()?;
+        let masks_pixels = layers.curtain_active || policy.masks_pixels(Instant::now());
+        Ok(Self { revision, policy, locks: layers.locks(), layers, masks_pixels })
     }
 
     fn next(&self, edit: PolicyEdit, origin: PolicyOrigin) -> Result<Option<Self>, PolicyRefusal> {
@@ -1528,7 +1558,8 @@ impl PrivacyPolicyState {
 }
 
 /// Publishes the current [`PrivacyPolicyState`]. Readers clone the `Arc` and take no lock; writers
-/// serialize on one lock, build the next state from the current one and swap it in whole.
+/// serialize on one lock, build the next state from the current one and swap it in whole, then
+/// raise the protection epoch when the edit can add protection.
 #[derive(Clone)]
 pub struct PrivacyPolicyHandle {
     inner: Arc<HandleInner>,
@@ -1537,6 +1568,7 @@ pub struct PrivacyPolicyHandle {
 struct HandleInner {
     current: ArcSwap<PrivacyPolicyState>,
     writer: Mutex<()>,
+    health: PrivacyHealth,
 }
 
 impl PrivacyPolicyHandle {
@@ -1547,7 +1579,11 @@ impl PrivacyPolicyHandle {
     }
 
     fn from_state(state: PrivacyPolicyState) -> Self {
-        let inner = HandleInner { current: ArcSwap::from_pointee(state), writer: Mutex::new(()) };
+        let inner = HandleInner {
+            current: ArcSwap::from_pointee(state),
+            writer: Mutex::new(()),
+            health: PrivacyHealth::default(),
+        };
         Self { inner: Arc::new(inner) }
     }
 
@@ -1555,15 +1591,23 @@ impl PrivacyPolicyHandle {
         self.inner.current.load_full()
     }
 
+    pub fn health(&self) -> &PrivacyHealth {
+        &self.inner.health
+    }
+
     /// Applies one edit and returns the revision now published. An edit that changes nothing keeps
     /// the current revision; a refused edit publishes nothing.
     pub fn update(&self, edit: PolicyEdit, origin: PolicyOrigin) -> Result<u64, PolicyRefusal> {
         let _writer = self.inner.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let current = self.inner.current.load_full();
+        let grows = edit.may_add_protection();
         match current.next(edit, origin)? {
             Some(next) => {
                 let revision = next.revision;
                 self.inner.current.store(Arc::new(next));
+                if grows {
+                    self.inner.health.raise_protect_epoch();
+                }
                 Ok(revision)
             }
             None => Ok(current.revision),
@@ -1574,8 +1618,13 @@ impl PrivacyPolicyHandle {
 impl Default for PrivacyPolicyHandle {
     fn default() -> Self {
         let layers = Layers::default();
-        let state =
-            PrivacyPolicyState { revision: 0, policy: PrivacyPolicy::default(), locks: BTreeSet::new(), layers };
+        let state = PrivacyPolicyState {
+            revision: 0,
+            policy: PrivacyPolicy::default(),
+            locks: BTreeSet::new(),
+            layers,
+            masks_pixels: false,
+        };
         Self::from_state(state)
     }
 }
@@ -2035,6 +2084,47 @@ mod tests {
         );
         let coding = PrivacyProfile::Coding.template();
         assert!(coding.app_decision(&window("org.example.Editor", "app/.env - Editor"), Instant::now()).is_protected());
+    }
+
+    #[test]
+    fn edits_that_can_hide_pixels_raise_the_protect_epoch_after_publishing() {
+        let handle = handle(PrivacyPolicy::default());
+        let session = RuleScope::Session;
+        let chat = region("chat", RegionKind::Spotlight, None, [0.5, 0.5, 0.25, 0.25], session);
+        let password_managers = SensitiveAppPreset::PasswordManagers;
+        let steps = [
+            (PolicyEdit::AddRegion(chat), 1),
+            (PolicyEdit::SetCurtain(true), 2),
+            (PolicyEdit::SetCurtain(false), 2),
+            (PolicyEdit::SetShield(Shield::MaskSelf, true), 3),
+            (PolicyEdit::SetShield(Shield::MaskSelf, false), 3),
+            (PolicyEdit::SetMaskStyle(MaskStyle::SolidBlack), 3),
+            (PolicyEdit::SetInputGate(InputGate::ConfirmOnAppSwitch, true), 3),
+            (PolicyEdit::AddDeniedHotkey(hotkey("super+l")), 3),
+            (PolicyEdit::AddPreset(password_managers), 4),
+            (PolicyEdit::AddPreset(password_managers), 4),
+            (PolicyEdit::RemovePreset(password_managers), 4),
+            (PolicyEdit::SetAppPolicyMode(AppPolicyMode::Allowlist), 5),
+            (PolicyEdit::SetAppPolicyMode(AppPolicyMode::Denylist), 5),
+            (PolicyEdit::RemoveRegion("chat".into()), 6),
+            (PolicyEdit::RemoveRegion("chat".into()), 6),
+        ];
+        for (edit, epoch) in steps {
+            let _ = handle.update(edit.clone(), PolicyOrigin::Session);
+            assert_eq!(handle.health().protect_epoch(), epoch, "after {edit:?}");
+        }
+    }
+
+    #[test]
+    fn an_edit_commits_above_any_epoch_the_masker_raised_from_older_state() {
+        let handle = handle(PrivacyPolicy::default());
+        let health = handle.health();
+        let stale = handle.load();
+        assert_eq!(health.raise_protect_epoch_from(0).unwrap(), Some(1));
+        handle.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+        assert_eq!(health.protect_epoch(), 2, "the masker's stamp of 1 is dropped once the edit commits");
+        assert!(!stale.masks_pixels() && handle.load().masks_pixels());
+        assert_eq!(health.raise_protect_epoch_from(1).unwrap(), None, "a masker that read 1 loads the state again");
     }
 
     #[test]

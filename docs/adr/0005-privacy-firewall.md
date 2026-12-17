@@ -153,8 +153,13 @@ sees" preview. The ghost launcher preview (`GhostPreview::publish`, called
 from `capture/screencopy.rs` before encoding) stays the user's own
 unmasked view.
 
-With no active rule, shield, lens or curtain, step 3 is one load and one
-check, and steps 4, 6 and 7 do nothing.
+With no active rule, shield, lens or curtain, and no workspace or display
+the session excludes, step 3 loads the epoch, the state and the session's
+window scope, checks one flag the state computes when it is published and
+whether the scope excludes anything, and steps 4 and 6 do nothing.
+Step 7 then forces an IDR only while a keyframe at the current epoch is
+still unwritten (see "IDR rule"), which happens only after an edit that
+could add protection.
 
 Annotations from `OverlayState` (#216) are painted onto the source frame
 in step 2, before resampling. The mask in step 6 therefore covers any
@@ -266,10 +271,23 @@ An IDR codes the frame from its own pixels only. Protection grows when:
 
 Every growth increases `protect_epoch` in `PrivacyHealth`, a counter that
 never goes down. The handle increases it when it publishes an edit that
-adds protection. The masker increases it, before encoding, when a
-snapshot, a shield source or a fail-closed switch adds protection. The
-policy revision alone cannot serve here, because a new window or a
-password field adds protection without a policy edit.
+can add protection: every edit except turning a shield, the curtain or
+allowlist mode off, removing a preset, changing the mask style, and
+editing input gates or denied hotkeys. Telling exactly which edits grow
+the mask would take the window snapshot, and a spare increase costs only
+an IDR. The masker increases it, before encoding, when a snapshot, a
+shield source or a fail-closed switch adds protection. The policy
+revision alone cannot serve here, because a new window or a password
+field adds protection without a policy edit.
+
+The masker finds growth by comparing the encoded pixels it masks with
+those the previous encoded frame masked. A pixel masked now that the
+previous frame showed is growth, and a previous frame of another size,
+or none, counts as showing everything. This covers what the handle
+cannot see: a snapshot or shield source change, a temporary rule
+lapsing, and the switch to fail-closed frames. A fail-closed frame after
+a curtain frame is no growth, because the reference already shows
+nothing.
 
 The epoch increase is the commit point. Under the writer lock, the handle
 swaps in the new state first and then increases the epoch with release
@@ -279,13 +297,25 @@ frame with the epoch it read, so a frame stamped with the new epoch always
 enforced the new state. A frame stamped with the old epoch may carry
 either state and is dropped once the epoch moves. When the masker itself
 adds protection, it increases the epoch before it paints and stamps that
-frame with the new value.
+frame with the new value. It increases it by compare-and-swap from the
+value it read and, when another writer moved the epoch first, loads the
+state again, so its stamp never runs ahead of the state it enforced. The
+handle increases the epoch after its swap from whatever value it then
+holds, so an edit always commits above any value the masker took from an
+older state, and the masker's frame is dropped once the edit commits.
+When the epoch already moved since the previous frame, that increase
+covers the growth and the masker adds none.
 
-On X11, a move or resize of a window that the previous frame already
-protected is no growth. The reference held that window's mask, never its
-pixels, and the pixels its new position covers were allowed content when
-the reference was encoded. Dragging a hidden window would otherwise make
-every frame an IDR.
+A move or resize of a window that the previous frame already protected
+is no growth. The reference held that window's mask, never its pixels,
+and the pixels its new position covers were allowed content when the
+reference was encoded. Dragging a hidden window would otherwise make
+every frame an IDR. The masker tells a move from a new window by the
+identity the tracker gives each protected rectangle, which stays the same
+across moves and resizes. A newly masked pixel is still growth when any
+rectangle covering it has no identity, as regions and shield rectangles
+do, or protects a window the previous frame did not. Outside X11 a moving
+window masks the whole frame (below), so the saving is mostly on X11.
 
 An IDR only takes effect once it reaches the service, and frames encoded
 before the growth may still wait in the runner's channel. Each
@@ -350,10 +380,12 @@ until the next read reports it, which is within that limit.
 When a required source fails or goes stale, the masker:
 
 1. encodes a curtain frame as an IDR: the whole frame solid black, with a
-   caption that names the kind of failure and nothing else,
+   caption that names the kind of failure and nothing else, drawn
+   whatever the mask style,
 2. sets the shared fail-closed flag, so the input gate releases held input
    and refuses every input command with `mask_source_unavailable`,
-3. reports a local `SessionEvent` that names the source,
+3. records the failed source in `PrivacyHealth`, from which the runner
+   reports a local `SessionEvent` that names it,
 4. keeps sending curtain frames, so the session and the WebRTC peer stay
    up, until the source recovers or the user removes the rule that needs
    it.
@@ -389,20 +421,29 @@ stream on their own. The service cannot lift it.
   `taken_at`, `capability`, the windows from top to bottom, and the focused
   window. A failed query publishes a failed state, never an empty `Full`
   snapshot.
-- `PrivacyHealth` holds the runtime flags: the fail-closed reason,
-  `protect_epoch`, and the epoch of the last keyframe the send path wrote.
+- `PrivacyHealth`, which the handle carries, holds the runtime flags: the
+  fail-closed reason, `protect_epoch`, the epoch of the last keyframe the
+  send path wrote, and the last `FrameMask`.
 - `ProtectedSet::resolve(policy, snapshot, context)` is a pure function
   in `opendyv-platform`. The context carries the current time, the
-  snapshot age limit, the known-window set the unknown-window shield
-  checks, and the workspaces and displays the session excludes. It
-  returns the protected rectangles in desktop coordinates, each with a
-  reason code and a label, and the protection it decided for every window
-  in the snapshot, so the gate can check a focused window that has no
-  rectangle.
+  display whose region masks apply, the snapshot age limit, the
+  known-window set the unknown-window shield checks, and the workspaces
+  and displays the session excludes. It returns the protected rectangles
+  in desktop coordinates, each with a reason code and a label, the
+  spotlight boxes, and the protection it decided for every window in the
+  snapshot, so the gate can check a focused window that has no rectangle.
   When the policy needs a source it lacks, it returns `Unavailable`
   instead. The masker and the input gate both call it, so they cannot
-  disagree about what is protected. #183 adds region masks to its inputs
-  and #187 adds the lens.
+  disagree about what is protected. #187 adds the lens.
+- Region masks need no snapshot. An exclusion becomes a rectangle without
+  a window, with the `MaskedRegion` reason, widened to every pixel its
+  edges touch. A spotlight box narrows to the pixels wholly inside it, and
+  while any box is set every point outside the boxes is protected.
+- The curtain and the shields whose sources #185 adds sit outside the
+  resolver for now. The masker checks the curtain first and needs no
+  source for it. Until #185 lands, an enabled password-field,
+  secret-pattern or screen-lock shield counts as a missing source, so its
+  frames fail closed.
 - A protected window's rectangles are its full bounds less the parts that
   shown windows above it cover, counting only the windows the tracker
   marks `is_opaque`. A translucent window, or one the tracker cannot vouch
@@ -424,9 +465,16 @@ stream on their own. The service cannot lift it.
   display, the self mask or the notification shield holds it or one of
   its owners, since an approval could not show it. A new window held back
   only by the allowlist, its own or its owners', is listed.
-- `FrameMask` is what the masker published for its last encoded frame: the
-  policy revision, the protection epoch, the snapshot serial, the encoded
-  rectangles and their desktop footprint.
+- `PrivacyMaskProvider` is what `H264ScreenCapturer` masks with: the
+  handle, the tracker's `WindowSnapshotPublisher`, and the session's
+  `WindowScope`, which holds the known windows and the excluded workspaces
+  and displays the context needs.
+- `FrameMask` describes the last encoded frame: the policy revision, the
+  protection epoch, the snapshot serial, the encoded rectangles and their
+  desktop footprint, which is every desktop point whose encoded pixel the
+  frame masked. Every encoded frame has one, empty when nothing is masked.
+  The masker stores a new one only when a field changes, so an unchanged
+  frame keeps the previous value.
 
 #### Runner wiring
 
