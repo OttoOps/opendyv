@@ -322,11 +322,11 @@ before the growth may still wait in the runner's channel. Each
 `EncodedVideoFrame` carries the epoch it enforced. The send path in
 `runner.rs` reads `protect_epoch` as it takes each frame from the
 channel, drops any frame stamped with an older epoch, and records in
-`PrivacyHealth` the epoch of each keyframe it writes. The masker forces an
-IDR on every frame until a keyframe at the current epoch has been
-written, so a dropped flush frame is replaced by the next one. A write
-already in progress when the epoch increases is not recalled, so at most
-that one frame leaves after the growth. A delivered IDR lost on the
+`PrivacyHealth` the epoch of each keyframe once its write succeeds. The
+masker forces an IDR on every frame until a keyframe at the current epoch
+has been written, so a dropped flush frame is replaced by the next one. A
+write already in progress when the epoch increases is not recalled, so at
+most that one frame leaves after the growth. A delivered IDR lost on the
 network falls back to the cadence (every `2 * fps` frames, which is two
 seconds). The transceiver does not handle picture-loss requests today.
 
@@ -450,8 +450,13 @@ When a required source fails or goes stale, the masker:
    whatever the mask style,
 2. sets the shared fail-closed flag, so the input gate releases held input
    and refuses every input command with `mask_source_unavailable`,
-3. records the failed source in `PrivacyHealth`, from which the runner
-   reports a local `SessionEvent` that names it,
+3. records the failed source in `PrivacyHealth` and stamps it on each
+   curtain frame, and the runner reports a local `SessionEvent::Privacy`
+   that names it, and another without a source once it recovers, as the
+   stamp changes on the frames it takes from the channel. The capture
+   worker drops frames while the channel is full, but it holds a frame
+   whose stamp differs from the last one it queued until there is room,
+   so neither change is lost,
 4. keeps sending curtain frames, so the session and the WebRTC peer stay
    up, until the source recovers or the user removes the rule that needs
    it.
@@ -636,6 +641,28 @@ the session stops with an error that names the supported alternatives,
 before any frame is encoded or any offer is sent. Procedure runs, MCP
 sessions (#191) and ghost sessions get the same binding. A ghost session's
 tracker uses the ghost's own sway IPC socket.
+
+As built in #183:
+
+- The handle comes from the saved preferences and `CliPrivacy`, which no
+  flag fills yet. A session whose preferences cannot be loaded stops with
+  an error that quotes nothing from the file, because an MCP client reads
+  it, and points at `opendyv doctor` for the reason. The masker is bound
+  before the probe frame.
+- A session on the user's desktop picks its tracker the way
+  `probe_window_tracking` does. A thread reads it twice per frame
+  interval, no more often than every 5 ms, and only while the policy
+  needs window tracking, so a session without window rules never queries
+  the window system. Ghost sessions have no tracker until #191, so their
+  window rules refuse to start.
+- The check before signaling refuses an enabled shield whose source does
+  not exist yet (#185). It then reads the tracker once and resolves the
+  policy as the first frame would, so a missing, failed, identity-only or
+  notification-blind source stops the session with the resolver's reason.
+  The check runs with `--no-video` too, since the input gate (#186) will
+  need the same sources.
+- A capture cancelled while it waits for a window snapshot, at startup or
+  mid-session, is shutdown: the capture worker returns without an error.
 
 #### Unviewable and unaddressable
 

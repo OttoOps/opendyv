@@ -324,22 +324,30 @@ before anything is sent to it:
   answers report an error without dumping their content, though the earlier
   debug answer log at `RUST_LOG=debug` can still contain the redacted SDP.
 
-## Planned: privacy firewall
-
-**Nothing in this section ships yet.** Today `opendyv` streams
-everything on the selected display, and live input can reach any window
-on it. Close or move anything you don't want to share before you connect,
-and use `--dry-run` to keep input off.
+## Privacy firewall
 
 [ADR-0005](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0005-privacy-firewall.md)
 and [epic #180](https://github.com/OttoOps/opendyv/issues/180) describe a
-privacy firewall. Once it ships, windows and screen regions you choose
-will be painted opaque before H.264 encoding, and input aimed at them will
-be refused before any input backend runs, whether or not Skydive asks for
-a confirmation. Where the compositor doesn't report window positions,
-rules that need them will stop the session before it connects instead of
-streaming unmasked pixels. None of these protections exist yet. This page
-will describe each one when it ships.
+privacy firewall, and part of it ships now. Every session reads the
+privacy preferences file that `opendyv doctor` names, and paints the
+screen regions and windows that its active profile protects opaque before
+H.264 encoding:
+
+- Region masks and spotlights work on every desktop.
+- App and title rules, presets, and the unknown-window, notification and
+  self shields need window positions. opendyv reads them on X11 and on
+  Sway. Elsewhere, and in `--ghost` sessions for now, a profile that has
+  them stops the session before it connects.
+- The password-field, secret-pattern and screen-lock shields have no
+  detector yet. A profile that turns one on stops the session before it
+  connects. The Strict, Coding and Single-App profiles all do.
+- When a source the profile needs fails during a session, the video shows
+  a curtain that names the failure until the source recovers.
+
+There is no settings screen yet, and input aimed at a masked area is not
+refused yet: live input can still reach any window. Close or move anything
+you don't want to share before you connect, and use `--dry-run` to keep
+input off.
 
 ## Reporting a vulnerability
 
