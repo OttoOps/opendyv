@@ -117,9 +117,15 @@ pub struct CliPrivacy {
     pub restrictions: Vec<PolicyEdit>,
 }
 
+#[derive(Debug)]
+pub struct LauncherPolicy {
+    pub handle: PrivacyPolicyHandle,
+    pub tracks_windows: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PrivacyOptions {
-    pub launcher_policy: Option<Arc<OnceLock<PrivacyPolicyHandle>>>,
+    pub launcher_policy: Option<Arc<OnceLock<LauncherPolicy>>>,
     pub cli: CliPrivacy,
     pub preferences: Option<Preferences>,
     pub audit_window_titles: bool,
@@ -145,11 +151,7 @@ impl PrivacyOptions {
             Some(preferences) => preferences.clone(),
             None => Preferences::load(&preferences_path()?)?.unwrap_or_default(),
         };
-        let handle = preferences.policy_handle(&self.cli)?;
-        if let Some(slot) = &self.launcher_policy {
-            let _ = slot.set(handle.clone());
-        }
-        Ok(handle)
+        preferences.policy_handle(&self.cli)
     }
 
     /// The window tracker for a session on the user's own desktop. Tests stand in a desktop that
@@ -252,6 +254,7 @@ impl Preferences {
 pub enum ProfileEdit {
     Switch(PrivacyProfile),
     Policy(PolicyEdit),
+    Session(PolicyEdit),
     Import { name: PrivacyProfile, json: String },
     Create { name: PrivacyProfile, template: PrivacyProfile },
     Duplicate { name: PrivacyProfile, source: PrivacyProfile },
@@ -309,6 +312,10 @@ impl Preferences {
                 }
                 let policy = imported.profiles.get(&imported.active_profile).ok_or(ProfileEditError::InvalidImport)?;
                 next.insert_profile(name, policy.clone())?;
+            }
+            ProfileEdit::Session(edit) => {
+                handle.update(edit, PolicyOrigin::Session)?;
+                return Ok(());
             }
             ProfileEdit::Policy(edit) => {
                 live = Some(edit);
@@ -702,6 +709,7 @@ mod tests {
 
     fn rule(id: &str, mode: RuleMode, scope: RuleScope) -> AppRule {
         AppRule {
+            enabled: true,
             id: id.into(),
             label: format!("{id} label"),
             mode,

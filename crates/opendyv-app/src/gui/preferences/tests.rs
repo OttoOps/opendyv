@@ -2,7 +2,10 @@ use super::*;
 use crate::preferences::PrivacyOptions;
 use crate::runner::SessionPrivacy;
 use egui::{Event, FullOutput, Modifiers, Pos2};
-use opendyv_platform::{DisplayInfo, PolicyOrigin, PrivacyPolicy};
+use opendyv_platform::{
+    AppMatch, AppPolicyMode, AppRule, DisplayInfo, MaskStyle, NormalizedRect, PolicyOrigin, PrivacyPolicy, RegionKind,
+    RegionMask, RuleMode, RuleScope, SensitiveAppPreset, WindowIdentity,
+};
 
 struct Launcher {
     _dir: tempfile::TempDir,
@@ -366,4 +369,204 @@ async fn invalid_patterns_do_not_echo_input_save_or_change_the_live_policy() {
         assert_eq!(app.runner.load(), live);
         assert_eq!(app.disk(), before);
     }
+}
+
+#[tokio::test]
+async fn applications_explain_missing_tracking_and_show_the_actual_preset_matches() {
+    let mut app = Launcher::new(CliPrivacy::default()).await;
+    app.ctx.global_style_mut(|style| style.animation_time = 0.0);
+    app.click("Applications");
+    app.position("Global window tracking unavailable");
+    app.position("Alternatives include Portal App Lens, region masks, the panic curtain and --ghost.");
+    app.editor.tracks_windows = Some(true);
+    let out = app.click("Matches");
+    assert!(
+        out.shapes
+            .iter()
+            .all(|s| !matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("tracking unavailable")))
+    );
+    for (field, value) in SensitiveAppPreset::PasswordManagers.match_list() {
+        app.position(&format!("{field} = {value}"));
+    }
+    app.click("Matches");
+    for (preset, label) in SensitiveAppPreset::ALL.into_iter().zip([
+        "Password managers",
+        "2FA authenticators",
+        "Authentication prompts",
+        "Private browsing titles",
+        "Chat & mail",
+        "Terminals",
+    ]) {
+        for enabled in [true, false] {
+            app.click(label);
+            assert_eq!(app.runner.load().policy().presets.contains(&preset), enabled);
+        }
+    }
+}
+
+#[tokio::test]
+async fn named_and_title_rules_edit_in_place_and_toggle_enforcement() {
+    let mut app = Launcher::new(CliPrivacy::default()).await;
+    app.click("Applications");
+    app.click("New rule");
+    let before = app.runner.load();
+    app.press("Add rule");
+    assert!(app.editor.fields.error.is_some());
+    assert_eq!(before, app.runner.load());
+    let draft = app.editor.fields.apps.draft.as_mut().unwrap();
+    draft.label = "Vault".into();
+    draft.matcher.app_id = Some("org.example.Vault".into());
+    app.click("Add rule");
+    let window = WindowIdentity { app_id: Some("org.example.Vault"), title: Some("Bank"), ..Default::default() };
+    let protected =
+        |state: &PrivacyPolicyState| state.policy().app_decision(&window, std::time::Instant::now()).is_protected();
+    let first = app.runner.load();
+    assert!(protected(&first));
+    app.click("Edit");
+    let draft = app.editor.fields.apps.draft.as_mut().unwrap();
+    draft.matcher.title_glob = Some("*Bank*".into());
+    let out = app.click("Save rule");
+    assert!(out.shapes.iter().all(|s| !matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("Bank"))));
+    let updated = app.runner.load();
+    assert_eq!(updated.revision(), first.revision() + 1);
+    assert_eq!(updated.policy().app_rules[0].id, first.policy().app_rules[0].id);
+    assert!(protected(&updated));
+    assert!(!updated.policy().app_rules[0].matcher.matches(&WindowIdentity { title: Some("Other"), ..window }));
+    app.click("Enabled");
+    assert!(!protected(&app.runner.load()));
+    assert!(!app.runner.load().masks_pixels());
+    app.click("Enabled");
+    assert!(protected(&app.runner.load()));
+    app.click("Remove");
+    assert!(app.runner.load().policy().app_rules.is_empty());
+    app.click("Allowlist");
+    assert_eq!(app.runner.load().policy().app_policy_mode, AppPolicyMode::Allowlist);
+    assert!(protected(&app.runner.load()));
+    app.click("New rule");
+    app.editor.fields.apps.draft.as_mut().unwrap().matcher.title_glob = Some("*Bank*".into());
+    app.click("Add rule");
+    assert!(!protected(&app.runner.load()));
+    app.click("Enabled");
+    assert!(protected(&app.runner.load()));
+    app.click("Remove");
+    app.click("Denylist");
+    assert!(!protected(&app.runner.load()));
+}
+
+fn zone(kind: RegionKind, scope: RuleScope) -> RegionMask {
+    RegionMask {
+        id: "z1".into(),
+        label: "Corner".into(),
+        display: Some("DP-1".into()),
+        enabled: true,
+        rect: NormalizedRect::new(0.5, 0.25, 0.5, 0.75).unwrap(),
+        kind,
+        scope,
+    }
+}
+
+#[tokio::test]
+async fn only_promotion_persists_a_session_zone() {
+    let mut app = Launcher::new(CliPrivacy::default()).await;
+    let before = app.disk();
+    let region = zone(RegionKind::Exclude, RuleScope::Session);
+    app.runner.update(PolicyEdit::AddRegion(region.clone()), PolicyOrigin::Session).unwrap();
+    app.click("Desktop Regions");
+    app.position("Corner");
+    app.position("DP-1 · x 0.5  y 0.25  width 0.5  height 0.75");
+    app.position("Exclude · Session only");
+    app.click("Enabled");
+    assert!(!app.runner.load().policy().regions[0].enabled);
+    app.click("Delete");
+    assert!(app.runner.load().policy().regions.is_empty());
+    assert_eq!(app.disk(), before);
+    let revision = app.runner.update(PolicyEdit::AddRegion(region.clone()), PolicyOrigin::Session).unwrap();
+    app.click("Solid black");
+    assert_eq!(app.runner.load().policy().mask_style, MaskStyle::SolidBlack);
+    assert!(app.disk().profile(&PrivacyProfile::Default).unwrap().regions.is_empty());
+    app.click("Promote to permanent");
+    let promoted = app.runner.load();
+    assert_eq!(promoted.revision(), revision + 2);
+    assert_eq!(promoted.policy().regions, [RegionMask { scope: RuleScope::Persistent, ..region }]);
+    assert_eq!(promoted.persistent_policy(), promoted.policy());
+    app.position("Exclude · Saved");
+    app.click("Enabled");
+    assert!(!app.runner.load().policy().regions[0].enabled);
+    app.click("Delete");
+    assert!(app.runner.load().policy().regions.is_empty());
+    app.click("Opaque labeled");
+    assert_eq!(app.runner.load().policy().mask_style, MaskStyle::OpaqueLabeled);
+}
+
+#[tokio::test]
+async fn launch_rules_presets_and_regions_cannot_be_changed_or_promoted() {
+    let mut app = Launcher::new(CliPrivacy::default()).await;
+    let rule = AppRule {
+        id: "cli-deny-title-1".into(),
+        label: String::new(),
+        mode: RuleMode::Deny,
+        enabled: true,
+        matcher: AppMatch { title_glob: Some("*Bank*".into()), ..Default::default() },
+        scope: RuleScope::Session,
+    };
+    let region = zone(RegionKind::Spotlight, RuleScope::Session);
+    for edit in [
+        PolicyEdit::AddAppRule(rule.clone()),
+        PolicyEdit::AddPreset(SensitiveAppPreset::PasswordManagers),
+        PolicyEdit::SetAppPolicyMode(AppPolicyMode::Allowlist),
+        PolicyEdit::AddRegion(region.clone()),
+        PolicyEdit::SetMaskStyle(MaskStyle::SolidBlack),
+    ] {
+        app.runner.update(edit.clone(), PolicyOrigin::Cli).unwrap();
+        app.cli.restrictions.push(edit);
+    }
+    let before = app.disk();
+    let locked = app.runner.load();
+    app.click("Applications");
+    app.position(LOCK);
+    for label in ["Denylist", "Enabled", "Edit", "Remove", "Password managers"] {
+        app.click(label);
+        assert!(app.editor.fields.apps.draft.is_none());
+    }
+    app.click("Desktop Regions");
+    app.position(LOCK);
+    app.position("Spotlight · Session only");
+    for label in ["Opaque labeled", "Enabled", "Promote to permanent", "Delete"] {
+        app.click(label);
+    }
+    assert!(app.runner.update(PolicyEdit::PromoteRegion(region.id), PolicyOrigin::Profile).is_err());
+    assert!(
+        app.runner
+            .update(PolicyEdit::UpdateAppRule(AppRule { enabled: false, ..rule }), PolicyOrigin::Session)
+            .is_err()
+    );
+    assert_eq!(before, app.disk());
+    assert_eq!(locked, app.runner.load());
+    app.click("Applications");
+    app.click("Terminals");
+    let saved = app.disk().profile(&PrivacyProfile::Default).unwrap();
+    assert_eq!(saved.app_rules, []);
+    assert!(saved.regions.is_empty());
+    assert_eq!(saved.presets, [SensitiveAppPreset::Terminals].into());
+    assert_eq!(app.runner.load().policy().regions.len(), 1);
+    assert_eq!(app.runner.load().policy().app_rules.len(), 1);
+}
+
+#[tokio::test]
+async fn promoting_a_session_override_replaces_only_its_saved_zone() {
+    let mut app = Launcher::new(CliPrivacy::default()).await;
+    let original = zone(RegionKind::Exclude, RuleScope::Persistent);
+    app.editor.apply(&app.cli, ProfileEdit::Policy(PolicyEdit::AddRegion(original))).unwrap();
+    let moved = zone(RegionKind::Spotlight, RuleScope::Session);
+    app.runner.update(PolicyEdit::UpdateRegion(moved.clone()), PolicyOrigin::Session).unwrap();
+    app.click("Desktop Regions");
+    app.position("This session overrides a saved zone. Promotion replaces the saved zone.");
+    app.click("Promote to permanent");
+    let promoted = app.runner.load();
+    assert_eq!(promoted.policy().regions, [RegionMask { scope: RuleScope::Persistent, ..moved }]);
+    assert_eq!(promoted.persistent_policy(), promoted.policy());
+    app.runner.update(PolicyEdit::RemoveRegion("z1".into()), PolicyOrigin::Session).unwrap();
+    app.position("Removed for this session. Editing restores the saved zone.");
+    app.click("Enabled");
+    assert_eq!(app.runner.load().policy(), promoted.policy());
 }

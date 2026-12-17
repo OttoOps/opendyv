@@ -239,6 +239,7 @@ impl Windows {
 fn deny_vault() -> PrivacyPolicy {
     PrivacyPolicy {
         app_rules: vec![AppRule {
+            enabled: true,
             id: "vault".into(),
             label: "Vault".into(),
             mode: RuleMode::Deny,
@@ -835,6 +836,7 @@ fn an_allow_rule_that_lapses_while_the_masker_waits_for_a_snapshot_no_longer_sho
     let provider =
         windows.provider(PrivacyPolicy { app_policy_mode: AppPolicyMode::Allowlist, ..PrivacyPolicy::default() });
     let allow = AppRule {
+        enabled: true,
         id: "vault".into(),
         label: "Vault".into(),
         mode: RuleMode::Allow,

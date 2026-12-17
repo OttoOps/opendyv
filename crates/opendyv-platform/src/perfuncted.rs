@@ -1905,6 +1905,7 @@ mod tests {
     /// A provider that denies the vault app, with the publisher it reads windows from.
     fn denying_vault() -> (Arc<PrivacyMaskProvider>, WindowSnapshotPublisher) {
         let deny = AppRule {
+            enabled: true,
             id: "vault".into(),
             label: "Vault".into(),
             mode: RuleMode::Deny,

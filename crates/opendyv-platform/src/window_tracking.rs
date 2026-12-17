@@ -985,7 +985,7 @@ impl ProtectedSet {
         let shields = &policy.shields;
         policy.app_policy_mode == AppPolicyMode::Allowlist
             || !policy.presets.is_empty()
-            || policy.app_rules.iter().any(|rule| rule.mode == RuleMode::Deny && rule.scope.is_active(now))
+            || policy.app_rules.iter().any(|rule| rule.mode == RuleMode::Deny && rule.is_active(now))
             || shields.mask_self
             || shields.mask_notifications
             || shields.mask_unknown_windows
@@ -1371,9 +1371,7 @@ impl<'a> Resolver<'a> {
         std::iter::once(index).chain(self.owners[index].iter().copied()).any(|candidate| {
             let identity = windows[candidate].identity();
             self.policy.app_rules.iter().any(|rule| {
-                rule.mode == RuleMode::Allow
-                    && rule.scope.is_active(self.context.now)
-                    && rule.matcher.matches(&identity)
+                rule.mode == RuleMode::Allow && rule.is_active(self.context.now) && rule.matcher.matches(&identity)
             })
         })
     }
@@ -1432,6 +1430,7 @@ mod tests {
     fn deny(label: &str, app_id: &str) -> AppRule {
         let matcher = AppMatch { app_id: Some(app_id.into()), ..AppMatch::default() };
         AppRule {
+            enabled: true,
             id: format!("deny-{app_id}"),
             label: label.into(),
             mode: RuleMode::Deny,
@@ -1443,6 +1442,7 @@ mod tests {
     fn allow(app_id: &str) -> AppRule {
         let matcher = AppMatch { app_id: Some(app_id.into()), ..AppMatch::default() };
         AppRule {
+            enabled: true,
             id: format!("allow-{app_id}"),
             label: app_id.into(),
             mode: RuleMode::Allow,
@@ -1743,6 +1743,16 @@ mod tests {
         assert_eq!(on.rects()[0].protection.label, "opendyv");
         assert!(on.rect_at(10, 10).is_some());
         assert!(on.rect_at(450, 10).is_none());
+    }
+
+    #[test]
+    fn disabled_allow_rules_do_not_reveal_unknown_windows() {
+        let editor = app(1, 1, WindowRect::new(0, 0, 800, 600), "org.example.Editor");
+        let shields = AutoShieldConfig { mask_unknown_windows: true, ..AutoShieldConfig::default() };
+        let disabled = AppRule { enabled: false, ..allow("org.example.Editor") };
+        let policy = policy_with(vec![disabled], shields);
+        let masked = resolve_with(&policy, &snapshot(vec![editor]), &KnownWindows::default(), &BTreeSet::new());
+        assert_eq!(masked.pending(), [WindowId(1)]);
     }
 
     #[test]

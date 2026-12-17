@@ -125,6 +125,7 @@ fn probe() -> Result<WindowsProbe> {
     let probe_query = query.clone();
     let snapshot = WindowSnapshot::new(1, query).context("the tracker's reading is not a valid snapshot")?;
     let deny = |id: &str, matcher: AppMatch| AppRule {
+        enabled: true,
         id: id.into(),
         label: "Tracker front".into(),
         mode: RuleMode::Deny,

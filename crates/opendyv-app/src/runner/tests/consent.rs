@@ -440,6 +440,7 @@ async fn an_approved_ask_is_audited_once_and_nothing_is_refused() {
 
 fn deny_mail() -> PrivacyPolicy {
     let rule = AppRule {
+        enabled: true,
         id: "mail".into(),
         label: "Inbox".into(),
         mode: RuleMode::Deny,

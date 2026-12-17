@@ -1258,7 +1258,14 @@ mod tests {
     }
 
     fn rule(id: &str, mode: RuleMode, matcher: AppMatch) -> AppRule {
-        AppRule { id: id.into(), label: format!("Rule {id}"), mode, matcher, scope: RuleScope::Persistent }
+        AppRule {
+            enabled: true,
+            id: id.into(),
+            label: format!("Rule {id}"),
+            mode,
+            matcher,
+            scope: RuleScope::Persistent,
+        }
     }
 
     fn deny_vault() -> PrivacyPolicy {

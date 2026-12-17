@@ -54,6 +54,7 @@ fn left_half() -> RegionMask {
 
 fn deny_vault(scope: RuleScope) -> AppRule {
     AppRule {
+        enabled: true,
         id: "vault".into(),
         label: "Vault".into(),
         mode: RuleMode::Deny,
