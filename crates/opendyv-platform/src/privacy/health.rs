@@ -88,7 +88,7 @@ impl FrameMask {
     pub fn masks_point(&self, x: f64, y: f64) -> bool {
         let (width, height) = self.mask.size();
         let pixel = |value: f64, start: f64, end: f64, pixels: u32| {
-            let offset = (value - start) / (end - start) * f64::from(pixels);
+            let offset = (value - start) * f64::from(pixels) / (end - start);
             (0.0..f64::from(pixels)).contains(&offset).then_some(offset as u32)
         };
         match (pixel(x, self.area.x0, self.area.x1, width), pixel(y, self.area.y0, self.area.y1, height)) {
@@ -339,6 +339,27 @@ mod tests {
         assert!(!mask.masks_point(-1280.0 + 256.0, 72.0));
         assert!(!mask.masks_point(-1280.0 + 127.9, 72.0));
         assert!(!mask.masks_point(5.0, 72.0) && !mask.masks_point(f64::NAN, 72.0));
+    }
+
+    #[test]
+    fn frame_mask_footprint_starts_on_the_leading_edge_of_each_pixel() {
+        for width in [1920, 1280] {
+            for x in 0..width {
+                let mut mask = EncodedMask::default();
+                mask.clear((width, 4));
+                mask.exclusions.push(rect(x, 0, x + 1, 4));
+                mask.windows.push(None);
+                let frame = FrameMask {
+                    revision: 0,
+                    protect_epoch: 0,
+                    snapshot_serial: None,
+                    area: DesktopRect::from_origin_size(0.0, 0.0, 1920.0, 4.0),
+                    mask,
+                };
+                let edge = f64::from(x) * 1920.0 / f64::from(width);
+                assert!(frame.masks_point(edge, 0.0), "pixel {x} of {width}");
+            }
+        }
     }
 
     #[test]
