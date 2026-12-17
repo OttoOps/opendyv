@@ -15,7 +15,7 @@ use super::{
 use crate::PlatformError;
 use crate::capture::CaptureGeometry;
 use crate::display::DisplayInfo;
-use crate::lens::Lens;
+use crate::lens::{Lens, LensPause};
 use crate::window_tracking::{
     BracketError, CaptureSpan, KnownWindows, ProtectedSet, ResolveContext, WindowId, WindowRect, WindowSnapshot,
     WindowSourceUnavailable,
@@ -352,12 +352,12 @@ impl AccessibilityHistory {
 }
 
 /// The App Lens a frame is captured for. `Shown` carries the lens and the desktop rectangle the
-/// frame was cropped to; `Paused` is a lens that shows nothing, such as one whose crop cannot be
-/// encoded.
+/// frame was cropped to; `Paused` is a lens that shows nothing, with the reason it paused, or none
+/// when its crop cannot be encoded.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum LensFrame<'a> {
     Off,
-    Paused,
+    Paused(Option<LensPause>),
     Shown(&'a Lens, WindowRect),
 }
 
@@ -396,7 +396,7 @@ pub(crate) struct MaskStage {
     fail_closed: Option<Unavailable>,
     fail_caption: String,
     moving: bool,
-    lens_paused: bool,
+    lens_paused: Option<&'static str>,
     bracket: Option<CachedBracket>,
     accessibility: AccessibilityHistory,
     curtain: Vec<u8>,
@@ -423,7 +423,7 @@ impl MaskStage {
             previous: None,
             last_epoch: None,
             moving: false,
-            lens_paused: false,
+            lens_paused: None,
             bracket: None,
             accessibility: AccessibilityHistory::default(),
             curtain: Vec::new(),
@@ -480,7 +480,7 @@ impl MaskStage {
         self.area = area;
         self.lens_revision = match lens {
             LensFrame::Shown(lens, _) => Some(lens.revision()),
-            LensFrame::Off | LensFrame::Paused => None,
+            LensFrame::Off | LensFrame::Paused(_) => None,
         };
         let provider = Arc::clone(&self.provider);
         let health = provider.health();
@@ -491,7 +491,7 @@ impl MaskStage {
             self.revision = state.revision();
             self.serial = None;
             self.moving = false;
-            self.lens_paused = false;
+            self.lens_paused = None;
             let scope = provider.scope.load();
             let before_resume = state.resumed_at.is_some_and(|at| span.from < at);
             let resumed = state.resumed_at.filter(|_| !state.curtain_active() && !before_resume);
@@ -513,9 +513,9 @@ impl MaskStage {
             } else if state.curtain_active() || before_resume {
                 self.current.cover_frame(size);
                 (FramePlan::Curtain, None)
-            } else if let LensFrame::Paused = lens {
+            } else if let LensFrame::Paused(reason) = lens {
                 self.current.cover_frame(size);
-                self.lens_paused = true;
+                self.lens_paused = Some(reason.map_or(LENS_PAUSED_CAPTION, LensPause::caption));
                 (FramePlan::Curtain, None)
             } else {
                 let context = ResolveContext {
@@ -636,8 +636,10 @@ impl MaskStage {
         let (caption, style) = match self.fail_closed {
             Some(_) => (self.fail_caption.as_str(), MaskStyle::OpaqueLabeled),
             None if self.moving => (MOVING_CAPTION, self.style),
-            None if self.lens_paused => (LENS_PAUSED_CAPTION, self.style),
-            None => (CURTAIN_CAPTION, self.style),
+            None => match self.lens_paused {
+                Some(caption) => (caption, MaskStyle::OpaqueLabeled),
+                None => (CURTAIN_CAPTION, self.style),
+            },
         };
         let plan = MaskPlan { style, curtain: Some(caption), exclusions: &[], spotlights: &[] };
         self.masker.paint(&mut self.curtain, geometry, &plan)?;
@@ -726,6 +728,10 @@ impl MaskStage {
 
     pub(crate) fn fail_closed(&self) -> Option<Unavailable> {
         self.fail_closed
+    }
+
+    pub(crate) fn windows(&self) -> Option<&crate::window_tracking::WindowSnapshotPublisher> {
+        self.provider.windows()
     }
 
     fn fail_closed_transition(&mut self, next: Option<Unavailable>) {

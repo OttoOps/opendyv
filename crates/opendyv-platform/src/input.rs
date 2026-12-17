@@ -1487,6 +1487,31 @@ impl DesktopCommandExecutor {
         self.gate.as_ref().map(|gate| Arc::clone(gate.lens()))
     }
 
+    /// Releases every held key and button each time the session's lens pauses, as when its
+    /// target window is minimized or closed or its workspace is switched away, even when it has
+    /// resumed by the time this wakes. The gate refuses new input while the lens is paused, but
+    /// input held from before would stay down without this. It runs for as long as the session
+    /// does, beside the capture loop that pauses the lens, and returns at once without a privacy
+    /// gate, which no lens has.
+    pub async fn follow_lens(&self) {
+        let Some(slot) = self.lens() else { return };
+        let mut changes = slot.subscribe();
+        let mut released = 0;
+        loop {
+            changes.borrow_and_update();
+            let pauses = slot.pauses();
+            if pauses > released {
+                released = pauses;
+                if let Err(err) = self.release_all().await {
+                    warn!("Failed to release held input after the App Lens paused: {err}");
+                }
+            }
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// What the gate saw when it last refused a command for a window or a region, for the local
     /// audit log. Reading it clears it, and it is empty without a privacy gate.
     pub fn block_detail(&self) -> BlockDetail {

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use opendyv_protocol::{CommandBody, CommandKind};
+use tokio::sync::watch;
 
 use crate::PlatformError;
 use crate::display::{DisplayInfo, PictureSize};
@@ -37,6 +38,8 @@ pub enum LensError {
     EmptyFrame,
     #[error("no App Lens is active")]
     NoLens,
+    #[error("the App Lens changed before this change applied")]
+    Superseded,
 }
 
 impl LensTransform {
@@ -204,13 +207,44 @@ pub(crate) struct LensCover {
     pub(crate) moving: Vec<WindowId>,
 }
 
+/// Why a lens shows nothing: its target is minimized or otherwise hidden, it closed, its workspace
+/// is not shown, or it lies off the display the session captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LensPause {
+    Hidden,
+    Closed,
+    WorkspaceHidden,
+    OffDisplay,
+}
+
+impl LensPause {
+    /// The caption of the blank frame a lens paused for this reason streams.
+    pub fn caption(self) -> &'static str {
+        match self {
+            Self::Hidden => "[LENS PAUSED: Target window hidden]",
+            Self::Closed => "[LENS PAUSED: Target window closed]",
+            Self::WorkspaceHidden => "[LENS PAUSED: Workspace not shown]",
+            Self::OffDisplay => "[LENS PAUSED: Target off this display]",
+        }
+    }
+}
+
+/// Where a lens's target is in a window snapshot: unknown, on a desktop rectangle, or nowhere it
+/// can be shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LensStep {
+    Keep,
+    Show(WindowRect),
+    Pause(LensPause),
+}
+
 /// One state of a session's lens. A paused lens has no transform, and every input command but
 /// `release` is refused with `lens_paused` until it shows its target again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lens {
     scope: LensScope,
     revision: u64,
-    transform: Option<LensTransform>,
+    view: Result<LensTransform, LensPause>,
 }
 
 impl Lens {
@@ -391,16 +425,61 @@ impl Lens {
         Ok(cover)
     }
 
+    /// Where `snapshot` puts what the lens shows on `display`: the hull of the shown windows it
+    /// targets, with their children when its scope takes them in, or of the outputs that show its
+    /// workspace, clipped to `display`. A snapshot without fresh window positions keeps the lens as
+    /// it is, since the capture fails closed on it anyway, and a target that is gone, hidden,
+    /// minimized, on a workspace not shown or off `display` pauses it.
+    pub fn follow(&self, snapshot: &WindowSnapshot, display: WindowRect, now: Instant, limit: Duration) -> LensStep {
+        if snapshot.check_fresh(now, limit).is_err() {
+            return LensStep::Keep;
+        }
+        let rects = match self.workspace_bounds(snapshot) {
+            Some(outputs) if outputs.is_empty() => return LensStep::Pause(LensPause::WorkspaceHidden),
+            Some(outputs) => outputs,
+            None => {
+                let windows = snapshot.windows();
+                let held: Vec<&WindowInfo> = windows
+                    .iter()
+                    .zip(self.held(windows))
+                    .filter(|&(_, held)| held)
+                    .map(|(window, _)| window)
+                    .collect();
+                let targets: Vec<&&WindowInfo> = held.iter().filter(|window| self.target().holds(window)).collect();
+                if targets.is_empty() {
+                    return LensStep::Pause(LensPause::Closed);
+                }
+                if !targets.iter().any(|window| window.is_shown() && !window.bounds.is_empty()) {
+                    return LensStep::Pause(LensPause::Hidden);
+                }
+                held.iter()
+                    .filter(|window| window.is_shown() && !window.bounds.is_empty())
+                    .map(|window| window.bounds)
+                    .collect()
+            }
+        };
+        rects
+            .into_iter()
+            .reduce(|hull, rect| hull.hull(&rect))
+            .and_then(|hull| hull.intersection(&display))
+            .map_or(LensStep::Pause(LensPause::OffDisplay), LensStep::Show)
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
     pub fn transform(&self) -> Option<&LensTransform> {
-        self.transform.as_ref()
+        self.view.as_ref().ok()
     }
 
     pub fn is_paused(&self) -> bool {
-        self.transform.is_none()
+        self.view.is_err()
+    }
+
+    /// Why the lens is paused, or `None` while it shows its target.
+    pub fn pause_reason(&self) -> Option<LensPause> {
+        self.view.err()
     }
 }
 
@@ -411,11 +490,25 @@ static REVISIONS: AtomicU64 = AtomicU64::new(0);
 /// Holds a session's lens. Readers load the current `Arc<Lens>` without a lock. Every change
 /// swaps in a whole new state with a new revision, so a reader never sees a transform from one
 /// revision with the target or pause state of another, and a command mapped with one revision is
-/// refused once another is current.
-#[derive(Debug, Default)]
+/// refused once another is current. [`Self::subscribe`] wakes on every change, and
+/// [`Self::pauses`] counts the pauses a subscriber may have missed between wakes.
+#[derive(Debug)]
 pub struct LensSlot {
     changing: Mutex<()>,
     current: ArcSwapOption<Lens>,
+    pauses: AtomicU64,
+    changes: watch::Sender<Option<Arc<Lens>>>,
+}
+
+impl Default for LensSlot {
+    fn default() -> Self {
+        Self {
+            changing: Mutex::default(),
+            current: ArcSwapOption::empty(),
+            pauses: AtomicU64::new(0),
+            changes: watch::channel(None).0,
+        }
+    }
 }
 
 impl LensSlot {
@@ -432,24 +525,39 @@ impl LensSlot {
         encoded: PictureSize,
     ) -> Result<Arc<Lens>, LensError> {
         let scope = scope.into();
-        self.swap(|revision, _| {
-            Ok(Lens { scope, revision, transform: Some(LensTransform::new(revision, rect, encoded)?) })
+        self.swap(None, |revision, _| {
+            Ok(Lens { scope, revision, view: Ok(LensTransform::new(revision, rect, encoded)?) })
         })
     }
 
     /// Moves or resizes the lens on its target. A paused lens shows its target again.
     pub fn reshape(&self, rect: WindowRect, encoded: PictureSize) -> Result<Arc<Lens>, LensError> {
-        self.swap(|revision, current| {
+        self.reshape_from(None, rect, encoded)
+    }
+
+    /// Pauses the lens for `reason`. It never widens to the display while paused.
+    pub fn pause(&self, reason: LensPause) -> Result<Arc<Lens>, LensError> {
+        self.pause_from(None, reason)
+    }
+
+    /// [`Self::reshape`], refused with `Superseded` unless the lens is still at revision `seen`.
+    pub(crate) fn reshape_from(
+        &self,
+        seen: Option<u64>,
+        rect: WindowRect,
+        encoded: PictureSize,
+    ) -> Result<Arc<Lens>, LensError> {
+        self.swap(seen, |revision, current| {
             let scope = current.ok_or(LensError::NoLens)?.scope.clone();
-            Ok(Lens { scope, revision, transform: Some(LensTransform::new(revision, rect, encoded)?) })
+            Ok(Lens { scope, revision, view: Ok(LensTransform::new(revision, rect, encoded)?) })
         })
     }
 
-    /// Pauses the lens. It never widens to the display while paused.
-    pub fn pause(&self) -> Result<Arc<Lens>, LensError> {
-        self.swap(|revision, current| {
+    /// [`Self::pause`], refused with `Superseded` unless the lens is still at revision `seen`.
+    pub(crate) fn pause_from(&self, seen: Option<u64>, reason: LensPause) -> Result<Arc<Lens>, LensError> {
+        self.swap(seen, |revision, current| {
             let scope = current.ok_or(LensError::NoLens)?.scope.clone();
-            Ok(Lens { scope, revision, transform: None })
+            Ok(Lens { scope, revision, view: Err(reason) })
         })
     }
 
@@ -457,13 +565,38 @@ impl LensSlot {
     pub fn clear(&self) {
         let _changing = self.changing.lock().unwrap_or_else(|e| e.into_inner());
         self.current.store(None);
+        self.changes.send_replace(None);
     }
 
-    fn swap(&self, next: impl FnOnce(u64, Option<&Lens>) -> Result<Lens, LensError>) -> Result<Arc<Lens>, LensError> {
+    /// The lens the slot holds, starting with the current one. A receiver sees only the newest
+    /// lens, so a pause and a resume between two of its wakes show as the resume alone.
+    pub fn subscribe(&self) -> watch::Receiver<Option<Arc<Lens>>> {
+        self.changes.subscribe()
+    }
+
+    /// How many times the lens has paused, counted once the paused lens is current and before the
+    /// change is published.
+    pub fn pauses(&self) -> u64 {
+        self.pauses.load(Ordering::SeqCst)
+    }
+
+    fn swap(
+        &self,
+        seen: Option<u64>,
+        next: impl FnOnce(u64, Option<&Lens>) -> Result<Lens, LensError>,
+    ) -> Result<Arc<Lens>, LensError> {
         let _changing = self.changing.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.current.load_full();
+        if seen.is_some_and(|seen| current.as_ref().map(|lens| lens.revision) != Some(seen)) {
+            return Err(LensError::Superseded);
+        }
         let revision = REVISIONS.fetch_add(1, Ordering::Relaxed) + 1;
-        let lens = Arc::new(next(revision, self.current.load().as_deref())?);
+        let lens = Arc::new(next(revision, current.as_deref())?);
         self.current.store(Some(Arc::clone(&lens)));
+        if lens.is_paused() {
+            self.pauses.fetch_add(1, Ordering::SeqCst);
+        }
+        self.changes.send_replace(Some(Arc::clone(&lens)));
         Ok(lens)
     }
 }
@@ -599,7 +732,7 @@ mod tests {
         assert_eq!(LensTransform::new(1, rect, PictureSize { width: 10, height: 0 }), Err(LensError::EmptyFrame));
         let slot = LensSlot::default();
         assert_eq!(slot.reshape(rect, frame), Err(LensError::NoLens));
-        assert_eq!(slot.pause(), Err(LensError::NoLens));
+        assert_eq!(slot.pause(LensPause::Hidden), Err(LensError::NoLens));
         assert_eq!(
             slot.show(LensTarget::Window(WindowId(1)), rect, PictureSize { width: 0, height: 0 }).map(|_| ()),
             Err(LensError::EmptyFrame)
@@ -614,7 +747,7 @@ mod tests {
         let rect = WindowRect::new(0, 0, 100, 100);
         let frame = PictureSize { width: 100, height: 100 };
         let shown = slot.show(target.clone(), rect, frame).unwrap();
-        let paused = slot.pause().unwrap();
+        let paused = slot.pause(LensPause::Hidden).unwrap();
         assert!(paused.is_paused());
         assert_eq!((paused.target(), paused.transform()), (&target, None));
         assert!(paused.revision() > shown.revision());
@@ -705,8 +838,178 @@ mod tests {
 
         let scope = with_children(LensTarget::Window(WindowId(1)));
         slot.show(scope.clone(), rect, frame).unwrap();
-        slot.pause().unwrap();
+        slot.pause(LensPause::Hidden).unwrap();
         assert_eq!(slot.reshape(rect, frame).unwrap().scope(), &scope, "the scope outlives a pause");
+    }
+
+    fn snapshot_of(taken_at: Instant, windows: Vec<WindowInfo>, workspaces: &[(&str, WindowRect)]) -> WindowSnapshot {
+        let query = crate::window_tracking::WindowQuery {
+            taken_at,
+            capability: crate::window_tracking::WindowTrackingCapability::Full,
+            windows,
+            shown_workspaces: workspaces
+                .iter()
+                .map(|&(name, bounds)| crate::window_tracking::ShownWorkspace { name: name.into(), bounds })
+                .collect(),
+            focus_known: true,
+            popups_known: true,
+        };
+        WindowSnapshot::new(1, query).unwrap()
+    }
+
+    fn shown(id: u64, app: &str, bounds: WindowRect) -> WindowInfo {
+        WindowInfo {
+            id: WindowId(id),
+            app_id: Some(app.into()),
+            bounds,
+            z_index: id as u32,
+            is_visible: true,
+            ..WindowInfo::default()
+        }
+    }
+
+    #[test]
+    fn a_lens_follows_its_window_or_app_and_pauses_once_it_cannot_be_shown() {
+        let now = Instant::now();
+        let limit = Duration::from_millis(250);
+        let display = WindowRect::new(0, 0, 1920, 1080);
+        let rect = WindowRect::new(0, 0, 100, 100);
+        let frame = PictureSize { width: 100, height: 100 };
+        let slot = LensSlot::default();
+        let follow = |target: LensScope, windows: Vec<WindowInfo>| {
+            slot.show(target, rect, frame).unwrap().follow(&snapshot_of(now, windows, &[]), display, now, limit)
+        };
+        let window = LensScope::from(LensTarget::Window(WindowId(2)));
+        let editor = shown(2, "org.example.Editor", WindowRect::new(300, 200, 800, 600));
+        let other = shown(5, "org.example.Chat", WindowRect::new(0, 0, 1920, 1080));
+
+        assert_eq!(follow(window.clone(), vec![editor.clone(), other.clone()]), LensStep::Show(editor.bounds));
+        let moved = WindowInfo { bounds: WindowRect::new(900, 400, 640, 480), ..editor.clone() };
+        assert_eq!(follow(window.clone(), vec![moved.clone()]), LensStep::Show(moved.bounds));
+        let minimized = WindowInfo { is_minimized: true, ..editor.clone() };
+        assert_eq!(follow(window.clone(), vec![minimized]), LensStep::Pause(LensPause::Hidden));
+        let elsewhere = WindowInfo { is_visible: false, workspace: Some("3".into()), ..editor.clone() };
+        assert_eq!(follow(window.clone(), vec![elsewhere]), LensStep::Pause(LensPause::Hidden));
+        assert_eq!(follow(window.clone(), vec![other.clone()]), LensStep::Pause(LensPause::Closed));
+        let past = WindowInfo { bounds: WindowRect::new(1800, 1000, 400, 300), ..editor.clone() };
+        assert_eq!(follow(window.clone(), vec![past]), LensStep::Show(WindowRect::new(1800, 1000, 120, 80)));
+        let off = WindowInfo { bounds: WindowRect::new(1920, 0, 400, 300), ..editor.clone() };
+        assert_eq!(follow(window, vec![off]), LensStep::Pause(LensPause::OffDisplay));
+
+        let app = LensTarget::App(AppMatch { app_id: Some("org.example.Editor".into()), ..AppMatch::default() });
+        let second = shown(3, "org.example.Editor", WindowRect::new(1300, 100, 300, 300));
+        let dialog = WindowInfo {
+            transient_for: Some(WindowId(2)),
+            ..shown(4, "org.example.Editor", WindowRect::new(100, 700, 300, 300))
+        };
+        let windows = vec![editor.clone(), second.clone(), dialog.clone(), other.clone()];
+        assert_eq!(
+            follow(app.clone().into(), windows.clone()),
+            LensStep::Show(WindowRect::new(300, 100, 1300, 700)),
+            "the hull of the app's shown top-level windows"
+        );
+        assert_eq!(
+            follow(LensScope { target: app.clone(), children: true }, windows),
+            LensStep::Show(WindowRect::new(100, 100, 1500, 900)),
+            "and of its dialogs when the scope takes them in"
+        );
+        let hidden = WindowInfo { is_minimized: true, ..second.clone() };
+        assert_eq!(
+            follow(app.clone().into(), vec![editor.clone(), hidden.clone()]),
+            LensStep::Show(editor.bounds),
+            "a minimized window of the app leaves the union"
+        );
+        let both_hidden = vec![WindowInfo { is_minimized: true, ..editor.clone() }, hidden, dialog.clone()];
+        assert_eq!(
+            follow(LensScope { target: app.clone(), children: true }, both_hidden.clone()),
+            LensStep::Show(dialog.bounds),
+            "a shown dialog of the app is a window of the app"
+        );
+        assert_eq!(
+            follow(LensScope { target: LensTarget::Window(WindowId(2)), children: true }, both_hidden),
+            LensStep::Pause(LensPause::Hidden),
+            "but a child alone never keeps the lens of a hidden window"
+        );
+        assert_eq!(follow(app.into(), vec![other]), LensStep::Pause(LensPause::Closed));
+    }
+
+    #[test]
+    fn a_workspace_lens_follows_the_output_that_shows_it() {
+        let now = Instant::now();
+        let limit = Duration::from_millis(250);
+        let display = WindowRect::new(0, 0, 3840, 1080);
+        let slot = LensSlot::default();
+        let lens =
+            slot.show(LensTarget::Workspace("2".into()), display, PictureSize { width: 1920, height: 540 }).unwrap();
+        let (left, right) = (WindowRect::new(0, 0, 1920, 1080), WindowRect::new(1920, 0, 1920, 1080));
+        let follow = |workspaces: &[(&str, WindowRect)]| {
+            lens.follow(&snapshot_of(now, Vec::new(), workspaces), display, now, limit)
+        };
+        assert_eq!(follow(&[("2", left), ("5", right)]), LensStep::Show(left));
+        assert_eq!(follow(&[("1", left), ("2", right)]), LensStep::Show(right));
+        assert_eq!(follow(&[("1", left), ("5", right)]), LensStep::Pause(LensPause::WorkspaceHidden));
+        let beyond = WindowRect::new(3840, 0, 1920, 1080);
+        assert_eq!(follow(&[("2", beyond)]), LensStep::Pause(LensPause::OffDisplay));
+    }
+
+    #[test]
+    fn a_lens_keeps_its_state_without_fresh_window_positions() {
+        let now = Instant::now();
+        let limit = Duration::from_millis(250);
+        let display = WindowRect::new(0, 0, 1920, 1080);
+        let slot = LensSlot::default();
+        let lens =
+            slot.show(LensTarget::Window(WindowId(2)), display, PictureSize { width: 1920, height: 1080 }).unwrap();
+        let editor = shown(2, "org.example.Editor", WindowRect::new(300, 200, 800, 600));
+        let stale = snapshot_of(now - Duration::from_secs(1), vec![editor.clone()], &[]);
+        assert_eq!(lens.follow(&stale, display, now, limit), LensStep::Keep);
+        let failed = WindowSnapshot::failed(2, now, "tracker gone");
+        assert_eq!(lens.follow(&failed, display, now, limit), LensStep::Keep);
+        let identity = WindowSnapshot::new(
+            3,
+            crate::window_tracking::WindowQuery {
+                taken_at: now,
+                capability: crate::window_tracking::WindowTrackingCapability::IdentityOnly,
+                windows: vec![editor],
+                shown_workspaces: Vec::new(),
+                focus_known: true,
+                popups_known: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(lens.follow(&identity, display, now, limit), LensStep::Keep);
+    }
+
+    #[tokio::test]
+    async fn subscribers_see_every_lens_change_and_a_stale_follow_is_refused() {
+        let slot = LensSlot::default();
+        let mut changes = slot.subscribe();
+        assert_eq!(*changes.borrow_and_update(), None);
+        let rect = WindowRect::new(0, 0, 100, 100);
+        let frame = PictureSize { width: 100, height: 100 };
+        let shown = slot.show(LensTarget::Window(WindowId(1)), rect, frame).unwrap();
+        changes.changed().await.unwrap();
+        assert_eq!(changes.borrow_and_update().as_deref(), Some(&*shown));
+
+        let paused = slot.pause_from(Some(shown.revision()), LensPause::Closed).unwrap();
+        changes.changed().await.unwrap();
+        assert_eq!(changes.borrow_and_update().as_deref().and_then(Lens::pause_reason), Some(LensPause::Closed));
+        assert_eq!(slot.reshape_from(Some(shown.revision()), rect, frame), Err(LensError::Superseded));
+        assert_eq!(slot.pause_from(Some(shown.revision()), LensPause::Hidden), Err(LensError::Superseded));
+        assert_eq!(slot.load().as_deref(), Some(&*paused), "a stale follow changes nothing");
+        assert!(!changes.has_changed().unwrap());
+
+        let before = slot.pauses();
+        slot.reshape(rect, frame).unwrap();
+        slot.pause(LensPause::Hidden).unwrap();
+        slot.reshape(rect, frame).unwrap();
+        changes.changed().await.unwrap();
+        assert!(!changes.borrow_and_update().as_deref().is_some_and(Lens::is_paused), "the watch shows the resume");
+        assert_eq!(slot.pauses(), before + 1, "and the count shows the pause it skipped");
+
+        slot.clear();
+        changes.changed().await.unwrap();
+        assert_eq!(*changes.borrow_and_update(), None);
     }
 
     #[test]

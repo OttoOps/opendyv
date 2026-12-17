@@ -1047,7 +1047,7 @@ fn a_cancel_while_waiting_for_a_window_snapshot_returns_promptly() {
 mod lens {
     use super::*;
     use crate::display::PictureSize;
-    use crate::lens::{LensScope, LensSlot, LensTarget};
+    use crate::lens::{LensPause, LensScope, LensSlot, LensTarget};
     use crate::window_tracking::ShownWorkspace;
 
     const GREEN: [u8; 4] = [0, 255, 0, 255];
@@ -1332,7 +1332,7 @@ mod lens {
         let shown = [on(1, "9", sticky), on(2, "2", (100, 100, 300, 300))];
         lensed.show(LensTarget::Workspace("2".into()), (0, 0, 1280, 720));
         let output = |name: &str, bounds| ShownWorkspace { name: name.into(), bounds: rect(bounds) };
-        let mut frame_on = |outputs: Vec<ShownWorkspace>| {
+        let mut frame_on = |outputs: Vec<ShownWorkspace>| -> (EncodedVideoFrame, Vec<u8>) {
             let at = lensed.windows.arrive();
             for taken_at in [at - Windows::READ_GAP, at + Windows::READ_GAP] {
                 lensed.windows.publish_query(WindowQuery {
@@ -1345,21 +1345,28 @@ mod lens {
                 });
             }
             let frame = lensed.capturer.capture_and_encode().unwrap();
-            decode(&mut lensed.decoder, &frame)
+            let rgb = decode(&mut lensed.decoder, &frame);
+            (frame, rgb)
         };
-        let rgb = frame_on(vec![output("2", (0, 0, 1280, 720))]);
+        let (_, rgb) = frame_on(vec![output("2", (0, 0, 1280, 720))]);
         assert_eq!(magenta_pixels(&rgb), 0);
         assert!(green_share(&rgb, 1280, (24, 24, 56, 56)) > 0.95, "bare desktop on the workspace shows");
         assert!(dark_share(&rgb, 1280, (504, 204, 696, 346)) > 0.95);
 
-        let rgb = frame_on(vec![output("3", (0, 0, 1280, 720))]);
+        let (frame, rgb) = frame_on(vec![output("3", (0, 0, 1280, 720))]);
+        assert_eq!((frame.width, frame.height), (1280, 720));
         assert!(dark_share(&rgb, 1280, (0, 0, 1280, 720)) > 0.97, "another workspace's desktop never shows");
         assert_eq!(green_share(&rgb, 1280, (24, 24, 56, 56)), 0.0);
+        assert_eq!(lensed.slot.load().unwrap().pause_reason(), Some(LensPause::WorkspaceHidden));
+        assert!(is_idr(&frame));
 
-        let rgb = frame_on(vec![output("3", (0, 0, 640, 720)), output("2", (640, 0, 1280, 720))]);
-        assert!(dark_share(&rgb, 1280, (0, 0, 636, 720)) > 0.97, "the workspace moved off this part of the lens");
-        assert_eq!(green_share(&rgb, 1280, (24, 24, 56, 56)), 0.0);
-        assert!(dark_share(&rgb, 1280, (720, 400, 1260, 700)) < 0.01, "the part still on the workspace shows");
+        let (frame, rgb) = frame_on(vec![output("3", (0, 0, 640, 720)), output("2", (640, 0, 640, 720))]);
+        assert_eq!((frame.width, frame.height), (640, 720), "the lens follows its workspace to the output it moved to");
+        assert!(is_idr(&frame));
+        assert_eq!(magenta_pixels(&rgb), 0);
+        assert!(dark_share(&rgb, 640, (4, 204, 56, 346)) > 0.95, "the window from elsewhere stays masked");
+        assert!(dark_share(&rgb, 640, (80, 400, 620, 700)) < 0.01, "the workspace's desktop shows");
+        assert_eq!(lensed.slot.load().unwrap().transform().unwrap().rect(), rect((640, 0, 640, 720)));
     }
 
     #[test]
@@ -1405,11 +1412,158 @@ mod lens {
         assert!(all_dark(&rgb, (640, 400)) > 0.97, "a snapshot without positions curtains the lens");
         assert!(frame.fail_closed.is_some());
 
-        lensed.slot.pause().unwrap();
-        let (frame, rgb) = lensed.frame(&[window(2, EDITOR, editor)]);
+        let minimized = WindowInfo { is_minimized: true, ..window(2, EDITOR, editor) };
+        let (frame, rgb) = lensed.frame(&[minimized]);
+        assert_eq!(lensed.slot.load().unwrap().pause_reason(), Some(LensPause::Hidden));
         assert_eq!((frame.width, frame.height), (640, 400), "a paused lens keeps its size");
         assert!(all_dark(&rgb, (640, 400)) > 0.9, "and never widens to the display");
         assert_eq!(magenta_pixels(&rgb), 0);
+    }
+
+    fn ink_pixels(rgb: &[u8]) -> usize {
+        rgb.as_chunks::<3>().0.iter().filter(|pixel| pixel.iter().all(|&channel| channel > 180)).count()
+    }
+
+    impl Lensed {
+        /// A frame of `windows`, recorded as sent the way the session's send path records a
+        /// written keyframe, so the masker forces no IDR of its own.
+        fn sent_frame(&mut self, windows: &[WindowInfo]) -> (EncodedVideoFrame, Vec<u8>) {
+            let (frame, rgb) = self.frame(windows);
+            if frame.is_keyframe {
+                self.provider.health().record_keyframe_written(frame.protect_epoch);
+            }
+            (frame, rgb)
+        }
+
+        fn lens(&self) -> Arc<crate::lens::Lens> {
+            self.slot.load().expect("a lens")
+        }
+    }
+
+    #[test]
+    fn a_moved_or_resized_window_reshapes_the_lens_with_an_idr_and_remaps_its_coordinates() {
+        let source = (1280, 720);
+        let (first, moved, resized) = ((200, 120, 640, 400), (500, 250, 640, 400), (100, 100, 800, 500));
+        let marker = |(x, y, ..): Rect| (x + 20, y + 20, 40, 40);
+        let foreign = (1100, 20, 100, 60);
+        let frames = vec![
+            desktop(source, 1, &[foreign], &[marker(first)]),
+            desktop(source, 1, &[foreign], &[marker(first)]),
+            desktop(source, 1, &[foreign], &[marker(moved)]),
+            desktop(source, 1, &[foreign], &[marker(resized)]),
+        ];
+        let mut lensed = Lensed::new((1280, 720), source, frames);
+        let editor = |bounds| [window(1, VAULT, foreign), window(2, EDITOR, bounds)];
+        lensed.show(LensTarget::Window(WindowId(2)), first);
+
+        let (frame, _) = lensed.sent_frame(&editor(first));
+        let shown = lensed.lens();
+        assert_eq!((frame.width, frame.height), (640, 400));
+        let (frame, rgb) = lensed.sent_frame(&editor(first));
+        assert!(!is_idr(&frame), "a lens that stays put streams P-frames");
+        assert_eq!(lensed.lens().revision(), shown.revision(), "and keeps its revision");
+        assert!(green_share(&rgb, 640, (24, 24, 56, 56)) > 0.95);
+
+        let (frame, rgb) = lensed.sent_frame(&editor(moved));
+        let after_move = lensed.lens();
+        assert!(after_move.revision() > shown.revision(), "a move swaps in a new revision");
+        assert_eq!(after_move.transform().unwrap().rect(), rect(moved));
+        assert_eq!((frame.width, frame.height), (640, 400), "a move keeps the encoded size");
+        assert!(is_idr(&frame), "and starts the new lens on an IDR");
+        assert!(green_share(&rgb, 640, (24, 24, 56, 56)) > 0.95, "the crop follows the window");
+        assert_eq!(magenta_pixels(&rgb), 0);
+        assert_eq!(lensed.provider.health().frame_mask().unwrap().lens_revision, Some(after_move.revision()));
+        assert_eq!(lensed.capturer.resolve_encoded_point(1.0, 1.0), (501, 251));
+        assert_eq!(after_move.transform().unwrap().desktop_point(0.5, 0.5), Some((820, 450)));
+        assert_eq!(after_move.transform().unwrap().desktop_point(40.0, 30.0), Some((540, 280)));
+
+        let (frame, rgb) = lensed.sent_frame(&editor(resized));
+        let after_resize = lensed.lens();
+        assert!(after_resize.revision() > after_move.revision());
+        assert_eq!(after_resize.transform().unwrap().rect(), rect(resized));
+        assert_eq!((frame.width, frame.height), (800, 500), "a resize reconfigures the encoder");
+        assert!(is_idr(&frame));
+        assert!(green_share(&rgb, 800, (24, 24, 56, 56)) > 0.95);
+        assert_eq!(lensed.provider.health().frame_mask().unwrap().lens_revision, Some(after_resize.revision()));
+        assert_eq!(lensed.capturer.resolve_encoded_point(1.0, 1.0), (101, 101));
+        assert_eq!(after_resize.transform().unwrap().desktop_point(0.5, 0.5), Some((500, 350)));
+    }
+
+    #[test]
+    fn a_hidden_or_closed_target_pauses_the_lens_on_a_labeled_blank_idr_and_never_widens() {
+        let source = (1280, 720);
+        let (first, back) = ((200, 120, 640, 400), (400, 200, 640, 400));
+        let marker = |(x, y, ..): Rect| (x + 20, y + 20, 40, 40);
+        let elsewhere = [(0, 0, 1280, 60), (1000, 600, 200, 100)];
+        let frames = [first, first, first, first, back, back, back]
+            .into_iter()
+            .map(|at| desktop(source, 1, &elsewhere, &[marker(at)]))
+            .collect();
+        let mut lensed = Lensed::new((1280, 720), source, frames);
+        let chat = window(5, "org.example.Chat", (0, 0, 1280, 720));
+        let with = |editor: WindowInfo| [editor, chat.clone()];
+        lensed.show(LensTarget::Window(WindowId(2)), first);
+        lensed.sent_frame(&with(window(2, EDITOR, first)));
+        let shown = lensed.lens();
+
+        let mut pauses = Vec::new();
+        for (editor, reason) in [
+            (WindowInfo { is_minimized: true, ..window(2, EDITOR, first) }, LensPause::Hidden),
+            (
+                WindowInfo { is_visible: false, workspace: Some("4".into()), ..window(2, EDITOR, first) },
+                LensPause::Hidden,
+            ),
+            (window(9, "org.example.Other", (1300, 0, 10, 10)), LensPause::Closed),
+        ] {
+            let before = lensed.lens();
+            let (frame, rgb) = lensed.sent_frame(&with(editor));
+            let paused = lensed.lens();
+            assert_eq!(paused.pause_reason(), Some(reason));
+            assert_eq!(
+                (frame.width, frame.height),
+                (640, 400),
+                "{reason:?}: the paused lens never widens to the display"
+            );
+            assert_eq!(magenta_pixels(&rgb), 0, "{reason:?}");
+            assert_eq!(green_share(&rgb, 640, (24, 24, 56, 56)), 0.0, "{reason:?}");
+            assert!(dark_share(&rgb, 640, (0, 0, 640, 400)) > 0.9, "{reason:?}: a blank frame");
+            assert!(ink_pixels(&rgb) > 100, "{reason:?}: labeled with why the lens paused");
+            assert_eq!(lensed.provider.health().frame_mask().unwrap().lens_revision, None);
+            assert_eq!(frame.fail_closed, None);
+            assert!(paused.revision() >= before.revision());
+            if paused.revision() != before.revision() {
+                assert!(is_idr(&frame), "{reason:?}: each new pause starts on an IDR");
+            }
+            pauses.push(paused);
+        }
+        assert_eq!(pauses[0], pauses[1], "a target hidden for the same reason keeps its paused revision");
+
+        let (frame, rgb) = lensed.sent_frame(&with(window(2, EDITOR, back)));
+        let resumed = lensed.lens();
+        assert!(resumed.revision() > pauses[2].revision() && resumed.revision() > shown.revision());
+        assert_eq!(resumed.transform().unwrap().rect(), rect(back), "the lens resumes where its window came back");
+        assert!(is_idr(&frame), "the lens resumes on an IDR");
+        assert!(green_share(&rgb, 640, (24, 24, 56, 56)) > 0.95);
+        assert_eq!(lensed.provider.health().frame_mask().unwrap().lens_revision, Some(resumed.revision()));
+
+        let (frame, rgb) = lensed.sent_frame(&with(window(2, EDITOR, (1280, 0, 640, 400))));
+        assert_eq!(lensed.lens().pause_reason(), Some(LensPause::OffDisplay));
+        assert_eq!((frame.width, frame.height), (640, 400));
+        assert!(is_idr(&frame));
+        assert!(dark_share(&rgb, 640, (0, 0, 640, 400)) > 0.9);
+
+        lensed.windows.fail();
+        let frame = lensed.capturer.capture_and_encode().unwrap();
+        assert_eq!(
+            lensed.lens().pause_reason(),
+            Some(LensPause::OffDisplay),
+            "a failed tracker never resumes the lens"
+        );
+        assert_eq!((frame.width, frame.height), (640, 400));
+
+        lensed.windows.show_windows(&with(WindowInfo { is_minimized: true, ..window(2, EDITOR, back) }));
+        assert!(lensed.capturer.capture_and_encode().is_err(), "the source has no frame left");
+        assert_eq!(lensed.lens().pause_reason(), Some(LensPause::Hidden), "the lens follows before the source answers");
     }
 
     #[test]
@@ -1421,7 +1575,9 @@ mod lens {
             .slot
             .show(LensTarget::Window(WindowId(2)), rect((0, 0, 641, 401)), PictureSize { width: 641, height: 401 })
             .unwrap();
-        let (frame, rgb) = lensed.frame(&[window(2, EDITOR, (0, 0, 641, 401))]);
+        lensed.windows.fail();
+        let frame = lensed.capturer.capture_and_encode().unwrap();
+        let rgb = decode(&mut lensed.decoder, &frame);
         assert_eq!((frame.width, frame.height), (1280, 720), "an odd lens size keeps the encoder as it was");
         assert_eq!(magenta_pixels(&rgb), 0);
 
@@ -1431,16 +1587,16 @@ mod lens {
     }
 
     #[test]
-    fn a_lens_running_past_the_display_edge_is_black_beyond_it() {
+    fn a_lens_on_a_window_running_past_the_display_edge_shows_its_part_on_the_display() {
         let source = (1280, 720);
         let frames = vec![desktop(source, 1, &[], &[(1200, 600, 80, 120)]); 1];
         let mut lensed = Lensed::new((1280, 720), source, frames);
         let edge = (1200, 600, 160, 160);
         lensed.show(LensTarget::Window(WindowId(2)), edge);
         let (frame, rgb) = lensed.frame(&[window(2, EDITOR, edge)]);
-        assert_eq!((frame.width, frame.height), (160, 160));
-        assert!(green_share(&rgb, 160, (4, 4, 76, 116)) > 0.95);
-        assert!(dark_share(&rgb, 160, (84, 4, 156, 156)) > 0.95);
+        assert_eq!((frame.width, frame.height), (80, 120));
+        assert!(green_share(&rgb, 80, (4, 4, 76, 116)) > 0.95);
+        assert_eq!(lensed.slot.load().unwrap().transform().unwrap().rect(), rect((1200, 600, 80, 120)));
     }
 }
 
