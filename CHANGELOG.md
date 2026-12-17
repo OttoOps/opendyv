@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0](https://github.com/OttoOps/opendyv/compare/v0.32.0...v0.33.0) - 2026-12-17
+
+### Added
+
+- *(app)* edit app rules and mask zones in GUI
+- *(app)* add GUI privacy preferences window
+- *(platform)* mask secrets before encoding
+- *(app)* support named privacy profiles
+- *(platform)* mask passwords with AT-SPI2
+- *(platform)* blank the stream on screen lock
+- *(app)* confirm local input gates in the GUI
+- *(platform)* add lens transform and input remap
+
+### Fixed
+
+- *(app)* flag inert rules and locked spotlights
+- *(app)* keep save retry across session edits
+- *(privacy)* bracket capture with password scans
+- *(privacy)* drop muted audio on curtain resume
+- *(platform)* guard against lock monitor stalls
+- *(privacy)* mask the whole PEM text node
+- *(input)* validate dry-run key names and reject duplicate modifiers
+- *(wayland)* handle a late seat and wait on demand for the first keyboard
+
 ## [0.32.0](https://github.com/OttoOps/opendyv/compare/v0.31.0...v0.32.0) - 2026-12-17
 
 ### Added
