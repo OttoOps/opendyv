@@ -201,7 +201,14 @@ impl ScreenSelector {
         thread::Builder::new()
             .name("opendyv-mask-selector".into())
             .spawn(move || {
-                let guard = policy.guard_display(&display, SELECTING_LABEL);
+                let guard = match policy.guard_display(&display, SELECTING_LABEL) {
+                    Ok(guard) => guard,
+                    Err(reason) => {
+                        let _ = ready_tx.send(Err(reason));
+                        let _ = done.send(());
+                        return;
+                    }
+                };
                 let selection = select(&display, kind, &stopped, &ready_tx);
                 guard.release_at(Instant::now());
                 if let Some(selection) = selection {
@@ -440,13 +447,19 @@ fn outline(_: &DisplayInfo, _: &PrivacyPolicyHandle, _: &mpsc::Receiver<()>, rea
 pub(super) struct Guarded(Vec<(Line, ScreenGuard)>);
 
 impl Guarded {
-    /// Guards every line in `lines` that is not guarded yet.
-    pub(super) fn cover(&mut self, lines: &[Line], display: &DisplayInfo, policy: &PrivacyPolicyHandle) {
+    /// Guards every line in `lines` that is not guarded yet, and fails when one cannot be.
+    pub(super) fn cover(
+        &mut self,
+        lines: &[Line],
+        display: &DisplayInfo,
+        policy: &PrivacyPolicyHandle,
+    ) -> Result<(), &'static str> {
         for line in lines {
             if !self.0.iter().any(|(held, _)| held == line) {
-                self.0.push((*line, policy.guard(display, line.guarded, "")));
+                self.0.push((*line, policy.guard(display, line.guarded, "")?));
             }
         }
+        Ok(())
     }
 
     /// Ends the guards of lines not in `shown`, which were on the screen until `shown_until`.
@@ -501,7 +514,9 @@ fn outline(
         };
         let lines = border_lines(&policy.load().outlines(display, Instant::now()), size);
         if wanted.as_ref() != Some(&lines) {
-            guarded.cover(&lines, display, policy);
+            if let Err(reason) = guarded.cover(&lines, display, policy) {
+                break Some(reason);
+            }
             draw_border(&overlay, &lines);
             pending = Some(lines.clone());
             wanted = Some(lines);
@@ -689,9 +704,9 @@ mod tests {
         let second = border_lines(&[Outline::Spotlight(unit(0.5, 0.5, 0.3, 0.3))], (1000.0, 500.0));
         let mut guarded = Guarded::default();
         let before = Instant::now();
-        guarded.cover(&first, &display, &policy);
+        guarded.cover(&first, &display, &policy).unwrap();
         assert_eq!(policy.guards(&display, before, Instant::now()).len(), 4, "lines are guarded before drawing");
-        guarded.cover(&second, &display, &policy);
+        guarded.cover(&second, &display, &policy).unwrap();
         assert_eq!(guarded.lines().len(), 8, "old lines stay guarded until the window drops them");
         let shown_until = Instant::now();
         guarded.keep(&second, shown_until);

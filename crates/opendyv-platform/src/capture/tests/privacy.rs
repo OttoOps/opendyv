@@ -675,7 +675,7 @@ fn screen_guards_mask_the_stream_behind_an_idr_until_they_end() {
     assert!(magenta_pixels(&rgb) > 0);
 
     let display = display(source);
-    let selecting = provider.policy().guard_display(&display, "Selecting a mask zone");
+    let selecting = provider.policy().guard_display(&display, "Selecting a mask zone").unwrap();
     let (frame, rgb) = next();
     assert!(is_idr(&frame), "a new guard starts a fresh IDR");
     assert_eq!(magenta_pixels(&rgb), 0, "a display guard hides the whole display");
@@ -685,7 +685,7 @@ fn screen_guards_mask_the_stream_behind_an_idr_until_they_end() {
     let (x0, y0, x1, y1) = blocks[0];
     let (w, h) = (source.0 as f64, source.1 as f64);
     let area = NormalizedRect::new(x0 as f64 / w, y0 as f64 / h, (x1 - x0) as f64 / w, (y1 - y0) as f64 / h).unwrap();
-    let border = provider.policy().guard(&display, area, "");
+    let border = provider.policy().guard(&display, area, "").unwrap();
     let (frame, rgb) = next();
     assert!(is_idr(&frame));
     assert!(dark_share(&rgb, 1280, blocks[0]) > 0.95, "an area guard hides its area");
