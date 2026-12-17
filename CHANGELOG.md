@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0](https://github.com/OttoOps/opendyv/compare/v0.35.0...v0.36.0) - 2026-12-17
+
+### Added
+
+- *(app)* draw region masks on a display preview
+- *(platform)* add a display still and mask preview
+- *(platform)* negotiate portal window capture
+- *(platform)* follow lens window lifecycle
+
 ## [0.35.0](https://github.com/OttoOps/opendyv/compare/v0.34.0...v0.35.0) - 2026-12-17
 
 ### Added
