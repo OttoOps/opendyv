@@ -208,6 +208,11 @@ impl SignalKeys {
         drop(during);
     }
 
+    /// Whether held keys keep the signal keys off.
+    pub(crate) fn holds(&self) -> bool {
+        self.held().is_some()
+    }
+
     /// Lets the held keys' suspension settle once the backend has released them.
     pub(crate) fn released(&self) {
         *self.held() = None;
@@ -220,6 +225,10 @@ impl SignalKeys {
         }
     }
 }
+
+/// The bytes xterm, rxvt and the Linux console send in escape sequences for keys without a
+/// character.
+const ESCAPE_SEQUENCES: &[u8] = b"\x1b\x7f[O0123456789;~$^@ABCDEFHPQRSabcd";
 
 /// What a terminal could read from injected input: `bytes`, and any printable byte when
 /// `printable`.
@@ -238,7 +247,7 @@ impl Typed {
                     typed.key(key, held);
                 }
             }
-            CommandKind::Hold => {
+            CommandKind::Hold if cmd.button.is_none() => {
                 let mut keys = held.to_vec();
                 keys.extend(command_key(cmd));
                 typed = Self::repeating(&keys);
@@ -283,19 +292,25 @@ impl Typed {
         }
         match key {
             Key::Unicode('\r' | '\n') | Key::Return => self.bytes.extend(b"\r\n"),
-            Key::Unicode(ch) if ch.is_ascii_control() => self.bytes.push(ch as u8),
-            Key::Unicode(_) | Key::Space => self.printable = true,
+            Key::Unicode(ch) => self.character(ch, held),
+            Key::Space => self.bytes.push(b' '),
             Key::Tab => self.bytes.push(b'\t'),
             Key::Backspace => self.bytes.extend([0x7f, 0x08]),
             Key::Escape => self.bytes.push(0x1b),
-            Key::Delete => {
-                self.bytes.extend([0x1b, 0x7f]);
-                self.printable = true;
-            }
-            _ => {
-                self.bytes.push(0x1b);
-                self.printable = true;
-            }
+            _ => self.bytes.extend(ESCAPE_SEQUENCES),
+        }
+    }
+
+    /// `ch` in either case, since Shift or Caps Lock may be down. Shift turns a character without
+    /// case into whatever the keyboard layout puts there.
+    fn character(&mut self, ch: char, held: &[Key]) {
+        let mut encoded = [0; 4];
+        for variant in ch.to_lowercase().chain(ch.to_uppercase()).chain([ch]) {
+            self.bytes.extend_from_slice(variant.encode_utf8(&mut encoded).as_bytes());
+        }
+        let shifted = held.iter().any(|&down| matches!(down, Key::Shift | Key::LShift | Key::RShift));
+        if shifted && ch.to_lowercase().eq(ch.to_uppercase()) {
+            self.printable = true;
         }
     }
 
@@ -561,14 +576,21 @@ mod tests {
     fn remapped_signal_keys_are_matched_against_everything_a_command_can_type() {
         let remapped = [b'x', 0x1b, b'\r', 0x08];
         assert_eq!(signalled("type fox", &[], &remapped), [b'x']);
+        assert_eq!(signalled("type FOX", &[], &remapped), [b'x']);
+        assert!(signalled("type abc", &[], &remapped).is_empty());
+        assert_eq!(signalled("press X", &[], &remapped), [b'x']);
+        assert!(signalled("press a", &[], &remapped).is_empty());
         assert_eq!(signalled("press escape", &[], &remapped), [0x1b]);
-        assert_eq!(signalled("hotkey alt+f", &[], &remapped), [b'x', 0x1b]);
+        assert_eq!(signalled("hotkey alt+f", &[], &remapped), [0x1b]);
         assert_eq!(signalled("press enter", &[], &remapped), [b'\r']);
-        assert_eq!(signalled("press up", &[], &remapped), [b'x', 0x1b]);
+        assert_eq!(signalled("press up", &[], &remapped), [0x1b]);
         assert_eq!(signalled("press backspace", &[], &remapped), [0x08]);
-        assert_eq!(signalled("hotkey ctrl+h", &[], &remapped), [b'x', 0x08]);
+        assert_eq!(signalled("hotkey ctrl+h", &[], &remapped), [0x08]);
+        assert!(signalled("hotkey shift+a", &[], &remapped).is_empty());
+        assert_eq!(signalled("hotkey shift+1", &[], &remapped), [b'x'], "the layout decides what Shift+1 types");
         assert!(signalled("hold shift", &[], &remapped).is_empty());
         assert!(signalled("scroll 0,120", &[], &remapped).is_empty());
+        assert_eq!(signalled("press ü", &[], &[0xc3, 0xbc]), [0xc3, 0xbc]);
     }
 
     #[test]
