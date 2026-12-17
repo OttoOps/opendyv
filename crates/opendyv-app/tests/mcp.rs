@@ -62,6 +62,7 @@ impl Client {
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("XDG_SESSION_TYPE")
             .env("RUST_LOG", "warn")
+            .env("OPENDYV_NO_UPDATE_CHECK", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -141,12 +142,12 @@ impl Client {
 }
 
 #[tokio::test]
-async fn stdio_lists_only_two_tools_and_rejects_overrides_before_connecting() {
+async fn stdio_lists_the_tools_and_rejects_overrides_before_connecting() {
     let mut client = Client::start(true).await;
     client.send(json!({"id":2,"method":"tools/list"})).await;
     let msg = client.response(2).await;
     let tools = msg["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 2);
+    assert_eq!(tools.len(), 5);
     for tool in tools {
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         match tool["name"].as_str().unwrap() {
@@ -156,6 +157,10 @@ async fn stdio_lists_only_two_tools_and_rejects_overrides_before_connecting() {
                 assert_eq!(tool["inputSchema"]["properties"]["timeout_secs"]["exclusiveMinimum"], 0);
             }
             "opendyv_doctor" => assert_eq!(tool["inputSchema"]["properties"], json!({})),
+            "opendyv_update_check" | "opendyv_update_dismiss" | "opendyv_update" => {
+                assert_eq!(tool["inputSchema"]["properties"], json!({}));
+                assert_eq!(tool["annotations"]["destructiveHint"] == true, tool["name"] == "opendyv_update");
+            }
             other => panic!("{other}"),
         }
     }

@@ -5548,6 +5548,8 @@ async fn run_on_desktop(
         let backend = window.backend();
         Ok((window, backend))
     });
+    let _update_notice = (desktop_overlay.is_some() && !opts.launcher)
+        .then(|| crate::update::UpdateNotice::follow(Arc::clone(&overlay)));
 
     info!(
         display_width = primary.width,

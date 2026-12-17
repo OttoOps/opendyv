@@ -1234,6 +1234,7 @@ mod linux {
             // Pin YDOTOOL_SOCKET to an unused private path so native runs can never fall back to
             // a host `/tmp/.ydotool_socket` daemon.
             set("YDOTOOL_SOCKET", runtime.join("no-ydotool-socket").into());
+            set("OPENDYV_NO_UPDATE_CHECK", "1".into());
             env
         }
     }
@@ -1274,6 +1275,7 @@ mod linux {
                 );
             }
             assert_eq!(env[&OsString::from("HOME")], work.root.join("home"));
+            assert_eq!(env[&OsString::from("OPENDYV_NO_UPDATE_CHECK")], "1");
             fs::remove_dir_all(&work.root).unwrap();
         }
     }

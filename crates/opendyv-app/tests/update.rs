@@ -266,12 +266,23 @@ esac
             let mut cmd = Command::new(&self.exe);
             cmd.arg("update")
                 .kill_on_drop(true)
+                .env("OPENDYV_CONFIG_DIR", self.root.path().join("config"))
                 .env("OPENDYV_GH", self.root.path().join("gh"))
                 .env("TOKIO_WORKER_THREADS", "2")
                 .env("AUTH", "signed-in")
                 .env("GH_HOST", "example.test")
                 .env("RUST_LOG", "trace");
-            for key in ["GH_TOKEN", "GITHUB_TOKEN", "SNAP", "FLATPAK_ID", "CARGO_TARGET_DIR", "VERSION", "VERIFY"] {
+            for key in [
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "SNAP",
+                "FLATPAK_ID",
+                "CARGO_TARGET_DIR",
+                "VERSION",
+                "VERIFY",
+                "CI",
+                "OPENDYV_NO_UPDATE_CHECK",
+            ] {
                 cmd.env_remove(key);
             }
             cmd
@@ -331,14 +342,23 @@ esac
             [("signed-in", "Verified build provenance"), ("signed-out", "not signed in"), ("absent", "not installed")]
         {
             let sandbox = Sandbox::new();
+            let dismissal = sandbox.root.path().join("config/update-dismissed.json");
             let mut cmd = sandbox.update();
             cmd.env("AUTH", auth);
-            if auth == "absent" {
+            let kept = if auth == "absent" {
                 cmd.env("OPENDYV_GH", sandbox.root.path().join("absent"));
-            }
+                fs::create_dir_all(dismissal.parent().unwrap()).unwrap();
+                fs::set_permissions(dismissal.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+                fs::write(&dismissal, r#"{"version":"2000.0.0"}"#).unwrap();
+                "2000.0.0"
+            } else {
+                NEWER
+            };
             let out = mock(cmd, package(GOOD), 0).await;
             assert!(out.contains(message) && out.contains("Updated opendyv"), "{out}");
             sandbox.installed(NEWER).await;
+            let dismissed = fs::read_to_string(&dismissal).unwrap();
+            assert!(dismissed.contains(kept), "the install did not keep the newest dismissal: {dismissed}");
         }
     }
 

@@ -161,6 +161,8 @@ fn opting_out_or_dismissing_hides_the_notice_until_a_newer_release() {
     let dismissed = opendyv(config.path(), &releases, &["update", "--dismiss"]).output().unwrap();
     assert!(dismissed.status.success());
     assert_eq!(String::from_utf8(dismissed.stdout).unwrap(), format!("Dismissed the notice for opendyv {NEWER}.\n"));
+    let again = opendyv(config.path(), &releases, &["update", "--dismiss"]).output().unwrap();
+    assert_eq!(String::from_utf8(again.stdout).unwrap(), "No update notice to dismiss.\n");
     let run = on_terminal(opendyv(config.path(), &releases, &["--version"]));
     assert_eq!(run.stderr, "");
     assert_eq!(run.stdout, format!("opendyv {CURRENT}\n"));

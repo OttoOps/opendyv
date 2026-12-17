@@ -9,8 +9,10 @@ use anyhow::{Context, Result};
 use semver::Version;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 
-use super::{install, release, stable};
+use super::{install, installed, managed_instructions, release, stable};
 use crate::preferences;
 
 const OPT_OUT: &str = "OPENDYV_NO_UPDATE_CHECK";
@@ -21,6 +23,8 @@ const FRESH: u64 = 24 * 60 * 60;
 const RETRY: u64 = 60 * 60;
 const MAX_FILE: u64 = 64 * 1024;
 const DEADLINE: Duration = Duration::from_secs(10);
+
+static CHANGED: Notify = Notify::const_new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallKind {
@@ -36,6 +40,13 @@ pub struct Update {
     pub dismissed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub latest: Version,
+    pub install: Option<InstallKind>,
+    pub unsaved: Option<String>,
+}
+
 impl Update {
     pub fn notice(&self) -> String {
         notice(&self.installed, &self.latest, self.install)
@@ -44,7 +55,7 @@ impl Update {
 
 fn notice(installed: &Version, latest: &Version, install: Option<InstallKind>) -> String {
     let action = match install {
-        Some(InstallKind::Managed(manager)) => format!("Use {manager} to update this installation of opendyv."),
+        Some(InstallKind::Managed(manager)) => managed_instructions(manager),
         Some(InstallKind::Standalone) | None => "Run `opendyv update` to install it.".to_owned(),
     };
     format!(
@@ -116,9 +127,7 @@ impl State {
         if latest <= installed {
             return None;
         }
-        let dismissed = read::<Dismissed>(&self.dir.join(DISMISS_FILE))
-            .and_then(|dismissed| stable(&dismissed.version).ok())
-            .is_some_and(|version| version >= latest);
+        let dismissed = dismissed_in(&self.dir, &latest);
         let install = self
             .checked
             .install
@@ -145,17 +154,50 @@ fn set(value: Option<&OsStr>) -> bool {
     value.is_some_and(|value| !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false"))
 }
 
-fn installed() -> Version {
-    Version::parse(env!("CARGO_PKG_VERSION")).expect("package version is semver")
-}
-
 pub fn available() -> Option<Update> {
     State::load()?.update()
 }
 
 pub fn dismiss(version: &Version) -> Result<()> {
     let dir = preferences::config_directory()?;
-    write(&dir, DISMISS_FILE, &Dismissed { version: version.to_string() }).context("cannot dismiss the update notice")
+    write(&dir, DISMISS_FILE, &Dismissed { version: version.to_string() })
+        .context("cannot dismiss the update notice")?;
+    notify_changed();
+    Ok(())
+}
+
+pub(super) fn notify_changed() {
+    CHANGED.notify_waiters();
+}
+
+/// Hides the notice for `version` once it is installed, in sessions still running the old binary.
+pub(super) fn installed_over(version: &Version) {
+    if enabled() && !dismissed(version) {
+        let _ = dismiss(version);
+    }
+}
+
+pub fn dismissed(version: &Version) -> bool {
+    preferences::config_directory().is_ok_and(|dir| dismissed_in(&dir, version))
+}
+
+fn dismissed_in(dir: &Path, latest: &Version) -> bool {
+    read::<Dismissed>(&dir.join(DISMISS_FILE))
+        .and_then(|dismissed| stable(&dismissed.version).ok())
+        .is_some_and(|version| version >= *latest)
+}
+
+/// Resolves once this process dismisses a notice; enable it before reading the state it guards.
+pub fn changed() -> Notified<'static> {
+    CHANGED.notified()
+}
+
+/// Starts a background check when the saved answer is stale. The caller never writes, waits or
+/// probes a package manager.
+pub fn refresh_in_background() {
+    if let Some(state) = State::load() {
+        state.refresh_in_background();
+    }
 }
 
 pub fn cli_notice() {
@@ -180,16 +222,61 @@ pub async fn refresh() {
     if write(&dir, CHECK_FILE, &tried).is_err() {
         return;
     }
+    let Ok((latest, install)) = lookup().await else { return };
+    let _ = write(&dir, CHECK_FILE, &Checked { latest: Some(latest.to_string()), checked_at: now(), install, ..tried });
+}
+
+/// Looks up the latest release now, whatever the saved answer's age, and saves the answer when
+/// update checks are on.
+pub async fn check_now() -> Result<Release> {
+    let (latest, classified) = lookup().await?;
+    let install = classified.as_ref().and_then(Classified::kind);
+    let unsaved = match State::load() {
+        Some(state) => save(&state.dir, &latest, classified).await.err().map(|err| format!("{err:#}")),
+        None => None,
+    };
+    Ok(Release { latest, install, unsaved })
+}
+
+async fn save(dir: &Path, latest: &Version, install: Option<Classified>) -> Result<()> {
+    let _lock = wait_for_lock(dir).await.context("cannot take the update check lock")?;
+    let State { dir, checked } = State::load().context("update checks are off")?;
+    let at = now();
+    let checked = Checked { latest: Some(latest.to_string()), checked_at: at, tried_at: at, install, ..checked };
+    write(&dir, CHECK_FILE, &checked)
+}
+
+async fn lookup() -> Result<(Version, Option<Classified>)> {
     let started = Instant::now();
     let left = || DEADLINE.saturating_sub(started.elapsed());
-    let Ok(releases) = release::Releases::from_env() else { return };
-    let Ok(Ok(release)) = tokio::time::timeout(left(), releases.resolve(None, None)).await else { return };
-    let checked =
-        Checked { latest: Some(release.version.to_string()), checked_at: now(), install: classify(left()), ..tried };
-    let _ = write(&dir, CHECK_FILE, &checked);
+    let releases = release::Releases::from_env()?;
+    let release =
+        tokio::time::timeout(left(), releases.resolve(None, None)).await.context("release lookup timed out")??;
+    Ok((release.version, classify(left()).await))
 }
 
 fn lock(dir: &Path) -> Option<fs::File> {
+    let file = lock_file(dir)?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// Takes the lock once a background check lets it go, which it does within `DEADLINE`.
+async fn wait_for_lock(dir: &Path) -> Option<fs::File> {
+    let file = lock_file(dir)?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(fs::TryLockError::WouldBlock) if started.elapsed() < DEADLINE + Duration::from_secs(1) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn lock_file(dir: &Path) -> Option<fs::File> {
     preferences::create_private_dir(dir).ok()?;
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
@@ -198,13 +285,11 @@ fn lock(dir: &Path) -> Option<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(dir.join(LOCK_FILE)).ok()?;
-    file.try_lock().ok()?;
-    Some(file)
+    options.open(dir.join(LOCK_FILE)).ok()
 }
 
-fn classify(limit: Duration) -> Option<Classified> {
-    let (sender, receiver) = std::sync::mpsc::channel();
+async fn classify(limit: Duration) -> Option<Classified> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let classified = install::running().and_then(|exe| {
             let manager = install::managed(&exe)?;
@@ -212,7 +297,7 @@ fn classify(limit: Duration) -> Option<Classified> {
         });
         let _ = sender.send(classified);
     });
-    receiver.recv_timeout(limit).ok()?.ok().filter(|classified| classified.exe.to_str().is_some())
+    tokio::time::timeout(limit, receiver).await.ok()?.ok()?.ok().filter(|classified| classified.exe.to_str().is_some())
 }
 
 fn spawn_refresh() -> io::Result<()> {
