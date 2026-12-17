@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod orders;
+#[cfg(target_os = "linux")]
+mod terminal;
 
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
@@ -54,8 +56,28 @@ struct Args {
     notes: Option<PathBuf>,
 
     #[cfg(target_os = "linux")]
+    #[arg(
+        long,
+        requires_all = ["log", "command"],
+        conflicts_with_all = ["notes", "orders"],
+        help = "Run COMMAND on a pseudo-terminal it controls, in a 1280x720 window that types keys into it like a terminal emulator. Prints the command's output"
+    )]
+    terminal: bool,
+
+    #[cfg(target_os = "linux")]
+    #[arg(last = true, value_name = "COMMAND", requires = "terminal")]
+    command: Vec<std::ffi::OsString>,
+
+    #[cfg(target_os = "linux")]
     #[command(flatten)]
     orders: orders::Options,
+}
+
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum UserEvent {
+    Marker(u64),
+    Exited(i32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -75,6 +97,9 @@ struct Lab {
     orders: Option<orders::Orders>,
     #[cfg(target_os = "linux")]
     notes: Option<opendyv_lab::notes::Notes>,
+    #[cfg(target_os = "linux")]
+    terminal: Option<terminal::Terminal>,
+    exit_code: Option<i32>,
     invert: bool,
     windowed: bool,
     started: Instant,
@@ -105,7 +130,13 @@ impl Lab {
             orders: None,
             #[cfg(target_os = "linux")]
             notes: None,
+            #[cfg(target_os = "linux")]
+            terminal: None,
+            exit_code: None,
             invert: args.invert,
+            #[cfg(target_os = "linux")]
+            windowed: args.windowed || args.terminal,
+            #[cfg(not(target_os = "linux"))]
             windowed: args.windowed,
             started: Instant::now(),
             log_path: args.log.clone(),
@@ -141,6 +172,10 @@ impl Lab {
             && notes.handle(&event)?
         {
             self.graphics.as_ref().unwrap().window.request_redraw();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(terminal) = &mut self.terminal {
+            terminal.handle(&event)?;
         }
         let t_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.log.write_all(Record { t_us, event }.to_line().as_bytes()).context("cannot write input log")
@@ -285,7 +320,7 @@ impl Lab {
     }
 }
 
-impl ApplicationHandler<u64> for Lab {
+impl ApplicationHandler<UserEvent> for Lab {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.graphics.is_none()
             && let Err(error) = self.open_window(event_loop)
@@ -294,7 +329,15 @@ impl ApplicationHandler<u64> for Lab {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, marker_id: u64) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        let marker_id = match event {
+            UserEvent::Marker(id) => id,
+            UserEvent::Exited(code) => {
+                self.exit_code = Some(code);
+                event_loop.exit();
+                return;
+            }
+        };
         if let Some(graphics) = &self.graphics {
             // On X11, `outer_position()` performs a synchronous server round-trip that pulls any
             // already-dispatched input events into winit's queue; requesting a redraw then orders
@@ -396,7 +439,7 @@ impl BarrierServer {
         Ok(listener)
     }
 
-    fn start(path: PathBuf, proxy: EventLoopProxy<u64>) -> Result<Self> {
+    fn start(path: PathBuf, proxy: EventLoopProxy<UserEvent>) -> Result<Self> {
         use std::io::BufRead as _;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -419,7 +462,7 @@ impl BarrierServer {
                                 .read_line(&mut line)
                                 .ok()
                                 .and_then(|_| line.trim().parse::<u64>().ok())
-                                .is_some_and(|id| proxy.send_event(id).is_ok());
+                                .is_some_and(|id| proxy.send_event(UserEvent::Marker(id)).is_ok());
                             let _ = stream.write_all(if ok { b"ok\n" } else { b"err\n" });
                             let _ = stream.flush();
                         }
@@ -459,17 +502,17 @@ struct BarrierServer;
 
 #[cfg(not(unix))]
 impl BarrierServer {
-    fn start(_path: PathBuf, _proxy: EventLoopProxy<u64>) -> Result<Self> {
+    fn start(_path: PathBuf, _proxy: EventLoopProxy<UserEvent>) -> Result<Self> {
         anyhow::bail!("--barrier-sock is only supported on Unix")
     }
 }
 
 #[cfg(target_os = "linux")]
-fn event_loop(backend: Backend) -> Result<EventLoop<u64>> {
+fn event_loop(backend: Backend) -> Result<EventLoop<UserEvent>> {
     use winit::platform::wayland::EventLoopBuilderExtWayland;
     use winit::platform::x11::EventLoopBuilderExtX11;
 
-    let mut builder = EventLoop::<u64>::with_user_event();
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
     match backend {
         Backend::Auto => &mut builder,
         Backend::X11 => builder.with_x11(),
@@ -479,11 +522,11 @@ fn event_loop(backend: Backend) -> Result<EventLoop<u64>> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn event_loop(backend: Backend) -> Result<EventLoop<u64>> {
+fn event_loop(backend: Backend) -> Result<EventLoop<UserEvent>> {
     if backend != Backend::Auto {
         anyhow::bail!("--backend {backend:?} is only supported on Linux");
     }
-    EventLoop::<u64>::with_user_event().build().context("cannot create the event loop")
+    EventLoop::<UserEvent>::with_user_event().build().context("cannot create the event loop")
 }
 
 fn main() -> Result<()> {
@@ -502,12 +545,24 @@ fn main() -> Result<()> {
                 lab.log_path = Some(PathBuf::from(state).join("opendyv-lab-notes.jsonl"));
             }
         }
+        if args.terminal {
+            let proxy = event_loop.create_proxy();
+            lab.terminal = Some(terminal::Terminal::spawn(&args.command, move |code| {
+                let _ = proxy.send_event(UserEvent::Exited(code));
+            })?);
+        }
     }
     event_loop.set_control_flow(ControlFlow::Wait);
     event_loop.listen_device_events(DeviceEvents::Always);
     event_loop.run_app(&mut lab).context("event loop failed")?;
     lab.log.flush().context("cannot flush input log")?;
-    lab.failure.map_or(Ok(()), Err)
+    if let Some(failure) = lab.failure {
+        return Err(failure);
+    }
+    if let Some(code) = lab.exit_code {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
