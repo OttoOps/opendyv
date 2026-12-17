@@ -50,7 +50,7 @@ pub use linux_probe::{
 pub use overlay::{
     AnnotationCapability, DesktopOverlay, MIN_SCREEN_DRAG, OverlayDrawable, OverlayError, OverlayLink, OverlayNotice,
     OverlayOutcome, OverlayState, SELECT_TIMEOUT, SELECTING_LABEL, ScreenSelector, Selection, ZoneBorder,
-    probe_desktop_annotations, probe_screen_mask_tools,
+    probe_desktop_annotations, probe_screen_mask_tools, screen_selection,
 };
 pub use privacy::{
     ActiveReveal, AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, DesktopRect, EncodedMask,
@@ -58,7 +58,7 @@ pub use privacy::{
     MaskStyle, Masker, MissingSource, NormalizedRect, Outline, PendingWindow, PixelRect, PolicyEdit, PolicyError,
     PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle,
     PrivacyPolicyState, PrivacyProfile, RegionKind, RegionMask, Reveal, RevealFor, RevealTarget, RuleMode, RuleScope,
-    ScreenGuard, SensitiveAppPreset, Shield, SourceFault, Unavailable, WindowIdentity, WindowScope,
+    ScreenGuard, ScreenGuards, SensitiveAppPreset, Shield, SourceFault, Unavailable, WindowIdentity, WindowScope,
     paint_region_preview, staleness_limit,
 };
 pub use window_picker::{

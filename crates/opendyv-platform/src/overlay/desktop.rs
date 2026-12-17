@@ -13,6 +13,7 @@ use crate::window_tracking::WindowId;
 
 pub use screen::{
     MIN_SCREEN_DRAG, SELECT_TIMEOUT, SELECTING_LABEL, ScreenSelector, Selection, ZoneBorder, probe_screen_mask_tools,
+    screen_selection,
 };
 
 #[cfg_attr(

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
-use std::sync::PoisonError;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::reveal::Enforced;
@@ -9,6 +10,10 @@ use crate::display::DisplayInfo;
 /// How long a guard outlives the window it covered: a frame can reach the capturer some time
 /// after the compositor showed it.
 pub const GUARD_LINGER: Duration = Duration::from_millis(500);
+
+/// How many ended guards each registry keeps, with their areas, for frames that reach the masker
+/// late, such as a PipeWire buffer that capture reuses on a still screen.
+const KEPT: usize = 64;
 
 #[derive(Debug, Clone)]
 struct Entry {
@@ -27,9 +32,40 @@ impl Entry {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Guards {
+struct Guards {
     next: u64,
     entries: Vec<Entry>,
+    /// The span from the earliest start to the latest end of the guards dropped from `entries`,
+    /// per display. A frame whose pixels date from within it may show what one of them covered,
+    /// so it is masked whole.
+    pruned: HashMap<String, (Instant, Instant)>,
+}
+
+fn exclusion(id: String, label: &str, display: &DisplayInfo, rect: NormalizedRect) -> RegionMask {
+    RegionMask {
+        id,
+        label: label.to_owned(),
+        kind: RegionKind::Exclude,
+        display: Some(display.name.clone()),
+        rect,
+        enabled: true,
+        scope: RuleScope::Session,
+    }
+}
+
+fn whole_display() -> NormalizedRect {
+    NormalizedRect::new(0.0, 0.0, 1.0, 1.0).expect("the whole display")
+}
+
+/// The guards one launcher holds. Every policy handle that shares them masks and refuses what
+/// any of them guards, so a session started while a guard is up honours it from its first frame.
+#[derive(Debug, Clone, Default)]
+pub struct ScreenGuards(Arc<Mutex<Guards>>);
+
+impl ScreenGuards {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Guards> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// An area of one display that opendyv itself draws on for the user alone, such as the on-screen
@@ -38,21 +74,31 @@ pub(super) struct Guards {
 /// before anything is drawn there and dropped only once the drawing is off the screen.
 #[must_use = "dropping a guard ends it"]
 pub struct ScreenGuard {
-    handle: PrivacyPolicyHandle,
+    guards: ScreenGuards,
     id: u64,
+    released: bool,
 }
 
 impl ScreenGuard {
     /// Ends the guard as of `shown_until`, the last moment its area may have been on screen.
-    pub fn release_at(self, shown_until: Instant) {
-        self.handle.release_guard(self.id, shown_until);
-        std::mem::forget(self);
+    pub fn release_at(mut self, shown_until: Instant) {
+        self.release(shown_until);
+        self.released = true;
+    }
+
+    fn release(&self, shown_until: Instant) {
+        let mut guards = self.guards.lock();
+        if let Some(entry) = guards.entries.iter_mut().find(|entry| entry.id == self.id) {
+            entry.until = Some(shown_until + GUARD_LINGER);
+        }
     }
 }
 
 impl Drop for ScreenGuard {
     fn drop(&mut self) {
-        self.handle.release_guard(self.id, Instant::now());
+        if !self.released {
+            self.release(Instant::now());
+        }
     }
 }
 
@@ -63,6 +109,16 @@ impl std::fmt::Debug for ScreenGuard {
 }
 
 impl PrivacyPolicyHandle {
+    /// Makes this handle hold its guards in `guards`, shared with every other handle given them.
+    /// Guards it held before are left behind.
+    pub fn share_guards(&self, guards: &ScreenGuards) {
+        self.inner.guards.store(Arc::new(guards.clone()));
+    }
+
+    fn screen_guards(&self) -> ScreenGuards {
+        ScreenGuards::clone(&self.inner.guards.load())
+    }
+
     /// Masks `rect` of `display` in capture and refuses input there until the guard ends. The
     /// policy itself is left alone, so nothing is saved and no revision is published, but the next
     /// frame is encoded as a keyframe.
@@ -74,52 +130,59 @@ impl PrivacyPolicyHandle {
     /// included, until the guard ends: nothing the model sends can reach a window that takes the
     /// user's pointer and keyboard over the display.
     pub fn guard_display(&self, display: &DisplayInfo, label: &str) -> ScreenGuard {
-        let whole = NormalizedRect::new(0.0, 0.0, 1.0, 1.0).expect("the whole display");
-        self.add_guard(display, whole, label, true)
+        self.add_guard(display, whole_display(), label, true)
     }
 
     fn add_guard(&self, display: &DisplayInfo, rect: NormalizedRect, label: &str, holds_input: bool) -> ScreenGuard {
-        let mut guards = self.inner.guards.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = self.screen_guards();
+        let mut guards = shared.lock();
         let now = Instant::now();
-        guards.entries.retain(|entry| entry.until.is_none_or(|until| until + GUARD_LINGER > now));
+        let Guards { entries, pruned, .. } = &mut *guards;
+        let ended = |entry: &Entry| entry.until.filter(|&until| until + GUARD_LINGER <= now);
+        let mut ends: Vec<Instant> = entries.iter().filter_map(ended).collect();
+        if ends.len() > KEPT {
+            ends.sort_unstable();
+            let oldest_kept = ends[ends.len() - KEPT];
+            entries.retain(|entry| match ended(entry) {
+                Some(until) if until < oldest_kept => {
+                    if let Some(name) = &entry.region.display {
+                        let span = pruned.entry(name.clone()).or_insert((entry.from, until));
+                        *span = (span.0.min(entry.from), span.1.max(until));
+                    }
+                    false
+                }
+                _ => true,
+            });
+        }
         guards.next += 1;
         let id = guards.next;
-        let region = RegionMask {
-            id: format!("screen-guard-{id}"),
-            label: label.to_owned(),
-            kind: RegionKind::Exclude,
-            display: Some(display.name.clone()),
-            rect,
-            enabled: true,
-            scope: RuleScope::Session,
-        };
+        let region = exclusion(format!("screen-guard-{id}"), label, display, rect);
         guards.entries.push(Entry { id, region, from: now, until: None, holds_input });
         drop(guards);
         self.health().raise_protect_epoch();
-        ScreenGuard { handle: self.clone(), id }
-    }
-
-    fn release_guard(&self, id: u64, shown_until: Instant) {
-        let mut guards = self.inner.guards.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = guards.entries.iter_mut().find(|entry| entry.id == id) {
-            entry.until = Some(shown_until + GUARD_LINGER);
-        }
+        ScreenGuard { guards: shared, id, released: false }
     }
 
     /// The guarded areas of `display` that held at any moment from `from` to `now`, as exclusions.
     pub(crate) fn guards(&self, display: &DisplayInfo, from: Instant, now: Instant) -> Vec<RegionMask> {
-        let guards = self.inner.guards.lock().unwrap_or_else(PoisonError::into_inner);
-        guards
+        let shared = self.screen_guards();
+        let guards = shared.lock();
+        let mut held: Vec<_> = guards
             .entries
             .iter()
             .filter(|entry| entry.held(from, now) && entry.region.display.as_deref() == Some(display.name.as_str()))
             .map(|entry| entry.region.clone())
-            .collect()
+            .collect();
+        if guards.pruned.get(&display.name).is_some_and(|&(start, end)| start <= from && from < end) {
+            held.push(exclusion("screen-guard-pruned".into(), "", display, whole_display()));
+        }
+        held
     }
 
     /// Whether a guard from `guard_display` holds `display` at `now`.
     pub(crate) fn holds_input(&self, display: &DisplayInfo, now: Instant) -> bool {
-        let guards = self.inner.guards.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = self.screen_guards();
+        let guards = shared.lock();
         guards.entries.iter().any(|entry| {
             entry.holds_input && entry.held(now, now) && entry.region.display.as_deref() == Some(display.name.as_str())
         })
@@ -128,7 +191,8 @@ impl PrivacyPolicyHandle {
     /// Whether any guard holds now, on any display.
     pub fn guarded(&self) -> bool {
         let now = Instant::now();
-        let guards = self.inner.guards.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = self.screen_guards();
+        let guards = shared.lock();
         guards.entries.iter().any(|entry| entry.held(now, now))
     }
 }
@@ -238,6 +302,44 @@ mod tests {
     }
 
     #[test]
+    fn frames_from_while_a_forgotten_guard_held_are_masked_whole() {
+        let handle = PrivacyPolicyHandle::default();
+        let (main, side) = (display("DP-1"), display("DP-2"));
+        let area = NormalizedRect::new(0.0, 0.0, 0.25, 0.25).unwrap();
+        let before = Instant::now();
+        let first = handle.guard(&main, area, "");
+        let during = Instant::now();
+        first.release_at(during);
+        std::thread::sleep(2 * GUARD_LINGER + Duration::from_millis(20));
+        for _ in 0..KEPT {
+            handle.guard(&main, area, "").release_at(Instant::now() - 2 * GUARD_LINGER);
+        }
+        let _next = handle.guard(&main, area, "");
+        assert_eq!(handle.screen_guards().lock().entries.len(), KEPT + 1, "the oldest ended guard is forgotten");
+        let now = Instant::now();
+        let whole_masked = |from| handle.guards(&main, from, now).iter().any(|region| region.rect == whole());
+        assert!(whole_masked(during), "a frame from while it held");
+        assert!(!whole_masked(before), "a frame from before it began never showed it");
+        assert!(!whole_masked(now), "nor does a frame from after it ended");
+        assert!(handle.guards(&side, during, now).is_empty(), "another display keeps its own record");
+    }
+
+    #[test]
+    fn released_guards_let_go_of_the_registry() {
+        let guards = ScreenGuards::default();
+        let handle = PrivacyPolicyHandle::default();
+        handle.share_guards(&guards);
+        let main = display("DP-1");
+        let shown = Instant::now();
+        handle.guard(&main, whole(), "").release_at(shown);
+        assert_eq!(Arc::strong_count(&guards.0), 2, "the registry and the handle's copy, no guard");
+        let now = Instant::now();
+        assert!(handle.guards(&main, shown, now).len() == 1, "release_at keeps its end, not the drop's");
+        let late = shown + GUARD_LINGER + Duration::from_millis(1);
+        assert!(handle.guards(&main, late, late).is_empty());
+    }
+
+    #[test]
     fn dropped_guards_end_now() {
         let handle = PrivacyPolicyHandle::default();
         let main = display("DP-1");
@@ -287,6 +389,23 @@ mod tests {
 
         handle.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
         assert_eq!(handle.load().outlines(&main, now), [Outline::Curtain]);
+    }
+
+    #[test]
+    fn handles_that_share_guards_honour_each_others() {
+        let guards = ScreenGuards::default();
+        let (launcher, session, other) =
+            (PrivacyPolicyHandle::default(), PrivacyPolicyHandle::default(), PrivacyPolicyHandle::default());
+        launcher.share_guards(&guards);
+        let main = display("DP-1");
+        let held = launcher.guard_display(&main, "");
+        session.share_guards(&guards);
+        let now = Instant::now();
+        assert!(session.holds_input(&main, now), "a session started under a guard honours it");
+        assert_eq!(session.guards(&main, now, now).len(), 1);
+        assert!(!other.holds_input(&main, now), "handles that share nothing stay apart");
+        held.release_at(now - GUARD_LINGER);
+        assert!(!session.holds_input(&main, Instant::now()));
     }
 
     #[test]

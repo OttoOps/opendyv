@@ -97,16 +97,8 @@ impl Rubber {
         }
     }
 
-    /// The zone between two window points, as fractions of the window, or `None` when the drag
-    /// is shorter than `MIN_SCREEN_DRAG` either way.
-    fn rect(&self, (x0, y0): (f64, f64), (x1, y1): (f64, f64)) -> Option<NormalizedRect> {
-        let least = MIN_SCREEN_DRAG * self.scale;
-        let (width, height) = ((x1 - x0).abs(), (y1 - y0).abs());
-        if width < least || height < least || self.size.0 <= 0.0 || self.size.1 <= 0.0 {
-            return None;
-        }
-        let (w, h) = self.size;
-        NormalizedRect::new(x0.min(x1) / w, y0.min(y1) / h, width / w, height / h).ok()
+    fn rect(&self, from: (f64, f64), to: (f64, f64)) -> Option<NormalizedRect> {
+        screen_selection(from, to, self.size, self.scale)
     }
 
     /// The band while a drag is under way, as fractions of the window.
@@ -116,6 +108,23 @@ impl Rubber {
         let (w, h) = self.size;
         (w > 0.0 && h > 0.0).then(|| ((x0.min(x1) / w, y0.min(y1) / h), (x0.max(x1) / w, y0.max(y1) / h)))
     }
+}
+
+/// The zone a drag from `from` to `to` draws on a window `size` pixels across that scales `scale`
+/// pixels to one display point, as fractions of the window, or `None` when the drag is shorter
+/// than `MIN_SCREEN_DRAG` points either way. Both ends are clamped to the window.
+pub fn screen_selection(from: (f64, f64), to: (f64, f64), (w, h): (f64, f64), scale: f64) -> Option<NormalizedRect> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let clamp = |(x, y): (f64, f64)| (x.clamp(0.0, w), y.clamp(0.0, h));
+    let ((x0, y0), (x1, y1)) = (clamp(from), clamp(to));
+    let least = MIN_SCREEN_DRAG * scale.max(1.0);
+    let (width, height) = ((x1 - x0).abs(), (y1 - y0).abs());
+    if width < least || height < least {
+        return None;
+    }
+    NormalizedRect::new(x0.min(x1) / w, y0.min(y1) / h, width / w, height / h).ok()
 }
 
 fn fill(from: (f64, f64), to: (f64, f64), color: String) -> CommandBody {

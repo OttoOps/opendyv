@@ -19,7 +19,7 @@ mod segment;
 mod sources;
 
 pub use a11y::{ProbeError, at_spi_available, is_focused_node_password};
-pub use guard::{GUARD_LINGER, Outline, ScreenGuard};
+pub use guard::{GUARD_LINGER, Outline, ScreenGuard, ScreenGuards};
 pub use health::{EncodedMask, FrameMask, PrivacyHealth};
 pub use lock::lock_monitor_available;
 pub use masker::{
@@ -1900,7 +1900,7 @@ struct HandleInner {
     health: PrivacyHealth,
     lock: lock::LockMonitor,
     curtain_hooks: Mutex<Vec<Weak<CurtainHook>>>,
-    guards: Mutex<guard::Guards>,
+    guards: ArcSwap<ScreenGuards>,
 }
 
 impl PrivacyPolicyHandle {
@@ -1917,13 +1917,18 @@ impl PrivacyPolicyHandle {
             health: PrivacyHealth::default(),
             lock: lock::LockMonitor::default(),
             curtain_hooks: Mutex::default(),
-            guards: Mutex::default(),
+            guards: ArcSwap::default(),
         };
         Self { inner: Arc::new(inner) }
     }
 
     pub fn load(&self) -> Arc<PrivacyPolicyState> {
         self.inner.current.load_full()
+    }
+
+    /// Whether both handles publish the same policy.
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     pub fn health(&self) -> &PrivacyHealth {
