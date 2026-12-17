@@ -30,14 +30,16 @@ never get one, since nobody watches them locally.
 
 - X11 gets a 32-bit ARGB override-redirect window over the display, with an
   empty input shape, only while a compositing manager owns
-  `_NET_WM_CM_S<n>`. The window watches that owner and closes when it goes,
-  because an uncomposited ARGB window shows its transparent pixels as black.
+  `_NET_WM_CM_S<n>`. The window checks that selection on every tick and
+  closes once its owner releases it or goes away, because an uncomposited
+  ARGB window shows its transparent pixels as black.
   A window shaped to the drawn pixels instead would need one rectangle per
   dithered pixel for a translucent fill, tens of thousands for a highlight,
   which stalls the X server and with it the screen capture. It raises itself
-  when it draws and when a window managed by the window manager maps or
-  restacks, but never above a viewable override-redirect window that covers
-  the display, such as a screen locker, and never on a timer.
+  when it draws and when a window managed by the window manager maps,
+  unmaps or restacks, but never above a viewable override-redirect window
+  that covers the display, such as a screen locker, and never on a timer.
+  When it opens while such a window is up, it stacks itself beneath it.
 - Wayland gets a `zwlr_layer_surface_v1` on the overlay layer of the display's
   output, found by the `wl_output` global that display discovery reports and
   then by name, anchored to all edges, with an empty input region, no
@@ -61,19 +63,21 @@ and skips painting if either read says the window shows. A frame that the
 window has not caught up with yet can lack the newest drawing.
 
 When the window fails, the capturer paints again 250 ms after the window is
-gone. If the window had shown drawings, it skips frames the source delivered
-before the last moment the window was seen up, since a PipeWire stream hands
-back its last frame until the screen changes. A frame delivered after that
-moment can still hold the drawings, so until a frame comes without them, the
-capturer looks for the drawings' opaque pixels in each frame and leaves a
-frame that already shows every one of them as captured. The source delivers
-frames in the order it takes them, so once one lacks the drawings, every
-later one does too, and the checks stop. Drawings with no opaque pixel, such
-as a translucent veil, give the check nothing to compare, and a compositor
-that scales the window by a fraction can blur the pixels it compares. In
-both cases the capturer paints the frame, because drawings shown twice for a
-frame or two do less harm than drawings missing from the video until the
-screen next changes.
+gone. If the window was showing drawings, it skips frames the source
+delivered before the last moment the window was seen up with them, since a
+PipeWire stream hands back its last frame until the screen changes. A frame
+delivered after that moment can still hold the drawings, so until a frame
+comes without them, the capturer looks for the drawings' opaque pixels in
+each frame and leaves a frame that already shows every one of them as
+captured. The source delivers frames in the order it takes them, so once one
+lacks the drawings, every later one does too, and the checks stop. They also
+stop after one second, since a desktop that happens to match the drawings'
+opaque pixels would otherwise keep every drawing out of the video. Drawings
+with no opaque pixel, such as a translucent veil, give the check nothing to
+compare, and a compositor that scales the window by a fraction can blur the
+pixels it compares. In both cases the capturer paints the frame, because
+drawings shown twice for a frame or two do less harm than drawings missing
+from the video until the screen next changes.
 
 ## Consequences
 
