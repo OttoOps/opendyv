@@ -28,7 +28,7 @@ pub use consent::{ConfirmationRequest, InputApproval, InputOutcome};
 pub(crate) use gate::Approval;
 #[cfg(target_os = "linux")]
 pub(crate) use gate::GrabCheck;
-pub use gate::{BlockReason, FOCUS_SETTLE, InputPrivacy};
+pub use gate::{BlockDetail, BlockReason, FOCUS_SETTLE, InputPrivacy};
 use gate::{GateInput, Held, Pointer, PrivacyGate};
 use signal_keys::{SignalKeys, TtySignals};
 #[cfg(target_os = "linux")]
@@ -1436,6 +1436,12 @@ impl DesktopCommandExecutor {
         let (reply_tx, reply_rx) = oneshot::channel();
         worker.send(WorkerRequest::ReleaseAll { reply: reply_tx })?;
         reply_rx.await.map_err(|_| PlatformError::Input("input worker terminated during release_all".into()))?
+    }
+
+    /// What the gate saw when it last refused a command for a window or a region, for the local
+    /// audit log. Reading it clears it, and it is empty without a privacy gate.
+    pub fn block_detail(&self) -> BlockDetail {
+        self.gate.as_ref().map(|gate| gate.block_detail()).unwrap_or_default()
     }
 
     pub async fn execute(&self, command_id: &str, cmd: &CommandBody) -> CommandExecutionResult {

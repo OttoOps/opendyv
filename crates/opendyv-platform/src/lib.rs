@@ -35,7 +35,7 @@ pub use display::{
 };
 pub use ghost::{GhostDesktop, GhostFrame, GhostInput, GhostPreview, GhostTarget, WriterPause};
 pub use input::{
-    BlockReason, ConfirmationRequest, DesktopCommandExecutor, ExecutorConfig, FOCUS_SETTLE, InputApproval,
+    BlockDetail, BlockReason, ConfirmationRequest, DesktopCommandExecutor, ExecutorConfig, FOCUS_SETTLE, InputApproval,
     InputBackendKind, InputOutcome, InputPrivacy, detect_input_backend,
 };
 pub use linux_probe::{
