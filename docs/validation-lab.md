@@ -387,33 +387,41 @@ the fullscreen lab target starts. `opendyv-lab --terminal --log <path> --
 controlling terminal, in a 1280x720 window that prints the command's
 output. Keys typed into the window reach the terminal as a terminal
 emulator sends them: Ctrl with a letter becomes its control character and
-Enter becomes a carriage return. A second `opendyv-lab --windowed` window
+Enter becomes a carriage return. SIGUSR1 makes the window type Ctrl+C into
+the terminal, standing in for the local keyboard. A second `opendyv-lab --windowed` window
 stands in for an editor. The runner tiles the editor into the left half of
 the screen and the terminal into the right half, then starts a fresh live
 `opendyv run` in the terminal for each scenario:
 
 | Scenario | Trigger | Recorded reason | `^C` echoed |
 | --- | --- | --- | --- |
-| Copy in the terminal | `hotkey ctrl+c` with the terminal focused | `local_interrupt source=terminal` | yes |
+| Copy in the terminal | `hotkey ctrl+c` with the terminal focused, then `stop` | `remote_close` | yes |
 | Copy in the editor | `hotkey ctrl+c` with the editor focused, then `stop` | `remote_close` | no |
-| Focus to the terminal | a `click` on the terminal while the editor is focused, then `hold ctrl`, `press c` and `release` | `local_interrupt source=terminal` | yes |
+| Focus to the terminal | a `click` on the terminal while the editor is focused, then `hold ctrl`, `press c`, `release` and `stop` | `remote_close` | yes |
 | Focus to the editor | the same click and keys aimed from the terminal at the editor, then `stop` | `remote_close` | no |
+| Local Ctrl+C | `hotkey ctrl+c` with the terminal focused, then 1.5 s later SIGUSR1 to the terminal window | `local_interrupt source=terminal` | yes |
 | SIGINT | the runner sends SIGINT to the CLI | `local_interrupt source=process` | no |
 | Peer disconnect | the mock peer closes its DataChannel and peer connection | `remote_close` | no |
 
 Each scenario checks that the C key reached only the focused window and
 that Control came up after it, that the CLI exited zero and left its
 process group empty, and that the transcript holds no synthetic token.
-When the shortcut reaches the editor, the CLI must stay connected for
-750 ms after the editor logs the key. On Wayland each CLI uses its own EIS
+When the shortcut reaches either window, the CLI must stay connected for
+750 ms after that window logs the key. On Wayland each CLI uses its own EIS
 bridge, and the runner checks every EIS session's device lifecycle and
 waits for the CLI's PipeWire video nodes to disappear.
 
-The runs show that an injected Ctrl+C stops the CLI only when the CLI's
-own terminal has keyboard focus, including when the peer's click moved
-focus there just before the shortcut. The terminal then raises SIGINT
+Before the fix, an injected Ctrl+C stopped the CLI whenever the
+CLI's own terminal had keyboard focus, including when the peer's click
+moved focus there just before the shortcut. The terminal raised SIGINT
 the same way it does for a Ctrl+C typed on the local keyboard, so the
-signal's origin cannot tell the two apart.
+signal's origin could not tell the two apart. Now the input executor turns
+the signal keys of the CLI's controlling terminal off while it injects a
+chord that terminal would turn into a signal, as
+[Signal keys in opendyv's terminal](https://github.com/OttoOps/opendyv/blob/main/docs/src/security.md#signal-keys-in-opendyvs-terminal)
+describes. The terminal echoes `^C` as text and the CLI keeps running. The
+Local Ctrl+C scenario shows that a Ctrl+C typed after the chord settles
+still stops the CLI.
 
 ## Ghost isolation
 

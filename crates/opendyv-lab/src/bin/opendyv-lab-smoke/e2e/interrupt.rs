@@ -17,6 +17,7 @@ use crate::supervisor::{Supervisor, deadline, pause};
 use crate::{Context, HEIGHT, WIDTH};
 
 const SETTLE: Duration = Duration::from_millis(750);
+const SIGNAL_KEYS_BACK: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Scenario {
@@ -24,6 +25,7 @@ enum Scenario {
     CopyInEditor,
     FocusToTerminal,
     FocusToEditor,
+    LocalCtrlC,
     Sigint,
     PeerDisconnect,
 }
@@ -34,7 +36,7 @@ impl Scenario {
     }
 
     fn reaches_terminal(self) -> bool {
-        matches!(self, Self::CopyInTerminal | Self::FocusToTerminal)
+        matches!(self, Self::CopyInTerminal | Self::FocusToTerminal | Self::LocalCtrlC)
     }
 
     fn reaches_editor(self) -> bool {
@@ -43,9 +45,13 @@ impl Scenario {
 
     fn expected(self) -> &'static str {
         match self {
-            Self::CopyInTerminal | Self::FocusToTerminal => "reason=local_interrupt source=terminal",
+            Self::LocalCtrlC => "reason=local_interrupt source=terminal",
             Self::Sigint => "reason=local_interrupt source=process",
-            Self::CopyInEditor | Self::FocusToEditor | Self::PeerDisconnect => "reason=remote_close",
+            Self::CopyInTerminal
+            | Self::CopyInEditor
+            | Self::FocusToTerminal
+            | Self::FocusToEditor
+            | Self::PeerDisconnect => "reason=remote_close",
         }
     }
 }
@@ -244,6 +250,14 @@ fn interrupt_cli(terminal: i32, cli: i32) -> Result<()> {
     Ok(())
 }
 
+fn type_local_ctrl_c(terminal: i32) -> Result<()> {
+    // SAFETY: kill only signals the lab terminal this runner started.
+    if unsafe { libc::kill(terminal, libc::SIGUSR1) } != 0 {
+        return Err(io::Error::last_os_error()).context("cannot type Ctrl+C into the terminal");
+    }
+    Ok(())
+}
+
 pub fn verify(
     supervisor: &mut Supervisor,
     context: &Context,
@@ -272,6 +286,7 @@ pub fn verify(
         Scenario::CopyInEditor,
         Scenario::FocusToTerminal,
         Scenario::FocusToEditor,
+        Scenario::LocalCtrlC,
         Scenario::Sigint,
         Scenario::PeerDisconnect,
     ];
@@ -335,43 +350,50 @@ fn exercise(
         let until = deadline(wait)?;
         let child = supervisor.expect_daemon_exit(terminal)?;
         match scenario {
-            Scenario::CopyInTerminal => session.send_commands(vec![dsl("copy", "hotkey ctrl+c")?])?,
-            Scenario::CopyInEditor => session.commands(supervisor, vec![dsl("copy", "hotkey ctrl+c")?])?,
+            Scenario::CopyInTerminal | Scenario::CopyInEditor | Scenario::LocalCtrlC => {
+                session.commands(supervisor, vec![dsl("copy", "hotkey ctrl+c")?])?;
+            }
             Scenario::FocusToTerminal | Scenario::FocusToEditor => {
                 let (x, y) = target;
                 session.commands(supervisor, vec![dsl("focus", &format!("click {x},{y}"))?])?;
                 let focused = if scenario == Scenario::FocusToTerminal { terminal } else { editor };
                 desktop.expect_focus(supervisor, focused, wait)?;
                 let chord = vec![dsl("hold", "hold ctrl")?, dsl("copy", "press c")?, dsl("release", "release")?];
-                if scenario == Scenario::FocusToTerminal {
-                    session.send_commands(chord)?;
-                } else {
-                    session.commands(supervisor, chord)?;
-                }
+                session.commands(supervisor, chord)?;
             }
             Scenario::Sigint => interrupt_cli(terminal, cli)?,
             Scenario::PeerDisconnect => session.send(PeerAction::Disconnect)?,
         }
-        let mut editor_records = Vec::new();
-        if scenario.reaches_editor() {
-            editor_records.push(editor_log.wait(
+        let (mut terminal_records, mut editor_records) = (Vec::new(), Vec::new());
+        if scenario.reaches_terminal() || scenario.reaches_editor() {
+            let (log, records, window) = if scenario.reaches_terminal() {
+                (&mut terminal_log, &mut terminal_records, "terminal")
+            } else {
+                (&mut *editor_log, &mut editor_records, "editor")
+            };
+            records.push(log.wait(
                 supervisor,
                 wait,
-                "the copy shortcut in the editor",
+                &format!("the copy shortcut in the {window}"),
                 |event| matches!(event, Event::Key { code, pressed: true, .. } if code == "KeyC"),
             )?);
             pause(SETTLE)?;
             supervisor.check_daemons()?;
             ensure!(
                 !fs::read_to_string(&transcript_path)?.contains("Session ended"),
-                "the CLI stopped after a copy shortcut reached the editor"
+                "the CLI stopped after a copy shortcut reached the {window}"
             );
             ensure!(
                 session.peer.observation().connection_state
                     == Some(webrtc::peer_connection::RTCPeerConnectionState::Connected),
-                "the session closed after a copy shortcut reached the editor"
+                "the session closed after a copy shortcut reached the {window}"
             );
-            session.send_commands(vec![ready("stop", CommandBody::empty(CommandKind::Stop))])?;
+            if scenario == Scenario::LocalCtrlC {
+                pause(SIGNAL_KEYS_BACK - SETTLE)?;
+                type_local_ctrl_c(terminal)?;
+            } else {
+                session.send_commands(vec![ready("stop", CommandBody::empty(CommandKind::Stop))])?;
+            }
         }
         supervisor.finish_expected_daemon(child, until)?;
         if scenario != Scenario::PeerDisconnect {
@@ -390,7 +412,7 @@ fn exercise(
         ensure!(reason == scenario.expected(), "expected {}, the CLI recorded {reason}", scenario.expected());
         let echoed = strip_ansi(&transcript).contains("^C");
         ensure!(echoed == scenario.reaches_terminal(), "terminal echoed ^C: {echoed}, expected {}", !echoed);
-        let terminal_records = terminal_log.drain(supervisor)?;
+        terminal_records.extend(terminal_log.drain(supervisor)?);
         editor_records.extend(editor_log.drain(supervisor)?);
         let (in_terminal, in_editor) = (copy_keys(&terminal_records), copy_keys(&editor_records));
         let expected = (usize::from(scenario.reaches_terminal()), usize::from(scenario.reaches_editor()));

@@ -5,9 +5,14 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use anyhow::{Context as _, Result};
 use opendyv_lab::record::Event;
+
+static INTERRUPT: u8 = 0x03;
+
+static KEYBOARD: AtomicI32 = AtomicI32::new(-1);
 
 pub struct Terminal {
     master: File,
@@ -43,6 +48,7 @@ impl Terminal {
         }
         let mut child = launch.spawn().with_context(|| format!("cannot start {}", program.display()))?;
         drop(launch);
+        type_ctrl_c_on_sigusr1(&master)?;
         let mut stdout = io::stdout();
         writeln!(stdout, "terminal child {}", child.id())?;
         stdout.flush()?;
@@ -85,6 +91,32 @@ impl Terminal {
             Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(()),
             written => written.context("cannot type into the pseudo-terminal"),
         }
+    }
+}
+
+/// Lets the runner stand in for the local keyboard: SIGUSR1 types Ctrl+C into the terminal the
+/// way a terminal emulator does, without a display server key event.
+fn type_ctrl_c_on_sigusr1(master: &File) -> Result<()> {
+    KEYBOARD.store(master.as_raw_fd(), Ordering::SeqCst);
+    // SAFETY: the action is zeroed, then given a handler that only calls write(2), which is
+    // async-signal-safe, on a descriptor the terminal keeps open for the life of the process.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = type_ctrl_c as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(libc::SIGUSR1, &action, null_mut()) != 0 {
+            return Err(io::Error::last_os_error()).context("cannot take SIGUSR1 as a local Ctrl+C");
+        }
+    }
+    Ok(())
+}
+
+extern "C" fn type_ctrl_c(_: libc::c_int) {
+    let fd = KEYBOARD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        // SAFETY: write(2) is async-signal-safe and reads one byte from a static.
+        unsafe { libc::write(fd, (&raw const INTERRUPT).cast(), 1) };
     }
 }
 
