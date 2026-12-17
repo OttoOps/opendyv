@@ -236,6 +236,10 @@ still copies.
 - A Ctrl+C you type in that second shows `^C` and doesn't stop `opendyv`.
   Press it again after the second passes. `/quit` works throughout, and
   `opendyv` drops the control character from your next line.
+- ydotool, and the portal when the desktop gives it no keymap, send the key
+  that sits in a character's place on a US-QWERTY keyboard. Your layout can
+  turn that key into another character, so with these backends any Control
+  chord counts as a possible signal key and opens the one-second window.
 - The signal keys stay on while the input backend starts, including while a
   desktop consent prompt waits for you. They stay off while the peer holds
   keys that repeat a signal key, until it releases them.

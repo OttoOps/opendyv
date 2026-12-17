@@ -1307,6 +1307,10 @@ impl<R: YdotoolRunner> Drop for YdotoolDriver<R> {
 }
 
 impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
+    fn keys_follow_layout(&self) -> bool {
+        false
+    }
+
     fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> Result<(), PlatformError> {
         self.move_mouse_cancellable(x, y, coordinate, &|| false)
     }

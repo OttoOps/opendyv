@@ -1503,6 +1503,10 @@ impl InputDriver for EisClient {
         }
     }
 
+    fn keys_follow_layout(&self) -> bool {
+        self.active_device_with::<ei::Keyboard>().is_some_and(|(_, keyboard, _)| self.keyboards.contains_key(&keyboard))
+    }
+
     fn supports_split_key_click(&self, key: Key) -> bool {
         let Some((_, keyboard, _)) = self.active_device_with::<ei::Keyboard>() else {
             return true;
@@ -1711,6 +1715,10 @@ impl InputDriver for PortalEisDriver {
         let res = self.eis_mut()?.key_cancellable(key, direction, guard);
         self.teardown_if_transport_failed();
         res
+    }
+
+    fn keys_follow_layout(&self) -> bool {
+        self.eis.as_ref().is_some_and(|e| e.keys_follow_layout())
     }
 
     fn supports_split_key_click(&self, key: Key) -> bool {
