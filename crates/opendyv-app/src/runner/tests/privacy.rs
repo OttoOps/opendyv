@@ -388,6 +388,33 @@ async fn a_full_channel_never_drops_a_change_of_fail_closed_state() {
     assert_eq!(stamps, [None, Some(missing), None], "the failure and the recovery both reach the send path");
 }
 
+struct Keyed(VecDeque<bool>);
+
+impl ScreenCapturer for Keyed {
+    fn frame(&mut self, _: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError> {
+        Ok(EncodedVideoFrame { is_keyframe: self.0.pop_front().unwrap_or(false), ..numbered_frame(1) })
+    }
+
+    fn stop(&mut self) {}
+}
+
+#[tokio::test]
+async fn a_full_channel_never_drops_a_keyframe() {
+    let (frame_tx, mut frames) = mpsc::channel(1);
+    frame_tx.try_send(EncodedVideoFrame { is_keyframe: false, ..numbered_frame(0) }).unwrap();
+    let (worker, ready) =
+        CaptureHandle::spawn(Duration::from_millis(5), frame_tx, move |_| Ok(Keyed(VecDeque::from([true])))).unwrap();
+    ready.await.unwrap();
+    worker.start();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut keys = Vec::new();
+    for _ in 0..3 {
+        keys.push(frames.recv().await.unwrap().is_keyframe);
+    }
+    worker.stop_and_join().await.unwrap();
+    assert_eq!(keys, [false, true, false], "the keyframe waits for room in the queue");
+}
+
 #[tokio::test]
 async fn a_shield_without_a_detector_refuses_before_any_window_is_read() {
     if !without_accessibility_bus() {

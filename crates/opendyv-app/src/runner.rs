@@ -862,7 +862,9 @@ impl CaptureHandle {
                                 let fail_closed = frame.fail_closed;
                                 match frame_tx.try_send(frame) {
                                     Ok(()) => sent_fail_closed = fail_closed,
-                                    Err(mpsc::error::TrySendError::Full(frame)) if fail_closed != sent_fail_closed => {
+                                    Err(mpsc::error::TrySendError::Full(frame))
+                                        if frame.is_keyframe || fail_closed != sent_fail_closed =>
+                                    {
                                         held = Some(frame);
                                     }
                                     Err(mpsc::error::TrySendError::Full(_)) => {}
