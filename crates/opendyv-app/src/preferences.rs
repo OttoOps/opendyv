@@ -218,6 +218,11 @@ impl Drop for CurtainBinding {
 pub struct LauncherMasks(Mutex<Vec<RegionMask>>, ScreenGuards);
 
 impl LauncherMasks {
+    /// Zones whose screen guards every opendyv process on this desktop honours.
+    pub fn on_desktop() -> Self {
+        Self(Mutex::default(), ScreenGuards::on_desktop())
+    }
+
     pub fn regions(&self) -> Vec<RegionMask> {
         self.state().clone()
     }
