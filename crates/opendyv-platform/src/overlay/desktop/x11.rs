@@ -385,6 +385,10 @@ impl Surface for X11Surface {
         (usize::from(self.size.0), usize::from(self.size.1))
     }
 
+    fn x11_window(&self) -> Option<u32> {
+        Some(self.window)
+    }
+
     fn pump(&mut self) -> Result<bool, &'static str> {
         self.conn.stream().set_deadline(Instant::now() + IO_TIMEOUT);
         let (mut repaint, mut restacked) = (false, false);

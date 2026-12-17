@@ -24,7 +24,7 @@ use crate::privacy::{
 #[cfg(target_os = "linux")]
 use crate::window_tracking::WindowQuery;
 use crate::window_tracking::{
-    ProtectedRect, ProtectedSet, ProtectionReason, ResolveContext, WindowInfo, WindowRect, WindowSnapshot,
+    ProtectedRect, ProtectedSet, ProtectionReason, ResolveContext, WindowId, WindowInfo, WindowRect, WindowSnapshot,
 };
 
 const STABLE_PASSES: usize = 4;
@@ -515,6 +515,7 @@ impl PrivacyGate {
             snapshot: snapshot.clone().filter(|_| tracking),
             frame,
             lens,
+            overlay: provider.overlay_window(),
             display: WindowRect::from(&self.display),
             now,
             max_age: self.privacy.max_snapshot_age,
@@ -786,6 +787,7 @@ struct View {
     snapshot: Option<Arc<WindowSnapshot>>,
     frame: Option<Arc<FrameMask>>,
     lens: Option<Arc<Lens>>,
+    overlay: Option<WindowId>,
     display: WindowRect,
     now: Instant,
     max_age: Duration,
@@ -823,15 +825,28 @@ impl View {
         let area = transform.rect();
         if let Some(window) = focused.filter(|window| lens.holds_in(window, snapshot.windows())) {
             let cover = lens
-                .cover(area, std::slice::from_ref(snapshot), self.now, self.max_age)
+                .cover(area, std::slice::from_ref(snapshot), self.now, self.max_age, self.overlay)
                 .map_err(|_| PlatformError::Blocked(BlockReason::WindowTrackingUnavailable))?;
-            let masks: Vec<WindowRect> = cover.rects.iter().map(|protected| protected.rect).collect();
-            if window.bounds.intersection(&area).is_some_and(|inside| !inside.uncovered(&masks).is_empty()) {
+            if self.shows_some_of(window.bounds, area, &cover.rects) {
                 return Ok(());
             }
         }
         self.note(Some(LENS_LABEL.into()), focused);
         blocked(BlockReason::OutsideGeofence)
+    }
+
+    /// Whether some of `bounds` inside the lens `area` and the display is left unmasked by the
+    /// lens's `masks` and the policy's masks and spotlights. Too many pieces to count is `false`.
+    fn shows_some_of(&self, bounds: WindowRect, area: WindowRect, masks: &[ProtectedRect]) -> bool {
+        let Some(inside) = bounds.intersection(&area).and_then(|inside| inside.intersection(&self.display)) else {
+            return false;
+        };
+        let cuts = masks.iter().chain(self.set.rects()).map(|protected| &protected.rect);
+        let Some(pieces) = inside.uncovered_exactly(cuts) else { return false };
+        let spotlights = self.set.spotlights();
+        pieces
+            .iter()
+            .any(|piece| spotlights.is_empty() || spotlights.iter().any(|lit| piece.intersection(lit).is_some()))
     }
 
     fn check_window(&self, window: &WindowInfo) -> Result<(), PlatformError> {
@@ -900,7 +915,8 @@ impl View {
         let Some(snapshot) = fresh else { return blocked(BlockReason::WindowTrackingUnavailable) };
         let mut above = Vec::new();
         let windows = snapshot.windows();
-        for (window, held) in windows.iter().zip(lens.held(windows)).filter(|(window, _)| window.is_shown()) {
+        let shown = |window: &&WindowInfo| window.is_shown() && self.overlay != Some(window.id);
+        for (window, held) in windows.iter().zip(lens.held(windows)).filter(|(window, _)| shown(window)) {
             let Some(span) = path.clip(bounds(window.bounds)) else { continue };
             if !held && !path.covered_by(span, above.iter().copied()) {
                 return outside(Some(window));
@@ -2632,6 +2648,62 @@ mod tests {
             assert!(!gated.take_events().is_empty());
 
             sway(vec![focused(editor()), vault(), chat]);
+            refused(&gated.line("type a").await, "outside_geofence");
+            assert_eq!(gated.take_events(), []);
+        }
+
+        #[tokio::test]
+        async fn the_annotation_overlay_over_the_lens_takes_no_input_and_hides_nothing() {
+            let (gated, _slot) = lensed(false);
+            let overlay = WindowInfo {
+                id: WindowId(77),
+                bounds: WindowRect::new(100, 50, 1920, 1080),
+                z_index: 0,
+                is_visible: true,
+                is_override_redirect: true,
+                ..WindowInfo::default()
+            };
+            gated.show(vec![overlay, focused(editor()), vault()]);
+            refused(&gated.line("type a").await, "outside_geofence");
+            refused(&gated.line("click 100,600").await, "outside_geofence");
+            assert_eq!(gated.take_events(), []);
+
+            gated.provider.set_overlay_window(Some(WindowId(77)));
+            assert!(gated.line("type a").await.ok, "the session's own overlay hides nothing");
+            assert!(gated.line("click 100,600").await.ok);
+            assert!(moves(&gated.take_events()).contains(&(200, 400)));
+        }
+
+        #[tokio::test]
+        async fn keyboard_input_needs_part_of_the_window_left_by_every_mask_on_the_display() {
+            let covering = PrivacyPolicy {
+                regions: vec![region("editor", RegionKind::Exclude, (0.0, 0.0, 0.3, 0.45))],
+                ..PrivacyPolicy::default()
+            };
+            let gated = Gated::with(covering, false);
+            gated.show(vec![focused(editor()), vault()]);
+            let slot = gated.exec.lens().unwrap();
+            slot.show(EDITOR_ID, editor().bounds, frame(1000, 800)).unwrap();
+            refused(&gated.line("type a").await, "outside_geofence");
+
+            let (gated, slot) = lensed(false);
+            let straddling = WindowInfo { bounds: WindowRect::new(-300, 100, 500, 400), ..editor() };
+            let on_display = window(9, VAULT, VAULT_TITLE, (100, 100, 100, 400));
+            gated.show(vec![WindowInfo { z_index: 0, ..on_display }, focused(straddling.clone())]);
+            slot.reshape(straddling.bounds, frame(1000, 800)).unwrap();
+            refused(&gated.line("type a").await, "outside_geofence");
+
+            let (gated, _slot) = lensed(false);
+            let strip = |id: u64, bounds: (i32, i32, u32, u32)| WindowInfo {
+                z_index: id as u32,
+                ..window(id, VAULT, VAULT_TITLE, bounds)
+            };
+            let mut shown: Vec<WindowInfo> =
+                (0..200).map(|i| strip(10 + i, (151 + 2 * i as i32, 100, 1, 400))).collect();
+            shown.extend((0..20).map(|i| strip(300 + i, (150, 101 + 2 * i as i32, 500, 1))));
+            shown.push(strip(400, (150, 100, 500, 400)));
+            shown.push(WindowInfo { z_index: 500, ..focused(editor()) });
+            gated.show(shown);
             refused(&gated.line("type a").await, "outside_geofence");
             assert_eq!(gated.take_events(), []);
         }

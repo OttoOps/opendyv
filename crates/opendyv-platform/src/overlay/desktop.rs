@@ -9,6 +9,7 @@ use super::OverlayState;
 #[cfg(target_os = "linux")]
 use super::raster::{Rect, Sheet};
 use crate::display::{DisplayInfo, PictureSize};
+use crate::window_tracking::WindowId;
 
 #[cfg(target_os = "linux")]
 mod wayland;
@@ -84,6 +85,7 @@ struct Link {
     hidden: Mutex<Option<Instant>>,
     picture: AtomicU64,
     shown_until: Mutex<Option<Instant>>,
+    window: AtomicU64,
 }
 
 impl OverlayLink {
@@ -93,6 +95,7 @@ impl OverlayLink {
             hidden: Mutex::new(None),
             picture: AtomicU64::new(0),
             shown_until: Mutex::new(None),
+            window: AtomicU64::new(0),
         }));
         link.set_picture(picture);
         link
@@ -115,6 +118,17 @@ impl OverlayLink {
     pub(crate) fn picture(&self) -> (usize, usize) {
         let packed = self.0.picture.load(Ordering::Acquire);
         ((packed >> 32) as usize, (packed & u64::from(u32::MAX)) as usize)
+    }
+
+    /// The X11 window the overlay draws in while it is open, which window trackers list like any
+    /// other window. An App Lens leaves it out of what it masks: its pixels are the annotations.
+    pub(crate) fn window(&self) -> Option<WindowId> {
+        Some(self.0.window.load(Ordering::Acquire)).filter(|&id| id != 0).map(WindowId)
+    }
+
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) fn set_window(&self, window: Option<u32>) {
+        self.0.window.store(window.map_or(0, u64::from), Ordering::Release);
     }
 
     pub(crate) fn show(&self, showing: bool) {
@@ -226,6 +240,10 @@ trait Surface {
     fn visible(&self) -> bool {
         true
     }
+    /// The X11 window id, for a surface that is an X11 window.
+    fn x11_window(&self) -> Option<u32> {
+        None
+    }
     /// Handles pending events; returns `true` when the window must be drawn again in full.
     fn pump(&mut self) -> Result<bool, &'static str>;
     /// Shows `sheet`, whose `dirty` area changed; returns `false` to be asked again later.
@@ -265,10 +283,13 @@ fn run(
     if ready.send(Ok(backend)).is_err() {
         return None;
     }
+    link.set_window(surface.x11_window());
     let mut sheet = Sheet::new(overlay);
     let mut shown = None;
-    let reason = show(surface.as_mut(), &mut sheet, link, stop, &mut shown).err()?;
+    let outcome = show(surface.as_mut(), &mut sheet, link, stop, &mut shown);
     drop(surface);
+    link.set_window(None);
+    let reason = outcome.err()?;
     if let Some(until) = shown {
         link.closed(until);
     }
