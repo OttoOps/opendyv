@@ -496,6 +496,8 @@ async fn the_curtain_mutes_the_microphone_only_when_its_shield_is_on() {
         assert_eq!(sends(&mut audio), !shield);
         handle.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
         assert!(sends(&mut audio));
+        handle.update(PolicyEdit::SetShield(Shield::BlankOnScreenLock, true), PolicyOrigin::Session).unwrap();
+        assert_eq!(sends(&mut audio), !shield, "a missing lock monitor fails closed without video");
     }
 }
 

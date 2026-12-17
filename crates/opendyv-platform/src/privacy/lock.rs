@@ -11,6 +11,7 @@ pub(super) struct LockMonitor {
     started: std::sync::OnceLock<()>,
 }
 
+#[derive(Clone, Copy)]
 struct Sample {
     at: Instant,
     locked: Result<bool, SourceFault>,
@@ -31,6 +32,14 @@ impl LockMonitor {
 impl PrivacyPolicyHandle {
     pub(super) fn lock_state(&self, limit: Duration) -> Result<bool, SourceFault> {
         self.inner.lock.read(limit)
+    }
+
+    pub fn mic_muted_by_curtain(&self) -> bool {
+        let state = self.load();
+        let shields = &state.policy().shields;
+        shields.mute_mic_on_curtain
+            && (state.curtain_active()
+                || (shields.blank_on_screen_lock && self.lock_state(super::sources::MIN_STALE_AFTER) != Ok(false)))
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -95,48 +104,117 @@ mod linux {
     const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
     const CALL: Duration = Duration::from_millis(100);
     const REFRESH: Duration = Duration::from_millis(100);
-    const WAIT: Duration = Duration::from_millis(5);
+    const RETRY: Duration = Duration::from_millis(500);
     const STARTUP: Duration = Duration::from_secs(2);
+
+    type Update = (usize, Sample);
+    type Connect = fn() -> Result<Source, Error>;
+    const CONNECT: [Connect; 2] = [Source::login, Source::saver];
 
     pub(super) fn spawn(target: Option<Weak<HandleInner>>, wait: bool) -> bool {
         let (tx, rx) = mpsc::channel();
-        let worker = move || {
-            let mut sources = Sources::connect();
-            let Some(target) = target else {
-                let _ = tx.send(sources.is_some());
-                return;
-            };
-            let mut ready = Some(tx);
-            while target.strong_count() > 0 {
-                let Some(active) = sources.as_mut() else {
-                    if let Some(tx) = ready.take() {
-                        let _ = tx.send(false);
-                    }
-                    thread::sleep(Duration::from_secs(1));
-                    sources = Sources::connect();
-                    continue;
-                };
-                let at = Instant::now();
-                let result = active.refresh().map_err(|_| SourceFault::Failed);
-                publish(&target, at, result);
-                if let Some(tx) = ready.take() {
-                    let _ = tx.send(result.is_ok());
-                }
-                if result.is_err() || active.wait(at, &target).is_err() {
-                    publish(&target, Instant::now(), Err(SourceFault::Failed));
-                    thread::sleep(Duration::from_millis(500));
-                    active.reconnect();
-                }
-            }
-        };
+        let worker = move || supervise(target, tx);
         thread::Builder::new().name("screen-lock".into()).spawn(worker).is_ok()
             && wait
             && rx.recv_timeout(STARTUP).unwrap_or(false)
     }
 
-    fn publish(target: &Weak<HandleInner>, at: Instant, locked: Result<bool, SourceFault>) {
-        if let Some(inner) = target.upgrade() {
-            PrivacyPolicyHandle { inner }.publish_lock(at, locked);
+    #[derive(Default)]
+    struct Readings([Option<Sample>; 2]);
+
+    impl Readings {
+        fn record(&mut self, index: usize, mut sample: Sample) {
+            if sample.locked == Err(SourceFault::Missing)
+                && self.0[index].is_some_and(|last| last.locked != Err(SourceFault::Missing))
+            {
+                sample.locked = Err(SourceFault::Failed);
+            }
+            self.0[index] = Some(sample);
+        }
+
+        fn combined(&self) -> Sample {
+            let mut at = Instant::now();
+            let mut locked = Err(SourceFault::Missing);
+            for sample in self.0.iter().flatten() {
+                match sample.locked {
+                    Err(SourceFault::Missing) => continue,
+                    Err(_) => return *sample,
+                    Ok(value) => {
+                        at = at.min(sample.at);
+                        locked = Ok(value || locked == Ok(true));
+                    }
+                }
+            }
+            if at.elapsed() > super::super::sources::MIN_STALE_AFTER {
+                locked = Err(SourceFault::Stale);
+            }
+            Sample { at, locked }
+        }
+    }
+
+    fn supervise(target: Option<Weak<HandleInner>>, ready: mpsc::Sender<bool>) {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let start = |index: usize| {
+            let tx = tx.clone();
+            thread::Builder::new().name("lock-source".into()).spawn(move || watch(index, tx))
+        };
+        let mut workers = [start(0), start(1)];
+        let mut readings = Readings::default();
+        let mut ready = Some(ready);
+        let started = Instant::now();
+        loop {
+            if let Ok((index, sample)) = rx.recv_timeout(Duration::from_millis(25)) {
+                readings.record(index, sample);
+            }
+            for (index, worker) in workers.iter_mut().enumerate() {
+                if worker.as_ref().map_or(true, thread::JoinHandle::is_finished) {
+                    readings.record(index, Sample { at: Instant::now(), locked: Err(SourceFault::Failed) });
+                    *worker = start(index);
+                }
+            }
+            let sample = readings.combined();
+            let initialized = readings.0.iter().all(Option::is_some);
+            if let Some(target) = &target {
+                let Some(inner) = target.upgrade() else { return };
+                let handle = PrivacyPolicyHandle { inner };
+                if initialized {
+                    handle.publish_lock(sample.at, sample.locked);
+                } else if sample.locked == Ok(true) || started.elapsed() >= STARTUP {
+                    handle.publish_lock(sample.at, Err(SourceFault::Missing));
+                }
+            } else if started.elapsed() >= STARTUP {
+                return;
+            }
+            if initialized && let Some(tx) = ready.take() {
+                let _ = tx.send(sample.locked.is_ok());
+                if target.is_none() {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn watch(index: usize, tx: mpsc::SyncSender<Update>) {
+        let send = |at, locked| tx.send((index, Sample { at, locked })).is_ok();
+        loop {
+            match CONNECT[index]() {
+                Ok(mut source) => {
+                    if !send(Instant::now(), Ok(source.initial)) {
+                        return;
+                    }
+                    while let Ok(sample) = source.next() {
+                        if !send(sample.at, sample.locked) {
+                            return;
+                        }
+                    }
+                    if !send(Instant::now(), Err(SourceFault::Failed)) {
+                        return;
+                    }
+                }
+                Err(_) if !send(Instant::now(), Err(SourceFault::Missing)) => return,
+                Err(_) => {}
+            }
+            thread::sleep(RETRY);
         }
     }
 
@@ -192,6 +270,17 @@ mod linux {
             Ok(source)
         }
 
+        fn next(&mut self) -> Result<Sample, Error> {
+            let start = Instant::now();
+            while let Some(remaining) = REFRESH.checked_sub(start.elapsed()) {
+                let Some(message) = self.bus.channel().blocking_pop_message(remaining)? else { break };
+                if event(&mut self.pending_lock, &message)? {
+                    return Ok(Sample { at: Instant::now(), locked: Ok(true) });
+                }
+            }
+            Ok(Sample { at: Instant::now(), locked: Ok(self.read()?) })
+        }
+
         fn read(&mut self) -> Result<bool, Error> {
             let proxy = self.bus.with_proxy(self.name, &self.path, CALL);
             if self.name == SAVER {
@@ -234,51 +323,27 @@ mod linux {
         }
     }
 
-    struct Sources(Vec<Source>);
-
-    impl Sources {
-        fn connect() -> Option<Self> {
-            let sources: Vec<_> = [Source::login(), Source::saver()].into_iter().flatten().collect();
-            (!sources.is_empty()).then_some(Self(sources))
-        }
-
-        fn reconnect(&mut self) {
-            for source in &mut self.0 {
-                let replacement = if source.name == LOGIN { Source::login() } else { Source::saver() };
-                if let Ok(connected) = replacement {
-                    *source = connected;
-                }
-            }
-        }
-
-        fn refresh(&mut self) -> Result<bool, Error> {
-            let mut locked = false;
-            for source in &mut self.0 {
-                locked |= std::mem::take(&mut source.initial);
-                locked |= source.read()?;
-            }
-            Ok(locked)
-        }
-
-        fn wait(&mut self, since: Instant, target: &Weak<HandleInner>) -> Result<(), Error> {
-            while since.elapsed() < REFRESH && target.strong_count() > 0 {
-                for source in &mut self.0 {
-                    if let Some(message) = source.bus.channel().blocking_pop_message(WAIT)?
-                        && event(&mut source.pending_lock, &message)?
-                    {
-                        publish(target, Instant::now(), Ok(true));
-                        return Ok(());
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
         use dbus::arg::Variant;
+
+        #[test]
+        fn a_late_source_joins_and_cannot_silently_drop_out() {
+            let mut readings = Readings::default();
+            let sample = |locked| Sample { at: Instant::now(), locked };
+            readings.record(0, sample(Ok(false)));
+            readings.record(1, sample(Err(SourceFault::Missing)));
+            assert_eq!(readings.combined().locked, Ok(false));
+            readings.record(1, sample(Ok(true)));
+            assert_eq!(readings.combined().locked, Ok(true));
+            readings.record(1, sample(Err(SourceFault::Missing)));
+            assert_eq!(readings.combined().locked, Err(SourceFault::Failed));
+            readings.record(1, sample(Ok(false)));
+            assert_eq!(readings.combined().locked, Ok(false));
+            readings.record(0, Sample { at: Instant::now() - Duration::from_secs(1), locked: Ok(false) });
+            assert_eq!(readings.combined().locked, Err(SourceFault::Stale));
+        }
 
         #[test]
         fn lock_signals_survive_a_delayed_hint_and_fast_unlock() {
@@ -305,6 +370,23 @@ mod linux {
 mod tests {
     use super::*;
     use crate::privacy::{MaskSource, MissingSource, PolicyEdit, PolicyOrigin, PrivacyMaskProvider, Shield};
+
+    #[test]
+    fn stale_monitor_mutes_audio_without_video_or_input() {
+        let handle = PrivacyPolicyHandle::default();
+        for shield in [Shield::BlankOnScreenLock, Shield::MuteMicOnCurtain] {
+            handle.update(PolicyEdit::SetShield(shield, true), PolicyOrigin::Session).unwrap();
+        }
+        handle.publish_lock(Instant::now(), Ok(false));
+        assert!(!handle.mic_muted_by_curtain());
+        handle.publish_lock(Instant::now() - Duration::from_secs(1), Ok(false));
+        assert!(handle.mic_muted_by_curtain());
+        handle.publish_lock(Instant::now(), Ok(false));
+        assert!(handle.load().curtain_active());
+        assert!(handle.mic_muted_by_curtain());
+        handle.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
+        assert!(!handle.mic_muted_by_curtain());
+    }
 
     #[test]
     fn unavailable_monitor_refuses_startup_only_when_required() {
