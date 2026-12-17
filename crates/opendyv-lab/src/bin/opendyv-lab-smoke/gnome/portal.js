@@ -9,6 +9,7 @@ const MUTTER_DESKTOP = 'org.gnome.Mutter.RemoteDesktop';
 const MONITOR = 1;
 const POINTER_AND_KEYBOARD = 3;
 const CURSOR_MODES = 7;
+const MUTTER_CURSOR = {1: 0, 2: 1, 4: 2};
 const OK = 0;
 const FAILED = 2;
 const CALL_TIMEOUT = 5000;
@@ -181,7 +182,7 @@ async function startCast(session) {
     session.started();
     session.watch(MUTTER_CAST, cast, `${MUTTER_CAST}.Session`, 'Closed', () => session.close('mutter'));
     const [stream] = await call(MUTTER_CAST, cast, `${MUTTER_CAST}.Session`, 'RecordMonitor',
-        new GLib.Variant('(sa{sv})', [connector, {'cursor-mode': new GLib.Variant('u', session.cursor ?? 0)}]), '(o)');
+        new GLib.Variant('(sa{sv})', [connector, {'cursor-mode': new GLib.Variant('u', MUTTER_CURSOR[session.cursor] ?? 0)}]), '(o)');
     const node = new Promise((resolve, reject) => {
         session.watch(MUTTER_CAST, stream, `${MUTTER_CAST}.Stream`, 'PipeWireStreamAdded', ([id]) => resolve(id));
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, CALL_TIMEOUT, () => {
