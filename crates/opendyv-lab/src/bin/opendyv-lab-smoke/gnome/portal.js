@@ -111,6 +111,7 @@ class Session {
         this.kind = kind;
         this.desktop = null;
         this.cast = null;
+        this.starting = null;
         this.signals = [];
         this.exported = Gio.DBusExportedObject.wrapJSObject(SESSION, this);
         this.exported.export(bus, handle);
@@ -129,11 +130,12 @@ class Session {
     async close(by) {
         if (!sessions.delete(this.handle))
             return;
-        for (const id of this.signals)
-            bus.signal_unsubscribe(id);
         if (by !== 'client')
             this.exported.emit_signal('Closed', null);
         this.exported.unexport();
+        await this.starting?.catch(() => {});
+        for (const id of this.signals)
+            bus.signal_unsubscribe(id);
         if (by !== 'mutter')
             await this.stop();
         record({event: 'closed', kind: this.kind, by});
@@ -147,11 +149,14 @@ class Session {
             .catch(error => record({event: 'error', error: `stopping the ${this.kind} session: ${error}`}));
     }
 
-    async started() {
-        if (sessions.has(this.handle))
-            return;
-        await this.stop();
-        throw new Error(`the ${this.kind} session closed while it started`);
+    start(starting) {
+        this.starting = starting;
+        return starting;
+    }
+
+    started() {
+        if (!sessions.has(this.handle))
+            throw new Error(`the ${this.kind} session closed while it started`);
     }
 
     watch(name, path, iface, signal, handler) {
@@ -173,7 +178,7 @@ async function startCast(session) {
     const [cast] = await call(MUTTER_CAST, '/org/gnome/Mutter/ScreenCast', MUTTER_CAST, 'CreateSession',
         new GLib.Variant('(a{sv})', [{}]), '(o)');
     session.cast = cast;
-    await session.started();
+    session.started();
     session.watch(MUTTER_CAST, cast, `${MUTTER_CAST}.Session`, 'Closed', () => session.close('mutter'));
     const [stream] = await call(MUTTER_CAST, cast, `${MUTTER_CAST}.Session`, 'RecordMonitor',
         new GLib.Variant('(sa{sv})', [connector, {'cursor-mode': new GLib.Variant('u', session.cursor ?? 0)}]), '(o)');
@@ -192,6 +197,15 @@ async function startCast(session) {
         size: new GLib.Variant('(ii)', [width, height]),
         source_type: new GLib.Variant('u', MONITOR),
     }]];
+}
+
+async function startDesktop(session) {
+    const [desktop] = await call(MUTTER_DESKTOP, '/org/gnome/Mutter/RemoteDesktop', MUTTER_DESKTOP, 'CreateSession',
+        null, '(o)');
+    session.desktop = desktop;
+    session.started();
+    session.watch(MUTTER_DESKTOP, desktop, `${MUTTER_DESKTOP}.Session`, 'Closed', () => session.close('mutter'));
+    await call(MUTTER_DESKTOP, desktop, `${MUTTER_DESKTOP}.Session`, 'Start', null, null);
 }
 
 const portal = {
@@ -227,7 +241,7 @@ const screenCast = {
         const session = sessions.get(sessionHandle);
         if (!session)
             return fail(invocation, `no session ${sessionHandle}`);
-        startCast(session).then(streams => ok(invocation, {
+        session.start(startCast(session)).then(streams => ok(invocation, {
             streams: new GLib.Variant('a(ua{sv})', streams),
             persist_mode: new GLib.Variant('u', 0),
         }), error => fail(invocation, error));
@@ -250,17 +264,10 @@ const remoteDesktop = {
         const session = sessions.get(sessionHandle);
         if (!session)
             return fail(invocation, `no session ${sessionHandle}`);
-        call(MUTTER_DESKTOP, '/org/gnome/Mutter/RemoteDesktop', MUTTER_DESKTOP, 'CreateSession', null, '(o)')
-            .then(async ([desktop]) => {
-                session.desktop = desktop;
-                await session.started();
-                session.watch(MUTTER_DESKTOP, desktop, `${MUTTER_DESKTOP}.Session`, 'Closed',
-                    () => session.close('mutter'));
-                await call(MUTTER_DESKTOP, desktop, `${MUTTER_DESKTOP}.Session`, 'Start', null, null);
-                record({event: 'remote-desktop'});
-                ok(invocation, {devices: new GLib.Variant('u', POINTER_AND_KEYBOARD)});
-            }, error => fail(invocation, error))
-            .catch(error => fail(invocation, error));
+        session.start(startDesktop(session)).then(() => {
+            record({event: 'remote-desktop'});
+            ok(invocation, {devices: new GLib.Variant('u', POINTER_AND_KEYBOARD)});
+        }, error => fail(invocation, error));
     },
     ConnectToEISAsync([sessionHandle], invocation) {
         const session = sessions.get(sessionHandle);
