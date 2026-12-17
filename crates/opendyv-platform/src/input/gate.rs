@@ -175,10 +175,8 @@ impl<'a> Approval<'a> {
     }
 
     pub(crate) fn confirm(&self) -> Result<(), PlatformError> {
-        if !self.window_rules && self.gate.window_rules_active() {
-            return Err(PlatformError::Blocked(BlockReason::WindowTrackingUnavailable));
-        }
-        self.gate.check(self.cmd, &self.input)
+        self.gate.check(self.cmd, &self.input)?;
+        self.check_window_rules()
     }
 
     /// Checks the point a button press or scroll tick lands on, read from the pointer right before
@@ -186,12 +184,22 @@ impl<'a> Approval<'a> {
     /// checked as if the pointer were unknown.
     pub(crate) fn confirm_at(&self, pointer: Option<(i32, i32)>) -> Result<(), PlatformError> {
         let pointer = match (pointer, &self.input.pointer) {
-            (Some(at), _) => Pointer::At(at),
-            (None, Pointer::At(_)) => Pointer::Unknown,
-            (None, Pointer::Unknown | Pointer::Deferred) => return Ok(()),
+            (Some(at), _) => Some(Pointer::At(at)),
+            (None, Pointer::At(_)) => Some(Pointer::Unknown),
+            (None, Pointer::Unknown | Pointer::Deferred) => None,
         };
-        let input = GateInput { pointer, ..self.input.clone() };
-        self.gate.check(&CommandBody::empty(CommandKind::Click), &input)
+        if let Some(pointer) = pointer {
+            let input = GateInput { pointer, ..self.input.clone() };
+            self.gate.check(&CommandBody::empty(CommandKind::Click), &input)?;
+        }
+        self.check_window_rules()
+    }
+
+    fn check_window_rules(&self) -> Result<(), PlatformError> {
+        if !self.window_rules && self.gate.window_rules_active() {
+            return Err(PlatformError::Blocked(BlockReason::WindowTrackingUnavailable));
+        }
+        Ok(())
     }
 
     /// Whether window rules were active when the command was allowed. Text then goes to the driver
@@ -604,7 +612,8 @@ mod tests {
     use super::super::{
         CoordMode, DesktopCommandExecutor, DriverFactory, ExecutorConfig, InputBackendKind, InputDriver,
     };
-    use super::InputPrivacy;
+    use super::{Approval, BlockReason, GateInput, Held, InputPrivacy, Pointer, PrivacyGate};
+    use crate::PlatformError;
     #[cfg(target_os = "linux")]
     use crate::capture::{X11DispatchError, X11InputSnapshot, X11VerifiedPointerAction};
     #[cfg(target_os = "linux")]
@@ -1255,6 +1264,26 @@ mod tests {
         gated.driver.lock().unwrap().cursor_after = Some((2, None));
         refused(&gated.run(&command("click", |cmd| cmd.action = Some("double".into()))).await, "pointer_unknown");
         assert_eq!(gated.take_events().len(), 2);
+    }
+
+    #[test]
+    fn a_point_check_refuses_once_a_window_rule_turns_on() {
+        let windows = WindowSnapshotPublisher::new();
+        let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, band()).unwrap();
+        let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(windows.clone()));
+        windows.publish_query(query(vec![focused(editor()), vault()]));
+        let privacy = InputPrivacy { provider: Arc::clone(&provider), max_snapshot_age: Duration::from_secs(5) };
+        let gate = Arc::new(PrivacyGate::new(privacy, test_display()));
+        let cmd = parse_dsl_line("click").unwrap();
+        let input = GateInput { coord_mode: CoordMode::X11I16, pointer: Pointer::At((300, 200)), held: Held::none() };
+        let approval = Approval::grant(&gate, &cmd, input).unwrap();
+        assert!(approval.confirm_at(Some((300, 200))).is_ok());
+        let by_app = AppMatch { app_id: Some(VAULT.into()), ..AppMatch::default() };
+        let deny = AppRule { scope: RuleScope::Session, ..rule("vault", RuleMode::Deny, by_app) };
+        provider.policy().update(PolicyEdit::AddAppRule(deny), PolicyOrigin::Session).unwrap();
+        let refusal = approval.confirm_at(Some((300, 200))).unwrap_err();
+        assert!(matches!(refusal, PlatformError::Blocked(BlockReason::WindowTrackingUnavailable)), "{refusal:?}");
+        assert!(matches!(approval.confirm_at(None), Err(PlatformError::Blocked(_))));
     }
 
     #[tokio::test]
