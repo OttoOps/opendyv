@@ -30,6 +30,34 @@ adding one bumps no revision, saves nothing and leaves undo alone. The
 launcher shares one registry with every handle it builds, so a session
 that starts while a tool is open honours the tool's guards.
 
+Share guards with every other opendyv process of the user through files
+in `$XDG_RUNTIME_DIR/opendyv-screen-guards`, a directory opendyv creates
+with mode 0700 and refuses unless the user owns it and no one else can
+read it. Each registry writes its guards to its own file, named for its
+process id and start time, by writing a temporary file and renaming it.
+Times are `CLOCK_MONOTONIC`, which every process on the machine shares.
+Each registry reads the other files whenever the masker or the input gate
+asks what is guarded, so a separate `opendyv run` on the same display
+masks and refuses what the launcher's tools guard.
+
+- A guard is taken only once its file is written. When it can't be, or
+  there is no private runtime directory, taking it fails and the tool
+  doesn't open. A session with `$XDG_RUNTIME_DIR` set that can't open the
+  shared directory, as when it is not private, treats every display as
+  guarded and tries again on each read.
+- A file of a live process that can't be read or parsed, or a directory
+  that is missing, no longer private or can't be listed, guards every
+  display whole and refuses all input until it is readable again. So does
+  a missing file of a live process the reader has read before, until it is
+  back. Each registry checks twice per linger, in a thread of its own, and
+  writes its file again when it is gone or its last write failed,
+  recreating the directory, so a release always reaches the others.
+- A process that died, or whose id now names a later process, holds its
+  guards until the linger after a reader first saw it gone. Once twice
+  the linger has passed, the reader adds the span its guards covered to
+  its own file's spans of forgotten guards, and only then removes the
+  dead file, so every reader keeps masking late frames from that span.
+
 A guard holds from the moment it is taken until a fixed linger after it is
 released, and the masker judges it over the span from a frame's source
 time to now. A frame that was captured while the tool was on screen stays
@@ -67,11 +95,17 @@ both tools and says why.
 While the selector is open the model sees a fully masked display and
 every command it sends is refused, for up to two minutes.
 
-Guards cover sessions in the launcher process that shares the registry.
-A separate `opendyv run` on the same display doesn't see them and would
-capture the tools.
+Every frame and every input command reads the shared directory, which
+holds one small file per opendyv process that has drawn a tool.
+
+Guards reach only processes that see the same `$XDG_RUNTIME_DIR` and the
+same process ids, so a session in another user account, a container or a
+sandbox with its own runtime directory doesn't honour them. Off Linux the
+registry stays in the process, as the tools don't run there.
 
 The lab smoke on X11 and Sway drives both tools with real input and checks
 that the reference capture shows them while no streamed frame does. The
+stream there holds its own registry, so it sees the tools' guards only
+through the shared directory. The
 GNOME session checks that the tools are refused with and without
 XWayland.

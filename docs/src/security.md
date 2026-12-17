@@ -410,8 +410,10 @@ and refuses input aimed at them:
 - The mask editor can [draw a zone on screen](cli.md#opendyv-gui) and
   outline zones on screen on X11 and on `wlr-layer-shell` compositors. The
   video is masked and all input refused while you draw, and the outline is
-  masked in the video wherever it shows. On GNOME and KDE Plasma under
-  Wayland both tools are hidden.
+  masked in the video wherever it shows, in every opendyv session of your
+  account that shares your `$XDG_RUNTIME_DIR`. A shared record that can't
+  be read masks every display whole and refuses all input. On GNOME and
+  KDE Plasma under Wayland both tools are hidden.
 - App and title rules, presets, and the unknown-window, notification and
   self shields need window positions. opendyv reads them on X11 and on
   Sway. Elsewhere, and in `--ghost` sessions for now, a profile that has
