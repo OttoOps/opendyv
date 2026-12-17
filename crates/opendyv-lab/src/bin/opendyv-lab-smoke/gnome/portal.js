@@ -126,21 +126,32 @@ class Session {
         this.close('client');
     }
 
-    close(by) {
+    async close(by) {
         if (!sessions.delete(this.handle))
             return;
         for (const id of this.signals)
             bus.signal_unsubscribe(id);
-        for (const [path, iface] of [[this.cast, `${MUTTER_CAST}.Session`], [this.desktop, `${MUTTER_DESKTOP}.Session`]]) {
-            if (path) {
-                const name = iface.startsWith(MUTTER_CAST) ? MUTTER_CAST : MUTTER_DESKTOP;
-                call(name, path, iface, 'Stop', null, null).catch(() => {});
-            }
-        }
         if (by !== 'client')
             this.exported.emit_signal('Closed', null);
         this.exported.unexport();
+        if (by !== 'mutter')
+            await this.stop();
         record({event: 'closed', kind: this.kind, by});
+    }
+
+    stop() {
+        const [name, path] = this.cast ? [MUTTER_CAST, this.cast] : [MUTTER_DESKTOP, this.desktop];
+        if (!path)
+            return Promise.resolve();
+        return call(name, path, `${name}.Session`, 'Stop', null, null)
+            .catch(error => record({event: 'error', error: `stopping the ${this.kind} session: ${error}`}));
+    }
+
+    async started() {
+        if (sessions.has(this.handle))
+            return;
+        await this.stop();
+        throw new Error(`the ${this.kind} session closed while it started`);
     }
 
     watch(name, path, iface, signal, handler) {
@@ -162,6 +173,7 @@ async function startCast(session) {
     const [cast] = await call(MUTTER_CAST, '/org/gnome/Mutter/ScreenCast', MUTTER_CAST, 'CreateSession',
         new GLib.Variant('(a{sv})', [{}]), '(o)');
     session.cast = cast;
+    await session.started();
     session.watch(MUTTER_CAST, cast, `${MUTTER_CAST}.Session`, 'Closed', () => session.close('mutter'));
     const [stream] = await call(MUTTER_CAST, cast, `${MUTTER_CAST}.Session`, 'RecordMonitor',
         new GLib.Variant('(sa{sv})', [connector, {'cursor-mode': new GLib.Variant('u', session.cursor ?? 0)}]), '(o)');
@@ -241,6 +253,7 @@ const remoteDesktop = {
         call(MUTTER_DESKTOP, '/org/gnome/Mutter/RemoteDesktop', MUTTER_DESKTOP, 'CreateSession', null, '(o)')
             .then(async ([desktop]) => {
                 session.desktop = desktop;
+                await session.started();
                 session.watch(MUTTER_DESKTOP, desktop, `${MUTTER_DESKTOP}.Session`, 'Closed',
                     () => session.close('mutter'));
                 await call(MUTTER_DESKTOP, desktop, `${MUTTER_DESKTOP}.Session`, 'Start', null, null);
