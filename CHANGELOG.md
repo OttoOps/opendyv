@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0](https://github.com/OttoOps/opendyv/compare/v0.29.0...v0.30.0) - 2026-12-17
+
+### Added
+
+- *(platform)* draw annotations through XWayland
+- *(app)* drop frames from an older protection epoch
+- *(app)* record why a session ended
+- *(platform)* check privacy sources before start
+
+### Fixed
+
+- *(app)* drop printable signal keys from stdin
+- *(app)* drop control chars from stdin lines
+- *(app)* report the screen overlay state once
+- *(platform)* keep overlay failure reasons fixed
+- *(app)* log a failure when teardown finds an error
+- *(platform)* guard layout-blind keys, pf holds
+- *(platform)* harden the signal key time limit
+- *(platform)* cap how long signal keys stay off
+- *(platform)* recheck repeats and hotkey prefixes
+- *(platform)* treat modified keys as escape seqs
+- *(platform)* recheck idle holds, exact key bytes
+- *(platform)* refuse text that types a signal key
+- *(platform)* guard signal keys in input worker
+- *(platform)* hold tty signal keys during chords
+- *(platform)* hide overlay until outputs settle
+- *(platform)* flush output watch requests
+- *(platform)* admit XWayland before sending auth
+
 ## [0.29.0](https://github.com/OttoOps/opendyv/compare/v0.28.0...v0.29.0) - 2026-12-17
 
 ### Added
