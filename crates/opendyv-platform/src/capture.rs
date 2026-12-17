@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize};
 use crate::overlay::{Annotations, OverlayLink, OverlayState};
-use crate::privacy::{FrameDecision, FramePlan, MaskStage, PrivacyMaskProvider};
+use crate::privacy::{FrameDecision, FramePlan, MaskStage, PrivacyMaskProvider, Unavailable};
 use crate::window_tracking::CaptureSpan;
 
 #[cfg(target_os = "linux")]
@@ -43,6 +43,8 @@ pub struct EncodedVideoFrame {
     pub duration: Duration,
     /// The privacy protection epoch this frame enforced, 0 without a mask provider.
     pub protect_epoch: u64,
+    /// The failed mask source this frame was curtained for, `None` when every source it needed held.
+    pub fail_closed: Option<Unavailable>,
 }
 
 /// Selects which display `H264ScreenCapturer` captures.
@@ -573,6 +575,7 @@ impl H264ScreenCapturer {
             captured_at,
             duration: Duration::from_secs_f64(1.0 / f64::from(self.fps)),
             protect_epoch: decision.epoch,
+            fail_closed: self.privacy.as_ref().and_then(MaskStage::fail_closed),
         })
     }
 }
