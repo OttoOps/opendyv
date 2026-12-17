@@ -259,6 +259,8 @@ session ends the run.
   `run` saves the draft to a new file and prints the example session UUID.
   Without a path, `run` asks for one in an interactive terminal. Press Enter
   to skip saving. In `gui` the flag fills in the path for you.
+- The [privacy options](#privacy-options) add restrictions to your privacy
+  profile for the session.
 
 While a session is active and no confirmation is waiting, `opendyv` reads stdin
 line by line. On Linux and macOS it drops control characters other than Tab
@@ -271,19 +273,27 @@ settings make a signal key:
   the DataChannel (samples already handed to the OS audio backend's active
   low-latency output buffer, typically ~20-40 ms, may finish playing).
 - `/quit` or `/exit`: end the session cleanly.
+- `/curtain`: raise the privacy curtain, or lower it again. While it's up,
+  the video is blank and every input command is refused with
+  `curtain_active`. The line never reaches Skydive.
+- `/privacy`: print the active privacy profile, whether the curtain is up,
+  and how many rules, regions, shields and gates are on. It names no app,
+  title or region, and the line never reaches Skydive.
 - Any other non-blank line: send it to Skydive as a prompt. `opendyv` ignores
   blank lines, discards lines longer than 64 KiB in the Unix and Windows stdin
   readers, and logs an error without sending if the serialized DataChannel
   event exceeds 64 KiB.
 
 While waiting for the first video frame, `opendyv` continues streaming audio
-if enabled and handles `/audio-clear`, `/quit` and `/exit` immediately. It
+if enabled and handles `/audio-clear`, `/curtain`, `/privacy`, `/quit` and
+`/exit` immediately. It
 queues up to 16 other lines and drops extra lines with a warning.
 
 While a command is running, `/quit` and `/exit` request cancellation of the
 running command as soon as `opendyv` receives the line, give it up to 250 ms to
-settle, and start tearing down the session. `/audio-clear` also runs
-immediately while a command is active without cancelling the command. `opendyv`
+settle, and start tearing down the session. `/audio-clear`, `/curtain` and
+`/privacy` also run immediately while a command is active without cancelling
+the command. `opendyv`
 defers up to 16 other lines it receives while executing commands and drops any
 further lines beyond 16. Once the current command batch finishes, `opendyv`
 handles those deferred lines as ordinary input if the session continues.
@@ -299,16 +309,17 @@ reply. If a denial reply and a server cancellation or revocation are ready at
 the same time, the denial reply is handled first and reports a user denial
 while still draining ready transport events, releasing held inputs, and
 suppressing remaining and already-queued batches. Enter `/audio-clear` to flush
-playback and send `audio_clear` while keeping the confirmation pending, or
-`/quit` or `/exit` to end the session. Any other line re-prompts until you
+playback and send `audio_clear` while keeping the confirmation pending,
+`/curtain` or `/privacy` to run them without answering, or `/quit` or `/exit`
+to end the session. Any other line re-prompts until you
 enter a valid reply.
 
 Before printing a confirmation prompt, `opendyv` drains and discards lines
 waiting in its stdin queue. After printing and flushing the prompt, it records
 the time and discards any arriving line whose reader timestamp is earlier than
-that time. `/quit`, `/exit`, and `/audio-clear` are the exceptions in both cases
-(`/quit` and `/exit` end the session; `/audio-clear` flushes playback and sends
-`audio_clear` without answering the prompt). `opendyv` keeps lines it already
+that time. `/quit`, `/exit`, `/audio-clear`, `/curtain` and `/privacy` are the
+exceptions in both cases (`/quit` and `/exit` end the session; the others run
+without answering the prompt). `opendyv` keeps lines it already
 deferred while executing an earlier command and handles them as ordinary input
 once the current command batch finishes, if the session continues.
 
@@ -377,6 +388,75 @@ is suppressed, `stop`, `hangup`, `confirm.cancel`, and `release` bypass
 suppression unless Skydive cancelled them too.
 
 A server error ends the session, and `opendyv run` exits non-zero.
+
+#### Privacy options
+
+`run`, `gui`, `mcp` and `exec` apply the active profile of the privacy
+preferences file that [`opendyv doctor`](#opendyv-doctor) names, through the
+[privacy firewall](security.md#privacy-firewall). These flags add
+restrictions to it for one session and change nothing in the file. They
+can't loosen the profile, and nothing during the session can undo them.
+
+```sh
+opendyv run --deny-app org.example.Vault --mask-region 0.75,0,0.25,0.1:Clock "Tidy my desktop"
+```
+
+- `--privacy-profile NAME`: use `Default`, `Strict`, `Coding` or `Single-App`
+  in place of the saved active profile. The name ignores letter case.
+- `--deny-app [FIELD=]ID`: hide an app's windows and refuse input to them.
+  FIELD is `app_id`, `wm_class`, `executable` or `bundle_id`. Without it, ID
+  matches any of the four. Repeatable.
+- `--deny-title GLOB`: hide windows whose title matches GLOB, where `*` and
+  `?` are wildcards, and refuse input to them. Repeatable.
+- `--allow-app [FIELD=]ID` and `--allow-title GLOB`: show only the apps and
+  windows they name, hide the rest and refuse input to it. Repeatable. A
+  profile that already shows only chosen apps, such as Single-App, refuses
+  them, since they would show more.
+- `--mask-region X,Y,W,H[:LABEL]`: hide a rectangle of the display and
+  refuse input to it. X, Y, W and H are fractions of the display from `0` to
+  `1`, so `0.75,0,0.25,0.1` is the top-right corner. The mask shows LABEL, or
+  "Masked region" without one. Repeatable.
+- `--spotlight X,Y,W,H`, or `--geofence X,Y,W,H`: show only this rectangle
+  of the display and refuse input outside it with `outside_geofence`. A
+  geofence hides the rest of the display too, since the firewall has no
+  input-only fence. Give one per session. A profile with its own spotlight
+  refuses it, since two spotlights show more than one.
+- `--deny-hotkeys CHORD,...`: refuse these key chords, such as
+  `ctrl+alt+delete,super+l`. Repeatable.
+- `--confirm-on-app-switch`: ask before input reaches a different app than
+  the last input did.
+- `--confirm-on-terminal-type`: ask before text, Enter or a paste reaches a
+  terminal.
+- `--confirm-on-password-field`: ask before typing into a password field.
+  opendyv can't detect password fields yet, so this refuses every keyboard
+  command with `mask_source_unavailable`.
+- `--mask-unknown-windows`: hide windows you haven't accepted, and refuse
+  input to them. There's no way to accept a window yet, so this hides every
+  window that no `--allow-app` or `--allow-title` rule covers.
+- `--mask-self`: hide opendyv's own windows, and refuse input to them.
+- `--audit-window-titles`: name the window in local privacy audit lines.
+  Only `run` and `gui` take it.
+
+App and title rules, `--mask-unknown-windows`, `--mask-self`,
+`--confirm-on-app-switch` and `--confirm-on-terminal-type` need window
+positions, which opendyv reads on X11 and on Sway. Elsewhere, and in
+`--ghost` sessions, they stop the session before it connects. Region masks,
+spotlights and denied hotkeys work everywhere. A flag the profile refuses
+also stops the session before it connects, and the error names the flag.
+
+When a confirmation flag asks, `run` prints the question with the app it
+names and a code, as it does for a Skydive [`confirm`](#opendyv-run-prompt).
+`mcp` asks the MCP client with `elicitation/create`. `gui`, `exec` and a
+terminal-less `run` can't ask, so they refuse the command with
+`confirmation_unavailable`.
+
+Each refused command and each question prints a `[privacy]` line on this
+machine, such as `[privacy] refused click: denied_app (Hidden window)`. The
+line names the code or the gate, and the rule label for a refusal. With
+`--audit-window-titles` it also names the window's title. The launcher
+shows the same lines in its log. Skydive gets only the reason code listed in
+the [wire protocol](https://github.com/OttoOps/opendyv/blob/main/docs/protocol.md#privacy-refusals),
+which names no title, app, rule label or region.
 
 #### Ghost desktop options
 
@@ -594,7 +674,8 @@ claude mcp add opendyv-live -- opendyv mcp
 ```
 
 The server takes the [session flags for run](#opendyv-run-prompt) except
-for procedure recording. The tool call supplies the prompt, so there's
+for procedure recording and `--audit-window-titles`, and the
+[privacy options](#privacy-options). The tool call supplies the prompt, so there's
 no positional argument. Audio defaults to off. Pass `--audio` to enable the microphone and
 playback, or `--no-audio` to keep them off. The flags conflict.
 `--dry-run` alone still shares your screen.
@@ -737,9 +818,11 @@ and microphone unless you turn them off as in the example. You can change
 the mode while disconnected. If you launch with `--dry-run`, the launcher
 stays in DRY RUN until you quit.
 
-The window shows the session status, safety decisions and command results.
-The launcher denies live Skydive confirmation requests because it has no
-interactive terminal. Use `opendyv run` if you need to approve them.
+The window shows the session status, safety decisions, command results and
+[privacy audit lines](#privacy-options). The launcher denies live Skydive
+confirmation requests and refuses commands that a confirmation flag would ask
+about, because it has no interactive terminal. Use `opendyv run` if you need
+to approve them.
 
 The annotation preview places pixel coordinates on the picture the session
 last sent, which `--max-width` can make smaller than the desktop. Before the
@@ -779,6 +862,9 @@ display, prints the JSON execution result, and releases any held inputs.
 
 - `--dry-run`: parse and log the command without initializing input backends or
   injecting events.
+- The [privacy options](#privacy-options), except `--audit-window-titles`.
+  `exec` applies the saved privacy profile with them, even with `--dry-run`,
+  and a refused command's `error` gives the reason.
 
 ```sh
 opendyv exec "move 640,360" --dry-run

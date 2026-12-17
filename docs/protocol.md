@@ -140,6 +140,37 @@ complete command. If any update fails to decode, the client rejects the whole ba
 | `audio_clear` | Interrupt/clear queued assistant audio playback (`{"type":"audio_clear"}`) |
 | `telemetry.report` | Batched client startup/command/guardian telemetry (`event_id`, `records[]`) |
 
+### Privacy refusals
+
+The client's privacy firewall (ADR-0005) checks every input command before
+any input reaches the desktop, `--dry-run` included. A command it refuses
+reports `status: "failed"` in `computer.command.results` with one of the
+codes below and no `output`, and the client releases held keys and buttons.
+On the client the result's error reads `blocked_by_privacy_policy:<code>`;
+the wire `code` is `<code>` alone. No code carries a window title, app ID,
+rule label, region or matched text. The client logs those, when it logs
+them at all, only on its own machine.
+
+| `code` | The firewall refused the command because |
+| --- | --- |
+| `curtain_active` | the user raised the privacy curtain |
+| `mask_source_unavailable` | a source the policy needs failed or doesn't exist yet. `confirm_on_password_field` refuses every keyboard command with it until a password-field detector exists |
+| `lens_paused` | the App Lens lost its target. The client has no App Lens yet and doesn't send this code yet |
+| `window_tracking_unavailable` | the policy needs window positions and the latest window snapshot is missing, failed, stale, or taken before the previous command's input settled |
+| `pointer_unknown` | the command acts at the pointer, a spatial rule is active, and the input backend can't read the pointer |
+| `masked_region` | a point the command reaches is in a masked region, notification, hidden workspace or display, or under a mask the last frame drew |
+| `outside_geofence` | a point the command reaches is outside the spotlight that `--spotlight` or `--geofence` set |
+| `denied_app` | the window under the point, or the focused window for keyboard input, is denied, outside the allowlist, or owned by one of those |
+| `unknown_window` | that window opened during the session and is masked until the user accepts it |
+| `self_window` | that window is the client's own and `mask_self` is on |
+| `denied_hotkey` | the chord, with the keys already held, is a denied hotkey |
+| `confirmation_denied` | a confirmation gate, `confirm_on_app_switch` or `confirm_on_terminal_type`, asked the user on the client's machine and the user declined |
+| `confirmation_unavailable` | a confirmation gate had to ask and couldn't: no terminal or handler to ask, a key still held, too many asks for one command, or the target changed while the user answered |
+| `release_uncertain` | an earlier release of held input failed, so every command except `release` is refused until a release succeeds |
+
+The service doesn't take part in a confirmation gate's question, and no
+wire event reports one. A refusal ends the batch as any failed command does.
+
 ## 5. Desktop & Drawing Commands (`Command.Kind`)
 
 - **Pointer / Keyboard**: `move`, `click`, `drag`, `scroll`, `press`, `hold`, `hotkey`, `text`, `release`

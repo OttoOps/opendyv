@@ -659,8 +659,12 @@ As built in #183:
   not exist yet (#185). It then reads the tracker once and resolves the
   policy as the first frame would, so a missing, failed, identity-only or
   notification-blind source stops the session with the resolver's reason.
-  The check runs with `--no-video` too, since the input gate (#186) will
-  need the same sources.
+  The check runs with `--no-video` too, since the input gate (#186) needs
+  the same sources. With `confirm_on_app_switch` or
+  `confirm_on_terminal_type` on, it also needs a fresh window snapshot
+  with positions and focus, so a session without one stops before
+  signaling. Before #186 added this check, such a session started and
+  refused each command with `window_tracking_unavailable`.
 - A capture cancelled while it waits for a window snapshot, at startup or
   mid-session, is shutdown: the capture worker returns without an error.
 
@@ -738,8 +742,10 @@ that string is the reason the service sees. The codes are
 `denied_hotkey`, `confirmation_denied`, `confirmation_unavailable` and
 `release_uncertain`. The result carries no window title, app ID, rule
 label, field contents or matched text. `ComputerInputNack` stays a batch
-message. The local audit `SessionEvent` names the code and the rule
-label, and adds the window title only when the user turns that on.
+message. The local audit `SessionEvent::PrivacyAudit` names the code and
+the rule label, and adds the window title only with
+`--audit-window-titles`. Each confirmation the gate asks locally writes one
+too, naming the gate. Neither reaches the wire or an MCP client.
 
 When a release fails, `HeldState` keeps the entry marked
 `release_uncertain`, as it does today, and the gate refuses every command
@@ -1009,8 +1015,10 @@ overrides, CLI flags.
   remove, shrink or reveal a locked entry, or switch a CLI allowlist back
   to a denylist. The GUI shows locked fields as read-only.
 - Session overrides come from the user, through the GUI and the runner's
-  planned `/curtain` and `/privacy` commands. They may weaken profile and
-  default settings for the current session, since the user chooses to.
+  `/curtain` command. They may weaken profile and default settings for the
+  current session, since the user chooses to. `/privacy` changes nothing.
+  It prints the profile, the curtain and how many rules, regions, shields
+  and gates are on, and names no rule, title or region.
 - An MCP client may only add session-scoped restrictions. It may read a
   summary (`curtain_active`, whether app rules or region masks exist), but
   not rule names or window titles. The MCP task accepts only `prompt` and
@@ -1021,6 +1029,33 @@ overrides, CLI flags.
 
 An accepted change increases `revision`. A refused change leaves the state
 as it was and returns the lock that refused it.
+
+#### Command-line flags
+
+`run`, `gui`, `exec` and `mcp` take the same privacy flags, and each one
+becomes a session-scoped edit with origin `Cli`. `--privacy-profile`
+switches the profile first. The restrictions follow: `--deny-app` and
+`--deny-title` rules, `--mask-region` regions, the `--spotlight` region,
+`--deny-hotkeys`, the three `--confirm-on-*` gates, and the
+`--mask-unknown-windows` and `--mask-self` shields. The `--allow-app` and
+`--allow-title` rules come last, followed by the switch to an allowlist
+they need, so `only_restricts` sees a denylist when it checks them.
+
+- A rule or region a flag adds has an id that starts with `cli-` and an
+  empty label, so its mask shows the generic default. A `--mask-region`
+  label is the user's own text. A `--deny-app` or `--allow-app` value
+  without a `FIELD=` prefix adds one rule per identity field.
+- `--geofence` is another name for `--spotlight`. The policy has no
+  input-only fence, and a spotlight already refuses input outside it with
+  `outside_geofence`. There is one per session, since a second would
+  widen the first.
+- An edit the handle refuses stops the session before signaling, with an
+  error that names the flag.
+- `exec` binds the same policy and tracker for its one command, with no
+  one to ask, so a confirmation gate refuses with
+  `confirmation_unavailable`.
+- `--audit-window-titles`, on `run` and `gui` only, adds window titles to
+  the local audit. `mcp` has no such flag.
 
 ### Boundaries between the sub-issues
 

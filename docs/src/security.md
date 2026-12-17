@@ -376,9 +376,10 @@ before anything is sent to it:
 [ADR-0005](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0005-privacy-firewall.md)
 and [epic #180](https://github.com/OttoOps/opendyv/issues/180) describe a
 privacy firewall, and part of it ships now. Every session reads the
-privacy preferences file that `opendyv doctor` names, and paints the
-screen regions and windows that its active profile protects opaque before
-H.264 encoding:
+privacy preferences file that `opendyv doctor` names, adds the
+[privacy options](cli.md#privacy-options) you pass, paints the screen
+regions and windows that the result protects opaque before H.264 encoding,
+and refuses input aimed at them:
 
 - Region masks and spotlights work on every desktop.
 - App and title rules, presets, and the unknown-window, notification and
@@ -390,11 +391,23 @@ H.264 encoding:
   connects. The Strict, Coding and Single-App profiles all do.
 - When a source the profile needs fails during a session, the video shows
   a curtain that names the failure until the source recovers.
+- Before any input reaches the desktop, `--dry-run` included, the client
+  refuses a command that would reach a masked area, a denied or hidden
+  window, a denied hotkey or anything outside a spotlight. A refusal
+  releases held keys and buttons. Skydive gets only a
+  [reason code](https://github.com/OttoOps/opendyv/blob/main/docs/protocol.md#privacy-refusals),
+  which names no window title, app, rule label or region.
+- The confirmation flags ask you on this machine before input switches
+  apps or reaches a terminal. The service can't answer them.
+- `/curtain` blanks the video and refuses all input until you enter it
+  again.
+- Each refusal and question prints a `[privacy]` line locally. It names a
+  window title only with `--audit-window-titles`.
 
-There is no settings screen yet, and input aimed at a masked area is not
-refused yet: live input can still reach any window. Close or move anything
-you don't want to share before you connect, and use `--dry-run` to keep
-input off.
+There is no settings screen yet. Except for X11 pointer commands, the check
+and the input aren't atomic, so one input event can still land on a window
+that appears between them. Close or move anything you don't want to share
+before you connect, and use `--dry-run` to keep input off.
 
 ## Reporting a vulnerability
 

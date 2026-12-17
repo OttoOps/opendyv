@@ -35,9 +35,11 @@ a session immediately. Use Disconnect or STOP in the launcher to end it.
 
 opendyv can hide parts of the screen from the video: the
 [privacy firewall](security.md#privacy-firewall) masks the regions and
-windows that your privacy preferences protect before encoding. Everything
-else on the selected display is streamed. The firewall has no settings
-screen yet, and it doesn't block input to masked areas yet.
+windows that your privacy preferences and
+[privacy options](cli.md#privacy-options) protect before encoding, and
+refuses input aimed at them. Everything else on the selected display is
+streamed. The firewall has no settings screen yet. `/curtain` blanks the
+video in `opendyv run` until you enter it again.
 
 ## Storage, access and deletion
 
