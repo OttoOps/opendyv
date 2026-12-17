@@ -3578,6 +3578,7 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
 
     async fn drive<T>(
         &mut self,
+        video: &mut SessionVideo<'_>,
         work: impl Future<Output = T>,
         active: Option<(&str, Option<&[String]>)>,
     ) -> Option<T> {
@@ -3588,10 +3589,16 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
                 _ = &mut self.shutdown => self.exit = Some(SessionExit::Local),
                 _ = wait_for_closed(self.closed) => self.exit = Some(SessionExit::Closed),
                 result = &mut work => return Some(result),
-                event = self.config.next_event(self.session) => self.receive(event).await,
-                line = self.stdin.recv(), if self.can_read_stdin() => self.line(line).await,
-                activity = self.audio.next_activity(), if self.audio.has_activity() => {
-                    self.audio.handle_activity(self.session, activity);
+                event = self.config.next_event(self.session) => {
+                    self.receive(event).await;
+                    pump_ready_media(self.session, video, self.audio).await;
+                }
+                line = self.stdin.recv(), if self.can_read_stdin() => {
+                    self.line(line).await;
+                    pump_ready_media(self.session, video, self.audio).await;
+                }
+                media = next_media_item(video, self.audio), if video.open || self.audio.has_activity() => {
+                    handle_media_item(self.session, video, self.audio, media);
                 }
             }
             if let Some((id, approved)) = active
@@ -3606,9 +3613,9 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
         None
     }
 
-    async fn cleanup<T>(&mut self, work: impl Future<Output = T>) -> T {
+    async fn cleanup<T>(&mut self, video: &mut SessionVideo<'_>, work: impl Future<Output = T>) -> T {
         tokio::pin!(work);
-        let result = match self.drive(&mut work, None).await {
+        let result = match self.drive(video, &mut work, None).await {
             Some(result) => result,
             None => work.await,
         };
@@ -3616,8 +3623,10 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute(
         &mut self,
+        video: &mut SessionVideo<'_>,
         executor: &impl CommandRunner,
         id: &str,
         cmd: &CommandBody,
@@ -3625,7 +3634,7 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
         approvals: &[InputApproval],
     ) -> (Option<InputOutcome>, bool) {
         if cmd.kind == CommandKind::TaskFinish {
-            let released = self.release(executor).await;
+            let released = self.release(video, executor).await;
             let interrupted = self.exit.is_some()
                 || self.safety_blocked
                 || self.stream.is_cancelled(id)
@@ -3649,7 +3658,7 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
         let (cancel, signal) = watch::channel(false);
         let work = executor.execute_confirmable(id, cmd, Some(&signal), approvals);
         tokio::pin!(work);
-        if let Some(outcome) = self.drive(&mut work, Some((id, approved))).await {
+        if let Some(outcome) = self.drive(video, &mut work, Some((id, approved))).await {
             self.drain().await;
             let interrupted =
                 self.safety_blocked || self.stream.is_cancelled(id) || approved.is_some_and(|ids| self.revoked(ids));
@@ -3661,8 +3670,8 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
                 InputOutcome::Confirm(_) => cancelled_result(id, self.safety_blocked),
             };
             if !result.ok || interrupted {
-                self.cleanup(executor.cancel_owned_input()).await;
-                self.release(executor).await;
+                self.cleanup(video, executor.cancel_owned_input()).await;
+                self.release(video, executor).await;
             }
             return (Some(InputOutcome::Done(result)), self.stream.is_cancelled(id));
         }
@@ -3688,7 +3697,7 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
                 _ = &mut cleanup => tokio::time::timeout(Duration::from_millis(250), &mut work).await.ok(),
             }
         };
-        let settled = self.cleanup(settlement).await.and_then(|outcome| match outcome {
+        let settled = self.cleanup(video, settlement).await.and_then(|outcome| match outcome {
             InputOutcome::Done(result) => Some(result),
             InputOutcome::Confirm(_) => None,
         });
@@ -3714,8 +3723,8 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
         (result.map(InputOutcome::Done), true)
     }
 
-    async fn release(&mut self, executor: &impl CommandRunner) -> bool {
-        if let Err(err) = self.cleanup(executor.release_all()).await {
+    async fn release(&mut self, video: &mut SessionVideo<'_>, executor: &impl CommandRunner) -> bool {
+        if let Err(err) = self.cleanup(video, executor.release_all()).await {
             warn!("Failed to release held inputs: {err}");
             return false;
         }
@@ -4227,6 +4236,26 @@ fn handle_media_item(
     }
 }
 
+/// Non-blockingly advances up to a small bounded number of already-ready video/audio steps so
+/// bursts of streaming deltas, telemetry frames, or fast command batches do not starve media.
+async fn pump_ready_media(session: &impl SessionTransport, video: &mut SessionVideo<'_>, audio: &mut SessionAudio) {
+    const MAX_PUMP_STEPS: usize = 4;
+    for _ in 0..MAX_PUMP_STEPS {
+        if !video.open && !audio.has_activity() {
+            return;
+        }
+        let item = tokio::select! {
+            biased;
+            media = tokio::task::unconstrained(next_media_item(video, audio)) => Some(media),
+            _ = std::future::ready(()) => None,
+        };
+        match item {
+            Some(media) => handle_media_item(session, video, audio, media),
+            None => return,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_confirmation<S, F>(
     busy: &mut BusySession<'_, S, F>,
@@ -4333,11 +4362,13 @@ where
                     }
                 } else {
                     busy.line(maybe_line).await;
+                    pump_ready_media(busy.session, video, busy.audio).await;
                     continue;
                 }
             }
             event = config.next_event(busy.session) => {
                 busy.receive(event).await;
+                pump_ready_media(busy.session, video, busy.audio).await;
                 continue;
             }
             answer = &mut response, if config.confirm.is_some() => answer,
@@ -4823,6 +4854,7 @@ where
         }
 
         let queued = if let Some(ev) = busy.pending.pop_front() {
+            pump_ready_media(busy.session, &mut video, busy.audio).await;
             ev
         } else {
             tokio::select! {
@@ -4864,7 +4896,10 @@ where
                             )
                             .await
                             {
-                                IngestedBatch::Rejected | IngestedBatch::StreamingOnly => continue,
+                                IngestedBatch::Rejected | IngestedBatch::StreamingOnly => {
+                                    pump_ready_media(busy.session, &mut video, busy.audio).await;
+                                    continue;
+                                }
                                 IngestedBatch::CapacityExceeded => {
                                     busy.exit = Some(SessionExit::Fatal(anyhow!("cancellation tracker capacity exceeded")));
                                     break;
@@ -4907,8 +4942,11 @@ where
                     if busy.exit.is_some() {
                         break;
                     }
+                    if idx > 0 {
+                        pump_ready_media(busy.session, &mut video, busy.audio).await;
+                    }
                     if busy.safety_blocked || (has_approved_confirm && busy.revoked(&approved_confirm_ids)) {
-                        busy.release(executor).await;
+                        busy.release(&mut video, executor).await;
                         busy.pending.suppress_queued_commands();
                         batch_failed |= std::mem::take(&mut busy.safety_blocked);
                         confirm_aborted |= has_approved_confirm && busy.revoked(&approved_confirm_ids);
@@ -4975,11 +5013,11 @@ where
                         executor.execute_cancellable(&u.id, cmd, None).await
                     } else if cmd.kind == CommandKind::Confirm {
                         let decision = if cancelled_confirm {
-                            if !busy.release(executor).await && busy.safety_blocked && busy.exit.is_none() {
-                                busy.release(executor).await;
+                            if !busy.release(&mut video, executor).await && busy.safety_blocked && busy.exit.is_none() {
+                                busy.release(&mut video, executor).await;
                             }
                             ConfirmDecision::Cancelled { safety_blocked: busy.safety_blocked }
-                        } else if !config.dry_run && !busy.release(executor).await {
+                        } else if !config.dry_run && !busy.release(&mut video, executor).await {
                             batch_failed = true;
                             ConfirmDecision::Denied {
                                 reason: "confirmation denied: failed to release held inputs".into(),
@@ -5012,14 +5050,14 @@ where
                                 (None, if config.dry_run { "dry-run" } else { "confirmed" })
                             }
                             ConfirmDecision::Denied { reason } | ConfirmDecision::Unavailable { reason } => {
-                                busy.cleanup(executor.cancel_owned_input()).await;
-                                busy.release(executor).await;
+                                busy.cleanup(&mut video, executor.cancel_owned_input()).await;
+                                busy.release(&mut video, executor).await;
                                 (Some(reason), "denied")
                             }
                             ConfirmDecision::Cancelled { safety_blocked } => {
                                 if !cancelled_confirm {
-                                    busy.cleanup(executor.cancel_owned_input()).await;
-                                    busy.release(executor).await;
+                                    busy.cleanup(&mut video, executor.cancel_owned_input()).await;
+                                    busy.release(&mut video, executor).await;
                                 }
                                 let reason = if safety_blocked || busy.safety_blocked {
                                     "confirmation cancelled by safety outcome"
@@ -5055,7 +5093,8 @@ where
                         let mut approvals = Vec::new();
                         let mut asked = None;
                         let (result, interrupted) = loop {
-                            let (outcome, interrupted) = busy.execute(executor, &u.id, cmd, approved, &approvals).await;
+                            let (outcome, interrupted) =
+                                busy.execute(&mut video, executor, &u.id, cmd, approved, &approvals).await;
                             let request = match outcome {
                                 Some(InputOutcome::Confirm(request)) => request,
                                 Some(InputOutcome::Done(result)) => break (Some(result), interrupted),
@@ -5067,7 +5106,7 @@ where
                                 title: title.clone(),
                             });
                             if approvals.len() == MAX_LOCAL_CONFIRMATIONS
-                                || (!config.dry_run && !busy.release(executor).await)
+                                || (!config.dry_run && !busy.release(&mut video, executor).await)
                             {
                                 break (Some(refused_result(&u.id, BlockReason::ConfirmationUnavailable)), false);
                             }
@@ -5206,7 +5245,7 @@ where
                     config.redactor.redact_opt(explanation.as_deref())
                 ));
                 if outcome != SafetyOutcome::Allowed {
-                    busy.release(executor).await;
+                    busy.release(&mut video, executor).await;
                     busy.safety_blocked = false;
                     busy.pending.suppress_queued_commands();
                 }
@@ -5218,6 +5257,7 @@ where
             }
             QueuedEvent::Other(other) => {
                 debug!(event = server_event_kind(&other), "Received unhandled server event");
+                pump_ready_media(busy.session, &mut video, busy.audio).await;
             }
         }
     }
@@ -5582,7 +5622,7 @@ async fn run_on_desktop(
         ..Default::default()
     };
 
-    let (frame_tx, mut frame_rx) = mpsc::channel(4);
+    let (frame_tx, mut frame_rx) = mpsc::channel(2);
     let annotations = (Arc::clone(&overlay), desktop_overlay.as_ref().map(DesktopOverlay::link));
     let provider = Arc::clone(&privacy.provider);
     let startup = connect_with_capture(
@@ -8872,7 +8912,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn managed_session_tears_down_and_joins_capture_on_initial_prompt_error() {
         let (_ev_tx, ev_rx) = mpsc::channel(4);
-        let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (frame_tx, mut frame_rx) = mpsc::channel(2);
         let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
         let (mut session, _closed_tx) = FakeSession::new(ev_rx);
         session.fail_send_text.store(true, Ordering::SeqCst);
@@ -8933,7 +8973,7 @@ pub(crate) mod tests {
             let (server, peer, mut session) = connect_mock_lab(peer).await;
             let overlay = Arc::new(OverlayState::new());
             let executor = dry_run_executor(Arc::clone(&overlay));
-            let (frame_tx, mut frame_rx) = mpsc::channel(4);
+            let (frame_tx, mut frame_rx) = mpsc::channel(2);
             let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
             let (capture, capture_exited) = spawn_slow_capture_probe(frame_tx.clone()).await;
             let controls = async {
@@ -9014,7 +9054,7 @@ pub(crate) mod tests {
             let (server, peer, mut session) = connect_mock_lab(peer).await;
             let overlay = Arc::new(OverlayState::new());
             let executor = dry_run_executor(Arc::clone(&overlay));
-            let (frame_tx, mut frame_rx) = mpsc::channel(4);
+            let (frame_tx, mut frame_rx) = mpsc::channel(2);
             let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
             let (capture, capture_exited) = spawn_slow_capture_probe(frame_tx).await;
             let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -13696,7 +13736,7 @@ pub(crate) mod tests {
 
         // Keep `frame_rx` continuously saturated with ready video frames so a biased video-first
         // select would starve audio startup installation and frame forwarding.
-        let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (frame_tx, mut frame_rx) = mpsc::channel(2);
         let video_stop = Arc::new(AtomicBool::new(false));
         let video_stop_bg = Arc::clone(&video_stop);
         let video_flood = tokio::spawn(async move {
@@ -14118,5 +14158,309 @@ pub(crate) mod tests {
             assert!(send_release_tx.is_closed());
             assert_eq!(capture_stop_calls.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn video_frames_flow_while_command_is_in_flight() {
+        struct BlockingRunner {
+            entered: Mutex<Option<oneshot::Sender<()>>>,
+            release: Mutex<Option<oneshot::Receiver<()>>>,
+        }
+        impl CommandRunner for BlockingRunner {
+            async fn execute_cancellable(
+                &self,
+                command_id: &str,
+                _cmd: &CommandBody,
+                _cancellation: Option<&watch::Receiver<bool>>,
+            ) -> CommandExecutionResult {
+                let entered = self.entered.lock().unwrap().take();
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                }
+                let release = self.release.lock().unwrap().take();
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+                CommandExecutionResult {
+                    command_id: command_id.to_string(),
+                    ok: true,
+                    error: None,
+                    output: None,
+                    timing: None,
+                }
+            }
+            async fn cancel_owned_input(&self) {}
+            async fn release_all(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (mut session, _closed) = FakeSession::new(ev_rx);
+        let mut sent_video = session.sent_video.subscribe();
+        let (frames_tx, mut frame_rx) = mpsc::channel(2);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let runner = BlockingRunner { entered: Mutex::new(Some(entered_tx)), release: Mutex::new(Some(release_rx)) };
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![ready_update("busy-cmd", parse_dsl_line("sleep 1000").unwrap())],
+            })
+            .await
+            .unwrap();
+
+        let driver = tokio::spawn(async move {
+            run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &OverlayState::new(),
+                None,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered_rx).await.unwrap().unwrap();
+        frames_tx.send(numbered_frame(1)).await.unwrap();
+        frames_tx.send(numbered_frame(2)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), sent_video.wait_for(|ids| ids.as_slice() == [1, 2]))
+            .await
+            .expect("video frames must be sent while a command is still executing")
+            .unwrap();
+
+        let _ = release_tx.send(());
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), driver).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_deltas_and_annotation_batches_do_not_starve_media() {
+        let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.4, 1).unwrap().pop().unwrap();
+        let (ev_tx, ev_rx) = mpsc::channel(64);
+        let (mut session, _closed) = FakeSession::new(ev_rx);
+        let mut sent_video = session.sent_video.subscribe();
+        let mut audio_rx = session.audio_watcher();
+
+        let (audio_cap_tx, audio_cap_rx) = mpsc::channel(8);
+        let audio = SessionAudio::from_ready(
+            Some(AudioCaptureHandle::new(FakeAudioCapture {
+                stop_calls: Arc::new(AtomicUsize::new(0)),
+                last_error: None,
+            })),
+            audio_cap_rx,
+            None,
+        );
+        let (frames_tx, mut frame_rx) = mpsc::channel(2);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        // Pre-fill a burst of StreamingOnly deltas + a multi-command batch ahead of media frames.
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![stream_update(CommandUpdateOp::Begin, "stream-1")],
+            })
+            .await
+            .unwrap();
+        for seq in 2..=12 {
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(seq),
+                    updates: vec![CommandUpdate {
+                        append: Some("x".into()),
+                        ..stream_update(CommandUpdateOp::Delta, "stream-1")
+                    }],
+                })
+                .await
+                .unwrap();
+        }
+        let batch_updates: Vec<_> = (0..6)
+            .map(|i| ready_update(&format!("clear-{i}"), CommandBody::empty(CommandKind::ClearAnnotations)))
+            .collect();
+        ev_tx.send(ServerEvent::ComputerCommands { batch_seq: Some(13), updates: batch_updates }).await.unwrap();
+
+        frames_tx.send(numbered_frame(7)).await.unwrap();
+        audio_cap_tx.send(EncodedAudioFrame::new(opus_frame)).await.unwrap();
+
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let driver = tokio::spawn(async move {
+            run_managed_session_with_audio(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                audio,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), sent_video.wait_for(|ids| ids.contains(&7)))
+            .await
+            .expect("video frame starved behind streaming deltas/batch")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), audio_rx.wait_for(|&count| count >= 1))
+            .await
+            .expect("audio frame starved behind streaming deltas/batch")
+            .unwrap();
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), driver).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn busy_command_does_not_starve_media_under_inbound_event_burst() {
+        struct BlockingRunner {
+            entered: Mutex<Option<oneshot::Sender<()>>>,
+            release: Mutex<Option<oneshot::Receiver<()>>>,
+        }
+        impl CommandRunner for BlockingRunner {
+            async fn execute_cancellable(
+                &self,
+                command_id: &str,
+                _cmd: &CommandBody,
+                _cancellation: Option<&watch::Receiver<bool>>,
+            ) -> CommandExecutionResult {
+                let entered = self.entered.lock().unwrap().take();
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                }
+                let release = self.release.lock().unwrap().take();
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+                CommandExecutionResult {
+                    command_id: command_id.to_string(),
+                    ok: true,
+                    error: None,
+                    output: None,
+                    timing: None,
+                }
+            }
+            async fn cancel_owned_input(&self) {}
+            async fn release_all(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+
+        let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.4, 1).unwrap().pop().unwrap();
+        let (ev_tx, ev_rx) = mpsc::channel(128);
+        let (mut session, _closed) = FakeSession::new(ev_rx);
+        let mut sent_video = session.sent_video.subscribe();
+        let mut audio_rx = session.audio_watcher();
+
+        let (audio_cap_tx, audio_cap_rx) = mpsc::channel(8);
+        let audio = SessionAudio::from_ready(
+            Some(AudioCaptureHandle::new(FakeAudioCapture {
+                stop_calls: Arc::new(AtomicUsize::new(0)),
+                last_error: None,
+            })),
+            audio_cap_rx,
+            None,
+        );
+        let (frames_tx, mut frame_rx) = mpsc::channel(2);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let runner = BlockingRunner { entered: Mutex::new(Some(entered_tx)), release: Mutex::new(Some(release_rx)) };
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![ready_update("busy-cmd", parse_dsl_line("sleep 1000").unwrap())],
+            })
+            .await
+            .unwrap();
+
+        let driver = tokio::spawn(async move {
+            run_managed_session_with_audio(
+                &mut session,
+                &runner,
+                &OverlayState::new(),
+                None,
+                None,
+                audio,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered_rx).await.unwrap().unwrap();
+
+        // Keep inbound events continuously ready while the command is blocked, so a biased select
+        // without pumping media after `receive` would starve both video and audio.
+        let flood_stop = Arc::new(AtomicBool::new(false));
+        let flood_stop_bg = Arc::clone(&flood_stop);
+        let flood = tokio::spawn(async move {
+            let mut seq = 2u64;
+            let _ = ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(seq),
+                    updates: vec![stream_update(CommandUpdateOp::Begin, "busy-stream")],
+                })
+                .await;
+            while !flood_stop_bg.load(Ordering::Acquire) {
+                seq += 1;
+                if ev_tx
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(seq),
+                        updates: vec![CommandUpdate {
+                            append: Some("x".into()),
+                            ..stream_update(CommandUpdateOp::Delta, "busy-stream")
+                        }],
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        frames_tx.send(numbered_frame(9)).await.unwrap();
+        audio_cap_tx.send(EncodedAudioFrame::new(opus_frame)).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), sent_video.wait_for(|ids| ids.contains(&9)))
+            .await
+            .expect("video frame starved during busy command under inbound event burst")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), audio_rx.wait_for(|&count| count >= 1))
+            .await
+            .expect("audio frame starved during busy command under inbound event burst")
+            .unwrap();
+
+        flood_stop.store(true, Ordering::Release);
+        let _ = flood.await;
+        let _ = release_tx.send(());
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), driver).await.unwrap().unwrap().unwrap();
     }
 }

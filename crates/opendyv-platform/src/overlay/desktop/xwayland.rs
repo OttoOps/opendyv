@@ -134,7 +134,7 @@ impl Surface for XwaylandSurface {
         Ok(repaint)
     }
 
-    fn present(&mut self, sheet: &Sheet, dirty: Rect) -> Result<bool, &'static str> {
+    fn present(&mut self, sheet: &Sheet, dirty: &[Rect]) -> Result<bool, &'static str> {
         if !self.window.mapped() {
             return Ok(false);
         }

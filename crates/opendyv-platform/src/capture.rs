@@ -309,6 +309,7 @@ pub struct H264ScreenCapturer {
     teardown_verified: Option<bool>,
     pipewire_identity: Option<PipeWireStreamIdentity>,
     annotations: Option<Annotations>,
+    composited_revision: u64,
     desktop: Option<OverlayLink>,
     desktop_showed: bool,
     closed_window_left: bool,
@@ -424,6 +425,7 @@ impl H264ScreenCapturer {
             teardown_verified: None,
             pipewire_identity,
             annotations: None,
+            composited_revision: 0,
             desktop: None,
             desktop_showed: false,
             closed_window_left: false,
@@ -439,6 +441,7 @@ impl H264ScreenCapturer {
     /// Draws the drawings in `overlay` into every frame this capturer encodes from now on.
     pub fn set_annotations(&mut self, overlay: Arc<OverlayState>) {
         self.annotations = Some(Annotations::new(overlay));
+        self.composited_revision = 0;
     }
 
     /// Leaves the drawings out of encoded frames while `link`'s window shows them on the
@@ -877,18 +880,25 @@ impl H264ScreenCapturer {
         }
 
         let mut scaled;
+        let mut composited_revision: Option<(u64, Option<Instant>, u64)> = None;
         let rgba_slice: &[u8] = match (self.privacy.as_mut(), decision.plan) {
             (Some(stage), FramePlan::Curtain) => stage.curtain_frame()?,
             (stage, FramePlan::Clear) | (stage @ Some(_), FramePlan::Mask) => {
                 if let Some(annotations) = &mut self.annotations
                     && !desktop
                 {
+                    let paint_start = Instant::now();
                     annotations.paint(
                         &mut frame.rgba,
                         frame.width,
                         frame.height,
                         (self.target_width, self.target_height),
                     );
+                    let revision = annotations.revision();
+                    if revision > self.composited_revision {
+                        composited_revision =
+                            Some((revision, annotations.updated_at(), paint_start.elapsed().as_millis() as u64));
+                    }
                 }
                 let rgba = if frame.width == self.target_width && frame.height == self.target_height {
                     &mut frame.rgba
@@ -929,6 +939,18 @@ impl H264ScreenCapturer {
         }
 
         let is_keyframe = matches!(frame_type, FrameType::IDR | FrameType::I);
+        if let Some((revision, updated_at, paint_ms)) = composited_revision {
+            self.composited_revision = revision;
+            let revision_to_encode_ms = updated_at.map(|at| at.elapsed().as_millis() as u64);
+            tracing::debug!(
+                target: "opendyv_platform::overlay",
+                event = "overlay_composited",
+                revision,
+                revision_to_encode_ms,
+                paint_ms,
+                "Composited overlay revision into encoded video frame (local encode; does not prove remote receipt)"
+            );
+        }
         if let Some(stage) = self.privacy.as_mut() {
             stage.commit(decision.epoch);
         }
@@ -3615,6 +3637,86 @@ mod tests {
         center(&mut capturer);
         assert!(capturer.desktop_showed, "drew over a frame that still shows the window after it hid again");
         assert!(painted(center(&mut capturer)), "the capturer paints a frame taken after the window hid");
+    }
+
+    #[test]
+    fn video_composited_overlay_logs_privacy_safe_revision_only_when_not_on_desktop() {
+        use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, InkCommand, InkGesture, InkTool};
+
+        #[derive(Clone, Default)]
+        struct LogSink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+            type Writer = LogSink;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let display = DisplayInfo {
+            id: 1,
+            name: "Test-1".into(),
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 180,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let frames = vec![make_solid_rgba(320, 180, 40, 40, 40); 3];
+        let mut capturer = H264ScreenCapturer::from_rgba_frames(display, frames, 320, 4).unwrap();
+        let overlay = Arc::new(OverlayState::new());
+        let link = OverlayLink::new(PictureSize { width: 320, height: 180 });
+        capturer.set_annotations(Arc::clone(&overlay));
+        capturer.set_desktop_overlay(link.clone());
+
+        let secret = "SECRET_VIDEO_CALLOUT_77441";
+        let mut label = CommandBody::empty(CommandKind::Ink);
+        label.ink = Some(InkCommand {
+            tool: InkTool::Text1,
+            gesture: InkGesture::Stroke,
+            color: Some("#38bdf8".into()),
+            size: None,
+            speed: None,
+            points: vec![CommandPoint { x: 123.0, y: 145.0 }],
+            text: Some(secret.into()),
+        });
+        overlay.apply_command(&label);
+
+        let logs = LogSink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            // Frame 0: desktop overlay is NOT showing -> video composites rev 1 and logs it.
+            capturer.capture_and_encode().unwrap();
+            // Frame 1: same revision -> must not emit duplicate event.
+            capturer.capture_and_encode().unwrap();
+            // Frame 2: desktop overlay IS showing -> new revision must not emit video-composited event.
+            link.show(true);
+            overlay.apply_command(&CommandBody::empty(CommandKind::ClearAnnotations));
+            capturer.capture_and_encode().unwrap();
+        });
+
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            output.matches("overlay_composited").count(),
+            1,
+            "expected exactly one overlay_composited event, got: {output}"
+        );
+        assert!(output.contains("local encode"), "log must distinguish local encode from remote receipt");
+        assert!(!output.contains(secret), "capture log must never leak annotation text");
+        assert!(!output.contains("123") && !output.contains("145"), "capture log must never leak coordinates");
     }
 
     fn assert_independent_idr_and_cadence(capturer: &mut H264ScreenCapturer) {

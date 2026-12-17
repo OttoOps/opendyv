@@ -1,5 +1,10 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
+use std::time::Instant;
 
 use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle, InkGesture, InkTool};
 
@@ -345,6 +350,7 @@ impl OverlayAction {
 #[derive(Default)]
 struct Drawings {
     revision: u64,
+    updated_at: Option<Instant>,
     items: VecDeque<OverlayDrawable>,
 }
 
@@ -357,11 +363,22 @@ pub struct OverlayNotice {
     pub detail: String,
 }
 
-#[derive(Default)]
 pub struct OverlayState {
     drawings: Mutex<Drawings>,
     notice: Mutex<(u64, Option<OverlayNotice>)>,
     status_label: Mutex<Option<String>>,
+    wake: (Mutex<u64>, Condvar),
+}
+
+impl Default for OverlayState {
+    fn default() -> Self {
+        Self {
+            drawings: Mutex::default(),
+            notice: Mutex::default(),
+            status_label: Mutex::default(),
+            wake: (Mutex::new(0), Condvar::new()),
+        }
+    }
 }
 
 impl OverlayState {
@@ -369,11 +386,53 @@ impl OverlayState {
         Self::default()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wake_seq(&self) -> u64 {
+        *self.wake.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn notify(&self) {
+        let mut seq = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        self.wake.1.notify_all();
+    }
+
+    /// Waits up to `timeout` for `wake_seq` to advance past `seen` or for `stop` to become true.
+    /// Returns `true` when `stop` is set.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wait_for_change(&self, seen: u64, timeout: Duration, stop: &AtomicBool) -> bool {
+        let mut seq = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + timeout;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return true;
+            }
+            if *seq != seen {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return stop.load(Ordering::Acquire);
+            }
+            let (next, _) = self.wake.1.wait_timeout(seq, remaining).unwrap_or_else(|e| e.into_inner());
+            seq = next;
+        }
+    }
+
     pub fn clear(&self) {
-        let mut drawings = self.drawings.lock().unwrap();
-        if !drawings.items.is_empty() {
-            drawings.items.clear();
-            drawings.revision = drawings.revision.wrapping_add(1);
+        let changed = {
+            let mut drawings = self.drawings.lock().unwrap();
+            if !drawings.items.is_empty() {
+                drawings.items.clear();
+                drawings.revision = drawings.revision.wrapping_add(1);
+                drawings.updated_at = Some(Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify();
         }
     }
 
@@ -388,9 +447,17 @@ impl OverlayState {
     }
 
     pub fn set_notice(&self, notice: Option<OverlayNotice>) {
-        let mut current = self.notice.lock().unwrap_or_else(|e| e.into_inner());
-        if current.1 != notice {
-            *current = (current.0.wrapping_add(1), notice);
+        let changed = {
+            let mut current = self.notice.lock().unwrap_or_else(|e| e.into_inner());
+            if current.1 != notice {
+                *current = (current.0.wrapping_add(1), notice);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify();
         }
     }
 
@@ -411,6 +478,15 @@ impl OverlayState {
     pub fn snapshot_since(&self, revision: u64) -> Option<(u64, Vec<OverlayDrawable>)> {
         let drawings = self.drawings.lock().unwrap();
         (drawings.revision != revision).then(|| (drawings.revision, drawings.items.iter().cloned().collect()))
+    }
+
+    pub(crate) fn snapshot_since_with_timestamp(
+        &self,
+        revision: u64,
+    ) -> Option<(u64, Option<Instant>, Vec<OverlayDrawable>)> {
+        let drawings = self.drawings.lock().unwrap();
+        (drawings.revision != revision)
+            .then(|| (drawings.revision, drawings.updated_at, drawings.items.iter().cloned().collect()))
     }
 
     /// Erases as if pixel coordinates addressed a 1280 x 720 picture.
@@ -437,11 +513,17 @@ impl OverlayState {
             Ok(OverlayAction::NonDrawing) => OverlayOutcome::NonDrawing,
             Err(error) => OverlayOutcome::Rejected(error),
         };
-        if matches!(outcome, OverlayOutcome::Applied | OverlayOutcome::Erased(1..) | OverlayOutcome::Cleared) {
+        let changed =
+            matches!(outcome, OverlayOutcome::Applied | OverlayOutcome::Erased(1..) | OverlayOutcome::Cleared);
+        if changed {
             drawings.revision = drawings.revision.wrapping_add(1);
+            drawings.updated_at = Some(Instant::now());
         }
         let revision = drawings.revision;
         drop(drawings);
+        if changed {
+            self.notify();
+        }
         let skip_reason = match outcome {
             OverlayOutcome::Rejected(reason) => Some(reason),
             _ => None,
