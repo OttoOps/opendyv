@@ -188,13 +188,13 @@ mod tests {
 
     #[test]
     fn policies_that_hide_nothing_mask_no_pixels() {
-        let mut policy = PrivacyProfile::Default.template();
+        let mut policy = PrivacyProfile::Default.template().unwrap();
         policy.shields.set(Shield::MuteMicOnCurtain, true);
         policy.input_gates.confirm_on_app_switch = true;
         assert!(!state(policy).masks_pixels());
         assert!(!PrivacyPolicyHandle::default().load().masks_pixels());
         for profile in [PrivacyProfile::Strict, PrivacyProfile::Coding, PrivacyProfile::SingleApp] {
-            assert!(state(profile.template()).masks_pixels(), "{profile}");
+            assert!(state(profile.template().unwrap()).masks_pixels(), "{profile}");
         }
         let region = RegionMask {
             id: "r".into(),

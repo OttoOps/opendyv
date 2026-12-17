@@ -15,7 +15,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-pub const SCHEMA: u64 = 1;
+pub const SCHEMA: u64 = 2;
 const FILE_NAME: &str = "preferences.json";
 const CONFIG_DIR_ENV: &str = "OPENDYV_CONFIG_DIR";
 
@@ -31,10 +31,14 @@ pub enum PreferencesError {
     Parse { path: PathBuf, source: serde_json::Error },
     #[error("privacy preferences {} have no `schema` field", .path.display())]
     MissingSchema { path: PathBuf },
-    #[error("privacy preferences {} use schema {found}, but this build reads only schema {SCHEMA}; update opendyv", .path.display())]
+    #[error("privacy preferences {} use schema {found}, but this build reads schemas 1 and {SCHEMA}; update opendyv", .path.display())]
     NewerSchema { path: PathBuf, found: u64 },
-    #[error("privacy preferences {} use unsupported schema {found}; this build reads schema {SCHEMA}", .path.display())]
+    #[error("privacy preferences {} use unsupported schema {found}; this build reads schemas 1 and {SCHEMA}", .path.display())]
     UnsupportedSchema { path: PathBuf, found: u64 },
+    #[error("privacy preferences {} use a custom profile in schema 1", .path.display())]
+    LegacyName { path: PathBuf },
+    #[error("privacy preferences {} name an unknown active profile", .path.display())]
+    UnknownActive { path: PathBuf },
     #[cfg(unix)]
     #[error("refusing {} for privacy preferences: {reason}", .path.display())]
     Insecure { path: PathBuf, reason: &'static str },
@@ -95,7 +99,7 @@ fn unique_profiles<'de, D: Deserializer<'de>>(
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut profiles = BTreeMap::new();
             while let Some((name, policy)) = map.next_entry::<PrivacyProfile, PrivacyPolicy>()? {
-                if profiles.insert(name, policy).is_some() {
+                if profiles.insert(name.clone(), policy).is_some() {
                     return Err(de::Error::custom(format_args!("duplicate profile `{name}`")));
                 }
             }
@@ -127,6 +131,8 @@ pub enum PrivacyError {
     Preferences(#[from] PreferencesError),
     #[error(transparent)]
     Profile(PolicyRefusal),
+    #[error("--privacy-profile: unknown privacy profile, check the name in preferences.json")]
+    UnknownProfile,
     #[error("{flag}: {refusal}")]
     Flag { flag: String, refusal: PolicyRefusal },
 }
@@ -179,7 +185,7 @@ impl Preferences {
     fn parse(path: &Path, bytes: &[u8]) -> Result<Self, PreferencesError> {
         let parse_error = |source| PreferencesError::Parse { path: path.to_owned(), source };
         match serde_json::from_slice::<SchemaProbe>(bytes).map_err(parse_error)?.schema {
-            Some(SCHEMA) => {}
+            Some(1 | SCHEMA) => {}
             None => return Err(PreferencesError::MissingSchema { path: path.to_owned() }),
             Some(found) if found > SCHEMA => {
                 return Err(PreferencesError::NewerSchema { path: path.to_owned(), found });
@@ -187,19 +193,45 @@ impl Preferences {
             Some(found) => return Err(PreferencesError::UnsupportedSchema { path: path.to_owned(), found }),
         }
         let document: Document = serde_json::from_slice(bytes).map_err(parse_error)?;
-        Ok(Self { active_profile: document.active_profile, profiles: document.profiles })
+        if document.schema == 1
+            && (!document.active_profile.is_builtin() || document.profiles.keys().any(|p| !p.is_builtin()))
+        {
+            return Err(PreferencesError::LegacyName { path: path.to_owned() });
+        }
+        let mut preferences = Self { active_profile: document.active_profile, profiles: document.profiles };
+        preferences.active_profile = preferences.active_name(path)?;
+        Ok(preferences)
     }
 
-    pub fn profile(&self, profile: PrivacyProfile) -> PrivacyPolicy {
-        self.profiles.get(&profile).cloned().unwrap_or_else(|| profile.template())
+    fn active_name(&self, path: &Path) -> Result<PrivacyProfile, PreferencesError> {
+        self.resolve(&self.active_profile).ok_or_else(|| PreferencesError::UnknownActive { path: path.to_owned() })
+    }
+
+    fn resolve(&self, name: &PrivacyProfile) -> Option<PrivacyProfile> {
+        if name.is_builtin() {
+            Some(name.clone())
+        } else {
+            self.profiles.get_key_value(name).map(|(stored, _)| stored.clone())
+        }
+    }
+
+    pub fn profile(&self, name: &PrivacyProfile) -> Option<PrivacyPolicy> {
+        self.profiles.get(name).cloned().or_else(|| name.template())
     }
 
     /// Builds the session's policy: the saved active profile, then the command line's profile
     /// switch and restrictions. A refusal that a saved profile caused quotes nothing from the file.
     pub fn policy_handle(&self, cli: &CliPrivacy) -> Result<PrivacyPolicyHandle, PrivacyError> {
-        let handle = PrivacyPolicyHandle::new(self.active_profile, self.profile(self.active_profile))
+        let policy = self.profile(&self.active_profile).ok_or(PrivacyError::UnknownProfile)?;
+        let handle = PrivacyPolicyHandle::new(self.active_profile.clone(), policy)
             .map_err(|error| PrivacyError::Profile(error.into()))?;
-        let switch = cli.profile.map(|profile| PolicyEdit::SwitchProfile(profile, Box::new(self.profile(profile))));
+        let switch = if let Some(name) = &cli.profile {
+            let profile = self.resolve(name).ok_or(PrivacyError::UnknownProfile)?;
+            let policy = self.profile(&profile).ok_or(PrivacyError::UnknownProfile)?;
+            Some(PolicyEdit::SwitchProfile(profile, Box::new(policy)))
+        } else {
+            None
+        };
         for edit in switch.iter().chain(&cli.restrictions) {
             let edit = &unclaimed(edit, handle.load().policy());
             handle.update(edit.clone(), PolicyOrigin::Cli).map_err(|refusal| match (edit, refusal) {
@@ -211,13 +243,89 @@ impl Preferences {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code, reason = "the preferences UI (#188) manages profiles"))]
+pub enum ProfileEdit {
+    Create { name: PrivacyProfile, template: PrivacyProfile },
+    Duplicate { name: PrivacyProfile, source: PrivacyProfile },
+    Rename { source: PrivacyProfile, name: PrivacyProfile },
+    Delete(PrivacyProfile),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProfileEditError {
+    #[error("that privacy profile already exists")]
+    Duplicate,
+    #[error("unknown privacy profile")]
+    Unknown,
+    #[error("choose a built-in template")]
+    InvalidTemplate,
+    #[error("built-in profiles cannot be renamed or deleted")]
+    BuiltIn,
+    #[error("--privacy-profile locks this profile for the session")]
+    Locked,
+    #[error(transparent)]
+    Save(#[from] PreferencesError),
+}
+
 #[cfg_attr(not(test), allow(dead_code, reason = "the preferences UI (#188) saves edits"))]
 impl Preferences {
+    pub fn edit_profiles(&mut self, path: &Path, cli: &CliPrivacy, edit: ProfileEdit) -> Result<(), ProfileEditError> {
+        let mut next = self.clone();
+        match edit {
+            ProfileEdit::Create { name, template } => {
+                next.insert_profile(name, template.template().ok_or(ProfileEditError::InvalidTemplate)?)?;
+            }
+            ProfileEdit::Duplicate { name, source } => {
+                next.insert_profile(name, self.profile(&source).ok_or(ProfileEditError::Unknown)?)?;
+            }
+            ProfileEdit::Rename { source, name } => {
+                let policy = next.remove_profile(&source, cli)?;
+                if source == self.active_profile {
+                    next.active_profile = name.clone();
+                }
+                next.insert_profile(name, policy)?;
+            }
+            ProfileEdit::Delete(source) => {
+                next.remove_profile(&source, cli)?;
+                if source == self.active_profile {
+                    next.active_profile = PrivacyProfile::Default;
+                }
+            }
+        }
+        next.persist(path)?;
+        *self = next;
+        sync_parent(path)?;
+        Ok(())
+    }
+
+    fn insert_profile(&mut self, name: PrivacyProfile, policy: PrivacyPolicy) -> Result<(), ProfileEditError> {
+        if name.is_builtin() || self.profiles.contains_key(&name) {
+            return Err(ProfileEditError::Duplicate);
+        }
+        self.profiles.insert(name, policy);
+        Ok(())
+    }
+
+    fn remove_profile(&mut self, name: &PrivacyProfile, cli: &CliPrivacy) -> Result<PrivacyPolicy, ProfileEditError> {
+        if name.is_builtin() {
+            return Err(ProfileEditError::BuiltIn);
+        }
+        if cli.profile.as_ref() == Some(name) {
+            return Err(ProfileEditError::Locked);
+        }
+        self.profiles.remove(name).ok_or(ProfileEditError::Unknown)
+    }
+
     pub fn remember(&mut self, state: &PrivacyPolicyState) {
         self.profiles.insert(state.active_profile(), state.persistent_policy().clone());
     }
 
     pub fn save(&self, path: &Path) -> Result<(), PreferencesError> {
+        self.persist(path)?;
+        sync_parent(path)
+    }
+
+    fn persist(&self, path: &Path) -> Result<(), PreferencesError> {
         let write_error = |source| PreferencesError::Write { path: path.to_owned(), source };
         let directory = parent(path);
         create_private_dir(directory)?;
@@ -226,7 +334,7 @@ impl Preferences {
             policy.app_rules.retain(|rule| rule.scope == RuleScope::Persistent);
             policy.regions.retain(|region| region.scope == RuleScope::Persistent);
         }
-        let document = Document { schema: SCHEMA, active_profile: self.active_profile, profiles };
+        let document = Document { schema: SCHEMA, active_profile: self.active_name(path)?, profiles };
         let mut bytes = serde_json::to_vec_pretty(&document).map_err(io::Error::other).map_err(write_error)?;
         bytes.push(b'\n');
         let mut builder = tempfile::Builder::new();
@@ -237,8 +345,12 @@ impl Preferences {
         temp.write_all(&bytes).map_err(write_error)?;
         temp.as_file().sync_all().map_err(write_error)?;
         temp.persist(path).map_err(|err| write_error(err.error))?;
-        sync_dir(directory).map_err(write_error)
+        Ok(())
     }
+}
+
+fn sync_parent(path: &Path) -> Result<(), PreferencesError> {
+    sync_dir(parent(path)).map_err(|source| PreferencesError::Write { path: path.to_owned(), source })
 }
 
 fn parent(path: &Path) -> &Path {
@@ -356,7 +468,7 @@ impl PreferencesStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PolicySummary {
     pub active_profile: PrivacyProfile,
     pub has_app_rules: bool,
@@ -438,14 +550,14 @@ impl PrivacyDiagnostics {
             "status": self.status.label(),
             "error": error,
         });
-        value["active_profile"] = json!(self.summary.map(|summary| summary.active_profile));
+        value["active_profile"] = json!(self.summary.as_ref().map(|summary| &summary.active_profile));
         value
     }
 
     pub fn summary_json(&self) -> Value {
         json!({
-            "has_app_rules": self.summary.map(|summary| summary.has_app_rules),
-            "has_regions": self.summary.map(|summary| summary.has_regions),
+            "has_app_rules": self.summary.as_ref().map(|summary| summary.has_app_rules),
+            "has_regions": self.summary.as_ref().map(|summary| summary.has_regions),
             "window_tracking": self.window_tracking,
         })
     }
@@ -485,7 +597,7 @@ mod tests {
     }
 
     fn saved() -> Preferences {
-        let mut strict = PrivacyProfile::Strict.template();
+        let mut strict = PrivacyProfile::Strict.template().unwrap();
         strict.app_rules.push(rule("vault", RuleMode::Deny, RuleScope::Persistent));
         strict.regions.push(region("z1"));
         let mut default = PrivacyPolicy::default();
@@ -527,6 +639,117 @@ mod tests {
         assert_eq!(config_dir(Some(OsString::new())).ok(), config_dir(None).ok());
     }
 
+    fn named(name: &str) -> PrivacyProfile {
+        PrivacyProfile::try_from(name.to_owned()).unwrap()
+    }
+
+    #[test]
+    fn schema_one_migrates_without_rewriting_or_losing_saved_policies() {
+        let dir = private_dir();
+        let path = dir.path().join(FILE_NAME);
+        let mut original = saved();
+        original.active_profile = PrivacyProfile::Strict;
+        let legacy = json!({"schema": 1, "active_profile": "Strict", "profiles": original.profiles});
+        write(&path, &legacy.to_string());
+        let loaded = Preferences::load(&path).unwrap().unwrap();
+        assert_eq!(loaded, original);
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy.to_string());
+        loaded.save(&path).unwrap();
+        let mut expected = legacy;
+        expected["schema"] = json!(2);
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(), expected);
+        assert_eq!(Preferences::load(&path).unwrap(), Some(original));
+    }
+
+    #[test]
+    fn bad_names_duplicates_and_missing_profiles_fail_closed() {
+        for name in ["", " ", " demo", "demo ", "-demo", "a/b", "a\nb", "a\u{1b}", "a\u{202e}", &"a".repeat(65)] {
+            assert!(PrivacyProfile::try_from(name.to_owned()).is_err());
+            let text = json!({"schema": 2, "profiles": { (name): {} }}).to_string();
+            assert!(load_error(&text).contains("1 to 64"));
+        }
+        assert_eq!(named(&"a".repeat(64)).name().len(), 64);
+        for text in [
+            r#"{"schema":2,"profiles":{"Demo":{},"dEMO":{}}}"#,
+            r#"{"schema":2,"profiles":{"Demo":{},"Demo":{}}}"#,
+            r#"{"schema":2,"profiles":{"Default":{},"DEFAULT":{}}}"#,
+            r#"{"schema":2,"profiles":{"Demo":{"shields":{"future":true}}}}"#,
+            r#"{"schema":2,"active_profile":"absent"}"#,
+            r#"{"schema":1,"active_profile":"Demo","profiles":{"Demo":{}}}"#,
+            r#"{"schema":1,"profiles":{"strict":{}}}"#,
+        ] {
+            load_error(text);
+        }
+    }
+
+    #[test]
+    fn profile_edits_round_trip_and_follow_the_active_name() {
+        use ProfileEdit::*;
+        let dir = private_dir();
+        let path = dir.path().join(FILE_NAME);
+        let mut prefs = saved();
+        let cli = CliPrivacy::default();
+        let fresh = named("Work_1");
+        let draft = named("Work 2");
+        let edit = |prefs: &mut Preferences, change| {
+            prefs.edit_profiles(&path, &cli, change).unwrap();
+            let loaded = Preferences::load(&path).unwrap().unwrap();
+            assert_eq!(*prefs, loaded);
+            *prefs = loaded;
+        };
+        edit(&mut prefs, Create { name: fresh.clone(), template: PrivacyProfile::Strict });
+        assert_eq!(prefs.profile(&fresh), PrivacyProfile::Strict.template());
+        edit(&mut prefs, Duplicate { name: draft.clone(), source: PrivacyProfile::Strict });
+        assert_eq!(prefs.profile(&draft), prefs.profile(&PrivacyProfile::Strict));
+        assert_ne!(prefs.profile(&draft), prefs.profile(&fresh));
+        prefs.active_profile = draft.clone();
+        prefs.save(&path).unwrap();
+        edit(&mut prefs, Rename { source: named("work 2"), name: named("Review") });
+        assert!(!prefs.profiles.contains_key(&draft));
+        assert_eq!(prefs.active_profile.name(), "Review");
+        assert_eq!(prefs.profile(&prefs.active_profile), prefs.profile(&PrivacyProfile::Strict));
+        edit(&mut prefs, Rename { source: named("Review"), name: named("REVIEW") });
+        assert_eq!(prefs.active_profile.name(), "REVIEW");
+        edit(&mut prefs, Delete(fresh));
+        assert_eq!(prefs.active_profile.name(), "REVIEW");
+        edit(&mut prefs, Delete(named("review")));
+        assert_eq!(prefs, saved());
+    }
+
+    #[test]
+    fn refused_edits_leave_the_file_and_model_alone() {
+        use ProfileEdit::*;
+        let dir = private_dir();
+        let path = dir.path().join(FILE_NAME);
+        let mut prefs = saved();
+        let name = named("Demo");
+        prefs.profiles.insert(name.clone(), PrivacyPolicy::default());
+        prefs.save(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+        let original = prefs.clone();
+        let cli = CliPrivacy { profile: Some(named("DEMO")), ..Default::default() };
+        for source in PrivacyProfile::BUILT_INS {
+            assert!(matches!(prefs.edit_profiles(&path, &cli, Delete(source.clone())), Err(ProfileEditError::BuiltIn)));
+            let rename = Rename { source, name: named("Another") };
+            assert!(matches!(prefs.edit_profiles(&path, &cli, rename), Err(ProfileEditError::BuiltIn)));
+        }
+        for edit in [Delete(name.clone()), Rename { source: name.clone(), name: named("Other") }] {
+            assert!(matches!(prefs.edit_profiles(&path, &cli, edit), Err(ProfileEditError::Locked)));
+        }
+        for edit in [
+            Create { name: named("demo"), template: PrivacyProfile::Default },
+            Duplicate { name: PrivacyProfile::Coding, source: name.clone() },
+            Rename { source: name.clone(), name: PrivacyProfile::Default },
+            Delete(named("absent")),
+            Duplicate { name: named("New"), source: named("absent") },
+        ] {
+            assert!(prefs.edit_profiles(&path, &CliPrivacy::default(), edit).is_err());
+        }
+        assert!(prefs.edit_profiles(&path.join("invalid"), &CliPrivacy::default(), Delete(name)).is_err());
+        assert_eq!(original, prefs);
+        assert_eq!(before, fs::read(&path).unwrap());
+    }
+
     #[test]
     fn save_then_load_round_trips_and_leaves_no_temporary_file() {
         let dir = private_dir();
@@ -541,7 +764,7 @@ mod tests {
         let names: Vec<_> = fs::read_dir(parent(&path)).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(names, [FILE_NAME]);
         let document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(document["schema"], 1);
+        assert_eq!(document["schema"], 2);
         assert_eq!(document["active_profile"], "Strict");
         assert_eq!(document["profiles"]["Strict"]["regions"][0]["rect"], json!([0.75, 0.0, 0.25, 0.4]));
     }
@@ -584,7 +807,7 @@ mod tests {
         let dir = private_dir();
         let path = dir.path().join(FILE_NAME);
         preferences.save(&path).unwrap();
-        let stored = Preferences::load(&path).unwrap().unwrap().profile(PrivacyProfile::Default);
+        let stored = Preferences::load(&path).unwrap().unwrap().profile(&PrivacyProfile::Default).unwrap();
         assert_eq!(&stored, state.persistent_policy());
         assert_eq!(stored.regions, [region("z2")]);
         assert!(stored.app_rules.is_empty() && stored.presets.is_empty() && !stored.shields.mask_self);
@@ -601,14 +824,14 @@ mod tests {
         assert!(load_error(invalid_rect).contains("must be finite, inside [0, 1] and non-empty"));
         let duplicate = r#"{"schema": 1, "profiles": {"Default": {}, "Default": {"mask_style": "solid_black"}}}"#;
         assert!(load_error(duplicate).contains("duplicate profile `Default`"));
-        assert!(load_error(r#"{"schema": 1, "profiles": {"Paranoid": {}}}"#).contains("unknown variant `Paranoid`"));
+        assert!(load_error(r#"{"schema": 1, "profiles": {"Paranoid": {}}}"#).contains("custom profile in schema 1"));
     }
 
     #[test]
     fn missing_newer_and_older_schemas_fail_closed() {
         assert!(load_error(r#"{"active_profile": "Strict"}"#).contains("no `schema` field"));
-        let newer = load_error(r#"{"schema": 2, "profiles": {"Default": {"future_shield": true}}}"#);
-        assert!(newer.contains("schema 2, but this build reads only schema 1"), "{newer}");
+        let newer = load_error(r#"{"schema": 3, "profiles": {"Default": {"future_shield": true}}}"#);
+        assert!(newer.contains("schema 3, but this build reads schemas 1 and 2"), "{newer}");
         assert!(load_error(r#"{"schema": 0}"#).contains("unsupported schema 0"));
     }
 
@@ -660,7 +883,7 @@ mod tests {
               }
             }"#,
         );
-        let policy = Preferences::load(&path).unwrap().unwrap().profile(PrivacyProfile::Default);
+        let policy = Preferences::load(&path).unwrap().unwrap().profile(&PrivacyProfile::Default).unwrap();
         assert_eq!(policy.app_rules.len(), 2);
         assert_eq!(policy.regions, [region("z1")]);
         assert_eq!(policy.input_gates.denied_hotkeys.len(), 2);
@@ -669,8 +892,8 @@ mod tests {
     #[test]
     fn a_profile_missing_from_the_file_uses_its_template() {
         let preferences = saved();
-        assert_eq!(preferences.profile(PrivacyProfile::Coding), PrivacyProfile::Coding.template());
-        assert_ne!(preferences.profile(PrivacyProfile::Strict), PrivacyProfile::Strict.template());
+        assert_eq!(preferences.profile(&PrivacyProfile::Coding).unwrap(), PrivacyProfile::Coding.template().unwrap());
+        assert_ne!(preferences.profile(&PrivacyProfile::Strict).unwrap(), PrivacyProfile::Strict.template().unwrap());
     }
 
     #[test]
@@ -680,10 +903,12 @@ mod tests {
         let handle = preferences.policy_handle(&cli).unwrap();
         let state = handle.load();
         assert_eq!(state.active_profile(), PrivacyProfile::Strict);
-        assert_eq!(state.persistent_policy(), &preferences.profile(PrivacyProfile::Strict));
+        assert_eq!(state.persistent_policy(), &preferences.profile(&PrivacyProfile::Strict).unwrap());
         assert!(state.is_locked(&PolicyLock::Profile));
-        let back =
-            PolicyEdit::SwitchProfile(PrivacyProfile::Default, Box::new(preferences.profile(PrivacyProfile::Default)));
+        let back = PolicyEdit::SwitchProfile(
+            PrivacyProfile::Default,
+            Box::new(preferences.profile(&PrivacyProfile::Default).unwrap()),
+        );
         assert_eq!(handle.update(back, PolicyOrigin::Session), Err(PolicyRefusal::Locked(PolicyLock::Profile)));
         assert_eq!(handle.load().active_profile(), PrivacyProfile::Strict);
     }
@@ -700,7 +925,7 @@ mod tests {
             ],
         };
         let handle = preferences.policy_handle(&cli).unwrap();
-        assert!(!preferences.profile(PrivacyProfile::Default).shields.mask_self);
+        assert!(!preferences.profile(&PrivacyProfile::Default).unwrap().shields.mask_self);
         assert!(handle.load().policy().shields.mask_self);
 
         for (edit, lock) in [
@@ -727,7 +952,7 @@ mod tests {
     #[test]
     fn the_cli_profile_switch_lands_before_the_cli_restrictions() {
         let mut preferences = saved();
-        let mut single = PrivacyProfile::SingleApp.template();
+        let mut single = PrivacyProfile::SingleApp.template().unwrap();
         single.app_rules.push(rule("editor", RuleMode::Allow, RuleScope::Persistent));
         preferences.profiles.insert(PrivacyProfile::SingleApp, single);
         let cli = CliPrivacy {
@@ -741,12 +966,13 @@ mod tests {
         assert!(state.policy().app_rules.iter().any(|rule| rule.id == "editor"));
         assert!(state.is_locked(&PolicyLock::Profile) && state.is_locked(&PolicyLock::AppPolicyMode));
 
-        let reversed = PrivacyPolicyHandle::new(PrivacyProfile::Default, preferences.profile(PrivacyProfile::Default));
+        let reversed =
+            PrivacyPolicyHandle::new(PrivacyProfile::Default, preferences.profile(&PrivacyProfile::Default).unwrap());
         let reversed = reversed.unwrap();
         reversed.update(PolicyEdit::SetAppPolicyMode(AppPolicyMode::Allowlist), PolicyOrigin::Cli).unwrap();
         let switch = PolicyEdit::SwitchProfile(
             PrivacyProfile::SingleApp,
-            Box::new(preferences.profile(PrivacyProfile::SingleApp)),
+            Box::new(preferences.profile(&PrivacyProfile::SingleApp).unwrap()),
         );
         assert_eq!(reversed.update(switch, PolicyOrigin::Cli), Err(PolicyRefusal::Locked(PolicyLock::AppPolicyMode)));
     }
@@ -853,7 +1079,7 @@ mod tests {
         preferences.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"Single-App\""), "{text}");
-        assert_eq!(Preferences::load(&path).unwrap().unwrap().profile(PrivacyProfile::SingleApp), policy);
+        assert_eq!(Preferences::load(&path).unwrap().unwrap().profile(&PrivacyProfile::SingleApp).unwrap(), policy);
     }
 
     #[cfg(unix)]

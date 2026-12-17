@@ -860,30 +860,100 @@ const TERMINALS: &[(MatchField, &str)] = &[
     (BundleId, "com.github.wez.wezterm"),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum PrivacyProfile {
     #[default]
     Default,
     Strict,
     Coding,
-    #[serde(rename = "Single-App")]
     SingleApp,
+    Named(ProfileName),
+}
+
+#[derive(Debug, Clone, Eq)]
+pub struct ProfileName(String);
+
+impl PartialEq for ProfileName {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(&other.0)
+    }
+}
+
+impl Ord for ProfileName {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let folded = |b: u8| b.to_ascii_lowercase();
+        self.0.bytes().map(folded).cmp(other.0.bytes().map(folded))
+    }
+}
+
+impl PartialOrd for ProfileName {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::hash::Hash for ProfileName {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_ascii_lowercase().hash(state);
+    }
+}
+
+impl<'de> Deserialize<'de> for PrivacyProfile {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        let profile = Self::try_from(name.clone()).map_err(serde::de::Error::custom)?;
+        if profile.name() != name {
+            return Err(serde::de::Error::custom(format_args!("use `{profile}` for this built-in profile")));
+        }
+        Ok(profile)
+    }
+}
+
+impl Serialize for PrivacyProfile {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl TryFrom<String> for PrivacyProfile {
+    type Error = &'static str;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        if let Some(profile) = Self::BUILT_INS.into_iter().find(|p| p.name().eq_ignore_ascii_case(&name)) {
+            return Ok(profile);
+        }
+        if !(1..=64).contains(&name.len())
+            || !name.as_bytes()[0].is_ascii_alphanumeric()
+            || name.ends_with(' ')
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_'))
+        {
+            return Err(
+                "use 1 to 64 ASCII letters, digits, spaces, hyphens or underscores, starting with a letter or digit and without trailing spaces",
+            );
+        }
+        Ok(Self::Named(ProfileName(name)))
+    }
 }
 
 impl PrivacyProfile {
-    pub const ALL: [PrivacyProfile; 4] = [Self::Default, Self::Strict, Self::Coding, Self::SingleApp];
+    pub const BUILT_INS: [PrivacyProfile; 4] = [Self::Default, Self::Strict, Self::Coding, Self::SingleApp];
 
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Self::Default => "Default",
             Self::Strict => "Strict",
             Self::Coding => "Coding",
             Self::SingleApp => "Single-App",
+            Self::Named(name) => &name.0,
         }
     }
 
+    pub fn is_builtin(&self) -> bool {
+        !matches!(self, Self::Named(_))
+    }
+
     /// `Default` restricts nothing, so a user who never opts in keeps today's behaviour.
-    pub fn template(self) -> PrivacyPolicy {
+    pub fn template(&self) -> Option<PrivacyPolicy> {
         use SensitiveAppPreset::{AuthPrompts, Authenticators, ChatMail, PasswordManagers, PrivateBrowsing};
         let denied_hotkeys = ["ctrl+alt+delete", "super+l"].into_iter().filter_map(|h| Hotkey::parse(h).ok()).collect();
         let secrets = BTreeSet::from([PasswordManagers, Authenticators, AuthPrompts]);
@@ -893,7 +963,8 @@ impl PrivacyProfile {
             mute_mic_on_curtain: true,
             ..Default::default()
         };
-        match self {
+        Some(match self {
+            Self::Named(_) => return None,
             Self::Default => PrivacyPolicy::default(),
             Self::Strict => PrivacyPolicy {
                 presets: BTreeSet::from([PasswordManagers, Authenticators, AuthPrompts, PrivateBrowsing, ChatMail]),
@@ -927,7 +998,7 @@ impl PrivacyProfile {
                 input_gates: InputGateConfig { confirm_on_app_switch: true, denied_hotkeys, ..Default::default() },
                 ..PrivacyPolicy::default()
             },
-        }
+        })
     }
 }
 
@@ -1571,7 +1642,7 @@ impl PrivacyPolicyState {
     }
 
     pub fn active_profile(&self) -> PrivacyProfile {
-        self.layers.active_profile
+        self.layers.active_profile.clone()
     }
 
     pub fn curtain_active(&self) -> bool {
@@ -2212,26 +2283,26 @@ mod tests {
 
     #[test]
     fn profile_templates_are_valid_and_round_trip() {
-        for profile in PrivacyProfile::ALL {
-            let template = profile.template();
+        for profile in PrivacyProfile::BUILT_INS {
+            let template = profile.template().unwrap();
             template.validate_profile_layer().unwrap();
             let json = serde_json::to_string(&template).unwrap();
             assert_eq!(serde_json::from_str::<PrivacyPolicy>(&json).unwrap(), template, "{profile}");
-            let name = serde_json::to_value(profile).unwrap();
+            let name = serde_json::to_value(&profile).unwrap();
             assert_eq!(name, serde_json::Value::from(profile.name()));
             assert_eq!(serde_json::from_value::<PrivacyProfile>(name).unwrap(), profile);
         }
-        assert_eq!(PrivacyProfile::Default.template(), PrivacyPolicy::default());
-        let strict = PrivacyProfile::Strict.template();
+        assert_eq!(PrivacyProfile::Default.template().unwrap(), PrivacyPolicy::default());
+        let strict = PrivacyProfile::Strict.template().unwrap();
         assert_eq!(strict.mask_style, MaskStyle::SolidBlack);
         assert!(Shield::ALL.iter().all(|&shield| strict.shields.get(shield)));
         assert!(InputGate::ALL.iter().all(|&gate| strict.input_gates.get(gate)));
-        let single = PrivacyProfile::SingleApp.template();
+        let single = PrivacyProfile::SingleApp.template().unwrap();
         assert_eq!(
             single.app_decision(&window("org.gnome.Calculator", ""), Instant::now()),
             AppDecision::NotAllowlisted
         );
-        let coding = PrivacyProfile::Coding.template();
+        let coding = PrivacyProfile::Coding.template().unwrap();
         assert!(coding.app_decision(&window("org.example.Editor", "app/.env - Editor"), Instant::now()).is_protected());
     }
 
@@ -2418,7 +2489,7 @@ mod tests {
             let edit = PolicyEdit::AddAppRule(rule("allow-terminal", RuleMode::Allow, terminal.clone(), scope));
             assert_eq!(handle.update(edit, origin), Err(PolicyRefusal::Locked(PolicyLock::AppPolicyMode)));
         }
-        let mut profile = PrivacyProfile::SingleApp.template();
+        let mut profile = PrivacyProfile::SingleApp.template().unwrap();
         profile.app_rules.push(rule("allow-terminal", RuleMode::Allow, terminal, RuleScope::Persistent));
         let edit = PolicyEdit::SwitchProfile(PrivacyProfile::SingleApp, Box::new(profile));
         assert_eq!(handle.update(edit, PolicyOrigin::Session), Err(PolicyRefusal::Locked(PolicyLock::AppPolicyMode)));
@@ -2475,7 +2546,7 @@ mod tests {
             (PolicyOrigin::Mcp, PolicyEdit::SetAppPolicyMode(AppPolicyMode::Denylist)),
             (
                 PolicyOrigin::Mcp,
-                PolicyEdit::SwitchProfile(PrivacyProfile::Strict, Box::new(PrivacyProfile::Strict.template())),
+                PolicyEdit::SwitchProfile(PrivacyProfile::Strict, Box::new(PrivacyProfile::Strict.template().unwrap())),
             ),
             (PolicyOrigin::Cli, PolicyEdit::RemovePreset(SensitiveAppPreset::Terminals)),
             (PolicyOrigin::Cli, PolicyEdit::SetMaskStyle(MaskStyle::OpaqueLabeled)),
@@ -2607,11 +2678,12 @@ mod tests {
     #[test]
     fn a_profile_chosen_on_the_command_line_is_locked() {
         let handle = handle(PrivacyPolicy::default());
-        let strict = PolicyEdit::SwitchProfile(PrivacyProfile::Strict, Box::new(PrivacyProfile::Strict.template()));
+        let strict =
+            PolicyEdit::SwitchProfile(PrivacyProfile::Strict, Box::new(PrivacyProfile::Strict.template().unwrap()));
         assert_eq!(handle.update(strict, PolicyOrigin::Cli), Ok(1));
         let state = handle.load();
         assert_eq!(state.active_profile(), PrivacyProfile::Strict);
-        assert_eq!(state.persistent_policy(), &PrivacyProfile::Strict.template());
+        assert_eq!(state.persistent_policy(), &PrivacyProfile::Strict.template().unwrap());
         let back = PolicyEdit::SwitchProfile(PrivacyProfile::Default, Box::default());
         assert_eq!(handle.update(back.clone(), PolicyOrigin::Session), Err(PolicyRefusal::Locked(PolicyLock::Profile)));
         assert_eq!(handle.update(back, PolicyOrigin::Profile), Err(PolicyRefusal::Locked(PolicyLock::Profile)));
@@ -2626,7 +2698,8 @@ mod tests {
         let handle = handle(PrivacyPolicy::default());
         handle.update(PolicyEdit::SetShield(Shield::MaskSelf, true), PolicyOrigin::Cli).unwrap();
         handle.update(PolicyEdit::SetShield(Shield::RedactSecretPatterns, false), PolicyOrigin::Session).unwrap();
-        let coding = PolicyEdit::SwitchProfile(PrivacyProfile::Coding, Box::new(PrivacyProfile::Coding.template()));
+        let coding =
+            PolicyEdit::SwitchProfile(PrivacyProfile::Coding, Box::new(PrivacyProfile::Coding.template().unwrap()));
         assert_eq!(handle.update(coding, PolicyOrigin::Session), Ok(3));
         let state = handle.load();
         assert_eq!(state.active_profile(), PrivacyProfile::Coding);
@@ -2702,7 +2775,8 @@ mod tests {
             assert_eq!(handle.update(switch, PolicyOrigin::Cli), Err(PolicyRefusal::Locked(lock)));
             assert!(Arc::ptr_eq(&before, &handle.load()));
         }
-        let strict = PolicyEdit::SwitchProfile(PrivacyProfile::Strict, Box::new(PrivacyProfile::Strict.template()));
+        let strict =
+            PolicyEdit::SwitchProfile(PrivacyProfile::Strict, Box::new(PrivacyProfile::Strict.template().unwrap()));
         assert_eq!(handle.update(strict, PolicyOrigin::Cli), Ok(before.revision() + 1));
         assert!(handle.load().is_locked(&PolicyLock::Profile));
     }

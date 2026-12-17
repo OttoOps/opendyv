@@ -27,6 +27,24 @@ fn ready(id: &str, cmd: CommandBody) -> CommandUpdate {
 }
 
 #[test]
+fn unknown_privacy_profile_stops_startup_before_auth_or_display_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    for command in ["run", "gui", "mcp", "exec"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_opendyv"));
+        cmd.env("OPENDYV_CONFIG_DIR", dir.path()).args([command, "--dry-run", "--privacy-profile", "Missing"]);
+        if command == "exec" {
+            cmd.arg("click 1,1");
+        }
+        let output = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("--privacy-profile: unknown privacy profile"),
+            "{command}: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn cli_rejects_invalid_reasoning_and_lists_valid_variants() {
     let bin = env!("CARGO_BIN_EXE_opendyv");
     let output = Command::new(bin)

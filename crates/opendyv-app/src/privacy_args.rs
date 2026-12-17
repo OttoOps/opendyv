@@ -7,8 +7,8 @@ use crate::preferences::CliPrivacy;
 
 #[derive(Debug, Default, Clone, clap::Args)]
 pub struct PrivacyArgs {
-    #[arg(long, value_name = "NAME", value_parser = parse_profile, help_heading = "Privacy",
-          help = "Use this privacy profile instead of the saved one: Default, Strict, Coding or Single-App")]
+    #[arg(long, value_name = "NAME", value_parser = ParseProfile, help_heading = "Privacy",
+          help = "Select a saved or built-in privacy profile by name (case-insensitive)")]
     privacy_profile: Option<PrivacyProfile>,
     #[arg(long = "deny-app", value_name = "[FIELD=]ID", value_parser = parse_app, help_heading = "Privacy",
           help = "Hide an app and refuse input to it, by app_id, wm_class, executable or bundle_id; any of them without FIELD= (repeatable)")]
@@ -90,6 +90,22 @@ impl AppField {
 }
 
 impl PrivacyArgs {
+    pub fn check_profile(&self) -> anyhow::Result<()> {
+        use crate::preferences::{Preferences, PrivacyError, preferences_path};
+
+        if let Some(name) = &self.privacy_profile
+            && !name.is_builtin()
+        {
+            let saved = preferences_path()
+                .and_then(|path| Preferences::load(&path))
+                .map_err(|_| anyhow::anyhow!(crate::runner::UNUSABLE_PREFERENCES))?;
+            if !saved.is_some_and(|prefs| prefs.profiles.contains_key(name)) {
+                return Err(PrivacyError::UnknownProfile.into());
+            }
+        }
+        Ok(())
+    }
+
     /// The command-line layer of the session's policy. The profile switch lands first, then the
     /// restrictions. The allow rules and the switch to an allowlist they need come before the
     /// shields, so a saved unknown-window shield refuses them and a command-line one does not.
@@ -163,7 +179,7 @@ impl PrivacyArgs {
                 edits.push(PolicyEdit::SetShield(shield, true));
             }
         }
-        CliPrivacy { profile: self.privacy_profile, restrictions: edits }
+        CliPrivacy { profile: self.privacy_profile.clone(), restrictions: edits }
     }
 }
 
@@ -186,12 +202,25 @@ pub fn flag_of(edit: &PolicyEdit) -> String {
     }
 }
 
-fn parse_profile(raw: &str) -> Result<PrivacyProfile, String> {
-    let names = || PrivacyProfile::ALL.map(PrivacyProfile::name).join(", ");
-    PrivacyProfile::ALL
-        .into_iter()
-        .find(|profile| profile.name().eq_ignore_ascii_case(raw.trim()))
-        .ok_or_else(|| format!("expected one of {}", names()))
+#[derive(Clone)]
+struct ParseProfile;
+
+impl clap::builder::TypedValueParser for ParseProfile {
+    type Value = PrivacyProfile;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        _: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        let invalid = |why: &str| {
+            clap::Error::raw(clap::error::ErrorKind::ValueValidation, format!("invalid --privacy-profile: {why}"))
+                .with_cmd(cmd)
+        };
+        let raw = value.to_str().ok_or_else(|| invalid("expected an ASCII name"))?;
+        PrivacyProfile::try_from(raw.to_owned()).map_err(invalid)
+    }
 }
 
 fn parse_app(raw: &str) -> Result<AppMatcher, String> {
@@ -393,12 +422,12 @@ mod tests {
     }
 
     #[test]
-    fn profile_names_match_any_case_and_name_the_choices_when_wrong() {
+    fn profile_names_match_any_case_and_invalid_input_is_never_echoed() {
         for (raw, profile) in [("STRICT", PrivacyProfile::Strict), ("single-app", PrivacyProfile::SingleApp)] {
             assert_eq!(args(&["--privacy-profile", raw]).cli_privacy().profile, Some(profile));
         }
-        let error = Cli::try_parse_from(["opendyv", "run", "--privacy-profile", "paranoid", "go"]).unwrap_err();
-        assert!(error.to_string().contains("Default, Strict, Coding, Single-App"), "{error}");
+        let error = Cli::try_parse_from(["opendyv", "run", "--privacy-profile", "bad\nname", "go"]).unwrap_err();
+        assert!(error.to_string().contains("--privacy-profile") && !error.to_string().contains("bad"), "{error}");
     }
 
     #[test]
@@ -448,7 +477,8 @@ mod tests {
                 "--mask-self",
             ]
         );
-        let profile = PolicyEdit::SwitchProfile(PrivacyProfile::Coding, Box::new(PrivacyProfile::Coding.template()));
+        let profile =
+            PolicyEdit::SwitchProfile(PrivacyProfile::Coding, Box::new(PrivacyProfile::Coding.template().unwrap()));
         assert_eq!(flag_of(&profile), "--privacy-profile");
     }
 }
