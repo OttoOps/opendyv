@@ -122,6 +122,7 @@ impl Surface for XwaylandSurface {
         let now = Instant::now();
         if randr || wayland {
             self.follow.changed(now);
+            self.window.set_mapped(self.follow.shown)?;
         }
         if self.follow.due(now) {
             repaint |= self.check_output(now)?;
@@ -153,8 +154,10 @@ impl Follow {
         Self { area, shown: true, recheck: None, failing: None }
     }
 
-    /// An output changed: check again `SETTLE` after the first change, however many follow.
+    /// An output changed: hide until a check `SETTLE` after the first change, however many follow,
+    /// finds where the shared output is now.
     fn changed(&mut self, now: Instant) {
+        self.shown = false;
         self.recheck.get_or_insert(now + SETTLE);
     }
 
@@ -281,10 +284,13 @@ mod tests {
         let mut follow = Follow::new(SCALED);
         assert!(!follow.due(start + GIVE_UP), "checked with no change");
         follow.changed(start);
+        assert!(!follow.shown, "showed drawings where an output change may have moved the shared output");
         follow.changed(start + SETTLE / 2);
         assert!(!follow.due(start + SETTLE / 2), "checked before XWayland could catch up");
         assert!(follow.due(start + SETTLE), "a later change put the check off");
         assert!(!follow.due(start + SETTLE * 2), "checked twice for one change");
+        follow.checked(start + SETTLE, Ok(SCALED)).unwrap();
+        assert_eq!((follow.area, follow.shown), (SCALED, true));
     }
 
     #[test]

@@ -83,12 +83,14 @@ connection, so RandR can trail a change, and no X client can fence that.
 The window therefore listens for RandR screen, CRTC and output changes on
 its X connection and for `wl_output` globals coming, going and sending
 `done` on a Wayland connection of its own, and it starts both watches
-before the first check. After a change it checks again 200 ms after the
-first event. When the check passes, it moves or resizes the window to the
-new rectangle and shows it. When the check fails, it unmaps the window,
-hands the drawings back to the capturer as a close does in ADR-0007, and
-checks again every 200 ms. If the check still fails 2 seconds after the
-first failure, it closes the window. The check keeps the session's binding
+before the first check. At the first change it unmaps the window, hands
+the drawings back to the capturer as a close does in ADR-0007, and checks
+again 200 ms after that first event. When the check passes, it moves or
+resizes the window to the new rectangle and shows it again. When the check
+fails, the window stays unmapped and it checks again every 200 ms. If the
+check still fails 2 seconds after the first failure, it closes the window.
+The capturer stops counting a hidden window 250 ms after it hid, however
+long the overlay thread then waits on a check. The check keeps the session's binding
 to the shared monitor's logical place, size and scale, so the window
 follows changes elsewhere in XWayland's layout, such as a new XWayland
 scale, and closes when the shared monitor itself moves, resizes or
@@ -129,12 +131,12 @@ display, and the reason otherwise.
   them. Locking the screen stops GNOME's screen cast, which ends the session
   and closes the window. A window kept open through a lock stays off the
   lock screen and comes back after unlock.
-- During a display change the window can show its drawings at the old
-  place for the first 200 ms. When the check then fails, the drawings leave
-  the screen until the output settles, and the capturer paints them into
-  the video from 250 ms after the window hides. Moving, resizing or
-  rescaling the shared monitor, or a change that never settles, closes the
-  window for the rest of the session.
+- Any output change takes the drawings off the screen until a check passes,
+  about 200 ms when the layout settles at once, so plugging in another
+  monitor makes them blink. The capturer paints them into the video from
+  250 ms after the window hides, however long the check takes. Moving,
+  resizing or rescaling the shared monitor, or a change that never settles,
+  closes the window for the rest of the session.
 - A session with an inherited Wayland connection, or whose `$DISPLAY` is
   not this compositor's XWayland, gets no window and logs why. The video and
   the preview still show the drawings.
