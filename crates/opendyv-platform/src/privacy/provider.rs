@@ -101,7 +101,8 @@ impl PrivacyMaskProvider {
     }
 
     /// Resolves the current policy once, as the first frame would, against the newest window
-    /// snapshot, so a session whose policy needs a source it lacks stops before it starts.
+    /// snapshot, so a session whose policy needs a source it lacks stops before it starts. A
+    /// confirmation gate that has to know which window input reaches needs a usable snapshot too.
     pub fn check_sources(&self, display: &DisplayInfo, fps: u32) -> Result<(), MissingSource> {
         self.check_shields()?;
         let state = self.policy.load();
@@ -118,7 +119,12 @@ impl PrivacyMaskProvider {
             excluded_workspaces: &scope.excluded_workspaces,
             excluded_displays: &scope.excluded_displays,
         };
-        ProtectedSet::resolve(policy, snapshot.as_deref(), &context).map(drop).map_err(MissingSource::Windows)
+        ProtectedSet::resolve(policy, snapshot.as_deref(), &context).map_err(MissingSource::Windows)?;
+        if policy.input_gates.needs_windows() {
+            let snapshot = snapshot.ok_or(MissingSource::ConfirmWindows(WindowSourceUnavailable::Missing))?;
+            snapshot.check_fresh(now, context.max_snapshot_age).map_err(MissingSource::ConfirmWindows)?;
+        }
+        Ok(())
     }
 }
 
@@ -129,6 +135,11 @@ pub enum MissingSource {
     Shield { shield: Shield, needs: MaskSource },
     #[error("app, title, unknown-window, notification and self rules need window positions, but {0}")]
     Windows(WindowSourceUnavailable),
+    #[error(
+        "the `confirm_on_app_switch` and `confirm_on_terminal_type` input gates need to know which window input \
+         reaches, but {0}"
+    )]
+    ConfirmWindows(WindowSourceUnavailable),
 }
 
 impl fmt::Debug for PrivacyMaskProvider {

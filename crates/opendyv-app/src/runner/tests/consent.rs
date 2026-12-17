@@ -1,6 +1,6 @@
 use opendyv_platform::{
-    InputGateConfig, PrivacyPolicy, PrivacyProfile, WindowId, WindowInfo, WindowQuery, WindowRect,
-    WindowTrackingCapability,
+    AppMatch, AppRule, InputGateConfig, PrivacyPolicy, PrivacyProfile, RuleMode, RuleScope, WindowId, WindowInfo,
+    WindowQuery, WindowRect, WindowTrackingCapability,
 };
 
 use super::*;
@@ -10,6 +10,9 @@ const EDITOR: &str = "org.example.Editor";
 const MAIL: &str = "org.example.Mail";
 const TERMINAL_ASK: &str = "Allow the next action to type into a terminal?";
 const SWITCH_ASK: &str = "Allow the next action to switch to another app?";
+const TITLE: &str = "synthetic title";
+
+type Audit = (PrivacyAction, Option<String>, Option<String>);
 
 #[derive(Debug, PartialEq)]
 struct Asked {
@@ -43,6 +46,7 @@ impl Tracker {
 /// runner hands it.
 struct Desk {
     exec: DesktopCommandExecutor,
+    policy: PrivacyPolicyHandle,
     windows: Tracker,
     releases: Arc<AtomicUsize>,
     approvals: Mutex<Vec<usize>>,
@@ -51,10 +55,13 @@ struct Desk {
 
 impl Desk {
     fn new(input_gates: InputGateConfig) -> Self {
+        Self::guarding(PrivacyPolicy { input_gates, ..PrivacyPolicy::default() })
+    }
+
+    fn guarding(policy: PrivacyPolicy) -> Self {
         let windows = WindowSnapshotPublisher::new();
-        let policy = PrivacyPolicy { input_gates, ..PrivacyPolicy::default() };
         let policy = PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap();
-        let provider = Arc::new(PrivacyMaskProvider::new(policy).with_windows(windows.clone()));
+        let provider = Arc::new(PrivacyMaskProvider::new(policy.clone()).with_windows(windows.clone()));
         let privacy = InputPrivacy { provider, max_snapshot_age: Duration::from_secs(60), settle: Duration::ZERO };
         let display = DisplayInfo {
             id: 0,
@@ -70,6 +77,7 @@ impl Desk {
             ExecutorConfig { dry_run: true, display, ghost: None, force_backend: None, privacy: Some(privacy) };
         Self {
             exec: DesktopCommandExecutor::new(config, Arc::default()).unwrap(),
+            policy,
             windows: Tracker { publisher: windows, shown: Arc::default() },
             releases: Arc::default(),
             approvals: Mutex::default(),
@@ -137,7 +145,7 @@ impl Desk {
         assert_eq!(sent.len(), 1);
         let results = sent.remove(0).1;
         let wire = format!("{results:?}");
-        assert!(![TERMINAL, EDITOR, MAIL].iter().any(|app| wire.contains(app)), "{wire}");
+        assert!(![TERMINAL, EDITOR, MAIL, TITLE].iter().any(|app| wire.contains(app)), "{wire}");
         results
     }
 }
@@ -172,6 +180,10 @@ impl CommandRunner for Desk {
         self.releases.fetch_add(1, Ordering::SeqCst);
         self.exec.release_all().await
     }
+
+    fn block_detail(&self) -> BlockDetail {
+        self.exec.block_detail()
+    }
 }
 
 fn publish(publisher: &WindowSnapshotPublisher, windows: Vec<WindowInfo>) {
@@ -189,7 +201,7 @@ fn window(id: u64, app: &str, (x, y, width, height): (i32, i32, u32, u32)) -> Wi
     WindowInfo {
         id: WindowId(id),
         app_id: Some(app.into()),
-        title: Some("synthetic title".into()),
+        title: Some(TITLE.into()),
         bounds: WindowRect::new(x, y, width, height),
         z_index: id as u32,
         is_visible: true,
@@ -220,6 +232,18 @@ fn gates(app_switch: bool, password_field: bool, terminal_type: bool) -> InputGa
         confirm_on_terminal_type: terminal_type,
         ..InputGateConfig::default()
     }
+}
+
+/// Keeps the privacy audit events a session writes.
+fn auditing(config: EventLoopConfig) -> (EventLoopConfig, Arc<Mutex<Vec<Audit>>>) {
+    let audits = Arc::<Mutex<Vec<Audit>>>::default();
+    let sink = Arc::clone(&audits);
+    let observe: Observer = Arc::new(move |event| {
+        if let SessionEvent::PrivacyAudit { action, label, title, .. } = event {
+            sink.lock().unwrap().push((action, label, title));
+        }
+    });
+    (EventLoopConfig { observe: Some(observe), ..config }, audits)
 }
 
 fn ids(asks: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -380,4 +404,79 @@ async fn the_terminal_prompt_names_the_app_and_takes_the_challenge_answer() {
         }
         assert_eq!(desk.approvals(), if approve { vec![0, 1] } else { vec![0] });
     }
+}
+
+#[tokio::test]
+async fn a_declined_ask_is_audited_here_naming_the_window_only_when_turned_on() {
+    for titles in [false, true] {
+        let desk = Desk::new(gates(false, false, true));
+        desk.show(desktop(TERMINAL));
+        let (config, audits) = auditing(EventLoopConfig { audit_window_titles: titles, ..desk.answering(Some(false)) });
+        let results = desk.run(config, &["type rm -rf build"]).await;
+        refused(&results[0], "confirmation_denied");
+        let title = titles.then(|| TITLE.to_owned());
+        assert_eq!(
+            *audits.lock().unwrap(),
+            [
+                (PrivacyAction::Asked(InputGate::ConfirmOnTerminalType), None, title.clone()),
+                (PrivacyAction::Refused("confirmation_denied".into()), Some("confirm_on_terminal_type".into()), title),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_approved_ask_is_audited_once_and_nothing_is_refused() {
+    let desk = Desk::new(gates(true, false, false));
+    desk.show(desktop(EDITOR));
+    let (config, audits) = auditing(desk.answering(Some(true)));
+    ran(&desk.run(config, &["type a", "click 800,200", "click 900,300"]).await, 3);
+    assert_eq!(*audits.lock().unwrap(), [(PrivacyAction::Asked(InputGate::ConfirmOnAppSwitch), None, None)]);
+}
+
+#[tokio::test]
+async fn a_refusal_by_rule_is_audited_with_the_rule_label_and_never_sent() {
+    let rule = AppRule {
+        id: "mail".into(),
+        label: "Inbox".into(),
+        mode: RuleMode::Deny,
+        matcher: AppMatch { app_id: Some(MAIL.into()), ..AppMatch::default() },
+        scope: RuleScope::Persistent,
+    };
+    for titles in [false, true] {
+        let desk = Desk::guarding(PrivacyPolicy { app_rules: vec![rule.clone()], ..PrivacyPolicy::default() });
+        desk.show(desktop(EDITOR));
+        let (config, audits) = auditing(EventLoopConfig { audit_window_titles: titles, ..desk.answering(Some(true)) });
+        let results = desk.run(config, &["click 800,200"]).await;
+        refused(&results[0], "denied_app");
+        assert!(!format!("{results:?}").contains("Inbox"));
+        let audit = (PrivacyAction::Refused("denied_app".into()), Some("Inbox".into()), titles.then(|| TITLE.into()));
+        assert_eq!(*audits.lock().unwrap(), [audit]);
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_with_no_window_to_name_is_audited_by_its_code_alone() {
+    let desk = Desk::new(gates(false, false, false));
+    desk.show(desktop(EDITOR));
+    desk.policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+    let (config, audits) = auditing(EventLoopConfig { audit_window_titles: true, ..desk.answering(Some(true)) });
+    refused(&desk.run(config, &["click 100,100"]).await[0], "curtain_active");
+    assert_eq!(*audits.lock().unwrap(), [(PrivacyAction::Refused("curtain_active".into()), None, None)]);
+}
+
+#[test]
+fn the_audit_line_names_the_title_only_when_given_one() {
+    let refused = PrivacyAction::Refused("denied_app".into());
+    let asked = PrivacyAction::Asked(InputGate::ConfirmOnTerminalType);
+    let click = CommandKind::Click;
+    assert_eq!(privacy_audit_line(&click, &refused, Some("Inbox"), None), "refused click: denied_app (Inbox)");
+    assert_eq!(
+        privacy_audit_line(&click, &refused, None, Some(TITLE)),
+        format!("refused click: denied_app in \"{TITLE}\"")
+    );
+    assert_eq!(
+        privacy_audit_line(&CommandKind::Text, &asked, None, None),
+        "asking before text: confirm_on_terminal_type"
+    );
 }

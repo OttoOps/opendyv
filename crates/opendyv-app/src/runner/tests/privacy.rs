@@ -384,3 +384,115 @@ async fn unusable_preferences_stop_the_session_without_quoting_them() {
     let error = SessionPrivacy::bind(&options, Err(GHOST_WINDOWS.into()), &display(), FPS).await.err().unwrap();
     assert_eq!(error.to_string(), UNUSABLE_PREFERENCES);
 }
+
+struct Blind;
+
+impl WindowTracker for Blind {
+    fn capability(&self) -> WindowTrackingCapability {
+        WindowTrackingCapability::Unavailable { reason: "this desktop hides windows".into() }
+    }
+
+    fn query(&self) -> Result<WindowQuery, String> {
+        Ok(WindowQuery { capability: self.capability(), ..no_windows(false) })
+    }
+}
+
+fn run_options(flags: &[&str], url: &str) -> RunOptions {
+    let head = ["opendyv", "run", "--dry-run", "--no-video", "--no-audio", "--no-ice-servers", "--signaling-url", url];
+    let argv = head.iter().chain(flags).chain(&["go"]).copied();
+    let crate::Commands::Run(args) = crate::Cli::try_parse_from(argv).unwrap().command else { unreachable!() };
+    let mut opts = RunOptions::from(args);
+    opts.privacy.preferences = Some(Preferences::default());
+    opts
+}
+
+const WINDOW_FLAGS: [(&[&str], &str); 4] = [
+    (&["--deny-app", "org.example.Vault"], "window positions"),
+    (&["--allow-title", "Editor*"], "window positions"),
+    (&["--confirm-on-app-switch"], "confirm_on_app_switch"),
+    (&["--confirm-on-terminal-type"], "confirm_on_terminal_type"),
+];
+
+#[tokio::test]
+async fn window_flags_on_a_desktop_with_no_tracker_stop_before_signaling() {
+    let server = MockServer::start(MockConfig::default()).await.unwrap();
+    let url = server.signaling_url();
+    for (flags, needs) in WINDOW_FLAGS {
+        let mut opts = run_options(flags, &url);
+        opts.privacy.no_tracker = Some("this desktop hides windows");
+        let error = run_with_hooks(opts, async { Ok(test_creds()) }, None, std::future::pending())
+            .await
+            .unwrap_err()
+            .to_string();
+        let stopped = error.contains("did not start") && error.contains("this desktop hides windows");
+        assert!(stopped && error.contains(needs), "{flags:?}: {error}");
+    }
+    assert!(server.requests().is_empty(), "nothing reached signaling");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn window_flags_on_an_unavailable_tracker_stop_at_startup() {
+    for (flags, needs) in WINDOW_FLAGS {
+        let opts = run_options(flags, "ws://127.0.0.1:9");
+        let error =
+            SessionPrivacy::bind(&opts.privacy, Ok(Box::new(Blind)), &display(), FPS).await.err().unwrap().to_string();
+        assert!(error.contains("did not start") && error.contains(needs), "{flags:?}: {error}");
+    }
+    let opts = run_options(&["--mask-region", "0,0,0.5,0.5", "--deny-hotkeys", "ctrl+q"], "ws://127.0.0.1:9");
+    SessionPrivacy::bind(&opts.privacy, Ok(Box::new(Blind)), &display(), FPS).await.unwrap();
+    for (flags, _) in WINDOW_FLAGS {
+        let opts = run_options(flags, "ws://127.0.0.1:9");
+        let tracker = Box::new(EmptyDesktop { popups_known: true });
+        SessionPrivacy::bind(&opts.privacy, Ok(tracker), &display(), FPS).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_flag_that_would_widen_the_profile_stops_the_session_naming_the_flag() {
+    let mut opts = run_options(&["--allow-app", "org.example.Notes"], "ws://127.0.0.1:9");
+    opts.privacy.preferences =
+        Some(Preferences { active_profile: PrivacyProfile::SingleApp, ..Preferences::default() });
+    let error = SessionPrivacy::bind(&opts.privacy, Err(GHOST_WINDOWS.into()), &display(), FPS).await.err().unwrap();
+    let error = error.to_string();
+    assert!(error.starts_with(UNUSABLE_FLAGS) && error.contains("--allow-app"), "{error}");
+    assert!(error.ends_with(FLAGS_ONLY_RESTRICT), "{error}");
+}
+
+#[tokio::test]
+async fn curtain_and_privacy_run_here_and_never_reach_the_service() {
+    let policy = PolicyEdit::AddAppRule(deny_vault(RuleScope::Session));
+    let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, PrivacyPolicy::default()).unwrap();
+    handle.update(policy, PolicyOrigin::Session).unwrap();
+    let (session, _closed) = FakeSession::new(mpsc::channel(1).1);
+    let logs = Arc::<Mutex<Vec<String>>>::default();
+    let sink = Arc::clone(&logs);
+    let observe: Observer = Arc::new(move |event| {
+        if let SessionEvent::Log(line) = event {
+            sink.lock().unwrap().push(line);
+        }
+    });
+    let config = EventLoopConfig {
+        privacy: Some(handle.clone()),
+        observe: Some(observe),
+        quiet_stdout: true,
+        ..Default::default()
+    };
+    let overlay = OverlayState::new();
+    let mut curtain = Vec::new();
+    for line in ["/privacy", " /curtain", "/curtain "] {
+        assert!(!handle_stdin_line(&session, &overlay, None, StdinLine::now(line), &config).await);
+        curtain.push(handle.load().curtain_active());
+    }
+    assert_eq!(curtain, [false, true, false]);
+    assert!(session.sent_texts.lock().unwrap().is_empty(), "no line reached the service");
+    assert!(session.sent_events.lock().unwrap().is_empty(), "no line reached the service");
+    let logs = logs.lock().unwrap().clone();
+    assert!(logs[0].contains("curtain down") && logs[0].contains("1 deny"), "{logs:?}");
+    assert!(!logs.iter().any(|line| line.to_lowercase().contains("vault")), "/privacy names no rule: {logs:?}");
+    assert!(logs[logs.len() - 2].starts_with("Curtain up") && logs[logs.len() - 1].starts_with("Curtain down"));
+
+    let config = EventLoopConfig { quiet_stdout: true, ..Default::default() };
+    assert!(!handle_stdin_line(&session, &overlay, None, StdinLine::now("/curtain"), &config).await);
+    assert!(session.sent_texts.lock().unwrap().is_empty(), "with no policy the line is still kept here");
+}

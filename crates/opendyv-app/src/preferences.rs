@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use opendyv_platform::{
     PolicyEdit, PolicyOrigin, PolicyRefusal, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile,
-    RuleScope, WindowTrackingProbe, probe_window_tracking,
+    RuleScope, WindowTracker, WindowTrackingProbe, probe_window_tracking, session_window_tracker,
 };
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -115,15 +115,38 @@ pub struct CliPrivacy {
 pub struct PrivacyOptions {
     pub cli: CliPrivacy,
     pub preferences: Option<Preferences>,
+    pub audit_window_titles: bool,
+    #[cfg(test)]
+    pub no_tracker: Option<&'static str>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PrivacyError {
+    #[error(transparent)]
+    Preferences(#[from] PreferencesError),
+    #[error(transparent)]
+    Profile(PolicyRefusal),
+    #[error("{flag}: {refusal}")]
+    Flag { flag: String, refusal: PolicyRefusal },
 }
 
 impl PrivacyOptions {
-    pub fn policy_handle(&self) -> anyhow::Result<PrivacyPolicyHandle> {
+    pub fn policy_handle(&self) -> Result<PrivacyPolicyHandle, PrivacyError> {
         let preferences = match &self.preferences {
             Some(preferences) => preferences.clone(),
             None => Preferences::load(&preferences_path()?)?.unwrap_or_default(),
         };
-        Ok(preferences.policy_handle(&self.cli)?)
+        preferences.policy_handle(&self.cli)
+    }
+
+    /// The window tracker for a session on the user's own desktop. Tests stand in a desktop that
+    /// tracks no windows.
+    pub fn tracker(&self) -> Result<Box<dyn WindowTracker>, String> {
+        #[cfg(test)]
+        if let Some(reason) = self.no_tracker {
+            return Err(reason.into());
+        }
+        session_window_tracker()
     }
 }
 
@@ -150,13 +173,17 @@ impl Preferences {
         self.profiles.get(&profile).cloned().unwrap_or_else(|| profile.template())
     }
 
-    pub fn policy_handle(&self, cli: &CliPrivacy) -> Result<PrivacyPolicyHandle, PolicyRefusal> {
-        let handle = PrivacyPolicyHandle::new(self.active_profile, self.profile(self.active_profile))?;
-        if let Some(profile) = cli.profile {
-            handle.update(PolicyEdit::SwitchProfile(profile, Box::new(self.profile(profile))), PolicyOrigin::Cli)?;
-        }
-        for restriction in &cli.restrictions {
-            handle.update(restriction.clone(), PolicyOrigin::Cli)?;
+    /// Builds the session's policy: the saved active profile, then the command line's profile
+    /// switch and restrictions. A refusal that a saved profile caused quotes nothing from the file.
+    pub fn policy_handle(&self, cli: &CliPrivacy) -> Result<PrivacyPolicyHandle, PrivacyError> {
+        let handle = PrivacyPolicyHandle::new(self.active_profile, self.profile(self.active_profile))
+            .map_err(|error| PrivacyError::Profile(error.into()))?;
+        let switch = cli.profile.map(|profile| PolicyEdit::SwitchProfile(profile, Box::new(self.profile(profile))));
+        for edit in switch.iter().chain(&cli.restrictions) {
+            handle.update(edit.clone(), PolicyOrigin::Cli).map_err(|refusal| match (edit, refusal) {
+                (PolicyEdit::SwitchProfile(..), refusal @ PolicyRefusal::Invalid(_)) => PrivacyError::Profile(refusal),
+                (edit, refusal) => PrivacyError::Flag { flag: crate::privacy_args::flag_of(edit), refusal },
+            })?;
         }
         Ok(handle)
     }
@@ -695,12 +722,22 @@ mod tests {
             PolicyEdit::AddAppRule(rule("vault", RuleMode::Deny, RuleScope::Persistent)),
         ] {
             let cli = CliPrivacy { profile: None, restrictions: vec![edit] };
-            assert_eq!(
-                preferences.policy_handle(&cli).unwrap_err(),
-                PolicyRefusal::RestrictOnly(PolicyOrigin::Cli),
-                "{cli:?}"
+            let error = preferences.policy_handle(&cli).unwrap_err();
+            assert!(
+                matches!(&error, PrivacyError::Flag { refusal: PolicyRefusal::RestrictOnly(PolicyOrigin::Cli), .. }),
+                "{cli:?}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_broken_profile_named_on_the_command_line_is_a_preferences_error() {
+        let mut preferences = saved();
+        let strict = preferences.profiles.get_mut(&PrivacyProfile::Strict).unwrap();
+        strict.app_rules.push(rule("vault", RuleMode::Deny, RuleScope::Persistent));
+        let cli = CliPrivacy { profile: Some(PrivacyProfile::Strict), restrictions: Vec::new() };
+        let error = preferences.policy_handle(&cli).unwrap_err();
+        assert!(matches!(error, PrivacyError::Profile(PolicyRefusal::Invalid(_))), "{error:?}");
     }
 
     #[test]
