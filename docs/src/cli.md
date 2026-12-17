@@ -1124,6 +1124,9 @@ Both tools need a desktop where opendyv can keep its window out of the
 video: X11 with a compositing manager, or a Wayland compositor with
 `wlr-layer-shell` such as Sway or Hyprland. On GNOME and KDE Plasma under
 Wayland, and in `--ghost` sessions, the editor hides them and says why.
+A separate `opendyv run` on the same display masks them and refuses input
+under them too: opendyv shares what each tool covers through
+`$XDG_RUNTIME_DIR`. Without that directory the tools don't open.
 
 **Take snapshot** shows a still picture of the display a session captures
 under the zones. On Wayland, your desktop asks you to share a screen

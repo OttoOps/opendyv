@@ -719,7 +719,9 @@ The runner also tests the launcher and the individual platform backends.
 
    Then a child, `probe-screen-tools`, streams the display through
    `H264ScreenCapturer` with a privacy policy of its own and opens the
-   on-screen mask tools over the lab window. The runner presses Esc on the
+   on-screen mask tools over the lab window from a second policy. The two
+   share screen guards only through the user's runtime directory, as a
+   separate `opendyv run` would. The runner presses Esc on the
    first selector and drags from (360, 180) to (920, 468) on the second,
    with `xdotool` on X11 and the wlroots virtual pointer and keyboard on
    Wayland, after the reference capture shows each selector's tint. Every
