@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_callback::{self, WlCallback},
     wl_output::{self, WlOutput},
@@ -215,9 +216,15 @@ impl OutputWatch {
         Ok(Self { queue, state, conn })
     }
 
-    /// Whether an output came, went or changed since the last call.
+    /// Whether an output came, went or changed since the last call. Sends the binds and releases
+    /// that the events it read call for.
     fn pump(&mut self) -> Result<bool, &'static str> {
         dispatch_ready(&mut self.queue, &mut self.state)?;
+        match self.conn.flush() {
+            Ok(()) => {}
+            Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => return Err(NO_WATCH),
+        }
         Ok(std::mem::take(&mut self.state.changed))
     }
 }
