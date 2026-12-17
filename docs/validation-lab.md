@@ -222,15 +222,16 @@ to `run` and `mcp` so WebRTC uses only host candidates.
 1. **`opendyv doctor --json`** must report Linux, one primary 1280x720
    display and ready capture, input and authentication. The runner checks
    `auth.source` for `env_var`. On X11 it expects physical coordinates,
-   XTEST and `enigo`. On Wayland it expects logical coordinates, a reachable
-   EIS socket and `linux_wayland_portal`. `privacy.window_tracking` must be
-   `full`, from `x11` with no limits on X11 and from `sway` with its two
-   limits on Wayland. On Wayland the runner then runs `doctor` twice
-   without `SWAYSOCK`, which must both report `unavailable` with the same
-   reason, naming `--ghost` among the alternatives, and once with
-   `SWAYSOCK` pointing at a socket another process serves, which must be
-   refused as another compositor's. The video checks below exercise the
-   capture backend.
+   XTEST, `enigo` and an available `x11` screen overlay. On Wayland it
+   expects logical coordinates, a reachable EIS socket,
+   `linux_wayland_portal` and an available `wlr-layer-shell` screen
+   overlay. `privacy.window_tracking` must be `full`, from `x11` with no
+   limits on X11 and from `sway` with its two limits on Wayland. On
+   Wayland the runner then runs `doctor` twice without `SWAYSOCK`, which
+   must both report `unavailable` with the same reason, naming `--ghost`
+   among the alternatives, and once with `SWAYSOCK` pointing at a socket
+   another process serves, which must be refused as another compositor's.
+   The video checks below exercise the capture backend.
 2. **`opendyv probe`** requests `tbo/primary` and then `wham/usage`. Two
    HTTP 200 responses must produce the synthetic model and plan and exit
    zero. The mock then returns 401, 403 and 429 on each endpoint in turn
@@ -284,7 +285,8 @@ to `run` and `mcp` so WebRTC uses only host candidates.
    `--record-procedure`. It must release them, exit nonzero and leave
    no draft at the requested path.
 6. **`opendyv mcp`** runs a live `skydive_task` over stdio after
-   `opendyv_doctor` reports readiness. The lab client approves the mock's
+   `opendyv_doctor` reports readiness and the screen overlay as check 1
+   does. The lab client approves the mock's
    `confirm` through `elicitation/create`, then checks the target log for
    a pointer move, a left click and the A key. The peer must receive the
    prompt and matching H.264 frames with audio off by default. The runner
@@ -683,6 +685,10 @@ echo "$XDG_SESSION_TYPE"
   `enigo` with XTEST. Verify the primary monitor, dimensions and scale.
   Check `readiness` for capture, input, audio and auth. If the portal is
   idle, repeat after activation. Record any fallback backend separately.
+  Check `platform.desktop_annotations`: `unavailable` with the
+  `wlr-layer-shell` reason on GNOME Wayland, `available` with
+  `wlr-layer-shell` on Sway or KDE Plasma, and `available` with `x11` on a
+  composited X11 desktop.
 - [ ] With a signed-in Skydive account, run `opendyv probe` and check
   `echo $?` immediately. Expect zero and both OK sections. Check the
   primary URL, entitlement hints and usage before starting a live session.
