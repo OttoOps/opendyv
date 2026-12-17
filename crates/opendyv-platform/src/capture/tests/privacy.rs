@@ -1293,7 +1293,7 @@ mod lens {
     fn a_workspace_lens_shows_the_desktop_and_masks_windows_from_elsewhere() {
         let source = (1280, 720);
         let sticky = (500, 200, 200, 150);
-        let frames = vec![desktop(source, 1, &[sticky], &[(20, 20, 40, 40)]); 2];
+        let frames = vec![desktop(source, 1, &[sticky], &[(20, 20, 40, 40)]); 3];
         let mut lensed = Lensed::new((1280, 720), source, frames);
         let on = |id, workspace: &str, bounds| WindowInfo {
             workspace: Some(workspace.into()),
@@ -1301,7 +1301,8 @@ mod lens {
         };
         let shown = [on(1, "9", sticky), on(2, "2", (100, 100, 300, 300))];
         lensed.show(LensTarget::Workspace("2".into()), (0, 0, 1280, 720));
-        let mut frame_on = |workspace: &str| {
+        let output = |name: &str, bounds| ShownWorkspace { name: name.into(), bounds: rect(bounds) };
+        let mut frame_on = |outputs: Vec<ShownWorkspace>| {
             let at = lensed.windows.arrive();
             for taken_at in [at - Windows::READ_GAP, at + Windows::READ_GAP] {
                 lensed.windows.publish_query(WindowQuery {
@@ -1310,20 +1311,25 @@ mod lens {
                     windows: shown.to_vec(),
                     focus_known: true,
                     popups_known: true,
-                    shown_workspaces: vec![ShownWorkspace { name: workspace.into(), bounds: rect((0, 0, 1280, 720)) }],
+                    shown_workspaces: outputs.clone(),
                 });
             }
             let frame = lensed.capturer.capture_and_encode().unwrap();
             decode(&mut lensed.decoder, &frame)
         };
-        let rgb = frame_on("2");
+        let rgb = frame_on(vec![output("2", (0, 0, 1280, 720))]);
         assert_eq!(magenta_pixels(&rgb), 0);
         assert!(green_share(&rgb, 1280, (24, 24, 56, 56)) > 0.95, "bare desktop on the workspace shows");
         assert!(dark_share(&rgb, 1280, (504, 204, 696, 346)) > 0.95);
 
-        let rgb = frame_on("3");
+        let rgb = frame_on(vec![output("3", (0, 0, 1280, 720))]);
         assert!(dark_share(&rgb, 1280, (0, 0, 1280, 720)) > 0.97, "another workspace's desktop never shows");
         assert_eq!(green_share(&rgb, 1280, (24, 24, 56, 56)), 0.0);
+
+        let rgb = frame_on(vec![output("3", (0, 0, 640, 720)), output("2", (640, 0, 1280, 720))]);
+        assert!(dark_share(&rgb, 1280, (0, 0, 636, 720)) > 0.97, "the workspace moved off this part of the lens");
+        assert_eq!(green_share(&rgb, 1280, (24, 24, 56, 56)), 0.0);
+        assert!(dark_share(&rgb, 1280, (720, 400, 1260, 700)) < 0.01, "the part still on the workspace shows");
     }
 
     #[test]
