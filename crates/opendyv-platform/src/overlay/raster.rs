@@ -108,8 +108,8 @@ impl Sheet {
         self.bounds.is_some()
     }
 
-    #[cfg(test)]
-    fn bounds(&self) -> Option<Rect> {
+    /// The area outside which every pixel is transparent, or `None` when nothing is drawn.
+    pub(crate) fn drawn_area(&self) -> Option<Rect> {
         self.bounds.map(Rect::from)
     }
 
@@ -837,7 +837,7 @@ mod tests {
         let over_black: Vec<u8> =
             sheet.rgba().as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b, 255]).collect();
         assert!(over_black == frame.rgba, "the window and the video disagree");
-        let drawn = sheet.bounds().unwrap();
+        let drawn = sheet.drawn_area().unwrap();
         let (right, bottom) = (drawn.x + drawn.width, drawn.y + drawn.height);
         assert!((840..=850).contains(&drawn.x) && (650..=670).contains(&drawn.y), "{drawn:?}");
         assert!((920..1010).contains(&right) && (702..710).contains(&bottom), "{drawn:?}");
@@ -845,7 +845,7 @@ mod tests {
         overlay.apply_command(&CommandBody::empty(CommandKind::ClearAnnotations));
         assert_eq!(sheet.update(1280, 720, picture(1280, 720)), Some(drawn));
         assert!(sheet.rgba().iter().all(|&byte| byte == 0));
-        assert_eq!(sheet.bounds(), None);
+        assert_eq!(sheet.drawn_area(), None);
         assert_eq!(sheet.update(640, 360, picture(1280, 720)), Some(Rect { x: 0, y: 0, width: 640, height: 360 }));
         assert_eq!(sheet.width(), 640);
     }

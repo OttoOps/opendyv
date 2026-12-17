@@ -206,6 +206,7 @@ pub struct H264ScreenCapturer {
     desktop_showed: bool,
     closed_window_left: bool,
     closed_window_checks: Option<Instant>,
+    closed_window_until: Option<Instant>,
     privacy: Option<MaskStage>,
 }
 
@@ -298,6 +299,7 @@ impl H264ScreenCapturer {
             desktop_showed: false,
             closed_window_left: false,
             closed_window_checks: None,
+            closed_window_until: None,
             privacy: None,
         })
     }
@@ -315,12 +317,18 @@ impl H264ScreenCapturer {
         self.closed_window_checks = None;
     }
 
-    /// After the desktop window closed with drawings on screen, frames can hold them until the
-    /// source delivers one taken after the window went: the first frame without their opaque
+    /// After the desktop window closed or hid with drawings on screen, frames can hold them until
+    /// the source delivers one taken after the window went: the first frame without their opaque
     /// pixels. The checks end after `CLOSED_WINDOW_CHECKS` even so, because a desktop that happens
     /// to match those pixels would otherwise keep every drawing out of the video.
     fn shows_closed_window(&mut self, rgba: &[u8], width: usize, height: usize) -> bool {
-        if self.closed_window_left || !self.desktop.as_ref().is_some_and(|link| link.shown_until().is_some()) {
+        let until = self.desktop.as_ref().and_then(OverlayLink::shown_until);
+        if until != self.closed_window_until {
+            self.closed_window_until = until;
+            self.closed_window_left = false;
+            self.closed_window_checks = None;
+        }
+        if self.closed_window_left || until.is_none() {
             return false;
         }
         if self.closed_window_checks.get_or_insert_with(Instant::now).elapsed() > CLOSED_WINDOW_CHECKS {
@@ -3051,12 +3059,12 @@ mod tests {
         overlay.apply_command(&fill);
         let mut with_window = make_solid_rgba(320, 180, 40, 40, 40);
         Annotations::new(Arc::clone(&overlay)).paint(&mut with_window, 320, 180, (320, 180));
-        let frames = (0..10)
+        let frames = (0..12)
             .map(|index| {
                 Ok(CapturedFrame {
                     width: 320,
                     height: 180,
-                    rgba: if [5, 7, 8, 9].contains(&index) {
+                    rgba: if [5, 7, 8, 9, 10].contains(&index) {
                         with_window.clone()
                     } else {
                         make_solid_rgba(320, 180, 40, 40, 40)
@@ -3135,6 +3143,11 @@ mod tests {
         std::thread::sleep(CLOSED_WINDOW_CHECKS);
         center(&mut capturer);
         assert!(!capturer.desktop_showed, "a desktop matching the drawings kept them out of the video");
+
+        link.closed(Instant::now());
+        center(&mut capturer);
+        assert!(capturer.desktop_showed, "drew over a frame that still shows the window after it hid again");
+        assert!(painted(center(&mut capturer)), "the capturer paints a frame taken after the window hid");
     }
 
     fn assert_independent_idr_and_cadence(capturer: &mut H264ScreenCapturer) {

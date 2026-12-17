@@ -1,8 +1,9 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::errors::ReplyError;
 use x11rb::protocol::Event;
+use x11rb::protocol::randr::{self, ConnectionExt as _, NotifyMask};
 use x11rb::protocol::shape::{self, ConnectionExt as _, SK, SO};
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _,
@@ -12,8 +13,9 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{AnnotationCapability, Rect, Sheet, Surface};
-use crate::display::DisplayInfo;
+use super::{AnnotationCapability, Rect, Sheet, Surface, intersection, union};
+use crate::display::x11::{DeadlineStream, connect_x11_to};
+use crate::display::{DisplayInfo, OutputRect};
 
 pub(super) const BACKEND: &str = "x11";
 const NAME: &[u8] = b"opendyv annotations";
@@ -28,6 +30,10 @@ const TOO_LARGE: &str = "the display does not fit X11 window coordinates";
 const REFUSED: &str = "the X server refused an overlay window request";
 const LOST: &str = "lost the connection to the X server";
 const STOPPED: &str = "the X11 compositing manager stopped";
+/// How long one round of requests may wait on the X server before the window gives up on it.
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub(super) type X11Connection = RustConnection<DeadlineStream>;
 
 pub(super) fn capability(deadline: Instant) -> AnnotationCapability {
     match crate::display::x11::connect_x11_with_deadline(deadline) {
@@ -36,7 +42,7 @@ pub(super) fn capability(deadline: Instant) -> AnnotationCapability {
     }
 }
 
-/// Reads only what `X11Surface::open_on` checks, and interns no atom, so the server is left as found.
+/// Reads only what `X11Surface::create` checks, and interns no atom, so the server is left as found.
 fn capability_on(conn: &impl Connection, screen_num: usize) -> AnnotationCapability {
     match missing(conn, screen_num) {
         Ok(None) => AnnotationCapability::Available { backend: BACKEND.into() },
@@ -45,7 +51,8 @@ fn capability_on(conn: &impl Connection, screen_num: usize) -> AnnotationCapabil
     }
 }
 
-fn missing(conn: &impl Connection, screen_num: usize) -> Result<Option<&'static str>, &'static str> {
+/// What the server lacks for the window, read without interning an atom.
+pub(super) fn missing(conn: &impl Connection, screen_num: usize) -> Result<Option<&'static str>, &'static str> {
     if !has_input_shapes(conn)? {
         return Ok(Some(NO_INPUT_SHAPES));
     }
@@ -69,7 +76,8 @@ fn has_input_shapes(conn: &impl RequestConnection) -> Result<bool, &'static str>
 }
 
 pub(super) struct X11Surface {
-    conn: RustConnection,
+    conn: X11Connection,
+    screen_num: usize,
     window: u32,
     gc: u32,
     colormap: u32,
@@ -79,28 +87,58 @@ pub(super) struct X11Surface {
     origin: (i16, i16),
     size: (u16, u16),
     msb_pixels: bool,
+    mapped: bool,
+    outputs_changed: bool,
+    /// Where the window can hold drawn pixels. The server keeps the rest transparent, since it
+    /// paints the window's transparent background wherever it clears it.
+    painted: Option<Rect>,
+}
+
+/// An X11 window's origin and size.
+type Placement = ((i16, i16), (u16, u16));
+
+fn window_area(area: OutputRect) -> Result<Placement, &'static str> {
+    match (i16::try_from(area.x), i16::try_from(area.y), u16::try_from(area.width), u16::try_from(area.height)) {
+        (Ok(x), Ok(y), Ok(width @ 1..), Ok(height @ 1..)) => Ok(((x, y), (width, height))),
+        _ => Err(TOO_LARGE),
+    }
+}
+
+/// Connects to the X server `name`, or `$DISPLAY`'s.
+pub(super) fn connect(name: Option<&str>) -> Result<(X11Connection, usize), &'static str> {
+    let (conn, screen_num, _) = connect_x11_to(name, Instant::now() + IO_TIMEOUT).map_err(|_| NO_SERVER)?;
+    Ok((conn, screen_num))
+}
+
+/// Asks for RandR's screen, CRTC and output change events on `conn`'s root window, which
+/// `X11Surface::take_outputs_changed` reports.
+pub(super) fn watch_outputs(conn: &X11Connection, screen_num: usize) -> Result<(), &'static str> {
+    conn.stream().set_deadline(Instant::now() + IO_TIMEOUT);
+    let root = conn.setup().roots.get(screen_num).ok_or(NO_SCREEN)?.root;
+    let watch = || -> Result<(), Box<dyn std::error::Error>> {
+        conn.randr_query_version(1, 3)?.reply()?;
+        let mask = NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE;
+        conn.randr_select_input(root, mask)?.check()?;
+        Ok(())
+    };
+    watch().map_err(|_| REFUSED)
 }
 
 impl X11Surface {
     pub(super) fn open(display: &DisplayInfo) -> Result<Self, &'static str> {
-        Self::open_on(None, display)
+        let (conn, screen_num) = connect(None)?;
+        Self::create(conn, screen_num, OutputRect::from(display))
     }
 
-    pub(super) fn open_on(name: Option<&str>, display: &DisplayInfo) -> Result<Self, &'static str> {
-        let (conn, screen_num) = RustConnection::connect(name).map_err(|_| NO_SERVER)?;
+    /// Opens the window over `area` of the root window, mapped.
+    pub(super) fn create(conn: X11Connection, screen_num: usize, area: OutputRect) -> Result<Self, &'static str> {
+        conn.stream().set_deadline(Instant::now() + IO_TIMEOUT);
         if !has_input_shapes(&conn)? {
             return Err(NO_INPUT_SHAPES);
         }
         let setup = conn.setup();
         let screen = setup.roots.get(screen_num).ok_or(NO_SCREEN)?.clone();
-        let (Ok(width), Ok(height), Ok(x), Ok(y)) = (
-            u16::try_from(display.width),
-            u16::try_from(display.height),
-            i16::try_from(display.x),
-            i16::try_from(display.y),
-        ) else {
-            return Err(TOO_LARGE);
-        };
+        let ((x, y), (width, height)) = window_area(area)?;
         let (compositing, manager) = compositing_manager(&conn, screen_num, true)?;
         let manager = manager.ok_or(NO_COMPOSITOR)?;
         let visual = argb_visual(setup, &screen).ok_or(NO_ARGB)?;
@@ -117,6 +155,7 @@ impl X11Surface {
             .map_err(|_| REFUSED)?;
         let surface = Self {
             gc: conn.generate_id().map_err(|_| REFUSED)?,
+            screen_num,
             window,
             colormap,
             manager,
@@ -125,6 +164,9 @@ impl X11Surface {
             origin: (x, y),
             size: (width, height),
             msb_pixels: setup.image_byte_order == ImageOrder::MSB_FIRST,
+            mapped: true,
+            outputs_changed: false,
+            painted: None,
             conn,
         };
         surface.prepare().map_err(|_| REFUSED)?;
@@ -142,14 +184,79 @@ impl X11Surface {
         }
         conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.window, 0, 0, &[])?;
         conn.create_gc(self.gc, self.window, &CreateGCAux::new().graphics_exposures(0))?;
-        let children = conn.query_tree(self.root)?.reply()?.children;
+        self.map()?;
+        conn.sync()?;
+        Ok(())
+    }
+
+    /// Maps the window on top, or beneath an override-redirect window that covers the display.
+    fn map(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let children = self.conn.query_tree(self.root)?.reply()?.children;
         let stacking = match self.locker(&children)? {
             Some(locker) => ConfigureWindowAux::new().sibling(locker).stack_mode(StackMode::BELOW),
             None => ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
         };
-        conn.configure_window(self.window, &stacking)?;
-        conn.map_window(self.window)?;
-        conn.sync()?;
+        self.conn.configure_window(self.window, &stacking)?;
+        self.conn.map_window(self.window)?;
+        Ok(())
+    }
+
+    pub(super) fn conn(&self) -> &X11Connection {
+        &self.conn
+    }
+
+    pub(super) fn screen_num(&self) -> usize {
+        self.screen_num
+    }
+
+    pub(super) fn mapped(&self) -> bool {
+        self.mapped
+    }
+
+    /// Whether RandR reported a change since the last call, once `watch_outputs` asked for it.
+    pub(super) fn take_outputs_changed(&mut self) -> bool {
+        std::mem::take(&mut self.outputs_changed)
+    }
+
+    /// Moves the window over `area` of the root window. The server clears it and asks for a
+    /// repaint.
+    pub(super) fn place(&mut self, area: OutputRect) -> Result<(), &'static str> {
+        let ((x, y), (width, height)) = window_area(area)?;
+        self.conn.stream().set_deadline(Instant::now() + IO_TIMEOUT);
+        let placed =
+            ConfigureWindowAux::new().x(i32::from(x)).y(i32::from(y)).width(u32::from(width)).height(u32::from(height));
+        let place = || -> Result<(), Box<dyn std::error::Error>> {
+            self.conn.configure_window(self.window, &placed)?;
+            self.conn.flush()?;
+            Ok(())
+        };
+        place().map_err(|_| REFUSED)?;
+        if (width, height) != self.size {
+            self.painted = None;
+        }
+        (self.origin, self.size) = ((x, y), (width, height));
+        Ok(())
+    }
+
+    /// Maps or unmaps the window. A window mapped again stacks itself like a new one and asks for
+    /// a repaint.
+    pub(super) fn set_mapped(&mut self, mapped: bool) -> Result<(), &'static str> {
+        if mapped == self.mapped {
+            return Ok(());
+        }
+        self.conn.stream().set_deadline(Instant::now() + IO_TIMEOUT);
+        let change = || -> Result<(), Box<dyn std::error::Error>> {
+            if mapped {
+                self.map()?;
+            } else {
+                self.conn.unmap_window(self.window)?;
+            }
+            self.conn.flush()?;
+            Ok(())
+        };
+        change().map_err(|_| REFUSED)?;
+        self.mapped = mapped;
+        self.painted = None;
         Ok(())
     }
 
@@ -254,6 +361,18 @@ fn compositing_manager(
     Ok((atom, (owner != x11rb::NONE).then_some(owner)))
 }
 
+/// What to send of `dirty` to a window that can hold drawn pixels only in `painted`, for a sheet
+/// drawn only in `drawn`, and where the window can hold them afterwards. Pixels outside both are
+/// transparent on either side, so they are never sent.
+fn push_area(painted: Option<Rect>, drawn: Option<Rect>, dirty: Rect) -> (Option<Rect>, Option<Rect>) {
+    let reach = match (painted, drawn) {
+        (Some(painted), Some(drawn)) => Some(union(painted, drawn)),
+        (area, None) | (None, area) => area,
+    };
+    let replaced = painted.is_none_or(|painted| intersection(painted, dirty) == Some(painted));
+    (reach.and_then(|reach| intersection(reach, dirty)), if replaced { drawn } else { reach })
+}
+
 fn argb_visual(setup: &Setup, screen: &Screen) -> Option<u32> {
     let visual = screen.allowed_depths.iter().filter(|d| d.depth == 32).flat_map(|d| &d.visuals).find(|v| {
         v.class == VisualClass::TRUE_COLOR && (v.red_mask, v.green_mask, v.blue_mask) == (0xff0000, 0xff00, 0xff)
@@ -267,10 +386,16 @@ impl Surface for X11Surface {
     }
 
     fn pump(&mut self) -> Result<bool, &'static str> {
+        self.conn.stream().set_deadline(Instant::now() + IO_TIMEOUT);
         let (mut repaint, mut restacked) = (false, false);
         while let Some(event) = self.conn.poll_for_event().map_err(|_| LOST)? {
             match event {
                 Event::Expose(_) => repaint = true,
+                Event::RandrScreenChangeNotify(_) => self.outputs_changed = true,
+                Event::RandrNotify(notify) => {
+                    self.outputs_changed |=
+                        matches!(notify.sub_code, randr::Notify::CRTC_CHANGE | randr::Notify::OUTPUT_CHANGE)
+                }
                 Event::DestroyNotify(gone) if gone.window == self.manager => return Err(STOPPED),
                 Event::MapNotify(mapped) => restacked |= mapped.window != self.window && !mapped.override_redirect,
                 Event::ConfigureNotify(moved) => restacked |= moved.window != self.window && !moved.override_redirect,
@@ -290,19 +415,25 @@ impl Surface for X11Surface {
     }
 
     fn present(&mut self, sheet: &Sheet, dirty: Rect) -> Result<bool, &'static str> {
+        self.conn.stream().set_deadline(Instant::now() + IO_TIMEOUT);
+        let (sent, painted) = push_area(self.painted, sheet.drawn_area(), dirty);
         let shown = || -> Result<(), Box<dyn std::error::Error>> {
-            self.put_pixels(sheet, dirty)?;
+            if let Some(area) = sent {
+                self.put_pixels(sheet, area)?;
+            }
             self.raise()?;
             self.conn.flush()?;
             Ok(())
         };
         shown().map_err(|_| REFUSED)?;
+        self.painted = painted;
         Ok(true)
     }
 }
 
 impl Drop for X11Surface {
     fn drop(&mut self) {
+        self.conn.stream().set_deadline(Instant::now() + IO_TIMEOUT);
         let _ = self.conn.destroy_window(self.window);
         let _ = self.conn.free_gc(self.gc);
         let _ = self.conn.free_colormap(self.colormap);
@@ -474,6 +605,25 @@ mod tests {
     }
 
     #[test]
+    fn pushes_skip_pixels_transparent_on_both_sides() {
+        let rect = |x, y, width, height| Rect { x, y, width, height };
+        let whole = rect(0, 0, 6144, 3456);
+        let callout = rect(2000, 1500, 300, 80);
+        assert_eq!(push_area(None, None, whole), (None, None), "an empty window gets nothing to draw");
+        assert_eq!(push_area(None, Some(callout), whole), (Some(callout), Some(callout)));
+        let stroke = rect(2100, 1600, 200, 20);
+        let both = rect(2000, 1500, 300, 120);
+        assert_eq!(push_area(Some(callout), Some(stroke), both), (Some(both), Some(stroke)));
+        assert_eq!(push_area(Some(stroke), None, stroke), (Some(stroke), None), "a clear erases what was drawn");
+        let part = rect(2100, 1600, 50, 20);
+        assert_eq!(
+            push_area(Some(both), Some(stroke), part),
+            (Some(part), Some(both)),
+            "pixels outside the update stay where they were drawn"
+        );
+    }
+
+    #[test]
     fn unanswered_reads_leave_the_capability_unknown() {
         let capability = probe(Desktop { answers_selection: false, ..COMPOSITED });
         assert_eq!(capability, AnnotationCapability::Unknown { reason: NO_ANSWER.into() });
@@ -520,7 +670,11 @@ mod tests {
         let overlay = Arc::new(OverlayState::new());
         overlay.apply_command(&ink(InkTool::Text1, &[(850.0, 660.0)], Some("Click here"), None));
         overlay.apply_command(&ink(InkTool::Pen, &[(850.0, 700.0), (920.0, 700.0)], None, Some("#0000ff")));
-        let mut surface = X11Surface::open_on(Some(&name), &display).unwrap();
+        let open = |display: &DisplayInfo| {
+            let (conn, screen_num) = connect(Some(&name)).unwrap();
+            X11Surface::create(conn, screen_num, OutputRect::from(display)).unwrap()
+        };
+        let mut surface = open(&display);
         let mut sheet = Sheet::new(Arc::clone(&overlay));
         let dirty = sheet.update(usize::from(width), usize::from(height), (1280, 720)).unwrap();
         assert!(surface.present(&sheet, dirty).unwrap());
@@ -584,7 +738,7 @@ mod tests {
         assert!(position(&children, surface.window) < position(&children, locker), "the drawings rose above a locker");
 
         drop(surface);
-        let mut surface = X11Surface::open_on(Some(&name), &display).unwrap();
+        let mut surface = open(&display);
         assert!(surface.present(&sheet, dirty).unwrap());
         let children = stacking(&mut surface);
         assert!(position(&children, surface.window) < position(&children, locker), "opened above a locker");

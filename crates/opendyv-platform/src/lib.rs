@@ -225,7 +225,7 @@ pub fn collect_diagnostics() -> PlatformDiagnostics {
         .unwrap_or_else(|_| DisplayDiscovery::empty(DisplayCoordinateSpace::for_display_server(display_server)));
     let readiness =
         evaluate_platform_readiness(display_server, input_backend, &discovery, &audio_devices, linux.as_ref());
-    let desktop_annotations = probe_desktop_annotations();
+    let desktop_annotations = probe_desktop_annotations(discovery.primary_display().ok().as_ref());
     let portal_activatable_idle =
         linux.as_ref().is_some_and(|l| l.portal.is_activatable_idle() && !l.portal.libei_socket_reachable);
     let notes = diagnostics_notes(display_server, input_backend, portal_activatable_idle);

@@ -476,7 +476,8 @@ fn doctor_on_compositor(
 fn doctor_reports_the_screen_overlay_from_compositor_globals_without_opening_a_window() {
     const GNOME: &[&str] = &["wl_compositor", "wl_shm", "wl_output", "xdg_wm_base"];
     const SWAY: &[&str] = &["wl_compositor", "wl_shm", "wl_output", "xdg_wm_base", "zwlr_layer_shell_v1"];
-    let reason = "the compositor has no wlr-layer-shell (GNOME has none) to draw above other windows";
+    let reason = "the compositor has no wlr-layer-shell (GNOME has none) to draw above other windows, \
+                  and XWayland cannot stand in: $DISPLAY is not set";
 
     let temp = TempDirGuard::new("opendyv-doctor-gnome");
     let (gnome, human, binds) = doctor_on_compositor(&temp, GNOME);
