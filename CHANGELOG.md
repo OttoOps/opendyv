@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0](https://github.com/OttoOps/opendyv/compare/v0.28.0...v0.29.0) - 2026-12-17
+
+### Added
+
+- *(app)* report annotation capability in doctor
+- probe the window source for doctor
+- *(platform)* map the bound output to XWayland
+- *(platform)* probe desktop annotation support
+- *(platform)* track Sway windows over IPC
+- *(platform)* cover outputs when popups are unseen
+- *(platform)* track X11 windows
+- *(platform)* report unknown focus in snapshots
+
+### Fixed
+
+- *(platform)* judge freshness at pixel time only
+- *(platform)* rebracket only the newest buffer
+- *(platform)* force an IDR entering fail-closed
+- *(platform)* rebracket static buffers on reuse
+- *(platform)* bracket capture time with snapshots
+- *(platform)* handle Sway tab titles and sticky
+- *(platform)* read every X11 atom before failing
+- *(platform)* read every X11 reply before failing
+- *(platform)* fail X11 readings closed
+
+### Other
+
+- *(audio)* give silent startup a real margin
+
 ## [0.28.0](https://github.com/OttoOps/opendyv/compare/v0.27.0...v0.28.0) - 2026-12-17
 
 ### Added
