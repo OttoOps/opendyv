@@ -16,6 +16,7 @@ use crate::display::DisplayWarnings;
 use crate::display::{DisplayCoordinateSpace, DisplayInfo, PictureSize};
 use crate::lens::LensSlot;
 use crate::overlay::{OverlayError, OverlayOutcome, OverlayState, point_summary};
+use crate::privacy::CurtainHook;
 use crate::{DisplayServer, PlatformError, detect_display_server};
 
 mod consent;
@@ -795,6 +796,18 @@ impl InputWorker {
         self.teardown_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Queues a release of what the worker holds, without waiting. Input already running stops at
+    /// the gate's next check, which refuses it with `curtain_active`.
+    fn release_on_curtain(&self) -> impl Fn() + Send + Sync + 'static {
+        let tx = self.tx.lock().ok().and_then(|tx| tx.clone());
+        move || {
+            if let Some(tx) = &tx {
+                let (reply, _) = oneshot::channel();
+                let _ = tx.send(WorkerRequest::ReleaseAll { reply });
+            }
+        }
+    }
+
     fn signal_shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
     }
@@ -1189,10 +1202,11 @@ pub struct DesktopCommandExecutor {
     gate: Option<Arc<PrivacyGate>>,
     worker: Option<InputWorker>,
     #[cfg(target_os = "linux")]
-    perfuncted: Option<crate::perfuncted::Perfuncted>,
+    perfuncted: Option<Arc<crate::perfuncted::Perfuncted>>,
     overlay: Arc<OverlayState>,
     picture: Mutex<Option<PictureSize>>,
     signal_keys: SignalKeys,
+    _curtain: Option<Arc<CurtainHook>>,
 }
 
 impl DesktopCommandExecutor {
@@ -1338,7 +1352,7 @@ impl DesktopCommandExecutor {
     ) -> Result<Self, PlatformError> {
         #[cfg(target_os = "linux")]
         let perfuncted = (backend == InputBackendKind::LinuxPerfuncted)
-            .then(|| crate::perfuncted::Perfuncted::new(server, Arc::clone(&discover)))
+            .then(|| crate::perfuncted::Perfuncted::new(server, Arc::clone(&discover)).map(Arc::new))
             .transpose()?;
         #[cfg(not(target_os = "linux"))]
         let _ = server;
@@ -1368,6 +1382,27 @@ impl DesktopCommandExecutor {
                 grab,
             )?)
         };
+        let curtain = config.privacy.as_ref().map(|privacy| {
+            let worker = worker.as_ref().map(InputWorker::release_on_curtain);
+            #[cfg(target_os = "linux")]
+            let perfuncted = perfuncted.clone().zip(tokio::runtime::Handle::try_current().ok());
+            let hook: Arc<CurtainHook> = Arc::new(move || {
+                if let Some(release) = &worker {
+                    release();
+                }
+                #[cfg(target_os = "linux")]
+                if let Some((perfuncted, runtime)) = &perfuncted {
+                    let perfuncted = Arc::clone(perfuncted);
+                    runtime.spawn(async move {
+                        if let Err(err) = perfuncted.cancel().await {
+                            warn!("Failed to cancel Perfuncted input when the curtain rose: {err}");
+                        }
+                    });
+                }
+            });
+            privacy.provider.policy().on_curtain_raised(&hook);
+            hook
+        });
 
         Ok(Self {
             config,
@@ -1380,6 +1415,7 @@ impl DesktopCommandExecutor {
             overlay,
             picture: Mutex::new(None),
             signal_keys: SignalKeys::new(tty),
+            _curtain: curtain,
         })
     }
 
@@ -1392,10 +1428,11 @@ impl DesktopCommandExecutor {
             coord_mode: CoordMode::X11I16,
             gate,
             worker: None,
-            perfuncted: Some(perfuncted),
+            perfuncted: Some(Arc::new(perfuncted)),
             overlay: Arc::new(OverlayState::new()),
             picture: Mutex::new(None),
             signal_keys: SignalKeys::new(None),
+            _curtain: None,
         }
     }
 

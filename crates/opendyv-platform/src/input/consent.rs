@@ -155,7 +155,7 @@ impl<'a> Claim<'a> {
     pub(super) fn consent(&self, sent: Option<Instant>) -> Consent {
         let approvals = self.0.iter().map(|approval| approval.request.copy()).collect();
         let windows_after = self.0.iter().map(|approval| approval.approved_at).chain(sent).max();
-        Consent { approvals, last: Arc::default(), windows_after }
+        Consent { approvals, last: Arc::default(), windows_after, issued: Some(Instant::now()) }
     }
 
     pub(super) fn hand_back(self) {
@@ -184,14 +184,15 @@ pub(super) enum Moment {
     Point,
 }
 
-/// The approvals one command runs with, the app its last passing check reached, and the moment
-/// its window snapshot must postdate. Clones share them, so the checks on the executor, on the
-/// input worker and under the X11 grab add up.
+/// The approvals one command runs with, the app its last passing check reached, the moment
+/// its window snapshot must postdate, and when the command was issued. Clones share them, so the
+/// checks on the executor, on the input worker and under the X11 grab add up.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Consent {
     approvals: Arc<[ConfirmationRequest]>,
     last: Arc<Mutex<Option<AppKey>>>,
     windows_after: Option<Instant>,
+    issued: Option<Instant>,
 }
 
 impl Consent {
@@ -199,6 +200,12 @@ impl Consent {
     /// taken before it may show the wrong window focused or under a point.
     pub(super) fn windows_after(&self) -> Option<Instant> {
         self.windows_after
+    }
+
+    /// Whether a curtain rose after the command was issued and has since been lowered. The
+    /// command was cut off by it, so the rest of it never runs.
+    pub(super) fn outlived_curtain(&self, resumed_at: Option<Instant>) -> bool {
+        matches!((self.issued, resumed_at), (Some(issued), Some(resumed)) if resumed > issued)
     }
 
     pub(super) fn arrive(&self, app: AppKey) {
