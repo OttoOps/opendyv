@@ -10,7 +10,8 @@ use arc_swap::ArcSwap;
 use super::a11y::{self, ProbeError, Query, Reading};
 use super::{
     CURTAIN_CAPTION, DesktopRect, EncodedMask, ExclusionRect, FrameMask, MaskGeometry, MaskPlan, MaskSource, MaskStyle,
-    Masker, PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, Shield, SourceFault, Unavailable, staleness_limit,
+    Masker, PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, Shield, SourceFault, Unavailable,
+    staleness_limit,
 };
 use crate::PlatformError;
 use crate::capture::CaptureGeometry;
@@ -31,6 +32,46 @@ struct CachedBracket {
     span: CaptureSpan,
     limit: Duration,
     snapshots: Bracket,
+}
+
+/// Paints what a session's stream would hide of `display` into `rgba`, a `width` by `height`
+/// picture of the whole display: the curtain, or the region masks with the stream's own masker.
+/// Window rules need a live window snapshot, so this leaves them out.
+pub fn paint_region_preview(
+    state: &PrivacyPolicyState,
+    display: &DisplayInfo,
+    (width, height): (u32, u32),
+    rgba: &mut [u8],
+) -> Result<(), PlatformError> {
+    let size =
+        CaptureGeometry { source_width: width, source_height: height, encoded_width: width, encoded_height: height };
+    let geometry = MaskGeometry::new(DesktopRect::from(display), size)?;
+    let style = state.policy().mask_style;
+    if state.curtain_active() {
+        let plan = MaskPlan { style, curtain: Some(CURTAIN_CAPTION), exclusions: &[], spotlights: &[] };
+        return Masker::new().paint(rgba, &geometry, &plan);
+    }
+    let regions = PrivacyPolicy { regions: state.policy().regions.clone(), ..PrivacyPolicy::default() };
+    let (now, known, excluded) = (Instant::now(), KnownWindows::default(), BTreeSet::new());
+    let context = ResolveContext {
+        now,
+        pixels_at: now,
+        display,
+        max_snapshot_age: Duration::ZERO,
+        known_windows: &known,
+        excluded_workspaces: &excluded,
+        excluded_displays: &[],
+    };
+    let set =
+        ProtectedSet::resolve(&regions, None, &context).map_err(|error| PlatformError::Capture(error.to_string()))?;
+    let exclusions: Vec<ExclusionRect<'_>> = set
+        .rects()
+        .iter()
+        .map(|protected| ExclusionRect { rect: protected.rect.into(), label: &protected.protection.label })
+        .collect();
+    let spotlights: Vec<DesktopRect> = set.spotlights().iter().map(|&rect| rect.into()).collect();
+    let plan = MaskPlan { style, curtain: None, exclusions: &exclusions, spotlights: &spotlights };
+    Masker::new().paint(rgba, &geometry, &plan)
 }
 
 /// The session's side of window resolution: the windows the user has accepted, which the

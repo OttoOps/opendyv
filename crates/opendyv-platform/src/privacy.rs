@@ -24,7 +24,7 @@ pub use masker::{
 };
 pub use pending::PendingWindow;
 pub(crate) use provider::{FrameDecision, FramePlan, LensFrame, MaskStage};
-pub use provider::{MissingSource, PrivacyMaskProvider, WindowScope};
+pub use provider::{MissingSource, PrivacyMaskProvider, WindowScope, paint_region_preview};
 pub use secrets::{SecretPattern, SecretPatterns};
 pub(crate) use segment::Segment;
 pub use sources::{MaskSource, SourceFault, Unavailable, staleness_limit};

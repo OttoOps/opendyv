@@ -1259,6 +1259,53 @@ fn open_portal_window_backend(
     }
 }
 
+/// One picture of a display for the user's own eyes, never sent to a session: the launcher draws
+/// mask zones over it. Its width and height are even, so a [`crate::MaskGeometry`] can address it.
+#[derive(Clone, PartialEq)]
+pub struct DisplayStill {
+    pub display: DisplayInfo,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for DisplayStill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DisplayStill")
+            .field("display", &self.display)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Captures one picture of `target`, scaled to fit `max_side`, and closes the capture. On Wayland
+/// the desktop asks the user to share a screen first.
+pub fn capture_still(
+    target: &CaptureTarget,
+    max_side: u32,
+    cancel: Option<&AtomicBool>,
+) -> Result<DisplayStill, PlatformError> {
+    let opened = open_platform_backend_cancellable(target, cancel)?;
+    let mut backend = opened.backend;
+    let frame = backend.capture_rgba(cancel);
+    backend.stop();
+    let frame = frame?;
+    let (width, height) = still_size(frame.width, frame.height, max_side)?;
+    let rgba = resample_rgba_triangle(&frame.rgba, frame.width, frame.height, width as usize, height as usize)?;
+    Ok(DisplayStill { display: frame.updated_display.unwrap_or(opened.display), width, height, rgba })
+}
+
+fn still_size(width: usize, height: usize, max_side: u32) -> Result<(u32, u32), PlatformError> {
+    let long = width.max(height);
+    if width == 0 || height == 0 || max_side < 2 {
+        return Err(PlatformError::Capture(format!("cannot scale a {width}x{height} picture to {max_side} pixels")));
+    }
+    let scale = (f64::from(max_side) / long as f64).min(1.0);
+    let side = |extent: usize| ((extent as f64 * scale).round() as u32).max(2) & !1;
+    Ok((side(width), side(height)))
+}
+
 fn open_platform_backend_cancellable(
     target: &CaptureTarget,
     cancel: Option<&AtomicBool>,

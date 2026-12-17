@@ -1,8 +1,8 @@
 use super::*;
 use crate::privacy::{
-    AppMatch, AppPolicyMode, AppRule, MaskSource, MaskStyle, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyPolicy,
-    PrivacyPolicyHandle, PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope, SourceFault, Unavailable,
-    staleness_limit,
+    AppMatch, AppPolicyMode, AppRule, MASK_FILL, MaskSource, MaskStyle, NormalizedRect, PolicyEdit, PolicyOrigin,
+    PrivacyPolicy, PrivacyPolicyHandle, PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope, SourceFault,
+    Unavailable, paint_region_preview, staleness_limit,
 };
 use crate::window_tracking::{
     WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshotPublisher, WindowTrackingCapability,
@@ -1849,4 +1849,64 @@ mod portal_window {
         let frame = window.capture_and_encode().unwrap();
         assert_eq!((frame.width, frame.height), (640, 400));
     }
+}
+
+#[test]
+fn stills_fit_the_longest_side_and_keep_even_sizes() {
+    assert_eq!(still_size(3840, 2160, 1280).unwrap(), (1280, 720));
+    assert_eq!(still_size(1080, 1920, 1000).unwrap(), (562, 1000));
+    assert_eq!(still_size(641, 361, 1280).unwrap(), (640, 360));
+    assert_eq!(still_size(5000, 3, 1000).unwrap(), (1000, 2));
+    assert!(still_size(0, 10, 1000).is_err());
+    assert!(still_size(10, 10, 1).is_err());
+}
+
+#[test]
+fn the_region_preview_paints_what_the_stream_hides_at_any_scale() {
+    let mask = |id: &str, kind, rect: [f64; 4]| RegionMask {
+        id: id.into(),
+        label: String::new(),
+        kind,
+        display: None,
+        rect: NormalizedRect::try_from(rect).unwrap(),
+        enabled: true,
+        scope: RuleScope::Persistent,
+    };
+    let policy = PrivacyPolicy {
+        mask_style: MaskStyle::SolidBlack,
+        regions: vec![
+            mask("chat", RegionKind::Exclude, [0.5, 0.0, 0.5, 0.5]),
+            mask("other", RegionKind::Exclude, [0.0, 0.0, 0.25, 0.25]),
+            RegionMask { display: Some("Elsewhere".into()), ..mask("off", RegionKind::Exclude, [0.0, 0.5, 0.5, 0.5]) },
+        ],
+        ..PrivacyPolicy::default()
+    };
+    let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap();
+    let on = DisplayInfo { x: 1920, y: 40, ..display((1920, 1080)) };
+    for size in [(320u32, 180u32), (64, 36), (1920, 1080)] {
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let mut rgba = paint_frame((w, h), |_, _| false);
+        paint_region_preview(&handle.load(), &on, size, &mut rgba).unwrap();
+        let at = |x: usize, y: usize| &rgba[(y * w + x) * 4..][..4];
+        assert_eq!(at(w * 3 / 4, h / 4), MASK_FILL, "{size:?}");
+        assert_eq!(at(w / 8, h / 8), MASK_FILL, "{size:?}");
+        assert_eq!(at(w / 4, h * 3 / 4), background(w / 4, h * 3 / 4), "a zone for another display stays off");
+        assert_eq!(at(w * 3 / 4, h * 3 / 4), background(w * 3 / 4, h * 3 / 4), "{size:?}");
+    }
+
+    handle
+        .update(PolicyEdit::AddRegion(mask("box", RegionKind::Spotlight, [0.5, 0.5, 0.5, 0.5])), PolicyOrigin::Profile)
+        .unwrap();
+    let (w, h) = (320, 180);
+    let mut rgba = paint_frame((w, h), |_, _| false);
+    paint_region_preview(&handle.load(), &on, (w as u32, h as u32), &mut rgba).unwrap();
+    let at = |x: usize, y: usize| rgba[(y * w + x) * 4..][..4].to_vec();
+    assert_eq!(at(w / 4, h * 3 / 4), MASK_FILL, "everything outside the spotlight is hidden");
+    assert_eq!(at(w * 3 / 4, h * 3 / 4), background(w * 3 / 4, h * 3 / 4));
+
+    handle.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+    let mut rgba = paint_frame((w, h), |_, _| false);
+    paint_region_preview(&handle.load(), &on, (w as u32, h as u32), &mut rgba).unwrap();
+    assert!(rgba.as_chunks::<4>().0.iter().all(|pixel| *pixel == MASK_FILL), "the curtain hides the whole picture");
+    assert!(paint_region_preview(&handle.load(), &on, (31, 18), &mut vec![0; 31 * 18 * 4]).is_err());
 }
