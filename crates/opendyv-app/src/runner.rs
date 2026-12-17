@@ -24,11 +24,11 @@ use opendyv_auth::{
 use opendyv_platform::{
     AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot, BlockReason,
     ConfirmationRequest, DesktopCommandExecutor, DesktopOverlay, DisplayDiscovery, DisplayInfo, EncodedAudioFrame,
-    EncodedVideoFrame, ExecutorConfig, GhostDesktop, GhostPreview, GhostTarget, H264ScreenCapturer, InputApproval,
-    InputBackendKind, InputGate, InputOutcome, InputPrivacy, MissingSource, OverlayLink, OverlayState, PictureSize,
-    PlatformError, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicyHandle, Unavailable, WindowSnapshotPublisher,
-    WindowSourceUnavailable, WindowTracker, detect_display_server, detect_input_backend, list_displays_detailed,
-    session_window_tracker, staleness_limit,
+    EncodedVideoFrame, ExecutorConfig, FOCUS_SETTLE, GhostDesktop, GhostPreview, GhostTarget, H264ScreenCapturer,
+    InputApproval, InputBackendKind, InputGate, InputOutcome, InputPrivacy, MissingSource, OverlayLink, OverlayState,
+    PictureSize, PlatformError, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicyHandle, Unavailable,
+    WindowSnapshotPublisher, WindowSourceUnavailable, WindowTracker, detect_display_server, detect_input_backend,
+    list_displays_detailed, session_window_tracker, staleness_limit,
 };
 use opendyv_protocol::{
     ClientEvent, CloseReason, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming,
@@ -5045,8 +5045,11 @@ async fn run_on_desktop(
         _ = &mut shutdown => return Ok(()),
         privacy = SessionPrivacy::bind(&opts.privacy, tracker, &config.display, fps) => privacy?,
     };
-    config.privacy =
-        Some(InputPrivacy { provider: Arc::clone(&privacy.provider), max_snapshot_age: staleness_limit(fps) });
+    config.privacy = Some(InputPrivacy {
+        provider: Arc::clone(&privacy.provider),
+        max_snapshot_age: staleness_limit(fps),
+        settle: FOCUS_SETTLE,
+    });
     if let Some((desktop, launch)) = launcher {
         for (i, argv) in launch.iter().enumerate() {
             tokio::select! {

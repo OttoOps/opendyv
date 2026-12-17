@@ -91,12 +91,19 @@ impl fmt::Display for BlockReason {
 }
 
 /// The privacy state a session's input gate enforces: the capture's mask provider, so masking and
-/// input share one policy, and how old a window snapshot may be.
+/// input share one policy, how old a window snapshot may be, and how long after input the desktop
+/// may still be moving focus. A command reads windows only from a snapshot taken at least
+/// `settle` after the previous command's input ended.
 #[derive(Debug, Clone)]
 pub struct InputPrivacy {
     pub provider: Arc<PrivacyMaskProvider>,
     pub max_snapshot_age: Duration,
+    pub settle: Duration,
 }
+
+/// The [`InputPrivacy::settle`] a session uses: long enough for the desktop to move focus after
+/// a click or a window-switching shortcut.
+pub const FOCUS_SETTLE: Duration = Duration::from_millis(50);
 
 #[derive(Clone)]
 pub(super) enum Pointer {
@@ -157,6 +164,7 @@ pub(crate) struct PrivacyGate {
     privacy: InputPrivacy,
     display: DisplayInfo,
     reached: Mutex<Option<AppKey>>,
+    sent: Mutex<Option<Instant>>,
 }
 
 /// A command the gate allowed. Before each driver call the backend confirms it, which checks the
@@ -257,7 +265,8 @@ impl GrabCheck {
 
     /// Checks the command with the pointer read under the grab and, when the grab read them, the
     /// windows. Without them it checks against the tracker's latest snapshot. Only the first check
-    /// comes before any of the command's input, so only it can ask for a confirmation.
+    /// comes before any of the command's input, so only it can ask for a confirmation. Each later
+    /// check covers the whole command again, so it must use every approval the command carries.
     pub(crate) fn check(
         &self,
         windows: Option<&Result<WindowQuery, String>>,
@@ -272,7 +281,7 @@ impl GrabCheck {
             };
             Arc::new(snapshot)
         });
-        let moment = if self.started.swap(true, Ordering::SeqCst) { Moment::Point } else { Moment::Start };
+        let moment = if self.started.swap(true, Ordering::SeqCst) { Moment::Midway } else { Moment::Start };
         self.gate.check_with(&self.cmd, &input, read.as_ref(), &self.consent, moment)
     }
 }
@@ -301,7 +310,34 @@ impl Stamp {
 
 impl PrivacyGate {
     pub(super) fn new(privacy: InputPrivacy, display: DisplayInfo) -> Self {
-        Self { privacy, display, reached: Mutex::new(None) }
+        Self { privacy, display, reached: Mutex::new(None), sent: Mutex::new(None) }
+    }
+
+    /// Records that a command's input ended now, so the next command waits for windows read
+    /// after the desktop settles.
+    pub(super) fn sent(&self) {
+        *self.sent.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    /// When the last command's input ended.
+    pub(super) fn last_sent(&self) -> Option<Instant> {
+        *self.sent.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The moment the tracker's snapshot must postdate before `consent`'s command reads windows,
+    /// and how long to wait for one, when the policy reads windows at all.
+    pub(super) fn windows_due(&self, consent: &Consent) -> Option<(Instant, Instant)> {
+        let after = self.fresh_after(consent)?;
+        self.window_rules_active().then(|| (after, after + self.privacy.max_snapshot_age))
+    }
+
+    /// When the tracker's latest snapshot was taken.
+    pub(super) fn windows_taken_at(&self) -> Option<Instant> {
+        self.privacy.provider.windows().map(|windows| windows.load().taken_at())
+    }
+
+    fn fresh_after(&self, consent: &Consent) -> Option<Instant> {
+        consent.windows_after().map(|after| after + self.privacy.settle)
     }
 
     /// Records the app `consent`'s command reached last, once it ran, so the app switch gate asks
@@ -392,9 +428,13 @@ impl PrivacyGate {
         let now = Instant::now();
         let tracking =
             ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now);
+        let fresh_after = self.fresh_after(consent);
         let snapshot = match read {
             Some(read) => Some(Arc::clone(read)),
-            None => provider.windows().map(|windows| windows.load()),
+            None => provider
+                .windows()
+                .map(|windows| windows.load())
+                .filter(|snapshot| fresh_after.is_none_or(|after| snapshot.taken_at() >= after)),
         };
         let context = ResolveContext {
             now,
@@ -416,7 +456,13 @@ impl PrivacyGate {
                 view.check_path(path(from, to))?;
             }
         }
-        let asking = Asking { revision: state.revision(), consent, moment, used: RefCell::new(consent.unused()) };
+        let asking = Asking {
+            revision: state.revision(),
+            consent,
+            moment,
+            held: &input.held,
+            used: RefCell::new(consent.unused()),
+        };
         self.check_confirmations(cmd, policy, input, snapshot.as_ref(), now, &asking)
     }
 
@@ -433,7 +479,7 @@ impl PrivacyGate {
                 .unwrap_or("")
                 .chars()
                 .any(|ch| gates.denies_chord(&Chord::new(held.iter().copied(), Key::Unicode(ch)))),
-            _ => pressed_chord(cmd, held)?.is_some_and(|chord| gates.denies_chord(&chord)),
+            _ => pressed_chords(cmd, held)?.iter().any(|chord| gates.denies_chord(chord)),
         };
         if refused { blocked(BlockReason::DeniedHotkey) } else { Ok(()) }
     }
@@ -603,19 +649,30 @@ enum End {
     By((i32, i32)),
 }
 
-/// The revision a check reads, how it asks for a confirmation the command lacks, and which of
-/// the command's approvals it has used.
+/// The revision a check reads, how it asks for a confirmation the command lacks, the keys held
+/// while it runs, and which of the command's approvals it has used.
 struct Asking<'a> {
     revision: u64,
     consent: &'a Consent,
     moment: Moment,
+    held: &'a Held,
     used: RefCell<Vec<bool>>,
 }
 
 impl Asking<'_> {
+    /// Asks as [`Consent::ask`] does, except that it refuses where a held key is down: held input
+    /// is released before the user is asked, and the command would then run without that key,
+    /// which is not the command the model sent. When the held keys are known only on the input
+    /// worker, it leaves the ask to that worker's check.
     fn ask(&self, gate: InputGate, target: &Target) -> Result<(), PlatformError> {
         let request = ConfirmationRequest::new(gate, self.revision, target.clone());
-        self.consent.ask(request, self.moment, &mut self.used.borrow_mut())
+        match (self.consent.ask(request, self.moment, &mut self.used.borrow_mut()), self.held) {
+            (Err(PlatformError::ConfirmationRequired(_)), Held::Deferred) => Ok(()),
+            (Err(PlatformError::ConfirmationRequired(_)), Held::Known { keys, .. }) if !keys.is_empty() => {
+                blocked(BlockReason::ConfirmationUnavailable)
+            }
+            (verdict, _) => verdict,
+        }
     }
 }
 
@@ -688,27 +745,30 @@ fn is_keyboard(cmd: &CommandBody) -> bool {
     }
 }
 
-/// The chord a keyboard `press`, `hold` or `hotkey` makes while `held` are down.
-fn pressed_chord(cmd: &CommandBody, held: &[Key]) -> Result<Option<Chord>, PlatformError> {
-    let chord = |modifiers: &[Key], key: Key| Chord::new(held.iter().chain(modifiers).copied(), key);
-    Ok(match cmd.kind {
+/// The chord each key-down of a keyboard `press`, `hold` or `hotkey` makes while `held` and the
+/// keys pressed before it are down. A hotkey presses every key before its last one in order.
+fn pressed_chords(cmd: &CommandBody, held: &[Key]) -> Result<Vec<Chord>, PlatformError> {
+    let keys = match cmd.kind {
         CommandKind::Press | CommandKind::Hold if is_keyboard(cmd) => {
             let missing = match cmd.kind {
                 CommandKind::Press => "missing key in press command",
                 _ => "missing button or key in hold command",
             };
             let name = cmd.key.as_deref().or(cmd.character.as_deref());
-            Some(chord(&[], parse_key(name.ok_or_else(|| PlatformError::Input(missing.into()))?)?))
+            vec![parse_key(name.ok_or_else(|| PlatformError::Input(missing.into()))?)?]
         }
         CommandKind::Hotkey => {
             let seq = cmd.name.as_deref().or(cmd.key.as_deref());
             let seq = seq.ok_or_else(|| PlatformError::Input("missing hotkey sequence".into()))?;
             let keys = parse_hotkey_sequence(seq)?;
-            let (&key, modifiers) = keys.split_last().ok_or_else(|| PlatformError::Input("empty hotkey".into()))?;
-            Some(chord(modifiers, key))
+            if keys.is_empty() {
+                return Err(PlatformError::Input("empty hotkey".into()));
+            }
+            keys
         }
-        _ => None,
-    })
+        _ => Vec::new(),
+    };
+    Ok((0..keys.len()).map(|down| Chord::new(held.iter().chain(&keys[..down]).copied(), keys[down])).collect())
 }
 
 /// Whether `cmd` types into the window it reaches as a terminal would run it: text, Enter, a
@@ -719,7 +779,7 @@ fn types_into_terminal(cmd: &CommandBody, held: &[Key]) -> Result<bool, Platform
         CommandKind::Click | CommandKind::Drag | CommandKind::Hold if !is_keyboard(cmd) => {
             parse_mouse_button(cmd.button.as_deref())? == Button::Middle
         }
-        _ => pressed_chord(cmd, held)?.is_some_and(|chord| chord.enters() || chord.pastes()),
+        _ => pressed_chords(cmd, held)?.iter().any(|chord| chord.enters() || chord.pastes()),
     })
 }
 
@@ -805,6 +865,7 @@ mod tests {
         provider: Arc<PrivacyMaskProvider>,
         windows: WindowSnapshotPublisher,
         driver_built: Arc<AtomicBool>,
+        shown: Mutex<Option<(Duration, Vec<WindowInfo>, bool)>>,
     }
 
     impl Gated {
@@ -838,7 +899,11 @@ mod tests {
                 built.store(true, Ordering::SeqCst);
                 Ok((Box::new(MockDriver { state, x11_mode: true }) as Box<dyn InputDriver>, CoordMode::X11I16))
             });
-            let privacy = InputPrivacy { provider: Arc::clone(&provider), max_snapshot_age: Duration::from_secs(5) };
+            let privacy = InputPrivacy {
+                provider: Arc::clone(&provider),
+                max_snapshot_age: Duration::from_secs(5),
+                settle: Duration::ZERO,
+            };
             let config = ExecutorConfig {
                 dry_run,
                 display: test_display(),
@@ -847,7 +912,7 @@ mod tests {
                 privacy: Some(privacy),
             };
             let exec = executor(config, Arc::new(OverlayState::new()), factory).unwrap();
-            Self { exec, driver, provider, windows, driver_built }
+            Self { exec, driver, provider, windows, driver_built, shown: Mutex::new(None) }
         }
 
         /// Fires `then` once, right after the driver's `after`-th event since the call.
@@ -862,7 +927,25 @@ mod tests {
         }
 
         async fn run(&self, cmd: &CommandBody) -> CommandExecutionResult {
+            self.refresh();
             self.exec.execute("gated", cmd).await
+        }
+
+        /// Publishes the windows last shown again, as old as they were shown, as the tracker does
+        /// between commands, so a command reads windows taken after the previous one's input.
+        fn refresh(&self) {
+            if let Some((age, windows, focus_known)) = self.shown.lock().unwrap().clone() {
+                self.publish(Instant::now() - age, windows, focus_known);
+            }
+        }
+
+        fn publish(&self, taken_at: Instant, windows: Vec<WindowInfo>, focus_known: bool) {
+            self.windows.publish_query(WindowQuery { taken_at, focus_known, ..query(windows) });
+        }
+
+        fn fail_windows(&self, reason: &str) {
+            *self.shown.lock().unwrap() = None;
+            self.windows.publish_failure(Instant::now(), reason);
         }
 
         async fn line(&self, line: &str) -> CommandExecutionResult {
@@ -887,7 +970,8 @@ mod tests {
         }
 
         fn show_at(&self, taken_at: Instant, windows: Vec<WindowInfo>, focus_known: bool) {
-            self.windows.publish_query(WindowQuery { taken_at, focus_known, ..query(windows) });
+            *self.shown.lock().unwrap() = Some((taken_at.elapsed(), windows.clone(), focus_known));
+            self.publish(taken_at, windows, focus_known);
         }
 
         fn curtain(&self, on: bool) {
@@ -895,6 +979,7 @@ mod tests {
         }
 
         async fn outcome(&self, id: &str, cmd: &CommandBody, approvals: &[InputApproval]) -> InputOutcome {
+            self.refresh();
             self.exec.execute_confirmable(id, cmd, None, approvals).await
         }
 
@@ -1184,7 +1269,7 @@ mod tests {
         gated.show_at(Instant::now(), vec![editor()], false);
         refused(&gated.line("type a").await, "window_tracking_unavailable");
         assert!(gated.line("click 200,150").await.ok);
-        gated.windows.publish_failure(Instant::now(), "query failed");
+        gated.fail_windows("query failed");
         refused(&gated.line("click 200,150").await, "window_tracking_unavailable");
         assert!(!gated.take_events().is_empty());
     }
@@ -1351,10 +1436,11 @@ mod tests {
         }));
         refused(&gated.line("click 1100,150").await, "denied_app");
         assert_eq!(gated.take_events(), [DriverEvent::Move { x: 1200, y: 200, coord: enigo::Coordinate::Abs }]);
-        gated.show_at(Instant::now() - Duration::from_secs(4), vec![focused(editor())], true);
-        on_event(Box::new(|| std::thread::sleep(Duration::from_millis(1500))));
-        refused(&gated.line("click 200,150").await, "window_tracking_unavailable");
-        assert_eq!(gated.take_events(), [DriverEvent::Move { x: 300, y: 200, coord: enigo::Coordinate::Abs }]);
+        let aging = Gated::new(deny_vault());
+        aging.show_at(Instant::now() - Duration::from_secs(4), vec![focused(editor())], true);
+        aging.driver.lock().unwrap().on_event = Some(Arc::new(|| std::thread::sleep(Duration::from_millis(1500))));
+        refused(&aging.line("click 200,150").await, "window_tracking_unavailable");
+        assert_eq!(aging.take_events(), [DriverEvent::Move { x: 300, y: 200, coord: enigo::Coordinate::Abs }]);
         let provider = Arc::clone(&gated.provider);
         gated.show(vec![focused(editor())]);
         on_event(Box::new(move || {
@@ -1475,7 +1561,11 @@ mod tests {
         let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, band()).unwrap();
         let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(windows.clone()));
         windows.publish_query(query(vec![focused(editor()), vault()]));
-        let privacy = InputPrivacy { provider: Arc::clone(&provider), max_snapshot_age: Duration::from_secs(5) };
+        let privacy = InputPrivacy {
+            provider: Arc::clone(&provider),
+            max_snapshot_age: Duration::from_secs(5),
+            settle: Duration::ZERO,
+        };
         let gate = Arc::new(PrivacyGate::new(privacy, test_display()));
         let cmd = parse_dsl_line("click").unwrap();
         let input = GateInput { coord_mode: CoordMode::X11I16, pointer: Pointer::At((300, 200)), held: Held::none() };
@@ -1518,10 +1608,11 @@ mod tests {
         let middle = command("click 700,150", |cmd| cmd.button = Some("middle".into()));
         let risky =
             [line("type ls"), line("press enter"), line("hotkey ctrl+shift+v"), line("hotkey shift+insert"), middle];
+        let left = |direction| DriverEvent::Button { button: Button::Left, direction };
         for (index, cmd) in risky.iter().enumerate() {
-            gated.hold_shift().await;
+            assert!(gated.line("hold left").await.ok);
             let request = asked(gated.outcome("risky", cmd, &[]).await);
-            assert_eq!(gated.take_events(), SHIFT_HELD, "{cmd:?}");
+            assert_eq!(gated.take_events(), [left(Direction::Press), left(Direction::Release)], "{cmd:?}");
             assert_eq!(
                 (request.command_id(), request.gate(), request.window(), request.revision()),
                 ("risky", InputGate::ConfirmOnTerminalType, WindowId(3), gated.revision()),
@@ -1569,6 +1660,7 @@ mod tests {
         assert_ne!(renewed.revision(), revision);
 
         assert!(gated.take_events().is_empty());
+        gated.refresh();
         let refused_here = gated.exec.execute_cancellable("plain", &typing, None).await;
         refused(&refused_here, "confirmation_unavailable");
 
@@ -1589,15 +1681,6 @@ mod tests {
         let approval = asked(gated.outcome("typing", &typing, &[]).await).approve();
         gated.show(vec![focused(editor()), terminal(3)]);
         refused(&ran(gated.outcome("typing", &typing, &[approval]).await), "confirmation_unavailable");
-        assert!(gated.take_events().is_empty());
-
-        gated.show(vec![editor(), focused(terminal(3))]);
-        assert!(gated.line("hold ctrl").await.ok);
-        gated.take_events();
-        let paste = line("press v");
-        let approval = asked(gated.outcome("paste", &paste, &[]).await).approve();
-        assert_eq!(gated.take_events(), [DriverEvent::Key { key: Key::Control, direction: Direction::Release }]);
-        refused(&ran(gated.outcome("paste", &paste, &[approval]).await), "confirmation_unavailable");
         assert!(gated.take_events().is_empty());
 
         let gated = Gated::new(gates(|gates| gates.confirm_on_app_switch = true));
@@ -1626,6 +1709,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_held_key_refuses_an_ask_since_releasing_it_would_change_the_command() {
+        let release = |key| DriverEvent::Key { key, direction: Direction::Release };
+        let gated = Gated::new(gates(|gates| gates.confirm_on_terminal_type = true));
+        gated.show(vec![editor(), focused(terminal(3))]);
+        for (hold, key, cmd) in [("hold shift", Key::Shift, "press enter"), ("hold ctrl", Key::Control, "press v")] {
+            assert!(gated.line(hold).await.ok);
+            gated.take_events();
+            refused(&ran(gated.outcome("held", &line(cmd), &[]).await), "confirmation_unavailable");
+            assert_eq!(gated.take_events(), [release(key)], "{cmd}");
+        }
+        asked(gated.outcome("held", &line("press enter"), &[]).await);
+
+        let gated = Gated::new(gates(|gates| gates.confirm_on_app_switch = true));
+        gated.show(vec![focused(editor()), vault()]);
+        assert!(gated.line("type a").await.ok);
+        assert!(gated.line("hold ctrl").await.ok);
+        gated.take_events();
+        let link = line("click 1100,150");
+        refused(&ran(gated.outcome("link", &link, &[]).await), "confirmation_unavailable");
+        assert_eq!(gated.take_events(), [release(Key::Control)]);
+        assert_eq!(asked(gated.outcome("link", &link, &[]).await).gate(), InputGate::ConfirmOnAppSwitch);
+    }
+
+    #[tokio::test]
+    async fn a_command_reads_windows_taken_after_the_input_or_approval_before_it() {
+        let gated = Gated::new(gates(|gates| gates.confirm_on_terminal_type = true));
+        let typing = line("type ls");
+        let tracker_shows = |windows: Vec<WindowInfo>| {
+            let publisher = gated.windows.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                publisher.publish_query(query(windows));
+            })
+        };
+        gated.show(vec![focused(editor()), terminal(3)]);
+        assert!(gated.line("click 800,150").await.ok);
+        let focus_follows = tracker_shows(vec![editor(), focused(terminal(3))]);
+        let request = asked(gated.exec.execute_confirmable("typing", &typing, None, &[]).await);
+        focus_follows.await.unwrap();
+        assert_eq!(request.window(), WindowId(3));
+
+        gated.show(vec![editor(), focused(terminal(3))]);
+        let approval = asked(gated.outcome("typing", &typing, &[]).await).approve();
+        let answered_elsewhere = tracker_shows(vec![focused(editor()), terminal(3)]);
+        let retried = gated.exec.execute_confirmable("typing", &typing, None, &[approval]).await;
+        answered_elsewhere.await.unwrap();
+        refused(&ran(retried), "confirmation_unavailable");
+        assert_eq!(
+            gated.take_events(),
+            [
+                DriverEvent::Move { x: 900, y: 200, coord: enigo::Coordinate::Abs },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Release }
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hotkey_is_checked_at_every_key_it_presses() {
+        let gated = Gated::new(PrivacyPolicy {
+            input_gates: InputGateConfig {
+                confirm_on_terminal_type: true,
+                denied_hotkeys: [Hotkey::parse("ctrl+c").unwrap()].into_iter().collect(),
+                ..InputGateConfig::default()
+            },
+            ..PrivacyPolicy::default()
+        });
+        gated.show(vec![editor(), focused(terminal(3))]);
+        for cmd in ["hotkey enter+a", "hotkey ctrl+v+a", "hotkey shift+insert+a"] {
+            assert_eq!(asked(gated.outcome("chord", &line(cmd), &[]).await).gate(), InputGate::ConfirmOnTerminalType);
+        }
+        refused(&gated.line("hotkey ctrl+c+a").await, "denied_hotkey");
+        assert!(gated.take_events().is_empty());
+    }
+
+    #[tokio::test]
     async fn an_approval_stays_spent_when_held_input_is_not_released_before_the_next_ask() {
         let typing = line("type ls");
         for cancel in [false, true] {
@@ -1638,15 +1797,15 @@ mod tests {
             gated.show(vec![editor(), focused(terminal(3))]);
             let approvals = [asked(gated.outcome("first", &typing, &[]).await).approve()];
             gated.show(vec![focused(editor()), terminal(3)]);
-            gated.hold_shift().await;
+            assert!(gated.line("hold left").await.ok);
             gated.show(vec![editor(), focused(terminal(3))]);
             if cancel {
                 let (released, reached_release) = oneshot::channel();
                 let (resume, paused) = mpsc::channel();
                 {
                     let mut driver = gated.driver.lock().unwrap();
-                    driver.fail_on_key = Some((Key::Shift, Direction::Release, "release failed".into()));
-                    driver.pause_key_release = Some((released, paused));
+                    driver.fail_on_button = Some((Button::Left, Direction::Release, "release failed".into()));
+                    driver.pause_release = Some((released, paused));
                 }
                 tokio::select! {
                     _ = gated.outcome("first", &typing, &approvals) => panic!("finished before cancellation"),
@@ -1654,9 +1813,9 @@ mod tests {
                 }
                 resume.send(()).unwrap();
             } else {
-                gated.driver.lock().unwrap().stuck_key = Some(Key::Shift);
+                gated.driver.lock().unwrap().stuck_button = Some(Button::Left);
                 refused(&ran(gated.outcome("first", &typing, &approvals).await), "release_uncertain");
-                gated.driver.lock().unwrap().stuck_key = None;
+                gated.driver.lock().unwrap().stuck_button = None;
             }
             assert!(gated.line("release").await.ok);
             let again = asked(gated.outcome("first", &typing, &approvals).await);
@@ -1675,7 +1834,7 @@ mod tests {
         assert!(ran(gated.outcome("sibling", &line("type b"), &[]).await).ok);
 
         gated.show(vec![focused(editor()), vault()]);
-        gated.hold_shift().await;
+        assert!(gated.line("hold left").await.ok);
         gated.take_events();
         gated.show(vec![editor(), focused(vault())]);
         let request = asked(gated.outcome("switch", &line("type c"), &[]).await);
@@ -1683,7 +1842,7 @@ mod tests {
             (request.gate(), request.window(), request.app()),
             (InputGate::ConfirmOnAppSwitch, WindowId(1), Some(VAULT))
         );
-        assert_eq!(gated.take_events(), SHIFT_HELD[1..]);
+        assert_eq!(gated.take_events(), [DriverEvent::Button { button: Button::Left, direction: Direction::Release }]);
         assert!(ran(gated.outcome("switch", &line("type c"), &[request.approve()]).await).ok);
         assert!(ran(gated.outcome("stay", &line("type d"), &[]).await).ok);
 
@@ -1752,10 +1911,13 @@ mod tests {
         windows: Vec<WindowInfo>,
         pointer: Option<(i32, i32)>,
         sent: Vec<X11VerifiedPointerAction>,
+        moves: Vec<(i32, i32)>,
     }
 
     /// A session whose X11 pointer input goes through a stand-in for the server grab, which
-    /// reads `Grab::windows` and `Grab::pointer` and records each action it would send.
+    /// reads `Grab::windows` and `Grab::pointer` and records each action it would send. Each of
+    /// `Grab::moves` is a later grab of the same command, as a long scroll takes, with the
+    /// pointer read there.
     #[cfg(target_os = "linux")]
     fn grabbing(policy: PrivacyPolicy) -> (Gated, Arc<Mutex<Grab>>) {
         let grab = Arc::new(Mutex::new(Grab::default()));
@@ -1775,9 +1937,12 @@ mod tests {
                 root_size: Some((right, bottom)),
                 windows: Some(Ok(query(grab.windows.clone()))),
             };
-            let action = validate(&snapshot, grab.pointer)
-                .map_err(|error| X11DispatchError { error, unreleased_button: None })?;
-            grab.sent.push(action);
+            let pointers: Vec<_> = std::iter::once(grab.pointer).chain(grab.moves.drain(..).map(Some)).collect();
+            for pointer in pointers {
+                let action = validate(&snapshot, pointer)
+                    .map_err(|error| X11DispatchError { error, unreleased_button: None })?;
+                grab.sent.push(action);
+            }
             Ok(())
         });
         let gated = Gated::build(policy, false, move |config, overlay, factory| {
@@ -1864,6 +2029,23 @@ mod tests {
         assert!(regions.line("click 100,100").await.ok);
         assert!(!regions.take_events().is_empty());
         assert!(grab.lock().unwrap().sent.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_later_grab_that_leaves_the_approved_app_refuses_the_rest() {
+        let (gated, grab) = grabbing(gates(|gates| gates.confirm_on_app_switch = true));
+        gated.show(vec![focused(editor()), vault()]);
+        grab.lock().unwrap().windows = vec![focused(editor()), vault()];
+        assert!(gated.line("type a").await.ok);
+        grab.lock().unwrap().pointer = Some((1200, 200));
+        let scroll: CommandBody = serde_json::from_str(r#"{"type":"scroll","dy":40}"#).unwrap();
+        let request = asked(gated.outcome("scroll", &scroll, &[]).await);
+        assert_eq!((request.gate(), request.window()), (InputGate::ConfirmOnAppSwitch, WindowId(1)));
+        grab.lock().unwrap().moves = vec![(300, 200)];
+        let scrolled = ran(gated.outcome("scroll", &scroll, &[request.approve()]).await);
+        refused(&scrolled, "confirmation_unavailable");
+        assert_eq!(grab.lock().unwrap().sent.len(), 1);
     }
 
     #[cfg(target_os = "linux")]
