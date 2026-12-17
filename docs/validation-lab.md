@@ -304,7 +304,7 @@ names a category and nothing else:
 | `local_interrupt` | SIGINT or Ctrl+C reached the process. `source=terminal` means the terminal turned a Ctrl+C keystroke into the signal; `source=process` means another process sent it; `source=unknown` means the runner cannot tell |
 | `explicit_quit` | `/quit`, or a GUI or MCP host stopped the session |
 | `remote_close` | the peer sent `stop`, `hangup` or `session.closed`, or closed the connection |
-| `failure` | the session ended with an error |
+| `failure` | the session ended with an error, including a server error that arrives as the connection closes |
 | `unknown` | the session ended without anything the runner could attribute, such as capture ending |
 
 On Linux the source comes from the `si_code` of the SIGINT. The kernel
@@ -345,7 +345,7 @@ waits for the CLI's PipeWire video nodes to disappear.
 The runs show that an injected Ctrl+C stops the CLI only when the CLI's
 own terminal has keyboard focus, including when the peer's click moved
 focus there just before the shortcut. The terminal then raises SIGINT
-exactly as it does for a Ctrl+C typed on the local keyboard, so the
+the same way it does for a Ctrl+C typed on the local keyboard, so the
 signal's origin cannot tell the two apart.
 
 ## Ghost isolation
