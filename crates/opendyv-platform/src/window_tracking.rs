@@ -986,11 +986,10 @@ impl ProtectedSet {
             if Self::needs_window_tracking(policy, context.excluded_workspaces, context.excluded_displays, context.now)
             {
                 let snapshot = snapshot.ok_or(WindowSourceUnavailable::Missing)?;
-                snapshot.check_fresh(context.now, context.max_snapshot_age)?;
+                snapshot.check_fresh(context.pixels_at, context.max_snapshot_age)?;
                 if policy.shields.mask_notifications && !snapshot.popups_known() {
                     return Err(WindowSourceUnavailable::NotificationsUntracked);
                 }
-                snapshot.check_fresh(context.pixels_at, context.max_snapshot_age)?;
                 Resolver::new(policy, snapshot, context).resolve()
             } else {
                 Self::default()
@@ -2462,5 +2461,14 @@ mod tests {
         assert!(matches!(resolve_bracket(&policy, &[old, fresh], at), Err(WindowSourceUnavailable::Stale { .. })));
         assert_eq!(resolve_bracket(&policy, &[], at), Err(WindowSourceUnavailable::Missing));
         assert_eq!(resolve_bracket(&PrivacyPolicy::default(), &[], at), Ok(ProtectedSet::default()));
+    }
+
+    #[test]
+    fn a_bracket_is_judged_fresh_against_the_pixels_not_the_encode_time() {
+        let policy = policy_with(vec![deny("Vault", "org.example.Vault")], AutoShieldConfig::default());
+        let pixels_at = Instant::now() - LIMIT * 3;
+        let windows = vec![app(1, 0, WindowRect::new(0, 0, 10, 10), "org.example.Vault")];
+        let bracket = [reading(1, pixels_at - ms(50), windows.clone()), reading(2, pixels_at + ms(10), windows)];
+        assert!(resolve_bracket(&policy, &bracket, pixels_at).unwrap().protects(5, 5));
     }
 }
