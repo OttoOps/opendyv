@@ -373,6 +373,22 @@ fn failed_window_source_streams_black_idrs_until_it_recovers() {
 }
 
 #[test]
+fn a_new_mask_stage_clears_the_failure_an_earlier_one_left() {
+    let source = (640, 360);
+    let blocks = blocks(source);
+    let windows = Windows::default();
+    windows.fail();
+    let provider = windows.provider(deny_vault());
+    masked(source, 640, vec![with_blocks(source, &blocks)], &provider).capture_and_encode().unwrap();
+    assert!(provider.health().fail_closed().is_some());
+
+    windows.show(&blocks);
+    let frame = masked(source, 640, vec![with_blocks(source, &blocks)], &provider).capture_and_encode().unwrap();
+    assert_eq!(magenta_pixels(&decode(&mut Decoder::new().unwrap(), &frame)), 0);
+    assert_eq!(provider.health().fail_closed(), None);
+}
+
+#[test]
 fn missing_or_stale_window_sources_fail_closed() {
     let source = (640, 360);
     let blocks = blocks(source);
