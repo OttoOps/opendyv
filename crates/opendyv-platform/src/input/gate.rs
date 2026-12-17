@@ -546,6 +546,12 @@ impl PrivacyGate {
                 view.set.add_redactions(&reading.rects);
                 password = Some(&*reading);
             }
+            if is_keyboard(cmd)
+                && let Err(error) = view.check_lens_focus()
+            {
+                *self.noted.lock().unwrap_or_else(|e| e.into_inner()) = view.noted.take();
+                return Err(error);
+            }
         }
         if !is_keyboard(cmd)
             && view.is_spatial()
@@ -836,7 +842,8 @@ impl View {
     }
 
     /// Whether some of `bounds` inside the lens `area` and the display is left unmasked by the
-    /// lens's `masks` and the policy's masks and spotlights. Too many pieces to count is `false`.
+    /// lens's `masks`, the policy's masks and spotlights, and the last encoded frame's masks, which
+    /// round outward to whole pixels. Too many pieces to count is `false`.
     fn shows_some_of(&self, bounds: WindowRect, area: WindowRect, masks: &[ProtectedRect]) -> bool {
         let Some(inside) = bounds.intersection(&area).and_then(|inside| inside.intersection(&self.display)) else {
             return false;
@@ -844,9 +851,11 @@ impl View {
         let cuts = masks.iter().chain(self.set.rects()).map(|protected| &protected.rect);
         let Some(pieces) = inside.uncovered_exactly(cuts) else { return false };
         let spotlights = self.set.spotlights();
-        pieces
-            .iter()
-            .any(|piece| spotlights.is_empty() || spotlights.iter().any(|lit| piece.intersection(lit).is_some()))
+        let lit = pieces.iter().flat_map(|piece| {
+            let whole = spotlights.is_empty().then_some(*piece);
+            whole.into_iter().chain(spotlights.iter().filter_map(|lit| piece.intersection(lit)))
+        });
+        lit.into_iter().any(|piece| self.frame.as_ref().is_none_or(|frame| frame.shows_some_of(piece)))
     }
 
     fn check_window(&self, window: &WindowInfo) -> Result<(), PlatformError> {
@@ -913,6 +922,9 @@ impl View {
         }
         let fresh = self.snapshot.as_ref().filter(|snapshot| snapshot.check_fresh(self.now, self.max_age).is_ok());
         let Some(snapshot) = fresh else { return blocked(BlockReason::WindowTrackingUnavailable) };
+        if !lens.shows_workspace_of(snapshot) {
+            return outside(None);
+        }
         let mut above = Vec::new();
         let windows = snapshot.windows();
         let shown = |window: &&WindowInfo| window.is_shown() && self.overlay != Some(window.id);
@@ -2709,6 +2721,37 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn keyboard_input_needs_the_window_in_the_encoded_frame_and_past_redactions() {
+            let (gated, _slot) = lensed(false);
+            let publish = |exclusion: (u32, u32, u32, u32)| {
+                let (x0, y0, x1, y1) = exclusion;
+                let mask = EncodedMask::excluding((1000, 800), vec![crate::privacy::PixelRect { x0, y0, x1, y1 }]);
+                let area = DesktopRect::from_origin_size(150.0, 100.0, 500.0, 400.0);
+                let frame = FrameMask { revision: 0, protect_epoch: 0, snapshot_serial: None, area, mask };
+                gated.provider.health().publish_frame_mask(Arc::new(frame));
+            };
+            publish((0, 0, 1000, 800));
+            refused(&gated.line("type a").await, "outside_geofence");
+            publish((0, 0, 500, 800));
+            assert!(gated.line("type a").await.ok);
+            gated.take_events();
+
+            let mut policy = PrivacyPolicy::default();
+            policy.shields.mask_password_fields = true;
+            let gated = Gated::with(policy, false);
+            gated.show(vec![focused(editor()), vault()]);
+            let slot = gated.exec.lens().unwrap();
+            slot.show(EDITOR_ID, editor().bounds, frame(1000, 800)).unwrap();
+            let redacting =
+                |rect| crate::privacy::a11y::Reading { rects: vec![(rect, "Password")], focused: Some(false) };
+            gated.provider.set_password_reading(Ok(redacting(editor().bounds)));
+            refused(&gated.line("type a").await, "outside_geofence");
+            assert_eq!(gated.take_events(), []);
+            gated.provider.set_password_reading(Ok(redacting(WindowRect::new(160, 110, 50, 20))));
+            assert!(gated.line("type a").await.ok);
+        }
+
+        #[tokio::test]
         async fn keyboard_input_reaches_only_a_focused_window_the_lens_holds() {
             let (gated, slot) = lensed(false);
             for line in ["type notes", "press enter", "hotkey ctrl+s", "hold shift", "release"] {
@@ -2735,9 +2778,19 @@ mod tests {
             let on = |id: u64, workspace: &str| WindowInfo { workspace: Some(workspace.into()), ..terminal(id) };
             slot.show(LensTarget::Workspace("2".into()), WindowRect::new(100, 50, 1920, 1080), frame(1920, 1080))
                 .unwrap();
-            gated.show(vec![focused(on(5, "2")), on(6, "3")]);
+            let showing = |workspace: &str, windows: Vec<WindowInfo>| {
+                *gated.shown.lock().unwrap() = None;
+                let bounds = WindowRect::new(100, 50, 1920, 1080);
+                let shown_workspaces = vec![ShownWorkspace { name: workspace.into(), bounds }];
+                gated.windows.publish_query(WindowQuery { shown_workspaces, ..query(windows) });
+            };
+            showing("2", vec![focused(on(5, "2")), on(6, "3")]);
             assert!(gated.line("type notes").await.ok);
-            gated.show(vec![on(5, "2"), focused(on(6, "3"))]);
+            showing("2", vec![on(5, "2"), focused(on(6, "3"))]);
+            refused(&gated.line("type notes").await, "outside_geofence");
+            showing("3", vec![focused(on(5, "2")), on(6, "3")]);
+            refused(&gated.line("type notes").await, "outside_geofence");
+            gated.show(vec![focused(on(5, "2")), on(6, "3")]);
             refused(&gated.line("type notes").await, "outside_geofence");
 
             let by_app = AppMatch { app_id: Some(EDITOR.into()), ..AppMatch::default() };
