@@ -3904,12 +3904,11 @@ where
     F: Future<Output = ()>,
 {
     let finished = capture.as_ref().map(|worker| worker.finished.clone());
-    let end = config.end.clone();
     let shutdown = async move {
         if let Some(mut state) = finished {
             tokio::select! {
                 _ = shutdown => {},
-                _ = state.changed() => end.record(ShutdownReason::Unknown),
+                _ = state.changed() => {},
             }
         } else {
             shutdown.await;
@@ -3944,6 +3943,7 @@ where
         safety_blocked: false,
     };
     let mut input = StartupInput::default();
+    let mut closed_remotely = false;
     let mut started = async {
         if capture.is_some() {
             loop {
@@ -3951,7 +3951,7 @@ where
                     biased;
                     _ = &mut busy.shutdown => return Ok(false),
                     _ = wait_for_closed(busy.closed) => {
-                        config.end.record(ShutdownReason::RemoteClose);
+                        closed_remotely = true;
                         return Ok(false);
                     }
                     proceed = input.next(busy.stdin, busy.deferred) => {
@@ -3972,10 +3972,7 @@ where
                                 result.map_err(|_| anyhow!("failed to send the first video frame"))?;
                                 break;
                             }
-                            MediaItem::Video(VideoActivity::Closed) => {
-                                config.end.record(ShutdownReason::Unknown);
-                                return Ok(false);
-                            }
+                            MediaItem::Video(VideoActivity::Closed) => return Ok(false),
                             other => handle_media_item(busy.session, &mut video, busy.audio, other),
                         }
                     }
@@ -3997,7 +3994,7 @@ where
             biased;
             _ = &mut busy.shutdown => Ok(false),
             _ = wait_for_closed(busy.closed) => {
-                config.end.record(ShutdownReason::RemoteClose);
+                closed_remotely = true;
                 Ok(false)
             }
             result = startup => result,
@@ -4028,7 +4025,7 @@ where
             biased;
             _ = &mut busy.shutdown => Ok(false),
             _ = wait_for_closed(busy.closed) => {
-                config.end.record(ShutdownReason::RemoteClose);
+                closed_remotely = true;
                 Ok(false)
             }
             result = drive_startup_step(busy.session, busy.audio, busy.stdin, busy.deferred, &mut input, submit) => result,
@@ -4045,11 +4042,10 @@ where
     }
     while connected && busy.exit.is_none() {
         if capture.as_ref().is_some_and(|worker| worker.finished.has_changed().is_err()) {
-            config.end.record(ShutdownReason::Unknown);
             break;
         }
         if *busy.closed.borrow() {
-            config.end.record(ShutdownReason::RemoteClose);
+            closed_remotely = true;
             config.print_line(format_args!("Session transport closed."));
             break;
         }
@@ -4080,7 +4076,7 @@ where
                     break;
                 }
                 _ = wait_for_closed(busy.closed) => {
-                    config.end.record(ShutdownReason::RemoteClose);
+                    closed_remotely = true;
                     config.print_line(format_args!("Session transport closed."));
                     break;
                 }
@@ -4095,7 +4091,7 @@ where
                 }
                 ev = config.next_event(busy.session) => {
                     let Some(event) = ev else {
-                        config.end.record(ShutdownReason::RemoteClose);
+                        closed_remotely = true;
                         config.print_line(format_args!("Session stream closed."));
                         break;
                     };
@@ -4352,7 +4348,7 @@ where
                 )
                 .await;
                 if terminal_executed {
-                    config.end.record(ShutdownReason::RemoteClose);
+                    closed_remotely = true;
                     break;
                 }
             }
@@ -4390,11 +4386,7 @@ where
         busy.drain().await;
     }
     drop(video);
-    match busy.exit {
-        Some(SessionExit::Closed | SessionExit::Terminal(_)) => config.end.record(ShutdownReason::RemoteClose),
-        Some(SessionExit::Fatal(_)) => config.end.record(ShutdownReason::Failure),
-        Some(SessionExit::Local) | None => {}
-    }
+    closed_remotely |= matches!(busy.exit, Some(SessionExit::Closed | SessionExit::Terminal(_)));
     let cancelled = matches!(busy.exit, Some(SessionExit::Local));
     let exit_result = match busy.exit {
         Some(SessionExit::Terminal(batch)) => {
@@ -4412,6 +4404,9 @@ where
     let teardown_err =
         teardown_session(session, executor, capture, audio, stdin_rx, stdin_handle, &config, &mut pending_events).await;
     let result = exit_result.and(teardown_err.map_or(Ok(()), Err));
+    if closed_remotely && result.is_ok() {
+        config.end.record(ShutdownReason::RemoteClose);
+    }
     config.emit(SessionEvent::Ended { ok: connected && result.is_ok() && !cancelled });
     result
 }
@@ -5786,6 +5781,7 @@ pub(crate) mod tests {
             ("startup quit", ShutdownReason::ExplicitQuit),
             ("session closed", ShutdownReason::RemoteClose),
             ("transport closed", ShutdownReason::RemoteClose),
+            ("transport closed with an error", ShutdownReason::Failure),
             ("stream ended", ShutdownReason::RemoteClose),
             ("stop", ShutdownReason::RemoteClose),
             ("hangup", ShutdownReason::RemoteClose),
@@ -5808,6 +5804,11 @@ pub(crate) mod tests {
                     ev_tx.send(closed).await.ok()
                 }
                 "transport closed" => closed_tx.send(true).ok(),
+                "transport closed with an error" => {
+                    let error = ServerEvent::Error { code: Some("lab".into()), message: None };
+                    session.disconnect_diagnostics.lock().unwrap().push_back(error);
+                    closed_tx.send(true).ok()
+                }
                 "stream ended" => {
                     drop(ev_tx);
                     Some(())
