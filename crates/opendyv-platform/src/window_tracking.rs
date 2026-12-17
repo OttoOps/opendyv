@@ -373,6 +373,10 @@ pub struct WindowQuery {
     /// The tracker knows which window has keyboard focus, or that none has. When false, no
     /// window may be marked focused, and rules that depend on focus assume the worst.
     pub focus_known: bool,
+    /// The reading lists every surface that can show pixels: menus, tooltips and notifications as
+    /// well as top-level windows. When false, a protected window's popups can appear anywhere on
+    /// its output, and the notification shield cannot work.
+    pub popups_known: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -401,6 +405,10 @@ pub enum WindowSourceUnavailable {
     Stale { age: Duration, limit: Duration },
     #[error("window tracking cannot tell which window has keyboard focus")]
     FocusUnknown,
+    #[error(
+        "window tracking cannot see notifications on this desktop; mask the notification corner with a region instead"
+    )]
+    NotificationsUntracked,
 }
 
 /// One published tracker reading. A failed query is a snapshot whose capability is
@@ -413,6 +421,7 @@ pub struct WindowSnapshot {
     windows: Vec<WindowInfo>,
     focused: Option<WindowId>,
     focus_known: bool,
+    popups_known: bool,
     shown_workspaces: Vec<ShownWorkspace>,
 }
 
@@ -446,6 +455,7 @@ impl WindowSnapshot {
             windows,
             focused: focus,
             focus_known: query.focus_known,
+            popups_known: query.popups_known,
             shown_workspaces: query.shown_workspaces,
         })
     }
@@ -458,6 +468,7 @@ impl WindowSnapshot {
             windows: Vec::new(),
             focused: None,
             focus_known: false,
+            popups_known: false,
             shown_workspaces: Vec::new(),
         }
     }
@@ -485,6 +496,10 @@ impl WindowSnapshot {
 
     pub fn shown_workspaces(&self) -> &[ShownWorkspace] {
         &self.shown_workspaces
+    }
+
+    pub fn popups_known(&self) -> bool {
+        self.popups_known
     }
 
     pub fn window(&self, id: WindowId) -> Option<&WindowInfo> {
@@ -758,6 +773,9 @@ impl ProtectedSet {
             {
                 let snapshot = snapshot.ok_or(WindowSourceUnavailable::Missing)?;
                 snapshot.check_fresh(context.now, context.max_snapshot_age)?;
+                if policy.shields.mask_notifications && !snapshot.popups_known() {
+                    return Err(WindowSourceUnavailable::NotificationsUntracked);
+                }
                 Resolver::new(policy, snapshot, context).resolve()
             } else {
                 Self::default()
@@ -938,6 +956,7 @@ impl<'a> Resolver<'a> {
             self.inherit(&mut decided, ProtectionReason::UnownedPopup, HIDDEN_WINDOW_LABEL);
         }
         let mut set = ProtectedSet::default();
+        let mut exposed = Vec::new();
         for (index, (window, protection)) in windows.iter().zip(decided).enumerate() {
             let Some(protection) = protection else { continue };
             if unknown[index] && !self.firmly_held(index) {
@@ -947,8 +966,14 @@ impl<'a> Resolver<'a> {
                 for rect in self.visible_pieces(index, window.bounds) {
                     set.rects.push(ProtectedRect { rect, window: Some(window.id), protection: protection.clone() });
                 }
+                if protection.reason != ProtectionReason::SelfWindow {
+                    exposed.push((window.bounds, protection.label.clone()));
+                }
             }
             set.windows.insert(window.id, protection);
+        }
+        if !self.snapshot.popups_known() {
+            self.cover_outputs(&mut set, &exposed);
         }
         for workspace in self.snapshot.shown_workspaces() {
             if self.context.excluded_workspaces.contains(&workspace.name) && !workspace.bounds.is_empty() {
@@ -964,6 +989,35 @@ impl<'a> Resolver<'a> {
             }
         }
         set
+    }
+
+    /// Without popups in the reading, a shown protected window's menus and tooltips can appear
+    /// anywhere on its output, so every shown workspace it touches is protected, or the bound
+    /// display when it touches none. opendyv's own windows open no popups.
+    fn cover_outputs(&self, set: &mut ProtectedSet, exposed: &[(WindowRect, String)]) {
+        for (bounds, label) in exposed {
+            let mut outputs: Vec<WindowRect> = self
+                .snapshot
+                .shown_workspaces()
+                .iter()
+                .map(|workspace| workspace.bounds)
+                .filter(|output| output.intersection_area(bounds) > 0)
+                .collect();
+            if outputs.is_empty() {
+                outputs.push(WindowRect::from(self.context.display));
+            }
+            for rect in outputs {
+                let covered = set.rects.iter().any(|protected| {
+                    protected.window.is_none()
+                        && protected.rect == rect
+                        && protected.protection.reason == ProtectionReason::UnownedPopup
+                });
+                if !covered && !rect.is_empty() {
+                    let protection = Protection::new(ProtectionReason::UnownedPopup, label);
+                    set.rects.push(ProtectedRect { rect, window: None, protection });
+                }
+            }
+        }
     }
 
     fn inherit(&self, decided: &mut [Option<Protection>], reason: ProtectionReason, label: &str) {
@@ -1062,6 +1116,7 @@ mod tests {
             windows,
             shown_workspaces: Vec::new(),
             focus_known: true,
+            popups_known: true,
         }
     }
 
@@ -1142,6 +1197,95 @@ mod tests {
             serde_json::to_value(WindowTrackingCapability::IdentityOnly).unwrap()["capability"],
             "identity_only"
         );
+    }
+
+    fn without_popups(windows: Vec<WindowInfo>, outputs: &[(&str, WindowRect)]) -> WindowSnapshot {
+        let shown_workspaces =
+            outputs.iter().map(|&(name, bounds)| ShownWorkspace { name: name.into(), bounds }).collect();
+        WindowSnapshot::new(1, WindowQuery { popups_known: false, shown_workspaces, ..query(windows) }).unwrap()
+    }
+
+    fn output_masks(set: &ProtectedSet) -> Vec<(WindowRect, ProtectionReason, String)> {
+        set.rects()
+            .iter()
+            .filter(|protected| protected.window.is_none())
+            .map(|protected| (protected.rect, protected.protection.reason, protected.protection.label.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn untracked_popups_make_a_shown_protected_window_cover_its_outputs() {
+        let left = WindowRect::new(0, 0, 1920, 1080);
+        let right = WindowRect::new(1920, 0, 1920, 1080);
+        let outputs = [("1", left), ("2", right)];
+        let policy = policy_with(vec![deny("Vault", "vault")], AutoShieldConfig::default());
+
+        let vault = app(1, 0, WindowRect::new(100, 100, 400, 300), "vault");
+        let editor = app(2, 1, WindowRect::new(2000, 100, 400, 300), "editor");
+        let set = resolve(&policy, &without_popups(vec![vault.clone(), editor.clone()], &outputs));
+        assert_eq!(output_masks(&set), [(left, ProtectionReason::UnownedPopup, "Vault".to_owned())]);
+        assert_eq!(set.window(WindowId(1)).unwrap().reason, ProtectionReason::DeniedApp);
+        assert!(set.protects(1000, 900) && !set.protects(2500, 900));
+
+        let straddling = app(1, 0, WindowRect::new(1800, 100, 400, 300), "vault");
+        let set = resolve(&policy, &without_popups(vec![straddling, editor.clone()], &outputs));
+        let covered: Vec<_> = output_masks(&set).into_iter().map(|(rect, _, _)| rect).collect();
+        assert_eq!(covered, [left, right]);
+
+        let hidden = WindowInfo { is_visible: false, ..vault.clone() };
+        let set = resolve(&policy, &without_popups(vec![hidden, editor.clone()], &outputs));
+        assert!(output_masks(&set).is_empty() && set.window(WindowId(1)).is_some());
+
+        let set = resolve(&policy, &without_popups(vec![vault.clone(), editor.clone()], &[]));
+        assert_eq!(
+            output_masks(&set),
+            [(WindowRect::from(&display(1, 0)), ProtectionReason::UnownedPopup, "Vault".to_owned())]
+        );
+
+        let tracked = WindowSnapshot::new(
+            1,
+            WindowQuery {
+                shown_workspaces: vec![ShownWorkspace { name: "1".into(), bounds: left }],
+                ..query(vec![vault, editor])
+            },
+        )
+        .unwrap();
+        assert!(output_masks(&resolve(&policy, &tracked)).is_empty());
+    }
+
+    #[test]
+    fn untracked_popups_leave_opendyvs_own_windows_to_their_bounds() {
+        let shields = AutoShieldConfig { mask_self: true, ..AutoShieldConfig::default() };
+        let policy = policy_with(Vec::new(), shields);
+        let own = WindowInfo { is_self: true, ..app(1, 0, WindowRect::new(100, 100, 400, 300), "opendyv") };
+        let set = resolve(&policy, &without_popups(vec![own], &[("1", WindowRect::new(0, 0, 1920, 1080))]));
+        assert_eq!(set.window(WindowId(1)).unwrap().reason, ProtectionReason::SelfWindow);
+        assert!(output_masks(&set).is_empty());
+        assert!(set.protects(150, 150) && !set.protects(900, 900));
+    }
+
+    #[test]
+    fn the_notification_shield_refuses_a_reading_without_popups() {
+        let shields = AutoShieldConfig { mask_notifications: true, ..AutoShieldConfig::default() };
+        let policy = policy_with(Vec::new(), shields);
+        let editor = app(1, 0, WindowRect::new(0, 0, 400, 300), "editor");
+        let untracked = without_popups(vec![editor.clone()], &[]);
+        let known = KnownWindows::seeded_from(&untracked);
+        let context = ResolveContext {
+            now: Instant::now(),
+            display: &display(1, 0),
+            max_snapshot_age: LIMIT,
+            known_windows: &known,
+            excluded_workspaces: &BTreeSet::new(),
+            excluded_displays: &[],
+        };
+        assert_eq!(
+            ProtectedSet::resolve(&policy, Some(&untracked), &context),
+            Err(WindowSourceUnavailable::NotificationsUntracked)
+        );
+        assert!(ProtectedSet::resolve(&policy, Some(&snapshot(vec![editor])), &context).is_ok());
+        let quiet = policy_with(Vec::new(), AutoShieldConfig::default());
+        assert!(ProtectedSet::resolve(&quiet, Some(&untracked), &context).is_ok());
     }
 
     #[test]

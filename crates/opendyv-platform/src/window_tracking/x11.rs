@@ -603,7 +603,14 @@ fn assemble(root: &RootState, top_levels: &[TopLevel], displays: &[DisplayInfo],
         .map(|desktop| ShownWorkspace { name: desktop_name(desktop, &root.desktop_names), bounds: root.bounds })
         .into_iter()
         .collect();
-    WindowQuery { taken_at, capability: WindowTrackingCapability::Full, windows, shown_workspaces, focus_known }
+    WindowQuery {
+        taken_at,
+        capability: WindowTrackingCapability::Full,
+        windows,
+        shown_workspaces,
+        focus_known,
+        popups_known: true,
+    }
 }
 
 fn desktop_name(desktop: u32, names: &[String]) -> String {
