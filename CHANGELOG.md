@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0](https://github.com/OttoOps/opendyv/compare/v0.27.0...v0.28.0) - 2026-12-17
+
+### Added
+
+- *(platform)* mask frames before H.264 encoding
+
+### Fixed
+
+- *(platform)* clear failures a past stage left
+- *(platform)* map mask edges to their own pixel
+
 ## [0.27.0](https://github.com/OttoOps/opendyv/compare/v0.26.0...v0.27.0) - 2026-12-17
 
 ### Added
