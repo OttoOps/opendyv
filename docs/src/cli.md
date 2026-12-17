@@ -58,7 +58,24 @@ for the latest stable release and saves it for the next command. The
 process also saves how the binary was installed, so that the notice can
 name the package manager. Only one check runs at a time, and it gives up
 after 10 seconds. After a failed check, opendyv waits an hour before it
-tries again.
+tries again. `opendyv mcp` and every session that shows the screen notice
+below start the same check, so you get notices without a terminal.
+
+On Linux, a session on your own desktop that opens the
+[annotation window](platforms.md#annotations-on-the-desktop) shows the
+notice there too, as a small card in the top-right corner of the screen:
+`opendyv <version> is available`, with "Ask your agent to update opendyv
+or to dismiss this notice." under it. `opendyv run` and each
+`opendyv mcp` task show it, and under an [App Lens](#app-lens) it stays
+in the screen's corner. Ghost desktops, `--app-lens portal`,
+`--no-desktop-overlay` and `opendyv gui` don't. The window takes no
+input, so clicks on the card reach the window beneath it. Like the
+drawings, the card is part of the screen the session shares, so Skydive
+can see it. opendyv never paints it into the video when the window is not
+showing it. The card goes away
+within 2 seconds of a dismissal from another process, and at once when
+the MCP server that runs the task dismisses it. See
+[ADR-0014](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0014-update-notice-on-the-overlay-and-mcp.md).
 
 opendyv keeps these files in its config directory, next to
 `preferences.json`. The directory is `$XDG_CONFIG_HOME/opendyv` on Linux,
@@ -71,7 +88,10 @@ opendyv keeps these files in its config directory, next to
   the binary that checked. opendyv ignores it after you change
   `OPENDYV_RELEASES_URL`.
 - `update-dismissed.json` holds the release whose notice you hid with
-  `opendyv update --dismiss`. A newer release shows the notice again.
+  `opendyv update --dismiss` or the MCP `opendyv_update_dismiss` tool. A
+  newer release shows the notice again. After an update, opendyv records
+  the release it installed here, unless you already dismissed a newer one,
+  so sessions still running the old binary stop showing the notice.
 - `update-check.lock` keeps a second check from starting while one runs.
 
 Set `OPENDYV_NO_UPDATE_CHECK=1` to turn off the notice and the check.
@@ -869,11 +889,14 @@ Set `--ghost-size` and any `--launch` commands at registration. The programs
 you launch still have access to your home directory, even in a dry run.
 
 The server reads one JSON-RPC message per line on stdin, writes replies and
-notifications to stdout and logs to stderr. It offers two tools.
+notifications to stdout and logs to stderr. It offers five tools.
 
 - `opendyv_doctor` takes no arguments and returns the
   [doctor JSON report](#opendyv-doctor), with `privacy.preferences` and
   `privacy.active_profile` left out. You can call it during a task.
+- `opendyv_update_check`, `opendyv_update_dismiss` and `opendyv_update`
+  take no arguments and act on the binary that runs the server. See
+  [Updates from an MCP client](#updates-from-an-mcp-client).
 - `skydive_task` starts one session with a nonblank `prompt`. The encoded
   Skydive event, including the prompt, must fit in 65,536 bytes. Set
   `timeout_secs` to a positive number to limit the session, including
@@ -906,6 +929,43 @@ commands that started. `failed_commands` counts unsuccessful results,
 including commands the runner skipped or interrupted.
 See the [MCP trust boundary](security.md#mcp-trust-boundary) before you
 register a live server.
+
+#### Updates from an MCP client
+
+The server starts a background [update check](#update-notices) when it
+starts. When a task's screen notice says a release is out, ask your agent
+to dismiss it or to update. Each update tool returns JSON in
+`structuredContent` and as text, and one runs at a time.
+
+- `opendyv_update_check` asks GitHub, or `OPENDYV_RELEASES_URL`, for the
+  latest stable release now, whatever the saved answer's age, and gives up
+  after 10 seconds. It saves the answer unless update checks are off,
+  after any background check still running finishes. It returns
+  `installed`, `latest`, `update_available`, `notice_dismissed`,
+  `install` (`standalone`, `managed` or `unknown`), `manager` for a
+  managed installation, `restart_required`, `next_step` and
+  `save_error`. `save_error` is `null` unless the answer could not be
+  saved, and then says why: the notice and `opendyv_update_dismiss` keep
+  using the last saved answer.
+- `opendyv_update_dismiss` hides the notice for the newest release opendyv
+  knows about, as `opendyv update --dismiss` does, and clears the card of
+  a running task. `dismissed` names that release, or is `null` when there
+  was no notice to hide, including when it was already hidden.
+- `opendyv_update` does what `opendyv update` does, without printing. Its
+  `outcome` is `updated`, `managed`, `up_to_date` or `restart_required`.
+  A managed installation gets the package manager's instruction in
+  `message` and keeps its binary. After `updated`, `provenance` lists the
+  provenance check's result, and the server keeps running the old version
+  until you restart it. Restart it from your MCP client, for example by
+  reconnecting the server. Until then, `opendyv_update` returns
+  `restart_required` without contacting GitHub.
+
+A failure returns `isError` with an `error` message. Send
+`notifications/cancelled` with the call's request ID, or close stdin, to
+interrupt an update. Either way the binary stays as it was and opendyv
+removes its scratch files. A signal stops the server at once, which can
+leave those files beside the binary. In a Microsoft Store package, the
+check and the update return the Store instruction.
 
 ### `opendyv fork`
 
