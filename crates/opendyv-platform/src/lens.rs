@@ -1,0 +1,506 @@
+//! App Lens: a session shares one application window or workspace instead of the whole display,
+//! and the model addresses the lens instead of the desktop (ADR-0005, "Coordinate spaces and App
+//! Lens").
+
+use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwapOption;
+use opendyv_protocol::{CommandBody, CommandKind};
+
+use crate::PlatformError;
+use crate::display::{DisplayInfo, PictureSize};
+use crate::input::BlockReason;
+use crate::privacy::AppMatch;
+use crate::window_tracking::{WindowId, WindowInfo, WindowRect};
+
+/// Maps the encoded frame of a lens onto the desktop rectangle it shows, with the proportional
+/// mapping `DisplayInfo::resolve_frame_point` uses for a display. The rectangle is in desktop
+/// coordinates and the frame in encoded pixels, so a HiDPI lens, whose encoded frame holds more
+/// pixels than its logical rectangle, maps without a separate scale factor. Each transform carries
+/// the revision of the lens it belongs to, and a move or resize makes a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LensTransform {
+    revision: u64,
+    rect: WindowRect,
+    encoded: PictureSize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LensError {
+    #[error("an App Lens needs a non-empty desktop rectangle")]
+    EmptyRect,
+    #[error("an App Lens needs a non-empty encoded frame")]
+    EmptyFrame,
+    #[error("no App Lens is active")]
+    NoLens,
+}
+
+impl LensTransform {
+    pub fn new(revision: u64, rect: WindowRect, encoded: PictureSize) -> Result<Self, LensError> {
+        if rect.is_empty() {
+            return Err(LensError::EmptyRect);
+        }
+        if encoded.width == 0 || encoded.height == 0 {
+            return Err(LensError::EmptyFrame);
+        }
+        Ok(Self { revision, rect, encoded })
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The desktop rectangle the lens shows.
+    pub fn rect(&self) -> WindowRect {
+        self.rect
+    }
+
+    /// The size of the frame the model sees, which `Inspect` reports.
+    pub fn encoded(&self) -> PictureSize {
+        self.encoded
+    }
+
+    /// The desktop point under lens coordinate `(x, y)`: normalized when both lie in `[0, 1]`, as
+    /// for a display, and otherwise a pixel of the encoded frame. `None` outside the frame.
+    pub fn desktop_point(&self, x: f64, y: f64) -> Option<(i32, i32)> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let (width, height) = (f64::from(self.encoded.width), f64::from(self.encoded.height));
+        let (x, y) = if is_normalized(x, y) { (x * width, y * height) } else { (x, y) };
+        if !(0.0..=width).contains(&x) || !(0.0..=height).contains(&y) {
+            return None;
+        }
+        Some((
+            desktop_axis(self.rect.x, x, self.encoded.width, self.rect.width),
+            desktop_axis(self.rect.y, y, self.encoded.height, self.rect.height),
+        ))
+    }
+
+    /// Scales an offset in encoded pixels into desktop units.
+    pub fn desktop_offset(&self, dx: f64, dy: f64) -> (f64, f64) {
+        (
+            dx * f64::from(self.rect.width) / f64::from(self.encoded.width),
+            dy * f64::from(self.rect.height) / f64::from(self.encoded.height),
+        )
+    }
+
+    /// The encoded pixel that shows desktop point `(x, y)`, or `None` outside the lens.
+    pub fn lens_pixel(&self, x: i32, y: i32) -> Option<(f64, f64)> {
+        let (u, v) = self.lens_normalized(x, y)?;
+        Some((u * f64::from(self.encoded.width), v * f64::from(self.encoded.height)))
+    }
+
+    /// The normalized lens coordinate of desktop point `(x, y)`, or `None` outside the lens.
+    pub fn lens_normalized(&self, x: i32, y: i32) -> Option<(f64, f64)> {
+        if !self.rect.contains(x, y) {
+            return None;
+        }
+        let local = |at: i32, origin: i32, extent: u32| (i64::from(at) - i64::from(origin)) as f64 / f64::from(extent);
+        Some((local(x, self.rect.x, self.rect.width), local(y, self.rect.y, self.rect.height)))
+    }
+
+    /// Rewrites the lens coordinates of a pointer command as coordinates on `display` that resolve
+    /// to the same desktop points: absolute points become display-normalized, which every input
+    /// backend and the input gate resolve alike, and relative offsets become desktop units. A
+    /// point outside the lens, or outside `display`, is refused with `outside_geofence`.
+    pub(crate) fn map_command(
+        &self,
+        cmd: &CommandBody,
+        display: &DisplayInfo,
+    ) -> Result<Option<CommandBody>, PlatformError> {
+        if !matches!(cmd.kind, CommandKind::Move | CommandKind::Click | CommandKind::Drag) {
+            return Ok(None);
+        }
+        let outside = || PlatformError::Blocked(BlockReason::OutsideGeofence);
+        let on_display = |x: f64, y: f64| {
+            let point = self.desktop_point(x, y).ok_or_else(outside)?;
+            display_normalized(display, point).ok_or_else(outside)
+        };
+        let mut mapped = cmd.clone();
+        if let (Some(x), Some(y)) = (cmd.x, cmd.y) {
+            let (x, y) = if cmd.relative == Some(true) { self.desktop_offset(x, y) } else { on_display(x, y)? };
+            (mapped.x, mapped.y) = (Some(x), Some(y));
+        }
+        for point in [&mut mapped.from, &mut mapped.to].into_iter().flatten() {
+            (point.x, point.y) = on_display(point.x, point.y)?;
+        }
+        Ok(Some(mapped))
+    }
+}
+
+fn is_normalized(x: f64, y: f64) -> bool {
+    (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)
+}
+
+fn desktop_axis(origin: i32, frame: f64, frame_extent: u32, extent: u32) -> i32 {
+    let max_offset = f64::from(extent - 1);
+    let offset = (frame / f64::from(frame_extent) * f64::from(extent)).round().clamp(0.0, max_offset) as i64;
+    (i64::from(origin) + offset).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// The display-normalized coordinate that `DisplayInfo::resolve_point` resolves to desktop point
+/// `(x, y)`, or `None` when the point is not on `display`.
+fn display_normalized(display: &DisplayInfo, (x, y): (i32, i32)) -> Option<(f64, f64)> {
+    let axis = |at: i32, origin: i32, extent: u32| {
+        let offset = i64::from(at) - i64::from(origin);
+        (0..i64::from(extent)).contains(&offset).then(|| offset as f64 / f64::from(extent))
+    };
+    Some((axis(x, display.x, display.width)?, axis(y, display.y, display.height)?))
+}
+
+/// What a lens shows: one window, every window of one application, or one workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LensTarget {
+    Window(WindowId),
+    App(AppMatch),
+    Workspace(String),
+}
+
+impl LensTarget {
+    /// Whether `window` belongs to the lens, so keyboard input may reach it.
+    pub fn holds(&self, window: &WindowInfo) -> bool {
+        match self {
+            Self::Window(id) => window.id == *id,
+            Self::App(app) => app.matches(&window.identity()),
+            Self::Workspace(name) => window.workspace.as_deref() == Some(name),
+        }
+    }
+}
+
+/// One state of a session's lens. A paused lens has no transform, and every input command but
+/// `release` is refused with `lens_paused` until it shows its target again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lens {
+    target: LensTarget,
+    revision: u64,
+    transform: Option<LensTransform>,
+}
+
+impl Lens {
+    pub fn target(&self) -> &LensTarget {
+        &self.target
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn transform(&self) -> Option<&LensTransform> {
+        self.transform.as_ref()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.transform.is_none()
+    }
+}
+
+/// Holds a session's lens. Readers load the current `Arc<Lens>` without a lock. Every change
+/// swaps in a whole new state with the next revision, so a reader never sees a transform from one
+/// revision with the target or pause state of another, and a command mapped with one revision is
+/// refused once another is current.
+#[derive(Debug, Default)]
+pub struct LensSlot {
+    revision: Mutex<u64>,
+    current: ArcSwapOption<Lens>,
+}
+
+impl LensSlot {
+    pub fn load(&self) -> Option<Arc<Lens>> {
+        self.current.load_full()
+    }
+
+    /// Points the lens at `target`, showing desktop `rect` as an `encoded` frame. It replaces any
+    /// lens the session had.
+    pub fn show(&self, target: LensTarget, rect: WindowRect, encoded: PictureSize) -> Result<Arc<Lens>, LensError> {
+        self.swap(|revision, _| {
+            Ok(Lens { target, revision, transform: Some(LensTransform::new(revision, rect, encoded)?) })
+        })
+    }
+
+    /// Moves or resizes the lens on its target. A paused lens shows its target again.
+    pub fn reshape(&self, rect: WindowRect, encoded: PictureSize) -> Result<Arc<Lens>, LensError> {
+        self.swap(|revision, current| {
+            let target = current.ok_or(LensError::NoLens)?.target.clone();
+            Ok(Lens { target, revision, transform: Some(LensTransform::new(revision, rect, encoded)?) })
+        })
+    }
+
+    /// Pauses the lens. It never widens to the display while paused.
+    pub fn pause(&self) -> Result<Arc<Lens>, LensError> {
+        self.swap(|revision, current| {
+            let target = current.ok_or(LensError::NoLens)?.target.clone();
+            Ok(Lens { target, revision, transform: None })
+        })
+    }
+
+    /// Ends the lens, so the session shares and addresses its whole display again.
+    pub fn clear(&self) {
+        let mut revision = self.revision.lock().unwrap_or_else(|e| e.into_inner());
+        *revision += 1;
+        self.current.store(None);
+    }
+
+    fn swap(&self, next: impl FnOnce(u64, Option<&Lens>) -> Result<Lens, LensError>) -> Result<Arc<Lens>, LensError> {
+        let mut revision = self.revision.lock().unwrap_or_else(|e| e.into_inner());
+        let lens = Arc::new(next(*revision + 1, self.current.load().as_deref())?);
+        *revision += 1;
+        self.current.store(Some(Arc::clone(&lens)));
+        Ok(lens)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use opendyv_protocol::{CommandPoint, parse_dsl_line};
+
+    use super::*;
+
+    fn display(x: i32, y: i32, width: u32, height: u32, scale_factor: f32) -> DisplayInfo {
+        DisplayInfo { id: 1, name: "Test".into(), x, y, width, height, scale_factor, is_primary: true }
+    }
+
+    fn transform(revision: u64, rect: (i32, i32, u32, u32), encoded: (u32, u32)) -> LensTransform {
+        let rect = WindowRect::new(rect.0, rect.1, rect.2, rect.3);
+        LensTransform::new(revision, rect, PictureSize { width: encoded.0, height: encoded.1 }).unwrap()
+    }
+
+    /// Every desktop point of a grid over the lens, its edges and corners included.
+    fn grid(rect: WindowRect) -> Vec<(i32, i32)> {
+        let axis = |origin: i32, extent: u32| {
+            let last = extent as i32 - 1;
+            let mut steps: Vec<i32> = (0..=last).step_by((extent as usize / 7).max(1)).collect();
+            steps.extend([1, last - 1, last]);
+            steps.into_iter().filter(move |step| (0..=last).contains(step)).map(move |step| origin + step)
+        };
+        axis(rect.x, rect.width).flat_map(|x| axis(rect.y, rect.height).map(move |y| (x, y))).collect()
+    }
+
+    #[track_caller]
+    fn assert_round_trips(lens: &LensTransform) {
+        for (x, y) in grid(lens.rect()) {
+            let (u, v) = lens.lens_normalized(x, y).unwrap();
+            assert_eq!(lens.desktop_point(u, v), Some((x, y)), "normalized ({u}, {v}) of ({x}, {y}) in {lens:?}");
+            let (px, py) = lens.lens_pixel(x, y).unwrap();
+            if is_normalized(px, py) {
+                continue;
+            }
+            assert_eq!(lens.desktop_point(px, py), Some((x, y)), "pixel ({px}, {py}) of ({x}, {y}) in {lens:?}");
+        }
+    }
+
+    #[test]
+    fn lens_coordinates_round_trip_at_any_origin_scale_and_size() {
+        let lenses = [
+            transform(1, (0, 0, 800, 600), (800, 600)),
+            transform(2, (1337, 211, 640, 480), (640, 480)),
+            transform(3, (-300, -40, 500, 300), (500, 300)),
+            transform(4, (2120, 160, 1000, 700), (1000, 700)),
+            transform(5, (2120, 160, 640, 400), (1280, 800)),
+            transform(6, (210, 95, 800, 500), (1000, 624)),
+            transform(7, (1920, 0, 1700, 900), (1280, 678)),
+            transform(8, (50, 75, 333, 217), (998, 650)),
+        ];
+        for lens in &lenses {
+            assert_round_trips(lens);
+        }
+    }
+
+    #[test]
+    fn a_hidpi_lens_maps_each_logical_point_to_the_encoded_pixels_that_show_it() {
+        let lens = transform(1, (2120, 160, 640, 400), (1280, 800));
+        assert_eq!(lens.lens_pixel(2120, 160), Some((0.0, 0.0)));
+        assert_eq!(lens.lens_pixel(2121, 161), Some((2.0, 2.0)));
+        assert_eq!(lens.lens_pixel(2759, 559), Some((1278.0, 798.0)));
+        assert_eq!(lens.desktop_point(2.0, 2.0), Some((2121, 161)));
+        assert_eq!(lens.desktop_point(640.0, 400.0), Some((2440, 360)));
+        assert_eq!(lens.desktop_point(1280.0, 800.0), Some((2759, 559)));
+        assert_eq!(lens.desktop_point(0.5, 0.5), Some((2440, 360)));
+        assert_eq!(lens.desktop_offset(10.0, -6.0), (5.0, -3.0));
+    }
+
+    #[test]
+    fn the_same_lens_coordinate_follows_its_window_across_moves_and_resizes() {
+        let slot = LensSlot::default();
+        let target = LensTarget::Window(WindowId(7));
+        let first = slot
+            .show(target.clone(), WindowRect::new(300, 200, 800, 600), PictureSize { width: 800, height: 600 })
+            .unwrap();
+        let moved =
+            slot.reshape(WindowRect::new(1300, 450, 800, 600), PictureSize { width: 800, height: 600 }).unwrap();
+        let resized =
+            slot.reshape(WindowRect::new(1300, 450, 1200, 700), PictureSize { width: 1200, height: 700 }).unwrap();
+        let scaled =
+            slot.reshape(WindowRect::new(1300, 450, 1200, 700), PictureSize { width: 960, height: 560 }).unwrap();
+        assert_eq!([first.revision(), moved.revision(), resized.revision(), scaled.revision()], [1, 2, 3, 4]);
+        assert!([&first, &moved, &resized, &scaled].iter().all(|lens| lens.target() == &target));
+
+        let at = |lens: &Lens, x: f64, y: f64| lens.transform().unwrap().desktop_point(x, y);
+        assert_eq!(at(&first, 40.0, 30.0), Some((340, 230)));
+        assert_eq!(at(&moved, 40.0, 30.0), Some((1340, 480)));
+        assert_eq!(at(&resized, 40.0, 30.0), Some((1340, 480)));
+        assert_eq!(at(&scaled, 40.0, 30.0), Some((1350, 488)));
+        assert_eq!(at(&first, 0.5, 0.5), Some((700, 500)));
+        assert_eq!(at(&moved, 0.5, 0.5), Some((1700, 750)));
+        assert_eq!(at(&resized, 0.5, 0.5), Some((1900, 800)));
+        assert_eq!(at(&scaled, 0.5, 0.5), Some((1900, 800)));
+        for lens in [&first, &moved, &resized, &scaled] {
+            assert_round_trips(lens.transform().unwrap());
+        }
+        assert_eq!(slot.load().as_deref(), Some(&*scaled));
+    }
+
+    #[test]
+    fn coordinates_outside_the_lens_have_no_desktop_point() {
+        let lens = transform(1, (300, 200, 800, 600), (400, 300));
+        for (x, y) in [
+            (-1.0, 10.0),
+            (10.0, -0.5),
+            (400.5, 10.0),
+            (10.0, 300.01),
+            (1.5, -0.1),
+            (f64::NAN, 10.0),
+            (10.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 0.5),
+        ] {
+            assert_eq!(lens.desktop_point(x, y), None, "({x}, {y})");
+        }
+        assert_eq!(lens.desktop_point(400.0, 300.0), Some((1099, 799)));
+        assert_eq!(lens.desktop_point(1.0, 1.0), Some((1099, 799)));
+        for (x, y) in [(299, 200), (300, 199), (1100, 500), (500, 800)] {
+            assert_eq!(lens.lens_pixel(x, y), None, "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn a_lens_needs_a_rectangle_and_a_frame() {
+        let rect = WindowRect::new(0, 0, 10, 10);
+        let frame = PictureSize { width: 10, height: 10 };
+        assert_eq!(LensTransform::new(1, WindowRect::new(0, 0, 0, 10), frame), Err(LensError::EmptyRect));
+        assert_eq!(LensTransform::new(1, rect, PictureSize { width: 10, height: 0 }), Err(LensError::EmptyFrame));
+        let slot = LensSlot::default();
+        assert_eq!(slot.reshape(rect, frame), Err(LensError::NoLens));
+        assert_eq!(slot.pause(), Err(LensError::NoLens));
+        assert_eq!(
+            slot.show(LensTarget::Window(WindowId(1)), rect, PictureSize { width: 0, height: 0 }).map(|_| ()),
+            Err(LensError::EmptyFrame)
+        );
+        assert_eq!(slot.load(), None);
+    }
+
+    #[test]
+    fn a_paused_lens_keeps_its_target_and_resumes_with_a_new_revision() {
+        let slot = LensSlot::default();
+        let target = LensTarget::Workspace("mail".into());
+        let rect = WindowRect::new(0, 0, 100, 100);
+        let frame = PictureSize { width: 100, height: 100 };
+        slot.show(target.clone(), rect, frame).unwrap();
+        let paused = slot.pause().unwrap();
+        assert!(paused.is_paused());
+        assert_eq!((paused.target(), paused.revision(), paused.transform()), (&target, 2, None));
+        let resumed = slot.reshape(rect, frame).unwrap();
+        assert_eq!((resumed.revision(), resumed.transform().map(LensTransform::revision)), (3, Some(3)));
+        slot.clear();
+        assert_eq!(slot.load(), None);
+        let again = slot.show(target, rect, frame).unwrap();
+        assert_eq!(again.revision(), 5, "a cleared lens never reuses a revision");
+    }
+
+    #[test]
+    fn each_lens_target_holds_only_its_own_windows() {
+        let window = |id: u64, workspace: Option<&str>| WindowInfo {
+            id: WindowId(id),
+            workspace: workspace.map(str::to_owned),
+            ..WindowInfo::default()
+        };
+        let of = |id: u64, app: &str| WindowInfo { app_id: Some(app.into()), ..window(id, None) };
+        let by_app = LensTarget::App(AppMatch { app_id: Some("org.example.Mail".into()), ..AppMatch::default() });
+        assert!(by_app.holds(&of(3, "org.example.Mail")));
+        assert!(by_app.holds(&of(8, "org.example.Mail")), "a second window or dialog of the app");
+        assert!(!by_app.holds(&of(4, "org.example.Editor")));
+        assert!(!by_app.holds(&window(5, None)));
+        assert!(
+            !LensTarget::App(AppMatch::default()).holds(&of(3, "org.example.Mail")),
+            "an empty matcher holds nothing"
+        );
+        let by_window = LensTarget::Window(WindowId(3));
+        assert!(by_window.holds(&window(3, None)));
+        assert!(!by_window.holds(&window(4, None)));
+        let by_workspace = LensTarget::Workspace("2".into());
+        assert!(by_workspace.holds(&window(9, Some("2"))));
+        assert!(!by_workspace.holds(&window(9, Some("3"))));
+        assert!(!by_workspace.holds(&window(9, None)));
+    }
+
+    #[test]
+    fn mapped_pointer_commands_resolve_to_the_lens_points_on_the_display() {
+        for (display, lens) in [
+            (display(100, 50, 1920, 1080, 1.0), transform(1, (420, 250, 800, 600), (640, 480))),
+            (display(1920, 0, 1280, 720, 2.0), transform(2, (2120, 160, 640, 400), (1280, 800))),
+            (display(-1280, 0, 1280, 1024, 1.0), transform(3, (-1000, 100, 300, 200), (300, 200))),
+        ] {
+            for (x, y) in grid(lens.rect()) {
+                let (px, py) = lens.lens_pixel(x, y).unwrap();
+                let (u, v) = lens.lens_normalized(x, y).unwrap();
+                for (lx, ly) in [(px, py), (u, v)] {
+                    if (lx, ly) == (px, py) && is_normalized(px, py) {
+                        continue;
+                    }
+                    let mut cmd = parse_dsl_line("click 0,0").unwrap();
+                    (cmd.x, cmd.y) = (Some(lx), Some(ly));
+                    let mapped = lens.map_command(&cmd, &display).unwrap().unwrap();
+                    let (mx, my) = (mapped.x.unwrap(), mapped.y.unwrap());
+                    assert!(is_normalized(mx, my), "({mx}, {my})");
+                    assert_eq!(display.resolve_point(mx, my, None), (x, y), "lens ({lx}, {ly}) in {lens:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mapping_rewrites_both_drag_ends_and_scales_relative_moves() {
+        let display = display(100, 50, 1920, 1080, 1.0);
+        let lens = transform(1, (420, 250, 800, 600), (400, 300));
+        let mut drag = CommandBody::empty(CommandKind::Drag);
+        drag.from = Some(CommandPoint { x: 10.0, y: 20.0 });
+        drag.to = Some(CommandPoint { x: 390.0, y: 280.0 });
+        let mapped = lens.map_command(&drag, &display).unwrap().unwrap();
+        let resolve = |point: Option<CommandPoint>| {
+            let point = point.unwrap();
+            display.resolve_point(point.x, point.y, None)
+        };
+        assert_eq!(resolve(mapped.from), (440, 290));
+        assert_eq!(resolve(mapped.to), (1200, 810));
+
+        let mut relative = parse_dsl_line("move 15,-4").unwrap();
+        relative.relative = Some(true);
+        let mapped = lens.map_command(&relative, &display).unwrap().unwrap();
+        assert_eq!((mapped.x, mapped.y, mapped.relative), (Some(30.0), Some(-8.0), Some(true)));
+
+        for line in ["scroll -120,40", "press enter", "hold left", "release"] {
+            assert_eq!(lens.map_command(&parse_dsl_line(line).unwrap(), &display).unwrap(), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn mapping_refuses_points_outside_the_lens_or_its_display() {
+        let display = display(100, 50, 1920, 1080, 1.0);
+        let lens = transform(1, (1820, 900, 400, 300), (400, 300));
+        let refused = |cmd: &CommandBody| {
+            assert!(
+                matches!(lens.map_command(cmd, &display), Err(PlatformError::Blocked(BlockReason::OutsideGeofence))),
+                "{cmd:?}"
+            );
+        };
+        refused(&parse_dsl_line("click 401,10").unwrap());
+        refused(&parse_dsl_line("move 10,-3").unwrap());
+        refused(&parse_dsl_line("click 300,10").unwrap());
+        refused(&parse_dsl_line("click 10,250").unwrap());
+        let mut drag = CommandBody::empty(CommandKind::Drag);
+        drag.from = Some(CommandPoint { x: 10.0, y: 10.0 });
+        drag.to = Some(CommandPoint { x: 10.0, y: 500.0 });
+        refused(&drag);
+        let mapped = lens.map_command(&parse_dsl_line("click 199,229").unwrap(), &display).unwrap().unwrap();
+        assert_eq!(display.resolve_point(mapped.x.unwrap(), mapped.y.unwrap(), None), (2019, 1129));
+    }
+}

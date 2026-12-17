@@ -14,6 +14,7 @@ use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, Command
 #[cfg(target_os = "linux")]
 use crate::display::DisplayWarnings;
 use crate::display::{DisplayCoordinateSpace, DisplayInfo, PictureSize};
+use crate::lens::LensSlot;
 use crate::overlay::{OverlayError, OverlayOutcome, OverlayState, point_summary};
 use crate::{DisplayServer, PlatformError, detect_display_server};
 
@@ -724,6 +725,7 @@ enum WorkerRequest {
         cancellation: Option<tokio::sync::watch::Receiver<bool>>,
         cmd: Box<CommandBody>,
         consent: Consent,
+        lens: Option<u64>,
         reply: oneshot::Sender<Result<Option<String>, PlatformError>>,
     },
     ReleaseAll {
@@ -915,6 +917,7 @@ impl WorkerState {
         &mut self,
         cmd: &CommandBody,
         consent: &Consent,
+        lens: Option<u64>,
         request_dropped: &dyn Fn() -> bool,
         teardown: &dyn Fn() -> bool,
         discover: &DiscoverDisplays,
@@ -952,6 +955,7 @@ impl WorkerState {
                 coord_mode: self.coord_mode,
                 pointer: Pointer::Deferred,
                 held: Held::of(&self.held, &*driver),
+                lens,
             };
             let check = GrabCheck::new(Arc::clone(gate), cmd.clone(), input, consent.clone());
             let layout = driver.keys_follow_layout();
@@ -966,6 +970,7 @@ impl WorkerState {
                     coord_mode: self.coord_mode,
                     pointer: Pointer::of(&*driver),
                     held: Held::of(&self.held, &*driver),
+                    lens,
                 };
                 Approval::grant_for(gate, cmd, input, window_rules, consent).map(Some)
             }
@@ -1074,12 +1079,12 @@ fn run_input_worker(
             }
         };
         match req {
-            WorkerRequest::Execute { teardown_epoch: epoch, cancellation, cmd, consent, reply } => {
+            WorkerRequest::Execute { teardown_epoch: epoch, cancellation, cmd, consent, lens, reply } => {
                 let teardown = || {
                     signals.teardown_epoch.load(Ordering::Acquire) != epoch
                         || is_command_cancelled(cancellation.as_ref())
                 };
-                let res = state.execute(&cmd, &consent, &|| reply.is_closed(), &teardown, &signals.discover);
+                let res = state.execute(&cmd, &consent, lens, &|| reply.is_closed(), &teardown, &signals.discover);
                 let _ = reply.send(res);
             }
             WorkerRequest::ReleaseAll { reply } => {
@@ -1438,6 +1443,13 @@ impl DesktopCommandExecutor {
         reply_rx.await.map_err(|_| PlatformError::Input("input worker terminated during release_all".into()))?
     }
 
+    /// The session's App Lens. Only the privacy gate can enforce one, so it is `None` without a
+    /// gate. With a lens, pointer commands address the lens frame instead of the display, input
+    /// outside the lens or its focused window is refused, and `inspect` reports the lens.
+    pub fn lens(&self) -> Option<Arc<LensSlot>> {
+        self.gate.as_ref().map(|gate| Arc::clone(gate.lens()))
+    }
+
     /// What the gate saw when it last refused a command for a window or a region, for the local
     /// audit log. Reading it clears it, and it is empty without a privacy gate.
     pub fn block_detail(&self) -> BlockDetail {
@@ -1632,12 +1644,17 @@ impl DesktopCommandExecutor {
                 return Ok(Some("confirmation_cancelled".into()));
             }
             CommandKind::Inspect => {
-                return Ok(Some(format!(
-                    "display={}x{} os={}",
-                    self.config.display.width,
-                    self.config.display.height,
-                    std::env::consts::OS
-                )));
+                let os = std::env::consts::OS;
+                let display = &self.config.display;
+                return Ok(Some(match self.lens().and_then(|lens| lens.load()) {
+                    None => format!("display={}x{} os={os}", display.width, display.height),
+                    Some(lens) => match lens.transform() {
+                        Some(lens) => {
+                            format!("display={}x{} os={os} lens=active", lens.encoded().width, lens.encoded().height)
+                        }
+                        None => format!("display=none os={os} lens=paused"),
+                    },
+                }));
             }
             _ => {}
         }
@@ -1649,8 +1666,24 @@ impl DesktopCommandExecutor {
             )));
         }
 
-        let picture = *self.picture.lock().unwrap_or_else(|e| e.into_inner());
-        let mapped = picture.and_then(|picture| picture_command(cmd, &self.config.display, picture));
+        let lens = self.lens().and_then(|lens| lens.load());
+        let mapped = match lens.as_ref().and_then(|lens| lens.transform()) {
+            Some(transform) => match transform.map_command(cmd, &self.config.display) {
+                Ok(mapped) => mapped,
+                Err(err) => {
+                    if let Some(gate) = &self.gate {
+                        gate.note_outside_lens();
+                    }
+                    return self.refused(cmd, Err(err)).await;
+                }
+            },
+            None if lens.is_some() => None,
+            None => {
+                let picture = *self.picture.lock().unwrap_or_else(|e| e.into_inner());
+                picture.and_then(|picture| picture_command(cmd, &self.config.display, picture))
+            }
+        };
+        let lens = lens.map(|lens| lens.revision());
         let cmd = mapped.as_ref().unwrap_or(cmd);
 
         #[cfg(target_os = "linux")]
@@ -1659,7 +1692,7 @@ impl DesktopCommandExecutor {
             None => None,
         };
         let approval = match &self.gate {
-            Some(gate) => match Approval::grant(gate, cmd, self.gate_input().await, consent) {
+            Some(gate) => match Approval::grant(gate, cmd, self.gate_input(lens).await, consent) {
                 Ok(approval) => Some(approval),
                 Err(err) => return self.refused(cmd, Err(err)).await,
             },
@@ -1707,6 +1740,7 @@ impl DesktopCommandExecutor {
             cancellation: cancellation.cloned(),
             cmd: Box::new(cmd.clone()),
             consent: consent.clone(),
+            lens,
             reply: reply_tx,
         })?;
         tokio::select! {
@@ -1806,11 +1840,11 @@ impl DesktopCommandExecutor {
         }
     }
 
-    async fn gate_input(&self) -> GateInput {
+    async fn gate_input(&self, lens: Option<u64>) -> GateInput {
         if self.worker.is_some() {
             let simulated = self.config.dry_run || self.backend == InputBackendKind::DryRun;
             let held = if simulated { Held::none() } else { Held::Deferred };
-            return GateInput { coord_mode: self.coord_mode, pointer: Pointer::Deferred, held };
+            return GateInput { coord_mode: self.coord_mode, pointer: Pointer::Deferred, held, lens };
         }
         #[cfg(target_os = "linux")]
         if let Some(perfuncted) = &self.perfuncted {
@@ -1819,9 +1853,10 @@ impl DesktopCommandExecutor {
                 coord_mode: self.coord_mode,
                 pointer: if perfuncted.reads_x11_pointer() { Pointer::Deferred } else { Pointer::Unknown },
                 held: Held::Known { keys, uncertain },
+                lens,
             };
         }
-        GateInput { coord_mode: self.coord_mode, pointer: Pointer::Unknown, held: Held::none() }
+        GateInput { coord_mode: self.coord_mode, pointer: Pointer::Unknown, held: Held::none(), lens }
     }
 }
 

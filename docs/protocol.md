@@ -155,11 +155,11 @@ them at all, only on its own machine.
 | --- | --- |
 | `curtain_active` | the user raised the privacy curtain |
 | `mask_source_unavailable` | a source the policy needs failed or doesn't exist yet. `confirm_on_password_field` refuses every keyboard command with it until a password-field detector exists |
-| `lens_paused` | the App Lens lost its target. The client has no App Lens yet and doesn't send this code yet |
-| `window_tracking_unavailable` | the policy needs window positions and the latest window snapshot is missing, failed, stale, or taken before the previous command's input settled |
+| `lens_paused` | the App Lens is paused because it lost its target. No command-line flag turns on an App Lens yet, so the client doesn't send this code yet |
+| `window_tracking_unavailable` | the policy or the App Lens needs window positions and the latest window snapshot is missing, failed, stale, or taken before the previous command's input settled, or the App Lens moved, resized or ended after the command's coordinates were mapped |
 | `pointer_unknown` | the command acts at the pointer, a spatial rule is active, and the input backend can't read the pointer |
 | `masked_region` | a point the command reaches is in a masked region, notification, hidden workspace or display, or under a mask the last frame drew |
-| `outside_geofence` | a point the command reaches is outside the spotlight that `--spotlight` or `--geofence` set |
+| `outside_geofence` | a point the command reaches is outside the spotlight that `--spotlight` or `--geofence` set, or outside the App Lens, or a keyboard command would reach a focused window the App Lens doesn't hold |
 | `denied_app` | the window under the point, or the focused window for keyboard input, is denied, outside the allowlist, or owned by one of those |
 | `unknown_window` | that window opened during the session and is masked until the user accepts it |
 | `self_window` | that window is the client's own and `mask_self` is on |

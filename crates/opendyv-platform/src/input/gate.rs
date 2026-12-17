@@ -16,6 +16,7 @@ use super::{
 };
 use crate::PlatformError;
 use crate::display::DisplayInfo;
+use crate::lens::{Lens, LensSlot, LensTarget};
 use crate::privacy::{
     Chord, FrameMask, InputGate, PrivacyMaskProvider, PrivacyPolicy, Segment, Unavailable, WindowScope,
 };
@@ -26,6 +27,8 @@ use crate::window_tracking::{
 };
 
 const STABLE_PASSES: usize = 4;
+/// The label a lens refusal carries in the local audit log.
+const LENS_LABEL: &str = "App Lens";
 
 /// Why the input gate refused a command. The wire carries only [`BlockReason::code`], never a
 /// window title, app id, rule label or typed text.
@@ -162,11 +165,13 @@ impl Held {
 /// What the gate knows about the backend: how the driver resolves points, where the pointer is,
 /// and what it holds. `Deferred` parts are checked again on the input worker, which owns the
 /// driver and its held input, or under the X11 server grab, which reads the pointer itself.
+/// `lens` is the revision of the lens the command's coordinates were mapped with, if any.
 #[derive(Clone)]
 pub(crate) struct GateInput {
     pub(super) coord_mode: CoordMode,
     pub(super) pointer: Pointer,
     pub(super) held: Held,
+    pub(super) lens: Option<u64>,
 }
 
 pub(crate) struct PrivacyGate {
@@ -175,6 +180,7 @@ pub(crate) struct PrivacyGate {
     reached: Mutex<Option<AppKey>>,
     sent: Mutex<Option<Instant>>,
     noted: Mutex<BlockDetail>,
+    lens: Arc<LensSlot>,
 }
 
 /// A command the gate allowed. Before each driver call the backend confirms it, which checks the
@@ -303,6 +309,7 @@ struct Stamp {
     fail_closed: Option<Unavailable>,
     frame: Option<Arc<FrameMask>>,
     scope: Arc<WindowScope>,
+    lens: Option<Arc<Lens>>,
 }
 
 impl Stamp {
@@ -310,11 +317,16 @@ impl Stamp {
         (self.revision, self.serial, self.epoch, self.fail_closed)
             == (other.revision, other.serial, other.epoch, other.fail_closed)
             && Arc::ptr_eq(&self.scope, &other.scope)
-            && match (&self.frame, &other.frame) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            }
+            && same(&self.frame, &other.frame)
+            && same(&self.lens, &other.lens)
+    }
+}
+
+fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -326,7 +338,20 @@ impl PrivacyGate {
             reached: Mutex::new(None),
             sent: Mutex::new(None),
             noted: Mutex::new(BlockDetail::default()),
+            lens: Arc::default(),
         }
+    }
+
+    /// The session's lens, which this gate enforces.
+    pub(super) fn lens(&self) -> &Arc<LensSlot> {
+        &self.lens
+    }
+
+    /// Records a refusal for a coordinate outside the lens, which the executor makes before it
+    /// asks the gate.
+    pub(super) fn note_outside_lens(&self) {
+        *self.noted.lock().unwrap_or_else(|e| e.into_inner()) =
+            BlockDetail { label: Some(LENS_LABEL.into()), title: None };
     }
 
     /// What the last check that refused for a window or a region saw. Every check starts afresh.
@@ -369,9 +394,10 @@ impl PrivacyGate {
         }
     }
 
-    /// Whether the policy needs window data, as app, title and window shield rules do.
+    /// Whether the policy needs window data, as app, title and window shield rules do, or a lens
+    /// needs the focused window.
     pub(super) fn window_rules_active(&self) -> bool {
-        self.privacy.provider.needs_windows(Instant::now())
+        self.privacy.provider.needs_windows(Instant::now()) || self.lens.load().is_some()
     }
 
     fn check(
@@ -418,6 +444,7 @@ impl PrivacyGate {
             serial: provider.windows().map(|windows| windows.load().serial()),
             frame: health.frame_mask(),
             scope: provider.window_scope(),
+            lens: self.lens.load(),
         }
     }
 
@@ -442,14 +469,21 @@ impl PrivacyGate {
         if provider.health().fail_closed().is_some() || policy.unsourced_shield().is_some() {
             return blocked(BlockReason::MaskSourceUnavailable);
         }
+        let lens = self.lens.load();
+        match (&lens, input.lens) {
+            (Some(lens), _) if lens.is_paused() => return blocked(BlockReason::LensPaused),
+            (Some(lens), Some(mapped)) if lens.revision() == mapped => {}
+            (None, None) => {}
+            _ => return blocked(BlockReason::WindowTrackingUnavailable),
+        }
         let frame = provider.health().frame_mask();
         if frame.as_ref().is_some_and(|frame| frame.mask.is_full()) {
             return blocked(BlockReason::MaskedRegion);
         }
         let scope = provider.window_scope();
         let now = Instant::now();
-        let tracking =
-            ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now);
+        let tracking = lens.is_some()
+            || ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now);
         let fresh_after = self.fresh_after(consent);
         let snapshot = match read {
             Some(read) => Some(Arc::clone(read)),
@@ -469,9 +503,20 @@ impl PrivacyGate {
         };
         let set = ProtectedSet::resolve(policy, snapshot.as_deref(), &context)
             .map_err(|_| PlatformError::Blocked(BlockReason::WindowTrackingUnavailable))?;
-        let view = View { set, snapshot: snapshot.clone().filter(|_| tracking), frame, noted: RefCell::default() };
+        let view = View {
+            set,
+            snapshot: snapshot.clone().filter(|_| tracking),
+            frame,
+            lens,
+            display: WindowRect::from(&self.display),
+            now,
+            max_age: self.privacy.max_snapshot_age,
+            noted: RefCell::default(),
+        };
         let checked = if is_keyboard(cmd) {
-            view.check_focus().and_then(|()| self.check_chords(cmd, policy, input))
+            view.check_focus()
+                .and_then(|()| view.check_lens_focus())
+                .and_then(|()| self.check_chords(cmd, policy, input))
         } else if view.is_spatial() {
             self.spans(cmd, input)
                 .and_then(|spans| spans.into_iter().try_for_each(|(from, to)| view.check_path(path(from, to))))
@@ -706,12 +751,17 @@ struct View {
     set: ProtectedSet,
     snapshot: Option<Arc<WindowSnapshot>>,
     frame: Option<Arc<FrameMask>>,
+    lens: Option<Arc<Lens>>,
+    display: WindowRect,
+    now: Instant,
+    max_age: Duration,
     noted: RefCell<BlockDetail>,
 }
 
 impl View {
     fn is_spatial(&self) -> bool {
-        self.snapshot.is_some()
+        self.lens.is_some()
+            || self.snapshot.is_some()
             || !self.set.rects().is_empty()
             || !self.set.spotlights().is_empty()
             || self.frame.as_ref().is_some_and(|frame| !frame.mask.is_empty())
@@ -724,6 +774,22 @@ impl View {
             Ok(None) => Ok(()),
             Err(_) => blocked(BlockReason::WindowTrackingUnavailable),
         }
+    }
+
+    /// Keyboard input under a lens goes only to a focused window the lens holds, read from a
+    /// fresh snapshot.
+    fn check_lens_focus(&self) -> Result<(), PlatformError> {
+        let Some(lens) = &self.lens else { return Ok(()) };
+        let fresh =
+            self.snapshot.as_ref().filter(|snapshot| !snapshot.is_failed() && snapshot.age(self.now) <= self.max_age);
+        let Some(Ok(focused)) = fresh.map(|snapshot| snapshot.focused()) else {
+            return blocked(BlockReason::WindowTrackingUnavailable);
+        };
+        if focused.is_some_and(|window| lens.target().holds(window)) {
+            return Ok(());
+        }
+        self.note(Some(LENS_LABEL.into()), focused);
+        blocked(BlockReason::OutsideGeofence)
     }
 
     fn check_window(&self, window: &WindowInfo) -> Result<(), PlatformError> {
@@ -756,12 +822,51 @@ impl View {
             self.note(Some(rect.protection.label.clone()), window);
             return blocked(self.reason(rect));
         }
+        self.check_lens_path(path)?;
         let spotlights = self.set.spotlights();
         if !spotlights.is_empty() && !path.covered_by((0.0, 1.0), spotlights.iter().map(|&rect| bounds(rect))) {
             return blocked(BlockReason::OutsideGeofence);
         }
         if self.frame.as_ref().is_some_and(|frame| frame.masks_path(path)) {
             return blocked(BlockReason::MaskedRegion);
+        }
+        Ok(())
+    }
+
+    /// Pointer input under a lens stays on the part of the lens that lies on the bound display,
+    /// and every point it passes lands on a window the lens holds: read top down from a fresh
+    /// snapshot, any stretch of the path where a shown window the lens does not hold is topmost
+    /// is refused. A window or app lens also refuses bare desktop.
+    fn check_lens_path(&self, path: Segment) -> Result<(), PlatformError> {
+        let Some(lens) = &self.lens else { return Ok(()) };
+        let Some(transform) = lens.transform() else { return blocked(BlockReason::LensPaused) };
+        let outside = |window: Option<&WindowInfo>| {
+            self.note(Some(LENS_LABEL.into()), window);
+            blocked(BlockReason::OutsideGeofence)
+        };
+        let (lens_area, display) = (bounds(transform.rect()), bounds(self.display));
+        let area = [
+            lens_area[0].max(display[0]),
+            lens_area[1].max(display[1]),
+            lens_area[2].min(display[2]),
+            lens_area[3].min(display[3]),
+        ];
+        if area[0] >= area[2] || area[1] >= area[3] || !path.covered_by((0.0, 1.0), [area]) {
+            return outside(None);
+        }
+        let fresh = self.snapshot.as_ref().filter(|snapshot| snapshot.check_fresh(self.now, self.max_age).is_ok());
+        let Some(snapshot) = fresh else { return blocked(BlockReason::WindowTrackingUnavailable) };
+        let mut above = Vec::new();
+        for window in snapshot.windows().iter().filter(|window| window.is_shown()) {
+            let Some(span) = path.clip(bounds(window.bounds)) else { continue };
+            if !lens.target().holds(window) && !path.covered_by(span, above.iter().copied()) {
+                return outside(Some(window));
+            }
+            above.push(bounds(window.bounds));
+        }
+        let held_desktop = matches!(lens.target(), LensTarget::Workspace(_));
+        if !held_desktop && !path.covered_by((0.0, 1.0), above) {
+            return outside(None);
         }
         Ok(())
     }
@@ -1605,7 +1710,12 @@ mod tests {
         };
         let gate = Arc::new(PrivacyGate::new(privacy, test_display()));
         let cmd = parse_dsl_line("click").unwrap();
-        let input = GateInput { coord_mode: CoordMode::X11I16, pointer: Pointer::At((300, 200)), held: Held::none() };
+        let input = GateInput {
+            coord_mode: CoordMode::X11I16,
+            pointer: Pointer::At((300, 200)),
+            held: Held::none(),
+            lens: None,
+        };
         let consent = Consent::default();
         let approval = Approval::grant(&gate, &cmd, input, &consent).unwrap();
         assert!(approval.confirm_at(Some((300, 200))).is_ok());
@@ -2166,5 +2276,288 @@ mod tests {
         gated.curtain(true);
         refused(&gated.line("click 100,100").await, "curtain_active");
         assert_eq!(gated.exec.block_detail(), BlockDetail::default());
+    }
+
+    mod lens {
+        use super::*;
+        use crate::display::PictureSize;
+        use crate::lens::{LensSlot, LensTarget};
+
+        const EDITOR_ID: LensTarget = LensTarget::Window(WindowId(2));
+
+        fn frame(width: u32, height: u32) -> PictureSize {
+            PictureSize { width, height }
+        }
+
+        /// A gate with the editor shown and focused, and a HiDPI lens on it: its 500 x 400 desktop
+        /// rectangle at (150, 100) encoded as 1000 x 800 pixels.
+        fn lensed(dry_run: bool) -> (Gated, Arc<LensSlot>) {
+            let gated = Gated::with(PrivacyPolicy::default(), dry_run);
+            gated.show(vec![focused(editor()), vault()]);
+            let slot = gated.exec.lens().expect("a privacy gate carries a lens");
+            slot.show(EDITOR_ID, editor().bounds, frame(1000, 800)).unwrap();
+            (gated, slot)
+        }
+
+        fn moves(events: &[DriverEvent]) -> Vec<(i32, i32)> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    DriverEvent::Move { x, y, .. } => Some((*x, *y)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn pressed(events: &[DriverEvent]) -> bool {
+            events.iter().any(|event| matches!(event, DriverEvent::Button { direction: Direction::Press, .. }))
+        }
+
+        #[tokio::test]
+        async fn pointer_commands_land_where_the_lens_shows_across_moves_and_resizes() {
+            let (gated, slot) = lensed(false);
+            for (line, at) in
+                [("click 200,100", (250, 150)), ("click 0.5,0.5", (400, 300)), ("move 999,799", (649, 499))]
+            {
+                assert!(gated.line(line).await.ok, "{line}");
+                assert_eq!(moves(&gated.take_events()), [at], "{line}");
+            }
+
+            let moved = WindowInfo { bounds: WindowRect::new(900, 300, 500, 400), ..editor() };
+            gated.show(vec![focused(moved.clone())]);
+            slot.reshape(moved.bounds, frame(1000, 800)).unwrap();
+            assert!(gated.line("click 200,100").await.ok);
+            assert_eq!(moves(&gated.take_events()), [(1000, 350)]);
+            assert!(gated.line("click 0.5,0.5").await.ok);
+            assert_eq!(moves(&gated.take_events()), [(1150, 500)]);
+
+            let resized = WindowInfo { bounds: WindowRect::new(900, 300, 800, 600), ..moved };
+            gated.show(vec![focused(resized.clone())]);
+            slot.reshape(resized.bounds, frame(800, 600)).unwrap();
+            assert!(gated.line("click 200,100").await.ok);
+            assert_eq!(moves(&gated.take_events()), [(1100, 400)]);
+            assert!(gated.run(&drag(Some((10.0, 10.0)), (400.0, 300.0))).await.ok);
+            assert_eq!(moves(&gated.take_events()), [(910, 310), (1300, 600)]);
+            gated.point_at(1000, 400);
+            assert!(gated.run(&relative(100.0, -40.0)).await.ok);
+            assert_eq!(moves(&gated.take_events()), [(100, -40)]);
+        }
+
+        #[tokio::test]
+        async fn pointer_input_outside_the_lens_reaches_no_driver_and_releases_held_input() {
+            let (gated, _slot) = lensed(false);
+            gated.point_at(300, 300);
+            let aimed = [
+                parse_dsl_line("click 1001,10").unwrap(),
+                parse_dsl_line("move 10,-1").unwrap(),
+                drag(Some((10.0, 10.0)), (10.0, 900.0)),
+                relative(1000.0, 0.0),
+                relative(0.0, -500.0),
+            ];
+            for cmd in &aimed {
+                gated.hold_shift().await;
+                refused(&gated.run(cmd).await, "outside_geofence");
+                assert_eq!(gated.take_events(), SHIFT_HELD, "{cmd:?}");
+                assert_eq!(gated.exec.block_detail(), BlockDetail { label: Some("App Lens".into()), title: None });
+            }
+
+            gated.point_at(700, 300);
+            for line in ["click", "scroll -120,40", "hold left"] {
+                refused(&gated.line(line).await, "outside_geofence");
+                assert_eq!(gated.take_events(), [], "{line}");
+            }
+            gated.point_at(300, 300);
+            for line in ["click", "scroll -120,40"] {
+                assert!(gated.line(line).await.ok, "{line}");
+            }
+            assert!(gated.run(&relative(600.0, 0.0)).await.ok);
+            assert_eq!(moves(&gated.take_events()), [(300, 0)]);
+        }
+
+        #[tokio::test]
+        async fn pointer_input_on_a_foreign_window_over_the_lens_is_refused() {
+            let (gated, slot) = lensed(false);
+            let over = WindowInfo { z_index: 0, ..window(9, VAULT, VAULT_TITLE, (300, 200, 200, 100)) };
+            gated.show(vec![over.clone(), focused(editor())]);
+            gated.hold_shift().await;
+            for cmd in [
+                parse_dsl_line("click 400,200").unwrap(),
+                drag(Some((20.0, 220.0)), (900.0, 220.0)),
+                drag(Some((100.0, 100.0)), (800.0, 600.0)),
+            ] {
+                refused(&gated.run(&cmd).await, "outside_geofence");
+                let seen = BlockDetail { label: Some("App Lens".into()), title: Some(VAULT_TITLE.into()) };
+                assert_eq!(gated.exec.block_detail(), seen, "{cmd:?}");
+            }
+            assert_eq!(gated.take_events(), SHIFT_HELD);
+            gated.point_at(350, 250);
+            refused(&gated.line("click").await, "outside_geofence");
+            refused(&gated.line("scroll -120,40").await, "outside_geofence");
+            for line in ["click 100,100", "click 900,700"] {
+                assert!(gated.line(line).await.ok, "{line}");
+            }
+
+            let under = WindowInfo { z_index: 5, ..over };
+            gated.show(vec![focused(editor()), under]);
+            assert!(gated.line("click 400,200").await.ok, "a window under the lensed one takes no input there");
+
+            slot.reshape(WindowRect::new(150, 100, 700, 400), frame(700, 400)).unwrap();
+            gated.show(vec![focused(editor())]);
+            refused(&gated.line("click 600,200").await, "outside_geofence");
+            assert!(gated.line("click 400,200").await.ok);
+
+            gated.fail_windows("tracker gone");
+            refused(&gated.line("click 400,200").await, "window_tracking_unavailable");
+        }
+
+        #[tokio::test]
+        async fn pointer_input_stays_on_the_bound_display_when_the_lens_runs_past_it() {
+            let gated = Gated::with(PrivacyPolicy::default(), false);
+            let edge = window(4, EDITOR, "Notes", (1900, 500, 400, 300));
+            gated.show(vec![focused(edge.clone())]);
+            let slot = gated.exec.lens().unwrap();
+            slot.show(LensTarget::Window(WindowId(4)), edge.bounds, frame(400, 300)).unwrap();
+            gated.point_at(2010, 600);
+            let relative_click = |x: f64| command(&format!("click {x},0"), |cmd| cmd.relative = Some(true));
+            refused(&gated.run(&relative_click(30.0)).await, "outside_geofence");
+            refused(&gated.run(&relative(30.0, 0.0)).await, "outside_geofence");
+            refused(&gated.run(&drag(None, (150.0, 100.0))).await, "outside_geofence");
+            assert_eq!(gated.take_events(), []);
+            assert!(gated.run(&relative_click(5.0)).await.ok);
+            assert_eq!(moves(&gated.take_events()), [(5, 0)]);
+            gated.point_at(2030, 600);
+            refused(&gated.line("click").await, "outside_geofence");
+        }
+
+        #[tokio::test]
+        async fn keyboard_input_reaches_only_a_focused_window_the_lens_holds() {
+            let (gated, slot) = lensed(false);
+            for line in ["type notes", "press enter", "hotkey ctrl+s", "hold shift", "release"] {
+                assert!(gated.line(line).await.ok, "{line}");
+            }
+            gated.take_events();
+
+            gated.show(vec![editor(), focused(vault())]);
+            for line in ["type notes", "press enter", "hotkey ctrl+s", "hold shift"] {
+                refused(&gated.line(line).await, "outside_geofence");
+                let seen = BlockDetail { label: Some("App Lens".into()), title: Some(VAULT_TITLE.into()) };
+                assert_eq!(gated.exec.block_detail(), seen, "{line}");
+            }
+            gated.show(vec![editor(), vault()]);
+            refused(&gated.line("type notes").await, "outside_geofence");
+            gated.show_aged(Duration::ZERO, vec![editor(), vault()], false);
+            refused(&gated.line("type notes").await, "window_tracking_unavailable");
+            gated.show_aged(Duration::from_secs(6), vec![focused(editor())], true);
+            refused(&gated.line("type notes").await, "window_tracking_unavailable");
+            gated.fail_windows("tracker gone");
+            refused(&gated.line("type notes").await, "window_tracking_unavailable");
+            assert_eq!(gated.take_events(), []);
+
+            let on = |id: u64, workspace: &str| WindowInfo { workspace: Some(workspace.into()), ..terminal(id) };
+            slot.show(LensTarget::Workspace("2".into()), WindowRect::new(100, 50, 1920, 1080), frame(1920, 1080))
+                .unwrap();
+            gated.show(vec![focused(on(5, "2")), on(6, "3")]);
+            assert!(gated.line("type notes").await.ok);
+            gated.show(vec![on(5, "2"), focused(on(6, "3"))]);
+            refused(&gated.line("type notes").await, "outside_geofence");
+
+            let by_app = AppMatch { app_id: Some(EDITOR.into()), ..AppMatch::default() };
+            slot.show(LensTarget::App(by_app), editor().bounds, frame(1000, 800)).unwrap();
+            let dialog = window(7, EDITOR, "Save as", (300, 200, 200, 100));
+            gated.show(vec![focused(dialog), editor(), vault()]);
+            assert!(gated.line("type notes").await.ok);
+            gated.show(vec![editor(), focused(vault())]);
+            refused(&gated.line("type notes").await, "outside_geofence");
+        }
+
+        #[tokio::test]
+        async fn a_paused_lens_refuses_every_input_but_release_and_never_widens() {
+            let (gated, slot) = lensed(false);
+            gated.point_at(300, 300);
+            gated.hold_shift().await;
+            slot.pause().unwrap();
+            for line in
+                ["click 200,100", "click", "move 0.5,0.5", "scroll -120,40", "type a", "press enter", "hold left"]
+            {
+                refused(&gated.line(line).await, "lens_paused");
+            }
+            assert_eq!(gated.take_events(), SHIFT_HELD);
+            assert!(gated.line("release").await.ok);
+            let inspected = gated.line("inspect").await;
+            assert_eq!(inspected.output, Some(format!("display=none os={} lens=paused", std::env::consts::OS)));
+
+            slot.reshape(editor().bounds, frame(1000, 800)).unwrap();
+            assert!(gated.line("click 200,100").await.ok);
+            assert_eq!(moves(&gated.take_events()), [(250, 150)]);
+        }
+
+        #[tokio::test]
+        async fn inspect_reports_the_lens_frame_instead_of_the_display() {
+            let (gated, slot) = lensed(false);
+            let os = std::env::consts::OS;
+            assert_eq!(gated.line("inspect").await.output, Some(format!("display=1000x800 os={os} lens=active")));
+            slot.clear();
+            assert_eq!(gated.line("inspect").await.output, Some(format!("display=1920x1080 os={os}")));
+            assert!(gated.line("click 200,100").await.ok);
+            assert_eq!(moves(&gated.take_events()), [(300, 150)], "a cleared lens addresses the display again");
+        }
+
+        #[tokio::test]
+        async fn a_lens_that_changes_after_a_command_was_mapped_refuses_the_rest_of_it() {
+            let drag = drag(Some((10.0, 10.0)), (400.0, 300.0));
+            for change in [
+                |slot: &LensSlot| {
+                    drop(slot.reshape(WindowRect::new(160, 100, 500, 400), PictureSize { width: 1000, height: 800 }))
+                },
+                |slot: &LensSlot| slot.clear(),
+                |slot: &LensSlot| drop(slot.pause()),
+            ] {
+                let (gated, slot) = lensed(false);
+                let changing = Arc::clone(&slot);
+                gated.after_event(1, move || change(&changing));
+                let result = gated.run(&drag).await;
+                assert!(!result.ok, "{result:?}");
+                let events = gated.take_events();
+                assert_eq!(moves(&events), [(155, 105)]);
+                assert!(!pressed(&events), "{events:?}");
+            }
+
+            let (gated, slot) = lensed(false);
+            slot.clear();
+            let showing = Arc::clone(&slot);
+            gated.after_event(1, move || {
+                drop(showing.show(EDITOR_ID, editor().bounds, PictureSize { width: 500, height: 400 }))
+            });
+            refused(&gated.run(&drag).await, "window_tracking_unavailable");
+            assert!(!pressed(&gated.take_events()));
+        }
+
+        #[tokio::test]
+        async fn a_dry_run_maps_and_checks_lens_coordinates_without_a_driver() {
+            let (gated, _slot) = lensed(true);
+            assert_eq!(gated.line("click 200,100").await.output.as_deref(), Some("dry-run"));
+            refused(&gated.line("click 1001,10").await, "outside_geofence");
+            assert!(!gated.driver_built.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn only_a_privacy_gate_can_carry_a_lens() {
+            let config = ExecutorConfig {
+                dry_run: true,
+                display: test_display(),
+                ghost: None,
+                force_backend: Some(InputBackendKind::Enigo),
+                privacy: None,
+            };
+            let factory: DriverFactory = Box::new(|_| Err(PlatformError::Input("unused".into())));
+            let exec = DesktopCommandExecutor::new_with_driver_factory(
+                config,
+                Arc::new(OverlayState::new()),
+                factory,
+                CoordMode::X11I16,
+            )
+            .unwrap();
+            assert!(exec.lens().is_none());
+        }
     }
 }

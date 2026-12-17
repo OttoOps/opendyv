@@ -3,6 +3,7 @@ pub mod capture;
 pub mod display;
 pub mod ghost;
 pub mod input;
+pub mod lens;
 mod linux_evdev;
 pub mod linux_probe;
 pub mod overlay;
@@ -38,6 +39,7 @@ pub use input::{
     BlockDetail, BlockReason, ConfirmationRequest, DesktopCommandExecutor, ExecutorConfig, FOCUS_SETTLE, InputApproval,
     InputBackendKind, InputOutcome, InputPrivacy, detect_input_backend,
 };
+pub use lens::{Lens, LensError, LensSlot, LensTarget, LensTransform};
 pub use linux_probe::{
     GhostReadiness, LinuxAudioProbe, LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe,
     LinuxSessionProbe, LinuxUinputProbe, LinuxX11Probe, LinuxYdotoolProbe, PlatformReadiness, PortalRemoteDesktopProbe,
