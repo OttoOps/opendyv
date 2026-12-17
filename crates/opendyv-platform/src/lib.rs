@@ -47,8 +47,8 @@ pub use linux_probe::{
     probe_ghost_readiness, probe_portal_window_lens,
 };
 pub use overlay::{
-    AnnotationCapability, DesktopOverlay, OverlayDrawable, OverlayError, OverlayLink, OverlayOutcome, OverlayState,
-    probe_desktop_annotations,
+    AnnotationCapability, DesktopOverlay, OverlayDrawable, OverlayError, OverlayLink, OverlayNotice, OverlayOutcome,
+    OverlayState, probe_desktop_annotations,
 };
 pub use privacy::{
     ActiveReveal, AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, DesktopRect, EncodedMask,

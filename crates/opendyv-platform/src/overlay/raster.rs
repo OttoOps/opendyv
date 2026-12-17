@@ -3,9 +3,15 @@ use std::sync::Arc;
 use ab_glyph::{Font, FontRef, GlyphId, OutlinedGlyph, PxScale, PxScaleFont, ScaleFont, point};
 use opendyv_protocol::CommandPoint;
 
-use super::{OverlayDrawable, OverlayState, OverlayStyle, drawing_color, normalized};
+use super::{DEFAULT_RGBA, OverlayDrawable, OverlayNotice, OverlayState, OverlayStyle, drawing_color, normalized};
 
 const LABEL_SIZE: f64 = 20.0;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const NOTICE_ROWS: f64 = 60.0;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const NOTICE_BACKDROP: Rgba = [15, 23, 42, 224];
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const NOTICE_TEXT: [Rgba; 2] = [[255, 255, 255, 255], [203, 213, 225, 255]];
 const MAX_LABEL_BYTES: usize = 1024;
 const MAX_RASTER_WORK: usize = 1 << 25;
 const HALO_ALPHA: u8 = 160;
@@ -107,26 +113,56 @@ impl OverlayArea {
     }
 }
 
-/// The drawings as a transparent, premultiplied RGBA picture for a window over the display.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Notice {
+    overlay: Arc<OverlayState>,
+    revision: u64,
+    notice: Option<OverlayNotice>,
+    layer: Option<Layer>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Notice {
+    fn refresh(&mut self) -> bool {
+        let Some((revision, notice)) = self.overlay.notice_since(self.revision) else { return false };
+        self.revision = revision;
+        self.notice = notice;
+        self.layer = None;
+        true
+    }
+
+    fn layer(&mut self, space: Space) -> &Layer {
+        let layer = self.layer.take().filter(|layer| layer.space == space);
+        self.layer.insert(layer.unwrap_or_else(|| Layer::notice(self.notice.as_ref(), space)))
+    }
+}
+
+/// The drawings, and the notice over them, as a transparent, premultiplied RGBA picture for a
+/// window over the display.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct Sheet {
     annotations: Annotations,
+    notice: Notice,
     window: (usize, usize),
     space: Option<Space>,
     area: Option<Bounds>,
     bounds: Option<Bounds>,
+    drawings: bool,
     rgba: Vec<u8>,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Sheet {
     pub(crate) fn new(overlay: Arc<OverlayState>) -> Self {
+        let notice = Notice { overlay: Arc::clone(&overlay), revision: 0, notice: None, layer: None };
         Self {
             annotations: Annotations::new(overlay),
+            notice,
             window: (0, 0),
             space: None,
             area: None,
             bounds: None,
+            drawings: false,
             rgba: Vec::new(),
         }
     }
@@ -139,8 +175,10 @@ impl Sheet {
         &self.rgba
     }
 
-    pub(crate) fn drawn(&self) -> bool {
-        self.bounds.is_some()
+    /// Whether the sheet holds drawings, which the capturer would otherwise paint; the notice
+    /// does not count.
+    pub(crate) fn has_drawings(&self) -> bool {
+        self.drawings
     }
 
     /// The area outside which every pixel is transparent, or `None` when nothing is drawn.
@@ -155,8 +193,9 @@ impl Sheet {
     }
 
     /// Redraws for a `width` x `height` window that shows `picture` over `area`, or over the
-    /// whole window without one, returning the area that changed. Nothing is drawn outside
-    /// `area`, and nothing at all when it covers no window pixel.
+    /// whole window without one, returning the area that changed. No drawing lies outside
+    /// `area`, and none at all when it covers no window pixel. The notice keeps to the window's
+    /// top-right corner.
     pub(crate) fn update_within(
         &mut self,
         width: usize,
@@ -164,7 +203,7 @@ impl Sheet {
         picture: (usize, usize),
         area: Option<OverlayArea>,
     ) -> Option<Rect> {
-        let changed = self.annotations.refresh();
+        let changed = self.annotations.refresh() | self.notice.refresh();
         let whole = Bounds { x0: 0, y0: 0, x1: width, y1: height };
         let place = match area {
             Some(area) => area.bounds(width, height),
@@ -186,12 +225,16 @@ impl Sheet {
             Some(whole)
         };
         (self.window, self.space, self.area) = ((width, height), space, place);
-        self.bounds = None;
+        let mut bounds = None;
         if let (Some(space), Some(place)) = (space, place) {
             let layer = self.annotations.layer(space);
             layer.write_at(&mut self.rgba, width, (place.x0, place.y0));
-            self.bounds = layer.bounds.map(|drawn| drawn.shifted(place.x0, place.y0));
+            bounds = layer.bounds.map(|drawn| drawn.shifted(place.x0, place.y0));
         }
+        self.drawings = bounds.is_some();
+        let notice = self.notice.layer(Space::new(width, height, (width, height)));
+        notice.over(&mut self.rgba);
+        self.bounds = [bounds, notice.bounds].into_iter().flatten().reduce(Bounds::union);
         match (dirty, self.bounds) {
             (Some(a), Some(b)) => Some(a.union(b)),
             (area, None) | (None, area) => area,
@@ -407,13 +450,51 @@ impl Layer {
         if skipped > 0 {
             tracing::warn!(skipped, "left drawings out of the video that would take too long to draw");
         }
-        let mut layer = Self { space, bounds: None, spans: Vec::new(), pixels: Vec::new() };
-        let Some(bounds) = shapes.iter().map(|(bounds, _)| *bounds).reduce(Bounds::union) else { return layer };
-        layer.bounds = Some(bounds);
+        let Some(bounds) = shapes.iter().map(|(bounds, _)| *bounds).reduce(Bounds::union) else {
+            return Self::empty(space);
+        };
         let mut canvas = Canvas { bounds, pixels: vec![TRANSPARENT; bounds.width() * bounds.height()] };
         for (bounds, shape) in &shapes {
             shape.draw(&mut canvas, &space, *bounds);
         }
+        Self::from_canvas(space, canvas)
+    }
+
+    fn empty(space: Space) -> Self {
+        Self { space, bounds: None, spans: Vec::new(), pixels: Vec::new() }
+    }
+
+    /// Draws `notice` as a card in the top-right corner, sized from the window's height rather
+    /// than the picture's, so it reads the same whatever the video size.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn notice(notice: Option<&OverlayNotice>, space: Space) -> Self {
+        let (Some(notice), Some(fonts)) = (notice, Fonts::load()) else { return Self::empty(space) };
+        let size = (space.height as f64 / NOTICE_ROWS).clamp(12.0, 96.0);
+        let (detail_size, pad, accent) = (size * 0.8, size * 0.6, (size * 0.2).max(2.0));
+        let title = fonts.extent(&notice.title, size);
+        let detail = fonts.extent(&notice.detail, detail_size);
+        let (right, top) = (space.width as f64 - size, size);
+        let left = (right - title.0.max(detail.0) - 2.0 * pad - accent).max(0.0);
+        let card = [left, top, right, top + title.1 + detail.1 + 2.0 * pad];
+        let Some(bounds) = space.clip((card[0], card[1]), (card[2], card[3])) else { return Self::empty(space) };
+        let mut canvas = Canvas { bounds, pixels: vec![TRANSPARENT; bounds.width() * bounds.height()] };
+        let rounded = |x, y| rounded_coverage((x, y), card, pad * 0.6);
+        canvas.paint(&Mask::from_fn(bounds, rounded), NOTICE_BACKDROP);
+        let stripe = [left, card[1], left + accent, card[3]];
+        canvas.paint(&Mask::from_fn(bounds, |x, y| rounded(x, y) * rect_coverage((x, y), stripe)), DEFAULT_RGBA);
+        let text = left + accent + pad;
+        for (line, at, size, color) in [
+            (&notice.title, top + pad, size, NOTICE_TEXT[0]),
+            (&notice.detail, top + pad + title.1, detail_size, NOTICE_TEXT[1]),
+        ] {
+            canvas.paint(&glyph_mask(&fonts.layout(line, (text, at), size, &space), bounds), color);
+        }
+        Self::from_canvas(space, canvas)
+    }
+
+    fn from_canvas(space: Space, canvas: Canvas) -> Self {
+        let bounds = canvas.bounds;
+        let mut layer = Self { space, bounds: Some(bounds), spans: Vec::new(), pixels: Vec::new() };
         for (row, line) in canvas.pixels.chunks_exact(bounds.width()).enumerate() {
             let mut x = 0;
             while x < line.len() {
@@ -466,12 +547,21 @@ impl Layer {
     }
 
     fn blend(&self, rgba: &mut [u8]) {
+        self.composite(rgba, 3);
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn over(&self, rgba: &mut [u8]) {
+        self.composite(rgba, 4);
+    }
+
+    fn composite(&self, rgba: &mut [u8], channels: usize) {
         let frame = rgba.as_chunks_mut::<4>().0;
         for span in &self.spans {
             let source = &self.pixels[span.offset..span.offset + span.len];
             for (pixel, paint) in frame[span.start..span.start + span.len].iter_mut().zip(source) {
                 let keep = 255 - paint[3];
-                for (target, value) in pixel.iter_mut().zip(paint).take(3) {
+                for (target, value) in pixel.iter_mut().zip(paint).take(channels) {
                     *target = value.saturating_add(mul(*target, keep));
                 }
             }
@@ -570,6 +660,30 @@ fn span(center: f64, low: f64, high: f64) -> f64 {
 
 fn rect_coverage((x, y): Point, [x0, y0, x1, y1]: [f64; 4]) -> f64 {
     span(x, x0, x1) * span(y, y0, y1)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn rounded_coverage((x, y): Point, [x0, y0, x1, y1]: [f64; 4], radius: f64) -> f64 {
+    let radius = radius.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
+    let dx = (x - (x0 + x1) / 2.0).abs() - ((x1 - x0) / 2.0 - radius);
+    let dy = (y - (y0 + y1) / 2.0).abs() - ((y1 - y0) / 2.0 - radius);
+    let distance = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+    (0.5 - distance).clamp(0.0, 1.0)
+}
+
+fn glyph_mask(glyphs: &[OutlinedGlyph], bounds: Bounds) -> Mask {
+    let mut mask = Mask::new(bounds);
+    for glyph in glyphs {
+        let origin = glyph.px_bounds().min;
+        let (left, top) = (origin.x as i64, origin.y as i64);
+        glyph.draw(|dx, dy, coverage| {
+            let (x, y) = (left + i64::from(dx), top + i64::from(dy));
+            if bounds.contains(x, y) {
+                mask.raise(x as usize, y as usize, f64::from(coverage));
+            }
+        });
+    }
+    mask
 }
 
 fn segments<'a>(
@@ -773,17 +887,7 @@ impl Shape {
                 canvas.paint(&mask, *color);
             }
             Self::Text { glyphs, color, halo } => {
-                let mut mask = Mask::new(bounds);
-                for glyph in glyphs {
-                    let origin = glyph.px_bounds().min;
-                    let (left, top) = (origin.x as i64, origin.y as i64);
-                    glyph.draw(|dx, dy, coverage| {
-                        let (x, y) = (left + i64::from(dx), top + i64::from(dy));
-                        if bounds.contains(x, y) {
-                            mask.raise(x as usize, y as usize, f64::from(coverage));
-                        }
-                    });
-                }
+                let mask = glyph_mask(glyphs, bounds);
                 canvas.paint(&mask.dilate(*halo), [0, 0, 0, mul(HALO_ALPHA, color[3])]);
                 canvas.paint(&mask, *color);
             }
@@ -914,6 +1018,68 @@ mod tests {
         assert_eq!(sheet.width(), 640);
     }
 
+    fn notice() -> OverlayNotice {
+        OverlayNotice { title: "opendyv 9.9.9 is available".into(), detail: "Ask your agent to update".into() }
+    }
+
+    #[test]
+    fn the_notice_sits_in_the_top_right_corner_of_the_window_only() {
+        let overlay = issue_annotations();
+        let mut plain = Sheet::new(Arc::clone(&overlay));
+        plain.update(1920, 1080, picture(1280, 720));
+        overlay.set_notice(Some(notice()));
+        let mut sheet = Sheet::new(Arc::clone(&overlay));
+        sheet.update(1920, 1080, picture(1280, 720));
+        assert!(sheet.has_drawings());
+        let (with, without) = (sheet.rgba().as_chunks::<4>().0, plain.rgba().as_chunks::<4>().0);
+        let differs: Vec<_> =
+            (0..with.len()).filter(|&i| with[i] != without[i]).map(|i| (i % 1920, i / 1920)).collect();
+        assert!(!differs.is_empty() && differs.iter().all(|&(x, y)| x > 1200 && y < 120), "{:?}", differs.first());
+        let mut video = Frame::new(1920, 1080, BLACK);
+        video.paint(&mut Annotations::new(Arc::clone(&overlay)), picture(1280, 720));
+        let mut drawings = Frame::new(1920, 1080, BLACK);
+        drawings.paint(&mut Annotations::new(issue_annotations()), picture(1280, 720));
+        assert!(video.rgba == drawings.rgba, "the capturer painted the notice");
+
+        overlay.apply_command(&CommandBody::empty(CommandKind::ClearAnnotations));
+        let dirty = sheet.update(1920, 1080, picture(1280, 720)).unwrap();
+        assert!(!sheet.has_drawings());
+        let card = sheet.drawn_area().unwrap();
+        assert!(dirty.x < card.x && dirty.y + dirty.height > 1000, "{dirty:?} {card:?}");
+        assert!(card.x > 1200 && card.x + card.width == 1902 && card.y == 18 && card.height < 100, "{card:?}");
+        let pixels = sheet.rgba().as_chunks::<4>().0;
+        let on_card = |x, y| inside((x, y), [card.x, card.y, card.x + card.width, card.y + card.height]);
+        assert!((0..1080).all(|y| (0..1920).all(|x| on_card(x, y) || pixels[y * 1920 + x] == [0; 4])));
+        let centre = pixels[(card.y + card.height / 2) * 1920 + card.x + card.width / 2];
+        assert!(centre[3] >= NOTICE_BACKDROP[3], "{centre:?}");
+        assert!(pixels.iter().any(|&[r, g, b, a]| a == 255 && r == g && g == b && r > 200), "no title text");
+
+        overlay.set_notice(None);
+        assert_eq!(sheet.update(1920, 1080, picture(1280, 720)), Some(card));
+        assert!(sheet.rgba().iter().all(|&byte| byte == 0));
+        assert_eq!(sheet.update(1920, 1080, picture(1280, 720)), None);
+    }
+
+    #[test]
+    fn the_notice_scales_with_the_window_ignores_the_lens_and_keeps_its_revision() {
+        let overlay = Arc::new(OverlayState::new());
+        overlay.set_notice(Some(notice()));
+        let (revision, _) = overlay.notice_since(0).unwrap();
+        overlay.set_notice(Some(notice()));
+        assert!(overlay.notice_since(revision).is_none());
+        let mut small = Sheet::new(Arc::clone(&overlay));
+        small.update(1920, 1080, picture(1280, 720));
+        let mut large = Sheet::new(Arc::clone(&overlay));
+        large.update(3840, 2160, picture(1280, 720));
+        let (small, large) = (small.drawn_area().unwrap(), large.drawn_area().unwrap());
+        assert!(large.height.abs_diff(2 * small.height) <= 2, "{small:?} {large:?}");
+        let mut lens = Sheet::new(Arc::clone(&overlay));
+        let area = OverlayArea { x: 0.0, y: 0.5, width: 0.25, height: 0.25 };
+        lens.update_within(1920, 1080, picture(1280, 720), Some(area));
+        assert_eq!(lens.drawn_area(), Some(small));
+        assert_eq!(overlay.notice(), Some(notice()));
+    }
+
     #[test]
     fn a_sheet_draws_the_picture_only_inside_its_area() {
         let overlay = issue_annotations();
@@ -950,7 +1116,7 @@ mod tests {
         assert_eq!(sheet.drawn_area().map(|area| (area.x, area.y)), Some((inside.x, inside.y)));
         let off = OverlayArea { x: 1.0, y: 0.0, width: 0.25, height: 0.25 };
         sheet.update_within(1280, 720, picture(1280, 720), Some(off));
-        assert!(!sheet.drawn() && sheet.rgba().iter().all(|&byte| byte == 0));
+        assert!(!sheet.has_drawings() && sheet.rgba().iter().all(|&byte| byte == 0));
     }
 
     #[test]

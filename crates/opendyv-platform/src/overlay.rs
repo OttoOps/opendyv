@@ -348,9 +348,19 @@ struct Drawings {
     items: VecDeque<OverlayDrawable>,
 }
 
+/// A note from opendyv itself that the desktop window shows in the top-right corner of the
+/// display. It is not a drawing: the capturer never paints it into frames, the launcher preview
+/// never shows it, and clearing or erasing drawings leaves it in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayNotice {
+    pub title: String,
+    pub detail: String,
+}
+
 #[derive(Default)]
 pub struct OverlayState {
     drawings: Mutex<Drawings>,
+    notice: Mutex<(u64, Option<OverlayNotice>)>,
     status_label: Mutex<Option<String>>,
 }
 
@@ -375,6 +385,23 @@ impl OverlayState {
 
     pub fn status_label(&self) -> Option<String> {
         self.status_label.lock().ok().and_then(|s| s.clone())
+    }
+
+    pub fn set_notice(&self, notice: Option<OverlayNotice>) {
+        let mut current = self.notice.lock().unwrap_or_else(|e| e.into_inner());
+        if current.1 != notice {
+            *current = (current.0.wrapping_add(1), notice);
+        }
+    }
+
+    pub fn notice(&self) -> Option<OverlayNotice> {
+        self.notice.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn notice_since(&self, revision: u64) -> Option<(u64, Option<OverlayNotice>)> {
+        let current = self.notice.lock().unwrap_or_else(|e| e.into_inner());
+        (current.0 != revision).then(|| current.clone())
     }
 
     pub fn snapshot(&self) -> Vec<OverlayDrawable> {
