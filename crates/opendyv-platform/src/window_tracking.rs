@@ -78,6 +78,9 @@ pub enum WindowSource {
     Sway,
 }
 
+#[cfg(not(target_os = "linux"))]
+const NOT_IMPLEMENTED: &str = "window tracking is not implemented on this platform yet";
+
 /// Picks the session's window source and reads it once, within a bounded time and without prompting.
 pub fn probe_window_tracking() -> WindowTrackingProbe {
     #[cfg(target_os = "linux")]
@@ -87,12 +90,23 @@ pub fn probe_window_tracking() -> WindowTrackingProbe {
     #[cfg(not(target_os = "linux"))]
     {
         WindowTrackingProbe {
-            capability: WindowTrackingCapability::Unavailable {
-                reason: "window tracking is not implemented on this platform yet".into(),
-            },
+            capability: WindowTrackingCapability::Unavailable { reason: NOT_IMPLEMENTED.into() },
             source: None,
             limits: Vec::new(),
         }
+    }
+}
+
+/// The tracker for the user's own session, picked as [`probe_window_tracking`] picks it, or why
+/// there is none.
+pub fn session_window_tracker() -> Result<Box<dyn WindowTracker>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        probe::tracker()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(NOT_IMPLEMENTED.into())
     }
 }
 

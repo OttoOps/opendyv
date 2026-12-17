@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 
 use super::{
-    CURTAIN_CAPTION, DesktopRect, EncodedMask, ExclusionRect, FrameMask, MaskGeometry, MaskPlan, MaskStyle, Masker,
-    PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, SourceFault, Unavailable, staleness_limit,
+    CURTAIN_CAPTION, DesktopRect, EncodedMask, ExclusionRect, FrameMask, MaskGeometry, MaskPlan, MaskSource, MaskStyle,
+    Masker, PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, Shield, SourceFault, Unavailable, staleness_limit,
 };
 use crate::PlatformError;
 use crate::capture::CaptureGeometry;
@@ -77,6 +77,51 @@ impl PrivacyMaskProvider {
     pub fn set_window_scope(&self, scope: WindowScope) {
         self.scope.store(Arc::new(scope));
     }
+
+    /// Whether the policy needs window snapshots at `now`, so a tracker has to keep publishing.
+    pub fn needs_windows(&self, now: Instant) -> bool {
+        let state = self.policy.load();
+        let scope = self.scope.load();
+        ProtectedSet::needs_window_tracking(state.policy(), &scope.excluded_workspaces, &scope.excluded_displays, now)
+    }
+
+    /// Refuses an enabled shield whose detector this build does not have, which needs no window read.
+    pub fn check_shields(&self) -> Result<(), MissingSource> {
+        match self.policy.load().policy().unsourced_shield() {
+            Some((shield, needs)) => Err(MissingSource::Shield { shield, needs }),
+            None => Ok(()),
+        }
+    }
+
+    /// Resolves the current policy once, as the first frame would, against the newest window
+    /// snapshot, so a session whose policy needs a source it lacks stops before it starts.
+    pub fn check_sources(&self, display: &DisplayInfo, fps: u32) -> Result<(), MissingSource> {
+        self.check_shields()?;
+        let state = self.policy.load();
+        let policy = state.policy();
+        let scope = self.scope.load();
+        let snapshot = self.windows.as_ref().map(crate::window_tracking::WindowSnapshotPublisher::load);
+        let now = Instant::now();
+        let context = ResolveContext {
+            now,
+            pixels_at: now,
+            display,
+            max_snapshot_age: staleness_limit(fps),
+            known_windows: &scope.known_windows,
+            excluded_workspaces: &scope.excluded_workspaces,
+            excluded_displays: &scope.excluded_displays,
+        };
+        ProtectedSet::resolve(policy, snapshot.as_deref(), &context).map(drop).map_err(MissingSource::Windows)
+    }
+}
+
+/// A mask source the policy needs and the session lacks.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MissingSource {
+    #[error("the `{}` shield cannot run: this build has no {} yet", .shield.name(), .needs.name())]
+    Shield { shield: Shield, needs: MaskSource },
+    #[error("app, title, unknown-window, notification and self rules need window positions, but {0}")]
+    Windows(WindowSourceUnavailable),
 }
 
 impl fmt::Debug for PrivacyMaskProvider {
@@ -185,7 +230,7 @@ impl MaskStage {
             let (plan, failure) = if state.curtain_active() {
                 self.current.cover_frame(size);
                 (FramePlan::Curtain, None)
-            } else if let Some(source) = policy.unsourced_shield() {
+            } else if let Some((_, source)) = policy.unsourced_shield() {
                 self.current.cover_frame(size);
                 (FramePlan::Curtain, Some(Unavailable { source, fault: SourceFault::Missing }))
             } else {

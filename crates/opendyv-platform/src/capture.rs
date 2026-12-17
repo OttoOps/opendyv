@@ -583,6 +583,50 @@ impl Drop for H264ScreenCapturer {
     }
 }
 
+#[cfg(feature = "test-support")]
+struct ScriptedFrames {
+    frames: std::collections::VecDeque<Vec<u8>>,
+    size: (usize, usize),
+}
+
+#[cfg(feature = "test-support")]
+impl CaptureBackend for ScriptedFrames {
+    fn backend_name(&self) -> &'static str {
+        "scripted"
+    }
+
+    fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError> {
+        let rgba = self.frames.pop_front().ok_or_else(|| PlatformError::Capture("no scripted frame is left".into()))?;
+        let (width, height) = self.size;
+        Ok(CapturedFrame { width, height, rgba, updated_display: None, generation: 0 })
+    }
+
+    fn stop(&mut self) {
+        self.frames.clear();
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl H264ScreenCapturer {
+    /// Encodes `frames`, RGBA images the size of `display`, one per capture.
+    pub fn from_rgba_frames(
+        display: DisplayInfo,
+        frames: Vec<Vec<u8>>,
+        max_width: u32,
+        fps: u32,
+    ) -> Result<Self, PlatformError> {
+        let size = (display.width, display.height);
+        let backend = ScriptedFrames { frames: frames.into(), size: (size.0 as usize, size.1 as usize) };
+        let opened = OpenedBackend {
+            backend: Box::new(backend),
+            display,
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            initial_source_size: size,
+        };
+        Self::from_opened(opened, max_width, fps)
+    }
+}
+
 /// Parses the first SPS NAL unit from an Annex-B H.264 bitstream.
 pub fn parse_annex_b_sps(annex_b: &[u8]) -> Option<H264SpsInfo> {
     inspect_annex_b_frame(annex_b).sps

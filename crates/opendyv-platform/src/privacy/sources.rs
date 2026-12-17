@@ -113,8 +113,8 @@ impl PrivacyPolicy {
     }
 
     /// The first enabled shield whose source does not exist yet (#185 adds them).
-    pub(crate) fn unsourced_shield(&self) -> Option<MaskSource> {
-        SHIELD_SOURCES.iter().find_map(|&(shield, source)| self.shields.get(shield).then_some(source))
+    pub(crate) fn unsourced_shield(&self) -> Option<(Shield, MaskSource)> {
+        SHIELD_SOURCES.iter().copied().find(|&(shield, _)| self.shields.get(shield))
     }
 }
 
@@ -166,7 +166,7 @@ mod tests {
         for (shield, source) in SHIELD_SOURCES {
             let mut policy = PrivacyPolicy::default();
             policy.shields.set(shield, true);
-            assert_eq!(policy.unsourced_shield(), Some(source), "{shield:?}");
+            assert_eq!(policy.unsourced_shield(), Some((shield, source)), "{shield:?}");
             assert!(state(policy).masks_pixels(), "{shield:?}");
         }
         assert_eq!(PrivacyPolicy::default().unsourced_shield(), None);
