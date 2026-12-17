@@ -2789,6 +2789,18 @@ mod tests {
         assert!(changes.lock().unwrap().is_empty());
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn text_that_could_type_a_signal_key_fails_without_typing() {
+        let (exec, state, changes) = guarding_terminal();
+        run_ok(&exec, "hold ctrl").await;
+        let res = exec.execute("t", &parse_dsl_line("type cat").unwrap()).await;
+        assert!(!res.ok);
+        assert!(res.error.unwrap().contains("signal key"));
+        assert_eq!(state.lock().unwrap().events.len(), 1, "only the held Control reached the desktop");
+        exec.shutdown().await.unwrap();
+        assert!(changes.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn dry_run_never_initializes_backend_or_emits_events() {
         let (exec, state, factory_called) = mock_executor(true);
