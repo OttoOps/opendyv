@@ -1017,8 +1017,9 @@ overrides, CLI flags.
 - Session overrides come from the user, through the GUI and the runner's
   `/curtain` command. They may weaken profile and default settings for the
   current session, since the user chooses to. `/privacy` changes nothing.
-  It prints the profile, the curtain and how many rules, regions, shields
-  and gates are on, and names no rule, title or region.
+  It prints the profile, the curtain, how many app rules and regions the
+  policy has, which presets, shields and input gates are on and which
+  hotkeys it denies, and names no app rule, title pattern or region.
 - An MCP client may only add session-scoped restrictions. It may read a
   summary (`curtain_active`, whether app rules or region masks exist), but
   not rule names or window titles. The MCP task accepts only `prompt` and
@@ -1041,8 +1042,9 @@ switches the profile first. The restrictions follow: `--deny-app` and
 `--allow-title` rules come last, followed by the switch to an allowlist
 they need, so `only_restricts` sees a denylist when it checks them.
 
-- A rule or region a flag adds has an id that starts with `cli-` and an
-  empty label, so its mask shows the generic default. A `--mask-region`
+- A rule or region a flag adds has an id that starts with `cli-`, with a
+  `-2`, `-3` or later suffix when a saved rule or region already has that
+  id, and an empty label, so its mask shows the generic default. A `--mask-region`
   label is the user's own text. A `--deny-app` or `--allow-app` value
   without a `FIELD=` prefix adds one rule per identity field.
 - `--geofence` is another name for `--spotlight`. The policy has no
