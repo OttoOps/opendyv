@@ -113,6 +113,8 @@ struct SessionArgs {
     #[command(flatten)]
     privacy: privacy_args::PrivacyArgs,
     #[command(flatten)]
+    lens: privacy_args::LensArgs,
+    #[command(flatten)]
     session: SessionFlags,
 }
 
@@ -207,6 +209,8 @@ struct McpArgs {
     #[command(flatten)]
     privacy: privacy_args::PrivacyArgs,
     #[command(flatten)]
+    lens: privacy_args::LensArgs,
+    #[command(flatten)]
     session: SessionFlags,
 }
 
@@ -297,6 +301,7 @@ impl From<SessionArgs> for RunOptions {
         options.save_as_procedure = args.save_as_procedure;
         options.privacy.cli = args.privacy.cli_privacy();
         options.privacy.audit_window_titles = args.audit_window_titles;
+        options.privacy.lens = args.lens.choice();
         options
     }
 }
@@ -311,6 +316,7 @@ impl From<McpArgs> for RunOptions {
     fn from(args: McpArgs) -> Self {
         let mut options = args.session.options(None, !args.audio);
         options.privacy.cli = args.privacy.cli_privacy();
+        options.privacy.lens = args.lens.choice();
         options
     }
 }
@@ -1096,6 +1102,13 @@ fn format_privacy_human(out: &mut String, privacy: &PrivacyDiagnostics) {
     for limit in &probe.limits {
         let _ = writeln!(out, "    Limit        : {}", sanitize_diagnostic_text(limit));
     }
+    let lens = match privacy.app_lens() {
+        (true, true) => "--app-lens and --workspace-lens; --app-lens portal, watch-only",
+        (true, false) => "--app-lens and --workspace-lens",
+        (false, true) => "--app-lens portal only, watch-only, since no window positions are readable",
+        (false, false) => "unavailable, since no window positions are readable",
+    };
+    let _ = writeln!(out, "    App Lens     : {lens}");
 }
 
 async fn cmd_doctor(as_json: bool) -> Result<()> {
@@ -1903,6 +1916,7 @@ mod tests {
             summary,
             lock_monitor_available: false,
             at_spi_available: false,
+            portal_window: false,
             window_tracking: opendyv_platform::WindowTrackingProbe {
                 capability: WindowTrackingCapability::Unavailable { reason: "not built".into() },
                 source: None,
@@ -1923,6 +1937,8 @@ mod tests {
         format_privacy_human(&mut human, &privacy);
         assert!(human.contains("Tracking     : full (sway)\n"), "{human}");
         assert!(human.contains("Limit        : no notification shield\n"), "{human}");
+        assert!(human.contains("App Lens     : --app-lens and --workspace-lens\n"), "{human}");
+        assert_eq!(privacy.summary_json()["app_lens"], serde_json::json!({"desktop": true, "portal_window": false}));
         assert_eq!(
             privacy.summary_json()["window_tracking"],
             serde_json::json!({"capability": "full", "source": "sway", "limits": ["no notification shield"]})
@@ -1937,6 +1953,12 @@ mod tests {
         format_privacy_human(&mut human, &privacy);
         assert!(human.contains("Tracking     : unavailable (sway: sway IPC GET_TREE failed)\n"), "{human}");
         assert!(!human.contains("Limit"), "{human}");
+        assert!(human.contains("App Lens     : unavailable, since no window positions are readable\n"), "{human}");
+        privacy.portal_window = true;
+        let mut human = String::new();
+        format_privacy_human(&mut human, &privacy);
+        assert!(human.contains("App Lens     : --app-lens portal only, watch-only"), "{human}");
+        assert_eq!(privacy.summary_json()["app_lens"], serde_json::json!({"desktop": false, "portal_window": true}));
         assert_eq!(
             privacy.summary_json()["window_tracking"],
             serde_json::json!({"capability": "unavailable", "reason": "sway IPC GET_TREE failed", "source": "sway"})

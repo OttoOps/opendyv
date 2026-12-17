@@ -384,6 +384,12 @@ regions and windows that the result protects opaque before H.264 encoding,
 and refuses input aimed at them:
 
 - Region masks and spotlights work on every desktop.
+- An [App Lens](cli.md#app-lens) crops the video to one app, window or
+  workspace, masks every other window in front of it, and refuses input
+  outside it. A window, app or workspace lens needs window positions, so it
+  runs on X11 and Sway and stops the session elsewhere. `--app-lens portal`
+  streams one window from the desktop portal on other Wayland desktops, and
+  refuses all input there, since the portal doesn't say where the window is.
 - App and title rules, presets, and the unknown-window, notification and
   self shields need window positions. opendyv reads them on X11 and on
   Sway. Elsewhere, and in `--ghost` sessions for now, a profile that has

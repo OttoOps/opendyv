@@ -247,6 +247,9 @@ pub struct PrivacyOptions {
     pub cli: CliPrivacy,
     pub preferences: Option<Preferences>,
     pub audit_window_titles: bool,
+    /// The App Lens `--app-lens` or `--workspace-lens` asked for. It lasts for the session and
+    /// no profile saves it.
+    pub lens: Option<crate::privacy_args::LensChoice>,
     #[cfg(test)]
     pub no_tracker: Option<&'static str>,
 }
@@ -761,16 +764,28 @@ pub struct PrivacyDiagnostics {
     pub window_tracking: WindowTrackingProbe,
     pub lock_monitor_available: bool,
     pub at_spi_available: bool,
+    /// A Wayland session, where `--app-lens portal` can ask the desktop portal for one window.
+    pub portal_window: bool,
 }
 
 impl PrivacyDiagnostics {
     pub fn inspect() -> Self {
-        Self::inspect_at(
-            preferences_path(),
-            probe_window_tracking(),
-            opendyv_platform::privacy::lock_monitor_available(),
-            opendyv_platform::privacy::at_spi_available(),
-        )
+        let portal_window = opendyv_platform::detect_display_server() == opendyv_platform::DisplayServer::Wayland;
+        Self {
+            portal_window,
+            ..Self::inspect_at(
+                preferences_path(),
+                probe_window_tracking(),
+                opendyv_platform::privacy::lock_monitor_available(),
+                opendyv_platform::privacy::at_spi_available(),
+            )
+        }
+    }
+
+    /// Whether this desktop can run a window, app or workspace lens, which needs window
+    /// positions, and whether it can run the watch-only portal window lens.
+    pub fn app_lens(&self) -> (bool, bool) {
+        (self.window_tracking.capability == opendyv_platform::WindowTrackingCapability::Full, self.portal_window)
     }
 
     fn inspect_at(
@@ -789,6 +804,7 @@ impl PrivacyDiagnostics {
                     window_tracking,
                     lock_monitor_available,
                     at_spi_available,
+                    portal_window: false,
                 };
             }
         };
@@ -801,7 +817,15 @@ impl PrivacyDiagnostics {
             Ok((status, summary)) => (status, Some(summary)),
             Err(error) => (PreferencesStatus::Error(error), None),
         };
-        Self { path: Some(path), status, summary, window_tracking, lock_monitor_available, at_spi_available }
+        Self {
+            path: Some(path),
+            status,
+            summary,
+            window_tracking,
+            lock_monitor_available,
+            at_spi_available,
+            portal_window: false,
+        }
     }
 
     pub fn to_json(&self) -> Value {
@@ -823,10 +847,12 @@ impl PrivacyDiagnostics {
     }
 
     pub fn summary_json(&self) -> Value {
+        let (desktop, portal_window) = self.app_lens();
         json!({
             "has_app_rules": self.summary.as_ref().map(|summary| summary.has_app_rules),
             "has_regions": self.summary.as_ref().map(|summary| summary.has_regions),
             "window_tracking": self.window_tracking,
+            "app_lens": { "desktop": desktop, "portal_window": portal_window },
         })
     }
 }
@@ -1437,7 +1463,8 @@ mod tests {
         assert_eq!((json["has_app_rules"].clone(), json["has_regions"].clone()), (json!(true), json!(true)));
         assert_eq!(json["window_tracking"], json!({"capability": "unavailable", "reason": "not built"}));
         let summary = loaded.summary_json();
-        assert_eq!(summary.as_object().unwrap().len(), 3, "{summary}");
+        assert_eq!(summary.as_object().unwrap().len(), 4, "{summary}");
+        assert_eq!(summary["app_lens"], json!({"desktop": false, "portal_window": false}));
         assert!(summary.get("preferences").is_none() && summary.get("active_profile").is_none());
         for rendered in [json.to_string(), summary.to_string()] {
             assert!(!rendered.contains("vault") && !rendered.contains("Chat"), "{rendered}");

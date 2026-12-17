@@ -968,6 +968,28 @@ App Lens (#187):
   snapshot without fresh positions leaves the lens as it is, and that
   frame fails closed as any lens frame does. The executor's `follow_lens`
   watches the lens and releases held input whenever it pauses.
+- `--app-lens` and `--workspace-lens` turn a lens on for `run`, `gui` and
+  `mcp`. `exec` has no video to crop, so it takes neither. The session
+  binds its policy and tracker, reads the tracker once, and names the
+  target in that reading: a window id must name a window in it, an app must
+  have a window in it, and a workspace must be shown or hold a window. An
+  app without `FIELD=` takes the first identity field, in `--deny-app`
+  order, that one of its windows carries, since a lens holds one
+  `AppMatch`. A session without full window tracking, a ghost session
+  (whose tracker is not wired yet), and a session with `--no-video` stop
+  before signaling. The tracker then reads the windows on every refresh
+  period while the lens lasts, whatever the policy needs.
+- The capture gets the executor's own slot, so the gate enforces the lens
+  the video shows. A desktop lens starts on the whole display, and the
+  first frame moves it onto its target, or pauses it, before reading any
+  pixel. `run_managed_session_with_audio` drives `follow_lens` beside the
+  session loop until the loop ends. `--app-lens portal` opens the capture
+  with `open_portal_window_cancellable`, and the session prints that it is
+  watch-only.
+- The desktop overlay window covers the display, so under a shown lens the
+  capture tells it the lens's rectangle with the picture size, and it draws
+  the annotations over that rectangle only. A paused lens keeps the last
+  rectangle; no lens restores the whole display.
 
 ### Preferences, profiles and precedence
 

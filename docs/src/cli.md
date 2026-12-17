@@ -147,6 +147,11 @@ through the [privacy firewall](security.md#privacy-firewall). The
   window protects its whole display while it is shown, and the
   notification shield is unavailable. The human report prints one
   `Limit` line for each.
+- `privacy.app_lens.desktop` says whether this desktop can run
+  `--app-lens` with an app or window id and `--workspace-lens`, which need
+  full window tracking. `privacy.app_lens.portal_window` says whether the
+  session is on Wayland, where `--app-lens portal` can ask the desktop portal
+  for one window. The human report prints them as one `App Lens` line.
 
 `platform.desktop_annotations` says whether a session can draw Skydive's
 annotations on your screen, as
@@ -295,8 +300,11 @@ settings make a signal key:
   once the monitor reports an unlocked screen.
 - `/privacy`: print the active privacy profile, whether the curtain is up,
   how many app rules and regions the policy has, which presets, shields and
-  input gates are on, and which hotkeys it denies. It names no app, title
-  pattern or region, and the line never reaches Skydive.
+  input gates are on, and which hotkeys it denies. With an
+  [App Lens](#app-lens), it also prints what kind of target the lens has,
+  whether it is shown, paused or watch-only, and its frame size. It names
+  no app, window, workspace, title pattern or region, and the line never
+  reaches Skydive.
 - Any other non-blank line: send it to Skydive as a prompt. `opendyv` ignores
   blank lines, discards lines longer than 64 KiB in the Unix and Windows stdin
   readers, and logs an error without sending if the serialized DataChannel
@@ -498,6 +506,61 @@ out there. The launcher shows the same lines in its log, without titles,
 since its window is on the screen too. Skydive gets only the reason code listed in
 the [wire protocol](https://github.com/OttoOps/opendyv/blob/main/docs/protocol.md#privacy-refusals),
 which names no title, app, rule label or region.
+
+#### App Lens
+
+An App Lens shares one app, window or workspace for the session. The video
+is cropped to it and everything else is masked, and input outside it is
+refused. `run`, `gui` and `mcp` take it. `exec` doesn't, since it streams no
+video.
+
+```sh
+opendyv run --app-lens org.example.Editor "Rename the open file"
+opendyv run --workspace-lens 2 "Tidy this workspace"
+```
+
+- `--app-lens [FIELD=]ID` shares the windows of one app. FIELD and ID work
+  as they do for `--deny-app`. Without FIELD, the lens uses the first of
+  `app_id`, `wm_class`, `executable` and `bundle_id` that one of the app's
+  windows carries. The app must have a window open when the session starts.
+- `--app-lens WINDOW_ID` shares one window, by the id the window tracker
+  reports, in decimal or `0x` hexadecimal. `window=ID` says the same thing.
+  On X11 that is the application window's X id, as `xdotool` prints it,
+  and on Sway it is the node id from `swaymsg -t get_tree`.
+- `--workspace-lens NAME|INDEX` shares one workspace, by the name the
+  window tracker reports. Sway names numbered workspaces by their number.
+  On X11, a desktop the window manager leaves unnamed has its 1-based
+  number as its name. The workspace must be shown or hold a window when the
+  session starts, and an unknown name stops startup with a list of the
+  workspaces the tracker sees.
+- `--lens-children` also shares the dialogs, menus and other child windows
+  of the windows the lens shares. Without it, an app lens shares only the
+  app's top-level windows. On Sway, which reports no popups, a window or app
+  lens needs `--lens-children` to stream anything.
+- `--app-lens portal` asks the desktop portal to let you pick one window on
+  GNOME, KDE or another Wayland desktop whose portal offers window capture.
+  The session is watch-only: the portal never says where the window is, so
+  every command except `release` is refused with `lens_unanchored`. The
+  session says so when it starts. To let Skydive act in one app, use an app
+  or window lens on X11 or Sway, or run the app on a [ghost desktop](#ghost-desktop-options).
+  Masks that need window positions, such as app rules and region masks,
+  curtain the window, since the portal doesn't say where it sits.
+
+Give one lens per session. `--app-lens` and `--workspace-lens` refuse each
+other, `--no-video` and `--ghost`. A window, app or workspace lens needs
+full window tracking, which opendyv has on X11 and on Sway. On any other
+desktop the session stops before it connects, and the error names
+`--app-lens portal` for GNOME and KDE.
+
+While the session runs, the lens follows its target. When the target moves
+or resizes, the video follows with a fresh keyframe, and `inspect` reports
+the lens's frame size, not the display's. When the target is minimized or
+closed, its workspace is switched away, or it leaves the display, the video
+shows a blank frame with a `[LENS PAUSED: ...]` caption, held keys and
+buttons are released, and every command except `release` is refused with
+`lens_paused` until the target is back. The lens never widens to the whole
+display. Annotations on your own screen are drawn over the lens's rectangle.
+`--dry-run` maps and checks lens coordinates without sending any input.
 
 #### Privacy profiles
 
