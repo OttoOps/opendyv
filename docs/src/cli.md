@@ -145,10 +145,12 @@ annotations on your screen, as
 describes. The human report shows it as `Screen overlay`.
 
 - `status`: `available`, `unavailable` or `unknown`.
-- `backend`, when available: `x11` or `wlr-layer-shell`.
-- `reason`, otherwise: why the desktop has no overlay, such as a GNOME
-  Wayland compositor without `wlr-layer-shell` or an X11 desktop without a
-  compositing manager, or why the display server could not say.
+- `backend`, when available: `x11`, `wlr-layer-shell`, or `xwayland` on
+  GNOME Wayland.
+- `reason`, otherwise: why the desktop has no overlay, such as a Wayland
+  compositor without `wlr-layer-shell` whose XWayland cannot stand in, or an
+  X11 desktop without a compositing manager, or why the display server could
+  not say.
 
 The check only reads what the display server offers. It never opens, maps or
 draws a window. The shared video and the launcher preview show the drawings

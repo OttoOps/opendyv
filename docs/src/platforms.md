@@ -82,41 +82,83 @@ video and the launcher preview. Ghost desktops never get one.
   since the screen beneath would show through only as black.
 - **Wayland.** The window is a `wlr-layer-shell` surface on the overlay
   layer with an empty input region, on compositors that offer the protocol,
-  such as Sway, Hyprland and KDE Plasma. GNOME offers none.
+  such as Sway, Hyprland and KDE Plasma.
+- **GNOME Wayland.** GNOME offers no `wlr-layer-shell`, so the window is the
+  X11 window above, opened on GNOME's XWayland over the XWayland output that
+  shows the shared monitor. The session stays on Wayland, and input and
+  capture still go through the portal.
 
 `opendyv doctor` reports whether your desktop can show the window as
 `Screen overlay`, and in `--json` as `platform.desktop_annotations`, without
 opening it.
 
 While the window is on screen, the video carries it as captured, so each
-drawing reaches Skydive once. Without a window, such as on GNOME Wayland or
-an X11 desktop with no compositing manager, the launcher preview and the
-video still show the drawings. `--no-desktop-overlay` keeps the drawings off
-your screen. Windows and macOS draw them only in the video and the preview so
-far. See
+drawing reaches Skydive once. Without a window, such as on an X11 desktop
+with no compositing manager, the launcher preview and the video still show
+the drawings. `--no-desktop-overlay` keeps the drawings off your screen.
+Windows and macOS draw them only in the video and the preview so far. See
 [ADR-0007](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0007-desktop-annotation-overlay.md).
 
 Each session logs the window's state once, and while the session runs
 `opendyv gui` shows it as `Screen window` beside the annotation preview:
 
-- `Opened a window over the shared display for annotations (x11)`, or
-  `(wlr-layer-shell)`: the window opened. A screen locker or another window
-  above it can still hide the drawings.
+- `Opened a window over the shared display for annotations (x11)`,
+  `(wlr-layer-shell)` or `(xwayland)`: the window opened. A screen locker or
+  another window above it can still hide the drawings.
 - `Annotations stay off your screen (<why>); <where they show>`: no window
   opened, and `<why>` is `--no-desktop-overlay`, `ghost desktop`, or a fixed
   reason the window could not open. When the desktop lacks what the window
-  needs, such as `wlr-layer-shell` on GNOME, that reason is the one
+  needs, such as a compositing manager on X11, that reason is the one
   `opendyv doctor` gives for `Screen overlay`. `<where they show>` names what
   still shows the drawings: the shared video, and in `opendyv gui` the
   launcher preview.
 - The same line with `(the window closed: <reason>)`: the window closed
   during the session, for example because the X11 compositing manager
-  stopped. The session logs it once, and the video carries the drawings from
-  then on.
+  stopped or GNOME moved the shared monitor. The session logs it once, and
+  the video carries the drawings from then on.
 
 None of these lines repeats for each drawing or frame. A command result such
 as `ink -> ok=true (annotations changed)` means the session took the drawing,
 and only the lines above say whether a window draws it on your screen.
+
+#### GNOME Wayland
+
+At a fractional scale GNOME gives one monitor three sizes. At 125%, a
+3840x2160 monitor is 3072x1728 in the compositor's logical layout and
+6144x3456 on XWayland, because XWayland scales its clients to the next
+whole scale, 2. opendyv matches the shared monitor to its XWayland output by
+connector name, checks that the XWayland on `$DISPLAY` belongs to the
+compositor and that every output lines up at one scale, and opens the window
+over the whole XWayland output. The drawings land where the video shows
+them because the window spans the output that the portal captures.
+
+The window follows XWayland's layout. When a monitor is added, removed,
+moved or rescaled during a session, the window checks the shared monitor
+again and moves to wherever XWayland now shows it. While XWayland and GNOME
+disagree on where the monitor is, the window hides and the video and the
+preview carry the drawings, and if they still disagree after 2 seconds, the
+window closes for the rest of the session. A session stays bound to the
+shared monitor's place, size and scale in GNOME's layout, so moving,
+resizing or rescaling that monitor closes the window too. Mutter puts
+override-redirect windows in GNOME Shell's top window group, so the window
+draws above the top bar and hides in the overview and on the lock screen.
+
+On GNOME 51 with one 3840x2160 monitor at 125%, a callout and a pen stroke
+landed on the monitor where the video showed them, and a click on the
+stroke reached the window beneath it without a focus change. The eraser and
+a clear took the drawings off the screen and out of the video, a
+half-transparent fill blended once in the decoded video, and nothing stayed
+on screen after the session ended. In the video, a fill over the top bar
+blended once over it and was gone in the overview. Locking the screen
+stopped GNOME's screen sharing, which ends an opendyv session and closes
+the window. A window kept open through a lock did not show on the lock
+screen and came back after unlock.
+
+There is no window when the session inherited its Wayland connection
+through `WAYLAND_SOCKET`, when `$DISPLAY` is not set, or when the X server
+on `$DISPLAY` is not GNOME's own XWayland. `opendyv doctor` names the
+reason. See
+[ADR-0009](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0009-gnome-xwayland-overlay.md).
 
 ### X11 input
 
