@@ -21,7 +21,6 @@ mod xwayland;
 const TICK: Duration = Duration::from_millis(33);
 /// Captures can lag the compositor, so the capturer paints again only once no frame can still show
 /// the closed window.
-#[cfg(target_os = "linux")]
 const HIDE_GRACE: Duration = Duration::from_millis(250);
 const START_TIMEOUT: Duration = Duration::from_secs(3);
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
