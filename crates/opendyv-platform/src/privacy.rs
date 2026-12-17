@@ -205,6 +205,8 @@ impl AppMatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppRule {
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub enabled: bool,
     pub id: String,
     pub label: String,
     pub mode: RuleMode,
@@ -215,6 +217,10 @@ pub struct AppRule {
 }
 
 impl AppRule {
+    pub fn is_active(&self, now: Instant) -> bool {
+        self.enabled && self.scope.is_active(now)
+    }
+
     pub fn validate(&self) -> Result<(), PolicyError> {
         validate_id(&self.id)?;
         let mut fields = self.matcher.fields().peekable();
@@ -301,6 +307,10 @@ pub struct RegionMask {
     pub enabled: bool,
     #[serde(skip)]
     pub scope: RuleScope,
+}
+
+fn is_enabled(enabled: &bool) -> bool {
+    *enabled
 }
 
 fn enabled_by_default() -> bool {
@@ -711,6 +721,10 @@ impl SensitiveAppPreset {
         self.entries().iter().any(|&(field, expected)| window.matches(field, expected))
     }
 
+    pub fn match_list(self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        self.entries().iter().map(|&(field, value)| (field.name(), value))
+    }
+
     fn entries(self) -> &'static [(MatchField, &'static str)] {
         match self {
             Self::PasswordManagers => PASSWORD_MANAGERS,
@@ -983,6 +997,7 @@ impl PrivacyProfile {
             Self::Coding => PrivacyPolicy {
                 presets: BTreeSet::from([PasswordManagers, Authenticators, AuthPrompts, PrivateBrowsing, ChatMail]),
                 app_rules: vec![AppRule {
+                    enabled: true,
                     id: "coding-env-files".into(),
                     label: "Environment file".into(),
                     mode: RuleMode::Deny,
@@ -1106,7 +1121,7 @@ impl PrivacyPolicy {
 
     pub fn app_decision(&self, window: &WindowIdentity<'_>, now: Instant) -> AppDecision<'_> {
         let active =
-            |mode: RuleMode| self.app_rules.iter().filter(move |rule| rule.mode == mode && rule.scope.is_active(now));
+            |mode: RuleMode| self.app_rules.iter().filter(move |rule| rule.mode == mode && rule.is_active(now));
         if let Some(rule) = active(RuleMode::Deny).find(|rule| rule.matcher.matches(window)) {
             return AppDecision::Denied(DenyMatch::Rule(rule));
         }
@@ -1173,9 +1188,11 @@ impl fmt::Display for PolicyOrigin {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PolicyEdit {
     AddAppRule(AppRule),
+    UpdateAppRule(AppRule),
     RemoveAppRule(String),
     AddRegion(RegionMask),
     UpdateRegion(RegionMask),
+    PromoteRegion(String),
     RemoveRegion(String),
     AddSecretPatterns(SecretPatterns),
     SetSecretPatterns(SecretPatterns),
@@ -1196,7 +1213,7 @@ pub enum PolicyEdit {
 impl PolicyEdit {
     fn validate(&self) -> Result<(), PolicyError> {
         match self {
-            Self::AddAppRule(rule) => rule.validate(),
+            Self::AddAppRule(rule) | Self::UpdateAppRule(rule) => rule.validate(),
             Self::AddRegion(region) | Self::UpdateRegion(region) => region.validate(),
             Self::SwitchProfile(_, policy) => policy.validate_profile_layer(),
             _ => Ok(()),
@@ -1205,7 +1222,8 @@ impl PolicyEdit {
 
     fn added_scope(&self) -> Option<RuleScope> {
         match self {
-            Self::AddAppRule(rule) => Some(rule.scope),
+            Self::AddAppRule(rule) | Self::UpdateAppRule(rule) => Some(rule.scope),
+            Self::PromoteRegion(_) => Some(RuleScope::Persistent),
             Self::AddRegion(region) | Self::UpdateRegion(region) => Some(region.scope),
             _ => None,
         }
@@ -1213,14 +1231,17 @@ impl PolicyEdit {
 
     fn only_restricts(&self, origin: PolicyOrigin, effective: &PrivacyPolicy) -> bool {
         match self {
-            Self::AddAppRule(rule) => match rule.mode {
-                RuleMode::Deny => true,
-                RuleMode::Allow => {
-                    origin == PolicyOrigin::Cli
-                        && effective.app_policy_mode == AppPolicyMode::Denylist
-                        && !effective.shields.mask_unknown_windows
-                }
-            },
+            Self::AddAppRule(rule) => {
+                rule.enabled
+                    && match rule.mode {
+                        RuleMode::Deny => true,
+                        RuleMode::Allow => {
+                            origin == PolicyOrigin::Cli
+                                && effective.app_policy_mode == AppPolicyMode::Denylist
+                                && !effective.shields.mask_unknown_windows
+                        }
+                    }
+            }
             Self::AddRegion(region) => {
                 region.enabled
                     && (region.kind == RegionKind::Exclude
@@ -1234,7 +1255,9 @@ impl PolicyEdit {
             Self::SetMaskStyle(style) => *style == MaskStyle::SolidBlack,
             Self::SwitchProfile(..) => origin == PolicyOrigin::Cli,
             Self::RenameProfile(_) | Self::SetSecretPatterns(_) => false,
-            Self::RemoveAppRule(_)
+            Self::UpdateAppRule(_)
+            | Self::PromoteRegion(_)
+            | Self::RemoveAppRule(_)
             | Self::ExpireTemporary(_)
             | Self::UpdateRegion(_)
             | Self::RemoveRegion(_)
@@ -1260,9 +1283,10 @@ impl PolicyEdit {
 
     fn weakened_lock(&self) -> Option<PolicyLock> {
         Some(match self {
+            Self::UpdateAppRule(rule) => PolicyLock::AppRule(rule.id.clone()),
             Self::RemoveAppRule(id) => PolicyLock::AppRule(id.clone()),
             Self::UpdateRegion(region) => PolicyLock::Region(region.id.clone()),
-            Self::RemoveRegion(id) => PolicyLock::Region(id.clone()),
+            Self::PromoteRegion(id) | Self::RemoveRegion(id) => PolicyLock::Region(id.clone()),
             Self::SetShield(shield, false) => PolicyLock::Shield(*shield),
             Self::SetInputGate(gate, false) => PolicyLock::InputGate(*gate),
             Self::RemovePreset(preset) => PolicyLock::Preset(*preset),
@@ -1401,6 +1425,8 @@ impl PolicyOverlay {
                 }
                 self.app_rules.push(rule);
             }
+            PolicyEdit::UpdateAppRule(rule) => replace_rule(&mut self.app_rules, rule)?,
+            PolicyEdit::PromoteRegion(_) => return Err(PolicyError::ScopeMismatch { origin: PolicyOrigin::Session }),
             PolicyEdit::RemoveAppRule(id) => {
                 if let Some(index) = self.app_rules.iter().position(|rule| rule.id == id) {
                     self.app_rules.remove(index);
@@ -1499,6 +1525,13 @@ impl PolicyOverlay {
     }
 }
 
+fn replace_rule(rules: &mut [AppRule], rule: AppRule) -> Result<(), PolicyError> {
+    let slot =
+        rules.iter_mut().find(|r| r.id == rule.id).ok_or_else(|| PolicyError::UnknownAppRule(rule.id.clone()))?;
+    *slot = rule;
+    Ok(())
+}
+
 fn toggle_member<T: Ord>(set: &mut BTreeSet<T>, member: T, on: bool) {
     if on {
         set.insert(member);
@@ -1569,6 +1602,10 @@ impl Layers {
                 session.removed_app_rules.remove(&rule.id);
                 profile.app_rules.push(rule);
             }
+            PolicyEdit::UpdateAppRule(rule) => {
+                session.removed_app_rules.remove(&rule.id);
+                replace_rule(&mut profile.app_rules, rule)?;
+            }
             PolicyEdit::RemoveAppRule(id) => {
                 let index = profile.app_rules.iter().position(|rule| rule.id == id);
                 let index = index.ok_or_else(|| PolicyError::UnknownAppRule(id.clone()))?;
@@ -1582,6 +1619,21 @@ impl Layers {
                 }
                 session.removed_regions.remove(&region.id);
                 profile.regions.push(region);
+            }
+            PolicyEdit::PromoteRegion(id) => {
+                let index = session
+                    .regions
+                    .iter()
+                    .position(|r| r.id == id && r.scope.is_active(Instant::now()))
+                    .ok_or_else(|| PolicyError::UnknownRegion(id.clone()))?;
+                let mut region = session.regions.remove(index);
+                region.scope = RuleScope::Persistent;
+                session.removed_regions.remove(&id);
+                if let Some(saved) = profile.regions.iter_mut().find(|saved| saved.id == id) {
+                    *saved = region;
+                } else {
+                    profile.regions.push(region);
+                }
             }
             PolicyEdit::UpdateRegion(region) => {
                 let slot = profile.regions.iter_mut().find(|existing| existing.id == region.id);
@@ -1752,7 +1804,8 @@ impl PrivacyPolicyState {
 
     fn check_cli_widening(&self, previous: &PrivacyPolicy) -> Result<(), PolicyRefusal> {
         if self.layers.cli.app_policy_mode.is_some() {
-            let mut allow_rules = self.policy.app_rules.iter().filter(|rule| rule.mode == RuleMode::Allow);
+            let mut allow_rules =
+                self.policy.app_rules.iter().filter(|rule| rule.enabled && rule.mode == RuleMode::Allow);
             if allow_rules.any(|rule| !previous.app_rules.contains(rule)) {
                 return Err(PolicyRefusal::Locked(PolicyLock::AppPolicyMode));
             }
@@ -1880,7 +1933,7 @@ mod tests {
     }
 
     fn rule(id: &str, mode: RuleMode, matcher: AppMatch, scope: RuleScope) -> AppRule {
-        AppRule { id: id.into(), label: format!("{id} label"), mode, matcher, scope }
+        AppRule { enabled: true, id: id.into(), label: format!("{id} label"), mode, matcher, scope }
     }
 
     fn region(id: &str, kind: RegionKind, display: Option<&str>, rect: [f64; 4], scope: RuleScope) -> RegionMask {

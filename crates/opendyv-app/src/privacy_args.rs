@@ -118,7 +118,14 @@ impl PrivacyArgs {
     pub fn cli_privacy(&self) -> CliPrivacy {
         let mut edits = Vec::new();
         let rule = |id: String, mode: RuleMode, matcher: AppMatch| {
-            PolicyEdit::AddAppRule(AppRule { id, label: String::new(), mode, matcher, scope: RuleScope::Session })
+            PolicyEdit::AddAppRule(AppRule {
+                enabled: true,
+                id,
+                label: String::new(),
+                mode,
+                matcher,
+                scope: RuleScope::Session,
+            })
         };
         let app_rules = |verb: &str, mode: RuleMode, apps: &[AppMatcher]| {
             apps.iter()

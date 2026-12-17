@@ -151,6 +151,7 @@ mod tests {
 
     fn deny(id: &str, scope: RuleScope) -> AppRule {
         AppRule {
+            enabled: true,
             id: id.into(),
             label: "Vault".into(),
             mode: RuleMode::Deny,

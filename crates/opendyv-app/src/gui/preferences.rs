@@ -9,7 +9,9 @@ use opendyv_platform::{
     Hotkey, InputGate, PolicyEdit, PolicyLock, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, Shield,
 };
 
-use crate::preferences::{CliPrivacy, Preferences, ProfileEdit, ProfileEditError, preferences_path};
+use crate::preferences::{CliPrivacy, LauncherPolicy, Preferences, ProfileEdit, ProfileEditError, preferences_path};
+
+mod rules;
 
 const LOCK: &str = "🔒 Locked by launch flag";
 const QUICK: [&str; 4] = ["ctrl+q", "alt+f4", "super+l", "ctrl+alt+del"];
@@ -17,12 +19,12 @@ const QUICK: [&str; 4] = ["ctrl+q", "alt+f4", "super+l", "ctrl+alt+del"];
 #[derive(Default)]
 pub(super) struct Panel {
     pub open: bool,
-    live: Option<Arc<OnceLock<PrivacyPolicyHandle>>>,
+    live: Option<Arc<OnceLock<LauncherPolicy>>>,
     editor: Option<Result<Editor>>,
 }
 
 impl Panel {
-    pub fn bind(&mut self, live: Option<Arc<OnceLock<PrivacyPolicyHandle>>>) {
+    pub fn bind(&mut self, live: Option<Arc<OnceLock<LauncherPolicy>>>) {
         self.live = live;
         self.editor = None;
     }
@@ -67,10 +69,12 @@ impl Panel {
     }
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, Hash)]
 enum Section {
     #[default]
     Profiles,
+    Applications,
+    Regions,
     Shields,
     Gates,
 }
@@ -84,6 +88,7 @@ struct Fields {
     json: String,
     chord: String,
     patterns: PatternEditor,
+    apps: rules::Applications,
     deleting: Option<PrivacyProfile>,
     error: Option<String>,
 }
@@ -91,6 +96,7 @@ struct Fields {
 struct Editor {
     path: PathBuf,
     live: bool,
+    tracks_windows: Option<bool>,
     saved: Preferences,
     unsaved_from: Option<Preferences>,
     handle: PrivacyPolicyHandle,
@@ -98,11 +104,12 @@ struct Editor {
 }
 
 impl Editor {
-    fn load(path: PathBuf, cli: &CliPrivacy, live: Option<&PrivacyPolicyHandle>) -> Result<Self> {
+    fn load(path: PathBuf, cli: &CliPrivacy, live: Option<&LauncherPolicy>) -> Result<Self> {
         let saved = Preferences::load(&path)?.unwrap_or_default();
         let handle = match live {
             None => saved.policy_handle(cli)?,
-            Some(handle) => {
+            Some(session) => {
+                let handle = &session.handle;
                 let state = handle.load();
                 let active = cli.profile.as_ref().unwrap_or(&saved.active_profile);
                 ensure!(
@@ -113,7 +120,15 @@ impl Editor {
                 handle.clone()
             }
         };
-        Ok(Self { path, live: live.is_some(), saved, unsaved_from: None, handle, fields: Fields::default() })
+        Ok(Self {
+            path,
+            live: live.is_some(),
+            tracks_windows: live.map(|session| session.tracks_windows),
+            saved,
+            unsaved_from: None,
+            handle,
+            fields: Fields::default(),
+        })
     }
 
     fn apply(&mut self, cli: &CliPrivacy, edit: ProfileEdit) -> Result<()> {
@@ -162,6 +177,8 @@ impl Editor {
         });
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut fields.section, Section::Profiles, "Profiles");
+            ui.selectable_value(&mut fields.section, Section::Applications, "Applications");
+            ui.selectable_value(&mut fields.section, Section::Regions, "Desktop Regions");
             ui.selectable_value(&mut fields.section, Section::Shields, "Automatic Shields");
             ui.selectable_value(&mut fields.section, Section::Gates, "Action Gates & Hotkeys");
         });
@@ -170,10 +187,18 @@ impl Editor {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         let action = egui::ScrollArea::vertical()
-            .id_salt("privacy_settings")
+            .id_salt(("privacy_settings", &fields.section))
             .auto_shrink([false, false])
             .show(ui, |ui| match fields.section {
                 Section::Profiles => fields.profiles(ui, &state, &self.saved),
+                Section::Applications => {
+                    let tracking = *self.tracks_windows.get_or_insert_with(|| {
+                        opendyv_platform::probe_window_tracking().capability
+                            == opendyv_platform::WindowTrackingCapability::Full
+                    });
+                    fields.apps.ui(ui, &state, tracking, self.live)
+                }
+                Section::Regions => Ok(rules::regions(ui, &state)),
                 Section::Shields => {
                     let shield = shields(ui, &state);
                     let patterns = fields.patterns.ui(ui, &state, cli, self.live)?;
@@ -202,7 +227,18 @@ impl Editor {
                 edit,
                 ProfileEdit::Policy(PolicyEdit::SetSecretPatterns(_)) | ProfileEdit::Switch(_) | ProfileEdit::Delete(_)
             );
+            let reset_apps = matches!(
+                edit,
+                ProfileEdit::Policy(
+                    PolicyEdit::AddAppRule(_) | PolicyEdit::UpdateAppRule(_) | PolicyEdit::RemoveAppRule(_)
+                ) | ProfileEdit::Session(PolicyEdit::UpdateAppRule(_) | PolicyEdit::RemoveAppRule(_))
+                    | ProfileEdit::Switch(_)
+                    | ProfileEdit::Delete(_)
+            );
             self.apply(cli, edit)?;
+            if reset_apps {
+                self.fields.apps = rules::Applications::default();
+            }
             if reset_patterns {
                 self.fields.patterns = PatternEditor::default();
             }

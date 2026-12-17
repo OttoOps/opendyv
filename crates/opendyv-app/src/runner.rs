@@ -964,6 +964,12 @@ impl SessionPrivacy {
             PrivacyError::Flag { .. } => anyhow!("{UNUSABLE_FLAGS}: {error}. {FLAGS_ONLY_RESTRICT}"),
             PrivacyError::Preferences(_) | PrivacyError::Profile(_) => anyhow!(UNUSABLE_PREFERENCES),
         })?;
+        if let Some(slot) = &options.launcher_policy {
+            let tracks_windows = tracker
+                .as_ref()
+                .is_ok_and(|tracker| tracker.capability() == opendyv_platform::WindowTrackingCapability::Full);
+            let _ = slot.set(crate::preferences::LauncherPolicy { handle: policy.clone(), tracks_windows });
+        }
         let mut provider = PrivacyMaskProvider::new(policy);
         if tracker.is_ok() {
             provider = provider.with_windows(publisher.clone());
@@ -3689,7 +3695,7 @@ fn is_privacy_command(text: &str) -> bool {
 fn privacy_summary(state: &PrivacyPolicyState) -> Vec<String> {
     let policy = state.policy();
     let names = |names: Vec<&str>| if names.is_empty() { "none".to_owned() } else { names.join(", ") };
-    let rules = |mode: RuleMode| policy.app_rules.iter().filter(|rule| rule.mode == mode).count();
+    let rules = |mode: RuleMode| policy.app_rules.iter().filter(|rule| rule.enabled && rule.mode == mode).count();
     let regions =
         |kind: RegionKind| policy.regions.iter().filter(|region| region.enabled && region.kind == kind).count();
     let mode = match policy.app_policy_mode {
