@@ -24,6 +24,7 @@ pub(super) struct X11Surface {
     gc: u32,
     colormap: u32,
     manager: u32,
+    compositing: u32,
     root: u32,
     origin: (i16, i16),
     size: (u16, u16),
@@ -57,7 +58,8 @@ impl X11Surface {
         ) else {
             return Err("the display does not fit X11 window coordinates".into());
         };
-        let manager = compositing_manager(&conn, screen_num)?
+        let (compositing, manager) = compositing_manager(&conn, screen_num)?;
+        let manager = manager
             .ok_or("the X11 desktop runs no compositing manager, so no see-through window can be drawn above it")?;
         let visual = argb_visual(&screen)
             .filter(|_| setup.pixmap_formats.iter().any(|f| f.depth == 32 && f.bits_per_pixel == 32))
@@ -78,6 +80,7 @@ impl X11Surface {
             window,
             colormap,
             manager,
+            compositing,
             root: screen.root,
             origin: (x, y),
             size: (width, height),
@@ -99,10 +102,34 @@ impl X11Surface {
         }
         conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.window, 0, 0, &[])?;
         conn.create_gc(self.gc, self.window, &CreateGCAux::new().graphics_exposures(0))?;
+        let children = conn.query_tree(self.root)?.reply()?.children;
+        let stacking = match self.locker(&children)? {
+            Some(locker) => ConfigureWindowAux::new().sibling(locker).stack_mode(StackMode::BELOW),
+            None => ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        };
+        conn.configure_window(self.window, &stacking)?;
         conn.map_window(self.window)?;
-        conn.configure_window(self.window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
         conn.sync()?;
         Ok(())
+    }
+
+    /// The topmost of `windows` that is a viewable override-redirect window covering the display,
+    /// such as a screen locker.
+    fn locker(&self, windows: &[u32]) -> Result<Option<u32>, Box<dyn std::error::Error>> {
+        let cookies = windows.iter().map(|&w| self.conn.get_window_attributes(w)).collect::<Result<Vec<_>, _>>()?;
+        let mut locker = None;
+        for (&window, cookie) in windows.iter().zip(cookies) {
+            let Ok(attributes) = cookie.reply() else { continue };
+            if window != self.window
+                && attributes.map_state == MapState::VIEWABLE
+                && attributes.override_redirect
+                && let Ok(geometry) = self.conn.get_geometry(window)?.reply()
+                && self.covers((geometry.x, geometry.y, geometry.width, geometry.height))
+            {
+                locker = Some(window);
+            }
+        }
+        Ok(locker)
     }
 
     /// Goes back on top of windows raised above it, but stays beneath an override-redirect window
@@ -111,21 +138,11 @@ impl X11Surface {
         let children = self.conn.query_tree(self.root)?.reply()?.children;
         let Some(at) = children.iter().position(|&w| w == self.window) else { return Ok(()) };
         let above = &children[at + 1..];
-        let cookies = above.iter().map(|&w| self.conn.get_window_attributes(w)).collect::<Result<Vec<_>, _>>()?;
-        let mut covered = false;
-        for (&window, cookie) in above.iter().zip(cookies) {
-            let Ok(attributes) = cookie.reply() else { continue };
-            if attributes.map_state != MapState::VIEWABLE {
-                continue;
-            }
-            covered = true;
-            if attributes.override_redirect
-                && let Ok(geometry) = self.conn.get_geometry(window)?.reply()
-                && self.covers((geometry.x, geometry.y, geometry.width, geometry.height))
-            {
-                return Ok(());
-            }
+        if self.locker(above)?.is_some() {
+            return Ok(());
         }
+        let cookies = above.iter().map(|&w| self.conn.get_window_attributes(w)).collect::<Result<Vec<_>, _>>()?;
+        let covered = cookies.into_iter().any(|c| c.reply().is_ok_and(|a| a.map_state == MapState::VIEWABLE));
         if covered {
             self.conn.configure_window(self.window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
         }
@@ -177,8 +194,8 @@ impl X11Surface {
 }
 
 /// Without a compositing manager a 32-bit window is shown opaque, and its transparent pixels
-/// would black out the screen, so the window exists only while the `_NET_WM_CM_S<n>` owner does.
-fn compositing_manager(conn: &RustConnection, screen_num: usize) -> Result<Option<u32>, String> {
+/// would black out the screen, so the window exists only while one window owns `_NET_WM_CM_S<n>`.
+fn compositing_manager(conn: &RustConnection, screen_num: usize) -> Result<(u32, Option<u32>), String> {
     let atom = conn
         .intern_atom(false, format!("_NET_WM_CM_S{screen_num}").as_bytes())
         .map_err(|e| failed("atom", e))?
@@ -191,7 +208,7 @@ fn compositing_manager(conn: &RustConnection, screen_num: usize) -> Result<Optio
         .reply()
         .map_err(|e| failed("selection", e))?
         .owner;
-    Ok((owner != x11rb::NONE).then_some(owner))
+    Ok((atom, (owner != x11rb::NONE).then_some(owner)))
 }
 
 fn argb_visual(screen: &Screen) -> Option<u32> {
@@ -216,10 +233,14 @@ impl Surface for X11Surface {
                 }
                 Event::MapNotify(mapped) => restacked |= mapped.window != self.window && !mapped.override_redirect,
                 Event::ConfigureNotify(moved) => restacked |= moved.window != self.window && !moved.override_redirect,
-                Event::CirculateNotify(_) => restacked = true,
+                Event::CirculateNotify(_) | Event::UnmapNotify(_) => restacked = true,
                 Event::Error(error) => return Err(format!("X11 request failed: {error:?}")),
                 _ => {}
             }
+        }
+        let owner = self.conn.get_selection_owner(self.compositing).map_err(|e| failed("selection", e))?;
+        if owner.reply().map_err(|e| failed("selection", e))?.owner != self.manager {
+            return Err("the X11 compositing manager stopped compositing".into());
         }
         if restacked {
             self.raise().and_then(|()| Ok(self.conn.flush()?)).map_err(|e| failed("stacking", e))?;
@@ -363,5 +384,20 @@ mod tests {
         window(0, 300, 200);
         let children = stacking(&mut surface);
         assert!(position(&children, surface.window) < position(&children, locker), "the drawings rose above a locker");
+
+        drop(surface);
+        let mut surface = X11Surface::open_on(Some(&name), &display).unwrap();
+        assert!(surface.present(&sheet, dirty).unwrap());
+        let children = stacking(&mut surface);
+        assert!(position(&children, surface.window) < position(&children, locker), "opened above a locker");
+        conn.unmap_window(locker).unwrap();
+        conn.sync().unwrap();
+        let children = stacking(&mut surface);
+        assert_eq!(children.last(), Some(&surface.window), "stayed beneath windows raised while the screen was locked");
+
+        let compositing = conn.intern_atom(false, format!("_NET_WM_CM_S{screen_num}").as_bytes()).unwrap();
+        conn.set_selection_owner(x11rb::NONE, compositing.reply().unwrap().atom, x11rb::CURRENT_TIME).unwrap();
+        conn.sync().unwrap();
+        assert!(surface.pump().is_err(), "kept a see-through window after compositing stopped");
     }
 }

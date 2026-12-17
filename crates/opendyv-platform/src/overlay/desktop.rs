@@ -188,8 +188,9 @@ fn run(
 }
 
 /// Keeps the window in step with the annotations until `stop`. `shown` follows the last moment
-/// the window was known to be up after it first showed drawings; the window may have gone at any
-/// time after that.
+/// the window was known to be up while it showed drawings; the window may have gone at any time
+/// after that. Showing an empty sheet clears it, since a frame from before then holds no drawing
+/// the capturer would paint again.
 #[cfg(target_os = "linux")]
 fn show(
     surface: &mut dyn Surface,
@@ -213,7 +214,10 @@ fn show(
             && surface.present(sheet, dirty)?
         {
             pending = None;
-            held |= sheet.drawn();
+            held = sheet.drawn();
+            if !held {
+                *shown = None;
+            }
             link.show(true);
         }
         if held {
@@ -251,6 +255,7 @@ mod tests {
     struct Flaky {
         pumps: usize,
         presents: Result<bool, String>,
+        clears: Option<Arc<OverlayState>>,
     }
 
     impl Surface for Flaky {
@@ -260,6 +265,13 @@ mod tests {
 
         fn pump(&mut self) -> Result<bool, String> {
             self.pumps += 1;
+            if self.pumps == 2
+                && let Some(overlay) = &self.clears
+            {
+                overlay.apply_command(&opendyv_protocol::CommandBody::empty(
+                    opendyv_protocol::CommandKind::ClearAnnotations,
+                ));
+            }
             if self.pumps == 3 { Err("gone".into()) } else { Ok(false) }
         }
 
@@ -268,7 +280,7 @@ mod tests {
         }
     }
 
-    fn shown_until(drawings: bool, presents: Result<bool, String>) -> (Instant, Option<Instant>) {
+    fn shown_until(drawings: bool, presents: Result<bool, String>, cleared: bool) -> (Instant, Option<Instant>) {
         use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle};
 
         let overlay = Arc::new(OverlayState::new());
@@ -283,19 +295,20 @@ mod tests {
         let (_running, stop) = mpsc::channel();
         let mut shown = None;
         let started = Instant::now();
-        let mut surface = Flaky { pumps: 0, presents };
+        let mut surface = Flaky { pumps: 0, presents, clears: cleared.then(|| Arc::clone(&overlay)) };
         assert!(show(&mut surface, &mut Sheet::new(overlay), &link, &stop, &mut shown).is_err());
         (started, shown)
     }
 
     #[test]
     fn closed_windows_report_when_they_were_last_seen_with_drawings() {
-        let (started, shown) = shown_until(true, Ok(true));
+        let (started, shown) = shown_until(true, Ok(true), false);
         let until = shown.expect("the window showed drawings");
         assert!(until - started >= TICK, "not the last time the window was seen: {:?}", until - started);
-        assert_eq!(shown_until(false, Ok(true)).1, None, "an empty window covered nothing");
-        assert_eq!(shown_until(true, Ok(false)).1, None, "the drawings never reached the screen");
-        assert_eq!(shown_until(true, Err("lost".into())).1, None, "the drawings never reached the screen");
+        assert_eq!(shown_until(false, Ok(true), false).1, None, "an empty window covered nothing");
+        assert_eq!(shown_until(true, Ok(false), false).1, None, "the drawings never reached the screen");
+        assert_eq!(shown_until(true, Err("lost".into()), false).1, None, "the drawings never reached the screen");
+        assert_eq!(shown_until(true, Ok(true), true).1, None, "the window showed the drawings cleared");
     }
 
     #[test]
