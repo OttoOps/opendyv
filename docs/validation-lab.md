@@ -6,7 +6,9 @@ Openbox or a headless Wayland desktop with Sway, PipeWire, a ScreenCast
 portal and an in-lab EIS server. Both test the
 [order export procedure](#order-export-procedure) and the same six
 [session scenarios](#automated-end-to-end-scenarios) without a Skydive
-account. A separate [ghost isolation test](#ghost-isolation) runs two
+account. A third desktop, [headless GNOME](#gnome-session) at 125%,
+checks the geometry, backends and compositor capture that GNOME users get.
+A separate [ghost isolation test](#ghost-isolation) runs two
 desktops at once, and the [fork comparison](#fork-comparison) runs three
 confined branches of one workspace beside the outer desktop. The
 [native Ubuntu checklist](#native-ubuntu-desktop-smoke-checklist) requires
@@ -28,7 +30,11 @@ The wrapper builds `opendyv-lab:local` from `lab/Containerfile` and runs
 builds. The Cargo registry, build output and kept work directories live under
 `$OPENDYV_LAB_CACHE`, which defaults to `$XDG_CACHE_HOME/opendyv-lab` or
 `~/.cache/opendyv-lab`. `$OPENDYV_LAB_CARGO_HOME` moves the Cargo registry
-alone and defaults to `$OPENDYV_LAB_CACHE/cargo`. The container
+alone and defaults to `$OPENDYV_LAB_CACHE/cargo`. `lab/container gnome` builds
+`opendyv-lab-gnome:local` from `lab/Containerfile.gnome` instead, an Ubuntu
+26.10 image with GNOME Shell 51, and keeps its build output in
+`$OPENDYV_LAB_CACHE/target-gnome`; `lab/container build gnome` rebuilds it
+and `$OPENDYV_LAB_GNOME_IMAGE` renames it. The container
 mounts the repository read-only and runs as your user. It gets no display
 socket, no session bus and no runtime directory from the host, and it has its
 own network namespace, so the abstract X11 sockets of your desktop are out of
@@ -46,6 +52,17 @@ lab/smoke x11
 lab/smoke wayland
 lab/smoke ghost
 lab/smoke fork
+```
+
+The GNOME session needs GNOME Shell 51, so run it natively on Ubuntu 26.10.
+The `gnome` argument installs `gnome-shell`, Xwayland, `dbus-daemon`, `gjs`
+and GTK 4 in place of the Sway and X11 packages. Ubuntu 26.10 uses
+`dbus-broker` for its own buses, and installing `dbus-daemon` beside it
+leaves them alone.
+
+```sh
+lab/install-deps.sh gnome
+lab/smoke gnome
 ```
 
 `lab/install-deps.sh` installs the workspace build packages from
@@ -100,20 +117,22 @@ ordinary runner user.
   rather than a regular file. If any session fails, the job fails and
   uploads any kept `lab-cache/runs/opendyv-lab-smoke-*` directory as an
   artifact for debugging.
+- The GNOME session does not run in CI yet. Run `lab/container gnome`
+  when you change it.
 - The required `check` aggregate job depends on both `platform` and
   `lab-smoke`, so a failure in any session fails `check`, while
   non-code pull requests and merge groups pass when both jobs are skipped.
 
 ## What each session provides
 
-| | X11 | Wayland |
-| --- | --- | --- |
-| Display server | Xvfb on the first free display, 1280x720, depth 24 | sway (1.9 in the Ubuntu 24.04 container), headless backend, pixman renderer, output `HEADLESS-1` at 1280x720 scale 1 |
-| Window manager | openbox, with `xcompmgr` compositing | sway, with no bar, no borders and Xwayland off |
-| Reference capture | `xwd -root`, read as XWD | `grim -t ppm` over wlr-screencopy |
-| Client capture | MIT-SHM or `GetImage` | Portal `ScreenCast` and PipeWire |
-| Input | XTEST through `xdotool` and `DesktopCommandExecutor` (`enigo`) | a wlroots virtual pointer and virtual keyboard held open by the smoke runner, bridged to an in-lab EIS v3 server over `$LIBEI_SOCKET` for `DesktopCommandExecutor` (`LinuxWaylandPortal`), plus a scoped `ydotool` 1.x fallback probe over a live `AF_UNIX`/`SOCK_DGRAM` socket |
-| Session services | none | private D-Bus session bus, PipeWire, WirePlumber, `xdg-desktop-portal` with `xdg-desktop-portal-wlr` |
+| | X11 | Wayland | GNOME |
+| --- | --- | --- | --- |
+| Display server | Xvfb on the first free display, 1280x720, depth 24 | sway (1.9 in the Ubuntu 24.04 container), headless backend, pixman renderer, output `HEADLESS-1` at 1280x720 scale 1 | GNOME Shell 51 (Mutter) with `--headless --virtual-monitor 3840x2160`, output `Meta-0` at a temporary scale of 1.25, logical 3072x1728 |
+| Window manager | openbox, with `xcompmgr` compositing | sway, with no bar, no borders and Xwayland off | GNOME Shell, with banners and hot corners off, and Xwayland on |
+| Reference capture | `xwd -root`, read as XWD | `grim -t ppm` over wlr-screencopy | `org.gnome.Shell.Screenshot`, read as PNG |
+| Client capture | MIT-SHM or `GetImage` | Portal `ScreenCast` and PipeWire | not checked yet |
+| Input | XTEST through `xdotool` and `DesktopCommandExecutor` (`enigo`) | a wlroots virtual pointer and virtual keyboard held open by the smoke runner, bridged to an in-lab EIS v3 server over `$LIBEI_SOCKET` for `DesktopCommandExecutor` (`LinuxWaylandPortal`), plus a scoped `ydotool` 1.x fallback probe over a live `AF_UNIX`/`SOCK_DGRAM` socket | a Clutter virtual pointer created inside GNOME Shell before the target starts; no input is sent yet |
+| Session services | none | private D-Bus session bus, PipeWire, WirePlumber, `xdg-desktop-portal` with `xdg-desktop-portal-wlr` | private D-Bus session and system buses with no service directories |
 
 The Wayland session uses sway because sway draws nothing above a fullscreen
 window when no bar is configured. Weston's desktop shell keeps its panel above
@@ -130,6 +149,48 @@ whole Wayland session, because short-lived tools such as `wlrctl` add and
 remove a device on every call. The seat then gains and loses its pointer
 before the lab window binds a `wl_pointer`, so the window never sees the
 events.
+
+### GNOME session
+
+`lab/smoke gnome` starts `gnome-shell --headless --wayland --virtual-monitor
+3840x2160 --wayland-display opendyv-lab-display --automation-script <module>`.
+The module, `gnome/shell.js` beside the runner's source, runs inside GNOME
+Shell. It turns off notification banners and hot corners, creates the virtual
+pointer and parks it in the middle of the screen, and exports
+`org.opendyv.LabShell` on the private session bus. That service's `Describe`
+method returns the shell version, Xwayland's `DISPLAY` and `XAUTHORITY`, the
+stage and monitor geometry, the pointer and the focused window, so the runner
+reads GNOME's own view of the session.
+
+The runner then checks the session in this order.
+
+1. It reads `org.gnome.Mutter.DisplayConfig.GetCurrentState`, applies scale
+   1.25 to `Meta-0` with `ApplyMonitorsConfig` in temporary mode, and waits
+   for a 3072x1728 stage on a 3840x2160 mode.
+2. A child lists the Wayland globals and starts `DesktopOverlay` on the
+   primary display. `zwlr_layer_shell_v1` must be absent and `xdg_wm_base`
+   present. The run reports the overlay backend, or the overlay's refusal,
+   which is what GNOME gives today.
+3. Display discovery over Wayland must report one display at 0,0, 3072x1728,
+   in logical coordinates.
+4. Xwayland must hold a display that GNOME Shell locked, and RandR on it
+   must report 6144x3456 at 0,0. Mutter scales Xwayland clients natively, so
+   X11 sees the logical size at the next whole scale, 2.
+5. A GTK 4 target written in GJS, `gnome/target.js`, opens fullscreen as a
+   native Wayland client and fills itself with `#204060`. It logs each size
+   GTK gives it; the run waits for a fullscreen 3072x1728 surface at scale
+   1.25 with a pointer on its seat. GNOME Shell must report it as the focused,
+   fullscreen Wayland window at 0,0, 3072x1728.
+6. The runner calls `org.gnome.Shell.Screenshot` and requires a 3840x2160
+   PNG in which every pixel is the target's fill. It saves the capture in the
+   work directory as `capture-gnome-baseline.png`.
+7. It lists the devices GNOME Shell and its children hold open, and fails
+   if any is under `/dev/input`, `/dev/uinput` or a `/dev/dri/card*` KMS node.
+8. It stops the target, sends GNOME Shell SIGTERM, and requires a clean exit
+   that removes its Xwayland locks and sockets.
+
+The run ends with a `GAP` line, because annotation pixels, click-through,
+focus and video are not checked on GNOME yet.
 
 ## Order export procedure
 
@@ -610,11 +671,18 @@ Every child process starts with an empty environment plus these variables:
   `TMPDIR` do not exceed the Unix socket path limit,
 - `DBUS_SESSION_BUS_ADDRESS`, pointing at a socket in that runtime directory,
 - `DBUS_SYSTEM_BUS_ADDRESS`, pointing to an unused path in that directory
-  so a service cannot fall back to the host system bus,
+  so a service cannot fall back to the host system bus (the GNOME session
+  starts an empty private system bus there, because GNOME Shell will not
+  start without one),
 - `YDOTOOL_SOCKET`, pointing to an unused path in that directory so native
   runs cannot fall back to a host `/tmp/.ydotool_socket` daemon,
 - `DISPLAY` and a fresh `XAUTHORITY` for X11, or `WAYLAND_DISPLAY`, `SWAYSOCK` and
-  `XDG_CURRENT_DESKTOP=sway` for Wayland, all naming the lab's own session.
+  `XDG_CURRENT_DESKTOP=sway` for Wayland, all naming the lab's own session,
+- for GNOME, `WAYLAND_DISPLAY=opendyv-lab-display`, `XDG_CURRENT_DESKTOP=GNOME`,
+  Xwayland's `DISPLAY` and `XAUTHORITY` as GNOME Shell reports them, and
+  `GSETTINGS_BACKEND=memory`, `GIO_USE_VFS=local`, `NO_AT_BRIDGE=1` and
+  `GTK_A11Y=none`, so settings stay in memory and no GVFS or accessibility
+  service is looked for.
 
 No child sees your `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, session bus or
 runtime directory. Xvfb takes the first free display number through
@@ -624,6 +692,23 @@ runtime directory even when you keep the logs. WirePlumber
 gets a configuration that turns off its ALSA, Bluetooth, V4L2 and libcamera
 monitors, so the lab's PipeWire does not open the host's sound or camera
 devices.
+
+The GNOME session's two `dbus-daemon` instances use a configuration with no
+service directories, so neither bus can activate a host service such as
+GVFS, Evolution or GNOME Online Accounts. `Shell.Screenshot` answers only
+callers that GNOME Shell trusts, so the runner owns
+`org.gnome.SettingsDaemon.MediaKeys` on the private bus and calls from that
+name. This avoids GNOME Shell's unsafe mode. The runner fails if GNOME Shell or
+any of its children holds an input device, `/dev/uinput` or a KMS node open.
+In the container GNOME Shell renders on the CPU with no device at all. A
+native run uses the host GPU's render node, which draws off screen and cannot
+change what the host displays.
+
+Mutter starts Xwayland on two free display numbers and puts its lock files
+and sockets in `/tmp` and `/tmp/.X11-unix`, which a native run shares with
+the host. GNOME Shell removes them when it exits on SIGTERM, and the run
+fails if they stay. If GNOME Shell is killed instead, the lock files stay
+behind with a dead PID, and the next X server treats them as stale.
 
 The runner starts each tool or daemon in a separate process group and sets
 `PR_SET_PDEATHSIG` to SIGKILL. It runs as a child subreaper, so when a daemon
@@ -653,6 +738,12 @@ handles Wayland input so a stalled compositor cannot block cleanup.
   output. They do not verify live control across mixed-DPI monitors.
 - The container exposes no ALSA devices even with WirePlumber's defaults,
   so the lab cannot verify the effect of disabling its device monitors.
+- The GNOME session checks geometry, backends and one compositor capture.
+  It does not run the six scenarios, draw annotations, send input or test
+  portal capture on GNOME. It does not run in CI yet.
+- The GNOME session targets GNOME Shell 51 and relies on its hidden
+  `--automation-script` option, which a later GNOME release could change. A
+  native run needs Ubuntu 26.10 and `dbus-daemon`.
 
 ## Native Ubuntu desktop smoke checklist
 

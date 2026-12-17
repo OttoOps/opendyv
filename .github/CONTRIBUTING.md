@@ -210,8 +210,9 @@ parser that treats some HTML comments as visible text.
 
 To run the Linux lab smoke tests locally (matching the `lab-smoke` CI job),
 use `lab/container x11` and `lab/container wayland` (or `lab/smoke x11` and
-`lab/smoke wayland` after `lab/install-deps.sh` on Ubuntu 24.04). See
-[docs/validation-lab.md](../docs/validation-lab.md) for details.
+`lab/smoke wayland` after `lab/install-deps.sh` on Ubuntu 24.04). CI does
+not run the GNOME session yet, so run `lab/container gnome` when you change
+it. See [docs/validation-lab.md](../docs/validation-lab.md) for details.
 
 For documentation-only changes, check the examples and links, and say that no
 code tests were needed.
