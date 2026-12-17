@@ -51,7 +51,11 @@ pub enum PreferencesError {
 }
 
 pub fn preferences_path() -> Result<PathBuf, PreferencesError> {
-    config_dir(std::env::var_os(CONFIG_DIR_ENV)).map(|dir| dir.join(FILE_NAME))
+    config_directory().map(|dir| dir.join(FILE_NAME))
+}
+
+pub fn config_directory() -> Result<PathBuf, PreferencesError> {
+    config_dir(std::env::var_os(CONFIG_DIR_ENV))
 }
 
 fn config_dir(over: Option<OsString>) -> Result<PathBuf, PreferencesError> {
@@ -633,7 +637,7 @@ fn read_private(path: &Path) -> Result<Option<Vec<u8>>, PreferencesError> {
 }
 
 #[cfg(unix)]
-fn create_private_dir(directory: &Path) -> Result<(), PreferencesError> {
+pub fn create_private_dir(directory: &Path) -> Result<(), PreferencesError> {
     use std::os::unix::fs::DirBuilderExt;
 
     let write_error = |source| PreferencesError::Write { path: directory.to_owned(), source };
@@ -642,7 +646,7 @@ fn create_private_dir(directory: &Path) -> Result<(), PreferencesError> {
 }
 
 #[cfg(not(unix))]
-fn create_private_dir(directory: &Path) -> Result<(), PreferencesError> {
+pub fn create_private_dir(directory: &Path) -> Result<(), PreferencesError> {
     fs::create_dir_all(directory).map_err(|source| PreferencesError::Write { path: directory.to_owned(), source })
 }
 

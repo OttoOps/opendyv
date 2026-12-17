@@ -75,13 +75,17 @@ fn redirect(base: &Url, current: &Url, location: &str) -> Result<Url> {
     Ok(next)
 }
 
+pub(super) fn base_from_env() -> Result<Url> {
+    match env::var("OPENDYV_RELEASES_URL") {
+        Ok(raw) => base_url(&raw),
+        Err(env::VarError::NotPresent) => base_url(DEFAULT_RELEASES),
+        Err(_) => bail!("invalid OPENDYV_RELEASES_URL"),
+    }
+}
+
 impl Releases {
     pub(super) fn from_env() -> Result<Self> {
-        let base = match env::var("OPENDYV_RELEASES_URL") {
-            Ok(raw) => base_url(&raw)?,
-            Err(env::VarError::NotPresent) => base_url(DEFAULT_RELEASES)?,
-            Err(_) => bail!("invalid OPENDYV_RELEASES_URL"),
-        };
+        let base = base_from_env()?;
         let mut builder = Client::builder()
             .user_agent(concat!("opendyv/", env!("CARGO_PKG_VERSION")))
             .redirect(Policy::none())

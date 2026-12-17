@@ -12,6 +12,22 @@ use anyhow::{Context, Result, ensure};
 use super::accounts::Exclusivity;
 use same_file::Handle;
 
+const SNAP: &str = "snap";
+const FLATPAK: &str = "flatpak";
+const HOMEBREW: &str = "Homebrew (brew)";
+const WINGET: &str = "WinGet (winget upgrade)";
+const SCOOP: &str = "Scoop (scoop update)";
+const APT: &str = "apt (dpkg)";
+const RPM: &str = "your RPM package manager";
+const SYSTEM: &str = "your system package manager or the original installer";
+const CARGO_INSTALL: &str = "Cargo (cargo install)";
+const CARGO_SOURCE: &str = "Cargo (rebuild from source)";
+const MANAGERS: [&str; 10] = [SNAP, FLATPAK, HOMEBREW, WINGET, SCOOP, APT, RPM, SYSTEM, CARGO_INSTALL, CARGO_SOURCE];
+
+pub(super) fn known_manager(label: &str) -> Option<&'static str> {
+    MANAGERS.into_iter().find(|manager| *manager == label)
+}
+
 pub(super) enum Install {
     Managed(&'static str),
     Standalone(Standalone),
@@ -25,19 +41,30 @@ pub(super) struct Standalone {
     _directory: File,
 }
 
-pub(super) fn detect() -> Result<Install> {
+pub(super) fn running() -> Result<PathBuf> {
     let exe = env::current_exe().context("cannot locate the running opendyv binary")?;
-    let path = exe.canonicalize().context("cannot resolve the running opendyv binary")?;
+    exe.canonicalize().context("cannot resolve the running opendyv binary")
+}
+
+pub(super) fn managed(path: &Path) -> Result<Option<&'static str>> {
     if let Some(manager) = classify(
-        &path,
+        path,
         |key| env::var_os(key),
-        |program, flag| cfg!(target_os = "linux") && package_owned_or_uncertain(program, flag, &path),
+        |program, flag| cfg!(target_os = "linux") && package_owned_or_uncertain(program, flag, path),
     ) {
-        return Ok(Install::Managed(manager));
+        return Ok(Some(manager));
     }
     #[cfg(windows)]
-    if super::windows::winget_owns(&path).context("cannot establish WinGet ownership, update manually")? {
-        return Ok(Install::Managed("WinGet (winget upgrade)"));
+    if super::windows::winget_owns(path).context("cannot establish WinGet ownership, update manually")? {
+        return Ok(Some(WINGET));
+    }
+    Ok(None)
+}
+
+pub(super) fn detect() -> Result<Install> {
+    let path = running()?;
+    if let Some(manager) = managed(&path)? {
+        return Ok(Install::Managed(manager));
     }
     let dir = path.parent().context("missing installation directory")?;
     #[cfg(target_os = "linux")]
@@ -234,13 +261,13 @@ fn classify(
     owns: impl Fn(&str, &str) -> bool,
 ) -> Option<&'static str> {
     if exe.starts_with("/snap") || exe.starts_with("/var/lib/snapd/snap") || env("SNAP").is_some() {
-        return Some("snap");
+        return Some(SNAP);
     }
     if exe.starts_with("/app") || env("FLATPAK_ID").is_some() {
-        return Some("flatpak");
+        return Some(FLATPAK);
     }
     if exe.ancestors().any(|dir| dir.ends_with("Cellar") || dir.ends_with("Caskroom")) {
-        return Some("Homebrew (brew)");
+        return Some(HOMEBREW);
     }
     let in_tree = |manager: &str, folders: &[&str]| {
         exe.ancestors().any(|dir| {
@@ -262,16 +289,16 @@ fn classify(
             same_file::is_same_file(link, exe).unwrap_or(false)
         })
     {
-        return Some("WinGet (winget upgrade)");
+        return Some(WINGET);
     }
     if in_tree("scoop", &["apps", "shims"]) || ["SCOOP", "SCOOP_GLOBAL"].iter().filter_map(|key| env(key)).any(under) {
-        return Some("Scoop (scoop update)");
+        return Some(SCOOP);
     }
     if owns("/usr/bin/dpkg-query", "-S") {
-        return Some("apt (dpkg)");
+        return Some(APT);
     }
     if owns("/usr/bin/rpm", "-qf") {
-        return Some("your RPM package manager");
+        return Some(RPM);
     }
     if ["/bin", "/sbin", "/usr", "/opt", "/nix/store", "/System", "/Applications"]
         .iter()
@@ -281,11 +308,11 @@ fn classify(
             .filter_map(|key| env(key))
             .any(under)
     {
-        return Some("your system package manager or the original installer");
+        return Some(SYSTEM);
     }
     let dir = exe.parent()?;
     if dir.ends_with("bin") && cargo_installed(dir.parent()?, exe) {
-        return Some("Cargo (cargo install)");
+        return Some(CARGO_INSTALL);
     }
     let target = env("CARGO_TARGET_DIR").filter(|p| !p.is_empty()).and_then(|p| Path::new(&p).canonicalize().ok());
     if target.is_some_and(|root| exe.starts_with(root))
@@ -293,7 +320,7 @@ fn classify(
         || dir.join(".fingerprint").is_dir()
         || (dir.ancestors().any(|d| d.ends_with("target")) && (dir.ends_with("debug") || dir.ends_with("release")))
     {
-        return Some("Cargo (rebuild from source)");
+        return Some(CARGO_SOURCE);
     }
     None
 }

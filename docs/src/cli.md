@@ -26,6 +26,9 @@ installation. It never downgrades unless you ask it to.
   numbers without leading zeros, prerelease labels or build metadata.
   Selecting an older version requests a downgrade. To check first, run
   `opendyv update --check --version v0.15.0`.
+- `--dismiss` hides the [update notice](#update-notices) for the newest
+  release opendyv knows about, without contacting GitHub. The notice
+  comes back when a newer release is out.
 
 | Exit code | `opendyv update --check` | `opendyv update` |
 | --- | --- | --- |
@@ -33,6 +36,47 @@ installation. It never downgrades unless you ask it to.
 | `10` | A newer release or a requested downgrade is available. | Unused. |
 | `1` | The lookup failed, the platform is unsupported, or the release lacks a valid checksum for its archive. | The release lookup, installation checks, download, verification or replacement failed. |
 | `2` | Invalid command line, including a malformed version. | Same as `--check`. |
+
+#### Update notices
+
+When a newer stable release is out, opendyv prints a notice on stderr. It
+appears after the output of `opendyv --version` and `opendyv --help`, and
+at the start of other commands. The notice names both versions and tells
+you to run `opendyv update` or, for a managed installation, which package
+manager to use.
+
+opendyv prints the notice only when stderr is a terminal, so scripts that
+read `opendyv --version` see no change. `opendyv mcp`,
+`opendyv doctor --json`, `opendyv update` and the help of a subcommand
+never print it.
+
+opendyv reads the notice from a saved answer, so no command waits for the
+network. When the answer is more than a day old, the command starts a
+background `opendyv` process that asks GitHub, or `OPENDYV_RELEASES_URL`,
+for the latest stable release and saves it for the next command. The
+process also saves how the binary was installed, so that the notice can
+name the package manager. Only one check runs at a time, and it gives up
+after 10 seconds. After a failed check, opendyv waits an hour before it
+tries again.
+
+opendyv keeps these files in its config directory, next to
+`preferences.json`. The directory is `$XDG_CONFIG_HOME/opendyv` on Linux,
+`~/Library/Application Support/opendyv` on macOS and
+`%APPDATA%\opendyv\config` on Windows, unless you set
+`OPENDYV_CONFIG_DIR` to an absolute path.
+
+- `update-check.json` holds the latest release, the releases URL it came
+  from, when opendyv last checked, and the path and installation type of
+  the binary that checked. opendyv ignores it after you change
+  `OPENDYV_RELEASES_URL`.
+- `update-dismissed.json` holds the release whose notice you hid with
+  `opendyv update --dismiss`. A newer release shows the notice again.
+- `update-check.lock` keeps a second check from starting while one runs.
+
+Set `OPENDYV_NO_UPDATE_CHECK=1` to turn off the notice and the check.
+Both are also off when `CI` is set, and in Microsoft Store packages,
+which update through the Store. opendyv treats either variable as unset
+when it is empty, `0` or `false`.
 
 #### Package managers and source builds
 
@@ -974,6 +1018,8 @@ opendyv exec "move 640,360" --dry-run
 | `OPENDYV_RELEASES_URL` | Overrides `https://github.com/OttoOps/opendyv/releases`. Use a trusted HTTPS base URL without credentials, query or fragment. HTTP works only on `localhost` or `127.0.0.1`. |
 | `OPENDYV_GH` | Selects the GitHub CLI executable for build verification. An empty or unset value uses `gh` on `PATH`. |
 | `GH_TOKEN`, `GITHUB_TOKEN` | If you set either variable, opendyv treats a failed `gh` token lookup as an error even if you appear signed out. |
+| `OPENDYV_NO_UPDATE_CHECK` | Turns off the [update notice](#update-notices) and its daily release check unless empty, `0` or `false`. |
+| `CI` | Turns off the update notice and check the same way. |
 | `SNAP`, `FLATPAK_ID` | Identify a Snap or Flatpak installation for `update`. |
 | `CARGO_TARGET_DIR` | Identifies Cargo build output that you need to rebuild from source. |
 | `LOCALAPPDATA`, `SCOOP`, `SCOOP_GLOBAL` | Help `update` recognize WinGet links and Scoop installations. |
