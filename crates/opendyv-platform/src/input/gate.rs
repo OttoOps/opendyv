@@ -470,7 +470,7 @@ impl PrivacyGate {
         if provider.shield_failure(&state, self.privacy.max_snapshot_age).is_some() {
             return blocked(BlockReason::MaskSourceUnavailable);
         }
-        if state.curtain_active() {
+        if state.curtain_active() || consent.outlived_curtain(state.resumed_at()) {
             return blocked(BlockReason::CurtainActive);
         }
         if provider.health().fail_closed().is_some() {
@@ -1578,6 +1578,55 @@ mod tests {
         assert!(gated.line("release").await.ok);
         gated.curtain(false);
         assert!(gated.line("click 10,20").await.ok);
+    }
+
+    #[tokio::test]
+    async fn raising_the_curtain_releases_held_input_without_another_command() {
+        let gated = Gated::new(PrivacyPolicy::default());
+        gated.hold_shift().await;
+        gated.take_events();
+        gated.curtain(true);
+        let shift_up = DriverEvent::Key { key: Key::Shift, direction: Direction::Release };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while gated.driver.lock().unwrap().events.is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(gated.take_events(), [shift_up]);
+        gated.curtain(false);
+        gated.curtain(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(gated.take_events().is_empty(), "nothing is held, so nothing is released");
+    }
+
+    #[tokio::test]
+    async fn raising_the_curtain_stops_input_already_running() {
+        let gated = Gated::new(PrivacyPolicy::default());
+        gated.hold_shift().await;
+        gated.take_events();
+        let policy = gated.provider.policy().clone();
+        gated.after_event(1, move || {
+            policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+        });
+        refused(&gated.line("type meeting notes for today").await, "curtain_active");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while gated.driver.lock().unwrap().events.len() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let shift_up = DriverEvent::Key { key: Key::Shift, direction: Direction::Release };
+        assert_eq!(gated.take_events(), [DriverEvent::Text("meeting ".into()), shift_up]);
+    }
+
+    #[tokio::test]
+    async fn a_curtain_lowered_before_the_next_check_still_stops_the_command_it_cut() {
+        let gated = Gated::new(PrivacyPolicy::default());
+        let policy = gated.provider.policy().clone();
+        gated.after_event(1, move || {
+            policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+            policy.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
+        });
+        refused(&gated.line("type meeting notes for today").await, "curtain_active");
+        assert_eq!(gated.take_events(), [DriverEvent::Text("meeting ".into())]);
+        assert!(gated.line("type a").await.ok, "a command issued after the lowering runs");
     }
 
     #[tokio::test]

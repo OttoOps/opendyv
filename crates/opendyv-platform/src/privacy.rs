@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
@@ -1729,6 +1729,11 @@ impl PrivacyPolicyState {
         self.layers.curtain_active
     }
 
+    /// When the curtain was last lowered.
+    pub(crate) fn resumed_at(&self) -> Option<Instant> {
+        self.resumed_at
+    }
+
     fn curtain_mutes_mic(&self) -> bool {
         self.curtain_active() && self.policy.shields.mute_mic_on_curtain
     }
@@ -1844,11 +1849,16 @@ pub struct PrivacyPolicyHandle {
     inner: Arc<HandleInner>,
 }
 
+/// Runs each time the curtain rises, on the thread that raised it, with the policy's writer
+/// lock held: it must return at once and never edit the policy.
+pub type CurtainHook = dyn Fn() + Send + Sync;
+
 struct HandleInner {
     current: ArcSwap<PrivacyPolicyState>,
     writer: Mutex<()>,
     health: PrivacyHealth,
     lock: lock::LockMonitor,
+    curtain_hooks: Mutex<Vec<Weak<CurtainHook>>>,
 }
 
 impl PrivacyPolicyHandle {
@@ -1864,6 +1874,7 @@ impl PrivacyPolicyHandle {
             writer: Mutex::new(()),
             health: PrivacyHealth::default(),
             lock: lock::LockMonitor::default(),
+            curtain_hooks: Mutex::default(),
         };
         Self { inner: Arc::new(inner) }
     }
@@ -1874,6 +1885,20 @@ impl PrivacyPolicyHandle {
 
     pub fn health(&self) -> &PrivacyHealth {
         &self.inner.health
+    }
+
+    /// Calls `hook` each time the curtain rises, until the last clone of `hook` is dropped.
+    pub fn on_curtain_raised(&self, hook: &Arc<CurtainHook>) {
+        let mut hooks = self.inner.curtain_hooks.lock().unwrap_or_else(PoisonError::into_inner);
+        hooks.retain(|hook| hook.strong_count() > 0);
+        hooks.push(Arc::downgrade(hook));
+    }
+
+    fn curtain_raised(&self) {
+        let hooks = self.inner.curtain_hooks.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        for hook in hooks.iter().filter_map(Weak::upgrade) {
+            hook();
+        }
     }
 
     /// Applies one edit and returns the revision now published. An edit that changes nothing keeps
@@ -1895,9 +1920,13 @@ impl PrivacyPolicyHandle {
         match current.next(edit, origin)? {
             Some(next) => {
                 let revision = next.revision;
+                let raised = !current.curtain_active() && next.curtain_active();
                 self.inner.current.store(Arc::new(next));
                 if grows {
                     self.inner.health.raise_protect_epoch();
+                }
+                if raised {
+                    self.curtain_raised();
                 }
                 Ok(revision)
             }
