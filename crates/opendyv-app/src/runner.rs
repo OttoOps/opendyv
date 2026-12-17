@@ -22,13 +22,14 @@ use opendyv_auth::{
     sanitize_diagnostic_text, validate_discovered_signaling_url,
 };
 use opendyv_platform::{
-    AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot, BlockReason,
-    ConfirmationRequest, DesktopCommandExecutor, DesktopOverlay, DisplayDiscovery, DisplayInfo, EncodedAudioFrame,
-    EncodedVideoFrame, ExecutorConfig, FOCUS_SETTLE, GhostDesktop, GhostPreview, GhostTarget, H264ScreenCapturer,
-    InputApproval, InputBackendKind, InputGate, InputOutcome, InputPrivacy, MissingSource, OverlayLink, OverlayState,
-    PictureSize, PlatformError, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicyHandle, Unavailable,
+    AppPolicyMode, AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot,
+    BlockDetail, BlockReason, ConfirmationRequest, DesktopCommandExecutor, DesktopOverlay, DisplayDiscovery,
+    DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, FOCUS_SETTLE, GhostDesktop, GhostPreview,
+    GhostTarget, H264ScreenCapturer, InputApproval, InputBackendKind, InputGate, InputOutcome, InputPrivacy,
+    MissingSource, OverlayLink, OverlayState, PictureSize, PlatformError, PolicyEdit, PolicyOrigin, PrivacyHealth,
+    PrivacyMaskProvider, PrivacyPolicyHandle, PrivacyPolicyState, RegionKind, RuleMode, Shield, Unavailable,
     WindowSnapshotPublisher, WindowSourceUnavailable, WindowTracker, detect_display_server, detect_input_backend,
-    list_displays_detailed, session_window_tracker, staleness_limit,
+    list_displays_detailed, staleness_limit,
 };
 use opendyv_protocol::{
     ClientEvent, CloseReason, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming,
@@ -41,7 +42,7 @@ use opendyv_transceiver::{
 pub use shutdown::ShutdownReason;
 use shutdown::{Interrupts, SessionEnd};
 
-use crate::preferences::PrivacyOptions;
+use crate::preferences::{PrivacyError, PrivacyOptions};
 
 const MAX_PENDING_EVENTS: usize = 64;
 const MAX_PENDING_EVENT_BYTES: usize = 512 * 1024;
@@ -138,8 +139,24 @@ pub enum SessionEvent {
     Privacy {
         paused: Option<Unavailable>,
     },
+    /// A command the privacy gate refused or asked about, for the local audit log. The label is
+    /// the rule's own label or a generic default, and the title is set only with
+    /// `--audit-window-titles`. Neither goes on the wire.
+    PrivacyAudit {
+        seq: u64,
+        kind: CommandKind,
+        action: PrivacyAction,
+        label: Option<String>,
+        title: Option<String>,
+    },
     Log(String),
     Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivacyAction {
+    Refused(String),
+    Asked(InputGate),
 }
 
 /// Whether the session draws Skydive's annotations in a window over the local screen. Ink results
@@ -371,6 +388,7 @@ struct EventLoopConfig {
     redactor: TokenRedactor,
     end: SessionEnd,
     privacy: Option<PrivacyPolicyHandle>,
+    audit_window_titles: bool,
     #[cfg(test)]
     confirm_observer: Option<mpsc::UnboundedSender<String>>,
 }
@@ -399,6 +417,13 @@ impl EventLoopConfig {
             SessionEvent::SessionClosed { reason, message } => {
                 SessionEvent::SessionClosed { reason, message: message.as_deref().map(safe) }
             }
+            SessionEvent::PrivacyAudit { seq, kind, action, label, title } => SessionEvent::PrivacyAudit {
+                seq,
+                kind,
+                action,
+                label: label.as_deref().map(diagnostic),
+                title: title.as_deref().map(diagnostic),
+            },
             SessionEvent::Log(line) => SessionEvent::Log(safe(&line)),
             SessionEvent::Error(line) => SessionEvent::Error(safe(&line)),
             SessionEvent::Target { .. }
@@ -428,6 +453,39 @@ impl EventLoopConfig {
             None => self.print_line(format_args!("[privacy] mask sources recovered; sending masked frames again")),
         }
         self.emit(SessionEvent::Privacy { paused });
+    }
+
+    /// Records a command the privacy gate refused or asked about, on this machine only.
+    fn privacy_audit(&self, seq: u64, kind: &CommandKind, action: PrivacyAction, detail: BlockDetail) {
+        let title = detail.title.filter(|_| self.audit_window_titles);
+        let line = privacy_audit_line(kind, &action, detail.label.as_deref(), title.as_deref());
+        self.print_line(format_args!("[privacy] {}", sanitize_terminal_text(&self.redactor.redact(&line))));
+        self.emit(SessionEvent::PrivacyAudit { seq, kind: kind.clone(), action, label: detail.label, title });
+    }
+
+    /// Runs `/curtain` or `/privacy` on this machine. The line never reaches the service.
+    fn privacy_command(&self, text: &str) {
+        let Some(policy) = &self.privacy else {
+            self.local_note("No privacy policy is bound to this session");
+            return;
+        };
+        if text.trim() == "/privacy" {
+            for line in privacy_summary(&policy.load()) {
+                self.local_note(&line);
+            }
+            return;
+        }
+        let on = !policy.load().curtain_active();
+        match policy.update(PolicyEdit::SetCurtain(on), PolicyOrigin::Session) {
+            Ok(_) if on => self.local_note("Curtain up: the video is blank and input is refused until /curtain"),
+            Ok(_) => self.local_note("Curtain down: the video shows the screen again"),
+            Err(refusal) => self.local_note(&format!("Cannot change the curtain: {refusal}")),
+        }
+    }
+
+    fn local_note(&self, line: &str) {
+        self.print_line(format_args!("[privacy] {line}"));
+        self.emit(SessionEvent::Log(line.to_owned()));
     }
 
     fn prompt(&self, text: fmt::Arguments<'_>) {
@@ -627,6 +685,9 @@ trait CommandRunner: Sync {
         self.release_all()
     }
     fn set_picture_size(&self, _picture: PictureSize) {}
+    fn block_detail(&self) -> BlockDetail {
+        BlockDetail::default()
+    }
 }
 
 impl CommandRunner for DesktopCommandExecutor {
@@ -659,6 +720,10 @@ impl CommandRunner for DesktopCommandExecutor {
 
     async fn shutdown(&self) -> Result<(), PlatformError> {
         DesktopCommandExecutor::shutdown(self).await
+    }
+
+    fn block_detail(&self) -> BlockDetail {
+        DesktopCommandExecutor::block_detail(self)
     }
 
     fn set_picture_size(&self, picture: PictureSize) {
@@ -855,21 +920,26 @@ const MIN_WINDOW_REFRESH: Duration = Duration::from_millis(5);
 const UNUSABLE_PREFERENCES: &str = "The privacy preferences cannot be used, so the session did not start. `opendyv \
                                     doctor` reports why in `privacy.preferences.error`";
 const GHOST_WINDOWS: &str = "--ghost sessions do not track windows yet";
+const UNUSABLE_FLAGS: &str = "The privacy flags cannot be applied, so the session did not start";
+const FLAGS_ONLY_RESTRICT: &str = "Privacy flags only add restrictions to the active privacy profile";
 
-struct SessionPrivacy {
+pub(crate) struct SessionPrivacy {
     provider: Arc<PrivacyMaskProvider>,
     _windows: Option<WindowRefresh>,
 }
 
 impl SessionPrivacy {
-    async fn bind(
+    pub(crate) async fn bind(
         options: &PrivacyOptions,
         tracker: Result<Box<dyn WindowTracker>, String>,
         display: &DisplayInfo,
         fps: u32,
     ) -> Result<Self> {
         let publisher = WindowSnapshotPublisher::new();
-        let policy = options.policy_handle().map_err(|_| anyhow!(UNUSABLE_PREFERENCES))?;
+        let policy = options.policy_handle().map_err(|error| match error {
+            PrivacyError::Flag { .. } => anyhow!("{UNUSABLE_FLAGS}: {error}. {FLAGS_ONLY_RESTRICT}"),
+            PrivacyError::Preferences(_) | PrivacyError::Profile(_) => anyhow!(UNUSABLE_PREFERENCES),
+        })?;
         let mut provider = PrivacyMaskProvider::new(policy);
         if tracker.is_ok() {
             provider = provider.with_windows(publisher.clone());
@@ -900,6 +970,15 @@ impl SessionPrivacy {
         };
         Ok(Self { provider, _windows: windows })
     }
+
+    /// The input gate's view of this policy, which shares the capture's mask provider.
+    pub(crate) fn input(&self, fps: u32) -> InputPrivacy {
+        InputPrivacy {
+            provider: Arc::clone(&self.provider),
+            max_snapshot_age: staleness_limit(fps),
+            settle: FOCUS_SETTLE,
+        }
+    }
 }
 
 fn window_refresh_period(fps: u32) -> Duration {
@@ -912,12 +991,17 @@ fn refusal(missing: MissingSource, no_tracker: Option<&String>) -> String {
             (MissingSource::Windows(WindowSourceUnavailable::Failed(reason.clone())), "remove those rules and presets")
         }
         (missing @ MissingSource::Windows(_), _) => (missing, "remove those rules and presets"),
+        (MissingSource::ConfirmWindows(WindowSourceUnavailable::Missing), Some(reason)) => (
+            MissingSource::ConfirmWindows(WindowSourceUnavailable::Failed(reason.clone())),
+            "turn those input gates off",
+        ),
+        (missing @ MissingSource::ConfirmWindows(_), _) => (missing, "turn those input gates off"),
         (missing @ MissingSource::Shield { .. }, _) => (missing, "turn that shield off"),
     };
     format!(
         "The privacy policy cannot be enforced here, so the session did not start: {missing}. To share the screen, \
-         {fix} in the active privacy profile or choose the Default profile; region masks and spotlights need no \
-         extra source"
+         {fix} in the active privacy profile and on the command line, or choose the Default profile; region masks \
+         and spotlights need no extra source"
     )
 }
 
@@ -3326,6 +3410,9 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
                 }
                 self.audio.notify_clear(self.session.audio_clear_epoch());
             }
+            Some(line) if is_privacy_command(&line.text) => {
+                self.config.privacy_command(&line.text);
+            }
             Some(_) if self.discard_stdin => {}
             Some(line) if self.deferred.len() < MAX_PENDING_STDIN => self.deferred.push_back(line),
             Some(_) => warn!("Dropping deferred stdin line while command batch is busy"),
@@ -3523,6 +3610,73 @@ fn refused_result(id: &str, reason: BlockReason) -> CommandExecutionResult {
     }
 }
 
+pub(crate) fn privacy_audit_line(
+    kind: &CommandKind,
+    action: &PrivacyAction,
+    label: Option<&str>,
+    title: Option<&str>,
+) -> String {
+    let mut line = match action {
+        PrivacyAction::Refused(code) => format!("refused {}: {code}", command_kind_label(kind)),
+        PrivacyAction::Asked(gate) => format!("asking before {}: {}", command_kind_label(kind), gate.name()),
+    };
+    if let Some(label) = label {
+        line.push_str(&format!(" ({label})"));
+    }
+    if let Some(title) = title {
+        line.push_str(&format!(" in \"{title}\""));
+    }
+    line
+}
+
+/// The code of a result the privacy gate refused, which is all of it the service sees.
+fn privacy_block_code(error: &str) -> Option<&str> {
+    error.strip_prefix("blocked_by_privacy_policy:")
+}
+
+fn is_privacy_command(text: &str) -> bool {
+    matches!(text.trim(), "/curtain" | "/privacy")
+}
+
+/// What `/privacy` prints: the profile, the curtain, and what the policy protects, by kind and
+/// count. It names no app rule, title pattern or region, so a shared terminal log reveals none.
+fn privacy_summary(state: &PrivacyPolicyState) -> Vec<String> {
+    let policy = state.policy();
+    let names = |names: Vec<&str>| if names.is_empty() { "none".to_owned() } else { names.join(", ") };
+    let rules = |mode: RuleMode| policy.app_rules.iter().filter(|rule| rule.mode == mode).count();
+    let regions =
+        |kind: RegionKind| policy.regions.iter().filter(|region| region.enabled && region.kind == kind).count();
+    let mode = match policy.app_policy_mode {
+        AppPolicyMode::Denylist => "denylist",
+        AppPolicyMode::Allowlist => "allowlist",
+    };
+    let hotkeys: Vec<String> = policy.input_gates.denied_hotkeys.iter().map(ToString::to_string).collect();
+    vec![
+        format!(
+            "profile {}, curtain {}, {mode}, {} deny and {} allow app rules, {} masked regions, {} spotlights",
+            state.active_profile(),
+            if state.curtain_active() { "up" } else { "down" },
+            rules(RuleMode::Deny),
+            rules(RuleMode::Allow),
+            regions(RegionKind::Exclude),
+            regions(RegionKind::Spotlight),
+        ),
+        format!("presets: {}", names(policy.presets.iter().map(|preset| preset.name()).collect())),
+        format!(
+            "shields: {}",
+            names(Shield::ALL.into_iter().filter(|&shield| policy.shields.get(shield)).map(Shield::name).collect())
+        ),
+        format!(
+            "input gates: {}",
+            names(
+                InputGate::ALL.into_iter().filter(|&gate| policy.input_gates.get(gate)).map(InputGate::name).collect()
+            )
+        ),
+        format!("denied hotkeys: {}", names(hotkeys.iter().map(String::as_str).collect())),
+        format!("locked by command-line flags: {}", state.locks().len()),
+    ]
+}
+
 /// The question a confirmation gate asks. The handler's copy names no app, since a handler may
 /// pass it to another program; this machine's terminal also shows the target app.
 fn local_confirm_prompts(request: &ConfirmationRequest) -> (String, String) {
@@ -3618,6 +3772,10 @@ async fn handle_stdin_line<S: SessionTransport>(
             warn!("Failed to send annotations.clear: {err}");
             config.emit(SessionEvent::Error("Could not clear remote annotations".into()));
         }
+        return false;
+    }
+    if is_privacy_command(trimmed) {
+        config.privacy_command(trimmed);
         return false;
     }
     if trimmed == "/audio-clear" {
@@ -3960,6 +4118,7 @@ where
             maybe_line = busy.stdin.recv(), if *busy.stdin_open => {
                 if let (Some((code, prompted_at)), Some(line)) = (&challenge, &maybe_line)
                     && !matches!(line.text.trim(), "/quit" | "/exit" | "/audio-clear")
+                    && !is_privacy_command(&line.text)
                 {
                     if line.received_at < *prompted_at {
                         continue;
@@ -4153,7 +4312,12 @@ struct StartupInput {
 }
 
 impl StartupInput {
-    async fn next(&mut self, stdin: &mut mpsc::Receiver<StdinLine>, deferred: &mut VecDeque<StdinLine>) -> bool {
+    async fn next(
+        &mut self,
+        stdin: &mut mpsc::Receiver<StdinLine>,
+        deferred: &mut VecDeque<StdinLine>,
+        config: &EventLoopConfig,
+    ) -> bool {
         if self.burst == MAX_PENDING_STDIN {
             self.burst = 0;
             tokio::task::yield_now().await;
@@ -4174,6 +4338,9 @@ impl StartupInput {
                     return false;
                 }
                 Some(line) if line.text.trim() == "/audio-clear" => self.pending_clears += 1,
+                Some(line) if is_privacy_command(&line.text) => {
+                    config.privacy_command(&line.text);
+                }
                 Some(line) if deferred.len() < MAX_PENDING_STDIN => deferred.push_back(line),
                 Some(_) => warn!("Dropping deferred stdin line during session startup"),
             },
@@ -4192,6 +4359,7 @@ impl StartupInput {
 }
 
 async fn drive_startup_step(
+    config: &EventLoopConfig,
     session: &impl SessionTransport,
     audio: &mut SessionAudio,
     stdin_rx: &mut mpsc::Receiver<StdinLine>,
@@ -4204,7 +4372,7 @@ async fn drive_startup_step(
     while !step_done || input.pending_clears > 0 {
         tokio::select! {
             biased;
-            proceed = input.next(stdin_rx, deferred) => {
+            proceed = input.next(stdin_rx, deferred, config) => {
                 if !proceed {
                     return Ok(false);
                 }
@@ -4296,7 +4464,7 @@ where
                         closed_remotely = true;
                         return Ok(false);
                     }
-                    proceed = input.next(busy.stdin, busy.deferred) => {
+                    proceed = input.next(busy.stdin, busy.deferred, busy.config) => {
                         if !proceed {
                             return Ok(false);
                         }
@@ -4330,7 +4498,8 @@ where
                 prepare.await?;
                 return Ok(true);
             }
-            drive_startup_step(busy.session, busy.audio, busy.stdin, busy.deferred, &mut input, prepare).await
+            drive_startup_step(busy.config, busy.session, busy.audio, busy.stdin, busy.deferred, &mut input, prepare)
+                .await
         };
         tokio::select! {
             biased;
@@ -4370,7 +4539,9 @@ where
                 closed_remotely = true;
                 Ok(false)
             }
-            result = drive_startup_step(busy.session, busy.audio, busy.stdin, busy.deferred, &mut input, submit) => result,
+            result = drive_startup_step(
+                busy.config, busy.session, busy.audio, busy.stdin, busy.deferred, &mut input, submit,
+            ) => result,
         };
     }
     *busy.stdin_open &= !input.closed;
@@ -4623,18 +4794,29 @@ where
                     } else {
                         let approved = has_approved_confirm.then_some(approved_confirm_ids.as_slice());
                         let mut approvals = Vec::new();
+                        let mut asked = None;
                         let (result, interrupted) = loop {
                             let (outcome, interrupted) = busy.execute(executor, &u.id, cmd, approved, &approvals).await;
                             let request = match outcome {
                                 Some(InputOutcome::Confirm(request)) => request,
-                                Some(InputOutcome::Done(result)) => break (Some(result), interrupted),
+                                Some(InputOutcome::Done(result)) => {
+                                    asked = None;
+                                    break (Some(result), interrupted);
+                                }
                                 None => break (None, interrupted),
                             };
+                            let title = request.title().map(str::to_owned);
+                            asked = Some(BlockDetail {
+                                label: Some(request.gate().name().to_owned()),
+                                title: title.clone(),
+                            });
                             if approvals.len() == MAX_LOCAL_CONFIRMATIONS
                                 || (!config.dry_run && !busy.release(executor).await)
                             {
                                 break (Some(refused_result(&u.id, BlockReason::ConfirmationUnavailable)), false);
                             }
+                            let detail = BlockDetail { label: None, title };
+                            config.privacy_audit(command_seq, &cmd.kind, PrivacyAction::Asked(request.gate()), detail);
                             let (handler, terminal) = local_confirm_prompts(&request);
                             let prompt = ConfirmPrompt { label: "privacy", handler: &handler, terminal: &terminal };
                             let asks = (config.interactive_stdin || config.confirm.is_some()) && !config.dry_run;
@@ -4667,6 +4849,15 @@ where
                             config.cancelled(command_seq, u);
                             break;
                         };
+                        if let Some(code) = result.error.as_deref().and_then(privacy_block_code) {
+                            let detail = asked.unwrap_or_else(|| executor.block_detail());
+                            config.privacy_audit(
+                                command_seq,
+                                &cmd.kind,
+                                PrivacyAction::Refused(code.to_owned()),
+                                detail,
+                            );
+                        }
                         batch_failed |= interrupted || !result.ok;
                         let safety_blocked = std::mem::take(&mut busy.safety_blocked);
                         if safety_blocked || (has_approved_confirm && busy.revoked(&approved_confirm_ids)) {
@@ -5039,17 +5230,13 @@ async fn run_on_desktop(
         }
     };
     let fps = opts.fps.max(1);
-    let tracker = if on_desktop { session_window_tracker() } else { Err(GHOST_WINDOWS.into()) };
+    let tracker = if on_desktop { opts.privacy.tracker() } else { Err(GHOST_WINDOWS.into()) };
     let privacy = tokio::select! {
         biased;
         _ = &mut shutdown => return Ok(()),
         privacy = SessionPrivacy::bind(&opts.privacy, tracker, &config.display, fps) => privacy?,
     };
-    config.privacy = Some(InputPrivacy {
-        provider: Arc::clone(&privacy.provider),
-        max_snapshot_age: staleness_limit(fps),
-        settle: FOCUS_SETTLE,
-    });
+    config.privacy = Some(privacy.input(fps));
     if let Some((desktop, launch)) = launcher {
         for (i, argv) in launch.iter().enumerate() {
             tokio::select! {
@@ -5138,6 +5325,7 @@ async fn run_on_desktop(
         quiet_stdout: hooks.as_ref().is_some_and(|hooks| hooks.quiet_stdout),
         end: end.clone(),
         privacy: Some(privacy.provider.policy().clone()),
+        audit_window_titles: opts.privacy.audit_window_titles,
         ..Default::default()
     };
     loop_config

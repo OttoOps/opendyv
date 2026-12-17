@@ -10,7 +10,10 @@ use opendyv_protocol::{ClientEvent, MAX_EVENT_BYTES};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::procedure::{Procedure, SessionTrace};
-use crate::runner::{RunOptions, ScreenOverlay, SessionEvent, SessionHooks, ShutdownReason, StdinLine, run_with_hooks};
+use crate::runner::{
+    RunOptions, ScreenOverlay, SessionEvent, SessionHooks, ShutdownReason, StdinLine, privacy_audit_line,
+    run_with_hooks,
+};
 
 const LOG_CAPACITY: usize = 100;
 
@@ -69,6 +72,9 @@ impl View {
             SessionEvent::Privacy { paused: None } => {
                 self.privacy = None;
                 "Privacy masks resumed".into()
+            }
+            SessionEvent::PrivacyAudit { kind, action, label, title, .. } => {
+                format!("Privacy: {}", privacy_audit_line(&kind, &action, label.as_deref(), title.as_deref()))
             }
             SessionEvent::Action { .. }
             | SessionEvent::CommandResult { .. }

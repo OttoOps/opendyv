@@ -3,6 +3,7 @@ mod fork;
 mod gui;
 mod mcp;
 mod preferences;
+mod privacy_args;
 pub mod procedure;
 mod runner;
 mod update;
@@ -28,8 +29,10 @@ use opendyv_platform::{
 };
 use opendyv_protocol::{ReasoningEffort, parse_dsl_line};
 
-use crate::preferences::{PreferencesStatus, PrivacyDiagnostics};
-use crate::runner::{GhostOptions, RunOptions, run_session};
+use crate::preferences::{PreferencesStatus, PrivacyDiagnostics, PrivacyOptions};
+use crate::runner::{GhostOptions, RunOptions, SessionPrivacy, run_session};
+
+const EXEC_FPS: u32 = 4;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -80,6 +83,8 @@ enum Commands {
         command: String,
         #[arg(long)]
         dry_run: bool,
+        #[command(flatten)]
+        privacy: privacy_args::PrivacyArgs,
     },
 }
 
@@ -99,6 +104,14 @@ struct SessionArgs {
     /// Disable microphone capture, remote audio playback, and WebRTC audio track negotiation (use --dry-run --no-video without a display)
     #[arg(long)]
     no_audio: bool,
+    #[arg(
+        long,
+        help_heading = "Privacy",
+        help = "Name the window in local privacy audit lines; the service never sees it"
+    )]
+    audit_window_titles: bool,
+    #[command(flatten)]
+    privacy: privacy_args::PrivacyArgs,
     #[command(flatten)]
     session: SessionFlags,
 }
@@ -176,6 +189,8 @@ struct McpArgs {
     audio: bool,
     #[arg(long, help = "Disable audio (the default)")]
     no_audio: bool,
+    #[command(flatten)]
+    privacy: privacy_args::PrivacyArgs,
     #[command(flatten)]
     session: SessionFlags,
 }
@@ -265,13 +280,17 @@ impl From<SessionArgs> for RunOptions {
         let mut options = args.session.options(args.prompt, args.no_audio);
         options.record_procedure = args.record_procedure;
         options.save_as_procedure = args.save_as_procedure;
+        options.privacy.cli = args.privacy.cli_privacy();
+        options.privacy.audit_window_titles = args.audit_window_titles;
         options
     }
 }
 
 impl From<McpArgs> for RunOptions {
     fn from(args: McpArgs) -> Self {
-        args.session.options(None, !args.audio)
+        let mut options = args.session.options(None, !args.audio);
+        options.privacy.cli = args.privacy.cli_privacy();
+        options
     }
 }
 
@@ -416,7 +435,7 @@ async fn main() -> Result<ExitCode> {
         Commands::Fork(_) => {
             anyhow::bail!("opendyv fork needs Linux: branch write confinement uses Landlock and cgroups")
         }
-        Commands::Exec { command, dry_run } => {
+        Commands::Exec { command, dry_run, privacy } => {
             let parsed = parse_dsl_line(&command)?;
             let detected_backend = (!dry_run).then(|| detect_input_backend(detect_display_server()));
             let display = if dry_run {
@@ -433,11 +452,16 @@ async fn main() -> Result<ExitCode> {
             } else {
                 list_displays_detailed()?.primary_for_input_backend(detected_backend.expect("checked non-dry-run"))?
             };
-            let overlay = Arc::new(OverlayState::new());
-            let exec = DesktopCommandExecutor::new(
-                ExecutorConfig { dry_run, display, ghost: None, force_backend: detected_backend, privacy: None },
-                overlay,
-            )?;
+            let options = PrivacyOptions { cli: privacy.cli_privacy(), ..PrivacyOptions::default() };
+            let bound = SessionPrivacy::bind(&options, options.tracker(), &display, EXEC_FPS).await?;
+            let config = ExecutorConfig {
+                dry_run,
+                display,
+                ghost: None,
+                force_backend: detected_backend,
+                privacy: Some(bound.input(EXEC_FPS)),
+            };
+            let exec = DesktopCommandExecutor::new(config, Arc::new(OverlayState::new()))?;
             let result = exec.execute("local-exec", &parsed).await;
             if let Err(err) = exec.release_all().await {
                 tracing::warn!("Failed to release held inputs after exec: {err}");
