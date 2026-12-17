@@ -14,7 +14,8 @@ use x11rb::x11_utils::TryParse;
 
 use super::{
     FrameExtents, ShownWorkspace, WindowId, WindowInfo, WindowQuery, WindowRect, WindowTracker,
-    WindowTrackingCapability, WindowType, is_auth_prompt_window, is_notification_window, is_own_process,
+    WindowTrackingCapability, WindowType, executable_name, is_auth_prompt_window, is_notification_window,
+    is_own_process,
 };
 use crate::display::DisplayInfo;
 use crate::display::x11::{DeadlineStream, SharedDeadline, connect_x11_to, query_displays};
@@ -727,12 +728,6 @@ fn local_pid(pid: Option<u32>, machine: Option<&str>, hostname: Option<&str>) ->
         None => Some(pid),
         Some(machine) => hostname.is_some_and(|host| host.eq_ignore_ascii_case(machine)).then_some(pid),
     }
-}
-
-fn executable_name(pid: u32) -> Option<String> {
-    let target = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    let name = target.file_name()?.to_str()?;
-    Some(name.strip_suffix(" (deleted)").unwrap_or(name).to_owned())
 }
 
 fn hostname() -> Option<String> {
