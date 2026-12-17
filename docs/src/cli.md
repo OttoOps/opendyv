@@ -905,6 +905,39 @@ The chord needs Ctrl, Cmd or Alt. Raised before you connect, the curtain is
 up from the session's first frame. A session that ends with the curtain up
 leaves it up for the next one.
 
+**Masks** in the header opens the mask editor, before or during a session.
+Drag on the canvas to draw a zone. **Exclude** hides the area you draw, and
+**Spotlight** hides everything outside it. A very short drag draws
+nothing, and Esc cancels a drag in progress. Esc also stops a running
+session, as it always does. Click a zone to select it, and click it again
+to deselect it. Drag the selected
+zone to move it, or drag its edges or corners to resize it. A drag
+anywhere else, even inside another zone, draws a new one. Rename the
+selected zone, turn it off, save it to Preferences or delete it.
+**Invert** turns your exclusions into spotlights, and back, so the area
+an exclusion hid becomes the only visible part of the screen. With more
+than one zone, the video and input stay fully masked until every zone
+has flipped. **Undo** reverses the last edit, except a save to
+Preferences. It forgets edits made under another privacy profile and
+edits to a zone saved to Preferences since.
+
+New zones stay for the session unless you choose **Saved** before you
+draw. Session zones last until you quit the launcher, so the next session
+starts with them too. Each edit applies to the session at once: the next
+frame masks the zone behind a keyframe, and the session refuses input
+inside it. Zones set by launch flags show a lock and can't be changed.
+
+**Take snapshot** shows a still picture of the display a session captures
+under the zones. On Wayland, your desktop asks you to share a screen
+first. If a session then captures another display, the launcher drops
+the snapshot. The
+picture stays on your computer, and the launcher hides it while a
+session shares your screen, because the shared video would show the
+launcher's copy. **View as model sees**
+draws the zones opaque, as the video sends them, and shows nothing while
+the curtain is up. It doesn't draw masks
+from app rules, which need live window positions.
+
 The privacy badge counts enabled app rules, zones and spotlights in the
 saved profile while disconnected and in the live policy during a session.
 It also shows when the curtain is on. In **Preferences**, open **Automatic

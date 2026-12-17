@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod fork;
+mod mask_editor;
 mod preferences;
 mod procedures;
 mod session;
@@ -324,6 +325,9 @@ impl OpenDyvGui {
                 if ui.button("Preferences").clicked() {
                     self.session.preferences.open = true;
                 }
+                if ui.button("Masks").on_hover_text("Draw the areas the session must not see or touch").clicked() {
+                    self.session.masks.open = true;
+                }
             });
         });
         self.session.privacy_badge(ui);
@@ -626,6 +630,7 @@ impl eframe::App for OpenDyvGui {
                 self.preview(ui);
             });
         self.session.show_preferences(ui.ctx());
+        self.session.show_masks(ui.ctx());
         self.session.show_confirmation(ui.ctx());
     }
 }

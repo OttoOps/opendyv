@@ -206,10 +206,44 @@ impl Drop for CurtainBinding {
     }
 }
 
+/// The session-only mask zones drawn in the launcher. Every session the launcher starts, a fork's
+/// branches included, begins with them, and the launcher keeps the ones a session leaves, as it
+/// keeps the curtain.
+#[derive(Debug, Default)]
+pub struct LauncherMasks(Mutex<Vec<RegionMask>>);
+
+impl LauncherMasks {
+    pub fn regions(&self) -> Vec<RegionMask> {
+        self.state().clone()
+    }
+
+    /// Adds the zones to a starting session's policy, before it masks a frame.
+    pub(crate) fn apply(&self, policy: &PrivacyPolicyHandle) -> Result<(), PolicyRefusal> {
+        for region in self.regions() {
+            policy.update(PolicyEdit::AddRegion(region), PolicyOrigin::Session)?;
+        }
+        Ok(())
+    }
+
+    /// Takes the zones it holds, and the one `added` names, from `state` as they are now.
+    pub fn follow(&self, state: &PrivacyPolicyState, added: Option<&str>) {
+        let mut regions = self.state();
+        let kept = |id: &str| added == Some(id) || regions.iter().any(|kept| kept.id == id);
+        let next =
+            state.policy().regions.iter().filter(|r| r.scope == RuleScope::Session && kept(&r.id)).cloned().collect();
+        *regions = next;
+    }
+
+    fn state(&self) -> MutexGuard<'_, Vec<RegionMask>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PrivacyOptions {
     pub launcher_policy: Option<LauncherSlot>,
     pub launcher_curtain: Option<Arc<LauncherCurtain>>,
+    pub launcher_masks: Option<Arc<LauncherMasks>>,
     pub cli: CliPrivacy,
     pub preferences: Option<Preferences>,
     pub audit_window_titles: bool,
@@ -858,6 +892,41 @@ mod tests {
         curtain.set(true);
         drop((second_binding, late_binding));
         assert!(curtain.is_up(), "the last session leaves the switch where its curtain stood");
+    }
+
+    #[test]
+    fn launcher_masks_start_each_session_and_keep_only_the_launchers_session_zones() {
+        let zone = |id: &str, scope| RegionMask {
+            id: id.into(),
+            label: String::new(),
+            kind: RegionKind::Exclude,
+            display: None,
+            rect: NormalizedRect::new(0.0, 0.0, 0.5, 0.5).unwrap(),
+            enabled: true,
+            scope,
+        };
+        let saved = PrivacyPolicy { regions: vec![zone("saved", RuleScope::Persistent)], ..PrivacyPolicy::default() };
+        let launcher = PrivacyPolicyHandle::new(PrivacyProfile::Default, saved.clone()).unwrap();
+        let masks = LauncherMasks::default();
+        launcher.update(PolicyEdit::AddRegion(zone("drawn", RuleScope::Session)), PolicyOrigin::Session).unwrap();
+        launcher.update(PolicyEdit::AddRegion(zone("cli", RuleScope::Session)), PolicyOrigin::Cli).unwrap();
+        masks.follow(&launcher.load(), Some("drawn"));
+        assert_eq!(masks.regions(), [zone("drawn", RuleScope::Session)]);
+
+        let session = PrivacyPolicyHandle::new(PrivacyProfile::Default, saved).unwrap();
+        masks.apply(&session).unwrap();
+        assert_eq!(session.load().revision(), 1);
+        assert!(session.load().policy().regions.contains(&zone("drawn", RuleScope::Session)));
+        session.update(PolicyEdit::PromoteRegion("drawn".into()), PolicyOrigin::Profile).unwrap();
+        masks.follow(&session.load(), None);
+        assert!(masks.regions().is_empty(), "a promoted zone is saved, so the next session reads it from disk");
+
+        let refused = PrivacyPolicyHandle::default();
+        refused.update(PolicyEdit::AddRegion(zone("drawn", RuleScope::Session)), PolicyOrigin::Session).unwrap();
+        masks.follow(&refused.load(), Some("drawn"));
+        refused.update(PolicyEdit::RemoveRegion("drawn".into()), PolicyOrigin::Session).unwrap();
+        refused.update(PolicyEdit::AddRegion(zone("drawn", RuleScope::Persistent)), PolicyOrigin::Profile).unwrap();
+        assert!(masks.apply(&refused).is_err(), "a zone the session cannot take stops it from starting");
     }
 
     fn rule(id: &str, mode: RuleMode, scope: RuleScope) -> AppRule {

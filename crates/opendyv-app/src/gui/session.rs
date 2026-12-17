@@ -11,7 +11,7 @@ use opendyv_platform::{GhostPreview, InputBackendKind, OverlayState};
 use opendyv_protocol::{ClientEvent, MAX_EVENT_BYTES};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::preferences::LauncherCurtain;
+use crate::preferences::{LauncherCurtain, LauncherMasks};
 use crate::procedure::{Procedure, SessionTrace};
 use crate::runner::{
     RunOptions, ScreenOverlay, SessionEvent, SessionHooks, ShutdownReason, StdinLine, privacy_audit_line,
@@ -146,6 +146,7 @@ struct Worker {
 pub(super) struct Session {
     options: RunOptions,
     pub preferences: super::preferences::Panel,
+    pub masks: super::mask_editor::MaskEditor,
     worker: Option<Worker>,
     pub overlay: Arc<OverlayState>,
     pub curtain: Arc<LauncherCurtain>,
@@ -160,8 +161,11 @@ impl Session {
         let mut options = RunOptions { launcher: true, ..options };
         let curtain = Arc::<LauncherCurtain>::default();
         options.privacy.launcher_curtain = Some(Arc::clone(&curtain));
+        let masks = Arc::<LauncherMasks>::default();
+        options.privacy.launcher_masks = Some(Arc::clone(&masks));
         Self {
-            preferences: super::preferences::Panel::default(),
+            preferences: super::preferences::Panel::new(masks),
+            masks: super::mask_editor::MaskEditor::default(),
             record: options.record_procedure,
             draft: None,
             dry_run: options.dry_run,
@@ -195,6 +199,19 @@ impl Session {
     pub fn show_preferences(&mut self, ctx: &egui::Context) {
         if self.preferences.open {
             self.preferences.show(ctx, &self.options.privacy.cli);
+        }
+    }
+
+    pub fn show_masks(&mut self, ctx: &egui::Context) {
+        if self.masks.open {
+            let launcher = super::mask_editor::Launcher {
+                sharing: self.active() && !self.options.no_video && !self.ghost(),
+                ghost: self.ghost(),
+                dry_run: self.options.dry_run || self.dry_run,
+                curtain: self.curtain.is_up(),
+                display: self.view.target.map(|(size, _)| size),
+            };
+            self.masks.show(ctx, &mut self.preferences, &self.options.privacy.cli, launcher);
         }
     }
 
@@ -429,6 +446,11 @@ mod tests {
         assert!(
             shared.is_some_and(|curtain| Arc::ptr_eq(curtain, &session.curtain)),
             "every session started from these options, a fork's branches included, joins the launcher's curtain"
+        );
+        let masks = session.options.privacy.launcher_masks.as_ref();
+        assert!(
+            masks.is_some_and(|masks| Arc::ptr_eq(masks, &session.preferences.masks)),
+            "every session starts with the mask zones the launcher holds"
         );
     }
 
