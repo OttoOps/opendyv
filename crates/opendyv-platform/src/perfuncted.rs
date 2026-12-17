@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, Notify, OnceCell};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::capture::{X11DispatchError, X11InputSnapshot, X11VerifiedPointerAction};
-use crate::input::{CommandCancellation, DiscoverDisplays, wait_for_command_cancellation};
+use crate::input::{Approval, CommandCancellation, DiscoverDisplays, wait_for_command_cancellation};
 use crate::{DisplayInfo, DisplayServer, PlatformError};
 
 mod script;
@@ -322,17 +322,19 @@ impl Perfuncted {
         cmd: &CommandBody,
         cancellation: CommandCancellation<'_>,
     ) -> Result<Option<String>, PlatformError> {
-        self.execute_guarded(display, cmd, cancellation, &|| true).await
+        self.execute_guarded(display, cmd, cancellation, &|| true, None).await
     }
 
     /// Runs `cmd`, failing before any key goes out once `still_guarded` says the terminal's
-    /// signal keys are no longer off for it.
+    /// signal keys are no longer off for it, and confirming `approval` with the privacy gate right
+    /// before each input it sends.
     pub(crate) async fn execute_guarded(
         &self,
         display: &DisplayInfo,
         cmd: &CommandBody,
         cancellation: CommandCancellation<'_>,
         still_guarded: &(dyn Fn() -> bool + Sync),
+        approval: Option<&Approval<'_>>,
     ) -> Result<Option<String>, PlatformError> {
         let start_epoch = self.cancel_epoch();
         let mut state = self.script.lock().await;
@@ -342,7 +344,8 @@ impl Perfuncted {
         // Own the child inside this future, so cancelling any in-flight action
         // drops the connection instead of restoring unconfirmed held state.
         let mut script = state.take();
-        let result = self.execute_ordered(display, cmd, &mut script, cancellation, start_epoch, still_guarded).await;
+        let script_cancel = script::Cancellation { session: self, start_epoch, signal: cancellation, approval };
+        let result = self.execute_ordered(display, cmd, &mut script, script_cancel, still_guarded).await;
         let result = result.and_then(|()| {
             self.if_active(cancellation, start_epoch, || {
                 *state = script.take();
@@ -360,6 +363,24 @@ impl Perfuncted {
     /// The names of the keys the session holds down.
     pub(crate) async fn held_keys(&self) -> Vec<String> {
         self.script.lock().await.as_ref().map(|script| script.held.clone()).unwrap_or_default()
+    }
+
+    /// The modifiers the native Wayland script holds, and whether an X11 button release failed.
+    pub(crate) async fn held_input(&self) -> (Vec<enigo::Key>, bool) {
+        let modifiers = self.script.lock().await.as_ref().map_or_else(Vec::new, |script| {
+            script
+                .held
+                .iter()
+                .filter_map(|key| match key.as_str() {
+                    "ctrl" => Some(enigo::Key::Control),
+                    "shift" => Some(enigo::Key::Shift),
+                    "alt" => Some(enigo::Key::Alt),
+                    "super" => Some(enigo::Key::Meta),
+                    _ => None,
+                })
+                .collect()
+        });
+        (modifiers, self.pending_x11_button.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
     fn cancel_epoch(&self) -> u64 {
@@ -484,10 +505,10 @@ impl Perfuncted {
         display: &DisplayInfo,
         cmd: &CommandBody,
         held: &mut Option<Script>,
-        cancellation: CommandCancellation<'_>,
-        start_epoch: u64,
+        script_cancel: script::Cancellation<'_>,
         still_guarded: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), PlatformError> {
+        let (cancellation, start_epoch) = (script_cancel.signal, script_cancel.start_epoch);
         let guarded = || {
             if still_guarded() {
                 Ok(())
@@ -501,7 +522,6 @@ impl Perfuncted {
         if cmd.absolute == Some(true) && cmd.relative == Some(true) {
             return Err(input_error("absolute and relative input coordinates are mutually exclusive"));
         }
-        let script_cancel = script::Cancellation { session: self, start_epoch, signal: cancellation };
         if cmd.kind == CommandKind::Release {
             if cmd.key.is_some() || cmd.button.is_some() {
                 return Err(input_error("release takes no operands and releases all held keys"));
@@ -574,6 +594,7 @@ impl Perfuncted {
             && matches!(cmd.kind, CommandKind::Move | CommandKind::Click | CommandKind::Drag | CommandKind::Scroll)
         {
             if let Some(request) = plan_x11_pointer(display, cmd, modern)? {
+                script_cancel.approval.map_or(Ok(()), Approval::confirm)?;
                 self.dispatch_x11_pointer(display, request, cancellation, start_epoch).await?;
             }
             return Ok(());
@@ -638,7 +659,8 @@ impl Perfuncted {
                 result.map_err(|_| input_error("pf display discovery did not complete"))??
                     .check_input_display(display, crate::InputBackendKind::LinuxPerfuncted, space)
             }
-        }
+        }?;
+        cancellation.approval.map_or(Ok(()), Approval::confirm)
     }
 
     async fn hold(
@@ -1311,11 +1333,15 @@ fn plan(display: &DisplayInfo, cmd: &CommandBody, modern: bool) -> Result<Vec<In
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        DesktopCommandExecutor, DisplayDiscovery, ExecutorConfig, InputBackendKind, OverlayState, PictureSize,
-        detect_display_server,
+    use crate::privacy::{
+        Hotkey, InputGateConfig, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyMaskProvider, PrivacyPolicy,
+        PrivacyPolicyHandle, PrivacyProfile, RegionKind, RegionMask, RuleScope,
     };
-    use opendyv_protocol::CommandPoint;
+    use crate::{
+        DesktopCommandExecutor, DisplayDiscovery, ExecutorConfig, InputBackendKind, InputPrivacy, OverlayState,
+        PictureSize, detect_display_server,
+    };
+    use opendyv_protocol::{CommandExecutionResult, CommandPoint};
 
     fn display() -> DisplayInfo {
         DisplayInfo {
@@ -1524,62 +1550,21 @@ mod tests {
             let executable = dir.join("pf");
             std::fs::rename(&staged, &executable).unwrap();
             let layout = Arc::new(std::sync::Mutex::new(dual_head()));
-            let live = Arc::clone(&layout);
             let cursor = Arc::new(std::sync::Mutex::new(Some((810, 10))));
-            let live_cursor = Arc::clone(&cursor);
             let pointer_actions = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let recorded_actions = Arc::clone(&pointer_actions);
-            let discovery = Arc::clone(&layout);
-            let backend = Perfuncted {
-                discover: Arc::new(move || Ok(discovery.lock().unwrap().layout.clone())),
-                executable_id: FileIdentity::read(&executable).unwrap(),
-                executable,
-                target: Target::X11(":fake".into()),
-                modern: OnceCell::new(),
-                selected_output: std::sync::OnceLock::new(),
-                script: Mutex::new(None),
-                x11_pointer: Arc::new(move |display, selected, request, _, cancelled| {
-                    assert_eq!(display, ":fake");
-                    if cancelled.load(Ordering::Acquire) {
-                        return Err(X11DispatchError {
-                            error: input_error("pf command cancelled"),
-                            unreleased_button: None,
-                        });
-                    }
-                    let snap = live.lock().unwrap().clone();
-                    let pointer = if request.needs_pointer() { *live_cursor.lock().unwrap() } else { None };
-                    let verified = validate_x11_pointer_dispatch(&snap, pointer, &selected, request)
-                        .map_err(|error| X11DispatchError { error, unreleased_button: None })?;
-                    if cancelled.load(Ordering::Acquire) {
-                        return Err(X11DispatchError {
-                            error: input_error("pf command cancelled"),
-                            unreleased_button: None,
-                        });
-                    }
-                    match verified {
-                        X11VerifiedPointerAction::Move { x, y, .. } => {
-                            *live_cursor.lock().unwrap() = Some((i32::from(x), i32::from(y)));
-                        }
-                        X11VerifiedPointerAction::Click { position: Some((x, y)), .. } => {
-                            *live_cursor.lock().unwrap() = Some((i32::from(x), i32::from(y)));
-                        }
-                        X11VerifiedPointerAction::Drag { to_x, to_y, .. } => {
-                            *live_cursor.lock().unwrap() = Some((i32::from(to_x), i32::from(to_y)));
-                        }
-                        X11VerifiedPointerAction::Click { position: None, .. }
-                        | X11VerifiedPointerAction::Scroll { .. } => {}
-                    }
-                    recorded_actions.lock().unwrap().push(verified);
-                    Ok(())
-                }),
-                x11_release: Arc::new(|_, _| Ok(())),
-                x11_state: Arc::new(std::sync::Mutex::new(X11WorkerState::default())),
-                pending_x11_button: Arc::new(std::sync::Mutex::new(None)),
-                cancel_notify: Notify::new(),
-                before_x11_register: None,
-                uinput: c"/nonexistent/opendyv-test-uinput",
-            };
+            let backend = fake_backend(executable, &layout, &cursor, &pointer_actions, Arc::new(|| {}));
             Self { dir, layout, cursor, pointer_actions, backend }
+        }
+
+        /// Another backend driving the same fake `pf`, desktop and pointer.
+        fn another_backend(&self) -> Perfuncted {
+            self.another_backend_with(Arc::new(|| {}))
+        }
+
+        /// Another backend that runs `on_discover` each time it reads the display layout.
+        fn another_backend_with(&self, on_discover: Arc<dyn Fn() + Send + Sync>) -> Perfuncted {
+            let executable = self.backend.executable.clone();
+            fake_backend(executable, &self.layout, &self.cursor, &self.pointer_actions, on_discover)
         }
 
         fn pf_input(&self) -> Vec<String> {
@@ -1595,10 +1580,158 @@ mod tests {
         }
     }
 
+    fn fake_backend(
+        executable: PathBuf,
+        layout: &Arc<std::sync::Mutex<X11InputSnapshot>>,
+        cursor: &Arc<std::sync::Mutex<Option<(i32, i32)>>>,
+        pointer_actions: &Arc<std::sync::Mutex<Vec<X11VerifiedPointerAction>>>,
+        on_discover: Arc<dyn Fn() + Send + Sync>,
+    ) -> Perfuncted {
+        let live = Arc::clone(layout);
+        let live_cursor = Arc::clone(cursor);
+        let recorded_actions = Arc::clone(pointer_actions);
+        let discovery = Arc::clone(layout);
+        Perfuncted {
+            discover: Arc::new(move || {
+                on_discover();
+                Ok(discovery.lock().unwrap().layout.clone())
+            }),
+            executable_id: FileIdentity::read(&executable).unwrap(),
+            executable,
+            target: Target::X11(":fake".into()),
+            modern: OnceCell::new(),
+            selected_output: std::sync::OnceLock::new(),
+            script: Mutex::new(None),
+            x11_pointer: Arc::new(move |display, selected, request, _, cancelled| {
+                assert_eq!(display, ":fake");
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(X11DispatchError {
+                        error: input_error("pf command cancelled"),
+                        unreleased_button: None,
+                    });
+                }
+                let snap = live.lock().unwrap().clone();
+                let pointer = if request.needs_pointer() { *live_cursor.lock().unwrap() } else { None };
+                let verified = validate_x11_pointer_dispatch(&snap, pointer, &selected, request)
+                    .map_err(|error| X11DispatchError { error, unreleased_button: None })?;
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(X11DispatchError {
+                        error: input_error("pf command cancelled"),
+                        unreleased_button: None,
+                    });
+                }
+                match verified {
+                    X11VerifiedPointerAction::Move { x, y, .. } => {
+                        *live_cursor.lock().unwrap() = Some((i32::from(x), i32::from(y)));
+                    }
+                    X11VerifiedPointerAction::Click { position: Some((x, y)), .. } => {
+                        *live_cursor.lock().unwrap() = Some((i32::from(x), i32::from(y)));
+                    }
+                    X11VerifiedPointerAction::Drag { to_x, to_y, .. } => {
+                        *live_cursor.lock().unwrap() = Some((i32::from(to_x), i32::from(to_y)));
+                    }
+                    X11VerifiedPointerAction::Click { position: None, .. }
+                    | X11VerifiedPointerAction::Scroll { .. } => {}
+                }
+                recorded_actions.lock().unwrap().push(verified);
+                Ok(())
+            }),
+            x11_release: Arc::new(|_, _| Ok(())),
+            x11_state: Arc::new(std::sync::Mutex::new(X11WorkerState::default())),
+            pending_x11_button: Arc::new(std::sync::Mutex::new(None)),
+            cancel_notify: Notify::new(),
+            before_x11_register: None,
+            uinput: c"/nonexistent/opendyv-test-uinput",
+        }
+    }
+
     impl Drop for FakePf {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    async fn gated(exec: &DesktopCommandExecutor, json: &str) -> CommandExecutionResult {
+        exec.execute("pf", &serde_json::from_str(json).unwrap()).await
+    }
+
+    fn provider(policy: PrivacyPolicy) -> Arc<PrivacyMaskProvider> {
+        Arc::new(PrivacyMaskProvider::new(PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap()))
+    }
+
+    fn gated_config(provider: &Arc<PrivacyMaskProvider>, display: DisplayInfo) -> ExecutorConfig {
+        let privacy = InputPrivacy { provider: Arc::clone(provider), max_snapshot_age: Duration::from_secs(5) };
+        ExecutorConfig {
+            dry_run: false,
+            display,
+            ghost: None,
+            force_backend: Some(InputBackendKind::LinuxPerfuncted),
+            privacy: Some(privacy),
+        }
+    }
+
+    #[tokio::test]
+    async fn perfuncted_checks_the_gate_again_right_before_it_sends_input() {
+        let pf = FakePf::new("recheck");
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let provider = provider(PrivacyPolicy::default());
+        let curtain = Arc::clone(&provider);
+        let backend = pf.another_backend_with(Arc::new(move || {
+            curtain.policy().update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+        }));
+        let exec = DesktopCommandExecutor::with_perfuncted(gated_config(&provider, selected), backend);
+        let result = gated(&exec, r#"{"type":"text","text":"Hi"}"#).await;
+        assert_eq!(result.error.as_deref(), Some("blocked_by_privacy_policy:curtain_active"));
+        assert!(pf.pf_input().is_empty(), "{:?}", pf.pf_input());
+        assert!(pf.x11_actions().is_empty(), "{:?}", pf.x11_actions());
+    }
+
+    #[tokio::test]
+    async fn the_privacy_gate_refuses_perfuncted_input_before_pf_or_the_x11_pointer_runs() {
+        let pf = FakePf::new("gated");
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let band = RegionMask {
+            id: "band".into(),
+            label: "Payroll".into(),
+            kind: RegionKind::Exclude,
+            display: None,
+            rect: NormalizedRect::new(0.5, 0.0, 0.5, 1.0).unwrap(),
+            enabled: true,
+            scope: RuleScope::Persistent,
+        };
+        let policy = PrivacyPolicy {
+            regions: vec![band],
+            input_gates: InputGateConfig {
+                denied_hotkeys: [Hotkey::parse("ctrl+q").unwrap()].into(),
+                ..InputGateConfig::default()
+            },
+            ..PrivacyPolicy::default()
+        };
+        let provider = provider(policy);
+        let exec = DesktopCommandExecutor::with_perfuncted(gated_config(&provider, selected), pf.another_backend());
+        let refusals = [
+            (r#"{"type":"click","x":900,"y":20}"#, "masked_region"),
+            (r#"{"type":"drag","from":{"x":10,"y":10},"to":{"x":900,"y":30}}"#, "masked_region"),
+            (r#"{"type":"click"}"#, "pointer_unknown"),
+            (r#"{"type":"scroll","dy":1}"#, "pointer_unknown"),
+            (r#"{"type":"move","x":5,"y":5,"relative":true}"#, "pointer_unknown"),
+            (r#"{"type":"hotkey","name":"ctrl+q"}"#, "denied_hotkey"),
+        ];
+        for (json, code) in refusals {
+            let result = gated(&exec, json).await;
+            assert_eq!(result.error, Some(format!("blocked_by_privacy_policy:{code}")), "{json}");
+        }
+        assert!(pf.x11_actions().is_empty(), "{:?}", pf.x11_actions());
+        assert!(pf.pf_input().is_empty(), "{:?}", pf.pf_input());
+        assert!(gated(&exec, r#"{"type":"click","x":10,"y":20}"#).await.ok);
+        assert_eq!(pf.x11_actions().len(), 1);
+        provider.policy().update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+        for json in [r#"{"type":"text","text":"Hi"}"#, r#"{"type":"click","x":10,"y":20}"#] {
+            let result = gated(&exec, json).await;
+            assert_eq!(result.error.as_deref(), Some("blocked_by_privacy_policy:curtain_active"), "{json}");
+        }
+        assert_eq!(pf.x11_actions().len(), 1);
+        assert!(pf.pf_input().is_empty(), "{:?}", pf.pf_input());
     }
 
     const POINTER_GESTURES: [&str; 4] = [
@@ -1613,10 +1746,10 @@ mod tests {
         let pf = FakePf::new("unchanged");
         let selected = monitor(11, "HDMI-1", 800, 1024, 768);
         let hotkey = serde_json::from_str(r#"{"type":"hotkey","name":"ctrl+c"}"#).unwrap();
-        let err = pf.backend.execute_guarded(&selected, &hotkey, None, &|| false).await.unwrap_err();
+        let err = pf.backend.execute_guarded(&selected, &hotkey, None, &|| false, None).await.unwrap_err();
         assert!(err.to_string().contains("came back on"), "{err}");
         assert!(pf.pf_input().is_empty(), "{:?}", pf.pf_input());
-        pf.backend.execute_guarded(&selected, &hotkey, None, &|| true).await.unwrap();
+        pf.backend.execute_guarded(&selected, &hotkey, None, &|| true, None).await.unwrap();
         assert_eq!(pf.pf_input(), ["key -- {ctrl+c}"]);
     }
 
@@ -2210,7 +2343,7 @@ esac
         let selected = monitor(1, "test", 0, 800, 600);
         pf.run(&selected, r#"{"type":"hold","key":"ctrl"}"#).await.unwrap();
         let hold = serde_json::from_str(r#"{"type":"hold","key":"c"}"#).unwrap();
-        let err = pf.backend.execute_guarded(&selected, &hold, None, &|| false).await.unwrap_err();
+        let err = pf.backend.execute_guarded(&selected, &hold, None, &|| false, None).await.unwrap_err();
         assert!(err.to_string().contains("came back on"), "{err}");
         assert!(!pf.pf_input().iter().any(|line| line.contains("{c down}")), "{:?}", pf.pf_input());
     }
@@ -2337,6 +2470,7 @@ esac
                     display: display.clone(),
                     ghost: None,
                     force_backend: Some(InputBackendKind::LinuxPerfuncted),
+                    privacy: None,
                 },
                 Arc::new(OverlayState::new()),
             )

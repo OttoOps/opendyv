@@ -770,7 +770,7 @@ mod tests {
             is_primary: true,
         };
         DesktopCommandExecutor::new(
-            ExecutorConfig { display, dry_run: true, ghost: None, force_backend: None },
+            ExecutorConfig { display, dry_run: true, ghost: None, force_backend: None, privacy: None },
             overlay,
         )
         .unwrap()

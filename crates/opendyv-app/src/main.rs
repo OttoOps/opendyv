@@ -435,7 +435,7 @@ async fn main() -> Result<ExitCode> {
             };
             let overlay = Arc::new(OverlayState::new());
             let exec = DesktopCommandExecutor::new(
-                ExecutorConfig { dry_run, display, ghost: None, force_backend: detected_backend },
+                ExecutorConfig { dry_run, display, ghost: None, force_backend: detected_backend, privacy: None },
                 overlay,
             )?;
             let result = exec.execute("local-exec", &parsed).await;

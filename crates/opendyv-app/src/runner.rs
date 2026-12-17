@@ -4925,7 +4925,7 @@ async fn run_on_desktop(
         None => {
             let force_backend = (!opts.dry_run).then(|| detect_input_backend(detect_display_server()));
             let display = session_display(force_backend, opts.no_video, list_displays_detailed())?;
-            let config = ExecutorConfig { dry_run: opts.dry_run, display, ghost: None, force_backend };
+            let config = ExecutorConfig { dry_run: opts.dry_run, display, ghost: None, force_backend, privacy: None };
             (config, GhostPreview::default(), None)
         }
     };
@@ -5910,7 +5910,7 @@ pub(crate) mod tests {
         for no_video in [false, true] {
             let display = session_display(None, no_video, Ok(layout.clone())).unwrap();
             let exec = DesktopCommandExecutor::new(
-                ExecutorConfig { dry_run: true, display, ghost: None, force_backend: None },
+                ExecutorConfig { dry_run: true, display, ghost: None, force_backend: None, privacy: None },
                 Arc::default(),
             )
             .unwrap();
@@ -5966,6 +5966,7 @@ pub(crate) mod tests {
                 },
                 ghost: None,
                 force_backend: None,
+                privacy: None,
             },
             overlay,
         )

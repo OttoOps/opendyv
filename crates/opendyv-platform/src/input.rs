@@ -17,8 +17,12 @@ use crate::display::{DisplayCoordinateSpace, DisplayInfo, PictureSize};
 use crate::overlay::{OverlayError, OverlayOutcome, OverlayState, point_summary};
 use crate::{DisplayServer, PlatformError, detect_display_server};
 
+mod gate;
 mod signal_keys;
 
+pub(crate) use gate::Approval;
+pub use gate::{BlockReason, InputPrivacy};
+use gate::{GateInput, Held, Pointer, PrivacyGate};
 use signal_keys::{SignalKeys, TtySignals};
 
 /// Standard pixels per discrete X11 mouse wheel detent (`WHEEL_DELTA` = 120 px).
@@ -69,9 +73,14 @@ pub(crate) trait InputGuard {
         Ok(())
     }
 
+    fn check_privacy(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
     fn before_dispatch(&self) -> Result<(), PlatformError> {
         self.check_cancelled()?;
         self.check_display()?;
+        self.check_privacy()?;
         self.check_cancelled()
     }
 
@@ -152,6 +161,7 @@ pub struct ExecutorConfig {
     pub display: DisplayInfo,
     pub force_backend: Option<InputBackendKind>,
     pub ghost: Option<crate::ghost::GhostTarget>,
+    pub privacy: Option<InputPrivacy>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -304,6 +314,10 @@ pub(crate) trait InputDriver {
     /// Meta, CapsLock) that could combine into a subsequent hotkey chord.
     fn has_any_uncertain_modifier_hold(&self) -> bool {
         false
+    }
+
+    fn has_any_uncertain_hold(&self) -> bool {
+        self.has_uncertain_button_hold() || self.has_any_uncertain_modifier_hold()
     }
 
     /// Returns true when releasing `released` physically releases `tracked` as well
@@ -467,6 +481,7 @@ struct SessionInput<'a> {
     display: &'a DisplayInfo,
     mode: CoordMode,
     discover: &'a DiscoverDisplays,
+    approval: Option<&'a Approval<'a>>,
 }
 
 impl InputGuard for SessionInput<'_> {
@@ -477,6 +492,10 @@ impl InputGuard for SessionInput<'_> {
     fn check_display(&self) -> Result<(), PlatformError> {
         let (backend, space) = self.mode.layout();
         (self.discover)()?.check_input_display(self.display, backend, space)
+    }
+
+    fn check_privacy(&self) -> Result<(), PlatformError> {
+        self.approval.map_or(Ok(()), Approval::confirm)
     }
 
     fn before_restore_hold(&self) -> Result<(), PlatformError> {
@@ -698,6 +717,7 @@ impl InputWorker {
         coord_mode: CoordMode,
         discover: DiscoverDisplays,
         signal_keys: SignalKeys,
+        gate: Option<Arc<PrivacyGate>>,
     ) -> Result<Self, PlatformError> {
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
         let teardown_epoch = Arc::new(AtomicU64::new(0));
@@ -712,7 +732,7 @@ impl InputWorker {
         };
         let handle = thread::Builder::new()
             .name("opendyv-input".into())
-            .spawn(move || run_input_worker(backend, display, driver_factory, coord_mode, rx, signals))
+            .spawn(move || run_input_worker(backend, display, driver_factory, coord_mode, gate, rx, signals))
             .map_err(|e| PlatformError::Input(format!("failed to spawn input worker thread: {e}")))?;
 
         Ok(Self {
@@ -796,6 +816,7 @@ struct WorkerState {
     init_error: Option<String>,
     held: HeldState,
     signal_keys: SignalKeys,
+    gate: Option<Arc<PrivacyGate>>,
 }
 
 impl WorkerState {
@@ -806,6 +827,7 @@ impl WorkerState {
         default_coord_mode: CoordMode,
         shutdown_flag: Arc<AtomicBool>,
         signal_keys: SignalKeys,
+        gate: Option<Arc<PrivacyGate>>,
     ) -> Self {
         let (driver, coord_mode, init_error) = match driver_factory(shutdown_flag) {
             Ok((driver, coord_mode)) => (Some(driver), coord_mode, None),
@@ -815,7 +837,7 @@ impl WorkerState {
             }
         };
 
-        Self { backend, display, coord_mode, driver, init_error, held: HeldState::default(), signal_keys }
+        Self { backend, display, coord_mode, driver, init_error, held: HeldState::default(), signal_keys, gate }
     }
 
     fn driver_mut(&mut self) -> Result<&mut dyn InputDriver, PlatformError> {
@@ -838,7 +860,14 @@ impl WorkerState {
         teardown: &dyn Fn() -> bool,
         discover: &DiscoverDisplays,
     ) -> Result<Option<String>, PlatformError> {
-        let guard = SessionInput { request_dropped, teardown, display: &self.display, mode: self.coord_mode, discover };
+        let guard = SessionInput {
+            request_dropped,
+            teardown,
+            display: &self.display,
+            mode: self.coord_mode,
+            discover,
+            approval: None,
+        };
         guard.check_cancelled()?;
 
         if !is_input_command(&cmd.kind) {
@@ -853,9 +882,33 @@ impl WorkerState {
         }
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
         recheck_held_keys(driver, &mut self.held, &self.signal_keys);
-        let during = self.signal_keys.before(cmd, &self.held.keys(driver), driver.keys_follow_layout())?;
-        let result = execute_on_driver(driver, &self.display, self.coord_mode, &mut self.held, cmd, &guard);
-        self.signal_keys.after(&self.held.keys(driver), driver.keys_follow_layout(), during);
+        let approval = match &self.gate {
+            Some(gate) => {
+                let input = GateInput {
+                    coord_mode: self.coord_mode,
+                    pointer: Pointer::of(&*driver),
+                    held: Held::of(&self.held, &*driver),
+                };
+                Approval::grant(gate, cmd, input).map(Some)
+            }
+            None => Ok(None),
+        };
+        let result = match approval {
+            Ok(approval) => {
+                let during = self.signal_keys.before(cmd, &self.held.keys(driver), driver.keys_follow_layout())?;
+                let guard = SessionInput { approval: approval.as_ref(), ..guard };
+                let result = execute_on_driver(driver, &self.display, self.coord_mode, &mut self.held, cmd, &guard);
+                self.signal_keys.after(&self.held.keys(driver), driver.keys_follow_layout(), during);
+                result
+            }
+            Err(err) => Err(err),
+        };
+        if matches!(result, Err(PlatformError::Blocked(_))) {
+            if let Err(release) = release_all_on_driver(driver, &mut self.held, ReleasePassKind::Standard) {
+                warn!("Failed to release held input after a privacy refusal: {release}");
+            }
+            self.signal_keys.after(&self.held.keys(driver), driver.keys_follow_layout(), None);
+        }
         result
     }
 
@@ -893,11 +946,19 @@ fn run_input_worker(
     display: DisplayInfo,
     driver_factory: DriverFactory,
     coord_mode: CoordMode,
+    gate: Option<Arc<PrivacyGate>>,
     rx: mpsc::Receiver<WorkerRequest>,
     signals: WorkerSignals,
 ) {
-    let mut state =
-        WorkerState::new(backend, display, driver_factory, coord_mode, signals.shutdown_flag, signals.signal_keys);
+    let mut state = WorkerState::new(
+        backend,
+        display,
+        driver_factory,
+        coord_mode,
+        signals.shutdown_flag,
+        signals.signal_keys,
+        gate,
+    );
     signals.driver_initialized.store(true, Ordering::SeqCst);
 
     loop {
@@ -981,6 +1042,12 @@ fn command_kind_label(kind: &CommandKind) -> &'static str {
     }
 }
 
+fn log_refusal(cmd: &CommandBody, result: &Result<Option<String>, PlatformError>) -> bool {
+    let Err(PlatformError::Blocked(reason)) = result else { return false };
+    info!(command_kind = command_kind_label(&cmd.kind), code = reason.code(), "Refused input command");
+    true
+}
+
 fn is_input_command(kind: &CommandKind) -> bool {
     matches!(
         kind,
@@ -1006,6 +1073,8 @@ fn is_input_command(kind: &CommandKind) -> bool {
 pub struct DesktopCommandExecutor {
     config: ExecutorConfig,
     backend: InputBackendKind,
+    coord_mode: CoordMode,
+    gate: Option<Arc<PrivacyGate>>,
     worker: Option<InputWorker>,
     #[cfg(target_os = "linux")]
     perfuncted: Option<crate::perfuncted::Perfuncted>,
@@ -1123,6 +1192,7 @@ impl DesktopCommandExecutor {
             return Err(PlatformError::Input(format!("{backend:?} requires Linux")));
         }
 
+        let gate = config.privacy.clone().map(|privacy| Arc::new(PrivacyGate::new(privacy, config.display.clone())));
         // Strict --dry-run isolation: never spawn an input worker or initialize OS input handles.
         // Unavailable and Perfuncted backends also do not use the worker thread.
         let worker = if config.dry_run
@@ -1139,12 +1209,15 @@ impl DesktopCommandExecutor {
                 coord_mode,
                 discover,
                 SignalKeys::new(tty.clone()),
+                gate.clone(),
             )?)
         };
 
         Ok(Self {
             config,
             backend,
+            coord_mode,
+            gate,
             worker,
             #[cfg(target_os = "linux")]
             perfuncted,
@@ -1152,6 +1225,22 @@ impl DesktopCommandExecutor {
             picture: Mutex::new(None),
             signal_keys: SignalKeys::new(tty),
         })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_perfuncted(config: ExecutorConfig, perfuncted: crate::perfuncted::Perfuncted) -> Self {
+        let gate = config.privacy.clone().map(|privacy| Arc::new(PrivacyGate::new(privacy, config.display.clone())));
+        Self {
+            config,
+            backend: InputBackendKind::LinuxPerfuncted,
+            coord_mode: CoordMode::X11I16,
+            gate,
+            worker: None,
+            perfuncted: Some(perfuncted),
+            overlay: Arc::new(OverlayState::new()),
+            picture: Mutex::new(None),
+            signal_keys: SignalKeys::new(None),
+        }
     }
 
     pub fn backend(&self) -> InputBackendKind {
@@ -1393,6 +1482,18 @@ impl DesktopCommandExecutor {
             )));
         }
 
+        let picture = *self.picture.lock().unwrap_or_else(|e| e.into_inner());
+        let mapped = picture.and_then(|picture| picture_command(cmd, &self.config.display, picture));
+        let cmd = mapped.as_ref().unwrap_or(cmd);
+
+        let approval = match &self.gate {
+            Some(gate) => match Approval::grant(gate, cmd, self.gate_input().await) {
+                Ok(approval) => Some(approval),
+                Err(err) => return self.refused(cmd, Err(err)).await,
+            },
+            None => None,
+        };
+
         if self.config.dry_run || self.backend == InputBackendKind::DryRun {
             info!("[dry-run] would execute {}", command_kind_label(&cmd.kind));
             return Ok(Some("dry-run".into()));
@@ -1407,18 +1508,17 @@ impl DesktopCommandExecutor {
             ));
         }
 
-        let picture = *self.picture.lock().unwrap_or_else(|e| e.into_inner());
-        let mapped = picture.and_then(|picture| picture_command(cmd, &self.config.display, picture));
-        let cmd = mapped.as_ref().unwrap_or(cmd);
-
         #[cfg(target_os = "linux")]
         if let Some(perfuncted) = &self.perfuncted {
             let during = self.signal_keys.before(cmd, &perfuncted_keys(perfuncted).await, true)?;
             let still_guarded = || during.as_ref().is_none_or(signal_keys::Suspension::holds);
-            let result = perfuncted.execute_guarded(&self.config.display, cmd, cancellation, &still_guarded).await;
+            let result = perfuncted
+                .execute_guarded(&self.config.display, cmd, cancellation, &still_guarded, approval.as_ref())
+                .await;
             self.signal_keys.after(&perfuncted_keys(perfuncted).await, true, during);
-            return result;
+            return self.refused(cmd, result).await;
         }
+        drop(approval);
 
         let Some(worker) = &self.worker else {
             return Err(PlatformError::Input("input backend unavailable".into()));
@@ -1437,7 +1537,9 @@ impl DesktopCommandExecutor {
             _ = wait_for_command_cancellation(cancellation), if cancellation.is_some() => {}
             res = reply_rx => {
                 if !is_command_cancelled(cancellation) {
-                    return res.map_err(|_| PlatformError::Input("input worker terminated unexpectedly".into()))?;
+                    let res = res.map_err(|_| PlatformError::Input("input worker terminated unexpectedly".into()))?;
+                    log_refusal(cmd, &res);
+                    return res;
                 }
             }
         }
@@ -1460,6 +1562,36 @@ fn injects_into_this_desktop(config: &ExecutorConfig, backend: InputBackendKind)
 #[cfg(target_os = "linux")]
 async fn perfuncted_keys(perfuncted: &crate::perfuncted::Perfuncted) -> Vec<Key> {
     perfuncted.held_keys().await.iter().filter_map(|name| parse_key(name).ok()).collect()
+}
+
+impl DesktopCommandExecutor {
+    /// Logs a privacy refusal by its code alone and releases what the executor holds.
+    async fn refused(
+        &self,
+        cmd: &CommandBody,
+        result: Result<Option<String>, PlatformError>,
+    ) -> Result<Option<String>, PlatformError> {
+        if log_refusal(cmd, &result) {
+            self.cancel_owned_input().await;
+        }
+        result
+    }
+
+    async fn gate_input(&self) -> GateInput {
+        if self.worker.is_some() {
+            return GateInput { coord_mode: self.coord_mode, pointer: Pointer::Deferred, held: Held::Deferred };
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(perfuncted) = &self.perfuncted {
+            let (keys, uncertain) = perfuncted.held_input().await;
+            return GateInput {
+                coord_mode: self.coord_mode,
+                pointer: Pointer::Unknown,
+                held: Held::Known { keys, uncertain },
+            };
+        }
+        GateInput { coord_mode: self.coord_mode, pointer: Pointer::Unknown, held: Held::none() }
+    }
 }
 
 impl Drop for DesktopCommandExecutor {
@@ -2055,7 +2187,7 @@ fn parse_mouse_button(name: Option<&str>) -> Result<Button, PlatformError> {
 }
 
 /// Maps Skydive key names (including cross-platform `cmd`/`super`/`ctrl` translation).
-fn parse_key(name: &str) -> Result<Key, PlatformError> {
+pub(crate) fn parse_key(name: &str) -> Result<Key, PlatformError> {
     if name == " " {
         return Ok(Key::Space);
     }
@@ -2128,7 +2260,7 @@ mod tests {
     use crate::DisplayDiscovery;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    enum DriverEvent {
+    pub(super) enum DriverEvent {
         Move { x: i32, y: i32, coord: Coordinate },
         Button { button: Button, direction: Direction },
         Scroll { length: i32, axis: Axis },
@@ -2137,17 +2269,20 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MockDriverState {
-        events: Vec<DriverEvent>,
+    pub(super) struct MockDriverState {
+        pub(super) events: Vec<DriverEvent>,
         cancel_after: Option<(usize, tokio::sync::watch::Sender<bool>)>,
         disconnect_after: Option<(usize, Arc<Mutex<DisplayDiscovery>>)>,
-        cursor: (i32, i32),
+        pub(super) cursor: (i32, i32),
+        pub(super) no_location: bool,
+        pub(super) uncertain_hold: bool,
+        pub(super) on_event: Option<Arc<dyn Fn() + Send + Sync>>,
         track_cursor_on_abs: bool,
         unmapped_unicode_keys: Vec<char>,
         thread_ids: Vec<ThreadId>,
         in_tokio_runtime: Vec<bool>,
         fail_on_move: Option<String>,
-        fail_on_key: Option<(Key, Direction, String)>,
+        pub(super) fail_on_key: Option<(Key, Direction, String)>,
         fail_on_button: Option<(Button, Direction, String)>,
         text_chunk_delay: Option<Duration>,
         key_press_delay: Option<Duration>,
@@ -2158,6 +2293,9 @@ mod tests {
     impl MockDriverState {
         fn record(&mut self, event: DriverEvent) {
             self.events.push(event);
+            if let Some(on_event) = &self.on_event {
+                on_event();
+            }
             if let Some((count, live)) = &self.disconnect_after
                 && self.events.len() == *count
             {
@@ -2171,9 +2309,9 @@ mod tests {
         }
     }
 
-    struct MockDriver {
-        state: Arc<Mutex<MockDriverState>>,
-        x11_mode: bool,
+    pub(super) struct MockDriver {
+        pub(super) state: Arc<Mutex<MockDriverState>>,
+        pub(super) x11_mode: bool,
     }
 
     impl MockDriver {
@@ -2203,7 +2341,10 @@ mod tests {
         }
 
         fn location(&self) -> Result<(i32, i32), PlatformError> {
-            Ok(self.state.lock().unwrap().cursor)
+            let st = self.state.lock().unwrap();
+            (!st.no_location)
+                .then_some(st.cursor)
+                .ok_or_else(|| PlatformError::Input("cursor location readback is unavailable".into()))
         }
 
         fn button(&mut self, button: Button, direction: Direction) -> Result<(), PlatformError> {
@@ -2285,12 +2426,16 @@ mod tests {
             self.x11_mode
         }
 
+        fn has_any_uncertain_hold(&self) -> bool {
+            self.state.lock().unwrap().uncertain_hold
+        }
+
         fn needs_shift_reassert_after_unicode_click(&self) -> bool {
             self.x11_mode && cfg!(all(unix, not(target_os = "macos")))
         }
     }
 
-    fn test_display() -> DisplayInfo {
+    pub(super) fn test_display() -> DisplayInfo {
         DisplayInfo {
             id: 1,
             name: "Test".into(),
@@ -2325,6 +2470,7 @@ mod tests {
                 display: test_display(),
                 ghost: None,
                 force_backend: Some(InputBackendKind::Enigo),
+                privacy: None,
             },
             Arc::new(OverlayState::new()),
             factory,
@@ -2354,7 +2500,7 @@ mod tests {
         };
         let backend = initial_mode.layout().0;
         let exec = DesktopCommandExecutor::new_with_resolved_backend(
-            ExecutorConfig { dry_run: false, display, ghost: None, force_backend: Some(backend) },
+            ExecutorConfig { dry_run: false, display, ghost: None, force_backend: Some(backend), privacy: None },
             server,
             backend,
             Arc::new(OverlayState::new()),
@@ -2730,6 +2876,7 @@ mod tests {
                 display: test_display(),
                 ghost: None,
                 force_backend: Some(InputBackendKind::Enigo),
+                privacy: None,
             },
             Arc::new(OverlayState::new()),
             factory,
@@ -3298,6 +3445,7 @@ mod tests {
                 display: test_display(),
                 ghost: None,
                 force_backend: Some(InputBackendKind::Enigo),
+                privacy: None,
             },
             DisplayServer::X11,
             InputBackendKind::Enigo,
@@ -3670,7 +3818,7 @@ mod tests {
         overlay.apply_command(&seed);
 
         let exec = DesktopCommandExecutor::new(
-            ExecutorConfig { dry_run: true, display: test_display(), ghost: None, force_backend: None },
+            ExecutorConfig { dry_run: true, display: test_display(), ghost: None, force_backend: None, privacy: None },
             Arc::clone(&overlay),
         )
         .unwrap();
@@ -3724,6 +3872,7 @@ mod tests {
             ghost: None,
             display: test_display(),
             force_backend: Some(InputBackendKind::LinuxYdotool),
+            privacy: None,
         };
         let result = DesktopCommandExecutor::new_with_text_privacy(config, Arc::default(), true);
         assert!(matches!(result, Err(PlatformError::Input(message)) if message.contains("private text")));
@@ -3801,6 +3950,7 @@ mod tests {
                 display: test_display(),
                 ghost: None,
                 force_backend: Some(InputBackendKind::Unavailable),
+                privacy: None,
             },
             Arc::new(OverlayState::new()),
         )
@@ -3846,6 +3996,7 @@ mod tests {
                 display: test_display(),
                 ghost: None,
                 force_backend: Some(InputBackendKind::Unavailable),
+                privacy: None,
             },
             Arc::new(OverlayState::new()),
         )
@@ -3862,7 +4013,13 @@ mod tests {
             [InputBackendKind::LinuxPerfuncted, InputBackendKind::LinuxWaylandPortal, InputBackendKind::LinuxYdotool]
         {
             let result = DesktopCommandExecutor::new(
-                ExecutorConfig { dry_run: false, display: test_display(), ghost: None, force_backend: Some(backend) },
+                ExecutorConfig {
+                    dry_run: false,
+                    display: test_display(),
+                    ghost: None,
+                    force_backend: Some(backend),
+                    privacy: None,
+                },
                 Arc::new(OverlayState::new()),
             );
             assert!(matches!(result, Err(PlatformError::Input(msg)) if msg == format!("{backend:?} requires Linux")));
@@ -3879,7 +4036,13 @@ mod tests {
                 Err(PlatformError::Input("must not be called in dry-run".into()))
             });
             let exec = DesktopCommandExecutor::new_with_driver_factory(
-                ExecutorConfig { dry_run: true, display: test_display(), ghost: None, force_backend: Some(forced) },
+                ExecutorConfig {
+                    dry_run: true,
+                    display: test_display(),
+                    ghost: None,
+                    force_backend: Some(forced),
+                    privacy: None,
+                },
                 Arc::new(OverlayState::new()),
                 factory,
                 CoordMode::WaylandLogical,
@@ -3944,7 +4107,13 @@ mod tests {
             is_primary: true,
         };
         let exec = DesktopCommandExecutor::new_with_driver_factory(
-            ExecutorConfig { dry_run: false, display, ghost: None, force_backend: Some(InputBackendKind::Enigo) },
+            ExecutorConfig {
+                dry_run: false,
+                display,
+                ghost: None,
+                force_backend: Some(InputBackendKind::Enigo),
+                privacy: None,
+            },
             Arc::new(OverlayState::new()),
             factory,
             CoordMode::CursorAbsoluteFallback,

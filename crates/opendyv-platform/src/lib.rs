@@ -3,7 +3,6 @@ pub mod capture;
 pub mod display;
 pub mod ghost;
 pub mod input;
-#[cfg(any(target_os = "linux", test))]
 mod linux_evdev;
 pub mod linux_probe;
 pub mod overlay;
@@ -35,7 +34,9 @@ pub use display::{
     primary_display, same_session_display,
 };
 pub use ghost::{GhostDesktop, GhostFrame, GhostInput, GhostPreview, GhostTarget, WriterPause};
-pub use input::{DesktopCommandExecutor, ExecutorConfig, InputBackendKind, detect_input_backend};
+pub use input::{
+    BlockReason, DesktopCommandExecutor, ExecutorConfig, InputBackendKind, InputPrivacy, detect_input_backend,
+};
 pub use linux_probe::{
     GhostReadiness, LinuxAudioProbe, LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe,
     LinuxSessionProbe, LinuxUinputProbe, LinuxX11Probe, LinuxYdotoolProbe, PlatformReadiness, PortalRemoteDesktopProbe,
@@ -255,6 +256,8 @@ pub enum PlatformError {
     Encode(String),
     #[error("input execution error: {0}")]
     Input(String),
+    #[error("{0}")]
+    Blocked(input::BlockReason),
     #[error(transparent)]
     Overlay(#[from] OverlayError),
     #[error("audio device error: {0}")]
