@@ -1716,7 +1716,7 @@ mod tests {
     #[tokio::test]
     async fn a_display_guard_refuses_pointer_and_keyboard_input_until_it_ends() {
         let gated = Gated::new(PrivacyPolicy::default());
-        let guard = gated.provider.policy().guard_display(&test_display(), "Selecting a mask zone");
+        let guard = gated.provider.policy().guard_display(&test_display(), "Selecting a mask zone").unwrap();
         gated.point_at(300, 500);
         for line in ["click", "click 900,300", "move 200,200", "scroll -120,40", "press escape", "type hello"] {
             refused(&gated.line(line).await, "masked_region");
@@ -1731,7 +1731,7 @@ mod tests {
     async fn an_area_guard_refuses_pointer_input_inside_it_only() {
         let gated = Gated::new(PrivacyPolicy::default());
         let strip = NormalizedRect::new(0.45, 0.0, 0.1, 1.0).unwrap();
-        let _guard = gated.provider.policy().guard(&test_display(), strip, "");
+        let _guard = gated.provider.policy().guard(&test_display(), strip, "").unwrap();
         gated.point_at(300, 500);
         refused(&gated.line("click 1000,300").await, "masked_region");
         refused(&gated.line("move 900,300").await, "masked_region");
@@ -1747,7 +1747,7 @@ mod tests {
         let guards = Arc::new(Mutex::new(Vec::new()));
         let held = Arc::clone(&guards);
         gated.after_event(1, move || {
-            held.lock().unwrap().push(policy.guard_display(&test_display(), "Selecting a mask zone"));
+            held.lock().unwrap().push(policy.guard_display(&test_display(), "Selecting a mask zone").unwrap());
         });
         refused(&gated.line("type meeting notes for today").await, "masked_region");
         assert_eq!(gated.take_events(), [DriverEvent::Text("meeting ".into())]);
