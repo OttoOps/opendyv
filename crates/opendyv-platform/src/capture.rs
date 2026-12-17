@@ -125,6 +125,12 @@ trait CaptureBackend: Send {
     fn frame_received_at(&self) -> Option<Instant> {
         None
     }
+    /// Whether the retained frame of the last capture was still the newest buffer the source had
+    /// delivered when the capture read it: false when a newer buffer was dropped or is still being
+    /// decoded.
+    fn retained_frame_is_newest(&self) -> bool {
+        false
+    }
     fn teardown_verified(&self) -> Option<bool> {
         None
     }
@@ -145,6 +151,12 @@ trait CaptureBackend {
     /// retained frame; `None` means the pixels were read during the capture.
     fn frame_received_at(&self) -> Option<Instant> {
         None
+    }
+    /// Whether the retained frame of the last capture was still the newest buffer the source had
+    /// delivered when the capture read it: false when a newer buffer was dropped or is still being
+    /// decoded.
+    fn retained_frame_is_newest(&self) -> bool {
+        false
     }
     fn teardown_verified(&self) -> Option<bool> {
         None
@@ -418,7 +430,7 @@ impl H264ScreenCapturer {
     ) -> Result<EncodedVideoFrame, PlatformError> {
         let captured_at = Instant::now();
         let showed_before = self.desktop.as_ref().is_some_and(OverlayLink::shows_annotations);
-        let (mut frame, received, returned) = {
+        let (mut frame, received, newest, returned) = {
             let backend = self
                 .backend
                 .as_mut()
@@ -426,7 +438,7 @@ impl H264ScreenCapturer {
             let frame = backend.capture_rgba(cancel)?;
             let returned = Instant::now();
             self.backend_name = backend.backend_name();
-            (frame, backend.frame_received_at(), returned)
+            (frame, backend.frame_received_at(), backend.retained_frame_is_newest(), returned)
         };
         let span = received.map_or(CaptureSpan { from: captured_at, until: returned }, CaptureSpan::at);
 
@@ -479,9 +491,14 @@ impl H264ScreenCapturer {
 
         let geometry = self.geometry();
         let decision = match self.privacy.as_mut() {
-            Some(stage) => {
-                stage.prepare(&self.display, geometry, self.fps, span, received.map(|_| captured_at), cancel)?
-            }
+            Some(stage) => stage.prepare(
+                &self.display,
+                geometry,
+                self.fps,
+                span,
+                received.filter(|_| newest).map(|_| captured_at),
+                cancel,
+            )?,
             None => FrameDecision::UNMASKED,
         };
         if decision.keyframe {
@@ -2489,15 +2506,17 @@ mod tests {
         frames: VecDeque<Result<CapturedFrame, PlatformError>>,
         stopped: Arc<AtomicBool>,
         received: ReceivedAt,
+        newest: Arc<AtomicBool>,
     }
 
     impl MockBackend {
         fn new(frames: Vec<Result<CapturedFrame, PlatformError>>, stopped: Arc<AtomicBool>) -> Self {
-            Self { frames: frames.into(), stopped, received: ReceivedAt::default() }
+            Self { frames: frames.into(), stopped, received: ReceivedAt::default(), newest: Arc::default() }
         }
 
-        fn receiving(mut self, received: &ReceivedAt) -> Self {
+        fn receiving(mut self, received: &ReceivedAt, newest: &Arc<AtomicBool>) -> Self {
             self.received = Arc::clone(received);
+            self.newest = Arc::clone(newest);
             self
         }
     }
@@ -2517,6 +2536,10 @@ mod tests {
 
         fn frame_received_at(&self) -> Option<Instant> {
             *self.received.lock().unwrap()
+        }
+
+        fn retained_frame_is_newest(&self) -> bool {
+            self.newest.load(Ordering::SeqCst)
         }
     }
 
