@@ -51,8 +51,8 @@ pub use privacy::{
     staleness_limit,
 };
 pub use window_tracking::{
-    FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason, ResolveContext,
-    ShownWorkspace, SnapshotError, WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshot,
+    BracketError, CaptureSpan, FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason,
+    ResolveContext, ShownWorkspace, SnapshotError, WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshot,
     WindowSnapshotPublisher, WindowSource, WindowSourceUnavailable, WindowTracker, WindowTrackingCapability,
     WindowTrackingProbe, WindowType, is_auth_prompt_window, is_notification_window, is_own_process,
     probe_window_tracking,

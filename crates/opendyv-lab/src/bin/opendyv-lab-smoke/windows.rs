@@ -139,8 +139,10 @@ fn probe() -> Result<WindowsProbe> {
     let known = KnownWindows::seeded_from(&snapshot);
     let excluded = BTreeSet::new();
     let display = primary_display().context("cannot read the primary display")?;
+    let now = Instant::now();
     let context = ResolveContext {
-        now: Instant::now(),
+        now,
+        pixels_at: now,
         display: &display,
         max_snapshot_age: Duration::from_secs(60),
         known_windows: &known,

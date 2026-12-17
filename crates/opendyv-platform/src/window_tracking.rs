@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -31,6 +32,11 @@ const HIDDEN_WORKSPACE_LABEL: &str = "Hidden workspace";
 const HIDDEN_DISPLAY_LABEL: &str = "Hidden display";
 const MASKED_REGION_LABEL: &str = "Masked region";
 const MAX_VISIBLE_PIECES: usize = 256;
+/// How long the publisher keeps snapshots. A bracket starts one staleness limit (at most 2 s)
+/// before the pixels and its wait ends at most one limit after them.
+const HISTORY_SPAN: Duration = Duration::from_secs(5);
+const HISTORY_LIMIT: usize = 512;
+const BRACKET_WAIT_SLICE: Duration = Duration::from_millis(10);
 
 const NOTIFICATION_DAEMONS: &[&str] = &[
     "dunst",
@@ -455,6 +461,31 @@ pub enum WindowSourceUnavailable {
         "window tracking cannot see notifications on this desktop; mask the notification corner with a region instead"
     )]
     NotificationsUntracked,
+    #[error("window snapshots taken while the pixels were captured are no longer kept")]
+    Pruned,
+}
+
+/// When a frame's pixels were captured: from the moment the capture began, or the source
+/// delivered the buffer, until the moment the pixels were in hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureSpan {
+    pub from: Instant,
+    pub until: Instant,
+}
+
+impl CaptureSpan {
+    /// Pixels a source delivered at one instant, such as a retained PipeWire buffer.
+    pub fn at(instant: Instant) -> Self {
+        Self { from: instant, until: instant }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BracketError {
+    #[error(transparent)]
+    Unavailable(#[from] WindowSourceUnavailable),
+    #[error("cancelled while waiting for a window snapshot")]
+    Cancelled,
 }
 
 /// One published tracker reading. A failed query is a snapshot whose capability is
@@ -572,6 +603,18 @@ impl WindowSnapshot {
         now.saturating_duration_since(self.taken_at)
     }
 
+    fn shows_the_same_windows(&self, other: &Self) -> bool {
+        (&self.capability, &self.windows, self.focused, self.focus_known, self.popups_known, &self.shown_workspaces)
+            == (
+                &other.capability,
+                &other.windows,
+                other.focused,
+                other.focus_known,
+                other.popups_known,
+                &other.shown_workspaces,
+            )
+    }
+
     pub fn check_fresh(&self, now: Instant, limit: Duration) -> Result<(), WindowSourceUnavailable> {
         self.geometry()?;
         let age = self.age(now);
@@ -594,8 +637,9 @@ pub trait WindowTracker: Send + Sync {
     fn query(&self) -> Result<WindowQuery, String>;
 }
 
-/// Holds the latest `Arc<WindowSnapshot>`. Readers clone the `Arc` and take no lock; every
-/// publish gets the next serial, and a failed or invalid reading publishes a failed snapshot.
+/// Holds the latest `Arc<WindowSnapshot>` and the snapshots published over the last few
+/// seconds. Readers of the latest clone the `Arc` and take no lock; every publish gets the next
+/// serial, wakes `bracket` callers, and a failed or invalid reading publishes a failed snapshot.
 #[derive(Clone)]
 pub struct WindowSnapshotPublisher {
     inner: Arc<PublisherInner>,
@@ -603,13 +647,75 @@ pub struct WindowSnapshotPublisher {
 
 struct PublisherInner {
     current: ArcSwap<WindowSnapshot>,
-    serial: Mutex<u64>,
+    history: Mutex<History>,
+    published: Condvar,
+}
+
+#[derive(Default)]
+struct History {
+    serial: u64,
+    snapshots: VecDeque<Arc<WindowSnapshot>>,
+    newest_dropped: Option<Instant>,
+}
+
+impl History {
+    fn push(&mut self, snapshot: Arc<WindowSnapshot>) {
+        self.snapshots.push_back(snapshot);
+        let horizon = Instant::now().checked_sub(HISTORY_SPAN);
+        while let Some(oldest) = self.snapshots.front()
+            && (self.snapshots.len() > HISTORY_LIMIT || horizon.is_some_and(|horizon| oldest.taken_at < horizon))
+        {
+            let taken_at = oldest.taken_at;
+            self.newest_dropped = Some(self.newest_dropped.map_or(taken_at, |newest| newest.max(taken_at)));
+            self.snapshots.pop_front();
+        }
+    }
+
+    fn closing(&self, span: CaptureSpan, deadline: Instant) -> Option<Instant> {
+        self.snapshots
+            .iter()
+            .map(|snapshot| snapshot.taken_at)
+            .filter(|&taken_at| (span.until..=deadline).contains(&taken_at))
+            .min()
+    }
+
+    fn dropped_since(&self, start: Option<Instant>) -> bool {
+        self.newest_dropped.is_some_and(|dropped| start.is_none_or(|start| dropped >= start))
+    }
+
+    fn bracket(
+        &self,
+        span: CaptureSpan,
+        (start, end): (Option<Instant>, Instant),
+        limit: Duration,
+    ) -> Result<Vec<Arc<WindowSnapshot>>, WindowSourceUnavailable> {
+        let since_start = |taken_at: Instant| start.is_none_or(|start| taken_at >= start);
+        let before = self
+            .snapshots
+            .iter()
+            .map(|snapshot| snapshot.taken_at)
+            .filter(|&taken_at| taken_at <= span.from)
+            .chain(self.newest_dropped)
+            .max()
+            .ok_or(WindowSourceUnavailable::Missing)?;
+        if !since_start(before) {
+            return Err(WindowSourceUnavailable::Stale { age: span.from.saturating_duration_since(before), limit });
+        }
+        let in_bracket = |snapshot: &&Arc<WindowSnapshot>| since_start(snapshot.taken_at) && snapshot.taken_at <= end;
+        Ok(self.snapshots.iter().filter(in_bracket).cloned().collect())
+    }
 }
 
 impl WindowSnapshotPublisher {
     pub fn new() -> Self {
         let first = WindowSnapshot::failed(0, Instant::now(), "no window snapshot has been taken yet");
-        Self { inner: Arc::new(PublisherInner { current: ArcSwap::from_pointee(first), serial: Mutex::new(0) }) }
+        Self {
+            inner: Arc::new(PublisherInner {
+                current: ArcSwap::from_pointee(first),
+                history: Mutex::default(),
+                published: Condvar::new(),
+            }),
+        }
     }
 
     pub fn load(&self) -> Arc<WindowSnapshot> {
@@ -637,11 +743,67 @@ impl WindowSnapshotPublisher {
         }
     }
 
+    /// The snapshots that bracket pixels captured over `span`: every snapshot taken from `limit`
+    /// before the span began through the first one taken at or after it ended, no more than
+    /// `limit` after it. Waits up to that limit for the closing snapshot, and stops early when
+    /// `cancel` is set.
+    ///
+    /// The bracket is `Stale` when no snapshot closes it in time, or when the newest snapshot
+    /// taken before the span is older than `limit`, and `Pruned` when a snapshot it needs has been
+    /// dropped from the history.
+    pub fn bracket(
+        &self,
+        span: CaptureSpan,
+        limit: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<Arc<WindowSnapshot>>, BracketError> {
+        let deadline = span.until.checked_add(limit).unwrap_or(span.until);
+        let start = span.from.checked_sub(limit);
+        let mut history = self.history();
+        let end = loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(BracketError::Cancelled);
+            }
+            if history.dropped_since(start) {
+                return Err(WindowSourceUnavailable::Pruned.into());
+            }
+            if let Some(end) = history.closing(span, deadline) {
+                break end;
+            }
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                let newest = history.snapshots.iter().map(|snapshot| snapshot.taken_at).max();
+                return Err(match newest {
+                    Some(newest) => {
+                        WindowSourceUnavailable::Stale { age: now.saturating_duration_since(newest), limit }
+                    }
+                    None => WindowSourceUnavailable::Missing,
+                }
+                .into());
+            }
+            history = self
+                .inner
+                .published
+                .wait_timeout(history, remaining.min(BRACKET_WAIT_SLICE))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        };
+        Ok(history.bracket(span, (start, end), limit)?)
+    }
+
+    fn history(&self) -> MutexGuard<'_, History> {
+        self.inner.history.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn publish_with(&self, build: impl FnOnce(u64) -> WindowSnapshot) -> Arc<WindowSnapshot> {
-        let mut serial = self.inner.serial.lock().unwrap_or_else(PoisonError::into_inner);
-        *serial += 1;
-        let snapshot = Arc::new(build(*serial));
+        let mut history = self.history();
+        history.serial += 1;
+        let snapshot = Arc::new(build(history.serial));
+        history.push(Arc::clone(&snapshot));
         self.inner.current.store(Arc::clone(&snapshot));
+        drop(history);
+        self.inner.published.notify_all();
         snapshot
     }
 }
@@ -740,7 +902,7 @@ pub enum ProtectionReason {
 
 /// Why something is protected, and the label a mask may show. The label is a rule's own label or
 /// a generic default, never a window title or app id.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Protection {
     pub reason: ProtectionReason,
     pub label: String,
@@ -757,7 +919,7 @@ impl Protection {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProtectedRect {
     pub rect: WindowRect,
     pub window: Option<WindowId>,
@@ -766,7 +928,11 @@ pub struct ProtectedRect {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResolveContext<'a> {
+    /// The instant rule scopes are judged at.
     pub now: Instant,
+    /// When the pixels being masked were captured. A snapshot is stale when it was taken more than
+    /// `max_snapshot_age` before them.
+    pub pixels_at: Instant,
     /// The display whose region masks apply, mapped onto its bounds.
     pub display: &'a DisplayInfo,
     pub max_snapshot_age: Duration,
@@ -776,15 +942,17 @@ pub struct ResolveContext<'a> {
 }
 
 /// The protected set: rectangles in desktop coordinates from windows and region masks, the
-/// spotlight boxes, the protection decided for every window in the snapshot, shown or not, and the
-/// windows waiting for acknowledgment. While any spotlight is set, everything outside the boxes is
-/// protected too.
+/// spotlight boxes, the protection decided for every window in the snapshot, shown or not, the
+/// windows waiting for acknowledgment, and the protected windows that moved during a capture.
+/// While any spotlight is set, everything outside the boxes is protected too, and while any
+/// protected window moves, everything is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProtectedSet {
     rects: Vec<ProtectedRect>,
     spotlights: Vec<WindowRect>,
     windows: BTreeMap<WindowId, Protection>,
     pending: Vec<WindowId>,
+    moving: Vec<WindowId>,
 }
 
 impl ProtectedSet {
@@ -822,6 +990,7 @@ impl ProtectedSet {
                 if policy.shields.mask_notifications && !snapshot.popups_known() {
                     return Err(WindowSourceUnavailable::NotificationsUntracked);
                 }
+                snapshot.check_fresh(context.pixels_at, context.max_snapshot_age)?;
                 Resolver::new(policy, snapshot, context).resolve()
             } else {
                 Self::default()
@@ -838,6 +1007,56 @@ impl ProtectedSet {
             }
         }
         Ok(set)
+    }
+
+    /// Resolves every snapshot of a capture bracket and returns the union of what they protect, so
+    /// a window that appeared or vanished while the pixels were captured stays masked. A protected
+    /// window shown at different bounds across the bracket moved meanwhile, and `moving` names it.
+    /// Spotlights come from region masks alone, so every snapshot gives the same boxes.
+    pub fn resolve_bracket(
+        policy: &PrivacyPolicy,
+        snapshots: &[Arc<WindowSnapshot>],
+        context: &ResolveContext<'_>,
+    ) -> Result<Self, WindowSourceUnavailable> {
+        let tracking =
+            Self::needs_window_tracking(policy, context.excluded_workspaces, context.excluded_displays, context.now);
+        let Some((newest, earlier)) = snapshots.split_last().filter(|_| tracking) else {
+            return Self::resolve(policy, snapshots.last().map(Arc::as_ref), context);
+        };
+        let mut union = Self::resolve(policy, Some(newest), context)?;
+        let mut rects: HashSet<ProtectedRect> = union.rects.iter().cloned().collect();
+        let mut resolved = newest;
+        for snapshot in earlier.iter().rev() {
+            if snapshot.shows_the_same_windows(resolved) {
+                snapshot.check_fresh(context.pixels_at, context.max_snapshot_age)?;
+                continue;
+            }
+            resolved = snapshot;
+            let set = Self::resolve(policy, Some(snapshot), context)?;
+            union.rects.extend(set.rects.into_iter().filter(|rect| rects.insert(rect.clone())));
+            for (id, protection) in set.windows {
+                union.windows.entry(id).or_insert(protection);
+            }
+            for id in set.pending {
+                if !union.pending.contains(&id) {
+                    union.pending.push(id);
+                }
+            }
+        }
+        union.moving = union
+            .windows
+            .keys()
+            .copied()
+            .filter(|&id| {
+                let mut bounds = snapshots
+                    .iter()
+                    .filter_map(|snapshot| snapshot.window(id))
+                    .filter(|window| window.is_shown())
+                    .map(|window| window.bounds);
+                bounds.next().is_some_and(|first| bounds.any(|other| other != first))
+            })
+            .collect();
+        Ok(union)
     }
 
     pub fn rects(&self) -> &[ProtectedRect] {
@@ -857,13 +1076,20 @@ impl ProtectedSet {
         &self.pending
     }
 
+    /// The protected windows shown at different bounds across the snapshots resolved together.
+    pub fn moving(&self) -> &[WindowId] {
+        &self.moving
+    }
+
     pub fn rect_at(&self, x: i32, y: i32) -> Option<&ProtectedRect> {
         self.rects.iter().find(|protected| protected.rect.contains(x, y))
     }
 
-    /// Whether the point lies in a protected rectangle or outside every spotlight box.
+    /// Whether the point lies in a protected rectangle or outside every spotlight box, or a
+    /// protected window is moving.
     pub fn protects(&self, x: i32, y: i32) -> bool {
-        self.rect_at(x, y).is_some()
+        !self.moving.is_empty()
+            || self.rect_at(x, y).is_some()
             || (!self.spotlights.is_empty() && !self.spotlights.iter().any(|spotlight| spotlight.contains(x, y)))
     }
 
@@ -1204,6 +1430,7 @@ mod tests {
     ) -> ProtectedSet {
         let context = ResolveContext {
             now: Instant::now(),
+            pixels_at: Instant::now(),
             display: &display(1, 0),
             max_snapshot_age: LIMIT,
             known_windows: known,
@@ -1332,8 +1559,10 @@ mod tests {
         let editor = app(1, 0, WindowRect::new(0, 0, 400, 300), "editor");
         let untracked = without_popups(vec![editor.clone()], &[]);
         let known = KnownWindows::seeded_from(&untracked);
+        let now = Instant::now();
         let context = ResolveContext {
-            now: Instant::now(),
+            now,
+            pixels_at: now,
             display: &display(1, 0),
             max_snapshot_age: LIMIT,
             known_windows: &known,
@@ -1551,6 +1780,7 @@ mod tests {
         let excluded = [display(2, 1920)];
         let context = ResolveContext {
             now: Instant::now(),
+            pixels_at: Instant::now(),
             display: &display(1, 0),
             max_snapshot_age: LIMIT,
             known_windows: &known,
@@ -1881,6 +2111,7 @@ mod tests {
         let (known, excluded) = (KnownWindows::default(), BTreeSet::new());
         let context = ResolveContext {
             now,
+            pixels_at: now,
             display: on,
             max_snapshot_age: LIMIT,
             known_windows: &known,
@@ -1930,6 +2161,7 @@ mod tests {
         let (known, excluded) = (KnownWindows::default(), BTreeSet::new());
         let context = ResolveContext {
             now: Instant::now(),
+            pixels_at: Instant::now(),
             display: &display(1, 0),
             max_snapshot_age: LIMIT,
             known_windows: &known,
@@ -1946,6 +2178,7 @@ mod tests {
         let now = Instant::now();
         let context = ResolveContext {
             now,
+            pixels_at: now,
             display: &display(1, 0),
             max_snapshot_age: LIMIT,
             known_windows: &known,
@@ -2031,5 +2264,203 @@ mod tests {
         assert_eq!(invalid.serial(), 3);
         assert!(invalid.is_failed());
         assert!(Arc::ptr_eq(&invalid, &reader.load()));
+    }
+
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    fn read(publisher: &WindowSnapshotPublisher, taken_at: Instant) -> u64 {
+        publisher.publish_query(WindowQuery { taken_at, ..query(Vec::new()) }).serial()
+    }
+
+    fn serials(bracket: &[Arc<WindowSnapshot>]) -> Vec<u64> {
+        bracket.iter().map(|snapshot| snapshot.serial()).collect()
+    }
+
+    #[test]
+    fn a_bracket_runs_from_one_limit_before_the_pixels_through_the_first_reading_after_them() {
+        let publisher = WindowSnapshotPublisher::new();
+        let at = Instant::now() + Duration::from_secs(1);
+        read(&publisher, at - ms(300));
+        let early = read(&publisher, at - ms(200));
+        let before = read(&publisher, at - ms(10));
+        let during = read(&publisher, at);
+        let closing = read(&publisher, at + ms(20));
+        read(&publisher, at + ms(30));
+
+        let bracket = publisher.bracket(CaptureSpan::at(at), LIMIT, None).unwrap();
+        assert_eq!(serials(&bracket), [early, before, during]);
+        let call = CaptureSpan { from: at - ms(5), until: at + ms(5) };
+        assert_eq!(serials(&publisher.bracket(call, LIMIT, None).unwrap()), [early, before, during, closing]);
+    }
+
+    #[test]
+    fn a_bracket_needs_a_reading_within_the_limit_on_each_side_of_the_pixels() {
+        let at = Instant::now();
+        let publisher = WindowSnapshotPublisher::new();
+        assert_eq!(
+            publisher.bracket(CaptureSpan::at(at - ms(500)), LIMIT, None),
+            Err(BracketError::Unavailable(WindowSourceUnavailable::Missing)),
+            "nothing was ever read"
+        );
+
+        read(&publisher, at - ms(400));
+        read(&publisher, at + ms(10));
+        assert_eq!(
+            publisher.bracket(CaptureSpan::at(at), LIMIT, None),
+            Err(BracketError::Unavailable(WindowSourceUnavailable::Stale { age: ms(400), limit: LIMIT }))
+        );
+
+        let late = WindowSnapshotPublisher::new();
+        let past = at - ms(1000);
+        read(&late, past - ms(10));
+        read(&late, past + ms(400));
+        assert!(matches!(
+            late.bracket(CaptureSpan::at(past), LIMIT, None),
+            Err(BracketError::Unavailable(WindowSourceUnavailable::Stale { .. }))
+        ));
+
+        let after_only = WindowSnapshotPublisher::new();
+        read(&after_only, past + ms(10));
+        assert_eq!(
+            after_only.bracket(CaptureSpan::at(past), LIMIT, None),
+            Err(BracketError::Unavailable(WindowSourceUnavailable::Missing))
+        );
+    }
+
+    #[test]
+    fn a_bracket_waits_for_its_closing_reading_until_the_limit_or_a_cancel() {
+        let publisher = WindowSnapshotPublisher::new();
+        let at = Instant::now();
+        let before = read(&publisher, at - ms(10));
+        let writer = publisher.clone();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(ms(30));
+            read(&writer, Instant::now())
+        });
+        let bracket = publisher.bracket(CaptureSpan::at(at), Duration::from_secs(10), None).unwrap();
+        assert_eq!(serials(&bracket), [before, late.join().unwrap()]);
+        assert!(at.elapsed() < Duration::from_secs(5), "a publish wakes the wait");
+
+        let timed_out = Instant::now();
+        assert!(matches!(
+            publisher.bracket(CaptureSpan::at(timed_out), ms(50), None),
+            Err(BracketError::Unavailable(WindowSourceUnavailable::Stale { .. }))
+        ));
+        assert!(timed_out.elapsed() >= ms(50));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let canceller = Arc::clone(&cancel);
+        let cancelled = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(ms(30));
+            canceller.store(true, Ordering::Release);
+        });
+        assert_eq!(
+            publisher.bracket(CaptureSpan::at(cancelled), Duration::from_secs(10), Some(&cancel)),
+            Err(BracketError::Cancelled)
+        );
+        assert!(cancelled.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_history_drops_old_and_excess_readings_and_a_bracket_that_needed_them_is_pruned() {
+        let publisher = WindowSnapshotPublisher::new();
+        let now = Instant::now();
+        if let Some(old) = now.checked_sub(HISTORY_SPAN + Duration::from_secs(1)) {
+            read(&publisher, old);
+            read(&publisher, now);
+            assert_eq!(publisher.history().snapshots.len(), 1);
+            assert_eq!(publisher.history().newest_dropped, Some(old));
+        }
+
+        let at = now + Duration::from_secs(1);
+        read(&publisher, at - ms(10));
+        read(&publisher, at + ms(10));
+        assert_eq!(publisher.bracket(CaptureSpan::at(at), LIMIT, None).map(|bracket| bracket.len()), Ok(2));
+        for offset in 0..HISTORY_LIMIT as u64 {
+            read(&publisher, at + Duration::from_secs(1) + Duration::from_micros(offset));
+        }
+        assert_eq!(publisher.history().snapshots.len(), HISTORY_LIMIT);
+        assert_eq!(
+            publisher.bracket(CaptureSpan::at(at), LIMIT, None),
+            Err(BracketError::Unavailable(WindowSourceUnavailable::Pruned))
+        );
+    }
+
+    fn reading(serial: u64, taken_at: Instant, windows: Vec<WindowInfo>) -> Arc<WindowSnapshot> {
+        Arc::new(WindowSnapshot::new(serial, WindowQuery { taken_at, ..query(windows) }).unwrap())
+    }
+
+    fn resolve_bracket(
+        policy: &PrivacyPolicy,
+        bracket: &[Arc<WindowSnapshot>],
+        pixels_at: Instant,
+    ) -> Result<ProtectedSet, WindowSourceUnavailable> {
+        let known = KnownWindows::default();
+        let context = ResolveContext {
+            now: Instant::now(),
+            pixels_at,
+            display: &display(1, 0),
+            max_snapshot_age: LIMIT,
+            known_windows: &known,
+            excluded_workspaces: &BTreeSet::new(),
+            excluded_displays: &[],
+        };
+        ProtectedSet::resolve_bracket(policy, bracket, &context)
+    }
+
+    #[test]
+    fn a_bracket_protects_the_union_of_its_readings_and_names_windows_that_moved() {
+        let policy = policy_with(vec![deny("Vault", "org.example.Vault")], AutoShieldConfig::default());
+        let at = Instant::now();
+        let (a, b, c) =
+            (WindowRect::new(0, 0, 100, 100), WindowRect::new(50, 40, 100, 100), WindowRect::new(500, 0, 80, 80));
+        let vault = |id, z, bounds| app(id, z, bounds, "org.example.Vault");
+        let editor = app(2, 1, WindowRect::new(800, 0, 200, 200), "org.example.Editor");
+        let hidden = |bounds| WindowInfo { is_visible: false, ..vault(4, 3, bounds) };
+        let steady = [
+            reading(1, at - ms(100), vec![vault(1, 0, a), editor.clone(), hidden(b)]),
+            reading(2, at - ms(50), vec![vault(1, 0, a), editor.clone(), hidden(b)]),
+            reading(3, at + ms(10), vec![vault(1, 0, a), vault(3, 2, c), vault(4, 3, c)]),
+        ];
+        let set = resolve_bracket(&policy, &steady, at).unwrap();
+        let rects: Vec<(WindowRect, Option<u64>)> =
+            set.rects().iter().map(|protected| (protected.rect, protected.window.map(|id| id.0))).collect();
+        assert_eq!(rects, [(a, Some(1)), (c, Some(3)), (c, Some(4))]);
+        assert!(set.moving().is_empty(), "a window that only appears or vanishes did not move");
+        assert_eq!(
+            reasons(&set),
+            [(1, ProtectionReason::DeniedApp), (3, ProtectionReason::DeniedApp), (4, ProtectionReason::DeniedApp)]
+        );
+        assert!(!set.protects(900, 50));
+
+        let dragged = [steady[0].clone(), reading(4, at + ms(10), vec![vault(1, 0, b)])];
+        let set = resolve_bracket(&policy, &dragged, at).unwrap();
+        assert_eq!(set.moving(), [WindowId(1)]);
+        assert!(
+            set.rects().iter().any(|protected| protected.rect == a)
+                && set.rects().iter().any(|protected| protected.rect == b)
+        );
+        assert!(set.protects(900, 50), "a moving window protects every point");
+        assert!(resolve_bracket(&policy, &dragged[1..], at).unwrap().moving().is_empty());
+    }
+
+    #[test]
+    fn a_bracket_fails_when_any_reading_fails_or_is_stale() {
+        let policy = policy_with(vec![deny("Vault", "org.example.Vault")], AutoShieldConfig::default());
+        let at = Instant::now();
+        let windows = vec![app(1, 0, WindowRect::new(0, 0, 10, 10), "org.example.Vault")];
+        let failed = Arc::new(WindowSnapshot::failed(2, at, "query failed"));
+        let fresh = reading(3, at, windows.clone());
+        assert_eq!(
+            resolve_bracket(&policy, &[failed, Arc::clone(&fresh)], at),
+            Err(WindowSourceUnavailable::Failed("query failed".into()))
+        );
+        let old = reading(1, at - ms(400), windows);
+        assert!(matches!(resolve_bracket(&policy, &[old, fresh], at), Err(WindowSourceUnavailable::Stale { .. })));
+        assert_eq!(resolve_bracket(&policy, &[], at), Err(WindowSourceUnavailable::Missing));
+        assert_eq!(resolve_bracket(&PrivacyPolicy::default(), &[], at), Ok(ProtectedSet::default()));
     }
 }
