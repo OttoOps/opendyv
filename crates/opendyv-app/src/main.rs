@@ -398,6 +398,13 @@ async fn main() -> Result<ExitCode> {
     #[cfg(not(windows))]
     let packaged = false;
     let command = launch_command(std::env::args_os().collect(), packaged).unwrap_or_else(|err| err.exit());
+    if let Commands::Run(SessionArgs { privacy, .. })
+    | Commands::Gui(SessionArgs { privacy, .. })
+    | Commands::Mcp(McpArgs { privacy, .. })
+    | Commands::Exec { privacy, .. } = &command
+    {
+        privacy.check_profile()?;
+    }
     if !matches!(command, Commands::Update(_)) {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
@@ -1037,7 +1044,7 @@ fn format_privacy_human(out: &mut String, privacy: &PrivacyDiagnostics) {
     };
     let _ = writeln!(out, "  Privacy        :");
     let _ = writeln!(out, "    Preferences  : {preferences}");
-    if let Some(summary) = privacy.summary {
+    if let Some(summary) = &privacy.summary {
         let presence = |present: bool| if present { "yes" } else { "no" };
         let _ = writeln!(
             out,

@@ -410,8 +410,10 @@ can't loosen the profile, and nothing during the session can undo them.
 opendyv run --deny-app org.example.Vault --mask-region 0.75,0,0.25,0.1:Clock "Tidy my desktop"
 ```
 
-- `--privacy-profile NAME`: use `Default`, `Strict`, `Coding` or `Single-App`
-  in place of the saved active profile. The name ignores letter case.
+- `--privacy-profile NAME` selects a [saved or built-in profile](#privacy-profiles)
+  for this session. For example, `--privacy-profile "Team demo"` selects
+  the saved profile even if you named it `Team Demo`. An unknown name
+  stops startup. The flag locks the selection and leaves the file alone.
 - `--deny-app [FIELD=]ID`: hide an app's windows and refuse input to them.
   FIELD is `app_id`, `wm_class`, `executable` or `bundle_id`. Without it, ID
   matches any of the four. Repeatable.
@@ -473,6 +475,37 @@ out there. The launcher shows the same lines in its log, without titles,
 since its window is on the screen too. Skydive gets only the reason code listed in
 the [wire protocol](https://github.com/OttoOps/opendyv/blob/main/docs/protocol.md#privacy-refusals),
 which names no title, app, rule label or region.
+
+#### Privacy profiles
+
+`Default`, `Strict`, `Coding` and `Single-App` always exist. Use those
+spellings in `preferences.json`. If you omit a built-in from `profiles`,
+opendyv uses its original settings. Give each custom profile its own
+entry under `profiles` and set `active_profile` to the name you want
+sessions to use. Each entry contains the whole policy.
+
+For example, this file denies a hotkey in the `Team Demo` profile.
+If you already have a file, keep your existing rules when adding a profile.
+
+```json
+{
+  "schema": 2,
+  "active_profile": "Team Demo",
+  "profiles": {
+    "Team Demo": { "input_gates": { "denied_hotkeys": ["ctrl+q"] } }
+  }
+}
+```
+
+Use 1 to 64 ASCII letters, digits, spaces, hyphens or underscores.
+Start with a letter or digit and leave off trailing spaces. Names must
+be unique even when you change the case. Choose a name you can show
+in the local `/privacy` log and `opendyv doctor` output.
+
+opendyv reads schema 1 without changing the file contents. To add a
+custom profile by hand, change `schema` to `2` in the same edit. Older
+builds refuse schema 2, so keep a copy before you edit if you need to
+run an older build. Check the result with `opendyv doctor`.
 
 #### Ghost desktop options
 

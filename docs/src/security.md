@@ -351,7 +351,9 @@ before anything is sent to it:
   control-character cleanup, without credential redaction, to display names;
   platform fields carry no credential redaction promise.
 - The privacy section of `opendyv doctor` names the preferences file, the
-  active profile and any error loading the file. That error can quote text
+  active profile and any error loading the file. The local `/privacy`
+  command also prints the [profile name](cli.md#privacy-profiles), so
+  leave sensitive details out of it. A load error can quote text
   from the file, including rule and region IDs. The summary fields report
   whether app rules and region masks exist without naming them or any
   window. The MCP `opendyv_doctor` tool leaves out the file, its status and

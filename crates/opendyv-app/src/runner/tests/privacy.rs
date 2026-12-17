@@ -543,6 +543,23 @@ fn monitor_recovery_reports_the_latched_curtain_until_local_resume() {
 }
 
 #[tokio::test]
+async fn cli_profiles_use_saved_spelling_and_refuse_unknown_names_before_input() {
+    let mut opts = run_options(&["--privacy-profile", "team demo"], "ws://127.0.0.1:9");
+    opts.privacy.preferences = Some(Preferences::default());
+    let error = SessionPrivacy::bind(&opts.privacy, Err(GHOST_WINDOWS.into()), &display(), FPS).await.err().unwrap();
+    assert!(error.to_string().contains("--privacy-profile: unknown privacy profile"), "{error}");
+
+    let mut policy = PrivacyPolicy::default();
+    policy.input_gates.confirm_on_app_switch = true;
+    let name = PrivacyProfile::try_from("Team Demo".to_owned()).unwrap();
+    opts.privacy.preferences.as_mut().unwrap().profiles.insert(name, policy.clone());
+    let state = opts.privacy.policy_handle().unwrap().load();
+    assert_eq!(state.active_profile().name(), "Team Demo");
+    assert_eq!(state.persistent_policy(), &policy);
+    assert!(state.is_locked(&opendyv_platform::PolicyLock::Profile));
+}
+
+#[tokio::test]
 async fn a_flag_that_would_widen_the_profile_stops_the_session_naming_the_flag() {
     let mut opts = run_options(&["--allow-app", "org.example.Notes"], "ws://127.0.0.1:9");
     opts.privacy.preferences =

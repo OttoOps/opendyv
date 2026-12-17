@@ -940,7 +940,7 @@ impl Drop for CaptureHandle {
 }
 
 const MIN_WINDOW_REFRESH: Duration = Duration::from_millis(5);
-const UNUSABLE_PREFERENCES: &str = "The privacy preferences cannot be used, so the session did not start. `opendyv \
+pub(crate) const UNUSABLE_PREFERENCES: &str = "The privacy preferences cannot be used, so the session did not start. `opendyv \
                                     doctor` reports why in `privacy.preferences.error`";
 const GHOST_WINDOWS: &str = "--ghost sessions do not track windows yet";
 const UNUSABLE_FLAGS: &str = "The privacy flags cannot be applied, so the session did not start";
@@ -960,6 +960,7 @@ impl SessionPrivacy {
     ) -> Result<Self> {
         let publisher = WindowSnapshotPublisher::new();
         let policy = options.policy_handle().map_err(|error| match error {
+            PrivacyError::UnknownProfile => anyhow!("{UNUSABLE_FLAGS}: {error}"),
             PrivacyError::Flag { .. } => anyhow!("{UNUSABLE_FLAGS}: {error}. {FLAGS_ONLY_RESTRICT}"),
             PrivacyError::Preferences(_) | PrivacyError::Profile(_) => anyhow!(UNUSABLE_PREFERENCES),
         })?;
