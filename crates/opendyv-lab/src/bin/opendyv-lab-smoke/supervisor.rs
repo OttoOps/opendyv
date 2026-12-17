@@ -601,8 +601,9 @@ impl Supervisor {
             thread::sleep(POLL);
         }
         signalled.extend(&killed);
-        for cleanup in self.after_shutdown.drain(..) {
-            cleanup();
+        let cleanups = std::mem::take(&mut self.after_shutdown);
+        if left.is_empty() {
+            cleanups.into_iter().for_each(|cleanup| cleanup());
         }
         Cleanup { stopped: signalled.len(), killed: killed.iter().map(ToString::to_string).collect(), left }
     }
