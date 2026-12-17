@@ -57,7 +57,7 @@ fn display((width, height): (usize, usize)) -> DisplayInfo {
 }
 
 fn capturer(source: (usize, usize), max_width: usize, frames: Vec<Vec<u8>>) -> H264ScreenCapturer {
-    receiving_capturer(source, max_width, FPS, frames, &ReceivedAt::default())
+    receiving_capturer(source, max_width, FPS, frames, &ReceivedAt::default(), &Arc::default())
 }
 
 fn receiving_capturer(
@@ -66,12 +66,13 @@ fn receiving_capturer(
     fps: u32,
     frames: Vec<Vec<u8>>,
     received: &ReceivedAt,
+    newest: &Arc<AtomicBool>,
 ) -> H264ScreenCapturer {
     let frames = frames
         .into_iter()
         .map(|rgba| Ok(CapturedFrame { width: source.0, height: source.1, rgba, updated_display: None, generation: 0 }))
         .collect();
-    let backend = MockBackend::new(frames, Arc::new(AtomicBool::new(false))).receiving(received);
+    let backend = MockBackend::new(frames, Arc::new(AtomicBool::new(false))).receiving(received, newest);
     H264ScreenCapturer::from_opened(
         OpenedBackend {
             backend: Box::new(backend),
@@ -150,6 +151,7 @@ fn is_idr(frame: &EncodedVideoFrame) -> bool {
 struct Windows {
     publisher: WindowSnapshotPublisher,
     received: ReceivedAt,
+    newest: Arc<AtomicBool>,
     clock: Instant,
     frames: std::cell::Cell<u32>,
 }
@@ -159,6 +161,7 @@ impl Default for Windows {
         Self {
             publisher: WindowSnapshotPublisher::default(),
             received: ReceivedAt::default(),
+            newest: Arc::new(AtomicBool::new(true)),
             clock: Instant::now(),
             frames: std::cell::Cell::new(0),
         }
@@ -227,7 +230,7 @@ impl Windows {
         frames: Vec<Vec<u8>>,
         provider: &Arc<PrivacyMaskProvider>,
     ) -> H264ScreenCapturer {
-        let mut capturer = receiving_capturer(source, max_width, FPS, frames, &self.received);
+        let mut capturer = receiving_capturer(source, max_width, FPS, frames, &self.received, &self.newest);
         capturer.set_privacy(Arc::clone(provider));
         capturer
     }
@@ -713,7 +716,8 @@ fn an_allow_rule_that_lapses_while_the_masker_waits_for_a_snapshot_no_longer_sho
         scope: RuleScope::TemporaryUntil(received + Duration::from_millis(100)),
     };
     provider.policy().update(PolicyEdit::AddAppRule(allow), PolicyOrigin::Session).unwrap();
-    let mut capturer = receiving_capturer(source, 640, 1, vec![with_blocks(source, &blocks)], &windows.received);
+    let mut capturer =
+        receiving_capturer(source, 640, 1, vec![with_blocks(source, &blocks)], &windows.received, &windows.newest);
     capturer.set_privacy(Arc::clone(&provider));
     *windows.received.lock().unwrap() = Some(received);
     windows.publish(received - Windows::READ_GAP, &blocks);
@@ -753,7 +757,8 @@ fn a_static_buffer_that_caught_a_window_moving_masks_it_again_once_it_settles() 
     let windows = Windows::default();
     let provider = windows.provider(deny_vault());
     let health = provider.health();
-    let mut capturer = receiving_capturer(source, 640, fps, vec![with_blocks(source, &[new]); 3], &windows.received);
+    let mut capturer =
+        receiving_capturer(source, 640, fps, vec![with_blocks(source, &[new]); 3], &windows.received, &windows.newest);
     capturer.set_privacy(Arc::clone(&provider));
     let mut decoder = Decoder::new().unwrap();
     let received = Instant::now();
@@ -781,6 +786,38 @@ fn a_static_buffer_that_caught_a_window_moving_masks_it_again_once_it_settles() 
 }
 
 #[test]
+fn a_static_buffer_stays_covered_while_a_later_buffer_was_dropped() {
+    let source = (640, 360);
+    let [old, new, ..] = blocks(source);
+    let fps = 8;
+    let windows = Windows::default();
+    let provider = windows.provider(deny_vault());
+    let health = provider.health();
+    let frames = vec![with_blocks(source, &[old]); 2];
+    let mut capturer = receiving_capturer(source, 640, fps, frames, &windows.received, &windows.newest);
+    capturer.set_privacy(Arc::clone(&provider));
+    let mut decoder = Decoder::new().unwrap();
+    let received = Instant::now();
+    *windows.received.lock().unwrap() = Some(received);
+    windows.publish(received - Windows::READ_GAP, &[old]);
+    windows.publish(received + Windows::READ_GAP, &[new]);
+
+    let moving = capturer.capture_and_encode().unwrap();
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &moving)), 0);
+    health.record_keyframe_written(moving.protect_epoch);
+
+    windows.newest.store(false, Ordering::SeqCst);
+    keep_showing(&windows, received, fps, &[new]);
+    let reused = capturer.capture_and_encode().unwrap();
+    assert_eq!(
+        magenta_pixels(&decode(&mut decoder, &reused)),
+        0,
+        "the kept pixels still show the window at its old bounds"
+    );
+    assert!(health.frame_mask().unwrap().mask.is_full());
+}
+
+#[test]
 fn a_static_buffer_whose_snapshots_failed_recovers_once_the_tracker_reads_again() {
     let source = (640, 360);
     let blocks = blocks(source);
@@ -788,7 +825,8 @@ fn a_static_buffer_whose_snapshots_failed_recovers_once_the_tracker_reads_again(
     let windows = Windows::default();
     let provider = windows.provider(deny_vault());
     let health = provider.health();
-    let mut capturer = receiving_capturer(source, 640, fps, vec![with_blocks(source, &blocks); 2], &windows.received);
+    let mut capturer =
+        receiving_capturer(source, 640, fps, vec![with_blocks(source, &blocks); 2], &windows.received, &windows.newest);
     capturer.set_privacy(Arc::clone(&provider));
     let mut decoder = Decoder::new().unwrap();
     let received = Instant::now();
@@ -838,7 +876,8 @@ fn a_cancel_while_waiting_for_a_window_snapshot_returns_promptly() {
     let blocks = blocks(source);
     let windows = Windows::default();
     let provider = windows.provider(deny_vault());
-    let mut capturer = receiving_capturer(source, 640, 1, vec![with_blocks(source, &blocks)], &windows.received);
+    let mut capturer =
+        receiving_capturer(source, 640, 1, vec![with_blocks(source, &blocks)], &windows.received, &windows.newest);
     capturer.set_privacy(Arc::clone(&provider));
     let received = Instant::now();
     *windows.received.lock().unwrap() = Some(received);

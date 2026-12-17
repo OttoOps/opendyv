@@ -656,6 +656,7 @@ pub(super) struct SharedPipeWireState {
     pub(super) ever_streamed: bool,
     pub(super) latest_frame: Option<Arc<DecodedRgbaFrame>>,
     latest_at: Option<Instant>,
+    newest_buffer_at: Option<Instant>,
     pub(super) frame_seq: u64,
     generation: u64,
     pub(super) portal_close_verified: bool,
@@ -672,6 +673,7 @@ impl SharedPipeWireState {
             ever_streamed: false,
             latest_frame: None,
             latest_at: None,
+            newest_buffer_at: None,
             frame_seq: 0,
             generation: 0,
             portal_close_verified: false,
@@ -727,6 +729,17 @@ impl SharedPipeWireState {
                 }
             }
         }
+    }
+
+    /// Notes a buffer PipeWire delivered at `arrived`, before it is decoded.
+    pub(super) fn on_buffer(&mut self, arrived: Instant) {
+        self.newest_buffer_at = Some(arrived);
+    }
+
+    /// Whether the kept frame came from the newest buffer PipeWire delivered, so no later buffer
+    /// was dropped or is still being decoded.
+    fn latest_is_newest(&self) -> bool {
+        self.latest_at.is_some() && self.latest_at == self.newest_buffer_at
     }
 
     /// Keeps `frame`, decoded from a buffer PipeWire delivered at `arrived`.
@@ -1952,6 +1965,9 @@ fn run_pipewire_worker(
                     return;
                 };
                 let arrived = Instant::now();
+                if let Ok(mut guard) = shared_proc.0.lock() {
+                    guard.on_buffer(arrived);
+                }
                 let Some(pix_fmt) = data.format else {
                     return;
                 };
@@ -2131,6 +2147,7 @@ struct WaylandPipeWireBackend {
     stream_info: PortalStreamInfo,
     bound_display: DisplayInfo,
     received: Cell<Option<Instant>>,
+    newest: Cell<bool>,
 }
 
 impl WaylandPipeWireBackend {
@@ -2232,6 +2249,7 @@ impl WaylandPipeWireBackend {
                 PipeWireStreamPhase::Streaming => {
                     if let Some(frame) = guard.latest_frame.as_ref() {
                         self.received.set(guard.latest_at);
+                        self.newest.set(guard.latest_is_newest());
                         return Ok((guard.generation, Arc::clone(frame)));
                     }
                 }
@@ -2270,6 +2288,10 @@ impl CaptureBackend for WaylandPipeWireBackend {
 
     fn frame_received_at(&self) -> Option<Instant> {
         self.received.get()
+    }
+
+    fn retained_frame_is_newest(&self) -> bool {
+        self.newest.get()
     }
 
     fn teardown_verified(&self) -> Option<bool> {
@@ -2387,6 +2409,7 @@ pub(super) fn open_wayland_backend(
         stream_info,
         bound_display: matched_display.clone(),
         received: Cell::new(None),
+        newest: Cell::new(false),
     };
 
     // Wait for the PipeWire stream to negotiate format and deliver its first frame so
@@ -3016,6 +3039,7 @@ mod tests {
             },
             bound_display: multi_monitor_discovery().displays[0].clone(),
             received: Cell::new(None),
+            newest: Cell::new(false),
         }
     }
 
@@ -3097,6 +3121,33 @@ mod tests {
         assert_ne!(first, resumed);
         assert_eq!(*fresh, solid_frame(3));
         assert_eq!(backend.source_frames_received(), Some(2));
+    }
+
+    #[test]
+    fn a_retained_frame_is_the_newest_only_until_a_later_buffer_arrives() {
+        let backend = test_backend();
+        let read = || backend.wait_for_frame(Duration::from_millis(10), None, || Ok(()));
+        let (lock, _) = &*backend.shared;
+        let arrived = Instant::now() - Duration::from_millis(40);
+        {
+            let mut state = lock.lock().unwrap();
+            state.on_stream_state(StreamStateEvent::Streaming, None);
+            state.on_buffer(arrived);
+            state.on_frame(solid_frame(1), arrived);
+        }
+        read().unwrap();
+        assert!(backend.retained_frame_is_newest());
+
+        let skipped = Instant::now();
+        lock.lock().unwrap().on_buffer(skipped);
+        let (_, kept) = read().unwrap();
+        assert_eq!(*kept, solid_frame(1));
+        assert_eq!(backend.frame_received_at(), Some(arrived));
+        assert!(!backend.retained_frame_is_newest(), "a later buffer was dropped or is still decoding");
+
+        lock.lock().unwrap().on_frame(solid_frame(2), skipped);
+        read().unwrap();
+        assert!(backend.retained_frame_is_newest());
     }
 
     #[test]
