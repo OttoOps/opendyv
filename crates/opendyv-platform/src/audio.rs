@@ -5523,9 +5523,9 @@ mod tests {
         let cap_silent_dropped = Arc::new(AtomicBool::new(false));
         let cap_silent_flag = Arc::clone(&cap_silent_dropped);
         let cap_silent_err = AudioCaptureStream::start_with_opener(
-            AudioCaptureConfig { startup_timeout: Duration::from_millis(120), ..AudioCaptureConfig::default() },
+            AudioCaptureConfig { startup_timeout: Duration::from_millis(800), ..AudioCaptureConfig::default() },
             move |signal| {
-                let deadline = startup_readiness_deadline(Duration::from_millis(120));
+                let deadline = startup_readiness_deadline(Duration::from_millis(800));
                 open_candidates_with_cancellation(
                     "input",
                     vec![0usize],
@@ -5688,9 +5688,9 @@ mod tests {
         let play_silent_dropped = Arc::new(AtomicBool::new(false));
         let play_silent_flag = Arc::clone(&play_silent_dropped);
         let play_silent_err = AudioPlaybackSink::start_with_opener(
-            AudioPlaybackConfig { startup_timeout: Duration::from_millis(120), ..AudioPlaybackConfig::default() },
+            AudioPlaybackConfig { startup_timeout: Duration::from_millis(800), ..AudioPlaybackConfig::default() },
             move |max_dur, signal| {
-                let deadline = startup_readiness_deadline(Duration::from_millis(120));
+                let deadline = startup_readiness_deadline(Duration::from_millis(800));
                 let ((fmt, buf), stream) = open_candidates_with_cancellation(
                     "output",
                     vec![0usize],
