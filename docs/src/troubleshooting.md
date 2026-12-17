@@ -101,7 +101,13 @@ your desktop cannot show the transparent window that puts drawings on your
 screen, and the reason names what is missing. GNOME Wayland has no
 `wlr-layer-shell`, and an X11 desktop needs a compositing manager. Skydive's
 drawings still reach the shared video, and `opendyv gui` shows them in its
-preview. `unknown` means the display server did not answer the check. See
+preview. `unknown` means the display server did not answer the check.
+
+The session log says the same once, in a line that starts with
+`Annotations stay off your screen` and gives the reason. When the line says
+`the window closed`, the window opened and then closed during the session,
+and the reason names why, such as a compositing manager that stopped. Start
+a new session once the desktop can show the window again. See
 [Annotations on the desktop](platforms.md#annotations-on-the-desktop).
 
 ## Wayland input errors
