@@ -56,6 +56,73 @@ pub struct PictureSize {
     pub height: u32,
 }
 
+/// Where an output lies in one coordinate space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl OutputRect {
+    /// Maps pixel `(x, y)` of `picture` onto the pixel under it in this rectangle, clamped inside it.
+    pub fn picture_pixel(&self, x: f64, y: f64, picture: PictureSize) -> (i32, i32) {
+        let dx = resolve_frame_axis_offset(x, picture.width, self.width);
+        let dy = resolve_frame_axis_offset(y, picture.height, self.height);
+        (add_origin_clamped(self.x, dx), add_origin_clamped(self.y, dy))
+    }
+}
+
+/// A Wayland output matched to the XWayland RandR output that shows the same monitor, with where
+/// it lies in each coordinate space. A fractional scale makes XWayland pixels neither logical nor
+/// screen pixels, so each space maps the picture by its own extent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XwaylandOutput {
+    /// The connector name the compositor and XWayland both give the output.
+    pub name: String,
+    /// The RandR output XWayland made for it.
+    pub randr_output: u32,
+    /// The output in the compositor's logical layout, where portal input lands.
+    pub logical: OutputRect,
+    /// The output's own pixels in its current mode, from its top-left corner.
+    pub screen: OutputRect,
+    /// The output on XWayland's root window, in X pixels.
+    pub xwayland: OutputRect,
+}
+
+/// Why a Wayland output has no XWayland output to draw on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoXwaylandOutput {
+    NotXwayland,
+    Unrelated,
+    InheritedConnection,
+    IncompleteLayout,
+    Unnamed,
+    Changed,
+    Missing,
+    Ambiguous,
+    Mismatch,
+    Query(String),
+}
+
+impl std::fmt::Display for NoXwaylandOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotXwayland => "the X server on $DISPLAY is not XWayland",
+            Self::Unrelated => "the XWayland on $DISPLAY does not belong to this Wayland compositor",
+            Self::InheritedConnection => "the inherited Wayland connection cannot be tied to the XWayland on $DISPLAY",
+            Self::IncompleteLayout => "the compositor reported an incomplete output layout",
+            Self::Unnamed => "the compositor gives its outputs no connector names to match",
+            Self::Changed => "the shared output or XWayland's outputs changed",
+            Self::Missing => "XWayland has no output named like the shared output",
+            Self::Ambiguous => "XWayland or the compositor names its outputs ambiguously",
+            Self::Mismatch => "XWayland's outputs do not line up with the compositor's",
+            Self::Query(reason) => reason,
+        })
+    }
+}
+
 /// A session stays bound to the same output and coordinate mapping, regardless of enumeration order.
 pub fn same_session_display(bound: &DisplayInfo, live: &DisplayInfo) -> bool {
     bound.id == live.id
@@ -599,6 +666,94 @@ fn reconcile_xwayland_alignment(
     Some(AlignmentWarning::Mismatch { index: idx, hint })
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone)]
+struct XwaylandCrtc {
+    outputs: Vec<(u32, String)>,
+    rect: OutputRect,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone)]
+struct XwaylandLayout {
+    xwayland: bool,
+    crtcs: Vec<XwaylandCrtc>,
+}
+
+impl From<&DisplayInfo> for OutputRect {
+    fn from(display: &DisplayInfo) -> Self {
+        Self { x: display.x, y: display.y, width: display.width, height: display.height }
+    }
+}
+
+/// Matches `bound` to its XWayland output by connector name, once the X server is XWayland, `bound`
+/// is still the live output it was, every compositor output has a connector name and exactly one
+/// XWayland output of that name and the reverse, and one scale takes every logical rectangle onto
+/// its XWayland rectangle.
+#[cfg(any(target_os = "linux", test))]
+fn match_xwayland_output(
+    bound: &DisplayInfo,
+    outputs: WaylandOutputs,
+    x11: &XwaylandLayout,
+) -> Result<XwaylandOutput, NoXwaylandOutput> {
+    if !x11.xwayland {
+        return Err(NoXwaylandOutput::NotXwayland);
+    }
+    let named: std::collections::BTreeSet<u32> =
+        outputs.raw.iter().filter(|raw| raw.protocol_name().is_some()).map(|raw| raw.id).collect();
+    let (wayland, _) = outputs.assemble();
+    if !wayland.geometry_authoritative {
+        return Err(NoXwaylandOutput::IncompleteLayout);
+    }
+    let live = wayland
+        .bound_output(bound)
+        .filter(|live| same_session_display(bound, live))
+        .ok_or(NoXwaylandOutput::Changed)?;
+    if wayland.displays.iter().any(|display| !named.contains(&display.id)) {
+        return Err(NoXwaylandOutput::Unnamed);
+    }
+    let mut outputs = BTreeMap::new();
+    for display in &wayland.displays {
+        if outputs.insert(display.name.as_str(), OutputRect::from(display)).is_some() {
+            return Err(NoXwaylandOutput::Ambiguous);
+        }
+    }
+    let mut monitors = BTreeMap::new();
+    for crtc in &x11.crtcs {
+        let [(id, name)] = crtc.outputs.as_slice() else { return Err(NoXwaylandOutput::Ambiguous) };
+        if monitors.insert(name.as_str(), (*id, crtc.rect)).is_some() {
+            return Err(NoXwaylandOutput::Ambiguous);
+        }
+    }
+    let &(randr_output, xwayland) = monitors.get(live.name.as_str()).ok_or(NoXwaylandOutput::Missing)?;
+    let logical = OutputRect::from(live);
+    let lined_up = monitors.keys().eq(outputs.keys())
+        && outputs.iter().all(|(name, &output)| same_scale((logical, xwayland), (output, monitors[name].1)));
+    if !lined_up {
+        return Err(NoXwaylandOutput::Mismatch);
+    }
+    let (width, height) = wayland.physical_sizes.get(&live.id).copied().ok_or(NoXwaylandOutput::IncompleteLayout)?;
+    Ok(XwaylandOutput {
+        name: live.name.clone(),
+        randr_output,
+        logical,
+        screen: OutputRect { x: 0, y: 0, width, height },
+        xwayland,
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn same_scale(reference: (OutputRect, OutputRect), (logical, xwayland): (OutputRect, OutputRect)) -> bool {
+    let (from, to) = (i128::from(reference.0.width), i128::from(reference.1.width));
+    let scales = |logical: i128, xwayland: i128| xwayland * from == logical * to;
+    from > 0
+        && to > 0
+        && scales(logical.x.into(), xwayland.x.into())
+        && scales(logical.y.into(), xwayland.y.into())
+        && scales(logical.width.into(), xwayland.width.into())
+        && scales(logical.height.into(), xwayland.height.into())
+}
+
 fn has_distinct_origins(displays: &[DisplayInfo]) -> bool {
     for (i, left) in displays.iter().enumerate() {
         if displays[i + 1..].iter().any(|right| (left.x, left.y) == (right.x, right.y)) {
@@ -660,6 +815,73 @@ pub fn list_displays() -> Result<Vec<DisplayInfo>, PlatformError> {
 
 pub fn primary_display() -> Result<DisplayInfo, PlatformError> {
     list_displays_detailed()?.primary_display()
+}
+
+/// Matches `bound`, a Wayland output from display discovery, to the XWayland output that shows the
+/// same monitor, for drawing only. Input and capture stay on Wayland.
+#[cfg(target_os = "linux")]
+pub fn xwayland_output(bound: &DisplayInfo) -> Result<XwaylandOutput, NoXwaylandOutput> {
+    if crate::detect_display_server() != DisplayServer::Wayland {
+        return Err(NoXwaylandOutput::Query("the session is not on Wayland".into()));
+    }
+    if !has_nonempty_env("DISPLAY") {
+        return Err(NoXwaylandOutput::Query("$DISPLAY is not set".into()));
+    }
+    if has_nonempty_env("WAYLAND_SOCKET") || wayland::has_inherited_connection() {
+        return Err(NoXwaylandOutput::InheritedConnection);
+    }
+    let deadline = std::time::Instant::now() + DISCOVERY_TIMEOUT;
+    let (outputs, compositor) =
+        wayland::list_compositor_outputs(deadline).map_err(|err| NoXwaylandOutput::Query(err.to_string()))?;
+    let (x11, server) = x11::list_xwayland_layout(deadline)?;
+    if !x11.xwayland {
+        return Err(NoXwaylandOutput::NotXwayland);
+    }
+    if !same_display_server(compositor, server) {
+        return Err(NoXwaylandOutput::Unrelated);
+    }
+    let again = wayland::list_compositor_outputs(deadline).map_err(|err| NoXwaylandOutput::Query(err.to_string()))?;
+    let outputs = unchanged_outputs((outputs, compositor), again)?;
+    match_xwayland_output(bound, outputs, &x11)
+}
+
+/// The compositor's outputs, read again after XWayland's, must be the ones read before them.
+#[cfg(any(target_os = "linux", test))]
+fn unchanged_outputs<Peer: PartialEq>(
+    first: (WaylandOutputs, Peer),
+    again: (WaylandOutputs, Peer),
+) -> Result<WaylandOutputs, NoXwaylandOutput> {
+    if first == again { Ok(first.0) } else { Err(NoXwaylandOutput::Changed) }
+}
+
+#[cfg(target_os = "linux")]
+fn socket_peer(socket: std::os::fd::BorrowedFd<'_>) -> Option<libc::pid_t> {
+    use std::os::fd::AsRawFd;
+    let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: peer and len are valid writable pointers for getsockopt(SO_PEERCRED).
+    let rc = unsafe {
+        libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut peer).cast(), &raw mut len)
+    };
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let complete = len as usize == std::mem::size_of::<libc::ucred>();
+    (rc == 0 && complete && peer.pid > 0 && peer.uid == uid).then_some(peer.pid)
+}
+
+#[cfg(target_os = "linux")]
+fn parent_process(pid: libc::pid_t) -> Option<libc::pid_t> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// XWayland belongs to the compositor that opened its socket or started it.
+#[cfg(target_os = "linux")]
+fn same_display_server(compositor: Option<libc::pid_t>, x11: Option<libc::pid_t>) -> bool {
+    match (compositor, x11) {
+        (Some(compositor), Some(x11)) => x11 == compositor || parent_process(x11) == Some(compositor),
+        _ => false,
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -777,7 +999,7 @@ fn discover_wayland(
 }
 
 #[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct RawWaylandOutput {
     id: u32,
     wl_x: i32,
@@ -800,6 +1022,10 @@ struct RawWaylandOutput {
 impl RawWaylandOutput {
     fn new(id: u32) -> Self {
         Self { id, ..Self::default() }
+    }
+
+    fn protocol_name(&self) -> Option<&str> {
+        non_empty(self.wl_name.as_deref()).or_else(|| non_empty(self.xdg_name.as_deref()))
     }
 
     fn transformed_physical_size(&self) -> Option<(u32, u32)> {
@@ -840,8 +1066,8 @@ impl RawWaylandOutput {
         };
 
         let (x, y) = self.xdg_position.unwrap_or((self.wl_x, self.wl_y));
-        let name = non_empty(self.wl_name.as_deref())
-            .or_else(|| non_empty(self.xdg_name.as_deref()))
+        let name = self
+            .protocol_name()
             .or_else(|| non_empty(self.wl_description.as_deref()))
             .or_else(|| non_empty(self.xdg_description.as_deref()))
             .map(str::to_owned)
@@ -862,7 +1088,7 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 struct WaylandOutputs {
     raw: Vec<RawWaylandOutput>,
     has_unbound_live_outputs: bool,
@@ -872,11 +1098,7 @@ struct WaylandOutputs {
 impl WaylandOutputs {
     fn assemble(self) -> (DisplayDiscovery, Option<u32>) {
         let scale = match self.raw.as_slice() {
-            [output]
-                if non_empty(output.wl_name.as_deref()).or_else(|| non_empty(output.xdg_name.as_deref())).is_some() =>
-            {
-                output.wl_scale.and_then(|s| u32::try_from(s).ok())
-            }
+            [output] if output.protocol_name().is_some() => output.wl_scale.and_then(|s| u32::try_from(s).ok()),
             _ => None,
         };
         (assemble_wayland_displays(self.raw, self.has_unbound_live_outputs), scale)
@@ -1166,7 +1388,7 @@ pub(crate) mod x11 {
     use std::collections::BTreeMap;
     use std::io::{self, IoSlice};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsFd, AsRawFd};
     #[cfg(test)]
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1185,8 +1407,8 @@ pub(crate) mod x11 {
 
     use super::net_deadline::{UnixTarget, connect_unix_with_deadline, poll_fd_io_cancellable, run_with_deadline};
     use super::{
-        DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, ensure_primary_display, has_distinct_origins,
-        sanitize_scale_factor,
+        DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, NoXwaylandOutput, OutputRect, XwaylandCrtc,
+        XwaylandLayout, ensure_primary_display, has_distinct_origins, sanitize_scale_factor,
     };
     use crate::PlatformError;
 
@@ -1618,6 +1840,79 @@ pub(crate) mod x11 {
         let root_fallback = Some((u32::from(screen.width_in_pixels), u32::from(screen.height_in_pixels)));
         Ok(assemble_x11_discovery(randr_monitors, root_fallback, screen_num, scale_factor))
     }
+
+    pub(super) fn list_xwayland_layout(
+        deadline: Instant,
+    ) -> Result<(XwaylandLayout, Option<libc::pid_t>), NoXwaylandOutput> {
+        let (conn, screen_num, _) =
+            connect_x11_with_deadline(deadline).map_err(|err| NoXwaylandOutput::Query(err.to_string()))?;
+        let server = super::socket_peer(conn.stream().inner.as_fd());
+        Ok((query_xwayland_layout(&conn, screen_num)?, server))
+    }
+
+    fn query_xwayland_layout<C: Connection>(conn: &C, screen_num: usize) -> Result<XwaylandLayout, NoXwaylandOutput> {
+        fn failed(what: &str, err: impl std::fmt::Display) -> NoXwaylandOutput {
+            NoXwaylandOutput::Query(format!("X11 {what} failed: {err}"))
+        }
+        let resources = |root| {
+            randr::get_screen_resources_current(conn, root)
+                .map_err(|e| failed("RandR GetScreenResourcesCurrent", e))?
+                .reply()
+                .map_err(|e| failed("RandR GetScreenResourcesCurrent", e))
+        };
+        if conn.extension_information("XWAYLAND").map_err(|e| failed("QueryExtension", e))?.is_none() {
+            return Ok(XwaylandLayout { xwayland: false, crtcs: Vec::new() });
+        }
+        let root = conn.setup().roots.get(screen_num).ok_or(NoXwaylandOutput::Query("no such X11 screen".into()))?.root;
+        let before = resources(root)?;
+        let config = before.config_timestamp;
+        let mut cookies = Vec::with_capacity(before.outputs.len());
+        for &output in &before.outputs {
+            let cookie = randr::get_output_info(conn, output, config).map_err(|e| failed("RandR GetOutputInfo", e))?;
+            cookies.push((output, cookie));
+        }
+        let replies: Vec<_> = cookies.into_iter().map(|(output, cookie)| (output, cookie.reply())).collect();
+        let mut names = BTreeMap::new();
+        let mut active = std::collections::BTreeSet::new();
+        for (output, info) in replies {
+            let info = info.map_err(|e| failed("RandR GetOutputInfo", e))?;
+            if info.status != randr::SetConfig::SUCCESS {
+                return Err(NoXwaylandOutput::Changed);
+            }
+            if info.crtc != 0 && info.connection == randr::Connection::CONNECTED {
+                active.insert(info.crtc);
+            }
+            names.insert(output, String::from_utf8_lossy(&info.name).into_owned());
+        }
+        let mut cookies = Vec::with_capacity(active.len());
+        for &crtc in &active {
+            cookies.push(randr::get_crtc_info(conn, crtc, config).map_err(|e| failed("RandR GetCrtcInfo", e))?);
+        }
+        let replies: Vec<_> = cookies.into_iter().map(|cookie| cookie.reply()).collect();
+        let mut crtcs = Vec::with_capacity(replies.len());
+        for info in replies {
+            let info = info.map_err(|e| failed("RandR GetCrtcInfo", e))?;
+            if info.status != randr::SetConfig::SUCCESS {
+                return Err(NoXwaylandOutput::Changed);
+            }
+            if info.width == 0 || info.height == 0 {
+                continue;
+            }
+            let outputs = info.outputs.iter().map(|id| (*id, names.get(id).cloned().unwrap_or_default())).collect();
+            let rect = OutputRect {
+                x: i32::from(info.x),
+                y: i32::from(info.y),
+                width: u32::from(info.width),
+                height: u32::from(info.height),
+            };
+            crtcs.push(XwaylandCrtc { outputs, rect });
+        }
+        let after = resources(root)?;
+        if (after.timestamp, after.config_timestamp) != (before.timestamp, before.config_timestamp) {
+            return Err(NoXwaylandOutput::Changed);
+        }
+        Ok(XwaylandLayout { xwayland: true, crtcs })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2030,6 +2325,14 @@ mod wayland {
         let conn = connect_wayland_display_with_deadline(deadline)?;
         let discovery = list_wayland_displays_from_connection(conn, deadline)?;
         Ok((discovery, false))
+    }
+
+    pub(super) fn list_compositor_outputs(
+        deadline: Instant,
+    ) -> Result<(WaylandOutputs, Option<libc::pid_t>), PlatformError> {
+        let conn = connect_wayland_display_with_deadline(deadline)?;
+        let compositor = super::socket_peer(conn.as_fd());
+        Ok((list_wayland_displays_from_connection(conn, deadline)?, compositor))
     }
 
     pub(super) fn list_wayland_displays_from_connection(
@@ -2460,6 +2763,204 @@ mod tests {
             x11.displays[0].width = width;
             reject(vec![gnome_output()], false, x11);
         }
+    }
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> OutputRect {
+        OutputRect { x, y, width, height }
+    }
+
+    fn crtc(id: u32, names: &[&str], rect: OutputRect) -> XwaylandCrtc {
+        XwaylandCrtc { outputs: names.iter().map(|name| (id, (*name).to_owned())).collect(), rect }
+    }
+
+    fn gnome_xwayland() -> XwaylandLayout {
+        XwaylandLayout { xwayland: true, crtcs: vec![crtc(10, &["HDMI-2"], rect(0, 0, 6144, 3456))] }
+    }
+
+    fn outputs(raw: Vec<RawWaylandOutput>) -> WaylandOutputs {
+        WaylandOutputs { raw, has_unbound_live_outputs: false }
+    }
+
+    fn bound_to(name: &str, raw: Vec<RawWaylandOutput>) -> DisplayInfo {
+        outputs(raw).assemble().0.displays.into_iter().find(|d| d.name == name).unwrap()
+    }
+
+    fn side_output() -> RawWaylandOutput {
+        RawWaylandOutput {
+            id: 8,
+            wl_name: Some("DP-1".into()),
+            wl_scale: Some(1),
+            xdg_position: Some((3072, 0)),
+            xdg_size: Some((1920, 1080)),
+            current_mode: Some((1920, 1080)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn maps_picture_pixels_into_logical_screen_and_xwayland_pixels_of_the_bound_output() {
+        let bound = bound_to("HDMI-2", vec![gnome_output()]);
+        let output = match_xwayland_output(&bound, outputs(vec![gnome_output()]), &gnome_xwayland()).unwrap();
+        assert_eq!(
+            output,
+            XwaylandOutput {
+                name: "HDMI-2".into(),
+                randr_output: 10,
+                logical: rect(0, 0, 3072, 1728),
+                screen: rect(0, 0, 3840, 2160),
+                xwayland: rect(0, 0, 6144, 3456),
+            }
+        );
+        let picture = PictureSize { width: 1280, height: 720 };
+        assert_eq!(output.logical.picture_pixel(885.0, 700.0, picture), (2124, 1680));
+        assert_eq!(output.screen.picture_pixel(885.0, 700.0, picture), (2655, 2100));
+        assert_eq!(output.xwayland.picture_pixel(885.0, 700.0, picture), (4248, 3360));
+        let (x, y) = bound.picture_point(885.0, 700.0, picture);
+        assert_eq!(bound.resolve_point(x, y, None), (2124, 1680));
+        assert_eq!(output.xwayland.picture_pixel(1280.0, 720.0, picture), (6143, 3455));
+        assert_eq!(output.xwayland.picture_pixel(-5.0, f64::NAN, picture), (0, 0));
+        assert_eq!(output.xwayland.picture_pixel(1.0, 1.0, picture), (5, 5));
+
+        let xdg_named = RawWaylandOutput { wl_name: None, xdg_name: Some("HDMI-2".into()), ..gnome_output() };
+        assert_eq!(match_xwayland_output(&bound, outputs(vec![xdg_named]), &gnome_xwayland()), Ok(output.clone()));
+
+        for (xwayland, same_as) in [(rect(0, 0, 3072, 1728), output.logical), (rect(0, 0, 3840, 2160), output.screen)] {
+            let x11 = XwaylandLayout { crtcs: vec![crtc(10, &["HDMI-2"], xwayland)], ..gnome_xwayland() };
+            let rescaled = match_xwayland_output(&bound, outputs(vec![gnome_output()]), &x11).unwrap();
+            assert_eq!(rescaled.xwayland, same_as);
+            assert_ne!(rescaled, output);
+        }
+
+        let two = || outputs(vec![gnome_output(), side_output()]);
+        let mut x11 = gnome_xwayland();
+        x11.crtcs.push(crtc(11, &["DP-1"], rect(6144, 0, 3840, 2160)));
+        let side = bound_to("DP-1", two().raw);
+        let output = match_xwayland_output(&side, two(), &x11).unwrap();
+        assert_eq!(output.randr_output, 11);
+        assert_eq!(
+            (output.logical, output.screen, output.xwayland),
+            (rect(3072, 0, 1920, 1080), rect(0, 0, 1920, 1080), rect(6144, 0, 3840, 2160))
+        );
+        assert_eq!(output.logical.picture_pixel(640.0, 360.0, picture), (4032, 540));
+        assert_eq!(output.xwayland.picture_pixel(640.0, 360.0, picture), (8064, 1080));
+    }
+
+    #[test]
+    fn xwayland_output_needs_xwayland_named_complete_outputs_and_the_bound_output_unchanged() {
+        let bound = bound_to("HDMI-2", vec![gnome_output()]);
+        let miss = |outputs: WaylandOutputs, bound: &DisplayInfo, x11: &XwaylandLayout| {
+            match_xwayland_output(bound, outputs, x11).unwrap_err()
+        };
+        let not_xwayland = XwaylandLayout { xwayland: false, ..gnome_xwayland() };
+        assert_eq!(miss(outputs(vec![gnome_output()]), &bound, &not_xwayland), NoXwaylandOutput::NotXwayland);
+
+        let unbound = WaylandOutputs { raw: vec![gnome_output()], has_unbound_live_outputs: true };
+        let estimated = outputs(vec![RawWaylandOutput { xdg_position: None, ..gnome_output() }]);
+        for incomplete in [unbound, estimated] {
+            assert_eq!(miss(incomplete, &bound, &gnome_xwayland()), NoXwaylandOutput::IncompleteLayout);
+        }
+
+        for label in [
+            RawWaylandOutput { wl_name: None, wl_description: Some("HDMI-2".into()), ..gnome_output() },
+            RawWaylandOutput { wl_name: None, xdg_description: Some("HDMI-2".into()), ..gnome_output() },
+            RawWaylandOutput { wl_name: Some(" ".into()), make: "HDMI-2".into(), ..gnome_output() },
+        ] {
+            let bound = bound_to("HDMI-2", vec![label.clone()]);
+            assert_eq!(miss(outputs(vec![label]), &bound, &gnome_xwayland()), NoXwaylandOutput::Unnamed);
+        }
+        let unnamed_side = RawWaylandOutput { wl_name: None, ..side_output() };
+        let mut x11 = gnome_xwayland();
+        x11.crtcs.push(crtc(11, &["Wayland-8"], rect(6144, 0, 3840, 2160)));
+        assert_eq!(miss(outputs(vec![gnome_output(), unnamed_side]), &bound, &x11), NoXwaylandOutput::Unnamed);
+
+        for changed in [
+            DisplayInfo { id: 8, ..bound.clone() },
+            DisplayInfo { name: "DP-1".into(), ..bound.clone() },
+            DisplayInfo { x: 1, ..bound.clone() },
+            DisplayInfo { width: 3071, ..bound.clone() },
+            DisplayInfo { scale_factor: 2.0, ..bound.clone() },
+        ] {
+            assert_eq!(miss(outputs(vec![gnome_output()]), &changed, &gnome_xwayland()), NoXwaylandOutput::Changed);
+        }
+        let rescaled = RawWaylandOutput { xdg_size: Some((2560, 1440)), ..gnome_output() };
+        assert_eq!(miss(outputs(vec![rescaled]), &bound, &gnome_xwayland()), NoXwaylandOutput::Changed);
+        assert_eq!(miss(outputs(vec![side_output()]), &bound, &gnome_xwayland()), NoXwaylandOutput::Changed);
+
+        let first = || (outputs(vec![gnome_output()]), Some(5344));
+        assert_eq!(unchanged_outputs(first(), first()), Ok(first().0));
+        let unscaled = RawWaylandOutput { wl_scale: Some(1), xdg_size: Some((3840, 2160)), ..gnome_output() };
+        let unscaled_xwayland =
+            XwaylandLayout { crtcs: vec![crtc(10, &["HDMI-2"], rect(0, 0, 3840, 2160))], ..gnome_xwayland() };
+        assert!(match_xwayland_output(&bound, outputs(vec![gnome_output()]), &unscaled_xwayland).is_ok());
+        for again in [
+            (outputs(vec![unscaled]), Some(5344)),
+            (outputs(vec![gnome_output(), side_output()]), Some(5344)),
+            (WaylandOutputs { raw: vec![gnome_output()], has_unbound_live_outputs: true }, Some(5344)),
+            (outputs(vec![RawWaylandOutput { id: 9, ..gnome_output() }]), Some(5344)),
+            (outputs(vec![gnome_output()]), Some(5345)),
+            (outputs(vec![gnome_output()]), None),
+        ] {
+            assert_eq!(unchanged_outputs(first(), again), Err(NoXwaylandOutput::Changed));
+        }
+    }
+
+    #[test]
+    fn xwayland_output_refuses_missing_ambiguous_and_mismatched_outputs() {
+        let bound = bound_to("HDMI-2", vec![gnome_output()]);
+        let miss = |raw: Vec<RawWaylandOutput>, crtcs: Vec<XwaylandCrtc>| {
+            match_xwayland_output(&bound, outputs(raw), &XwaylandLayout { xwayland: true, crtcs }).unwrap_err()
+        };
+        let gnome = || gnome_xwayland().crtcs.remove(0);
+        let side = || crtc(11, &["DP-1"], rect(6144, 0, 3840, 2160));
+        let one = || vec![gnome_output()];
+        let two = || vec![gnome_output(), side_output()];
+
+        assert_eq!(miss(one(), vec![]), NoXwaylandOutput::Missing);
+        assert_eq!(miss(one(), vec![crtc(10, &["XWAYLAND0"], gnome().rect)]), NoXwaylandOutput::Missing);
+
+        for crtcs in [
+            vec![gnome(), crtc(11, &["HDMI-2"], side().rect)],
+            vec![crtc(10, &["HDMI-2", "DP-1"], gnome().rect)],
+            vec![crtc(10, &[], gnome().rect)],
+            vec![gnome(), crtc(11, &[], side().rect)],
+        ] {
+            assert_eq!(miss(one(), crtcs), NoXwaylandOutput::Ambiguous);
+        }
+        let twin = RawWaylandOutput { wl_name: Some("HDMI-2".into()), ..side_output() };
+        assert_eq!(miss(vec![gnome_output(), twin], vec![gnome(), side()]), NoXwaylandOutput::Ambiguous);
+
+        for (raw, crtcs) in [
+            (one(), vec![gnome(), side()]),
+            (two(), vec![gnome()]),
+            (two(), vec![gnome(), crtc(11, &["DP-2"], side().rect)]),
+            (two(), vec![gnome(), crtc(11, &["DP-1"], rect(6144, 0, 1920, 1080))]),
+            (two(), vec![gnome(), crtc(11, &["DP-1"], rect(3072, 0, 3840, 2160))]),
+            (one(), vec![crtc(10, &["HDMI-2"], rect(0, 0, 6144, 3455))]),
+            (one(), vec![crtc(10, &["HDMI-2"], rect(1, 0, 6144, 3456))]),
+        ] {
+            assert_eq!(miss(raw, crtcs), NoXwaylandOutput::Mismatch);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xwayland_belongs_to_the_compositor_that_owns_its_socket_or_started_it() {
+        use std::os::fd::AsFd;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let pid = libc::pid_t::try_from(std::process::id()).unwrap();
+        assert_eq!(socket_peer(ours.as_fd()), Some(pid));
+        assert_eq!(socket_peer(theirs.as_fd()), Some(pid));
+        let parent = parent_process(pid).unwrap();
+        // SAFETY: getppid has no preconditions.
+        assert_eq!(parent, unsafe { libc::getppid() });
+        assert!(same_display_server(Some(pid), Some(pid)));
+        assert!(same_display_server(Some(parent), Some(pid)));
+        assert!(!same_display_server(Some(pid), Some(parent)));
+        assert!(!same_display_server(None, Some(pid)));
+        assert!(!same_display_server(Some(pid), None));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert_eq!(socket_peer(tcp.as_fd()), None);
     }
 
     #[cfg(target_os = "linux")]
