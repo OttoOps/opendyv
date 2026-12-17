@@ -166,7 +166,7 @@ mod linux {
 
     use super::*;
 
-    use crate::privacy::secrets::Scan;
+    use crate::privacy::secrets::{Matches, Scan};
 
     const TEXT: &str = "org.a11y.atspi.Text";
     const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
@@ -336,10 +336,13 @@ mod linux {
             }
             let proxy = || Ok::<_, ProbeError>(self.bus.with_proxy(&node.0, &node.1, timeout(self.deadline)?));
             let count = proxy()?.get::<i32>(TEXT, "CharacterCount")?;
-            let ranges = scanner.ranges(count, || {
+            let matches = scanner.matches(count, || {
                 let (text,): (String,) = proxy()?.method_call(TEXT, "GetText", (0i32, count))?;
                 Ok(text)
             })?;
+            let Matches::Ranges(ranges) = matches else {
+                return add(self.component(node, mode)?);
+            };
             for range in ranges {
                 let bounds: Result<Extents, _> =
                     proxy()?.method_call(TEXT, "GetRangeExtents", (range.start, range.end, mode));
@@ -521,6 +524,8 @@ mod linux {
             let calls = Arc::new(AtomicUsize::new(0));
             let fallback = Arc::new(AtomicBool::new(false));
             let no_range = fallback.clone();
+            let pem = Arc::new(AtomicBool::new(false));
+            let private_key = pem.clone();
             let active = enabled.clone();
             let reads = calls.clone();
             let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
@@ -532,11 +537,17 @@ mod linux {
                     if path.starts_with("/app") {
                         reads.fetch_add(1, Ordering::Relaxed);
                     }
+                    let text = if private_key.load(Ordering::Relaxed) {
+                        "-----BEGIN PRIVATE KEY-----\nsynthetic"
+                    } else {
+                        "😀 Bearer example"
+                    };
+                    let count = text.chars().count() as i32;
                     let reply = msg.method_return();
                     let result = match msg.member().unwrap().to_string().as_str() {
                         "Get" if path == "/app/ordinary" => {
                             assert_eq!(msg.read2::<String, String>().unwrap(), (TEXT.into(), "CharacterCount".into()));
-                            reply.append1(Variant(16i32))
+                            reply.append1(Variant(count))
                         }
                         "Get" => reply.append1(Variant(active.load(Ordering::Relaxed))),
                         "GetInterfaces" => {
@@ -544,8 +555,8 @@ mod linux {
                             reply.append1(vec![TEXT])
                         }
                         "GetText" => {
-                            assert_eq!(msg.read2::<i32, i32>().unwrap(), (0, 16));
-                            reply.append1("😀 Bearer example")
+                            assert_eq!(msg.read2::<i32, i32>().unwrap(), (0, count));
+                            reply.append1(text)
                         }
                         "GetRangeExtents" => {
                             assert_eq!(msg.read3::<i32, i32, u32>().unwrap(), (2, 16, 1));
@@ -608,6 +619,9 @@ mod linux {
             query.secrets = Some(SecretPatterns::default());
             assert_eq!(probe.read(query.clone()).unwrap().rects, [(WindowRect::new(122, 232, 41, 26), "Secret")]);
             fallback.store(true, Ordering::Relaxed);
+            assert_eq!(probe.read(query.clone()).unwrap().rects, [(WindowRect::new(102, 212, 76, 46), "Secret")]);
+            fallback.store(false, Ordering::Relaxed);
+            pem.store(true, Ordering::Relaxed);
             assert_eq!(probe.read(query.clone()).unwrap().rects, [(WindowRect::new(102, 212, 76, 46), "Secret")]);
             enabled.store(false, Ordering::Relaxed);
             assert!(probe.read(query).is_err());

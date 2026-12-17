@@ -114,13 +114,21 @@ mod scan {
     use std::ops::Range;
     use std::sync::LazyLock;
 
+    static PRIVATE_KEY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----").expect("PEM header"));
+
+    #[derive(Debug, PartialEq)]
+    pub(in crate::privacy) enum Matches {
+        Node,
+        Ranges(Vec<Range<i32>>),
+    }
+
     static SIGNATURES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         [
             r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
             r"(?i:bearer)[ \t]+[A-Za-z0-9._~+/-]+=*",
             r"(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]{16,}",
             r"AKIA[A-Z0-9]{16}",
-            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
             r"(?i:\b(?:[a-z_][a-z_0-9]*_(?:secret|token|key)|password))[ \t]*=[^\r\n]+",
         ]
         .map(|source| Regex::new(source).expect("built-in secret pattern"))
@@ -138,30 +146,33 @@ mod scan {
             Self { patterns, remaining: 64 * 1024, nodes: 256 }
         }
 
-        pub(in crate::privacy) fn ranges(
+        pub(in crate::privacy) fn matches(
             &mut self,
             count: i32,
             read: impl FnOnce() -> Result<String, ProbeError>,
-        ) -> Result<Vec<Range<i32>>, ProbeError> {
+        ) -> Result<Matches, ProbeError> {
             self.nodes = self.nodes.checked_sub(1).ok_or(ProbeError)?;
             let count = usize::try_from(count).map_err(|_| ProbeError)?;
             if count > self.remaining {
                 return Err(ProbeError);
             }
             if count == 0 {
-                return Ok(Vec::new());
+                return Ok(Matches::Ranges(Vec::new()));
             }
             let text = read()?;
             self.remaining = self.remaining.checked_sub(text.len()).ok_or(ProbeError)?;
             if text.chars().count() != count {
                 return Err(ProbeError);
             }
+            if PRIVATE_KEY.is_match(&text) {
+                return Ok(Matches::Node);
+            }
             let mut hits = Vec::new();
             for regex in SIGNATURES.iter().chain(self.patterns.0.iter().map(|p| &p.regex)) {
                 let mut start = 0;
                 while let Some(hit) = regex.find_at(&text, start) {
                     if hits.len() == 64 {
-                        return Ok(std::iter::once(0..count as i32).collect());
+                        return Ok(Matches::Node);
                     }
                     if hit.is_empty() {
                         return Err(ProbeError);
@@ -189,13 +200,13 @@ mod scan {
                 index = end;
                 offset
             };
-            Ok(merged.into_iter().map(|hit| character(hit.start)..character(hit.end)).collect())
+            Ok(Matches::Ranges(merged.into_iter().map(|hit| character(hit.start)..character(hit.end)).collect()))
         }
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(super) use scan::Scan;
+pub(super) use scan::{Matches, Scan};
 
 #[cfg(test)]
 mod tests {
@@ -205,7 +216,12 @@ mod tests {
     use std::ops::Range;
 
     fn ranges(patterns: &SecretPatterns, text: &str) -> Vec<Range<i32>> {
-        Scan::new(patterns).ranges(text.chars().count() as i32, || Ok(text.into())).unwrap()
+        let Matches::Ranges(hits) =
+            Scan::new(patterns).matches(text.chars().count() as i32, || Ok(text.into())).unwrap()
+        else {
+            panic!("expected range masking")
+        };
+        hits
     }
 
     #[test]
@@ -218,8 +234,6 @@ mod tests {
             "ghp_synthetic_example",
             "github_pat_synthetic_example",
             "AKIA0000000000000000",
-            "-----BEGIN RSA PRIVATE KEY-----",
-            "-----BEGIN PRIVATE KEY-----",
             "API_SECRET=example",
             "APP_TOKEN='two words'",
             "MY_KEY = example",
@@ -232,6 +246,18 @@ mod tests {
         assert!(
             ranges(&patterns, "ask-me ghp_short AKIA eyJdata PASSWORD_HINT=test -----BEGIN PUBLIC KEY-----").is_empty()
         );
+    }
+
+    #[test]
+    fn complete_and_unterminated_private_keys_cover_the_entire_node() {
+        let patterns = SecretPatterns::default();
+        for text in [
+            "prefix\n-----BEGIN RSA PRIVATE KEY-----\nsynthetic\n-----END RSA PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----\nsynthetic",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+        ] {
+            assert_eq!(Scan::new(&patterns).matches(text.len() as i32, || Ok(text.into())), Ok(Matches::Node));
+        }
     }
 
     #[test]
@@ -273,13 +299,13 @@ mod tests {
         let mut scan = Scan::new(&patterns);
         let mut empty = Scan::new(&patterns);
         for _ in 0..256 {
-            assert!(empty.ranges(0, || unreachable!()).unwrap().is_empty());
+            assert_eq!(empty.matches(0, || unreachable!()), Ok(Matches::Ranges(Vec::new())));
         }
-        assert_eq!(empty.ranges(0, || unreachable!()), Err(ProbeError));
-        assert_eq!(scan.ranges(65537, || unreachable!()), Err(ProbeError));
-        assert_eq!(scan.ranges(-1, || unreachable!()), Err(ProbeError));
-        assert_eq!(scan.ranges(4, || Ok("abc".into())), Err(ProbeError));
-        assert!(scan.ranges(16383, || Ok("😀".repeat(16383))).unwrap().is_empty());
-        assert_eq!(scan.ranges(1, || Ok("😀".into())), Err(ProbeError));
+        assert_eq!(empty.matches(0, || unreachable!()), Err(ProbeError));
+        assert_eq!(scan.matches(65537, || unreachable!()), Err(ProbeError));
+        assert_eq!(scan.matches(-1, || unreachable!()), Err(ProbeError));
+        assert_eq!(scan.matches(4, || Ok("abc".into())), Err(ProbeError));
+        assert_eq!(scan.matches(16383, || Ok("😀".repeat(16383))), Ok(Matches::Ranges(Vec::new())));
+        assert_eq!(scan.matches(1, || Ok("😀".into())), Err(ProbeError));
     }
 }
