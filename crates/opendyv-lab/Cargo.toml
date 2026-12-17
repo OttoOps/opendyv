@@ -49,8 +49,11 @@ reqwest.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 ab_glyph.workspace = true
 base64.workspace = true
+dbus.workspace = true
 epaint_default_fonts.workspace = true
 libc.workspace = true
 opendyv-platform = { path = "../opendyv-platform" }
+png.workspace = true
 shlex = "2"
+wayland-client.workspace = true
 x11rb.workspace = true

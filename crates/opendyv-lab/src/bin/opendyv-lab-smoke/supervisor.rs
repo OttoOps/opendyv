@@ -149,6 +149,10 @@ impl ExpectedDaemon {
         self.signal(libc::SIGINT)
     }
 
+    pub fn terminate(&self) -> Result<()> {
+        self.signal(libc::SIGTERM)
+    }
+
     fn signal(&self, signal: i32) -> Result<()> {
         if self.pid <= 1 || wait_nohang(self.pid)?.is_some() {
             bail!("{} exited before {}", self.name, signal_name(signal));

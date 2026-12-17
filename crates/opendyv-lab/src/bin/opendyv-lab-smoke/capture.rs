@@ -1,6 +1,6 @@
 use std::fmt;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use opendyv_lab::fiducial::{COLUMNS, Cell, Pattern, ROWS, Rgb};
 
 const XWD_HEADER_FIELDS: usize = 25;
@@ -206,6 +206,25 @@ pub fn parse_ppm(bytes: &[u8]) -> Result<Frame> {
     Frame::new(width, height, pixels)
 }
 
+pub fn parse_png(bytes: &[u8]) -> Result<Frame> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info()?;
+    let mut buffer = vec![0; reader.output_buffer_size().context("PNG is too large to decode")?];
+    let info = reader.next_frame(&mut buffer)?;
+    let channels = match info.color_type {
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        other => bail!("PNG color type {other:?} is not RGB or RGBA"),
+    };
+    let pixels = buffer[..info.line_size * info.height as usize]
+        .chunks_exact(info.line_size)
+        .flat_map(|line| line[..info.width as usize * channels].chunks_exact(channels))
+        .map(|pixel| Rgb::new(pixel[0], pixel[1], pixel[2]))
+        .collect();
+    Frame::new(info.width, info.height, pixels)
+}
+
 struct Channel {
     shift: u32,
     max: u32,
@@ -344,6 +363,27 @@ mod tests {
         let comparison = compare(&frame, &pattern).unwrap();
         assert!(comparison.matches(), "{comparison}");
         assert_eq!(comparison.checked, 64 * 40);
+    }
+
+    fn png(width: u32, height: u32, pixels: &[Rgb], alpha: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(if alpha { png::ColorType::Rgba } else { png::ColorType::Rgb });
+        let data: Vec<u8> =
+            pixels.iter().flat_map(|p| if alpha { vec![p.r, p.g, p.b, 255] } else { vec![p.r, p.g, p.b] }).collect();
+        encoder.write_header().unwrap().write_image_data(&data).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_png_of_the_pattern_matches_it_with_or_without_alpha() {
+        let pattern = Pattern::new(48, 30).unwrap();
+        for alpha in [false, true] {
+            let frame = parse_png(&png(48, 30, &pattern_pixels(&pattern), alpha)).unwrap();
+            let comparison = compare(&frame, &pattern).unwrap();
+            assert!(comparison.matches(), "alpha={alpha}: {comparison}");
+        }
+        assert!(parse_png(b"\x89PNG\r\n\x1a\n").is_err());
     }
 
     #[test]
