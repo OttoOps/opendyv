@@ -922,7 +922,10 @@ impl View {
         }
         let fresh = self.snapshot.as_ref().filter(|snapshot| snapshot.check_fresh(self.now, self.max_age).is_ok());
         let Some(snapshot) = fresh else { return blocked(BlockReason::WindowTrackingUnavailable) };
-        if !lens.shows_workspace_of(snapshot) {
+        if lens
+            .workspace_bounds(snapshot)
+            .is_some_and(|shown| !path.covered_by((0.0, 1.0), shown.into_iter().map(bounds)))
+        {
             return outside(None);
         }
         let mut above = Vec::new();
@@ -1078,7 +1081,7 @@ mod tests {
         provider: Arc<PrivacyMaskProvider>,
         windows: WindowSnapshotPublisher,
         driver_built: Arc<AtomicBool>,
-        shown: Mutex<Option<(Duration, Vec<WindowInfo>, bool)>>,
+        shown: Mutex<Option<(Duration, WindowQuery)>>,
     }
 
     impl Gated {
@@ -1147,13 +1150,9 @@ mod tests {
         /// Publishes the windows last shown again, as old as they were shown, as the tracker does
         /// between commands, so a command reads windows taken after the previous one's input.
         fn refresh(&self) {
-            if let Some((age, windows, focus_known)) = self.shown.lock().unwrap().clone() {
-                self.publish(Instant::now() - age, windows, focus_known);
+            if let Some((age, shown)) = self.shown.lock().unwrap().clone() {
+                self.windows.publish_query(WindowQuery { taken_at: Instant::now() - age, ..shown });
             }
-        }
-
-        fn publish(&self, taken_at: Instant, windows: Vec<WindowInfo>, focus_known: bool) {
-            self.windows.publish_query(WindowQuery { taken_at, focus_known, ..query(windows) });
         }
 
         fn fail_windows(&self, reason: &str) {
@@ -1183,8 +1182,12 @@ mod tests {
         }
 
         fn show_aged(&self, age: Duration, windows: Vec<WindowInfo>, focus_known: bool) {
-            *self.shown.lock().unwrap() = Some((age, windows.clone(), focus_known));
-            self.publish(Instant::now() - age, windows, focus_known);
+            self.show_query(age, WindowQuery { focus_known, ..query(windows) });
+        }
+
+        fn show_query(&self, age: Duration, shown: WindowQuery) {
+            *self.shown.lock().unwrap() = Some((age, shown));
+            self.refresh();
         }
 
         fn curtain(&self, on: bool) {
@@ -2778,18 +2781,26 @@ mod tests {
             let on = |id: u64, workspace: &str| WindowInfo { workspace: Some(workspace.into()), ..terminal(id) };
             slot.show(LensTarget::Workspace("2".into()), WindowRect::new(100, 50, 1920, 1080), frame(1920, 1080))
                 .unwrap();
-            let showing = |workspace: &str, windows: Vec<WindowInfo>| {
-                *gated.shown.lock().unwrap() = None;
-                let bounds = WindowRect::new(100, 50, 1920, 1080);
-                let shown_workspaces = vec![ShownWorkspace { name: workspace.into(), bounds }];
-                gated.windows.publish_query(WindowQuery { shown_workspaces, ..query(windows) });
+            let (lens_output, other_output) =
+                (WindowRect::new(100, 50, 1920, 1080), WindowRect::new(2020, 50, 1920, 1080));
+            let showing = |outputs: &[(&str, WindowRect)], windows: Vec<WindowInfo>| {
+                let shown_workspaces =
+                    outputs.iter().map(|&(name, bounds)| ShownWorkspace { name: name.into(), bounds }).collect();
+                gated.show_query(Duration::ZERO, WindowQuery { shown_workspaces, ..query(windows) });
             };
-            showing("2", vec![focused(on(5, "2")), on(6, "3")]);
+            showing(&[("2", lens_output)], vec![focused(on(5, "2")), on(6, "3")]);
             assert!(gated.line("type notes").await.ok);
-            showing("2", vec![on(5, "2"), focused(on(6, "3"))]);
+            gated.point_at(200, 200);
+            assert!(gated.line("click").await.ok, "bare desktop on the workspace takes a click");
+            gated.take_events();
+            showing(&[("2", lens_output)], vec![on(5, "2"), focused(on(6, "3"))]);
             refused(&gated.line("type notes").await, "outside_geofence");
-            showing("3", vec![focused(on(5, "2")), on(6, "3")]);
+            showing(&[("3", lens_output)], vec![focused(on(5, "2")), on(6, "3")]);
             refused(&gated.line("type notes").await, "outside_geofence");
+            showing(&[("3", lens_output), ("2", other_output)], vec![focused(on(5, "2")), on(6, "3")]);
+            refused(&gated.line("type notes").await, "outside_geofence");
+            refused(&gated.line("click").await, "outside_geofence");
+            assert_eq!(gated.take_events(), []);
             gated.show(vec![focused(on(5, "2")), on(6, "3")]);
             refused(&gated.line("type notes").await, "outside_geofence");
 

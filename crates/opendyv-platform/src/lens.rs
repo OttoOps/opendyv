@@ -266,12 +266,20 @@ impl Lens {
         windows.iter().zip(self.held(windows)).any(|(listed, held)| held && listed.id == window.id)
     }
 
-    /// Whether `snapshot` shows what the lens targets: always for a window or app lens, and for a
-    /// workspace lens only when the snapshot lists its workspace as shown.
-    pub(crate) fn shows_workspace_of(&self, snapshot: &WindowSnapshot) -> bool {
+    /// Where `snapshot` shows the workspace a workspace lens targets: the bounds of every output
+    /// the snapshot lists it as shown on, empty when it lists none, and `None` for a window or
+    /// app lens.
+    pub(crate) fn workspace_bounds(&self, snapshot: &WindowSnapshot) -> Option<Vec<WindowRect>> {
         match self.target() {
-            LensTarget::Workspace(name) => snapshot.shown_workspaces().iter().any(|shown| shown.name == *name),
-            _ => true,
+            LensTarget::Workspace(name) => Some(
+                snapshot
+                    .shown_workspaces()
+                    .iter()
+                    .filter(|shown| shown.name == *name)
+                    .map(|shown| shown.bounds)
+                    .collect(),
+            ),
+            _ => None,
         }
     }
 
@@ -288,7 +296,8 @@ impl Lens {
     /// differ across the snapshots count as moving, and so does any other window whose positions
     /// across the snapshots span part of the lens, since the pixels could have caught it between
     /// them. The session's own `overlay` window, which draws the annotations, is left out. A
-    /// workspace lens whose workspace a snapshot does not list as shown masks the whole lens.
+    /// workspace lens masks every part of the lens outside the outputs a snapshot lists its
+    /// workspace as shown on.
     pub(crate) fn cover(
         &self,
         area: WindowRect,
@@ -303,10 +312,10 @@ impl Lens {
         let hides_children = !self.scope.children && !matches!(self.target(), LensTarget::Workspace(_));
         for snapshot in snapshots {
             snapshot.check_fresh(pixels_at, limit)?;
-            if !self.shows_workspace_of(snapshot) {
-                let whole = ProtectedRect { rect: area, window: None, protection: Protection::outside_lens() };
-                if !cover.rects.contains(&whole) {
-                    cover.rects.push(whole);
+            for rect in self.workspace_bounds(snapshot).map_or_else(Vec::new, |shown| area.uncovered(&shown)) {
+                let outside = ProtectedRect { rect, window: None, protection: Protection::outside_lens() };
+                if !cover.rects.contains(&outside) {
+                    cover.rects.push(outside);
                 }
             }
             let windows = snapshot.windows();
