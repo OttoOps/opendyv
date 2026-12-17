@@ -27,7 +27,8 @@ use pw::stream::{StreamFlags, StreamRc, StreamState};
 use pw::types::ObjectType;
 
 use super::{
-    CaptureBackend, CaptureTarget, CapturedFrame, OpenedBackend, PipeWireStreamIdentity, resolve_capture_target,
+    CaptureBackend, CaptureSource, CaptureTarget, CapturedFrame, OpenedBackend, PipeWireStreamIdentity,
+    resolve_capture_target,
 };
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, DisplayWarnings, has_nonempty_env};
@@ -55,6 +56,7 @@ const DBUS_WAIT_SLICE: Duration = Duration::from_millis(100);
 const MAX_DBUS_DRAIN_MESSAGES: usize = 256;
 
 const SOURCE_TYPE_MONITOR: u32 = 1;
+const SOURCE_TYPE_WINDOW: u32 = 2;
 const CURSOR_MODE_HIDDEN: u32 = 1;
 const CURSOR_MODE_EMBEDDED: u32 = 2;
 
@@ -287,6 +289,49 @@ pub(super) fn select_cursor_mode(available_cursor_modes: Option<u32>) -> Option<
 
 pub(super) fn select_persist_mode(portal_version: Option<u32>) -> Option<u32> {
     (portal_version.unwrap_or(0) >= 4).then_some(0)
+}
+
+/// The ScreenCast `types` to ask `SelectSources` for: monitors for full-monitor capture, and
+/// windows only for a portal window lens. A portal that does not advertise the type, or a window
+/// lens on a portal that advertises no types at all, fails before any chooser shows.
+pub(super) fn select_source_types(
+    available_source_types: Option<u32>,
+    source: CaptureSource,
+) -> Result<u32, PlatformError> {
+    match (source, available_source_types) {
+        (CaptureSource::Monitor, Some(types)) if types & SOURCE_TYPE_MONITOR == 0 => {
+            Err(PlatformError::Capture(format!(
+                "XDG Desktop Portal ScreenCast does not advertise monitor capture (AvailableSourceTypes={types:#x})"
+            )))
+        }
+        (CaptureSource::Monitor, _) => Ok(SOURCE_TYPE_MONITOR),
+        (CaptureSource::PortalWindow, Some(types)) if types & SOURCE_TYPE_WINDOW != 0 => Ok(SOURCE_TYPE_WINDOW),
+        (CaptureSource::PortalWindow, types) => Err(PlatformError::Capture(format!(
+            "XDG Desktop Portal ScreenCast does not advertise window capture (AvailableSourceTypes={}); \
+             a portal window lens needs a compositor whose portal shares single windows, such as GNOME or KDE",
+            types.map_or_else(|| "unreported".to_owned(), |types| format!("{types:#x}"))
+        ))),
+    }
+}
+
+/// The `SelectSources` options for one source of `source_types`.
+pub(super) fn select_sources_options(
+    handle_token: &str,
+    source_types: u32,
+    available_cursor_modes: Option<u32>,
+    portal_version: Option<u32>,
+) -> PropMap {
+    let mut options: PropMap = HashMap::new();
+    options.insert("handle_token".into(), Variant(Box::new(handle_token.to_owned())));
+    options.insert("types".into(), Variant(Box::new(source_types)));
+    options.insert("multiple".into(), Variant(Box::new(false)));
+    if let Some(cursor_mode) = select_cursor_mode(available_cursor_modes) {
+        options.insert("cursor_mode".into(), Variant(Box::new(cursor_mode)));
+    }
+    if let Some(persist_mode) = select_persist_mode(portal_version) {
+        options.insert("persist_mode".into(), Variant(Box::new(persist_mode)));
+    }
+    options
 }
 
 fn portal_request_object_path(unique_name: &str, handle_token: &str) -> String {
@@ -602,6 +647,59 @@ pub(super) fn reconcile_portal_stream_display(
 
     let initial_source_size = discovery.physical_size(&matched);
     Ok((matched, initial_source_size))
+}
+
+/// Reconciles the stream a portal window lens gets from `org.freedesktop.portal.ScreenCast::Start`:
+/// it must say it is a window (`source_type` 2), and the session stays bound to the display
+/// `target` names, which input goes to. The portal reports a stream's `position` only for
+/// monitors, and only once, so a window's is never trusted as where it lies on the desktop.
+pub(super) fn reconcile_portal_window_stream(
+    discovery: &DisplayDiscovery,
+    target: &CaptureTarget,
+    stream: &PortalStreamInfo,
+) -> Result<DisplayInfo, PlatformError> {
+    if discovery.displays.is_empty() {
+        return Err(PlatformError::NoDisplay);
+    }
+    if discovery.coordinate_space != DisplayCoordinateSpace::Logical {
+        return Err(PlatformError::Capture(
+            "Wayland ScreenCast capture requires native Wayland display discovery (logical coordinates); \
+             refusing to bind a portal window lens against X11/$DISPLAY fallback geometry"
+                .into(),
+        ));
+    }
+    if !discovery.has_portal_layout() {
+        return Err(PlatformError::Capture("Cannot verify the native Wayland monitor layout".into()));
+    }
+    match stream.source_type {
+        Some(SOURCE_TYPE_WINDOW) => {}
+        Some(source_type) => {
+            return Err(PlatformError::Capture(format!(
+                "Wayland portal returned source_type={source_type} for a portal window lens (window capture is \
+                 {SOURCE_TYPE_WINDOW}); refusing to stream a monitor or region as a window"
+            )));
+        }
+        None => {
+            return Err(PlatformError::Capture(format!(
+                "Wayland portal stream (node={}) did not report its source_type, so it cannot be confirmed as \
+                 a window; refusing it as a portal window lens",
+                stream.node_id
+            )));
+        }
+    }
+    if let Some((w, h)) = stream.size
+        && (w <= 0 || h <= 0)
+    {
+        return Err(PlatformError::Capture(format!(
+            "Wayland portal returned invalid stream size ({w}x{h}) for PipeWire node {}",
+            stream.node_id
+        )));
+    }
+    let requested = resolve_capture_target(discovery, target)?;
+    if let CaptureTarget::Display(expected) = target {
+        verify_wayland_display_unchanged(expected, &requested)?;
+    }
+    Ok(requested)
 }
 
 /// Verifies that a monitor matched against live discovery still matches the bound display identity,
@@ -1164,7 +1262,10 @@ pub(super) fn validate_portal_stream_for_version(
     Ok(())
 }
 
-fn open_portal_screencast(cancel: Option<&AtomicBool>) -> Result<OpenedPortalStream, PlatformError> {
+fn open_portal_screencast(
+    source: CaptureSource,
+    cancel: Option<&AtomicBool>,
+) -> Result<OpenedPortalStream, PlatformError> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err(PlatformError::Capture("capture shutdown cancelled Wayland portal startup".into()));
     }
@@ -1203,14 +1304,13 @@ fn open_portal_screencast(cancel: Option<&AtomicBool>) -> Result<OpenedPortalStr
     let version = props.get("version").and_then(|v| extract_u32(v));
     let available_source_types = props.get("AvailableSourceTypes").and_then(|v| extract_u32(v));
     let available_cursor_modes = props.get("AvailableCursorModes").and_then(|v| extract_u32(v));
-    if let Some(types) = available_source_types
-        && (types & SOURCE_TYPE_MONITOR) == 0
-    {
-        owner_watch.remove(&conn);
-        return Err(PlatformError::Capture(format!(
-            "XDG Desktop Portal ScreenCast does not advertise monitor capture (AvailableSourceTypes={types:#x})"
-        )));
-    }
+    let source_types = match select_source_types(available_source_types, source) {
+        Ok(types) => types,
+        Err(err) => {
+            owner_watch.remove(&conn);
+            return Err(err);
+        }
+    };
 
     // 1. CreateSession
     let create_token = next_handle_token("create");
@@ -1265,16 +1365,7 @@ fn open_portal_screencast(cancel: Option<&AtomicBool>) -> Result<OpenedPortalStr
 
     // 2. SelectSources
     let select_token = next_handle_token("select");
-    let mut select_opts: PropMap = HashMap::new();
-    select_opts.insert("handle_token".into(), Variant(Box::new(select_token.clone())));
-    select_opts.insert("types".into(), Variant(Box::new(SOURCE_TYPE_MONITOR)));
-    select_opts.insert("multiple".into(), Variant(Box::new(false)));
-    if let Some(cursor_mode) = select_cursor_mode(available_cursor_modes) {
-        select_opts.insert("cursor_mode".into(), Variant(Box::new(cursor_mode)));
-    }
-    if let Some(persist_mode) = select_persist_mode(version) {
-        select_opts.insert("persist_mode".into(), Variant(Box::new(persist_mode)));
-    }
+    let select_opts = select_sources_options(&select_token, source_types, available_cursor_modes, version);
 
     let select_resp = call_portal_request(
         &session.conn,
@@ -2144,6 +2235,7 @@ struct WaylandPipeWireBackend {
     cmd_tx: Option<pw::channel::Sender<PwCommand>>,
     worker: Option<JoinHandle<()>>,
     target: CaptureTarget,
+    source: CaptureSource,
     stream_info: PortalStreamInfo,
     bound_display: DisplayInfo,
     received: Cell<Option<Instant>>,
@@ -2202,7 +2294,10 @@ impl WaylandPipeWireBackend {
         discover: impl FnOnce(&mut DisplayWarnings) -> Result<DisplayDiscovery, PlatformError>,
     ) -> Result<(), PlatformError> {
         let discovery = discover(&mut self.warnings.borrow_mut()).map_err(annotate_wayland_capture_error)?;
-        let (live_display, _) = reconcile_portal_stream_display(&discovery, &self.target, &self.stream_info)?;
+        let live_display = match self.source {
+            CaptureSource::Monitor => reconcile_portal_stream_display(&discovery, &self.target, &self.stream_info)?.0,
+            CaptureSource::PortalWindow => reconcile_portal_window_stream(&discovery, &self.target, &self.stream_info)?,
+        };
         verify_wayland_display_unchanged(&self.bound_display, &live_display)
     }
 
@@ -2354,6 +2449,7 @@ fn annotate_wayland_capture_error(err: PlatformError) -> PlatformError {
 
 pub(super) fn open_wayland_backend(
     target: &CaptureTarget,
+    source: CaptureSource,
     cancel: Option<&AtomicBool>,
 ) -> Result<OpenedBackend, PlatformError> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
@@ -2371,13 +2467,22 @@ pub(super) fn open_wayland_backend(
     // Validate the requested target before prompting the user with a portal consent dialog.
     let requested_before = resolve_capture_target(&discovery_before, target)?;
 
-    let opened_portal = open_portal_screencast(cancel).map_err(annotate_wayland_capture_error)?;
+    let opened_portal = open_portal_screencast(source, cancel).map_err(annotate_wayland_capture_error)?;
 
     // Re-query Wayland outputs AFTER `Start` returns so an output swap or layout change while the
     // portal dialog was open cannot match a stale snapshot to the wrong monitor.
     let discovery_after = warnings.discover().map_err(annotate_wayland_capture_error)?;
-    let (matched_display, fallback_source_size) =
-        reconcile_portal_stream_display(&discovery_after, target, &opened_portal.stream)?;
+    let (matched_display, fallback_source_size) = match source {
+        CaptureSource::Monitor => reconcile_portal_stream_display(&discovery_after, target, &opened_portal.stream)?,
+        CaptureSource::PortalWindow => {
+            let display = reconcile_portal_window_stream(&discovery_after, target, &opened_portal.stream)?;
+            let size = opened_portal
+                .stream
+                .size
+                .map_or_else(|| discovery_after.physical_size(&display), |(w, h)| (w as u32, h as u32));
+            (display, size)
+        }
+    };
     verify_wayland_display_unchanged(&requested_before, &matched_display)?;
 
     let node_id = opened_portal.stream.node_id;
@@ -2406,6 +2511,7 @@ pub(super) fn open_wayland_backend(
         cmd_tx: Some(cmd_tx),
         worker: Some(worker),
         target: target.clone(),
+        source,
         stream_info,
         bound_display: matched_display.clone(),
         received: Cell::new(None),
@@ -2429,7 +2535,8 @@ pub(super) fn open_wayland_backend(
         u32::try_from(first_frame.height).unwrap_or(fallback_source_size.1),
     );
     tracing::debug!(
-        "Opened Wayland Portal/PipeWire capture for {} (node={}, stream={}x{}, logical={}x{} @ {},{}, scale={})",
+        "Opened Wayland Portal/PipeWire {:?} capture for {} (node={}, stream={}x{}, logical={}x{} @ {},{}, scale={})",
+        source,
         matched_display.name,
         node_id,
         initial_source_size.0,
@@ -2858,6 +2965,144 @@ mod tests {
         assert!(reconcile_portal_stream_display(&x11_fallback, &CaptureTarget::Primary, &bare_stream).is_err());
     }
 
+    fn types_asked(options: &PropMap) -> Option<u32> {
+        options.get("types").and_then(|types| extract_u32(types))
+    }
+
+    #[test]
+    fn a_portal_window_lens_asks_for_window_capture_only_where_the_portal_advertises_it() {
+        let both = SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW;
+        let window = select_source_types(Some(both), CaptureSource::PortalWindow).unwrap();
+        assert_eq!(window, SOURCE_TYPE_WINDOW);
+        let options = select_sources_options("tok", window, Some(CURSOR_MODE_EMBEDDED), Some(5));
+        assert_eq!(types_asked(&options), Some(SOURCE_TYPE_WINDOW), "SelectSources asks for windows alone");
+        assert_eq!(options.get("multiple").and_then(|multiple| multiple.as_u64()), Some(0));
+        assert_eq!(options.get("handle_token").and_then(|token| token.as_str()), Some("tok"));
+        assert_eq!(options.get("cursor_mode").and_then(|mode| extract_u32(mode)), Some(CURSOR_MODE_EMBEDDED));
+
+        for unadvertised in [Some(SOURCE_TYPE_MONITOR), Some(0), None] {
+            let err = select_source_types(unadvertised, CaptureSource::PortalWindow).unwrap_err();
+            assert!(err.to_string().contains("does not advertise window capture"), "{unadvertised:?}: {err}");
+            assert!(err.to_string().contains("GNOME or KDE"), "{err}");
+        }
+
+        for (available, asked) in [(Some(both), SOURCE_TYPE_MONITOR), (None, SOURCE_TYPE_MONITOR)] {
+            let monitor = select_source_types(available, CaptureSource::Monitor).unwrap();
+            assert_eq!(monitor, asked, "monitor capture never asks for windows");
+            assert_eq!(types_asked(&select_sources_options("tok", monitor, None, None)), Some(SOURCE_TYPE_MONITOR));
+        }
+        let err = select_source_types(Some(SOURCE_TYPE_WINDOW), CaptureSource::Monitor).unwrap_err();
+        assert!(err.to_string().contains("does not advertise monitor capture"));
+    }
+
+    #[test]
+    fn a_window_stream_is_accepted_only_by_a_portal_window_lens() {
+        let discovery = multi_monitor_discovery();
+        let primary = discovery.displays[0].clone();
+        let window_stream = PortalStreamInfo {
+            node_id: 51,
+            pipewire_serial: Some("5151".into()),
+            position: None,
+            size: Some((900, 640)),
+            source_type: Some(SOURCE_TYPE_WINDOW),
+            mapping_id: None,
+        };
+
+        let bound = reconcile_portal_window_stream(&discovery, &CaptureTarget::Primary, &window_stream).unwrap();
+        assert_eq!(bound, primary, "the lens binds the session's display, which input goes to");
+        let edp = CaptureTarget::Display(discovery.displays[1].clone());
+        assert_eq!(reconcile_portal_window_stream(&discovery, &edp, &window_stream).unwrap().name, "eDP-1");
+        let placed = PortalStreamInfo { position: Some((40, 30)), ..window_stream.clone() };
+        assert_eq!(
+            reconcile_portal_window_stream(&discovery, &CaptureTarget::Primary, &placed).unwrap(),
+            primary,
+            "a reported window position binds nothing"
+        );
+        let sizeless = PortalStreamInfo { size: None, ..window_stream.clone() };
+        reconcile_portal_window_stream(&discovery, &CaptureTarget::Primary, &sizeless).unwrap();
+
+        let err = reconcile_portal_stream_display(&discovery, &CaptureTarget::Primary, &window_stream).unwrap_err();
+        assert!(err.to_string().contains("source_type=2"), "monitor capture still refuses a window: {err}");
+
+        for (source_type, says) in [
+            (Some(SOURCE_TYPE_MONITOR), "source_type=1"),
+            (Some(4), "source_type=4"),
+            (None, "did not report its source_type"),
+        ] {
+            let stream = PortalStreamInfo { source_type, ..window_stream.clone() };
+            let err = reconcile_portal_window_stream(&discovery, &CaptureTarget::Primary, &stream).unwrap_err();
+            assert!(err.to_string().contains(says), "{source_type:?}: {err}");
+        }
+        let empty = PortalStreamInfo { size: Some((0, 640)), ..window_stream.clone() };
+        assert!(reconcile_portal_window_stream(&discovery, &CaptureTarget::Primary, &empty).is_err());
+
+        let moved = CaptureTarget::Display(DisplayInfo { x: 10, ..primary });
+        assert!(reconcile_portal_window_stream(&discovery, &moved, &window_stream).is_err());
+        let mut x11_fallback = discovery.clone();
+        x11_fallback.coordinate_space = DisplayCoordinateSpace::Physical;
+        assert!(reconcile_portal_window_stream(&x11_fallback, &CaptureTarget::Primary, &window_stream).is_err());
+        let no_outputs = DisplayDiscovery { displays: Vec::new(), ..discovery };
+        assert!(matches!(
+            reconcile_portal_window_stream(&no_outputs, &CaptureTarget::Primary, &window_stream),
+            Err(PlatformError::NoDisplay)
+        ));
+    }
+
+    #[test]
+    fn a_window_capture_keeps_checking_the_display_it_is_bound_to() {
+        let discovery = multi_monitor_discovery();
+        let mut backend = test_backend();
+        backend.source = CaptureSource::PortalWindow;
+        backend.stream_info = PortalStreamInfo {
+            node_id: 51,
+            pipewire_serial: Some("5151".into()),
+            position: None,
+            size: Some((900, 640)),
+            source_type: Some(SOURCE_TYPE_WINDOW),
+            mapping_id: None,
+        };
+        backend.verify_topology_with(|_| Ok(discovery.clone())).unwrap();
+        let mut moved = discovery.clone();
+        moved.displays[0].width = 2560;
+        let err = backend.verify_topology_with(|_| Ok(moved)).unwrap_err();
+        assert!(err.to_string().contains("layout changed while capturing"), "{err}");
+
+        backend.source = CaptureSource::Monitor;
+        assert!(backend.verify_topology_with(|_| Ok(discovery)).is_err(), "a monitor capture refuses the window");
+    }
+
+    #[test]
+    fn dbus_window_stream_response_parses_its_source_type_without_a_position() {
+        let mut msg =
+            Message::new_signal("/org/freedesktop/portal/desktop/request/1_2/tok", PORTAL_REQUEST_IFACE, "Response")
+                .unwrap();
+        let mut stream_props: PropMap = HashMap::new();
+        stream_props.insert("size".into(), Variant(Box::new((900i32, 640i32))));
+        stream_props.insert("source_type".into(), Variant(Box::new(SOURCE_TYPE_WINDOW)));
+        stream_props.insert("id".into(), Variant(Box::new("window-token".to_owned())));
+        let streams: Vec<(u32, PropMap)> = vec![(51u32, stream_props)];
+        let mut results: PropMap = HashMap::new();
+        results.insert("streams".into(), Variant(Box::new(streams)));
+        msg.append_all((0u32, results));
+
+        let (code, decoded): (u32, PropMap) = msg.read2().unwrap();
+        let parsed = parse_portal_response(code, &decoded);
+        assert_eq!(
+            parsed.streams,
+            vec![PortalStreamInfo {
+                node_id: 51,
+                pipewire_serial: None,
+                position: None,
+                size: Some((900, 640)),
+                source_type: Some(SOURCE_TYPE_WINDOW),
+                mapping_id: Some("window-token".into()),
+            }]
+        );
+        let discovery = multi_monitor_discovery();
+        reconcile_portal_window_stream(&discovery, &CaptureTarget::Primary, &parsed.streams[0]).unwrap();
+        assert!(reconcile_portal_stream_display(&discovery, &CaptureTarget::Primary, &parsed.streams[0]).is_err());
+    }
+
     #[test]
     fn portal_owner_loss_and_dbus_object_absence_checks_are_strict() {
         assert!(is_portal_owner_lost(":1.42", PORTAL_BUS_NAME, ":1.42", ""));
@@ -3029,6 +3274,7 @@ mod tests {
             cmd_tx: None,
             worker: None,
             target: CaptureTarget::Primary,
+            source: CaptureSource::Monitor,
             stream_info: PortalStreamInfo {
                 node_id: 10,
                 pipewire_serial: Some("99".into()),

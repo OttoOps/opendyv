@@ -1710,11 +1710,12 @@ impl DesktopCommandExecutor {
                 let display = &self.config.display;
                 return Ok(Some(match self.lens().and_then(|lens| lens.load()) {
                     None => format!("display={}x{} os={os}", display.width, display.height),
-                    Some(lens) => match lens.transform() {
-                        Some(lens) => {
-                            format!("display={}x{} os={os} lens=active", lens.encoded().width, lens.encoded().height)
+                    Some(lens) => match (lens.encoded(), lens.is_unanchored()) {
+                        (Some(size), false) => format!("display={}x{} os={os} lens=active", size.width, size.height),
+                        (Some(size), true) => {
+                            format!("display={}x{} os={os} lens=watch_only", size.width, size.height)
                         }
-                        None => format!("display=none os={os} lens=paused"),
+                        (None, _) => format!("display=none os={os} lens=paused"),
                     },
                 }));
             }

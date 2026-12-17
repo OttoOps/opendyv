@@ -27,7 +27,7 @@ pub use audio::{
     StereoResampler, probe_audio_devices,
 };
 pub use capture::{
-    AnnexBFrameInfo, CaptureGeometry, CaptureTarget, EncodedVideoFrame, H264ScreenCapturer, H264SpsInfo,
+    AnnexBFrameInfo, CaptureGeometry, CaptureSource, CaptureTarget, EncodedVideoFrame, H264ScreenCapturer, H264SpsInfo,
     inspect_annex_b_frame, parse_annex_b_sps,
 };
 pub use display::{
