@@ -14,7 +14,7 @@ mod raster;
 
 pub use desktop::{
     AnnotationCapability, DesktopOverlay, MIN_SCREEN_DRAG, OverlayLink, SELECT_TIMEOUT, SELECTING_LABEL,
-    ScreenSelector, Selection, ZoneBorder, probe_desktop_annotations, probe_screen_mask_tools,
+    ScreenSelector, Selection, ZoneBorder, probe_desktop_annotations, probe_screen_mask_tools, screen_selection,
 };
 use erase::Eraser;
 pub(crate) use raster::{Annotations, OverlayArea};
