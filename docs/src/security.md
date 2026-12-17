@@ -406,7 +406,9 @@ and refuses input aimed at them:
   password, key, token and secret assignments. You can
   [add your own patterns](cli.md#privacy-options).
   The scanner gives the masker the bounds of each match, or the whole
-  text box if the application can't locate the match. It discards the text.
+  text box if the application can't locate the match. A PEM private key
+  header hides the whole text box because the key can span several lines.
+  The scanner discards the text.
   A token split across nodes, drawn as an image or displayed between scans
   can still show through. Deny the window if you need to hide all its contents.
 - Both detectors skip processes that own protected windows and cover their
