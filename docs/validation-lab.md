@@ -169,13 +169,18 @@ The runner then checks the session in this order.
    for a 3072x1728 stage on a 3840x2160 mode.
 2. A child lists the Wayland globals and starts `DesktopOverlay` on the
    primary display. `zwlr_layer_shell_v1` must be absent and `xdg_wm_base`
-   present. The run reports the overlay backend, or the overlay's refusal,
-   which is what GNOME gives today.
-3. Display discovery over Wayland must report one display at 0,0, 3072x1728,
-   in logical coordinates.
-4. Xwayland must hold a display that GNOME Shell locked, and RandR on it
-   must report 6144x3456 at 0,0. Mutter scales Xwayland clients natively, so
+   present, and the overlay must refuse to start for lack of
+   `wlr-layer-shell`.
+3. Xwayland must hold a display that GNOME Shell locked, and RandR on it
+   must report one monitor, 6144x3456 at 0,0, in physical coordinates and
+   as authoritative geometry. Mutter scales Xwayland clients natively, so
    X11 sees the logical size at the next whole scale, 2.
+4. With both `WAYLAND_DISPLAY` and Xwayland's `DISPLAY` set, as for a client
+   in a real GNOME session, display discovery must report one display at
+   0,0, 3072x1728, in logical coordinates at scale 1.25, and must match it to
+   Xwayland's monitor closely enough to be authoritative for portal input.
+   The run also reports whether the layout is authoritative for input in X11
+   coordinates, which a fractional scale rules out today.
 5. A GTK 4 target written in GJS, `gnome/target.js`, opens fullscreen as a
    native Wayland client and fills itself with `#204060`. It logs each size
    GTK gives it; the run waits for a fullscreen 3072x1728 surface at scale
@@ -184,8 +189,9 @@ The runner then checks the session in this order.
 6. The runner calls `org.gnome.Shell.Screenshot` and requires a 3840x2160
    PNG in which every pixel is the target's fill. It saves the capture in the
    work directory as `capture-gnome-baseline.png`.
-7. It lists the devices GNOME Shell and its children hold open, and fails
-   if any is under `/dev/input`, `/dev/uinput` or a `/dev/dri/card*` KMS node.
+7. It lists the devices that every process of the session holds open at
+   that moment, and fails if any is under `/dev/input`, `/dev/uinput` or a
+   `/dev/dri/card*` KMS node.
 8. It stops the target, sends GNOME Shell SIGTERM, and requires a clean exit
    that removes its Xwayland locks and sockets.
 
@@ -698,8 +704,10 @@ service directories, so neither bus can activate a host service such as
 GVFS, Evolution or GNOME Online Accounts. `Shell.Screenshot` answers only
 callers that GNOME Shell trusts, so the runner owns
 `org.gnome.SettingsDaemon.MediaKeys` on the private bus and calls from that
-name. This avoids GNOME Shell's unsafe mode. The runner fails if GNOME Shell or
-any of its children holds an input device, `/dev/uinput` or a KMS node open.
+name. This avoids GNOME Shell's unsafe mode. The runner fails if any process
+of the session holds an input device, `/dev/uinput` or a KMS node open when
+it checks, after the capture. The check cannot see a device that a process
+opened and closed again before then.
 In the container GNOME Shell renders on the CPU with no device at all. A
 native run uses the host GPU's render node, which draws off screen and cannot
 change what the host displays.
@@ -707,8 +715,9 @@ change what the host displays.
 Mutter starts Xwayland on two free display numbers and puts its lock files
 and sockets in `/tmp` and `/tmp/.X11-unix`, which a native run shares with
 the host. GNOME Shell removes them when it exits on SIGTERM, and the run
-fails if they stay. If GNOME Shell is killed instead, the lock files stay
-behind with a dead PID, and the next X server treats them as stale.
+fails if they stay. After a failed or interrupted run, once GNOME Shell has
+exited, the runner removes each lock file that still names its PID, with the
+matching socket.
 
 The runner starts each tool or daemon in a separate process group and sets
 `PR_SET_PDEATHSIG` to SIGKILL. It runs as a child subreaper, so when a daemon

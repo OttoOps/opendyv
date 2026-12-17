@@ -86,8 +86,8 @@ mod linux {
     use opendyv_lab::fiducial::Pattern;
     use opendyv_platform::capture::PipeWireStreamIdentity;
     use opendyv_platform::{
-        DisplayCoordinateSpace, DisplayInfo, DisplayServer, H264ScreenCapturer, detect_display_server,
-        inspect_annex_b_frame, list_displays_detailed,
+        DisplayCoordinateSpace, DisplayInfo, DisplayServer, H264ScreenCapturer, InputBackendKind,
+        detect_display_server, inspect_annex_b_frame, list_displays_detailed,
     };
     use openh264::decoder::Decoder;
     use openh264::formats::YUVSource;
@@ -226,6 +226,7 @@ mod linux {
         pub displays: Vec<DisplayInfo>,
         pub primary: DisplayInfo,
         pub geometry_authoritative: bool,
+        pub portal_input_authoritative: bool,
     }
 
     pub fn probe_displays(supervisor: &mut Supervisor, until: Instant) -> Result<DisplayProbe> {
@@ -250,12 +251,15 @@ mod linux {
                 return ExitCode::FAILURE;
             }
         };
+        let portal_input_authoritative =
+            discovery.primary_for_input_backend(InputBackendKind::LinuxWaylandPortal).is_ok();
         let probe = DisplayProbe {
             display_server,
             coordinate_space: discovery.coordinate_space,
             displays: discovery.displays,
             primary,
             geometry_authoritative: discovery.geometry_authoritative,
+            portal_input_authoritative,
         };
         if let Err(err) = serde_json::to_writer(io::stdout(), &probe) {
             eprintln!("cannot serialize display probe: {err}");

@@ -13,7 +13,7 @@ use dbus::blocking::Connection;
 use dbus::blocking::stdintf::org_freedesktop_dbus::RequestNameReply;
 use dbus::channel::Channel;
 use opendyv_lab::fiducial::Rgb;
-use opendyv_platform::{DesktopOverlay, DisplayServer, OverlayState, list_displays_detailed};
+use opendyv_platform::{DesktopOverlay, DisplayCoordinateSpace, DisplayServer, OverlayState, list_displays_detailed};
 use serde::{Deserialize, Serialize};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::{Connection as WaylandConnection, Dispatch, QueueHandle};
@@ -128,8 +128,9 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
 
     let shell_pid = start_shell(supervisor, context, &bus)?;
     let scaled = scale(supervisor, context, &bus)?;
-    check_wayland(supervisor, context)?;
+    check_overlay(supervisor, context)?;
     let displays = check_xwayland(supervisor, context, &scaled, shell_pid)?;
+    check_wayland(supervisor, context)?;
     let target_pid = start_target(supervisor, context, &bus)?;
 
     let capture = supervisor.dir().join("capture-gnome-baseline.png");
@@ -139,12 +140,12 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         frame.width, frame.height, FILL.r, FILL.g, FILL.b
     ));
 
-    let devices = devices(shell_pid)?;
+    let devices = devices()?;
     let host: Vec<_> = devices.iter().filter(|path| touches_host(path)).collect();
-    ensure!(host.is_empty(), "GNOME Shell opened host input or display devices: {host:?}");
+    ensure!(host.is_empty(), "the session holds host input or display devices open: {host:?}");
     let opened: Vec<_> = devices.iter().map(|path| path.display().to_string()).collect();
     (context.say)(&format!(
-        "isolation: no input or KMS device open; devices: {}",
+        "isolation: no session process holds an input or KMS device open; devices: {}",
         if opened.is_empty() { "none (software rendering)".to_owned() } else { opened.join(", ") }
     ));
 
@@ -174,6 +175,7 @@ fn start_shell(supervisor: &mut Supervisor, context: &Context, bus: &Connection)
             script.as_os_str(),
         ],
     )?;
+    supervisor.after_shutdown(move || remove_stale_xwayland(Path::new("/tmp"), pid));
     let started = supervisor.wait_for(context.timeout, "GNOME Shell to run the lab script", |_, _| describe(bus))?;
     supervisor.set_env("WAYLAND_DISPLAY", WAYLAND_DISPLAY);
     ensure!(
@@ -213,7 +215,7 @@ fn scale(supervisor: &mut Supervisor, context: &Context, bus: &Connection) -> Re
     Ok(scaled)
 }
 
-fn check_wayland(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
+fn check_overlay(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let overlay = probe_overlay(supervisor, context)?;
     ensure!(
         !overlay.globals.iter().any(|global| global == LAYER_SHELL),
@@ -222,21 +224,29 @@ fn check_wayland(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     ensure!(overlay.globals.iter().any(|global| global == "xdg_wm_base"), "GNOME offers no xdg_wm_base");
     (context.say)(&format!("wayland: {} globals, {LAYER_SHELL} absent", overlay.globals.len()));
     match (&overlay.backend, &overlay.refusal) {
-        (Some(backend), _) => (context.say)(&format!("overlay backend: {backend}")),
-        (None, Some(reason)) => (context.say)(&format!("overlay backend: none ({reason})")),
-        (None, None) => bail!("the overlay probe reported neither a backend nor a refusal"),
+        (None, Some(reason)) if reason.contains("no wlr-layer-shell") => {
+            (context.say)(&format!("overlay backend: none ({reason})"));
+            Ok(())
+        }
+        _ => bail!("expected the desktop overlay to refuse GNOME for lack of {LAYER_SHELL}, got {overlay:?}"),
     }
+}
 
+fn check_wayland(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let wayland = probe_displays(supervisor, deadline(context.timeout)?)?;
     let primary = &wayland.primary;
     ensure!(
         wayland.display_server == DisplayServer::Wayland
+            && wayland.coordinate_space == DisplayCoordinateSpace::Logical
             && wayland.displays.len() == 1
-            && (primary.x, primary.y, primary.width, primary.height) == (0, 0, LOGICAL.0, LOGICAL.1),
-        "unexpected Wayland display discovery: {wayland:?}"
+            && (primary.x, primary.y, primary.width, primary.height) == (0, 0, LOGICAL.0, LOGICAL.1)
+            && (f64::from(primary.scale_factor) - SCALE).abs() < 1e-6
+            && wayland.portal_input_authoritative,
+        "unexpected Wayland display discovery beside Xwayland: {wayland:?}"
     );
+    let x11_input = if wayland.geometry_authoritative { "and" } else { "but not" };
     (context.say)(&format!(
-        "display discovery (wayland): {} {}x{} @ {},{} scale={} {:?}",
+        "display discovery (wayland beside Xwayland): {} {}x{} @ {},{} scale={} {:?}, authoritative for portal input {x11_input} for X11-coordinate input",
         primary.name,
         primary.width,
         primary.height,
@@ -256,7 +266,7 @@ fn check_xwayland(
 ) -> Result<BTreeSet<u32>> {
     let display = shell.display.clone().filter(|d| !d.is_empty()).context("GNOME Shell started no XWayland")?;
     let xauthority = shell.xauthority.clone().context("XWayland has no XAUTHORITY")?;
-    let locked = xwayland_displays(shell_pid)?;
+    let locked = xwayland_displays(Path::new("/tmp"), shell_pid)?;
     ensure!(
         display.strip_prefix(':').and_then(|n| n.parse().ok()).is_some_and(|n: u32| locked.contains(&n)),
         "XWayland display {display} is not locked by gnome-shell (locks: {locked:?})"
@@ -266,6 +276,9 @@ fn check_xwayland(
     let x11 = probe_randr(supervisor, context)?;
     ensure!(
         x11.display_server == DisplayServer::X11
+            && x11.coordinate_space == DisplayCoordinateSpace::Physical
+            && x11.geometry_authoritative
+            && x11.displays.len() == 1
             && (x11.primary.width, x11.primary.height) == XWAYLAND
             && (x11.primary.x, x11.primary.y) == (0, 0),
         "unexpected XWayland RandR geometry: {x11:?}"
@@ -281,7 +294,7 @@ fn stop_shell(supervisor: &mut Supervisor, context: &Context, pid: i32, displays
     let shell = supervisor.expect_daemon_exit(pid)?;
     shell.terminate()?;
     supervisor.finish_expected_daemon(shell, deadline(context.timeout)?)?;
-    let left = xwayland_displays(pid)?;
+    let left = xwayland_displays(Path::new("/tmp"), pid)?;
     ensure!(left.is_empty(), "GNOME Shell left XWayland displays {left:?} behind");
     for n in displays {
         let socket = PathBuf::from(format!("/tmp/.X11-unix/X{n}"));
@@ -497,9 +510,9 @@ fn wrong_pixels(frame: &Frame, color: Rgb) -> (usize, Vec<(u32, u32, Rgb)>) {
     (examples.len() + wrong.count(), examples)
 }
 
-fn xwayland_displays(shell_pid: i32) -> Result<BTreeSet<u32>> {
+fn xwayland_displays(tmp: &Path, shell_pid: i32) -> Result<BTreeSet<u32>> {
     let mut displays = BTreeSet::new();
-    for entry in fs::read_dir("/tmp")? {
+    for entry in fs::read_dir(tmp)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(n) = name.to_str().and_then(|n| n.strip_prefix(".X")?.strip_suffix("-lock")?.parse().ok()) else {
@@ -512,9 +525,19 @@ fn xwayland_displays(shell_pid: i32) -> Result<BTreeSet<u32>> {
     Ok(displays)
 }
 
-fn devices(pid: i32) -> Result<BTreeSet<PathBuf>> {
+fn remove_stale_xwayland(tmp: &Path, shell_pid: i32) {
+    if Path::new(&format!("/proc/{shell_pid}")).exists() {
+        return;
+    }
+    for n in xwayland_displays(tmp, shell_pid).unwrap_or_default() {
+        let _ = fs::remove_file(tmp.join(format!(".X11-unix/X{n}")));
+        let _ = fs::remove_file(tmp.join(format!(".X{n}-lock")));
+    }
+}
+
+fn devices() -> Result<BTreeSet<PathBuf>> {
     let mut found = BTreeSet::new();
-    let mut pending = vec![pid];
+    let mut pending = children(std::process::id() as i32);
     while let Some(pid) = pending.pop() {
         if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) {
             for entry in entries.flatten() {
@@ -526,12 +549,18 @@ fn devices(pid: i32) -> Result<BTreeSet<PathBuf>> {
                 }
             }
         }
-        for task in fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
-            let children = fs::read_to_string(task.path().join("children")).unwrap_or_default();
-            pending.extend(children.split_whitespace().filter_map(|child| child.parse::<i32>().ok()));
-        }
+        pending.extend(children(pid));
     }
     Ok(found)
+}
+
+fn children(pid: i32) -> Vec<i32> {
+    let mut found = Vec::new();
+    for task in fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
+        let children = fs::read_to_string(task.path().join("children")).unwrap_or_default();
+        found.extend(children.split_whitespace().filter_map(|child| child.parse::<i32>().ok()));
+    }
+    found
 }
 
 fn touches_host(path: &Path) -> bool {
@@ -606,6 +635,27 @@ mod tests {
         for path in ["/dev/dri/renderD128", "/dev/nvidia0", "/dev/shm/wayland"] {
             assert!(!touches_host(Path::new(path)), "{path}");
         }
+    }
+
+    #[test]
+    fn only_the_locks_and_sockets_of_an_exited_shell_are_removed() {
+        let tmp = crate::TestDir::new();
+        fs::create_dir(tmp.join(".X11-unix")).unwrap();
+        let alive = std::process::id() as i32;
+        let gone = i32::MAX;
+        for (n, pid) in [(7, gone), (8, alive), (9, gone)] {
+            fs::write(tmp.join(format!(".X{n}-lock")), format!("{pid:>10}\n")).unwrap();
+            fs::write(tmp.join(format!(".X11-unix/X{n}")), "").unwrap();
+        }
+        assert_eq!(xwayland_displays(&tmp, gone).unwrap(), BTreeSet::from([7, 9]));
+        remove_stale_xwayland(&tmp, alive);
+        assert_eq!(xwayland_displays(&tmp, alive).unwrap(), BTreeSet::from([8]));
+        remove_stale_xwayland(&tmp, gone);
+        assert!(xwayland_displays(&tmp, gone).unwrap().is_empty());
+        for n in [7, 9] {
+            assert!(!tmp.join(format!(".X11-unix/X{n}")).exists());
+        }
+        assert!(tmp.join(".X8-lock").exists() && tmp.join(".X11-unix/X8").exists());
     }
 
     #[test]
