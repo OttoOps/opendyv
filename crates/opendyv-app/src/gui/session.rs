@@ -1,3 +1,5 @@
+mod confirmation;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::thread;
@@ -14,6 +16,7 @@ use crate::runner::{
     RunOptions, ScreenOverlay, SessionEvent, SessionHooks, ShutdownReason, StdinLine, privacy_audit_line,
     run_with_hooks,
 };
+use confirmation::Confirmations;
 
 const LOG_CAPACITY: usize = 100;
 
@@ -98,6 +101,22 @@ struct Publisher {
     ctx: egui::Context,
 }
 
+impl Publisher {
+    fn hooks(
+        self,
+        overlay: Arc<OverlayState>,
+        input: mpsc::Receiver<StdinLine>,
+        confirmations: &Confirmations,
+    ) -> SessionHooks {
+        let confirm = Some(confirmations.handler(self.ctx.clone()));
+        let observe = Arc::new(move |event| {
+            self.updates.send_modify(|view| view.apply(event));
+            self.ctx.request_repaint();
+        });
+        SessionHooks { overlay, input, observe, confirm, quiet_stdout: false }
+    }
+}
+
 impl Drop for Publisher {
     fn drop(&mut self) {
         self.updates.send_modify(|view| view.finished = true);
@@ -108,6 +127,7 @@ impl Drop for Publisher {
 type Draft = (uuid::Uuid, Procedure);
 
 struct Worker {
+    confirmations: Confirmations,
     preview: Option<GhostPreview>,
     input: mpsc::Sender<StdinLine>,
     stop: Option<oneshot::Sender<()>>,
@@ -187,6 +207,16 @@ impl Session {
             && let Some(stop) = worker.stop.take()
         {
             let _ = stop.send(());
+            worker.confirmations.dismiss();
+        }
+    }
+
+    pub fn show_confirmation(&mut self, ctx: &egui::Context) {
+        if let Some(worker) = &self.worker
+            && !self.stopping()
+            && worker.confirmations.show(ctx)
+        {
+            self.stop();
         }
     }
 
@@ -268,15 +298,11 @@ impl Session {
         let (tx, input) = mpsc::channel(16);
         let (stop, stopped) = oneshot::channel();
         let (updates, rx) = watch::channel(View::default());
+        let confirmations = Confirmations::default();
         let publisher = Publisher { updates, ctx: ctx.clone() };
-        let overlay = self.overlay.clone();
+        let mut hooks = publisher.hooks(self.overlay.clone(), input, &confirmations);
         let runtime = tokio::runtime::Handle::current();
         let thread = thread::Builder::new().name("opendyv-session".into()).spawn(move || {
-            let observe = Arc::new(move |event| {
-                publisher.updates.send_modify(|view| view.apply(event));
-                publisher.ctx.request_repaint();
-            });
-            let mut hooks = SessionHooks { overlay, input, observe, confirm: None, quiet_stdout: false };
             let trace = record.then(|| SessionTrace::attach(&mut hooks));
             runtime.block_on(run_with_hooks(options, credentials, Some(hooks), async {
                 let _ = stopped.await;
@@ -285,7 +311,7 @@ impl Session {
             Ok(trace.and_then(|trace| trace.draft().ok().map(|draft| (trace.session_id(), draft))))
         })?;
         self.draft = None;
-        self.worker = Some(Worker { preview, input: tx, stop: Some(stop), updates: rx, thread });
+        self.worker = Some(Worker { confirmations, preview, input: tx, stop: Some(stop), updates: rx, thread });
         Ok(())
     }
 }

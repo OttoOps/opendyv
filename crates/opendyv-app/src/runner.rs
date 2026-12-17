@@ -199,8 +199,15 @@ type Observer = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 type OverlayReport = Arc<dyn Fn(ScreenOverlay) + Send + Sync>;
 type OverlayLost = Box<dyn FnOnce(&'static str) + Send>;
 
+#[derive(Clone, Copy, Debug)]
+pub enum ConfirmSource {
+    Skydive,
+    Privacy,
+}
+
 #[derive(Debug)]
 pub struct ConfirmRequest {
+    pub source: ConfirmSource,
     pub command_id: String,
     pub prompt: String,
 }
@@ -3321,9 +3328,9 @@ enum ConfirmDecision {
 }
 
 /// What a confirmation shows: `handler` goes to the confirmation handler, which may pass it to
-/// another program, and `terminal` to this machine's terminal, under `label`.
+/// another program, and `terminal` to this machine's terminal, with a source label.
 struct ConfirmPrompt<'a> {
-    label: &'a str,
+    source: ConfirmSource,
     handler: &'a str,
     terminal: &'a str,
     asked: Option<&'a (dyn Fn() + Sync)>,
@@ -4088,6 +4095,7 @@ where
             asked();
         }
         confirm(ConfirmRequest {
+            source: prompt.source,
             command_id: config.redactor.safe(command_id),
             prompt: config.redactor.safe(prompt.handler),
         })
@@ -4131,7 +4139,11 @@ where
                     asked();
                 }
                 let code = new_confirm_challenge();
-                let (label, text) = (prompt.label, config.redactor.safe(prompt.terminal));
+                let label = match prompt.source {
+                    ConfirmSource::Skydive => "confirm",
+                    ConfirmSource::Privacy => "privacy",
+                };
+                let text = config.redactor.safe(prompt.terminal);
                 config.prompt(format_args!("[{label} #{code}] \"{text}\" -> reply [y {code} / n]: "));
                 let prompted_at = Instant::now();
                 #[cfg(test)]
@@ -4768,7 +4780,12 @@ where
                             }
                         } else {
                             let text = confirm_prompt_text(cmd);
-                            let prompt = ConfirmPrompt { label: "confirm", handler: text, terminal: text, asked: None };
+                            let prompt = ConfirmPrompt {
+                                source: ConfirmSource::Skydive,
+                                handler: text,
+                                terminal: text,
+                                asked: None,
+                            };
                             wait_for_confirmation(
                                 &mut busy,
                                 &u.id,
@@ -4856,7 +4873,7 @@ where
                             };
                             let (handler, terminal) = local_confirm_prompts(&request);
                             let prompt = ConfirmPrompt {
-                                label: "privacy",
+                                source: ConfirmSource::Privacy,
                                 handler: &handler,
                                 terminal: &terminal,
                                 asked: Some(&audit),
@@ -9015,17 +9032,26 @@ pub(crate) mod tests {
     const SAFE_TEXT: &str = "<redacted>\\n<redacted>\\u{1b}[31m";
 
     pub(crate) async fn run_mock_commands(
-        mut hooks: SessionHooks,
+        hooks: SessionHooks,
         shutdown: impl Future<Output = ShutdownReason>,
         batch: Vec<CommandBody>,
     ) -> Result<Vec<CommandKind>> {
-        let (tx, rx) = mpsc::channel(4);
+        run_mock_stream(hooks, shutdown, batch, mpsc::channel(4)).await
+    }
+
+    pub(crate) async fn run_mock_stream(
+        mut hooks: SessionHooks,
+        shutdown: impl Future<Output = ShutdownReason>,
+        batch: Vec<CommandBody>,
+        (tx, rx): (mpsc::Sender<ServerEvent>, mpsc::Receiver<ServerEvent>),
+    ) -> Result<Vec<CommandKind>> {
         let (mut session, _closed) = FakeSession::new(rx);
         let runner = FakeRunner::default();
         let config = EventLoopConfig {
             observe: Some(hooks.observe),
             confirm: hooks.confirm,
             quiet_stdout: hooks.quiet_stdout,
+            redactor: TokenRedactor(Some(test_creds())),
             ..Default::default()
         };
         let updates = batch.into_iter().enumerate().map(|(i, cmd)| ready_update(&i.to_string(), cmd)).collect();
@@ -9390,7 +9416,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn revocation(trigger: &str) -> ServerEvent {
+    pub(crate) fn revocation(trigger: &str) -> ServerEvent {
         match trigger {
             "safety" => ServerEvent::ComputerSafetyFinished {
                 check_id: None,
@@ -10762,7 +10788,8 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
 
-            let prompt = ConfirmPrompt { label: "confirm", handler: "Second?", terminal: "Second?", asked: None };
+            let prompt =
+                ConfirmPrompt { source: ConfirmSource::Skydive, handler: "Second?", terminal: "Second?", asked: None };
             let decision = wait_for_confirmation(
                 &mut BusySession {
                     session: &mut session,

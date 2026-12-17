@@ -525,6 +525,7 @@ impl eframe::App for OpenDyvGui {
                 ui.add_space(6.0);
                 self.preview(ui);
             });
+        self.session.show_confirmation(ui.ctx());
     }
 }
 
