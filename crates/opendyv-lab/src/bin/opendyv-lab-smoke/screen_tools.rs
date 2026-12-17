@@ -14,7 +14,8 @@ use anyhow::{Context as _, Result, bail, ensure};
 use opendyv_lab::fiducial::{Pattern, Rgb};
 use opendyv_platform::{
     DisplayInfo, H264ScreenCapturer, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyMaskProvider, PrivacyPolicy,
-    PrivacyPolicyHandle, PrivacyProfile, RegionKind, RegionMask, RuleScope, ScreenSelector, Selection, ZoneBorder,
+    PrivacyPolicyHandle, PrivacyProfile, RegionKind, RegionMask, RuleScope, ScreenGuards, ScreenSelector, Selection,
+    ZoneBorder,
 };
 use openh264::decoder::Decoder;
 use serde::{Deserialize, Serialize};
@@ -317,8 +318,24 @@ fn select(stream: &mut Stream, display: &DisplayInfo, handle: &PrivacyPolicyHand
     }
 }
 
-fn probe(dir: &Path) -> Result<()> {
+/// A policy whose screen guards reach the other registries on the desktop only through their
+/// shared directory, as a separate session's would.
+fn desktop_policy() -> Result<PrivacyPolicyHandle> {
     let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, PrivacyPolicy::default())?;
+    handle.share_guards(&ScreenGuards::on_desktop());
+    Ok(handle)
+}
+
+fn both(handles: [&PrivacyPolicyHandle; 2], edit: &PolicyEdit) -> Result<()> {
+    for handle in handles {
+        handle.update(edit.clone(), PolicyOrigin::Session)?;
+    }
+    Ok(())
+}
+
+fn probe(dir: &Path) -> Result<()> {
+    let handle = desktop_policy()?;
+    let tools = desktop_policy()?;
     let provider = Arc::new(PrivacyMaskProvider::new(handle.clone()));
     let mut capturer = H264ScreenCapturer::open_primary(WIDTH, 10)?;
     capturer.set_privacy(Arc::clone(&provider));
@@ -330,13 +347,13 @@ fn probe(dir: &Path) -> Result<()> {
     stream.until("the lab window in the stream", |stream, frame| stream.stray(frame, None) == 0)?;
 
     phase(dir, "selecting-esc")?;
-    let (cancelled, esc_frames) = select(&mut stream, &display, &handle)?;
+    let (cancelled, esc_frames) = select(&mut stream, &display, &tools)?;
     ensure!(matches!(cancelled, Selection::Cancelled), "Esc ended the selection with {cancelled:?}");
     stream.until("the lab window after Esc", |stream, frame| stream.stray(frame, None) == 0)?;
     ensure!(handle.load().policy().regions.is_empty(), "a cancelled selection changed the policy");
 
     phase(dir, "selecting-drag")?;
-    let (drawn, drag_frames) = select(&mut stream, &display, &handle)?;
+    let (drawn, drag_frames) = select(&mut stream, &display, &tools)?;
     let Selection::Drawn(rect) = drawn else { bail!("the drag ended the selection with {drawn:?}") };
     let expected = ZONE.normalized();
     let off = [
@@ -358,7 +375,7 @@ fn probe(dir: &Path) -> Result<()> {
         enabled: true,
         scope: RuleScope::Session,
     };
-    handle.update(PolicyEdit::AddRegion(zone), PolicyOrigin::Session)?;
+    both([&handle, &tools], &PolicyEdit::AddRegion(zone))?;
     let (keyframe, frame) = stream.next()?;
     ensure!(keyframe, "the first frame after the new zone was not an IDR");
     let hidden = stream.dark_share(&frame, ZONE.inset(EDGE));
@@ -371,7 +388,7 @@ fn probe(dir: &Path) -> Result<()> {
         zone_frames += 1;
     }
 
-    let border = ZoneBorder::start(&display, &handle, |_| {})
+    let border = ZoneBorder::start(&display, &tools, |_| {})
         .map_err(|reason| anyhow::anyhow!("the zone border did not open: {reason}"))?;
     phase(dir, "outlining")?;
     let outlined_frames = stream.watch(&dir.join(BORDER_SEEN), |stream, frame| {
@@ -381,7 +398,7 @@ fn probe(dir: &Path) -> Result<()> {
         ensure!(ink == 0 && stray == 0 && hidden > 0.97, "{ink} ink, {stray} stray, {hidden:.3} of the zone dark");
         Ok(())
     })?;
-    handle.update(PolicyEdit::RemoveRegion(ZONE_ID.into()), PolicyOrigin::Session)?;
+    both([&handle, &tools], &PolicyEdit::RemoveRegion(ZONE_ID.into()))?;
     phase(dir, "zone-removed")?;
     let removal_frames = stream.watch(&dir.join(BORDER_GONE), |stream, frame| {
         let ink = stream.ink(frame);
