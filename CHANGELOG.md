@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.0](https://github.com/OttoOps/opendyv/compare/v0.30.1...v0.31.0) - 2026-12-17
+
+### Added
+
+- *(app)* confirm risky input locally
+- *(app)* bind the input gate to the session
+- *(platform)* gate input on the privacy policy
+- *(protocol)* report privacy refusal codes
+- *(platform)* ask locally before risky input
+- *(platform)* re-check the target per event
+
+### Fixed
+
+- *(platform)* close four confirmation gate gaps
+- *(platform)* bind approvals to what was approved
+- wait for delayed EIS input devices
+- *(platform)* mark input sent after late release
+- *(platform)* keep approvals when release fails
+- *(platform)* take approvals atomically per run
+- *(platform)* spend approvals and recheck midway
+- *(platform)* recheck window rules per point
+- *(platform)* refuse unchecked chords and presses
+- *(platform)* check each press where it lands
+- *(platform)* serialize Perfuncted privacy checks
+
+### Other
+
+- *(platform)* republish fresh windows at now
+- *(platform)* skip Insert chords on macOS
+
 ## [0.30.1](https://github.com/OttoOps/opendyv/compare/v0.30.0...v0.30.1) - 2026-12-17
 
 ### Fixed
