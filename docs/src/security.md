@@ -400,9 +400,11 @@ and refuses input aimed at them:
 - The confirmation flags ask you on this machine before input switches
   apps or reaches a terminal. The service can't answer them.
 - `/curtain` blanks the video and refuses all input until you enter it
-  again.
+  again. With the `mute_mic_on_curtain` shield on, it mutes the microphone
+  too.
 - Each refusal and question prints a `[privacy]` line locally. It names a
-  window title only with `--audit-window-titles`.
+  window title only with `--audit-window-titles` and stderr sent to a file
+  or a pipe, since a terminal on the shared screen is streamed.
 
 There is no settings screen yet. Except for X11 pointer commands, the check
 and the input aren't atomic, so one input event can still land on a window

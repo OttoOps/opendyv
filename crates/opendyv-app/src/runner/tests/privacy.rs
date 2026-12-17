@@ -448,6 +448,56 @@ async fn window_flags_on_an_unavailable_tracker_stop_at_startup() {
     }
 }
 
+struct FocusUnknown;
+
+impl WindowTracker for FocusUnknown {
+    fn capability(&self) -> WindowTrackingCapability {
+        WindowTrackingCapability::Full
+    }
+
+    fn query(&self) -> Result<WindowQuery, String> {
+        Ok(WindowQuery { focus_known: false, ..no_windows(true) })
+    }
+}
+
+#[tokio::test]
+async fn confirmation_flags_on_a_tracker_that_cannot_see_focus_stop_at_startup() {
+    for (flags, needs) in &WINDOW_FLAGS[2..] {
+        let opts = run_options(flags, "ws://127.0.0.1:9");
+        let error = SessionPrivacy::bind(&opts.privacy, Ok(Box::new(FocusUnknown)), &display(), FPS)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("did not start") && error.contains(needs), "{flags:?}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn the_curtain_mutes_the_microphone_only_when_its_shield_is_on() {
+    let mut pipeline = opendyv_platform::AudioCapturePipeline::new(48_000, 1).unwrap();
+    let frames = pipeline.push_interleaved_f32(&[0.0; 1920]).unwrap();
+    let (_events, rx) = mpsc::channel(1);
+    let (session, _closed) = FakeSession::new(rx);
+    for shield in [true, false] {
+        let mut policy = PrivacyPolicy::default();
+        policy.shields.set(Shield::MuteMicOnCurtain, shield);
+        let handle = default_profile(policy).policy_handle().unwrap();
+        let (_mic, mic_rx) = mpsc::channel(1);
+        let mut audio = SessionAudio::from_ready(None, mic_rx, None);
+        audio.privacy = Some(handle.clone());
+        let sends = |audio: &mut SessionAudio| {
+            audio.handle_activity(&session, AudioActivity::Frame(frames[0].clone()));
+            audio.pending_write.take().is_some()
+        };
+        assert!(sends(&mut audio));
+        handle.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+        assert_eq!(sends(&mut audio), !shield);
+        handle.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
+        assert!(sends(&mut audio));
+    }
+}
+
 #[tokio::test]
 async fn a_flag_that_would_widen_the_profile_stops_the_session_naming_the_flag() {
     let mut opts = run_options(&["--allow-app", "org.example.Notes"], "ws://127.0.0.1:9");

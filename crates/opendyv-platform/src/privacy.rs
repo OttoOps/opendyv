@@ -1130,7 +1130,11 @@ impl PolicyEdit {
         match self {
             Self::AddAppRule(rule) => match rule.mode {
                 RuleMode::Deny => true,
-                RuleMode::Allow => origin == PolicyOrigin::Cli && effective.app_policy_mode == AppPolicyMode::Denylist,
+                RuleMode::Allow => {
+                    origin == PolicyOrigin::Cli
+                        && effective.app_policy_mode == AppPolicyMode::Denylist
+                        && !effective.shields.mask_unknown_windows
+                }
             },
             Self::AddRegion(region) => {
                 region.enabled
@@ -2456,6 +2460,18 @@ mod tests {
         );
         assert_eq!(handle.update(PolicyEdit::RemoveAppRule("deny".into()), PolicyOrigin::Session), Ok(4));
         assert!(handle.load().persistent_policy().app_rules.iter().all(|r| r.id == "saved"));
+    }
+
+    #[test]
+    fn a_cli_allow_rule_cannot_accept_windows_a_saved_unknown_window_shield_hides() {
+        let shield = AutoShieldConfig { mask_unknown_windows: true, ..Default::default() };
+        let handle = handle(PrivacyPolicy { shields: shield, ..Default::default() });
+        let allow =
+            rule("allow", RuleMode::Allow, matcher(MatchField::AppId, "org.example.Editor"), RuleScope::Session);
+        assert_eq!(
+            handle.update(PolicyEdit::AddAppRule(allow), PolicyOrigin::Cli),
+            Err(PolicyRefusal::RestrictOnly(PolicyOrigin::Cli))
+        );
     }
 
     #[test]

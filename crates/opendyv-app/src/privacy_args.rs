@@ -17,7 +17,7 @@ pub struct PrivacyArgs {
           help = "Hide windows whose title matches GLOB (* and ?) and refuse input to them (repeatable)")]
     deny_titles: Vec<String>,
     #[arg(long = "allow-app", value_name = "[FIELD=]ID", value_parser = parse_app, help_heading = "Privacy",
-          help = "Show only allowed apps and windows, hiding the rest and refusing input to them (repeatable)")]
+          help = "Show only apps and windows an allow rule covers, saved ones included, hiding the rest and refusing input to them (repeatable)")]
     allow_apps: Vec<AppMatcher>,
     #[arg(long = "allow-title", value_name = "GLOB", value_parser = parse_title, help_heading = "Privacy",
           help = "Show only windows whose title matches GLOB, with any --allow-app apps (repeatable)")]
@@ -91,7 +91,8 @@ impl AppField {
 
 impl PrivacyArgs {
     /// The command-line layer of the session's policy. The profile switch lands first, then the
-    /// restrictions, with the allow rules last, right before the switch to an allowlist they need.
+    /// restrictions. The allow rules and the switch to an allowlist they need come before the
+    /// shields, so a saved unknown-window shield refuses them and a command-line one does not.
     pub fn cli_privacy(&self) -> CliPrivacy {
         let mut edits = Vec::new();
         let rule = |id: String, mode: RuleMode, matcher: AppMatch| {
@@ -147,13 +148,6 @@ impl PrivacyArgs {
                 edits.push(PolicyEdit::SetInputGate(gate, true));
             }
         }
-        for (on, shield) in
-            [(self.mask_unknown_windows, Shield::MaskUnknownWindows), (self.mask_self, Shield::MaskSelf)]
-        {
-            if on {
-                edits.push(PolicyEdit::SetShield(shield, true));
-            }
-        }
         let allows = app_rules("allow", RuleMode::Allow, &self.allow_apps)
             .into_iter()
             .chain(title_rules("allow", RuleMode::Allow, &self.allow_titles))
@@ -161,6 +155,13 @@ impl PrivacyArgs {
         if !allows.is_empty() {
             edits.extend(allows);
             edits.push(PolicyEdit::SetAppPolicyMode(AppPolicyMode::Allowlist));
+        }
+        for (on, shield) in
+            [(self.mask_unknown_windows, Shield::MaskUnknownWindows), (self.mask_self, Shield::MaskSelf)]
+        {
+            if on {
+                edits.push(PolicyEdit::SetShield(shield, true));
+            }
         }
         CliPrivacy { profile: self.privacy_profile, restrictions: edits }
     }
@@ -380,6 +381,18 @@ mod tests {
     }
 
     #[test]
+    fn an_allow_flag_cannot_accept_windows_the_profile_hides_as_unknown() {
+        let cli = args(&["--privacy-profile", "Strict", "--allow-app", "org.example.Editor"]).cli_privacy();
+        let error = Preferences::default().policy_handle(&cli).unwrap_err();
+        let PrivacyError::Flag { flag, .. } = &error else { panic!("{error}") };
+        assert_eq!(flag, "--allow-app");
+        let cli = args(&["--mask-unknown-windows", "--allow-app", "org.example.Editor"]).cli_privacy();
+        let policy = Preferences::default().policy_handle(&cli).unwrap().load().policy().clone();
+        assert!(policy.shields.mask_unknown_windows);
+        assert_eq!(policy.app_policy_mode, AppPolicyMode::Allowlist);
+    }
+
+    #[test]
     fn profile_names_match_any_case_and_name_the_choices_when_wrong() {
         for (raw, profile) in [("STRICT", PrivacyProfile::Strict), ("single-app", PrivacyProfile::SingleApp)] {
             assert_eq!(args(&["--privacy-profile", raw]).cli_privacy().profile, Some(profile));
@@ -427,12 +440,12 @@ mod tests {
                 "--spotlight",
                 "--deny-hotkeys",
                 "--confirm-on-password-field",
-                "--mask-self",
                 "--allow-app",
                 "--allow-app",
                 "--allow-app",
                 "--allow-app",
                 "--allow-app or --allow-title",
+                "--mask-self",
             ]
         );
         let profile = PolicyEdit::SwitchProfile(PrivacyProfile::Coding, Box::new(PrivacyProfile::Coding.template()));

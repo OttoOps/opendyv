@@ -39,7 +39,8 @@ windows that your privacy preferences and
 [privacy options](cli.md#privacy-options) protect before encoding, and
 refuses input aimed at them. Everything else on the selected display is
 streamed. The firewall has no settings screen yet. `/curtain` blanks the
-video in `opendyv run` until you enter it again.
+video in `opendyv run` until you enter it again, and mutes the microphone
+when the profile's `mute_mic_on_curtain` shield is on.
 
 ## Storage, access and deletion
 

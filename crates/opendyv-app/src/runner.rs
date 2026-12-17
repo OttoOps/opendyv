@@ -458,7 +458,8 @@ impl EventLoopConfig {
     /// Records a command the privacy gate refused or asked about, on this machine only.
     fn privacy_audit(&self, seq: u64, kind: &CommandKind, action: PrivacyAction, detail: BlockDetail) {
         let title = detail.title.filter(|_| self.audit_window_titles);
-        let line = privacy_audit_line(kind, &action, detail.label.as_deref(), title.as_deref());
+        let shown = title.as_deref().filter(|_| !std::io::stderr().is_terminal());
+        let line = privacy_audit_line(kind, &action, detail.label.as_deref(), shown);
         eprintln!("[privacy] {}", sanitize_terminal_text(&self.redactor.redact(&line)));
         self.emit(SessionEvent::PrivacyAudit { seq, kind: kind.clone(), action, label: detail.label, title });
     }
@@ -476,7 +477,11 @@ impl EventLoopConfig {
             return;
         }
         let on = !policy.load().curtain_active();
+        let muted = policy.load().policy().shields.get(Shield::MuteMicOnCurtain);
         match policy.update(PolicyEdit::SetCurtain(on), PolicyOrigin::Session) {
+            Ok(_) if on && muted => self.local_note(
+                "Curtain up: the video is blank, the microphone is muted and input is refused until /curtain",
+            ),
             Ok(_) if on => self.local_note("Curtain up: the video is blank and input is refused until /curtain"),
             Ok(_) => self.local_note("Curtain down: the video shows the screen again"),
             Err(refusal) => self.local_note(&format!("Cannot change the curtain: {refusal}")),
@@ -1479,6 +1484,7 @@ struct SessionAudio {
     pending_capture: Option<PendingCaptureTask>,
     pending_playback: Option<PendingPlaybackTask>,
     startup_aborted: Arc<std::sync::atomic::AtomicBool>,
+    privacy: Option<PrivacyPolicyHandle>,
 }
 
 impl SessionAudio {
@@ -1495,6 +1501,7 @@ impl SessionAudio {
             pending_capture: None,
             pending_playback: None,
             startup_aborted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            privacy: None,
         }
     }
 
@@ -1514,6 +1521,7 @@ impl SessionAudio {
             pending_capture: None,
             pending_playback: None,
             startup_aborted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            privacy: None,
         }
     }
 
@@ -1538,6 +1546,7 @@ impl SessionAudio {
 
     fn handle_activity(&mut self, session: &impl SessionTransport, activity: AudioActivity) {
         match activity {
+            AudioActivity::Frame(_) if self.muted_by_curtain() => {}
             AudioActivity::Frame(frame) => self.start_write(session, frame),
             AudioActivity::Summary => {
                 let stats = self.capture.as_ref().and_then(AudioCaptureHandle::diagnostics);
@@ -1554,6 +1563,13 @@ impl SessionAudio {
             }
             AudioActivity::Idle => {}
         }
+    }
+
+    fn muted_by_curtain(&self) -> bool {
+        self.privacy.as_ref().is_some_and(|policy| {
+            let state = policy.load();
+            state.curtain_active() && state.policy().shields.get(Shield::MuteMicOnCurtain)
+        })
     }
 
     fn start_write(&mut self, session: &impl SessionTransport, frame: EncodedAudioFrame) {
@@ -1812,6 +1828,7 @@ where
         pending_capture,
         pending_playback,
         startup_aborted,
+        privacy: None,
     }
 }
 
@@ -5400,6 +5417,7 @@ async fn run_on_desktop(
     );
 
     audio.summary = opts.outbound_audio_summary.then(OutboundAudioSummary::new);
+    audio.privacy = loop_config.privacy.clone();
 
     let (mut stdin_rx, stdin_handle) = if let Some(hooks) = hooks {
         loop_config.observe = Some(hooks.observe);
