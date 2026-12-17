@@ -472,7 +472,6 @@ impl PrivacyGate {
         }
         let provider = &self.privacy.provider;
         let state = provider.policy().load();
-        let policy = state.policy();
         if provider.shield_failure(&state, self.privacy.max_snapshot_age).is_some() {
             return blocked(BlockReason::MaskSourceUnavailable);
         }
@@ -496,8 +495,6 @@ impl PrivacyGate {
         }
         let scope = provider.window_scope();
         let now = Instant::now();
-        let tracking = lens.is_some()
-            || ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now);
         let fresh_after = self.fresh_after(consent);
         let snapshot = match read {
             Some(read) => Some(Arc::clone(read)),
@@ -506,6 +503,11 @@ impl PrivacyGate {
                 .map(|windows| windows.load())
                 .filter(|snapshot| fresh_after.is_none_or(|after| snapshot.taken_at() >= after)),
         };
+        let enforced =
+            provider.enforced_on(&state, &self.display, snapshot.as_deref(), now, self.privacy.max_snapshot_age);
+        let policy = enforced.policy.as_ref();
+        let tracking = lens.is_some()
+            || ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now);
         let context = ResolveContext {
             now,
             pixels_at: now,
@@ -1073,7 +1075,8 @@ mod tests {
     use crate::privacy::{
         AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DesktopRect, EncodedMask, FrameMask, Hotkey, InputGate,
         InputGateConfig, MaskSource, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyMaskProvider, PrivacyPolicy,
-        PrivacyPolicyHandle, PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope, SourceFault, Unavailable,
+        PrivacyPolicyHandle, PrivacyProfile, RegionKind, RegionMask, Reveal, RevealFor, RevealTarget, RuleMode,
+        RuleScope, SourceFault, Unavailable,
     };
     use crate::window_tracking::{
         WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshotPublisher, WindowTrackingCapability,
@@ -1452,6 +1455,75 @@ mod tests {
             let result = gated.run(&cmd).await;
             assert!(result.ok, "{cmd:?}: {result:?}");
         }
+    }
+
+    fn reveal(gated: &Gated, target: RevealTarget, started: Instant) {
+        let reveal = Reveal::new(target, RevealFor::Seconds15, started);
+        gated.provider.policy().update(PolicyEdit::Reveal(reveal), PolicyOrigin::Session).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_timed_reveal_takes_input_until_it_lapses() {
+        let gated = Gated::new(band());
+        refused(&gated.line("click 900,300").await, "masked_region");
+        reveal(&gated, RevealTarget::Region("band".into()), Instant::now());
+        let clicked = gated.line("click 900,300").await;
+        assert!(clicked.ok, "{clicked:?}");
+        assert!(!gated.take_events().is_empty());
+        reveal(&gated, RevealTarget::Region("band".into()), Instant::now() - Duration::from_secs(15));
+        refused(&gated.line("click 900,300").await, "masked_region");
+        assert!(gated.take_events().is_empty());
+
+        let gated = Gated::new(deny_vault());
+        gated.show(vec![editor(), focused(window(1, VAULT, "Vault", (1100, 100, 400, 300)))]);
+        refused(&gated.line("type a").await, "denied_app");
+        reveal(&gated, RevealTarget::AppRule("vault".into()), Instant::now());
+        for line in ["type a", "click 1100,150"] {
+            let result = gated.line(line).await;
+            assert!(result.ok, "{line}: {result:?}");
+        }
+        gated.show(vec![editor(), focused(vault())]);
+        refused(&gated.line("type a").await, "denied_app");
+        gated.show(vec![editor(), focused(window(1, VAULT, "Vault", (1100, 100, 400, 300)))]);
+        gated.take_events();
+        reveal(&gated, RevealTarget::AppRule("vault".into()), Instant::now() - Duration::from_secs(15));
+        for line in ["type a", "click 1100,150"] {
+            refused(&gated.line(line).await, "denied_app");
+        }
+        assert!(gated.take_events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reveal_that_lapses_mid_command_stops_the_rest_of_it() {
+        let gated = Gated::new(deny_vault());
+        gated.show(vec![editor(), focused(window(1, VAULT, "Vault", (1100, 100, 400, 300)))]);
+        let left = Duration::from_millis(1500);
+        reveal(&gated, RevealTarget::AppRule("vault".into()), Instant::now() + left - Duration::from_secs(15));
+        gated.after_event(1, move || std::thread::sleep(left));
+        refused(&gated.line("type notes").await, "denied_app");
+        assert_eq!(gated.take_events(), [DriverEvent::Text("n".into())]);
+    }
+
+    #[tokio::test]
+    async fn a_focus_reveal_takes_input_only_while_its_window_has_focus() {
+        let gated = Gated::new(deny_vault());
+        let mail = || window(1, VAULT, "Vault", (1100, 100, 400, 300));
+        let limit = Duration::from_secs(5);
+        gated.show(vec![focused(editor()), mail()]);
+        gated.provider.reveal(RevealTarget::AppRule("vault".into()), RevealFor::WindowFocus).unwrap();
+        gated.show(vec![editor(), focused(mail())]);
+        gated.provider.follow_focus(&gated.windows.load(), &test_display(), limit);
+        for line in ["type a", "click 1100,150"] {
+            let result = gated.line(line).await;
+            assert!(result.ok, "{line}: {result:?}");
+        }
+        gated.take_events();
+        gated.show(vec![focused(editor()), mail()]);
+        refused(&gated.line("click 1100,150").await, "denied_app");
+        gated.provider.follow_focus(&gated.windows.load(), &test_display(), limit);
+        gated.show(vec![editor(), focused(mail())]);
+        refused(&gated.line("type a").await, "denied_app");
+        assert!(gated.take_events().is_empty());
     }
 
     #[tokio::test]

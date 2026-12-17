@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::mem;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -10,8 +10,8 @@ use arc_swap::ArcSwap;
 use super::a11y::{self, ProbeError, Query, Reading};
 use super::{
     CURTAIN_CAPTION, DesktopRect, EncodedMask, ExclusionRect, FrameMask, MaskGeometry, MaskPlan, MaskSource, MaskStyle,
-    Masker, PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, Shield, SourceFault, Unavailable,
-    staleness_limit,
+    Masker, PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, RevealTarget, Shield, SourceFault,
+    Unavailable, staleness_limit,
 };
 use crate::PlatformError;
 use crate::capture::CaptureGeometry;
@@ -98,6 +98,8 @@ pub struct PrivacyMaskProvider {
     scope: ArcSwap<WindowScope>,
     accessibility: a11y::Probe,
     overlay: AtomicU64,
+    /// When the tracker last read windows for a reveal that follows focus.
+    pub(super) followed: Mutex<Option<Instant>>,
 }
 
 impl PrivacyMaskProvider {
@@ -108,6 +110,7 @@ impl PrivacyMaskProvider {
             windows: None,
             scope: ArcSwap::from_pointee(WindowScope::default()),
             overlay: AtomicU64::new(0),
+            followed: Mutex::default(),
         }
     }
 
@@ -146,13 +149,15 @@ impl PrivacyMaskProvider {
         self.scope.store(Arc::new(scope));
     }
 
-    /// Whether the policy needs window snapshots at `now`, for masking or for an input
-    /// confirmation gate, so a tracker has to keep publishing.
+    /// Whether the policy needs window snapshots at `now`, for masking, for a reveal that follows
+    /// focus or for an input confirmation gate, so a tracker has to keep publishing. A revealed
+    /// mask still counts, so its windows are known the moment it is back.
     pub fn needs_windows(&self, now: Instant) -> bool {
         let state = self.policy.load();
         let scope = self.scope.load();
         let policy = state.policy();
         policy.input_gates.needs_windows()
+            || state.follows_focus()
             || policy.input_gates.confirm_on_password_field
             || (policy.accessibility_source().is_some() && a11y::needs_origins())
             || ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now)
@@ -327,12 +332,18 @@ struct AccessibilitySample {
 #[derive(Default)]
 struct AccessibilityHistory {
     revision: Option<u64>,
+    revealed: Vec<RevealTarget>,
     samples: VecDeque<AccessibilitySample>,
     retained: Option<CaptureSpan>,
     rects: Vec<a11y::Redaction>,
 }
 
 impl AccessibilityHistory {
+    /// Whether the samples so far looked everywhere a frame of `revision` with `revealed` shows.
+    fn covers(&self, revision: u64, revealed: &[&RevealTarget]) -> bool {
+        self.revision == Some(revision) && revealed.iter().all(|target| self.revealed.contains(target))
+    }
+
     fn record(&mut self, sample: Result<AccessibilitySample, ProbeError>) -> Result<(), ProbeError> {
         let Ok(sample) = sample else {
             self.samples.clear();
@@ -477,17 +488,19 @@ impl MaskStage {
     }
 
     pub(crate) fn before_capture(&mut self, display: &DisplayInfo, fps: u32) {
+        let now = Instant::now();
         let state = self.provider.policy.load();
-        let policy = state.policy();
-        if self.accessibility.revision != Some(state.revision()) {
+        let enforced = self.provider.enforced(&state, display, now, staleness_limit(fps));
+        let policy = enforced.policy.as_ref();
+        if !self.accessibility.covers(state.revision(), &enforced.revealed) {
             self.accessibility.revision = Some(state.revision());
             self.accessibility.samples.clear();
         }
+        self.accessibility.revealed = enforced.revealed.iter().copied().cloned().collect();
         if policy.accessibility_source().is_none() || state.curtain_active() {
             self.accessibility.samples.clear();
             return;
         }
-        let now = Instant::now();
         let scope = self.provider.scope.load();
         let context = ResolveContext {
             now,
@@ -549,7 +562,8 @@ impl MaskStage {
             }
 
             let now = Instant::now();
-            let policy = state.policy();
+            let enforced = provider.enforced(&state, display, now, limit);
+            let policy = enforced.policy.as_ref();
             let geometry = MaskGeometry::new(self.area, capture)?;
             let (plan, failure) = if let Some(failure) = provider.shield_failure(&state, limit) {
                 self.current.cover_frame(size);
@@ -562,7 +576,7 @@ impl MaskStage {
                 self.lens_paused = Some(reason.map_or(LENS_PAUSED_CAPTION, LensPause::caption));
                 (FramePlan::Curtain, None)
             } else if let LensFrame::Unanchored(_) = lens {
-                if state.policy().places_masks(now) || !scope.excludes_nothing() {
+                if policy.places_masks(now) || !scope.excludes_nothing() {
                     self.current.cover_frame(size);
                     self.lens_paused = Some(PORTAL_WINDOW_MASKS_CAPTION);
                     (FramePlan::Curtain, None)
@@ -582,6 +596,7 @@ impl MaskStage {
                     excluded_displays: &scope.excluded_displays,
                 };
                 let tracking = matches!(lens, LensFrame::Shown(..))
+                    || state.follows_focus()
                     || ProtectedSet::needs_window_tracking(
                         policy,
                         &scope.excluded_workspaces,
@@ -594,7 +609,8 @@ impl MaskStage {
                         Ok(_) if fresh => continue,
                         Ok(bracket) => {
                             self.serial = bracket.iter().map(|snapshot| snapshot.serial()).max();
-                            ProtectedSet::resolve_bracket(policy, &bracket, &context)
+                            let held = provider.enforced_over(&state, display, &bracket, now, limit);
+                            ProtectedSet::resolve_bracket(&held.policy, &bracket, &context)
                                 .and_then(|set| lens.confine(set, &bracket, &context, provider.overlay_window()))
                         }
                         Err(unavailable) => Err(unavailable),
@@ -602,7 +618,7 @@ impl MaskStage {
                     let later = newest_at.and_then(|at| at.checked_sub(limit)).filter(|later| *later > span.until);
                     match later {
                         Some(later) if !arrival.as_ref().is_ok_and(|set| set.moving().is_empty()) => {
-                            match self.settled_bracket(span, later, limit, policy, lens, context) {
+                            match self.settled_bracket(span, later, limit, &state, lens, context) {
                                 Some(_) if fresh => continue,
                                 Some(set) => Ok(set),
                                 None => arrival,
@@ -617,7 +633,7 @@ impl MaskStage {
                     if let Some(source) = policy.accessibility_source()
                         && set.moving().is_empty()
                     {
-                        if self.accessibility.revision != Some(state.revision())
+                        if !self.accessibility.covers(state.revision(), &enforced.revealed)
                             || self.accessibility.samples.is_empty()
                         {
                             return Err(Unavailable { source, fault: SourceFault::Failed });
@@ -762,14 +778,15 @@ impl MaskStage {
         span: CaptureSpan,
         later: Instant,
         limit: Duration,
-        policy: &PrivacyPolicy,
+        state: &PrivacyPolicyState,
         lens: LensFrame<'_>,
         context: ResolveContext<'_>,
     ) -> Option<ProtectedSet> {
         let windows = self.provider.windows.as_ref()?;
         let snapshots: Bracket = windows.bracket(CaptureSpan::at(later), limit, None).ok()?.into();
         let context = ResolveContext { pixels_at: later, ..context };
-        let set = ProtectedSet::resolve_bracket(policy, &snapshots, &context)
+        let held = self.provider.enforced_over(state, context.display, &snapshots, context.now, limit);
+        let set = ProtectedSet::resolve_bracket(&held.policy, &snapshots, &context)
             .and_then(|set| lens.confine(set, &snapshots, &context, self.provider.overlay_window()))
             .ok()?;
         if !set.moving().is_empty() {

@@ -60,6 +60,7 @@ impl PrivacyMaskProvider {
         }
         let scope = self.window_scope();
         let now = Instant::now();
+        let enforced = self.enforced_on(&state, display, Some(snapshot), now, staleness_limit(fps));
         let context = ResolveContext {
             now,
             pixels_at: now,
@@ -69,7 +70,7 @@ impl PrivacyMaskProvider {
             excluded_workspaces: &scope.excluded_workspaces,
             excluded_displays: &scope.excluded_displays,
         };
-        let Ok(set) = ProtectedSet::resolve(state.policy(), Some(snapshot), &context) else { return vec![] };
+        let Ok(set) = ProtectedSet::resolve(&enforced.policy, Some(snapshot), &context) else { return vec![] };
         set.pending()
             .iter()
             .filter_map(|&id| snapshot.window(id))

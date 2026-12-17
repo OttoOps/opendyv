@@ -50,12 +50,12 @@ pub use overlay::{
     probe_desktop_annotations,
 };
 pub use privacy::{
-    AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, DesktopRect, EncodedMask,
+    ActiveReveal, AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, DesktopRect, EncodedMask,
     ExclusionRect, FrameMask, Hotkey, InputGate, InputGateConfig, MaskGeometry, MaskPlan, MaskSource, MaskStyle,
     Masker, MissingSource, NormalizedRect, PendingWindow, PixelRect, PolicyEdit, PolicyError, PolicyLock, PolicyOrigin,
     PolicyRefusal, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState,
-    PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope, SensitiveAppPreset, Shield, SourceFault, Unavailable,
-    WindowIdentity, WindowScope, paint_region_preview, staleness_limit,
+    PrivacyProfile, RegionKind, RegionMask, Reveal, RevealFor, RevealTarget, RuleMode, RuleScope, SensitiveAppPreset,
+    Shield, SourceFault, Unavailable, WindowIdentity, WindowScope, paint_region_preview, staleness_limit,
 };
 pub use window_tracking::{
     BracketError, CaptureSpan, FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason,
