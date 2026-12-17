@@ -1802,6 +1802,18 @@ impl PrivacyPolicyState {
         Ok(Some(next))
     }
 
+    pub fn spotlight_lock(&self, region: &RegionMask) -> Option<PolicyLock> {
+        if region.kind != RegionKind::Spotlight {
+            return None;
+        }
+        self.layers
+            .cli
+            .regions
+            .iter()
+            .find(|locked| locked.is_enabled_spotlight() && displays_overlap(&region.display, &locked.display))
+            .map(|locked| PolicyLock::Region(locked.id.clone()))
+    }
+
     fn check_cli_widening(&self, previous: &PrivacyPolicy) -> Result<(), PolicyRefusal> {
         if self.layers.cli.app_policy_mode.is_some() {
             let mut allow_rules =
@@ -1810,13 +1822,12 @@ impl PrivacyPolicyState {
                 return Err(PolicyRefusal::Locked(PolicyLock::AppPolicyMode));
             }
         }
-        for locked in self.layers.cli.regions.iter().filter(|region| region.is_enabled_spotlight()) {
-            let mut spotlights =
-                self.policy.regions.iter().filter(|region| {
-                    region.is_enabled_spotlight() && displays_overlap(&region.display, &locked.display)
-                });
-            if spotlights.any(|region| !previous.regions.contains(region)) {
-                return Err(PolicyRefusal::Locked(PolicyLock::Region(locked.id.clone())));
+        for region in &self.policy.regions {
+            if region.is_enabled_spotlight()
+                && let Some(lock) = self.spotlight_lock(region)
+                && !previous.regions.contains(region)
+            {
+                return Err(PolicyRefusal::Locked(lock));
             }
         }
         Ok(())

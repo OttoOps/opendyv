@@ -120,6 +120,10 @@ impl SwayWindowTracker {
 }
 
 impl WindowTracker for SwayWindowTracker {
+    fn source(&self) -> Option<super::WindowSource> {
+        Some(super::WindowSource::Sway)
+    }
+
     fn capability(&self) -> WindowTrackingCapability {
         WindowTrackingCapability::Full
     }

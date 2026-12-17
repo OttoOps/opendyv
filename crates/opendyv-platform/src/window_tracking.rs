@@ -648,6 +648,10 @@ impl WindowSnapshot {
 /// A platform window source. A backend reads the windows; `WindowSnapshotPublisher` numbers and
 /// publishes each reading.
 pub trait WindowTracker: Send + Sync {
+    fn source(&self) -> Option<WindowSource> {
+        None
+    }
+
     fn capability(&self) -> WindowTrackingCapability;
     fn query(&self) -> Result<WindowQuery, String>;
 }

@@ -471,6 +471,10 @@ impl X11WindowTracker {
 }
 
 impl WindowTracker for X11WindowTracker {
+    fn source(&self) -> Option<super::WindowSource> {
+        Some(super::WindowSource::X11)
+    }
+
     fn capability(&self) -> WindowTrackingCapability {
         WindowTrackingCapability::Full
     }
