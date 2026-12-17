@@ -11,6 +11,15 @@ use super::{OverlayArea, OverlayState};
 use crate::display::{DisplayInfo, PictureSize};
 use crate::window_tracking::WindowId;
 
+pub use screen::{
+    MIN_SCREEN_DRAG, SELECT_TIMEOUT, SELECTING_LABEL, ScreenSelector, Selection, ZoneBorder, probe_screen_mask_tools,
+};
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, unused_imports, reason = "the tools are only drawn on Linux so far")
+)]
+mod screen;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
@@ -69,6 +78,22 @@ fn probe(display: Option<&DisplayInfo>, deadline: Instant) -> AnnotationCapabili
             }
         }
         _ => AnnotationCapability::Unavailable { reason: NO_DESKTOP.into() },
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_screen(_: Option<&DisplayInfo>, _: Instant) -> AnnotationCapability {
+    AnnotationCapability::Unavailable { reason: NOT_LINUX.into() }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_screen(display: Option<&DisplayInfo>, deadline: Instant) -> AnnotationCapability {
+    match crate::detect_display_server() {
+        crate::DisplayServer::X11 => x11::capability(deadline),
+        crate::DisplayServer::Wayland => {
+            wayland::screen_capability(crate::display::advertised_wayland_interfaces(deadline))
+        }
+        _ => probe(display, deadline),
     }
 }
 
@@ -288,6 +313,46 @@ trait Surface {
     fn pump(&mut self) -> Result<bool, &'static str>;
     /// Shows `sheet`, whose `dirty` areas changed; returns `false` to be asked again later.
     fn present(&mut self, sheet: &Sheet, dirty: &[Rect]) -> Result<bool, &'static str>;
+    /// Window pixels per display point.
+    fn scale(&self) -> f64 {
+        1.0
+    }
+    /// The pointer and keyboard input received since the last call, for a window that takes it.
+    fn take_input(&mut self) -> Vec<screen::Pointer> {
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+const NO_DISPLAYS: &str = "cannot read the displays to draw on";
+#[cfg(target_os = "linux")]
+const DISPLAY_MOVED: &str = "the display to draw on is gone or has moved";
+
+/// Whether `now` is `display` where it was: the tools' screen guards name the display, so they
+/// must not open over another one or at an old position.
+#[cfg(target_os = "linux")]
+fn same_place(now: &DisplayInfo, display: &DisplayInfo) -> bool {
+    (&now.name, now.x, now.y, now.width, now.height)
+        == (&display.name, display.x, display.y, display.width, display.height)
+}
+
+/// Opens a window for the on-screen mask tools over `display`, taking the pointer and keyboard
+/// when `interactive`. Only an X11 window or a wlr-layer-shell surface will do: XWayland on GNOME
+/// cannot take input above every window, so there is no fallback.
+#[cfg(target_os = "linux")]
+fn open_screen(display: &DisplayInfo, interactive: bool) -> Result<Box<dyn Surface>, &'static str> {
+    let displays = crate::display::list_displays().map_err(|_| NO_DISPLAYS)?;
+    if !displays.iter().any(|now| same_place(now, display)) {
+        return Err(DISPLAY_MOVED);
+    }
+    match crate::detect_display_server() {
+        crate::DisplayServer::X11 => Ok(Box::new(x11::X11Surface::open_as(display, interactive)?)),
+        crate::DisplayServer::Wayland => match wayland::LayerSurface::open_as(display, interactive)? {
+            Some(surface) => Ok(Box::new(surface)),
+            None => Err(wayland::NO_LAYER_SHELL),
+        },
+        _ => Err(NO_DESKTOP),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -453,6 +518,24 @@ fn intersection(a: Rect, b: Rect) -> Option<Rect> {
 #[cfg(target_os = "linux")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_tools_open_only_over_the_display_where_it_was() {
+        let display = DisplayInfo {
+            id: 1,
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        assert!(same_place(&DisplayInfo { id: 7, is_primary: false, ..display.clone() }, &display));
+        assert!(!same_place(&DisplayInfo { name: "eDP-1".into(), ..display.clone() }, &display));
+        assert!(!same_place(&DisplayInfo { x: 1920, ..display.clone() }, &display));
+        assert!(!same_place(&DisplayInfo { width: 1280, ..display.clone() }, &display));
+    }
 
     #[test]
     fn links_report_the_picture_and_window_state() {

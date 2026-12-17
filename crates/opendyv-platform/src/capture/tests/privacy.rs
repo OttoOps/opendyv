@@ -658,6 +658,50 @@ fn curtain_blacks_out_the_stream_and_lifts_with_a_fresh_idr() {
 }
 
 #[test]
+fn screen_guards_mask_the_stream_behind_an_idr_until_they_end() {
+    let source = (1280, 720);
+    let blocks = blocks(source);
+    let provider = provider(PrivacyPolicy::default());
+    let health = provider.health();
+    let mut capturer = masked(source, 1280, vec![with_blocks(source, &blocks); 6], &provider);
+    let mut decoder = Decoder::new().unwrap();
+    let mut next = || {
+        let frame = capturer.capture_and_encode().unwrap();
+        health.record_keyframe_written(frame.protect_epoch);
+        let rgb = decode(&mut decoder, &frame);
+        (frame, rgb)
+    };
+    let (_, rgb) = next();
+    assert!(magenta_pixels(&rgb) > 0);
+
+    let display = display(source);
+    let selecting = provider.policy().guard_display(&display, "Selecting a mask zone");
+    let (frame, rgb) = next();
+    assert!(is_idr(&frame), "a new guard starts a fresh IDR");
+    assert_eq!(magenta_pixels(&rgb), 0, "a display guard hides the whole display");
+    assert!(dark_share(&rgb, 1280, (0, 0, 1280, 720)) > 0.9);
+    selecting.release_at(Instant::now() - crate::privacy::GUARD_LINGER);
+
+    let (x0, y0, x1, y1) = blocks[0];
+    let (w, h) = (source.0 as f64, source.1 as f64);
+    let area = NormalizedRect::new(x0 as f64 / w, y0 as f64 / h, (x1 - x0) as f64 / w, (y1 - y0) as f64 / h).unwrap();
+    let border = provider.policy().guard(&display, area, "");
+    let (frame, rgb) = next();
+    assert!(is_idr(&frame));
+    assert!(dark_share(&rgb, 1280, blocks[0]) > 0.95, "an area guard hides its area");
+    assert!(magenta_pixels(&rgb) > 0, "and nothing else");
+    let ended = Instant::now();
+    border.release_at(ended);
+    let (_, rgb) = next();
+    assert!(dark_share(&rgb, 1280, blocks[0]) > 0.95, "a guard lingers past its end for frames still in flight");
+    let left = (ended + crate::privacy::GUARD_LINGER).saturating_duration_since(Instant::now());
+    std::thread::sleep(left + Duration::from_millis(20));
+    let (_, rgb) = next();
+    assert!(dark_share(&rgb, 1280, blocks[0]) < 0.5, "the area shows again once the guard is gone");
+    assert!(provider.policy().load().policy().regions.is_empty(), "guards never touch the policy");
+}
+
+#[test]
 fn screen_lock_forces_a_blank_idr_and_resume_discards_retained_pixels() {
     let source = (640, 360);
     let mut policy = PrivacyPolicy::default();

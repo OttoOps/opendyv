@@ -10,8 +10,8 @@ use arc_swap::ArcSwap;
 use super::a11y::{self, ProbeError, Query, Reading};
 use super::{
     CURTAIN_CAPTION, DesktopRect, EncodedMask, ExclusionRect, FrameMask, MaskGeometry, MaskPlan, MaskSource, MaskStyle,
-    Masker, PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, RevealTarget, Shield, SourceFault,
-    Unavailable, staleness_limit,
+    Masker, PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, RegionMask, RevealTarget, Shield,
+    SourceFault, Unavailable, staleness_limit,
 };
 use crate::PlatformError;
 use crate::capture::CaptureGeometry;
@@ -553,7 +553,14 @@ impl MaskStage {
             let before_resume = state.resumed_at.is_some_and(|at| span.from < at);
             let resumed = state.resumed_at.filter(|_| !state.curtain_active() && !before_resume);
             let lifted = resumed.is_some() && resumed != self.resumed;
-            if !state.masks_pixels() && scope.excludes_nothing() && !before_resume && matches!(lens, LensFrame::Off) {
+            let now = Instant::now();
+            let guards = provider.policy().guards(display, span.from.min(now), now);
+            if !state.masks_pixels()
+                && guards.is_empty()
+                && scope.excludes_nothing()
+                && !before_resume
+                && matches!(lens, LensFrame::Off)
+            {
                 self.current.clear(size);
                 self.fail_closed_transition(None);
                 self.resumed = resumed;
@@ -561,8 +568,7 @@ impl MaskStage {
                 return Ok(FrameDecision { plan: FramePlan::Clear, epoch, keyframe });
             }
 
-            let now = Instant::now();
-            let enforced = provider.enforced(&state, display, now, limit);
+            let enforced = provider.enforced(&state, display, now, limit).with_guards(&guards);
             let policy = enforced.policy.as_ref();
             let geometry = MaskGeometry::new(self.area, capture)?;
             let (plan, failure) = if let Some(failure) = provider.shield_failure(&state, limit) {
@@ -609,7 +615,8 @@ impl MaskStage {
                         Ok(_) if fresh => continue,
                         Ok(bracket) => {
                             self.serial = bracket.iter().map(|snapshot| snapshot.serial()).max();
-                            let held = provider.enforced_over(&state, display, &bracket, now, limit);
+                            let held =
+                                provider.enforced_over(&state, display, &bracket, now, limit).with_guards(&guards);
                             ProtectedSet::resolve_bracket(&held.policy, &bracket, &context)
                                 .and_then(|set| lens.confine(set, &bracket, &context, provider.overlay_window()))
                         }
@@ -618,7 +625,7 @@ impl MaskStage {
                     let later = newest_at.and_then(|at| at.checked_sub(limit)).filter(|later| *later > span.until);
                     match later {
                         Some(later) if !arrival.as_ref().is_ok_and(|set| set.moving().is_empty()) => {
-                            match self.settled_bracket(span, later, limit, &state, lens, context) {
+                            match self.settled_bracket(span, later, limit, (&state, &guards), lens, context) {
                                 Some(_) if fresh => continue,
                                 Some(set) => Ok(set),
                                 None => arrival,
@@ -778,14 +785,15 @@ impl MaskStage {
         span: CaptureSpan,
         later: Instant,
         limit: Duration,
-        state: &PrivacyPolicyState,
+        (state, guards): (&PrivacyPolicyState, &[RegionMask]),
         lens: LensFrame<'_>,
         context: ResolveContext<'_>,
     ) -> Option<ProtectedSet> {
         let windows = self.provider.windows.as_ref()?;
         let snapshots: Bracket = windows.bracket(CaptureSpan::at(later), limit, None).ok()?.into();
         let context = ResolveContext { pixels_at: later, ..context };
-        let held = self.provider.enforced_over(state, context.display, &snapshots, context.now, limit);
+        let held =
+            self.provider.enforced_over(state, context.display, &snapshots, context.now, limit).with_guards(guards);
         let set = ProtectedSet::resolve_bracket(&held.policy, &snapshots, &context)
             .and_then(|set| lens.confine(set, &snapshots, &context, self.provider.overlay_window()))
             .ok()?;

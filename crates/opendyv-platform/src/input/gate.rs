@@ -478,6 +478,9 @@ impl PrivacyGate {
         if state.curtain_active() || consent.outlived_curtain(state.resumed_at()) {
             return blocked(BlockReason::CurtainActive);
         }
+        if provider.policy().holds_input(&self.display, Instant::now()) {
+            return blocked(BlockReason::MaskedRegion);
+        }
         if provider.health().fail_closed().is_some() {
             return blocked(BlockReason::MaskSourceUnavailable);
         }
@@ -503,8 +506,10 @@ impl PrivacyGate {
                 .map(|windows| windows.load())
                 .filter(|snapshot| fresh_after.is_none_or(|after| snapshot.taken_at() >= after)),
         };
-        let enforced =
-            provider.enforced_on(&state, &self.display, snapshot.as_deref(), now, self.privacy.max_snapshot_age);
+        let guards = provider.policy().guards(&self.display, now, now);
+        let enforced = provider
+            .enforced_on(&state, &self.display, snapshot.as_deref(), now, self.privacy.max_snapshot_age)
+            .with_guards(&guards);
         let policy = enforced.policy.as_ref();
         let tracking = lens.is_some()
             || ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now);
@@ -1706,6 +1711,47 @@ mod tests {
         refused(&gated.line("type meeting notes for today").await, "curtain_active");
         assert_eq!(gated.take_events(), [DriverEvent::Text("meeting ".into())]);
         assert!(gated.line("type a").await.ok, "a command issued after the lowering runs");
+    }
+
+    #[tokio::test]
+    async fn a_display_guard_refuses_pointer_and_keyboard_input_until_it_ends() {
+        let gated = Gated::new(PrivacyPolicy::default());
+        let guard = gated.provider.policy().guard_display(&test_display(), "Selecting a mask zone");
+        gated.point_at(300, 500);
+        for line in ["click", "click 900,300", "move 200,200", "scroll -120,40", "press escape", "type hello"] {
+            refused(&gated.line(line).await, "masked_region");
+            assert!(gated.take_events().is_empty(), "{line}");
+        }
+        guard.release_at(Instant::now() - crate::privacy::GUARD_LINGER);
+        assert!(gated.line("press escape").await.ok, "input runs again once the guard is gone");
+        assert!(gated.line("click 900,300").await.ok);
+    }
+
+    #[tokio::test]
+    async fn an_area_guard_refuses_pointer_input_inside_it_only() {
+        let gated = Gated::new(PrivacyPolicy::default());
+        let strip = NormalizedRect::new(0.45, 0.0, 0.1, 1.0).unwrap();
+        let _guard = gated.provider.policy().guard(&test_display(), strip, "");
+        gated.point_at(300, 500);
+        refused(&gated.line("click 1000,300").await, "masked_region");
+        refused(&gated.line("move 900,300").await, "masked_region");
+        assert!(gated.take_events().is_empty());
+        assert!(gated.line("click 100,100").await.ok);
+        assert!(gated.line("press a").await.ok, "an area guard leaves the keyboard alone");
+    }
+
+    #[tokio::test]
+    async fn opening_a_selector_stops_input_already_running() {
+        let gated = Gated::new(PrivacyPolicy::default());
+        let policy = gated.provider.policy().clone();
+        let guards = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::clone(&guards);
+        gated.after_event(1, move || {
+            held.lock().unwrap().push(policy.guard_display(&test_display(), "Selecting a mask zone"));
+        });
+        refused(&gated.line("type meeting notes for today").await, "masked_region");
+        assert_eq!(gated.take_events(), [DriverEvent::Text("meeting ".into())]);
+        assert_eq!(guards.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
