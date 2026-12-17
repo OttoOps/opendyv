@@ -170,7 +170,10 @@ The runner then checks the session in this order.
 2. A child lists the Wayland globals and starts `DesktopOverlay` on the
    primary display. `zwlr_layer_shell_v1` must be absent and `xdg_wm_base`
    present, and the overlay must refuse to start for lack of
-   `wlr-layer-shell`.
+   `wlr-layer-shell`. Xwayland's `DISPLAY` is not set yet at this step, so
+   the XWayland window of
+   [ADR-0009](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0009-gnome-xwayland-overlay.md)
+   cannot stand in.
 3. Xwayland must hold a display that GNOME Shell locked, and RandR on it
    must report one monitor, 6144x3456 at 0,0, in physical coordinates and
    as authoritative geometry. Mutter scales Xwayland clients natively, so
@@ -842,10 +845,9 @@ echo "$XDG_SESSION_TYPE"
   `enigo` with XTEST. Verify the primary monitor, dimensions and scale.
   Check `readiness` for capture, input, audio and auth. If the portal is
   idle, repeat after activation. Record any fallback backend separately.
-  Check `platform.desktop_annotations`: `unavailable` with the
-  `wlr-layer-shell` reason on GNOME Wayland, `available` with
-  `wlr-layer-shell` on Sway or KDE Plasma, and `available` with `x11` on a
-  composited X11 desktop.
+  Check `platform.desktop_annotations`: `available` with `xwayland` on
+  GNOME Wayland, `available` with `wlr-layer-shell` on Sway or KDE Plasma,
+  and `available` with `x11` on a composited X11 desktop.
 - [ ] With a signed-in Skydive account, run `opendyv probe` and check
   `echo $?` immediately. Expect zero and both OK sections. Check the
   primary URL, entitlement hints and usage before starting a live session.

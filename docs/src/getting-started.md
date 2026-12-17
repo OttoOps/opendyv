@@ -276,8 +276,8 @@ prompt separately for [input permission](platforms.md#portal-and-eis).
 
 Skydive's callouts and ink reach the screen video it sees. On Linux, they
 also appear on your screen in a
-[click-through window](platforms.md#annotations-on-the-desktop). Elsewhere, or
-on GNOME, open the [floating launcher](cli.md#opendyv-gui) with
+[click-through window](platforms.md#annotations-on-the-desktop). Elsewhere,
+open the [floating launcher](cli.md#opendyv-gui) with
 `opendyv gui --dry-run --no-audio` and send a prompt to see them in its
 preview. This shares your screen. Add `--no-video` to keep the session text
 only.
