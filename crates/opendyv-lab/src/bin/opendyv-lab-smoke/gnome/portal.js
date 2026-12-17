@@ -182,8 +182,14 @@ async function startCast(session) {
     session.watch(MUTTER_CAST, cast, `${MUTTER_CAST}.Session`, 'Closed', () => session.close('mutter'));
     const [stream] = await call(MUTTER_CAST, cast, `${MUTTER_CAST}.Session`, 'RecordMonitor',
         new GLib.Variant('(sa{sv})', [connector, {'cursor-mode': new GLib.Variant('u', session.cursor ?? 0)}]), '(o)');
-    const node = new Promise(resolve => session.watch(MUTTER_CAST, stream, `${MUTTER_CAST}.Stream`,
-        'PipeWireStreamAdded', ([id]) => resolve(id)));
+    const node = new Promise((resolve, reject) => {
+        session.watch(MUTTER_CAST, stream, `${MUTTER_CAST}.Stream`, 'PipeWireStreamAdded', ([id]) => resolve(id));
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, CALL_TIMEOUT, () => {
+            reject(new Error(`Mutter announced no PipeWire stream within ${CALL_TIMEOUT} ms`));
+            return GLib.SOURCE_REMOVE;
+        });
+    });
+    node.catch(() => {});
     await call(MUTTER_CAST, cast, `${MUTTER_CAST}.Session`, 'Start', null, null);
     const id = await node;
     const [parameters] = await call(MUTTER_CAST, stream, 'org.freedesktop.DBus.Properties', 'Get',
