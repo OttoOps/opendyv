@@ -2,6 +2,7 @@
 //! and the model addresses the lens instead of the desktop (ADR-0005, "Coordinate spaces and App
 //! Lens").
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -403,13 +404,17 @@ impl Lens {
     }
 }
 
+/// Lens revisions, unique across every slot in the process, so a frame or command from one
+/// session's lens never passes for another's.
+static REVISIONS: AtomicU64 = AtomicU64::new(0);
+
 /// Holds a session's lens. Readers load the current `Arc<Lens>` without a lock. Every change
-/// swaps in a whole new state with the next revision, so a reader never sees a transform from one
+/// swaps in a whole new state with a new revision, so a reader never sees a transform from one
 /// revision with the target or pause state of another, and a command mapped with one revision is
 /// refused once another is current.
 #[derive(Debug, Default)]
 pub struct LensSlot {
-    revision: Mutex<u64>,
+    changing: Mutex<()>,
     current: ArcSwapOption<Lens>,
 }
 
@@ -450,15 +455,14 @@ impl LensSlot {
 
     /// Ends the lens, so the session shares and addresses its whole display again.
     pub fn clear(&self) {
-        let mut revision = self.revision.lock().unwrap_or_else(|e| e.into_inner());
-        *revision += 1;
+        let _changing = self.changing.lock().unwrap_or_else(|e| e.into_inner());
         self.current.store(None);
     }
 
     fn swap(&self, next: impl FnOnce(u64, Option<&Lens>) -> Result<Lens, LensError>) -> Result<Arc<Lens>, LensError> {
-        let mut revision = self.revision.lock().unwrap_or_else(|e| e.into_inner());
-        let lens = Arc::new(next(*revision + 1, self.current.load().as_deref())?);
-        *revision += 1;
+        let _changing = self.changing.lock().unwrap_or_else(|e| e.into_inner());
+        let revision = REVISIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        let lens = Arc::new(next(revision, self.current.load().as_deref())?);
         self.current.store(Some(Arc::clone(&lens)));
         Ok(lens)
     }
@@ -546,7 +550,8 @@ mod tests {
             slot.reshape(WindowRect::new(1300, 450, 1200, 700), PictureSize { width: 1200, height: 700 }).unwrap();
         let scaled =
             slot.reshape(WindowRect::new(1300, 450, 1200, 700), PictureSize { width: 960, height: 560 }).unwrap();
-        assert_eq!([first.revision(), moved.revision(), resized.revision(), scaled.revision()], [1, 2, 3, 4]);
+        assert!(first.revision() < moved.revision() && moved.revision() < resized.revision());
+        assert!(resized.revision() < scaled.revision());
         assert!([&first, &moved, &resized, &scaled].iter().all(|lens| lens.target() == &target));
 
         let at = |lens: &Lens, x: f64, y: f64| lens.transform().unwrap().desktop_point(x, y);
@@ -608,16 +613,27 @@ mod tests {
         let target = LensTarget::Workspace("mail".into());
         let rect = WindowRect::new(0, 0, 100, 100);
         let frame = PictureSize { width: 100, height: 100 };
-        slot.show(target.clone(), rect, frame).unwrap();
+        let shown = slot.show(target.clone(), rect, frame).unwrap();
         let paused = slot.pause().unwrap();
         assert!(paused.is_paused());
-        assert_eq!((paused.target(), paused.revision(), paused.transform()), (&target, 2, None));
+        assert_eq!((paused.target(), paused.transform()), (&target, None));
+        assert!(paused.revision() > shown.revision());
         let resumed = slot.reshape(rect, frame).unwrap();
-        assert_eq!((resumed.revision(), resumed.transform().map(LensTransform::revision)), (3, Some(3)));
+        assert!(resumed.revision() > paused.revision());
+        assert_eq!(resumed.transform().map(LensTransform::revision), Some(resumed.revision()));
         slot.clear();
         assert_eq!(slot.load(), None);
         let again = slot.show(target, rect, frame).unwrap();
-        assert_eq!(again.revision(), 5, "a cleared lens never reuses a revision");
+        assert!(again.revision() > resumed.revision(), "a cleared lens never reuses a revision");
+    }
+
+    #[test]
+    fn a_new_slot_never_reuses_another_slots_revision() {
+        let rect = WindowRect::new(0, 0, 100, 100);
+        let frame = PictureSize { width: 100, height: 100 };
+        let show = |slot: &LensSlot| slot.show(LensTarget::Window(WindowId(1)), rect, frame).unwrap().revision();
+        let (first, replacement) = (LensSlot::default(), LensSlot::default());
+        assert_ne!(show(&first), show(&replacement));
     }
 
     #[test]
