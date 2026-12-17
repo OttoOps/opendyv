@@ -1408,7 +1408,8 @@ impl DesktopCommandExecutor {
         #[cfg(target_os = "linux")]
         if let Some(perfuncted) = &self.perfuncted {
             let during = self.signal_keys.before(cmd, &perfuncted_keys(perfuncted).await)?;
-            let result = perfuncted.execute(&self.config.display, cmd, cancellation).await;
+            let still_guarded = || during.as_ref().is_none_or(signal_keys::Suspension::holds);
+            let result = perfuncted.execute_guarded(&self.config.display, cmd, cancellation, &still_guarded).await;
             self.signal_keys.after(&perfuncted_keys(perfuncted).await, during);
             return result;
         }
