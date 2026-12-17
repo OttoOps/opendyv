@@ -10,9 +10,12 @@ use wayland_client::protocol::{
     wl_buffer::{self, WlBuffer},
     wl_callback::{self, WlCallback},
     wl_compositor::WlCompositor,
+    wl_keyboard::{self, KeyState, WlKeyboard},
     wl_output::{self, WlOutput},
+    wl_pointer::{self, ButtonState, WlPointer},
     wl_region::WlRegion,
     wl_registry::{self, WlRegistry},
+    wl_seat::{self, Capability, WlSeat},
     wl_shm::{Format, WlShm},
     wl_shm_pool::WlShmPool,
     wl_surface::WlSurface,
@@ -24,13 +27,28 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 use super::super::raster::{TILE_SIZE, coalesce_tile_mask, mark_rect_tiles};
+use super::screen::Pointer;
 use super::{AnnotationCapability, Rect, Sheet, Surface};
 use crate::PlatformError;
 use crate::display::{DisplayInfo, poll_fd_io_cancellable};
 
 pub(super) const BACKEND: &str = "wlr-layer-shell";
+
+/// What a layer surface is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Annotation,
+    Selector,
+    Border,
+}
 const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
 const NAMESPACE: &str = "opendyv-annotations";
+const SELECTOR_NAMESPACE: &str = "opendyv-mask-selector";
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const KEY_ESC: u32 = 1;
+const ON_GNOME: &str = "GNOME has no wlr-layer-shell, so opendyv cannot draw on screen above every window there";
+const ON_KDE: &str = "KDE Plasma is not a wlroots compositor, so opendyv does not draw mask tools on its screen";
 const NO_SHM: &str = "the compositor offers no wl_compositor or wl_shm";
 pub(super) const NO_LAYER_SHELL: &str =
     "the compositor has no wlr-layer-shell (GNOME has none) to draw above other windows";
@@ -43,6 +61,26 @@ const NO_MATCH: &str = "no Wayland output matches the shared display";
 const CLOSED: &str = "the compositor closed the overlay surface";
 const TOO_LARGE: &str = "the output is too large";
 const NO_BUFFER: &str = "cannot allocate the overlay's drawing buffer";
+
+/// Globals only KWin advertises. wlroots compositors such as Sway also offer some `org_kde_kwin_*`
+/// globals, like the server decoration manager, so those do not mark KDE Plasma.
+const PLASMA_ONLY: [&str; 4] =
+    ["org_kde_plasma_", "kde_output_device", "kde_output_management", "org_kde_kwin_outputdevice"];
+
+/// Whether the on-screen mask tools can run here, read from the globals the compositor advertises.
+/// They need wlr-layer-shell from a wlroots compositor: KDE Plasma offers layer-shell too but is
+/// left out, and GNOME has none.
+pub(super) fn screen_capability(interfaces: Result<BTreeSet<String>, PlatformError>) -> AnnotationCapability {
+    let plasma = |name: &String| PLASMA_ONLY.iter().any(|prefix| name.starts_with(prefix));
+    let kde = interfaces.as_ref().is_ok_and(|names| names.iter().any(plasma));
+    match capability(interfaces) {
+        AnnotationCapability::Unavailable { reason } if reason == NO_LAYER_SHELL => {
+            AnnotationCapability::Unavailable { reason: ON_GNOME.into() }
+        }
+        AnnotationCapability::Available { .. } if kde => AnnotationCapability::Unavailable { reason: ON_KDE.into() },
+        capability => capability,
+    }
+}
 
 /// Reads the verdict from the globals the compositor advertises, so no surface is ever created.
 pub(super) fn capability(interfaces: Result<BTreeSet<String>, PlatformError>) -> AnnotationCapability {
@@ -77,6 +115,14 @@ struct State {
     synced: bool,
     closed: bool,
     busy: [bool; 2],
+    /// For a surface that takes input: the seat's devices, the last pointer position, the window
+    /// pixels per surface point, and the input not yet taken.
+    seat: Option<WlSeat>,
+    pointer: Option<WlPointer>,
+    keyboard: Option<WlKeyboard>,
+    at: (f64, f64),
+    scale: f64,
+    input: Option<Vec<Pointer>>,
 }
 
 impl Dispatch<WlRegistry, ()> for State {
@@ -93,6 +139,9 @@ impl Dispatch<WlRegistry, ()> for State {
             "wl_compositor" => state.compositor = Some(registry.bind(name, version.min(4), qh, ())),
             "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
             "zwlr_layer_shell_v1" => state.shell = Some(registry.bind(name, version.min(4), qh, ())),
+            "wl_seat" if state.input.is_some() && state.seat.is_none() => {
+                state.seat = Some(registry.bind(name, version.min(5), qh, ()))
+            }
             "wl_output" => {
                 let output = registry.bind(name, version.min(4), qh, state.outputs.len());
                 state.outputs.push(Output { output, global: name, name: None, scale: 1 });
@@ -117,6 +166,72 @@ impl Dispatch<WlOutput, usize> for State {
             wl_output::Event::Scale { factor } => output.scale = factor.max(1),
             _ => {}
         }
+    }
+}
+
+impl Dispatch<WlSeat, ()> for State {
+    fn event(state: &mut Self, seat: &WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        let wl_seat::Event::Capabilities { capabilities } = event else { return };
+        let capabilities = Capability::from_bits_truncate(capabilities.into());
+        if capabilities.contains(Capability::Pointer) && state.pointer.is_none() {
+            state.pointer = Some(seat.get_pointer(qh, ()));
+        }
+        if capabilities.contains(Capability::Keyboard) && state.keyboard.is_none() {
+            state.keyboard = Some(seat.get_keyboard(qh, ()));
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for State {
+    fn event(state: &mut Self, _: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let Some(pointer) = pointer_input(&mut state.at, state.scale, event) {
+            state.input.get_or_insert_default().push(pointer);
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_keyboard::Event::Key { key: KEY_ESC, state: key_state, .. } = event
+            && key_state == wayland_client::WEnum::Value(KeyState::Pressed)
+        {
+            state.input.get_or_insert_default().push(Pointer::Cancel);
+        }
+    }
+}
+
+/// What a pointer event means to the selection window, in window pixels: `at` follows the pointer
+/// in surface points, which `scale` turns into pixels.
+fn pointer_input(at: &mut (f64, f64), scale: f64, event: wl_pointer::Event) -> Option<Pointer> {
+    let pixels = |(x, y): (f64, f64)| (x * scale, y * scale);
+    match event {
+        wl_pointer::Event::Enter { surface_x, surface_y, .. } => {
+            *at = (surface_x, surface_y);
+            None
+        }
+        wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+            *at = (surface_x, surface_y);
+            let (x, y) = pixels(*at);
+            Some(Pointer::Motion(x, y))
+        }
+        wl_pointer::Event::Button { button, state, .. } => {
+            let pressed = state == wayland_client::WEnum::Value(ButtonState::Pressed);
+            let (x, y) = pixels(*at);
+            match (button, pressed) {
+                (BTN_LEFT, true) => Some(Pointer::Press(x, y)),
+                (BTN_LEFT, false) => Some(Pointer::Release(x, y)),
+                (BTN_RIGHT, true) => Some(Pointer::Cancel),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -237,18 +352,35 @@ pub(super) struct LayerSurface {
 impl LayerSurface {
     /// Opens the surface over `display`, or `None` when the compositor has no wlr-layer-shell.
     pub(super) fn open(display: &DisplayInfo) -> Result<Option<Self>, &'static str> {
-        let conn = match crate::display::inherited_wayland_connection() {
-            Some(conn) => conn,
-            None => Connection::connect_to_env().map_err(|_| NO_COMPOSITOR)?,
-        };
-        Self::open_on(conn, display, Instant::now() + SETUP_TIMEOUT)
+        Self::open_on(Self::connect()?, display, Instant::now() + SETUP_TIMEOUT, Mode::Annotation)
     }
 
-    fn open_on(conn: Connection, display: &DisplayInfo, deadline: Instant) -> Result<Option<Self>, &'static str> {
+    /// Opens the surface for the on-screen mask tools over the output of `display` itself, never a
+    /// lone other output, since its screen guards name that display; one that is `interactive`
+    /// takes the pointer and keyboard.
+    pub(super) fn open_as(display: &DisplayInfo, interactive: bool) -> Result<Option<Self>, &'static str> {
+        let mode = if interactive { Mode::Selector } else { Mode::Border };
+        Self::open_on(Self::connect()?, display, Instant::now() + SETUP_TIMEOUT, mode)
+    }
+
+    fn connect() -> Result<Connection, &'static str> {
+        match crate::display::inherited_wayland_connection() {
+            Some(conn) => Ok(conn),
+            None => Connection::connect_to_env().map_err(|_| NO_COMPOSITOR),
+        }
+    }
+
+    fn open_on(
+        conn: Connection,
+        display: &DisplayInfo,
+        deadline: Instant,
+        mode: Mode,
+    ) -> Result<Option<Self>, &'static str> {
+        let interactive = mode == Mode::Selector;
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();
         conn.display().get_registry(&qh, ());
-        let mut state = State::default();
+        let mut state = State { scale: 1.0, input: interactive.then(Vec::new), ..State::default() };
         for _ in 0..2 {
             roundtrip(&conn, &mut queue, &mut state, deadline)?;
         }
@@ -265,23 +397,31 @@ impl LayerSurface {
             .or_else(|| state.outputs.iter().position(|o| o.name.as_deref() == Some(display.name.as_str())));
         let output = match matching {
             Some(index) => &state.outputs[index],
-            None if state.outputs.len() == 1 => &state.outputs[0],
+            None if state.outputs.len() == 1 && mode == Mode::Annotation => &state.outputs[0],
             None if state.outputs.is_empty() => return Err(NO_OUTPUT),
             None => return Err(NO_MATCH),
         };
         let surface = compositor.create_surface(&qh, ());
-        let region = compositor.create_region(&qh, ());
-        surface.set_input_region(Some(&region));
-        region.destroy();
+        if !interactive {
+            let region = compositor.create_region(&qh, ());
+            surface.set_input_region(Some(&region));
+            region.destroy();
+        }
         let scale = if surface.version() >= 3 { output.scale.max(1) as u32 } else { 1 };
         if scale > 1 {
             surface.set_buffer_scale(scale as i32);
         }
-        let layer = shell.get_layer_surface(&surface, Some(&output.output), Layer::Overlay, NAMESPACE.into(), &qh, ());
+        state.scale = f64::from(scale);
+        let namespace = if interactive { SELECTOR_NAMESPACE } else { NAMESPACE };
+        let layer = shell.get_layer_surface(&surface, Some(&output.output), Layer::Overlay, namespace.into(), &qh, ());
         layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
         layer.set_size(0, 0);
         layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_keyboard_interactivity(if interactive {
+            KeyboardInteractivity::Exclusive
+        } else {
+            KeyboardInteractivity::None
+        });
         surface.commit();
         let fallback = (display.width, display.height);
         let mut opened = Self {
@@ -417,6 +557,14 @@ impl Surface for LayerSurface {
         self.size
     }
 
+    fn scale(&self) -> f64 {
+        f64::from(self.scale)
+    }
+
+    fn take_input(&mut self) -> Vec<Pointer> {
+        self.state.input.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
     fn pump(&mut self) -> Result<bool, &'static str> {
         dispatch_ready(&mut self.queue, &mut self.state)?;
         if self.state.closed {
@@ -490,6 +638,15 @@ impl Drop for LayerSurface {
     fn drop(&mut self) {
         for buffer in self.buffers.drain(..) {
             buffer.destroy();
+        }
+        if let Some(pointer) = self.state.pointer.take().filter(|pointer| pointer.version() >= 3) {
+            pointer.release();
+        }
+        if let Some(keyboard) = self.state.keyboard.take().filter(|keyboard| keyboard.version() >= 3) {
+            keyboard.release();
+        }
+        if let Some(seat) = self.state.seat.take().filter(|seat| seat.version() >= 5) {
+            seat.release();
         }
         self.layer.destroy();
         self.surface.destroy();
@@ -611,9 +768,31 @@ mod tests {
             is_primary: true,
         };
         let conn = Connection::from_socket(client).unwrap();
-        let opened = LayerSurface::open_on(conn, &display, Instant::now() + SETUP_TIMEOUT).unwrap();
+        let opened = LayerSurface::open_on(conn, &display, Instant::now() + SETUP_TIMEOUT, Mode::Annotation).unwrap();
         assert!(opened.is_none(), "opened a layer surface without wlr-layer-shell");
         compositor.join().unwrap();
+    }
+
+    #[test]
+    fn mask_tools_never_fall_back_to_another_lone_output() {
+        let gone = DisplayInfo {
+            id: 99,
+            name: "DP-2".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        for mode in [Mode::Selector, Mode::Border] {
+            let (client, server) = UnixStream::pair().unwrap();
+            let compositor = std::thread::spawn(move || serve(server, &SWAY));
+            let conn = Connection::from_socket(client).unwrap();
+            let opened = LayerSurface::open_on(conn, &gone, Instant::now() + SETUP_TIMEOUT, mode);
+            assert_eq!(opened.err(), Some(NO_MATCH), "{mode:?} opened on an output its guards do not name");
+            compositor.join().unwrap();
+        }
     }
 
     #[test]
@@ -631,8 +810,63 @@ mod tests {
         };
         let conn = Connection::from_socket(client).unwrap();
         let started = Instant::now();
-        let error = LayerSurface::open_on(conn, &display, started + Duration::from_millis(100)).err().unwrap();
+        let error = LayerSurface::open_on(conn, &display, started + Duration::from_millis(100), Mode::Annotation)
+            .err()
+            .unwrap();
         assert_eq!(error, SLOW);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn mask_tools_run_only_on_wlroots_compositors() {
+        let offered = |names: &[&str]| Ok(names.iter().map(|name| name.to_string()).collect());
+        let base = ["wl_compositor", "wl_shm", "wl_output", "xdg_wm_base"];
+        let sway = [
+            &base[..],
+            &["zwlr_layer_shell_v1", "zwlr_screencopy_manager_v1", "org_kde_kwin_server_decoration_manager"],
+        ]
+        .concat();
+        let kde = [&sway[..], &["org_kde_plasma_shell"]].concat();
+        let kwin = [&sway[..], &["kde_output_device_v2"]].concat();
+        assert_eq!(screen_capability(offered(&sway)), AnnotationCapability::Available { backend: BACKEND.into() });
+        assert_eq!(screen_capability(offered(&kde)), AnnotationCapability::Unavailable { reason: ON_KDE.into() });
+        assert_eq!(screen_capability(offered(&kwin)), AnnotationCapability::Unavailable { reason: ON_KDE.into() });
+        assert_eq!(screen_capability(offered(&base)), AnnotationCapability::Unavailable { reason: ON_GNOME.into() });
+        assert!(matches!(
+            screen_capability(Err(PlatformError::Capture("gone".into()))),
+            AnnotationCapability::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn the_selector_reads_pointer_points_as_window_pixels() {
+        use wayland_client::WEnum;
+
+        let mut at = (0.0, 0.0);
+        let button =
+            |button, state| wl_pointer::Event::Button { serial: 1, time: 0, button, state: WEnum::Value(state) };
+        assert_eq!(
+            pointer_input(&mut at, 2.0, wl_pointer::Event::Motion { time: 0, surface_x: 10.5, surface_y: 20.0 }),
+            Some(Pointer::Motion(21.0, 40.0))
+        );
+        assert_eq!(
+            pointer_input(&mut at, 2.0, button(BTN_LEFT, ButtonState::Pressed)),
+            Some(Pointer::Press(21.0, 40.0))
+        );
+        assert_eq!(
+            pointer_input(&mut at, 2.0, wl_pointer::Event::Motion { time: 0, surface_x: 100.0, surface_y: 50.0 }),
+            Some(Pointer::Motion(200.0, 100.0))
+        );
+        assert_eq!(
+            pointer_input(&mut at, 2.0, button(BTN_LEFT, ButtonState::Released)),
+            Some(Pointer::Release(200.0, 100.0))
+        );
+        assert_eq!(pointer_input(&mut at, 1.0, button(BTN_RIGHT, ButtonState::Pressed)), Some(Pointer::Cancel));
+        assert_eq!(pointer_input(&mut at, 1.0, button(BTN_RIGHT, ButtonState::Released)), None);
+        assert_eq!(
+            pointer_input(&mut at, 1.0, button(0x112, ButtonState::Pressed)),
+            None,
+            "the middle button does nothing"
+        );
     }
 }

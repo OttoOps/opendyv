@@ -12,7 +12,10 @@ mod desktop;
 mod erase;
 mod raster;
 
-pub use desktop::{AnnotationCapability, DesktopOverlay, OverlayLink, probe_desktop_annotations};
+pub use desktop::{
+    AnnotationCapability, DesktopOverlay, MIN_SCREEN_DRAG, OverlayLink, SELECT_TIMEOUT, SELECTING_LABEL,
+    ScreenSelector, Selection, ZoneBorder, probe_desktop_annotations, probe_screen_mask_tools,
+};
 use erase::Eraser;
 pub(crate) use raster::{Annotations, OverlayArea};
 
@@ -368,6 +371,9 @@ pub struct OverlayState {
     notice: Mutex<(u64, Option<OverlayNotice>)>,
     status_label: Mutex<Option<String>>,
     wake: (Mutex<u64>, Condvar),
+    /// Keeps every drawing, where the default keeps the latest `MAX_DRAWINGS`. Only for drawings
+    /// opendyv makes itself in bounded number, never for remote annotations.
+    unbounded: bool,
 }
 
 impl Default for OverlayState {
@@ -377,6 +383,7 @@ impl Default for OverlayState {
             notice: Mutex::default(),
             status_label: Mutex::default(),
             wake: (Mutex::new(0), Condvar::new()),
+            unbounded: false,
         }
     }
 }
@@ -384,6 +391,11 @@ impl Default for OverlayState {
 impl OverlayState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn unbounded() -> Self {
+        Self { unbounded: true, ..Self::default() }
     }
 
     #[cfg(target_os = "linux")]
@@ -503,7 +515,7 @@ impl OverlayState {
                 OverlayOutcome::Cleared
             }
             Ok(OverlayAction::Add(item)) => {
-                if drawings.items.len() == MAX_DRAWINGS {
+                if !self.unbounded && drawings.items.len() == MAX_DRAWINGS {
                     drawings.items.pop_front();
                 }
                 drawings.items.push_back(item);

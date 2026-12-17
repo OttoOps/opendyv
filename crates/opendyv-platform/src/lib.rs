@@ -48,16 +48,18 @@ pub use linux_probe::{
     probe_ghost_readiness, probe_portal_window_lens,
 };
 pub use overlay::{
-    AnnotationCapability, DesktopOverlay, OverlayDrawable, OverlayError, OverlayLink, OverlayNotice, OverlayOutcome,
-    OverlayState, probe_desktop_annotations,
+    AnnotationCapability, DesktopOverlay, MIN_SCREEN_DRAG, OverlayDrawable, OverlayError, OverlayLink, OverlayNotice,
+    OverlayOutcome, OverlayState, SELECT_TIMEOUT, SELECTING_LABEL, ScreenSelector, Selection, ZoneBorder,
+    probe_desktop_annotations, probe_screen_mask_tools,
 };
 pub use privacy::{
     ActiveReveal, AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, DesktopRect, EncodedMask,
-    ExclusionRect, FrameMask, Hotkey, InputGate, InputGateConfig, MaskGeometry, MaskPlan, MaskSource, MaskStyle,
-    Masker, MissingSource, NormalizedRect, PendingWindow, PixelRect, PolicyEdit, PolicyError, PolicyLock, PolicyOrigin,
-    PolicyRefusal, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState,
-    PrivacyProfile, RegionKind, RegionMask, Reveal, RevealFor, RevealTarget, RuleMode, RuleScope, SensitiveAppPreset,
-    Shield, SourceFault, Unavailable, WindowIdentity, WindowScope, paint_region_preview, staleness_limit,
+    ExclusionRect, FrameMask, GUARD_LINGER, Hotkey, InputGate, InputGateConfig, MaskGeometry, MaskPlan, MaskSource,
+    MaskStyle, Masker, MissingSource, NormalizedRect, Outline, PendingWindow, PixelRect, PolicyEdit, PolicyError,
+    PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle,
+    PrivacyPolicyState, PrivacyProfile, RegionKind, RegionMask, Reveal, RevealFor, RevealTarget, RuleMode, RuleScope,
+    ScreenGuard, SensitiveAppPreset, Shield, SourceFault, Unavailable, WindowIdentity, WindowScope,
+    paint_region_preview, staleness_limit,
 };
 pub use window_picker::{
     FallbackAppEntry, FallbackAppSource, PickError, PickOptions, PickOutcome, PickedWindow, PickerCancellation,

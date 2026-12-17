@@ -7,13 +7,14 @@ use x11rb::protocol::randr::{self, ConnectionExt as _, NotifyMask};
 use x11rb::protocol::shape::{self, ConnectionExt as _, SK, SO};
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _,
-    CreateGCAux, CreateWindowAux, EventMask, ImageFormat, ImageOrder, MapState, PropMode, Screen, Setup, StackMode,
-    VisualClass, WindowClass,
+    CreateGCAux, CreateWindowAux, EventMask, GrabMode, GrabStatus, ImageFormat, ImageOrder, MapState, PropMode, Screen,
+    Setup, StackMode, VisualClass, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use super::super::raster::{TILE_SIZE, coalesce_tile_mask, mark_rect_tiles};
+use super::screen::Pointer;
 use super::{AnnotationCapability, Rect, Sheet, Surface};
 use crate::display::x11::{DeadlineStream, connect_x11_to};
 use crate::display::{DisplayInfo, OutputRect};
@@ -31,6 +32,16 @@ const TOO_LARGE: &str = "the display does not fit X11 window coordinates";
 const REFUSED: &str = "the X server refused an overlay window request";
 const LOST: &str = "lost the connection to the X server";
 const STOPPED: &str = "the X11 compositing manager stopped";
+const NO_GRAB: &str = "another program holds the pointer or keyboard, so the selection cannot take them";
+const SELECTOR_NAME: &[u8] = b"opendyv mask selector";
+/// How long the selection window keeps asking for the pointer and keyboard while another client
+/// holds them.
+const GRAB_TIMEOUT: Duration = Duration::from_secs(1);
+const ESCAPE: u32 = 0xff1b;
+const LEFT_BUTTON: u8 = 1;
+const RIGHT_BUTTON: u8 = 3;
+/// The crosshair in the X core cursor font.
+const CROSSHAIR: u16 = 34;
 /// How long one round of requests may wait on the X server before the window gives up on it.
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -96,6 +107,10 @@ pub(super) struct X11Surface {
     painted_tiles: Vec<bool>,
     painted_grid: (usize, usize),
     scratch: Vec<u8>,
+    /// For a window that takes input: the Escape key's keycode, and the input not yet taken.
+    escape: Option<u8>,
+    input: Option<Vec<Pointer>>,
+    cursor: u32,
 }
 
 /// An X11 window's origin and size.
@@ -130,12 +145,26 @@ pub(super) fn watch_outputs(conn: &X11Connection, screen_num: usize) -> Result<(
 
 impl X11Surface {
     pub(super) fn open(display: &DisplayInfo) -> Result<Self, &'static str> {
+        Self::open_as(display, false)
+    }
+
+    /// Opens the window over `display`; one that is `interactive` takes the pointer and keyboard.
+    pub(super) fn open_as(display: &DisplayInfo, interactive: bool) -> Result<Self, &'static str> {
         let (conn, screen_num) = connect(None)?;
-        Self::create(conn, screen_num, OutputRect::from(display))
+        Self::create_as(conn, screen_num, OutputRect::from(display), interactive)
     }
 
     /// Opens the window over `area` of the root window, mapped.
     pub(super) fn create(conn: X11Connection, screen_num: usize, area: OutputRect) -> Result<Self, &'static str> {
+        Self::create_as(conn, screen_num, area, false)
+    }
+
+    fn create_as(
+        conn: X11Connection,
+        screen_num: usize,
+        area: OutputRect,
+        interactive: bool,
+    ) -> Result<Self, &'static str> {
         conn.stream().set_deadline(Instant::now() + IO_TIMEOUT);
         if !has_input_shapes(&conn)? {
             return Err(NO_INPUT_SHAPES);
@@ -148,17 +177,26 @@ impl X11Surface {
         let visual = argb_visual(setup, &screen).ok_or(NO_ARGB)?;
         let colormap = conn.generate_id().map_err(|_| REFUSED)?;
         conn.create_colormap(ColormapAlloc::NONE, colormap, screen.root, visual).map_err(|_| REFUSED)?;
+        let events = if interactive {
+            EventMask::EXPOSURE
+                | EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::POINTER_MOTION
+                | EventMask::KEY_PRESS
+        } else {
+            EventMask::EXPOSURE
+        };
         let aux = CreateWindowAux::new()
             .override_redirect(1)
             .background_pixel(0)
             .border_pixel(0)
-            .event_mask(EventMask::EXPOSURE)
+            .event_mask(events)
             .colormap(colormap);
         let window = conn.generate_id().map_err(|_| REFUSED)?;
         conn.create_window(32, window, screen.root, x, y, width, height, 0, WindowClass::INPUT_OUTPUT, visual, &aux)
             .map_err(|_| REFUSED)?;
         let grid = (usize::from(width).div_ceil(TILE_SIZE), usize::from(height).div_ceil(TILE_SIZE));
-        let surface = Self {
+        let mut surface = Self {
             gc: conn.generate_id().map_err(|_| REFUSED)?,
             screen_num,
             window,
@@ -174,10 +212,61 @@ impl X11Surface {
             painted_tiles: vec![false; grid.0 * grid.1],
             painted_grid: grid,
             scratch: Vec::new(),
+            escape: interactive.then(|| escape_keycode(&conn)).flatten(),
+            input: interactive.then(Vec::new),
+            cursor: x11rb::NONE,
             conn,
         };
         surface.prepare().map_err(|_| REFUSED)?;
+        if interactive {
+            surface.grab()?;
+        }
         Ok(surface)
+    }
+
+    /// Takes the pointer and keyboard for the window, so every click and key goes to it however
+    /// the window manager stacks or focuses windows.
+    fn grab(&mut self) -> Result<(), &'static str> {
+        self.cursor = self.crosshair().unwrap_or(x11rb::NONE);
+        let deadline = Instant::now() + GRAB_TIMEOUT;
+        let pointer = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
+        loop {
+            self.conn.stream().set_deadline(Instant::now() + IO_TIMEOUT);
+            let grabbed = || -> Result<bool, Box<dyn std::error::Error>> {
+                let conn = &self.conn;
+                let (window, cursor, now) = (self.window, self.cursor, x11rb::CURRENT_TIME);
+                let mode = GrabMode::ASYNC;
+                let held = conn.grab_pointer(false, window, pointer, mode, mode, x11rb::NONE, cursor, now)?.reply()?;
+                let typed = conn.grab_keyboard(false, window, now, mode, mode)?.reply()?;
+                if held.status == GrabStatus::SUCCESS && typed.status == GrabStatus::SUCCESS {
+                    return Ok(true);
+                }
+                conn.ungrab_pointer(now)?;
+                conn.ungrab_keyboard(now)?;
+                conn.flush()?;
+                Ok(false)
+            };
+            if grabbed().map_err(|_| REFUSED)? {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(NO_GRAB);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn crosshair(&self) -> Result<u32, Box<dyn std::error::Error>> {
+        let font = self.conn.generate_id()?;
+        self.conn.open_font(font, b"cursor")?.check()?;
+        let cursor = self.conn.generate_id()?;
+        let made = self
+            .conn
+            .create_glyph_cursor(cursor, font, font, CROSSHAIR, CROSSHAIR + 1, 0, 0, 0, 0xffff, 0xffff, 0xffff)?
+            .check();
+        self.conn.close_font(font)?;
+        made?;
+        Ok(cursor)
     }
 
     fn prepare(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -186,10 +275,13 @@ impl X11Surface {
         conn.change_window_attributes(self.manager, &watch)?.check()?;
         let stacking = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
         conn.change_window_attributes(self.root, &stacking)?;
+        let name = if self.input.is_some() { SELECTOR_NAME } else { NAME };
         for property in [AtomEnum::WM_NAME, AtomEnum::WM_CLASS] {
-            conn.change_property8(PropMode::REPLACE, self.window, property, AtomEnum::STRING, NAME)?;
+            conn.change_property8(PropMode::REPLACE, self.window, property, AtomEnum::STRING, name)?;
         }
-        conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.window, 0, 0, &[])?;
+        if self.input.is_none() {
+            conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.window, 0, 0, &[])?;
+        }
         conn.create_gc(self.gc, self.window, &CreateGCAux::new().graphics_exposures(0))?;
         self.map()?;
         conn.sync()?;
@@ -418,6 +510,39 @@ fn compositing_manager(
     Ok((atom, (owner != x11rb::NONE).then_some(owner)))
 }
 
+/// The keycode that types Escape, if any.
+fn escape_keycode(conn: &impl Connection) -> Option<u8> {
+    let setup = conn.setup();
+    let (first, last) = (setup.min_keycode, setup.max_keycode);
+    let map = conn.get_keyboard_mapping(first, last.checked_sub(first)?.checked_add(1)?).ok()?.reply().ok()?;
+    let per = usize::from(map.keysyms_per_keycode).max(1);
+    let index = map.keysyms.chunks(per).position(|keysyms| keysyms.contains(&ESCAPE))?;
+    first.checked_add(u8::try_from(index).ok()?)
+}
+
+/// What `event` means to the selection window, which takes clicks and drags with the left button
+/// and cancels on Escape or the right button.
+fn pointer_input(event: &Event, window: u32, escape: Option<u8>) -> Option<Pointer> {
+    let at = |x: i16, y: i16| (f64::from(x), f64::from(y));
+    match event {
+        Event::ButtonPress(press) if press.event == window && press.detail == LEFT_BUTTON => {
+            let (x, y) = at(press.event_x, press.event_y);
+            Some(Pointer::Press(x, y))
+        }
+        Event::ButtonPress(press) if press.event == window && press.detail == RIGHT_BUTTON => Some(Pointer::Cancel),
+        Event::MotionNotify(motion) if motion.event == window => {
+            let (x, y) = at(motion.event_x, motion.event_y);
+            Some(Pointer::Motion(x, y))
+        }
+        Event::ButtonRelease(release) if release.event == window && release.detail == LEFT_BUTTON => {
+            let (x, y) = at(release.event_x, release.event_y);
+            Some(Pointer::Release(x, y))
+        }
+        Event::KeyPress(key) if Some(key.detail) == escape => Some(Pointer::Cancel),
+        _ => None,
+    }
+}
+
 fn argb_visual(setup: &Setup, screen: &Screen) -> Option<u32> {
     let visual = screen.allowed_depths.iter().filter(|d| d.depth == 32).flat_map(|d| &d.visuals).find(|v| {
         v.class == VisualClass::TRUE_COLOR && (v.red_mask, v.green_mask, v.blue_mask) == (0xff0000, 0xff00, 0xff)
@@ -434,10 +559,19 @@ impl Surface for X11Surface {
         Some(self.window)
     }
 
+    fn take_input(&mut self) -> Vec<Pointer> {
+        self.input.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
     fn pump(&mut self) -> Result<bool, &'static str> {
         self.conn.stream().set_deadline(Instant::now() + IO_TIMEOUT);
         let (mut repaint, mut restacked) = (false, false);
         while let Some(event) = self.conn.poll_for_event().map_err(|_| LOST)? {
+            if let Some(input) = &mut self.input
+                && let Some(pointer) = pointer_input(&event, self.window, self.escape)
+            {
+                input.push(pointer);
+            }
             match event {
                 Event::Expose(_) => repaint = true,
                 Event::RandrScreenChangeNotify(_) => self.outputs_changed = true,
@@ -506,6 +640,9 @@ impl Drop for X11Surface {
     fn drop(&mut self) {
         self.conn.stream().set_deadline(Instant::now() + IO_TIMEOUT);
         let _ = self.conn.destroy_window(self.window);
+        if self.cursor != x11rb::NONE {
+            let _ = self.conn.free_cursor(self.cursor);
+        }
         let _ = self.conn.free_gc(self.gc);
         let _ = self.conn.free_colormap(self.colormap);
         let _ = self.conn.flush();
@@ -842,5 +979,35 @@ mod tests {
         conn.set_selection_owner(x11rb::NONE, compositing.reply().unwrap().atom, x11rb::CURRENT_TIME).unwrap();
         conn.sync().unwrap();
         assert!(surface.pump().is_err(), "kept a see-through window after compositing stopped");
+    }
+
+    #[test]
+    fn the_selector_reads_left_drags_and_cancels_on_escape_or_right_click() {
+        use x11rb::protocol::xproto::{ButtonReleaseEvent, KeyPressEvent, MotionNotifyEvent};
+
+        const WINDOW: u32 = 0x40_0001;
+        const ESC: u8 = 9;
+        let press = |detail, event| {
+            Event::ButtonPress(ButtonPressEvent { detail, event, event_x: 120, event_y: -4, ..Default::default() })
+        };
+        assert_eq!(pointer_input(&press(LEFT_BUTTON, WINDOW), WINDOW, Some(ESC)), Some(Pointer::Press(120.0, -4.0)));
+        assert_eq!(pointer_input(&press(RIGHT_BUTTON, WINDOW), WINDOW, Some(ESC)), Some(Pointer::Cancel));
+        assert_eq!(pointer_input(&press(2, WINDOW), WINDOW, Some(ESC)), None, "the middle button does nothing");
+        assert_eq!(pointer_input(&press(LEFT_BUTTON, 0x100), WINDOW, Some(ESC)), None, "another window's click");
+        let motion =
+            Event::MotionNotify(MotionNotifyEvent { event: WINDOW, event_x: 800, event_y: 600, ..Default::default() });
+        assert_eq!(pointer_input(&motion, WINDOW, Some(ESC)), Some(Pointer::Motion(800.0, 600.0)));
+        let release = Event::ButtonRelease(ButtonReleaseEvent {
+            detail: LEFT_BUTTON,
+            event: WINDOW,
+            event_x: 900,
+            event_y: 700,
+            ..Default::default()
+        });
+        assert_eq!(pointer_input(&release, WINDOW, Some(ESC)), Some(Pointer::Release(900.0, 700.0)));
+        let key = |detail| Event::KeyPress(KeyPressEvent { detail, event: WINDOW, ..Default::default() });
+        assert_eq!(pointer_input(&key(ESC), WINDOW, Some(ESC)), Some(Pointer::Cancel));
+        assert_eq!(pointer_input(&key(38), WINDOW, Some(ESC)), None, "other keys do nothing");
+        assert_eq!(pointer_input(&key(ESC), WINDOW, None), None, "without an Escape key no key cancels");
     }
 }

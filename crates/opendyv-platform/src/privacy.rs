@@ -7,6 +7,7 @@ use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod a11y;
+mod guard;
 mod health;
 mod lock;
 mod masker;
@@ -18,6 +19,7 @@ mod segment;
 mod sources;
 
 pub use a11y::{ProbeError, at_spi_available, is_focused_node_password};
+pub use guard::{GUARD_LINGER, Outline, ScreenGuard};
 pub use health::{EncodedMask, FrameMask, PrivacyHealth};
 pub use lock::lock_monitor_available;
 pub use masker::{
@@ -1898,6 +1900,7 @@ struct HandleInner {
     health: PrivacyHealth,
     lock: lock::LockMonitor,
     curtain_hooks: Mutex<Vec<Weak<CurtainHook>>>,
+    guards: Mutex<guard::Guards>,
 }
 
 impl PrivacyPolicyHandle {
@@ -1914,6 +1917,7 @@ impl PrivacyPolicyHandle {
             health: PrivacyHealth::default(),
             lock: lock::LockMonitor::default(),
             curtain_hooks: Mutex::default(),
+            guards: Mutex::default(),
         };
         Self { inner: Arc::new(inner) }
     }
