@@ -5,7 +5,7 @@ use arc_swap::ArcSwapOption;
 
 use super::{DesktopRect, MaskGeometry, PixelRect, Segment, Unavailable};
 use crate::PlatformError;
-use crate::window_tracking::{ProtectedSet, WindowId};
+use crate::window_tracking::{ProtectedSet, WindowId, WindowRect};
 
 /// Runtime privacy state that capture, the send path and the input gate share.
 ///
@@ -97,6 +97,29 @@ impl FrameMask {
         }
     }
 
+    /// Whether some encoded pixel whose footprint meets desktop rectangle `rect` is left unmasked.
+    pub(crate) fn shows_some_of(&self, rect: WindowRect) -> bool {
+        let (width, height) = self.mask.size();
+        let (span_x, span_y) = (self.area.x1 - self.area.x0, self.area.y1 - self.area.y0);
+        if self.mask.full || width == 0 || height == 0 || span_x <= 0.0 || span_y <= 0.0 {
+            return false;
+        }
+        let pixels = |start: i32, extent: u32, origin: f64, span: f64, pixels: u32| {
+            let scale = f64::from(pixels) / span;
+            let from = ((f64::from(start) - origin) * scale).floor().clamp(0.0, f64::from(pixels));
+            let to = ((f64::from(start) + f64::from(extent) - origin) * scale).ceil().clamp(0.0, f64::from(pixels));
+            (from as u32, to as u32)
+        };
+        let (x0, x1) = pixels(rect.x, rect.width, self.area.x0, span_x, width);
+        let (y0, y1) = pixels(rect.y, rect.height, self.area.y0, span_y, height);
+        let as_rect = |r: &PixelRect| WindowRect::new(r.x0 as i32, r.y0 as i32, r.x1 - r.x0, r.y1 - r.y0);
+        let footprint = as_rect(&PixelRect { x0, y0, x1: x1.max(x0), y1: y1.max(y0) });
+        let exclusions: Vec<WindowRect> = self.mask.exclusions.iter().map(as_rect).collect();
+        let Some(pieces) = footprint.uncovered_exactly(&exclusions) else { return false };
+        let visible: Vec<WindowRect> = self.mask.visible.iter().map(as_rect).collect();
+        pieces.iter().any(|piece| !self.mask.spotlight || visible.iter().any(|lit| piece.intersection(lit).is_some()))
+    }
+
     /// Whether a desktop path touches the closed footprint of an encoded pixel this frame masked.
     pub(crate) fn masks_path(&self, path: Segment) -> bool {
         let (width, height) = self.mask.size();
@@ -148,6 +171,12 @@ impl EncodedMask {
 
     pub fn visible(&self) -> Option<&[PixelRect]> {
         self.spotlight.then_some(self.visible.as_slice())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn excluding(size: (u32, u32), exclusions: Vec<PixelRect>) -> Self {
+        let windows = vec![None; exclusions.len()];
+        Self { width: size.0, height: size.1, exclusions, windows, ..Self::default() }
     }
 
     pub fn masks(&self, x: u32, y: u32) -> bool {
@@ -254,6 +283,29 @@ mod tests {
         mask.spotlight = true;
         mask.visible.extend_from_slice(visible);
         mask
+    }
+
+    #[test]
+    fn a_rectangle_shows_only_where_an_encoded_pixel_it_meets_is_unmasked() {
+        let frame = |mask| FrameMask {
+            revision: 0,
+            protect_epoch: 0,
+            snapshot_serial: None,
+            area: DesktopRect::from_origin_size(100.0, 50.0, 1280.0, 720.0),
+            mask,
+        };
+        let strip = WindowRect::new(1378, 50, 2, 720);
+        assert!(frame(excluding(&[])).shows_some_of(strip));
+        assert!(frame(excluding(&[rect(0, 0, 639, 360)])).shows_some_of(strip));
+        assert!(!frame(excluding(&[rect(0, 0, 640, 360)])).shows_some_of(strip), "an exclusion grown to the edge");
+        let window = WindowRect::new(300, 250, 100, 100);
+        assert!(!frame(spotlight(&[rect(300, 0, 400, 360)])).shows_some_of(window), "a spotlight elsewhere");
+        assert!(frame(spotlight(&[rect(140, 0, 400, 360)])).shows_some_of(window));
+        assert!(!frame(spotlight(&[])).shows_some_of(window));
+        let mut full = EncodedMask::default();
+        full.cover_frame(SIZE);
+        assert!(!frame(full).shows_some_of(window));
+        assert!(!frame(excluding(&[])).shows_some_of(WindowRect::new(2000, 50, 100, 100)), "outside the frame");
     }
 
     fn full() -> EncodedMask {

@@ -266,6 +266,15 @@ impl Lens {
         windows.iter().zip(self.held(windows)).any(|(listed, held)| held && listed.id == window.id)
     }
 
+    /// Whether `snapshot` shows what the lens targets: always for a window or app lens, and for a
+    /// workspace lens only when the snapshot lists its workspace as shown.
+    pub(crate) fn shows_workspace_of(&self, snapshot: &WindowSnapshot) -> bool {
+        match self.target() {
+            LensTarget::Workspace(name) => snapshot.shown_workspaces().iter().any(|shown| shown.name == *name),
+            _ => true,
+        }
+    }
+
     /// What the lens masks in pixels captured over `snapshots` inside desktop `area`. Every
     /// snapshot must hold window positions and be no older than `limit` at `pixels_at`, or the
     /// frame fails closed. A window the lens does not show is masked wherever no window it shows
@@ -278,7 +287,8 @@ impl Lens {
     /// such a lens needs `children` on a tracker without popups. Windows the lens shows that
     /// differ across the snapshots count as moving, and so does any other window whose positions
     /// across the snapshots span part of the lens, since the pixels could have caught it between
-    /// them. The session's own `overlay` window, which draws the annotations, is left out.
+    /// them. The session's own `overlay` window, which draws the annotations, is left out. A
+    /// workspace lens whose workspace a snapshot does not list as shown masks the whole lens.
     pub(crate) fn cover(
         &self,
         area: WindowRect,
@@ -289,10 +299,16 @@ impl Lens {
     ) -> Result<LensCover, WindowSourceUnavailable> {
         let mut cover = LensCover::default();
         let mut first: Option<Vec<(WindowId, WindowRect)>> = None;
-        let mut others: Vec<(WindowId, WindowRect, WindowRect)> = Vec::new();
+        let mut others: Vec<(WindowId, WindowRect, WindowRect, bool)> = Vec::new();
         let hides_children = !self.scope.children && !matches!(self.target(), LensTarget::Workspace(_));
         for snapshot in snapshots {
             snapshot.check_fresh(pixels_at, limit)?;
+            if !self.shows_workspace_of(snapshot) {
+                let whole = ProtectedRect { rect: area, window: None, protection: Protection::outside_lens() };
+                if !cover.rects.contains(&whole) {
+                    cover.rects.push(whole);
+                }
+            }
             let windows = snapshot.windows();
             let popups_reach = |window: &WindowInfo| {
                 let outputs: Vec<WindowRect> = snapshot
@@ -319,9 +335,11 @@ impl Lens {
                     }
                 } else {
                     match others.iter_mut().find(|(id, ..)| *id == window.id) {
-                        Some((_, seen, span)) if *seen != window.bounds => *span = span.hull(&window.bounds),
-                        Some(_) => {}
-                        None => others.push((window.id, window.bounds, window.bounds)),
+                        Some((_, seen, span, moved)) => {
+                            *moved |= *seen != window.bounds;
+                            *span = span.hull(&window.bounds);
+                        }
+                        None => others.push((window.id, window.bounds, window.bounds, false)),
                     }
                     masked.extend(
                         window.bounds.intersection(&area).map(|inside| inside.uncovered(&above)).into_iter().flatten(),
@@ -352,8 +370,8 @@ impl Lens {
             }
         }
         let shown = first.ok_or(WindowSourceUnavailable::Missing)?;
-        for (id, seen, span) in others {
-            if span != seen && span.intersection(&area).is_some() && !cover.moving.contains(&id) {
+        for (id, _, span, moved) in others {
+            if moved && span.intersection(&area).is_some() && !cover.moving.contains(&id) {
                 cover.moving.push(id);
             }
         }

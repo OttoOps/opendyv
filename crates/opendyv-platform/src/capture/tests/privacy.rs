@@ -1047,6 +1047,7 @@ mod lens {
     use super::*;
     use crate::display::PictureSize;
     use crate::lens::{LensScope, LensSlot, LensTarget};
+    use crate::window_tracking::ShownWorkspace;
 
     const GREEN: [u8; 4] = [0, 255, 0, 255];
     const EDITOR: &str = "org.example.Editor";
@@ -1198,7 +1199,11 @@ mod lens {
         let editor = (200, 120, 640, 400);
         let marker = (220, 140, 40, 40);
         let (before, between, after) = ((0, 200, 150, 100), (450, 250, 150, 100), (900, 200, 150, 100));
-        let frames = vec![desktop(source, 1, &[between], &[marker]), desktop(source, 1, &[after], &[marker])];
+        let frames = vec![
+            desktop(source, 1, &[between], &[marker]),
+            desktop(source, 1, &[after], &[marker]),
+            desktop(source, 1, &[after], &[marker]),
+        ];
         let mut lensed = Lensed::new((1280, 720), source, frames);
         lensed.show(LensTarget::Window(WindowId(2)), editor);
         let windows = |vault| vec![window(1, VAULT, vault), window(2, EDITOR, editor)];
@@ -1217,6 +1222,13 @@ mod lens {
         let (_, rgb) = lensed.frame(&windows(after));
         assert!(green_share(&rgb, 640, (24, 24, 56, 56)) > 0.95, "the lens shows again once the window settles");
         assert!(dark_share(&rgb, 640, (80, 80, 380, 380)) < 0.01);
+
+        let at = lensed.windows.arrive();
+        lensed.windows.publish_windows(at - Windows::READ_GAP, windows((400, 200, 300, 200)));
+        lensed.windows.publish_windows(at + Windows::READ_GAP, windows((500, 200, 200, 200)));
+        lensed.capturer.capture_and_encode().unwrap();
+        let shrunk = lensed.provider.health().frame_mask().unwrap();
+        assert!(shrunk.mask.is_full(), "a window resizing inside its first bounds is moving too");
     }
 
     #[test]
@@ -1281,7 +1293,7 @@ mod lens {
     fn a_workspace_lens_shows_the_desktop_and_masks_windows_from_elsewhere() {
         let source = (1280, 720);
         let sticky = (500, 200, 200, 150);
-        let frames = vec![desktop(source, 1, &[sticky], &[(20, 20, 40, 40)]); 1];
+        let frames = vec![desktop(source, 1, &[sticky], &[(20, 20, 40, 40)]); 2];
         let mut lensed = Lensed::new((1280, 720), source, frames);
         let on = |id, workspace: &str, bounds| WindowInfo {
             workspace: Some(workspace.into()),
@@ -1289,10 +1301,29 @@ mod lens {
         };
         let shown = [on(1, "9", sticky), on(2, "2", (100, 100, 300, 300))];
         lensed.show(LensTarget::Workspace("2".into()), (0, 0, 1280, 720));
-        let (_, rgb) = lensed.frame(&shown);
+        let mut frame_on = |workspace: &str| {
+            let at = lensed.windows.arrive();
+            for taken_at in [at - Windows::READ_GAP, at + Windows::READ_GAP] {
+                lensed.windows.publish_query(WindowQuery {
+                    taken_at,
+                    capability: WindowTrackingCapability::Full,
+                    windows: shown.to_vec(),
+                    focus_known: true,
+                    popups_known: true,
+                    shown_workspaces: vec![ShownWorkspace { name: workspace.into(), bounds: rect((0, 0, 1280, 720)) }],
+                });
+            }
+            let frame = lensed.capturer.capture_and_encode().unwrap();
+            decode(&mut lensed.decoder, &frame)
+        };
+        let rgb = frame_on("2");
         assert_eq!(magenta_pixels(&rgb), 0);
         assert!(green_share(&rgb, 1280, (24, 24, 56, 56)) > 0.95, "bare desktop on the workspace shows");
         assert!(dark_share(&rgb, 1280, (504, 204, 696, 346)) > 0.95);
+
+        let rgb = frame_on("3");
+        assert!(dark_share(&rgb, 1280, (0, 0, 1280, 720)) > 0.97, "another workspace's desktop never shows");
+        assert_eq!(green_share(&rgb, 1280, (24, 24, 56, 56)), 0.0);
     }
 
     #[test]
