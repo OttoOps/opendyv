@@ -517,10 +517,7 @@ impl InputGuard for SessionInput<'_> {
 
     fn before_pointer_event(&self, at: Option<(i32, i32)>) -> Result<(), PlatformError> {
         self.before_dispatch()?;
-        match (self.approval, at) {
-            (Some(approval), Some(at)) => approval.confirm_at(at),
-            _ => Ok(()),
-        }
+        self.approval.map_or(Ok(()), |approval| approval.confirm_at(at))
     }
 
     fn text_graphemes(&self) -> usize {
@@ -2414,7 +2411,7 @@ mod tests {
         pub(super) location_reads: usize,
         pub(super) uncertain_hold: bool,
         pub(super) on_event: Option<Arc<dyn Fn() + Send + Sync>>,
-        pub(super) cursor_after: Option<(usize, (i32, i32))>,
+        pub(super) cursor_after: Option<(usize, Option<(i32, i32)>)>,
         pub(super) track_cursor_on_abs: bool,
         unmapped_unicode_keys: Vec<char>,
         thread_ids: Vec<ThreadId>,
@@ -2437,7 +2434,10 @@ mod tests {
             if let Some((count, cursor)) = self.cursor_after
                 && self.events.len() == count
             {
-                self.cursor = cursor;
+                match cursor {
+                    Some(cursor) => self.cursor = cursor,
+                    None => self.no_location = true,
+                }
             }
             if let Some((count, live)) = &self.disconnect_after
                 && self.events.len() == *count

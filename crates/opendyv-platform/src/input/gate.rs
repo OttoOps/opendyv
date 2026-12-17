@@ -181,11 +181,16 @@ impl<'a> Approval<'a> {
         self.gate.check(self.cmd, &self.input)
     }
 
-    /// Confirms the command, then the point a button press or scroll tick lands on, read from the
-    /// pointer right before it.
-    pub(crate) fn confirm_at(&self, pointer: (i32, i32)) -> Result<(), PlatformError> {
-        self.confirm()?;
-        let input = GateInput { pointer: Pointer::At(pointer), ..self.input.clone() };
+    /// Checks the point a button press or scroll tick lands on, read from the pointer right before
+    /// it. A driver that could read the pointer when the command was allowed and cannot now is
+    /// checked as if the pointer were unknown.
+    pub(crate) fn confirm_at(&self, pointer: Option<(i32, i32)>) -> Result<(), PlatformError> {
+        let pointer = match (pointer, &self.input.pointer) {
+            (Some(at), _) => Pointer::At(at),
+            (None, Pointer::At(_)) => Pointer::Unknown,
+            (None, Pointer::Unknown | Pointer::Deferred) => return Ok(()),
+        };
+        let input = GateInput { pointer, ..self.input.clone() };
         self.gate.check(&CommandBody::empty(CommandKind::Click), &input)
     }
 
@@ -1225,10 +1230,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pointer_moved_mid_command_is_checked_before_the_next_click_or_scroll_tick() {
+    async fn a_pointer_moved_or_lost_mid_command_is_checked_before_the_next_click_or_scroll_tick() {
         let gated = Gated::new(deny_vault());
         gated.show(vec![focused(editor()), vault()]);
-        let onto_vault = |after| gated.driver.lock().unwrap().cursor_after = Some((after, (1200, 200)));
+        let onto_vault = |after| gated.driver.lock().unwrap().cursor_after = Some((after, Some((1200, 200))));
 
         gated.point_at(300, 200);
         onto_vault(2);
@@ -1245,6 +1250,11 @@ mod tests {
         onto_vault(1);
         refused(&gated.line("scroll -360,0").await, "denied_app");
         assert_eq!(gated.take_events(), [DriverEvent::Scroll { length: -1, axis: Axis::Vertical }]);
+
+        gated.point_at(300, 200);
+        gated.driver.lock().unwrap().cursor_after = Some((2, None));
+        refused(&gated.run(&command("click", |cmd| cmd.action = Some("double".into()))).await, "pointer_unknown");
+        assert_eq!(gated.take_events().len(), 2);
     }
 
     #[tokio::test]
