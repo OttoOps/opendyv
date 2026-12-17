@@ -82,6 +82,7 @@ pub struct OverlayLink(Arc<Link>);
 
 struct Link {
     showing: AtomicBool,
+    hidden: Mutex<Option<Instant>>,
     picture: AtomicU64,
     shown_until: Mutex<Option<Instant>>,
 }
@@ -90,6 +91,7 @@ impl OverlayLink {
     pub(crate) fn new(picture: PictureSize) -> Self {
         let link = Self(Arc::new(Link {
             showing: AtomicBool::new(false),
+            hidden: Mutex::new(None),
             picture: AtomicU64::new(0),
             shown_until: Mutex::new(None),
         }));
@@ -98,9 +100,11 @@ impl OverlayLink {
     }
 
     /// `true` while the window is on screen and draws the annotations itself, so a capture of
-    /// its display already holds them.
+    /// its display already holds them. A hidden window stops counting `HIDE_GRACE` after it hid,
+    /// however long the overlay thread then waits on its server.
     pub fn shows_annotations(&self) -> bool {
-        self.0.showing.load(Ordering::Acquire)
+        let hidden = *self.0.hidden.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.showing.load(Ordering::Acquire) && hidden.is_none_or(|since| since.elapsed() < HIDE_GRACE)
     }
 
     /// Sets the picture whose pixels drawing coordinates address.
@@ -115,7 +119,13 @@ impl OverlayLink {
     }
 
     pub(crate) fn show(&self, showing: bool) {
+        *self.0.hidden.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.0.showing.store(showing, Ordering::Release);
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn hide(&self, since: Instant) {
+        *self.0.hidden.lock().unwrap_or_else(|e| e.into_inner()) = Some(since);
     }
 
     /// Set once the window has closed: the last moment it was known to be up with drawings on
@@ -282,7 +292,7 @@ fn show(
 ) -> Result<(), &'static str> {
     let mut pending: Option<Rect> = None;
     let mut held = false;
-    let mut hidden: Option<Instant> = None;
+    let mut hidden = false;
     loop {
         let checked = Instant::now();
         let repaint = surface.pump()?;
@@ -303,20 +313,16 @@ fn show(
             link.show(true);
         }
         if surface.visible() {
-            hidden = None;
+            hidden = false;
             if held {
                 *shown = Some(checked);
             }
-        } else if link.shows_annotations() {
-            let since = *hidden.get_or_insert_with(|| {
-                if let Some(until) = *shown {
-                    link.closed(until);
-                }
-                checked
-            });
-            if checked >= since + HIDE_GRACE {
-                link.show(false);
+        } else if !hidden {
+            hidden = true;
+            if let Some(until) = *shown {
+                link.closed(until);
             }
+            link.hide(Instant::now());
         }
         match stop.recv_timeout(TICK) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -454,7 +460,8 @@ mod tests {
             }
             match self.hid {
                 None if self.pumps == 2 => self.hid = Some(Instant::now()),
-                Some(hid) if hid.elapsed() > HIDE_GRACE + TICK => {
+                Some(_) => {
+                    thread::sleep(HIDE_GRACE + TICK);
                     self.while_hidden = Some((self.link.shows_annotations(), self.link.shown_until()));
                     self.back = true;
                     return Ok(true);
@@ -470,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_windows_hand_the_drawings_back_to_the_capturer() {
+    fn hidden_windows_hand_the_drawings_back_to_the_capturer_while_the_thread_stalls() {
         use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
 
         let overlay = Arc::new(OverlayState::new());

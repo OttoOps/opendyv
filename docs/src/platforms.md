@@ -133,11 +133,11 @@ over the whole XWayland output. The drawings land where the video shows
 them because the window spans the output that the portal captures.
 
 The window follows XWayland's layout. When a monitor is added, removed,
-moved or rescaled during a session, the window checks the shared monitor
-again and moves to wherever XWayland now shows it. While XWayland and GNOME
-disagree on where the monitor is, the window hides and the video and the
-preview carry the drawings, and if they still disagree after 2 seconds, the
-window closes for the rest of the session. A session stays bound to the
+moved or rescaled during a session, the window hides, checks the shared
+monitor again about 200 ms later, and shows again wherever XWayland now
+shows it. While the window is hidden, the video and the preview carry the
+drawings, and if XWayland and GNOME still disagree on where the monitor is
+after 2 seconds, the window closes for the rest of the session. A session stays bound to the
 shared monitor's place, size and scale in GNOME's layout, so moving,
 resizing or rescaling that monitor closes the window too. Mutter puts
 override-redirect windows in GNOME Shell's top window group, so the window
