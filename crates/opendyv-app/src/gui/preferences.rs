@@ -96,7 +96,7 @@ struct Fields {
 struct Editor {
     path: PathBuf,
     live: bool,
-    tracks_windows: Option<bool>,
+    window_source: OnceLock<Option<opendyv_platform::WindowSource>>,
     saved: Preferences,
     unsaved_from: Option<Preferences>,
     handle: PrivacyPolicyHandle,
@@ -123,7 +123,7 @@ impl Editor {
         Ok(Self {
             path,
             live: live.is_some(),
-            tracks_windows: live.map(|session| session.tracks_windows),
+            window_source: live.map(|session| OnceLock::from(session.window_source)).unwrap_or_default(),
             saved,
             unsaved_from: None,
             handle,
@@ -194,11 +194,11 @@ impl Editor {
             .show(ui, |ui| match fields.section {
                 Section::Profiles => fields.profiles(ui, &state, &self.saved),
                 Section::Applications => {
-                    let tracking = *self.tracks_windows.get_or_insert_with(|| {
-                        opendyv_platform::probe_window_tracking().capability
-                            == opendyv_platform::WindowTrackingCapability::Full
+                    let source = *self.window_source.get_or_init(|| {
+                        let probe = opendyv_platform::probe_window_tracking();
+                        probe.source.filter(|_| probe.capability == opendyv_platform::WindowTrackingCapability::Full)
                     });
-                    fields.apps.ui(ui, &state, tracking, self.live)
+                    fields.apps.ui(ui, &state, source, self.live)
                 }
                 Section::Regions => Ok(rules::regions(ui, &state)),
                 Section::Shields => {

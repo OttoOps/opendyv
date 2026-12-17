@@ -965,10 +965,12 @@ impl SessionPrivacy {
             PrivacyError::Preferences(_) | PrivacyError::Profile(_) => anyhow!(UNUSABLE_PREFERENCES),
         })?;
         if let Some(slot) = &options.launcher_policy {
-            let tracks_windows = tracker
+            let window_source = tracker
                 .as_ref()
-                .is_ok_and(|tracker| tracker.capability() == opendyv_platform::WindowTrackingCapability::Full);
-            let _ = slot.set(crate::preferences::LauncherPolicy { handle: policy.clone(), tracks_windows });
+                .ok()
+                .filter(|tracker| tracker.capability() == opendyv_platform::WindowTrackingCapability::Full)
+                .and_then(|tracker| tracker.source());
+            let _ = slot.set(crate::preferences::LauncherPolicy { handle: policy.clone(), window_source });
         }
         let mut provider = PrivacyMaskProvider::new(policy);
         if tracker.is_ok() {

@@ -378,7 +378,7 @@ async fn applications_explain_missing_tracking_and_show_the_actual_preset_matche
     app.click("Applications");
     app.position("Global window tracking unavailable");
     app.position("Alternatives include Portal App Lens, region masks, the panic curtain and --ghost.");
-    app.editor.tracks_windows = Some(true);
+    app.editor.window_source = OnceLock::from(Some(opendyv_platform::WindowSource::X11));
     let out = app.click("Matches");
     assert!(
         out.shapes
@@ -592,4 +592,63 @@ async fn session_edits_keep_the_retry_for_an_unsaved_profile_change() {
     let saved = app.disk().profile(&PrivacyProfile::Default).unwrap();
     assert_eq!(saved.mask_style, MaskStyle::SolidBlack);
     assert!(saved.regions.is_empty());
+}
+
+#[tokio::test]
+async fn unmatched_fields_warn_before_saving_and_enabling_a_rule_for_another_desktop() {
+    use opendyv_platform::WindowSource;
+    let mut app = Launcher::new(CliPrivacy::default()).await;
+    app.editor.window_source = OnceLock::from(Some(WindowSource::X11));
+    app.click("Applications");
+    app.click("New rule");
+    let draft = app.editor.fields.apps.draft.as_mut().unwrap();
+    draft.matcher.app_id = Some("org.example.Vault".into());
+    draft.matcher.title_glob = Some("*Bank*".into());
+    app.position("This rule cannot match on X11. Use WM_CLASS instead of App ID.");
+    app.click("Add rule");
+    app.click("Enabled");
+    app.position("This rule cannot match on X11. Use WM_CLASS instead of App ID.");
+    app.click("Enabled");
+    assert!(app.runner.load().policy().app_rules[0].enabled);
+    app.editor.window_source = OnceLock::from(Some(WindowSource::Sway));
+    let out = app.click("Edit");
+    assert!(
+        out.shapes
+            .iter()
+            .all(|s| !matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("cannot match")))
+    );
+    for source in [WindowSource::X11, WindowSource::Sway] {
+        app.editor.window_source = OnceLock::from(Some(source));
+        app.editor.fields.apps.draft.as_mut().unwrap().matcher = AppMatch {
+            bundle_id: Some("org.example.Vault".into()),
+            executable: Some("/opt/bin/vault".into()),
+            ..Default::default()
+        };
+        app.position("This rule cannot match here. The tracker does not report Bundle ID.");
+        app.position("This rule cannot match here. Enter the executable name without its path.");
+    }
+}
+
+#[tokio::test]
+async fn a_launch_spotlight_locks_only_enabling_an_overlapping_saved_spotlight() {
+    let mut app = Launcher::new(CliPrivacy::default()).await;
+    let mut saved = zone(RegionKind::Spotlight, RuleScope::Persistent);
+    saved.enabled = false;
+    app.editor.apply(&app.cli, ProfileEdit::Policy(PolicyEdit::AddRegion(saved))).unwrap();
+    let mut cli = zone(RegionKind::Spotlight, RuleScope::Session);
+    cli.id = "cli-spotlight".into();
+    cli.display = None;
+    app.runner.update(PolicyEdit::AddRegion(cli), PolicyOrigin::Cli).unwrap();
+    app.click("Desktop Regions");
+    let before = app.runner.load();
+    app.click("Enabled");
+    assert_eq!(app.runner.load(), before);
+    app.position("🔒 Locked by launch flag · Spotlight");
+    app.click("Delete");
+    assert!(app.runner.load().persistent_policy().regions.is_empty());
+    let exclude = zone(RegionKind::Exclude, RuleScope::Persistent);
+    app.editor.apply(&app.cli, ProfileEdit::Policy(PolicyEdit::AddRegion(exclude))).unwrap();
+    app.click("Enabled");
+    assert!(!app.runner.load().persistent_policy().regions[0].enabled);
+    assert!(app.runner.load().policy().regions[1].enabled);
 }

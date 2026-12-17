@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use eframe::egui;
 use opendyv_platform::{
     AppMatch, AppPolicyMode, AppRule, MaskStyle, PolicyEdit, PolicyLock, PrivacyPolicyState, RegionKind, RuleMode,
-    RuleScope, SensitiveAppPreset,
+    RuleScope, SensitiveAppPreset, WindowSource,
 };
 
 use super::{LOCK, ProfileEdit, toggle};
@@ -49,10 +49,10 @@ impl Applications {
         &mut self,
         ui: &mut egui::Ui,
         state: &PrivacyPolicyState,
-        tracking: bool,
+        source: Option<WindowSource>,
         live: bool,
     ) -> Result<Option<ProfileEdit>> {
-        if !tracking {
+        if source.is_none() {
             ui.colored_label(ui.visuals().warn_fg_color, "Global window tracking unavailable");
             ui.label("On desktops such as GNOME or KDE Wayland, rules that need tracking prevent full-display sharing from starting. During sharing they block video and input.");
             ui.small("Alternatives include Portal App Lens, region masks, the panic curtain and --ghost.");
@@ -74,7 +74,7 @@ impl Applications {
         ui.separator();
         ui.strong("Application rules");
         if let Some(draft) = &mut self.draft {
-            if let Some(edit) = rule_form(ui, draft, state, live)? {
+            if let Some(edit) = rule_form(ui, draft, state, live, source)? {
                 action = Some(edit);
             } else if ui.button("Cancel").clicked() {
                 self.draft = None;
@@ -121,6 +121,7 @@ impl Applications {
                             }
                         }
                     }
+                    match_warnings(ui, m, source);
                     ui.horizontal_wrapped(|ui| {
                         let mut enabled = rule.enabled;
                         let cannot_enable = locked && rule.mode == RuleMode::Allow && !enabled;
@@ -176,11 +177,29 @@ impl Applications {
     }
 }
 
+fn match_warnings(ui: &mut egui::Ui, matcher: &AppMatch, source: Option<WindowSource>) {
+    let Some(source) = source else { return };
+    let color = ui.visuals().warn_fg_color;
+    if source == WindowSource::X11 && matcher.app_id.is_some() {
+        ui.colored_label(color, "This rule cannot match on X11. Use WM_CLASS instead of App ID.");
+    }
+    if source == WindowSource::Sway && matcher.app_id.is_some() && matcher.wm_class.is_some() {
+        ui.colored_label(color, "Use separate rules for native App ID and XWayland WM_CLASS on Sway.");
+    }
+    if matcher.bundle_id.is_some() {
+        ui.colored_label(color, "This rule cannot match here. The tracker does not report Bundle ID.");
+    }
+    if matcher.executable.as_deref().is_some_and(|exe| exe.contains(['/', '\\'])) {
+        ui.colored_label(color, "This rule cannot match here. Enter the executable name without its path.");
+    }
+}
+
 fn rule_form(
     ui: &mut egui::Ui,
     draft: &mut AppRule,
     state: &PrivacyPolicyState,
     live: bool,
+    source: Option<WindowSource>,
 ) -> Result<Option<ProfileEdit>> {
     let adding = draft.id.is_empty();
     ui.horizontal_wrapped(|ui| {
@@ -192,6 +211,14 @@ fn rule_form(
     });
     ui.small("Fill at least one match field. All filled fields must match. Use * or ? in a title glob.");
     ui.small("Labels can appear on shared masks. Leave the label blank for a generic mask.");
+    if let Some(source) = source {
+        ui.small(match source {
+            WindowSource::X11 => "X11 can report WM_CLASS, executable name and title.",
+            WindowSource::Sway => {
+                "Sway can report App ID for native windows, WM_CLASS for XWayland, executable name and title."
+            }
+        });
+    }
     let m = &mut draft.matcher;
     egui::Grid::new("rule_fields").show(ui, |ui| {
         ui.label("Label");
@@ -213,6 +240,7 @@ fn rule_form(
             ui.end_row();
         }
     });
+    match_warnings(ui, m, source);
     if !ui.button(if adding { "Add rule" } else { "Save rule" }).clicked() {
         return Ok(None);
     }
@@ -284,8 +312,18 @@ pub(super) fn regions(ui: &mut egui::Ui, state: &PrivacyPolicyState) -> Option<P
                 if overridden {
                     updated.enabled = false;
                 }
-                if ui.add_enabled(!locked && active, egui::Checkbox::new(&mut updated.enabled, "Enabled")).changed() {
+                let enable_locked = !updated.enabled && state.spotlight_lock(region).is_some();
+                if ui
+                    .add_enabled(
+                        !locked && !enable_locked && active,
+                        egui::Checkbox::new(&mut updated.enabled, "Enabled"),
+                    )
+                    .changed()
+                {
                     action = Some(scoped(region.scope, PolicyEdit::UpdateRegion(updated)));
+                }
+                if enable_locked {
+                    ui.small(format!("{LOCK} · Spotlight"));
                 }
                 if region.scope != RuleScope::Persistent
                     && ui.add_enabled(!locked && active, egui::Button::new("Promote to permanent")).clicked()

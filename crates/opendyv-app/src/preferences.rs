@@ -120,7 +120,7 @@ pub struct CliPrivacy {
 #[derive(Debug)]
 pub struct LauncherPolicy {
     pub handle: PrivacyPolicyHandle,
-    pub tracks_windows: bool,
+    pub window_source: Option<opendyv_platform::WindowSource>,
 }
 
 #[derive(Debug, Clone, Default)]
