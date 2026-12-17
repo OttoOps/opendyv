@@ -22,12 +22,13 @@ use opendyv_auth::{
     sanitize_diagnostic_text, validate_discovered_signaling_url,
 };
 use opendyv_platform::{
-    AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot, DesktopCommandExecutor,
-    DesktopOverlay, DisplayDiscovery, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, GhostDesktop,
-    GhostPreview, GhostTarget, H264ScreenCapturer, InputBackendKind, InputPrivacy, MissingSource, OverlayLink,
-    OverlayState, PictureSize, PlatformError, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicyHandle, Unavailable,
-    WindowSnapshotPublisher, WindowSourceUnavailable, WindowTracker, detect_display_server, detect_input_backend,
-    list_displays_detailed, session_window_tracker, staleness_limit,
+    AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot, BlockReason,
+    ConfirmationRequest, DesktopCommandExecutor, DesktopOverlay, DisplayDiscovery, DisplayInfo, EncodedAudioFrame,
+    EncodedVideoFrame, ExecutorConfig, GhostDesktop, GhostPreview, GhostTarget, H264ScreenCapturer, InputApproval,
+    InputBackendKind, InputGate, InputOutcome, InputPrivacy, MissingSource, OverlayLink, OverlayState, PictureSize,
+    PlatformError, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicyHandle, Unavailable, WindowSnapshotPublisher,
+    WindowSourceUnavailable, WindowTracker, detect_display_server, detect_input_backend, list_displays_detailed,
+    session_window_tracker, staleness_limit,
 };
 use opendyv_protocol::{
     ClientEvent, CloseReason, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming,
@@ -50,6 +51,7 @@ const MAX_TRACKED_COMMANDS: usize = 256;
 const MAX_CANCELLED_COMMANDS: usize = 512;
 const MAX_PREVIEW_BYTES: usize = 4096;
 const MAX_STDIN_LINE_BYTES: usize = 64 * 1024;
+const MAX_LOCAL_CONFIRMATIONS: usize = 8;
 /// Offset in milliseconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
 const NTP_UNIX_EPOCH_OFFSET_MS: u64 = 2_208_988_800_000;
 
@@ -610,6 +612,15 @@ trait CommandRunner: Sync {
         cmd: &CommandBody,
         cancellation: Option<&watch::Receiver<bool>>,
     ) -> impl Future<Output = CommandExecutionResult>;
+    fn execute_confirmable(
+        &self,
+        command_id: &str,
+        cmd: &CommandBody,
+        cancellation: Option<&watch::Receiver<bool>>,
+        _approvals: &[InputApproval],
+    ) -> impl Future<Output = InputOutcome> {
+        async move { InputOutcome::Done(self.execute_cancellable(command_id, cmd, cancellation).await) }
+    }
     fn cancel_owned_input(&self) -> impl Future<Output = ()>;
     fn release_all(&self) -> impl Future<Output = Result<(), PlatformError>>;
     fn shutdown(&self) -> impl Future<Output = Result<(), PlatformError>> {
@@ -626,6 +637,16 @@ impl CommandRunner for DesktopCommandExecutor {
         cancellation: Option<&watch::Receiver<bool>>,
     ) -> CommandExecutionResult {
         DesktopCommandExecutor::execute_cancellable(self, command_id, cmd, cancellation).await
+    }
+
+    async fn execute_confirmable(
+        &self,
+        command_id: &str,
+        cmd: &CommandBody,
+        cancellation: Option<&watch::Receiver<bool>>,
+        approvals: &[InputApproval],
+    ) -> InputOutcome {
+        DesktopCommandExecutor::execute_confirmable(self, command_id, cmd, cancellation, approvals).await
     }
 
     async fn cancel_owned_input(&self) {
@@ -3193,8 +3214,17 @@ impl PendingEvents {
 enum ConfirmDecision {
     Approved,
     Denied { reason: String },
+    Unavailable { reason: String },
     Cancelled { safety_blocked: bool },
     Exit,
+}
+
+/// What a confirmation shows: `handler` goes to the confirmation handler, which may pass it to
+/// another program, and `terminal` to this machine's terminal, under `label`.
+struct ConfirmPrompt<'a> {
+    label: &'a str,
+    handler: &'a str,
+    terminal: &'a str,
 }
 
 fn bypasses_batch_suppression(kind: &CommandKind) -> bool {
@@ -3372,7 +3402,8 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
         id: &str,
         cmd: &CommandBody,
         approved: Option<&[String]>,
-    ) -> (Option<CommandExecutionResult>, bool) {
+        approvals: &[InputApproval],
+    ) -> (Option<InputOutcome>, bool) {
         if cmd.kind == CommandKind::TaskFinish {
             let released = self.release(executor).await;
             let interrupted = self.exit.is_some()
@@ -3393,20 +3424,27 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
                 output: None,
                 timing: None,
             };
-            return (Some(result), interrupted);
+            return (Some(InputOutcome::Done(result)), interrupted);
         }
         let (cancel, signal) = watch::channel(false);
-        let work = executor.execute_cancellable(id, cmd, Some(&signal));
+        let work = executor.execute_confirmable(id, cmd, Some(&signal), approvals);
         tokio::pin!(work);
-        if let Some(result) = self.drive(&mut work, Some((id, approved))).await {
+        if let Some(outcome) = self.drive(&mut work, Some((id, approved))).await {
             self.drain().await;
             let interrupted =
                 self.safety_blocked || self.stream.is_cancelled(id) || approved.is_some_and(|ids| self.revoked(ids));
+            let result = match outcome {
+                InputOutcome::Done(result) => result,
+                InputOutcome::Confirm(request) if !interrupted => {
+                    return (Some(InputOutcome::Confirm(request)), false);
+                }
+                InputOutcome::Confirm(_) => cancelled_result(id, self.safety_blocked),
+            };
             if !result.ok || interrupted {
                 self.cleanup(executor.cancel_owned_input()).await;
                 self.release(executor).await;
             }
-            return (Some(result), self.stream.is_cancelled(id));
+            return (Some(InputOutcome::Done(result)), self.stream.is_cancelled(id));
         }
 
         cancel.send_replace(true);
@@ -3430,7 +3468,10 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
                 _ = &mut cleanup => tokio::time::timeout(Duration::from_millis(250), &mut work).await.ok(),
             }
         };
-        let settled = self.cleanup(settlement).await;
+        let settled = self.cleanup(settlement).await.and_then(|outcome| match outcome {
+            InputOutcome::Done(result) => Some(result),
+            InputOutcome::Confirm(_) => None,
+        });
         let result = match settled {
             Some(result)
                 if result.ok
@@ -3448,18 +3489,9 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
                 Some(result)
             }
             _ if self.exit.is_some() => None,
-            _ => Some(CommandExecutionResult {
-                command_id: id.to_owned(),
-                ok: false,
-                error: Some(
-                    if self.safety_blocked { "command cancelled by safety outcome" } else { "command cancelled" }
-                        .into(),
-                ),
-                output: None,
-                timing: None,
-            }),
+            _ => Some(cancelled_result(id, self.safety_blocked)),
         };
-        (result, true)
+        (result.map(InputOutcome::Done), true)
     }
 
     async fn release(&mut self, executor: &impl CommandRunner) -> bool {
@@ -3469,6 +3501,41 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
         }
         true
     }
+}
+
+fn cancelled_result(id: &str, safety_blocked: bool) -> CommandExecutionResult {
+    CommandExecutionResult {
+        command_id: id.to_owned(),
+        ok: false,
+        error: Some(if safety_blocked { "command cancelled by safety outcome" } else { "command cancelled" }.into()),
+        output: None,
+        timing: None,
+    }
+}
+
+fn refused_result(id: &str, reason: BlockReason) -> CommandExecutionResult {
+    CommandExecutionResult {
+        command_id: id.to_owned(),
+        ok: false,
+        error: Some(PlatformError::Blocked(reason).to_string()),
+        output: None,
+        timing: None,
+    }
+}
+
+/// The question a confirmation gate asks. The handler's copy names no app, since a handler may
+/// pass it to another program; this machine's terminal also shows the target app.
+fn local_confirm_prompts(request: &ConfirmationRequest) -> (String, String) {
+    let question = match request.gate() {
+        InputGate::ConfirmOnAppSwitch => "Allow the next action to switch to another app",
+        InputGate::ConfirmOnPasswordField => "Allow the next action to type into a password field",
+        InputGate::ConfirmOnTerminalType => "Allow the next action to type into a terminal",
+    };
+    let terminal = match request.app() {
+        Some(app) => format!("{question} ({app})?"),
+        None => format!("{question}?"),
+    };
+    (format!("{question}?"), terminal)
 }
 
 fn new_confirm_challenge() -> String {
@@ -3818,7 +3885,7 @@ async fn wait_for_confirmation<S, F>(
     busy: &mut BusySession<'_, S, F>,
     command_id: &str,
     approved_confirm_ids: &[String],
-    cmd: &CommandBody,
+    prompt: &ConfirmPrompt<'_>,
     remaining_in_batch: &[ReadyUpdate],
     video: &mut SessionVideo<'_>,
 ) -> ConfirmDecision
@@ -3831,7 +3898,7 @@ where
         let Some(confirm) = &config.confirm else { return std::future::pending().await };
         confirm(ConfirmRequest {
             command_id: config.redactor.safe(command_id),
-            prompt: config.redactor.safe(confirm_prompt_text(cmd)),
+            prompt: config.redactor.safe(prompt.handler),
         })
         .await
     };
@@ -3863,15 +3930,15 @@ where
         if config.confirm.is_none() {
             if !config.interactive_stdin {
                 config.emit(SessionEvent::Log("Confirmation denied (no interactive terminal)".into()));
-                return ConfirmDecision::Denied { reason: "confirmation denied: non-interactive stdin".into() };
+                return ConfirmDecision::Unavailable { reason: "confirmation denied: non-interactive stdin".into() };
             }
             if !*busy.stdin_open {
-                return ConfirmDecision::Denied { reason: "confirmation denied: stdin closed".into() };
+                return ConfirmDecision::Unavailable { reason: "confirmation denied: stdin closed".into() };
             }
             challenge.get_or_insert_with(|| {
                 let code = new_confirm_challenge();
-                let prompt = config.redactor.safe(confirm_prompt_text(cmd));
-                config.prompt(format_args!("[confirm #{code}] \"{prompt}\" -> reply [y {code} / n]: "));
+                let (label, text) = (prompt.label, config.redactor.safe(prompt.terminal));
+                config.prompt(format_args!("[{label} #{code}] \"{text}\" -> reply [y {code} / n]: "));
                 let prompted_at = Instant::now();
                 #[cfg(test)]
                 if let Some(observer) = &config.confirm_observer {
@@ -4493,11 +4560,13 @@ where
                                 reason: "confirmation denied: failed to release held inputs".into(),
                             }
                         } else {
+                            let text = confirm_prompt_text(cmd);
+                            let prompt = ConfirmPrompt { label: "confirm", handler: text, terminal: text };
                             wait_for_confirmation(
                                 &mut busy,
                                 &u.id,
                                 &approved_confirm_ids,
-                                cmd,
+                                &prompt,
                                 &batch.updates[idx + 1..],
                                 &mut video,
                             )
@@ -4512,7 +4581,7 @@ where
                                 }
                                 (None, if config.dry_run { "dry-run" } else { "confirmed" })
                             }
-                            ConfirmDecision::Denied { reason } => {
+                            ConfirmDecision::Denied { reason } | ConfirmDecision::Unavailable { reason } => {
                                 busy.cleanup(executor.cancel_owned_input()).await;
                                 busy.release(executor).await;
                                 (Some(reason), "denied")
@@ -4553,7 +4622,47 @@ where
                         }
                     } else {
                         let approved = has_approved_confirm.then_some(approved_confirm_ids.as_slice());
-                        let (result, interrupted) = busy.execute(executor, &u.id, cmd, approved).await;
+                        let mut approvals = Vec::new();
+                        let (result, interrupted) = loop {
+                            let (outcome, interrupted) = busy.execute(executor, &u.id, cmd, approved, &approvals).await;
+                            let request = match outcome {
+                                Some(InputOutcome::Confirm(request)) => request,
+                                Some(InputOutcome::Done(result)) => break (Some(result), interrupted),
+                                None => break (None, interrupted),
+                            };
+                            if approvals.len() == MAX_LOCAL_CONFIRMATIONS
+                                || (!config.dry_run && !busy.release(executor).await)
+                            {
+                                break (Some(refused_result(&u.id, BlockReason::ConfirmationUnavailable)), false);
+                            }
+                            let (handler, terminal) = local_confirm_prompts(&request);
+                            let prompt = ConfirmPrompt { label: "privacy", handler: &handler, terminal: &terminal };
+                            let asks = (config.interactive_stdin || config.confirm.is_some()) && !config.dry_run;
+                            let discard = std::mem::replace(&mut busy.discard_stdin, asks);
+                            let decision = wait_for_confirmation(
+                                &mut busy,
+                                &u.id,
+                                &approved_confirm_ids,
+                                &prompt,
+                                &batch.updates[idx + 1..],
+                                &mut video,
+                            )
+                            .await;
+                            busy.discard_stdin = discard;
+                            match decision {
+                                ConfirmDecision::Approved => approvals.push(request.approve()),
+                                ConfirmDecision::Denied { .. } => {
+                                    break (Some(refused_result(&u.id, BlockReason::ConfirmationDenied)), false);
+                                }
+                                ConfirmDecision::Unavailable { .. } => {
+                                    break (Some(refused_result(&u.id, BlockReason::ConfirmationUnavailable)), false);
+                                }
+                                ConfirmDecision::Cancelled { safety_blocked } => {
+                                    break (Some(cancelled_result(&u.id, safety_blocked || busy.safety_blocked)), true);
+                                }
+                                ConfirmDecision::Exit => break (None, true),
+                            }
+                        };
                         let Some(result) = result else {
                             config.cancelled(command_seq, u);
                             break;
@@ -5159,6 +5268,7 @@ pub(crate) async fn confirm_procedure() -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod consent;
     #[cfg(target_os = "linux")]
     mod ghost;
     mod inbound_audio;
@@ -10418,7 +10528,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
 
-            let cmd = parse_dsl_line("confirm Second?").unwrap();
+            let prompt = ConfirmPrompt { label: "confirm", handler: "Second?", terminal: "Second?" };
             let decision = wait_for_confirmation(
                 &mut BusySession {
                     session: &mut session,
@@ -10438,7 +10548,7 @@ pub(crate) mod tests {
                 },
                 "cf2",
                 &[String::from("cf1")],
-                &cmd,
+                &prompt,
                 &[],
                 &mut video,
             )

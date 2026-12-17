@@ -1,0 +1,341 @@
+use opendyv_platform::{
+    InputGateConfig, PrivacyPolicy, PrivacyProfile, WindowId, WindowInfo, WindowQuery, WindowRect,
+    WindowTrackingCapability,
+};
+
+use super::*;
+
+const TERMINAL: &str = "org.gnome.Terminal";
+const EDITOR: &str = "org.example.Editor";
+const MAIL: &str = "org.example.Mail";
+const TERMINAL_ASK: &str = "Allow the next action to type into a terminal?";
+const SWITCH_ASK: &str = "Allow the next action to switch to another app?";
+
+#[derive(Debug, PartialEq)]
+struct Asked {
+    command_id: String,
+    prompt: String,
+    released: bool,
+}
+
+/// A dry-run executor behind the real input gate, counting the releases and approvals the
+/// runner hands it.
+struct Desk {
+    exec: DesktopCommandExecutor,
+    windows: WindowSnapshotPublisher,
+    releases: Arc<AtomicUsize>,
+    approvals: Mutex<Vec<usize>>,
+    asked: Arc<Mutex<Vec<Asked>>>,
+}
+
+impl Desk {
+    fn new(input_gates: InputGateConfig) -> Self {
+        let windows = WindowSnapshotPublisher::new();
+        let policy = PrivacyPolicy { input_gates, ..PrivacyPolicy::default() };
+        let policy = PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap();
+        let provider = Arc::new(PrivacyMaskProvider::new(policy).with_windows(windows.clone()));
+        let privacy = InputPrivacy { provider, max_snapshot_age: Duration::from_secs(60) };
+        let display = DisplayInfo {
+            id: 0,
+            name: "Synthetic".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let config =
+            ExecutorConfig { dry_run: true, display, ghost: None, force_backend: None, privacy: Some(privacy) };
+        Self {
+            exec: DesktopCommandExecutor::new(config, Arc::default()).unwrap(),
+            windows,
+            releases: Arc::default(),
+            approvals: Mutex::default(),
+            asked: Arc::default(),
+        }
+    }
+
+    fn show(&self, windows: Vec<WindowInfo>) {
+        self.windows.publish_query(WindowQuery {
+            taken_at: Instant::now(),
+            capability: WindowTrackingCapability::Full,
+            windows,
+            focus_known: true,
+            popups_known: true,
+            shown_workspaces: Vec::new(),
+        });
+    }
+
+    fn answering(&self, approve: Option<bool>) -> EventLoopConfig {
+        let (asked, releases) = (Arc::clone(&self.asked), Arc::clone(&self.releases));
+        let confirm: Option<ConfirmHandler> = approve.map(|approve| {
+            Arc::new(move |request: ConfirmRequest| {
+                let released = releases.load(Ordering::SeqCst) > 0;
+                asked.lock().unwrap().push(Asked { command_id: request.command_id, prompt: request.prompt, released });
+                Box::pin(async move {
+                    if approve {
+                        ConfirmResponse::Approved
+                    } else {
+                        ConfirmResponse::Denied { reason: "declined".into() }
+                    }
+                }) as Pin<Box<dyn Future<Output = ConfirmResponse> + Send>>
+            }) as ConfirmHandler
+        });
+        EventLoopConfig { confirm, quiet_stdout: true, ..Default::default() }
+    }
+
+    fn asked(&self) -> Vec<(String, String)> {
+        let asked = self.asked.lock().unwrap();
+        assert!(asked.iter().all(|asked| asked.released), "held input is released before each prompt: {asked:?}");
+        asked.iter().map(|asked| (asked.command_id.clone(), asked.prompt.clone())).collect()
+    }
+
+    fn approvals(&self) -> Vec<usize> {
+        self.approvals.lock().unwrap().clone()
+    }
+
+    async fn run(&self, config: EventLoopConfig, lines: &[&str]) -> Vec<CommandExecutionResult> {
+        let (tx, rx) = mpsc::channel(4);
+        let (mut session, _closed) = FakeSession::new(rx);
+        let updates =
+            lines.iter().enumerate().map(|(i, line)| ready_update(&format!("c{i}"), parse_dsl_line(line).unwrap()));
+        tx.try_send(commands(1, updates.collect())).unwrap();
+        close_after_results(tx, session.results_watcher(), 1);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_event_loop_with_config(
+                &mut session,
+                self,
+                &OverlayState::new(),
+                None,
+                None,
+                &mut mpsc::channel(1).1,
+                &mut mpsc::channel(1).1,
+                config,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut sent = session.sent_results.into_inner().unwrap();
+        assert_eq!(sent.len(), 1);
+        let results = sent.remove(0).1;
+        let wire = format!("{results:?}");
+        assert!(![TERMINAL, EDITOR, MAIL].iter().any(|app| wire.contains(app)), "{wire}");
+        results
+    }
+}
+
+impl CommandRunner for Desk {
+    async fn execute_cancellable(
+        &self,
+        command_id: &str,
+        cmd: &CommandBody,
+        cancellation: Option<&watch::Receiver<bool>>,
+    ) -> CommandExecutionResult {
+        self.exec.execute_cancellable(command_id, cmd, cancellation).await
+    }
+
+    async fn execute_confirmable(
+        &self,
+        command_id: &str,
+        cmd: &CommandBody,
+        cancellation: Option<&watch::Receiver<bool>>,
+        approvals: &[InputApproval],
+    ) -> InputOutcome {
+        self.approvals.lock().unwrap().push(approvals.len());
+        self.exec.execute_confirmable(command_id, cmd, cancellation, approvals).await
+    }
+
+    async fn cancel_owned_input(&self) {
+        self.exec.cancel_owned_input().await;
+    }
+
+    async fn release_all(&self) -> Result<(), PlatformError> {
+        self.releases.fetch_add(1, Ordering::SeqCst);
+        self.exec.release_all().await
+    }
+}
+
+fn window(id: u64, app: &str, (x, y, width, height): (i32, i32, u32, u32)) -> WindowInfo {
+    WindowInfo {
+        id: WindowId(id),
+        app_id: Some(app.into()),
+        title: Some("synthetic title".into()),
+        bounds: WindowRect::new(x, y, width, height),
+        z_index: id as u32,
+        is_visible: true,
+        ..WindowInfo::default()
+    }
+}
+
+fn focused(window: WindowInfo) -> WindowInfo {
+    WindowInfo { is_focused: true, ..window }
+}
+
+/// The editor spans 0..600 x 0..600, mail 700..1300 x 100..500 and the terminal 1400..1800 x 100..500.
+fn desktop(focus: &str) -> Vec<WindowInfo> {
+    [
+        window(1, EDITOR, (0, 0, 600, 600)),
+        window(2, MAIL, (700, 100, 600, 400)),
+        window(3, TERMINAL, (1400, 100, 400, 400)),
+    ]
+    .into_iter()
+    .map(|window| if window.app_id.as_deref() == Some(focus) { focused(window) } else { window })
+    .collect()
+}
+
+fn gates(app_switch: bool, password_field: bool, terminal_type: bool) -> InputGateConfig {
+    InputGateConfig {
+        confirm_on_app_switch: app_switch,
+        confirm_on_password_field: password_field,
+        confirm_on_terminal_type: terminal_type,
+        ..InputGateConfig::default()
+    }
+}
+
+fn ids(asks: &[(&str, &str)]) -> Vec<(String, String)> {
+    asks.iter().map(|(id, prompt)| ((*id).into(), (*prompt).into())).collect()
+}
+
+#[track_caller]
+fn ran(results: &[CommandExecutionResult], count: usize) {
+    assert_eq!(results.len(), count, "{results:?}");
+    for result in results {
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.output.as_deref(), Some("dry-run"), "{result:?}");
+    }
+}
+
+#[track_caller]
+fn refused(result: &CommandExecutionResult, code: &str) {
+    assert!(!result.ok, "{result:?}");
+    assert_eq!(result.error.as_deref(), Some(format!("blocked_by_privacy_policy:{code}").as_str()), "{result:?}");
+}
+
+#[tokio::test]
+async fn terminal_typing_asks_the_session_hook_with_no_server_confirm_once_per_command() {
+    let desk = Desk::new(gates(false, false, true));
+    desk.show(desktop(TERMINAL));
+    let lines = ["type ls", "press enter", "hotkey ctrl+shift+v", "hotkey ctrl+c"];
+    let results = desk.run(desk.answering(Some(true)), &lines).await;
+    ran(&results, 4);
+    assert_eq!(desk.asked(), ids(&[("c0", TERMINAL_ASK), ("c1", TERMINAL_ASK), ("c2", TERMINAL_ASK)]));
+    assert_eq!(desk.approvals(), [0, 1, 0, 1, 0, 1, 0]);
+}
+
+#[tokio::test]
+async fn an_app_switch_asks_the_session_hook_for_the_new_app_and_not_again_after() {
+    let desk = Desk::new(gates(true, false, false));
+    desk.show(desktop(EDITOR));
+    let results =
+        desk.run(desk.answering(Some(true)), &["type a", "click 800,200", "click 900,300", "click 100,100"]).await;
+    ran(&results, 4);
+    assert_eq!(desk.asked(), ids(&[("c1", SWITCH_ASK), ("c3", SWITCH_ASK)]));
+    assert_eq!(desk.approvals(), [0, 0, 1, 0, 0, 1]);
+}
+
+#[tokio::test]
+async fn the_password_gate_fails_closed_without_asking_until_it_has_a_source() {
+    let desk = Desk::new(gates(false, true, false));
+    desk.show(desktop(EDITOR));
+    let results = desk.run(desk.answering(Some(true)), &["type hunter2", "click 100,100"]).await;
+    refused(&results[0], "mask_source_unavailable");
+    assert_eq!(results[1].error.as_deref(), Some("skipped after earlier command failure"));
+    assert!(desk.asked().is_empty());
+}
+
+#[tokio::test]
+async fn a_declined_prompt_refuses_the_command_and_skips_the_rest() {
+    let desk = Desk::new(gates(false, false, true));
+    desk.show(desktop(TERMINAL));
+    let results = desk.run(desk.answering(Some(false)), &["type rm -rf build", "type ls"]).await;
+    refused(&results[0], "confirmation_denied");
+    assert_eq!(results[1].error.as_deref(), Some("skipped after earlier command failure"));
+    assert_eq!(desk.asked(), ids(&[("c0", TERMINAL_ASK)]));
+    assert_eq!(desk.approvals(), [0]);
+}
+
+#[tokio::test]
+async fn with_no_handler_and_no_terminal_the_gate_refuses_as_unavailable() {
+    let desk = Desk::new(gates(true, false, true));
+    desk.show(desktop(TERMINAL));
+    let results = desk.run(desk.answering(None), &["type ls"]).await;
+    refused(&results[0], "confirmation_unavailable");
+    assert_eq!(desk.approvals(), [0]);
+    assert!(desk.releases.load(Ordering::SeqCst) > 0);
+}
+
+#[tokio::test]
+async fn a_dry_run_session_simulates_the_approval_without_asking() {
+    let desk = Desk::new(gates(true, false, true));
+    desk.show(desktop(TERMINAL));
+    let config = EventLoopConfig { dry_run: true, ..desk.answering(Some(false)) };
+    let results = desk.run(config, &["type ls"]).await;
+    ran(&results, 1);
+    assert!(desk.asked().is_empty());
+    assert_eq!(desk.approvals(), [0, 1]);
+}
+
+#[tokio::test]
+async fn the_terminal_prompt_names_the_app_and_takes_the_challenge_answer() {
+    let desk = Desk::new(gates(false, false, true));
+    desk.show(desktop(TERMINAL));
+    let InputOutcome::Confirm(request) =
+        desk.exec.execute_confirmable("c0", &parse_dsl_line("type ls").unwrap(), None, &[]).await
+    else {
+        panic!("the terminal gate asks");
+    };
+    let (handler, terminal) = local_confirm_prompts(&request);
+    assert_eq!(handler, TERMINAL_ASK);
+    assert_eq!(terminal, format!("Allow the next action to type into a terminal ({TERMINAL})?"));
+
+    for approve in [true, false] {
+        let desk = Desk::new(gates(false, false, true));
+        desk.show(desktop(TERMINAL));
+        let (tx, rx) = mpsc::channel(4);
+        let (mut session, _closed) = FakeSession::new(rx);
+        tx.try_send(commands(1, vec![ready_update("c0", parse_dsl_line("type ls").unwrap())])).unwrap();
+        close_after_results(tx, session.results_watcher(), 1);
+        let (stdin_tx, mut stdin) = mpsc::channel(4);
+        let (challenges, mut challenge) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let code = challenge.recv().await.unwrap();
+            let answer = if approve { format!("y {code}") } else { "n".into() };
+            stdin_tx.send(StdinLine::now(answer)).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let config = EventLoopConfig {
+            interactive_stdin: true,
+            quiet_stdout: true,
+            confirm_observer: Some(challenges),
+            ..Default::default()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_event_loop_with_config(
+                &mut session,
+                &desk,
+                &OverlayState::new(),
+                None,
+                None,
+                &mut mpsc::channel(1).1,
+                &mut stdin,
+                config,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let results = &session.sent_results.lock().unwrap()[0].1;
+        if approve {
+            ran(results, 1);
+        } else {
+            refused(&results[0], "confirmation_denied");
+        }
+        assert_eq!(desk.approvals(), if approve { vec![0, 1] } else { vec![0] });
+    }
+}
