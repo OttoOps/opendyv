@@ -34,12 +34,14 @@ serde_json.workspace = true
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 xcap.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
 ashpd.workspace = true
 cpal = { workspace = true, features = ["pipewire"] }
 dbus.workspace = true
-libc.workspace = true
 pipewire.workspace = true
 pulseaudio.workspace = true
 reis.workspace = true
