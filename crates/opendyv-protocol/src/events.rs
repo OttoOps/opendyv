@@ -554,6 +554,11 @@ mod wire_command_results {
             if is_valid_wire_code(error) {
                 return error;
             }
+            if let Some(code) = error.strip_prefix("blocked_by_privacy_policy:")
+                && is_valid_wire_code(code)
+            {
+                return code;
+            }
             return match error {
                 "skipped after task finish" => "skipped_after_task_finish",
                 "skipped after earlier command failure" => "skipped_after_failure",
@@ -948,6 +953,13 @@ mod tests {
             ("skip_fail", None, Some("skipped after earlier command failure"), "skipped_after_failure"),
             ("skip_confirm", None, Some("skipped after failed confirmation"), "skipped_after_confirmation"),
             ("safety_cancel", None, Some("command cancelled by safety outcome"), "safety_cancelled"),
+            (
+                "privacy_block",
+                None,
+                Some("blocked_by_privacy_policy:window_tracking_unavailable"),
+                "window_tracking_unavailable",
+            ),
+            ("privacy_prose", None, Some("blocked_by_privacy_policy:Bank statement"), "execution_failed"),
             ("cmd_cancel", None, Some("command cancelled"), "command_cancelled"),
             ("input_cancel", None, Some("input execution error: input command cancelled"), "command_cancelled"),
             ("pf_cancel", None, Some("input execution error: pf script cancelled"), "command_cancelled"),
