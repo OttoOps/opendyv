@@ -28,38 +28,60 @@ const ESCAPE: u8 = 0x1b;
 const NORMAL_STATE: u32 = 1;
 const ICONIC_STATE: u32 = 3;
 
-x11rb::atom_manager! {
-    Atoms: AtomsCookie {
-        UTF8_STRING,
-        COMPOUND_TEXT,
-        WM_STATE,
-        _NET_SUPPORTED,
-        _NET_SUPPORTING_WM_CHECK,
-        _NET_ACTIVE_WINDOW,
-        _NET_CURRENT_DESKTOP,
-        _NET_DESKTOP_NAMES,
-        _NET_WM_NAME,
-        _NET_WM_PID,
-        _NET_WM_DESKTOP,
-        _NET_WM_STATE,
-        _NET_WM_STATE_HIDDEN,
-        _NET_FRAME_EXTENTS,
-        _NET_WM_WINDOW_TYPE,
-        _NET_WM_WINDOW_TYPE_NORMAL,
-        _NET_WM_WINDOW_TYPE_DIALOG,
-        _NET_WM_WINDOW_TYPE_UTILITY,
-        _NET_WM_WINDOW_TYPE_TOOLBAR,
-        _NET_WM_WINDOW_TYPE_SPLASH,
-        _NET_WM_WINDOW_TYPE_DOCK,
-        _NET_WM_WINDOW_TYPE_DESKTOP,
-        _NET_WM_WINDOW_TYPE_MENU,
-        _NET_WM_WINDOW_TYPE_POPUP_MENU,
-        _NET_WM_WINDOW_TYPE_DROPDOWN_MENU,
-        _NET_WM_WINDOW_TYPE_COMBO,
-        _NET_WM_WINDOW_TYPE_TOOLTIP,
-        _NET_WM_WINDOW_TYPE_DND,
-        _NET_WM_WINDOW_TYPE_NOTIFICATION,
-    }
+macro_rules! atoms {
+    ($($name:ident,)*) => {
+        #[allow(non_snake_case)]
+        #[derive(Clone, Copy, Debug)]
+        struct Atoms {
+            $($name: Atom,)*
+        }
+
+        impl Atoms {
+            /// Interns every atom and `also`, and reads every reply before it reports a failure, so no
+            /// error is left in the connection's event queue.
+            fn intern<C: Connection>(conn: &C, also: &[u8]) -> Result<(Self, Atom), String> {
+                let names = [$(stringify!($name).as_bytes(),)* also];
+                let cookies = names.map(|name| xproto::intern_atom(conn, false, name).map_err(sent("InternAtom")));
+                let replies =
+                    cookies.map(|cookie| cookie?.reply().map(|reply| reply.atom).map_err(failed("InternAtom")));
+                let mut atoms = replies.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter();
+                let mut next = || atoms.next().expect("one reply per name");
+                Ok((Self { $($name: next(),)* }, next()))
+            }
+        }
+    };
+}
+
+atoms! {
+    UTF8_STRING,
+    COMPOUND_TEXT,
+    WM_STATE,
+    _NET_SUPPORTED,
+    _NET_SUPPORTING_WM_CHECK,
+    _NET_ACTIVE_WINDOW,
+    _NET_CURRENT_DESKTOP,
+    _NET_DESKTOP_NAMES,
+    _NET_WM_NAME,
+    _NET_WM_PID,
+    _NET_WM_DESKTOP,
+    _NET_WM_STATE,
+    _NET_WM_STATE_HIDDEN,
+    _NET_FRAME_EXTENTS,
+    _NET_WM_WINDOW_TYPE,
+    _NET_WM_WINDOW_TYPE_NORMAL,
+    _NET_WM_WINDOW_TYPE_DIALOG,
+    _NET_WM_WINDOW_TYPE_UTILITY,
+    _NET_WM_WINDOW_TYPE_TOOLBAR,
+    _NET_WM_WINDOW_TYPE_SPLASH,
+    _NET_WM_WINDOW_TYPE_DOCK,
+    _NET_WM_WINDOW_TYPE_DESKTOP,
+    _NET_WM_WINDOW_TYPE_MENU,
+    _NET_WM_WINDOW_TYPE_POPUP_MENU,
+    _NET_WM_WINDOW_TYPE_DROPDOWN_MENU,
+    _NET_WM_WINDOW_TYPE_COMBO,
+    _NET_WM_WINDOW_TYPE_TOOLTIP,
+    _NET_WM_WINDOW_TYPE_DND,
+    _NET_WM_WINDOW_TYPE_NOTIFICATION,
 }
 
 impl Atoms {
@@ -101,12 +123,7 @@ impl X11WindowReader {
             .get(screen_num)
             .map(|screen| screen.root)
             .ok_or_else(|| format!("X11 screen {screen_num} does not exist"))?;
-        let atoms = Atoms::new(conn).map_err(sent("InternAtom"))?;
-        let selection =
-            xproto::intern_atom(conn, false, format!("WM_S{screen_num}").as_bytes()).map_err(sent("InternAtom"))?;
-        let (atoms, selection) = (atoms.reply(), selection.reply());
-        let atoms = atoms.map_err(failed("InternAtom"))?;
-        let wm_selection = selection.map_err(failed("InternAtom"))?.atom;
+        let (atoms, wm_selection) = Atoms::intern(conn, format!("WM_S{screen_num}").as_bytes())?;
         Ok(Self { root, atoms, wm_selection, hostname: hostname() })
     }
 
@@ -991,6 +1008,7 @@ mod tests {
         CloseAfterAtoms,
         FailAfterAtoms,
         VanishThenFail,
+        FailTwoAtoms,
     }
 
     fn mock_setup() -> Vec<u8> {
@@ -1025,6 +1043,7 @@ mod tests {
             }
             let mut sequence = 0u16;
             let mut answered = 0;
+            let mut interned = 0;
             loop {
                 let mut request = [0u8; 4];
                 if server.read_exact(&mut request).is_err() {
@@ -1038,7 +1057,11 @@ mod tests {
                 sequence = sequence.wrapping_add(1);
                 let mut packet = [0u8; 32];
                 packet[2..4].copy_from_slice(&sequence.to_ne_bytes());
-                if request[0] == xproto::INTERN_ATOM_REQUEST {
+                if request[0] == xproto::INTERN_ATOM_REQUEST && mode == Mock::FailTwoAtoms && interned < 2 {
+                    interned += 1;
+                    packet[1] = 11;
+                    packet[10] = request[0];
+                } else if request[0] == xproto::INTERN_ATOM_REQUEST {
                     packet[0] = 1;
                     packet[8..12].copy_from_slice(&(0x1000 + u32::from(sequence)).to_ne_bytes());
                 } else if mode == Mock::CloseAfterAtoms {
@@ -1065,6 +1088,17 @@ mod tests {
         assert_eq!(reader.root, ROOT);
         let error = reader.read(&conn, &[]).unwrap_err();
         assert!(error.contains("QueryTree"), "{error}");
+        drop(conn);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn failed_atoms_fail_the_reader_and_leave_no_errors_queued() {
+        let (conn, _deadline, server) = mock_server(Mock::FailTwoAtoms);
+        let Err(error) = X11WindowReader::new(&conn, 0) else { panic!("a failed InternAtom must fail the reader") };
+        assert!(error.contains("InternAtom"), "{error}");
+        xproto::intern_atom(&conn, false, b"SYNC").unwrap().reply().unwrap();
+        assert!(conn.poll_for_event().unwrap().is_none(), "unread errors land in the caller's event queue");
         drop(conn);
         server.join().unwrap();
     }
