@@ -866,6 +866,25 @@ mod pending {
     }
 
     #[tokio::test]
+    async fn failed_block_can_be_saved_after_disconnect_without_retaining_session_state() {
+        let mut chip = Chip::new().await;
+        let lock = chip.path.with_file_name("preferences.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        chip.click("1 pending");
+        chip.click("Always block");
+        chip.panel.bind(None);
+        assert!(chip.panel.editor.is_none());
+        chip.click("Retry save");
+        assert!(chip.disk().app_rules.is_empty());
+        std::fs::remove_dir(lock).unwrap();
+        chip.click("Retry save");
+        assert_eq!(chip.disk().app_rules[0].mode, RuleMode::Deny);
+        chip.position("Privacy: denylist · Apps 1 deny / 0 allow · Zones 0 · Spotlights 0");
+        assert!(chip.panel.drafts.is_empty());
+    }
+
+    #[tokio::test]
     async fn stale_save_cannot_erase_a_previous_retry() {
         let mut chip = Chip::new().await;
         let lock = chip.path.with_file_name("preferences.lock");

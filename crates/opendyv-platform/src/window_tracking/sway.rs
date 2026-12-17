@@ -569,6 +569,7 @@ impl Walk {
             .unwrap_or_default();
         let mut window = WindowInfo {
             id: WindowId(node.id),
+            lifetime: Some(node.id),
             app_id: node.app_id.clone().filter(|app_id| !app_id.is_empty()),
             wm_class: properties.and_then(|properties| properties.class.clone()),
             wm_instance: properties.and_then(|properties| properties.instance.clone()),
