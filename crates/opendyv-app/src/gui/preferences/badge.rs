@@ -10,25 +10,40 @@ pub(super) struct Badge {
     error: bool,
 }
 
-fn summary(policy: &PrivacyPolicy, curtain: bool) -> String {
+fn summary(policy: &PrivacyPolicy) -> String {
     let counts = privacy_counts(policy);
     let mode = match policy.app_policy_mode {
         AppPolicyMode::Allowlist => "allowlist",
         AppPolicyMode::Denylist => "denylist",
     };
-    let curtain = if curtain { "CURTAIN ON · " } else { "" };
     format!(
-        "Privacy: {curtain}{mode} · Apps {} deny / {} allow · Zones {} · Spotlights {}",
+        "Privacy: {mode} · Apps {} deny / {} allow · Zones {} · Spotlights {}",
         counts.deny, counts.allow, counts.exclude, counts.spotlight
     )
 }
 
+fn with_curtain(text: &str, curtain: bool) -> String {
+    match text.strip_prefix("Privacy: ") {
+        Some(rest) if curtain => format!("Privacy: CURTAIN ON · {rest}"),
+        _ => text.to_owned(),
+    }
+}
+
+fn show(ui: &mut egui::Ui, text: &str, curtain: bool) {
+    let label = with_curtain(text, curtain);
+    if curtain {
+        ui.colored_label(ui.visuals().warn_fg_color, label);
+    } else {
+        ui.small(label);
+    }
+}
+
 pub(super) fn saved_summary(saved: &Preferences) -> Option<String> {
-    saved.profile(&saved.active_profile).map(|policy| summary(&policy, false))
+    saved.profile(&saved.active_profile).map(|policy| summary(&policy))
 }
 
 impl Panel {
-    pub(in crate::gui) fn badge(&mut self, ui: &mut egui::Ui, cli: &CliPrivacy, interactive: bool) {
+    pub(in crate::gui) fn badge(&mut self, ui: &mut egui::Ui, cli: &CliPrivacy, interactive: bool, curtain: bool) {
         let Some(slot) = &self.live else {
             let text = self.badge.saved.get_or_insert_with(|| {
                 preferences_path()
@@ -37,25 +52,20 @@ impl Panel {
                     .and_then(|saved| saved_summary(&saved.unwrap_or_default()))
                     .unwrap_or_else(|| "Privacy: preferences unavailable".into())
             });
-            ui.small(text.as_str());
+            show(ui, text, curtain);
             self.retry_disconnected(ui);
             return;
         };
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         let Some(session) = slot.get().cloned() else {
-            ui.small("Privacy: connecting…");
+            show(ui, "Privacy: connecting…", curtain);
             return;
         };
         let state = session.provider.policy().load();
         let curtain = state.curtain_active() || session.provider.health().fail_closed().is_some();
         let pending = session.provider.pending_windows(&session.display, session.fps);
         ui.horizontal_wrapped(|ui| {
-            let label = summary(state.policy(), curtain);
-            if curtain {
-                ui.colored_label(ui.visuals().warn_fg_color, label);
-            } else {
-                ui.small(label);
-            }
+            show(ui, &summary(state.policy()), curtain);
             if !pending.is_empty()
                 && ui
                     .add_enabled(interactive, egui::Button::new(format!("{} pending", pending.len())).small())

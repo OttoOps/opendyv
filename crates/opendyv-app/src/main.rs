@@ -70,7 +70,7 @@ enum Commands {
     #[command(subcommand, about = "Review, teach, run or verify a local procedure")]
     Procedure(procedure::cli::Command),
     /// Open the floating launcher. A prompt starts a session immediately.
-    Gui(SessionArgs),
+    Gui(GuiArgs),
     #[command(about = "Serve Skydive tasks and diagnostics over MCP stdio (live input unless --dry-run)")]
     Mcp(McpArgs),
     #[command(
@@ -114,6 +114,21 @@ struct SessionArgs {
     privacy: privacy_args::PrivacyArgs,
     #[command(flatten)]
     session: SessionFlags,
+}
+
+#[derive(Debug, clap::Args)]
+struct GuiArgs {
+    #[arg(
+        long,
+        value_name = "CHORD",
+        default_value = "ctrl+shift+p",
+        value_parser = gui::parse_curtain_hotkey,
+        help_heading = "Privacy",
+        help = "Key chord, such as ctrl+shift+p, that raises or lowers the privacy curtain while the launcher has focus, or `none`"
+    )]
+    curtain_hotkey: gui::CurtainHotkey,
+    #[command(flatten)]
+    args: SessionArgs,
 }
 
 const FORK_HELP: &str = r#"Each branch edits a private copy of one checkpoint in its own confined ghost desktop. Audio stays off.
@@ -286,6 +301,12 @@ impl From<SessionArgs> for RunOptions {
     }
 }
 
+impl From<GuiArgs> for RunOptions {
+    fn from(gui: GuiArgs) -> Self {
+        gui.args.into()
+    }
+}
+
 impl From<McpArgs> for RunOptions {
     fn from(args: McpArgs) -> Self {
         let mut options = args.session.options(None, !args.audio);
@@ -399,7 +420,7 @@ async fn main() -> Result<ExitCode> {
     let packaged = false;
     let command = launch_command(std::env::args_os().collect(), packaged).unwrap_or_else(|err| err.exit());
     if let Commands::Run(SessionArgs { privacy, .. })
-    | Commands::Gui(SessionArgs { privacy, .. })
+    | Commands::Gui(GuiArgs { args: SessionArgs { privacy, .. }, .. })
     | Commands::Mcp(McpArgs { privacy, .. })
     | Commands::Exec { privacy, .. } = &command
     {
@@ -411,7 +432,7 @@ async fn main() -> Result<ExitCode> {
     }
 
     if let Commands::Run(SessionArgs { session, .. })
-    | Commands::Gui(SessionArgs { session, .. })
+    | Commands::Gui(GuiArgs { args: SessionArgs { session, .. }, .. })
     | Commands::Mcp(McpArgs { session, .. }) = &command
         && session.ghost
     {
@@ -435,7 +456,7 @@ async fn main() -> Result<ExitCode> {
         Commands::Mcp(args) => mcp::run(args.into()).await?,
         Commands::Procedure(command) => procedure::cli::run(command).await?,
         Commands::Run(args) => run_session(args.into()).await?,
-        Commands::Gui(args) => gui::launch_gui(args.into())?,
+        Commands::Gui(gui) => gui::launch_gui(gui.curtain_hotkey, gui.args.into())?,
         #[cfg(target_os = "linux")]
         Commands::Fork(args) => return fork::cli::run(args.options()).await,
         #[cfg(not(target_os = "linux"))]
@@ -1419,7 +1440,7 @@ mod tests {
         for command in ["run", "gui"] {
             let options = |args: &[&str]| {
                 let cli = Cli::try_parse_from(["opendyv", command].into_iter().chain(args.iter().copied()))?;
-                let (Commands::Run(args) | Commands::Gui(args)) = cli.command else { unreachable!() };
+                let (Commands::Run(args) | Commands::Gui(GuiArgs { args, .. })) = cli.command else { unreachable!() };
                 Ok::<_, clap::Error>(RunOptions::from(args))
             };
             assert!(options(&[]).unwrap().ghost.is_none());
@@ -1457,7 +1478,7 @@ mod tests {
         let args = vec!["opendyv.exe".into()];
         assert!(launch_command(args.clone(), false).is_err());
         let Commands::Gui(gui) = launch_command(args, true).unwrap() else { unreachable!() };
-        assert!(gui.session.dry_run && gui.prompt.is_none());
+        assert!(gui.args.session.dry_run && gui.args.prompt.is_none());
         let args = vec!["opendyv.exe".into(), "doctor".into(), "--json".into()];
         assert!(matches!(launch_command(args, true).unwrap(), Commands::Doctor { json: true }));
     }
@@ -1615,7 +1636,9 @@ mod tests {
                 if enabled {
                     args.push("--outbound-audio-summary");
                 }
-                let (Commands::Run(args) | Commands::Gui(args)) = Cli::try_parse_from(args).unwrap().command else {
+                let (Commands::Run(args) | Commands::Gui(GuiArgs { args, .. })) =
+                    Cli::try_parse_from(args).unwrap().command
+                else {
                     unreachable!()
                 };
                 let opts = RunOptions::from(args);

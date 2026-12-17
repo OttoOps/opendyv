@@ -533,7 +533,7 @@ mod tests {
             assert!(Cli::try_parse_from([&["opendyv", "mcp"], flags].concat()).is_err());
         }
         for command in ["run", "gui"] {
-            let (Commands::Run(args) | Commands::Gui(args)) =
+            let (Commands::Run(args) | Commands::Gui(crate::GuiArgs { args, .. })) =
                 Cli::try_parse_from(["opendyv", command, "hello"]).unwrap().command
             else {
                 panic!()

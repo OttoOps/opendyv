@@ -22,6 +22,45 @@ use session::Session;
 const MAX_PREVIEW_LABEL_BYTES: usize = 1024;
 const PROMPT_ID: &str = "launcher_prompt";
 
+/// The launcher's curtain key chord, `None` when the user turned it off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurtainHotkey(Option<egui::KeyboardShortcut>);
+
+pub fn parse_curtain_hotkey(text: &str) -> Result<CurtainHotkey, String> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("none") {
+        return Ok(CurtainHotkey(None));
+    }
+    let mut modifiers = egui::Modifiers::NONE;
+    let mut key = None;
+    for part in text.split('+').map(str::trim) {
+        let modifier = match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => egui::Modifiers::CTRL,
+            "cmd" | "command" => egui::Modifiers::COMMAND,
+            "alt" | "option" => egui::Modifiers::ALT,
+            "shift" => egui::Modifiers::SHIFT,
+            _ if key.is_some() => return Err("name one key, after its modifiers".into()),
+            _ => {
+                let named = egui::Key::from_name(part).or_else(|| egui::Key::from_name(&part.to_ascii_uppercase()));
+                key = Some(named.ok_or_else(|| format!("unknown key `{part}`"))?);
+                continue;
+            }
+        };
+        if key.is_some() {
+            return Err("name the modifiers before the key".into());
+        }
+        modifiers |= modifier;
+    }
+    let key = key.ok_or("name a key, such as ctrl+shift+p")?;
+    if !(modifiers.ctrl || modifiers.command || modifiers.alt) {
+        return Err("hold ctrl, cmd or alt with the key, so typing a prompt cannot move the curtain".into());
+    }
+    if key == egui::Key::Escape {
+        return Err("Esc stops the session, so choose another key".into());
+    }
+    Ok(CurtainHotkey(Some(egui::KeyboardShortcut::new(modifiers, key))))
+}
+
 struct PromptBuffer<'a>(&'a mut String);
 
 impl egui::TextBuffer for PromptBuffer<'_> {
@@ -82,10 +121,16 @@ struct OpenDyvGui {
     revision: u64,
     drawables: Vec<OverlayDrawable>,
     last_paint: Option<(u64, PaintCounts)>,
+    curtain_hotkey: CurtainHotkey,
 }
 
 impl OpenDyvGui {
-    fn new(icon: egui::TextureHandle, mut options: RunOptions, ctx: &egui::Context) -> Self {
+    fn new(
+        icon: egui::TextureHandle,
+        curtain_hotkey: CurtainHotkey,
+        mut options: RunOptions,
+        ctx: &egui::Context,
+    ) -> Self {
         let initial = options.initial_prompt.take();
         let server = detect_display_server();
         let backend = if options.dry_run {
@@ -113,6 +158,7 @@ impl OpenDyvGui {
             revision: 0,
             drawables: Vec::new(),
             last_paint: None,
+            curtain_hotkey,
         };
         if let Some(prompt) = initial {
             app.prompt = prompt;
@@ -194,6 +240,53 @@ impl OpenDyvGui {
         }
     }
 
+    fn curtain_shortcut(&mut self, ctx: &egui::Context) {
+        let CurtainHotkey(Some(shortcut)) = self.curtain_hotkey else { return };
+        let pressed = ctx.input_mut(|input| {
+            let mut pressed = false;
+            input.events.retain(|event| match event {
+                egui::Event::Key { key, modifiers, pressed: true, repeat, .. }
+                    if *key == shortcut.logical_key && modifiers.matches_exact(shortcut.modifiers) =>
+                {
+                    pressed |= !repeat;
+                    false
+                }
+                _ => true,
+            });
+            pressed
+        });
+        if pressed {
+            self.session.toggle_curtain();
+            ctx.request_repaint();
+        }
+    }
+
+    fn curtain_button(&mut self, ui: &mut egui::Ui) {
+        let curtain = &self.session.curtain;
+        let (up, locked) = (curtain.is_up(), curtain.is_locked());
+        let (text, ink, fill) = if up {
+            ("CURTAIN ON", egui::Color32::BLACK, egui::Color32::from_rgb(245, 179, 66))
+        } else {
+            ("Curtain", egui::Color32::WHITE, egui::Color32::from_rgb(58, 66, 84))
+        };
+        let shortcut = self.curtain_hotkey.0.map(|shortcut| ui.ctx().format_shortcut(&shortcut));
+        let hint = match (up, &shortcut) {
+            (true, Some(keys)) => format!("Lower the curtain ({keys}) to show the screen and accept input again"),
+            (true, None) => "Lower the curtain to show the screen and accept input again".to_owned(),
+            (false, Some(keys)) => format!("Blank the video and refuse all input ({keys}), without disconnecting"),
+            (false, None) => "Blank the video and refuse all input, without disconnecting".to_owned(),
+        };
+        let button = egui::Button::new(egui::RichText::new(text).strong().color(ink)).fill(fill);
+        if ui
+            .add_enabled(!locked, button)
+            .on_hover_text(hint)
+            .on_disabled_hover_text("The command line keeps the curtain up for this session")
+            .clicked()
+        {
+            self.session.toggle_curtain();
+        }
+    }
+
     fn ready(&self) -> bool {
         !self.session.active() || (self.session.view.connected && !self.session.stopping())
     }
@@ -227,6 +320,7 @@ impl OpenDyvGui {
                 if ui.add_enabled(active && !stopping, stop).clicked() {
                     self.session.stop();
                 }
+                self.curtain_button(ui);
                 if ui.button("Preferences").clicked() {
                     self.session.preferences.open = true;
                 }
@@ -489,6 +583,7 @@ impl eframe::App for OpenDyvGui {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.curtain_shortcut(ctx);
         #[cfg(target_os = "linux")]
         if self.fork.open || self.fork.running() {
             self.fork.poll(ctx);
@@ -535,7 +630,7 @@ impl eframe::App for OpenDyvGui {
     }
 }
 
-pub fn launch_gui(session_options: RunOptions) -> Result<()> {
+pub fn launch_gui(curtain_hotkey: CurtainHotkey, session_options: RunOptions) -> Result<()> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png"))?;
     let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
     let options = eframe::NativeOptions {
@@ -548,7 +643,7 @@ pub fn launch_gui(session_options: RunOptions) -> Result<()> {
         Box::new(move |cc| {
             let filtering = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
             let texture = cc.egui_ctx.load_texture("opendyv", image, filtering);
-            Ok(Box::new(OpenDyvGui::new(texture, session_options, &cc.egui_ctx)))
+            Ok(Box::new(OpenDyvGui::new(texture, curtain_hotkey, session_options, &cc.egui_ctx)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("failed to start GUI: {e}"))
@@ -572,7 +667,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let icon = ctx.load_texture("icon", egui::ColorImage::filled([1, 1], Color32::WHITE), Default::default());
-        let app = OpenDyvGui::new(icon, args.into(), &ctx);
+        let app = OpenDyvGui::new(icon, args.curtain_hotkey, args.into(), &ctx);
         (ctx, app)
     }
 
@@ -629,6 +724,83 @@ mod tests {
             assert!(app.session.preferences.open);
             app.session.preferences.open = false;
         }
+    }
+
+    #[test]
+    fn curtain_hotkeys_need_a_modifier_and_can_be_turned_off() {
+        let parse = |text| parse_curtain_hotkey(text).map(|hotkey| hotkey.0);
+        let chord = |modifiers, key| Ok(Some(egui::KeyboardShortcut::new(modifiers, key)));
+        assert_eq!(parse("ctrl+shift+p"), chord(Modifiers::CTRL | Modifiers::SHIFT, Key::P));
+        assert_eq!(parse(" Cmd + Alt + F9 "), chord(Modifiers::COMMAND | Modifiers::ALT, Key::F9));
+        assert_eq!(parse("NONE"), Ok(None));
+        for invalid in ["", "p", "shift+p", "ctrl+esc", "ctrl+p+q", "p+ctrl", "ctrl+", "ctrl+nope"] {
+            assert!(parse(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn the_curtain_button_hotkey_and_command_move_one_curtain_before_a_session() {
+        let (ctx, mut app) = launcher();
+        let bounds = Rect::from_min_size(pos2(0., 0.), vec2(560., 400.));
+        let chord = |app: &mut OpenDyvGui, modifiers| {
+            let input = egui::RawInput { events: vec![key(Key::P, modifiers)], ..Default::default() };
+            ctx.run_ui(input, |ui| app.curtain_shortcut(ui.ctx())).textures_delta.clear();
+        };
+        let held = |app: &mut OpenDyvGui| {
+            let repeat = Event::Key {
+                key: Key::P,
+                physical_key: None,
+                pressed: true,
+                repeat: true,
+                modifiers: Modifiers::CTRL | Modifiers::SHIFT,
+            };
+            let input = egui::RawInput { events: vec![repeat], ..Default::default() };
+            ctx.run_ui(input, |ui| app.curtain_shortcut(ui.ctx())).textures_delta.clear();
+        };
+        let frame = |app: &mut OpenDyvGui, events| {
+            let input = egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.controls(ui));
+            });
+            out.textures_delta.clear();
+            out.shapes.into_iter().find_map(|s| match s.shape {
+                Shape::Text(label) if ["Curtain", "CURTAIN ON"].contains(&label.galley.text()) => {
+                    Some((label.galley.text().to_owned(), label.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+        };
+        let click = |app: &mut OpenDyvGui| {
+            let (_, button) = frame(app, vec![]).unwrap();
+            assert!(bounds.contains_rect(button));
+            let pos = button.center();
+            for pressed in [true, false] {
+                let button = egui::PointerButton::Primary;
+                let press = Event::PointerButton { pos, pressed, button, modifiers: Modifiers::NONE };
+                frame(app, vec![Event::PointerMoved(pos), press]);
+            }
+        };
+
+        assert_eq!(frame(&mut app, vec![]).unwrap().0, "Curtain");
+        chord(&mut app, Modifiers::CTRL | Modifiers::SHIFT);
+        assert!(app.session.curtain.is_up());
+        for _ in 0..3 {
+            held(&mut app);
+        }
+        assert!(app.session.curtain.is_up(), "holding the chord does not lower the curtain");
+        assert_eq!(frame(&mut app, vec![]).unwrap().0, "CURTAIN ON");
+        chord(&mut app, Modifiers::SHIFT);
+        assert!(app.session.curtain.is_up(), "the chord needs its modifiers");
+        chord(&mut app, Modifiers::CTRL | Modifiers::SHIFT | Modifiers::ALT);
+        assert!(app.session.curtain.is_up(), "an extra modifier makes another chord");
+        click(&mut app);
+        assert!(!app.session.curtain.is_up());
+        click(&mut app);
+        assert!(app.session.curtain.is_up());
+        app.prompt = "/curtain".into();
+        app.send(&ctx);
+        assert!(!app.session.curtain.is_up());
+        assert!(!app.session.active() && app.prompt.is_empty() && app.error.is_none());
     }
 
     #[test]

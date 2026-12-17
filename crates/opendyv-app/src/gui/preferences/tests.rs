@@ -668,6 +668,7 @@ mod pending {
         cli: CliPrivacy,
         session: Arc<LauncherPolicy>,
         windows: WindowSnapshotPublisher,
+        curtain: bool,
     }
 
     fn window(pid: u32) -> WindowInfo {
@@ -708,7 +709,7 @@ mod pending {
                 editor: Some(Ok(editor)),
                 ..Default::default()
             };
-            let chip = Self { _dir, path, ctx, panel, cli, session, windows };
+            let chip = Self { _dir, path, ctx, panel, cli, session, windows, curtain: false };
             chip.show(vec![window(1)]);
             chip
         }
@@ -730,7 +731,7 @@ mod pending {
                 events,
                 ..Default::default()
             };
-            let mut out = self.ctx.run_ui(input, |ui| self.panel.badge(ui, &self.cli, true));
+            let mut out = self.ctx.run_ui(input, |ui| self.panel.badge(ui, &self.cli, true, self.curtain));
             out.textures_delta.clear();
             out.shapes
                 .into_iter()
@@ -802,6 +803,9 @@ mod pending {
         }));
         chip.panel.bind(None);
         assert!(chip.frame(vec![]).iter().all(|(s, _)| !s.contains("CURTAIN") && !s.contains("pending")));
+        chip.curtain = true;
+        let labels = chip.frame(vec![]);
+        assert!(labels.iter().any(|(s, _)| s.starts_with("Privacy: CURTAIN ON · ")), "{labels:?}");
     }
 
     #[tokio::test]

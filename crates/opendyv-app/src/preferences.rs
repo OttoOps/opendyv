@@ -4,13 +4,13 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use directories::ProjectDirs;
 use opendyv_platform::{
-    AppRule, DisplayInfo, PendingWindow, PolicyEdit, PolicyOrigin, PolicyRefusal, PrivacyMaskProvider, PrivacyPolicy,
-    PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionMask, RuleMode, RuleScope, WindowTracker,
-    WindowTrackingProbe, probe_window_tracking, session_window_tracker,
+    AppRule, DisplayInfo, PendingWindow, PolicyEdit, PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyMaskProvider,
+    PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionMask, RuleMode, RuleScope,
+    WindowTracker, WindowTrackingProbe, probe_window_tracking, session_window_tracker,
 };
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -127,9 +127,76 @@ pub struct LauncherPolicy {
 
 pub type LauncherSlot = Arc<OnceLock<Arc<LauncherPolicy>>>;
 
+/// The launcher's curtain. Before a session binds its policy it holds the launcher's choice, which
+/// the session starts with; once bound it moves that session's curtain as `/curtain` does.
+#[derive(Debug, Default)]
+pub struct LauncherCurtain(Mutex<CurtainState>);
+
+#[derive(Debug)]
+enum CurtainState {
+    Pending(bool),
+    Bound(PrivacyPolicyHandle),
+}
+
+impl Default for CurtainState {
+    fn default() -> Self {
+        Self::Pending(false)
+    }
+}
+
+impl LauncherCurtain {
+    pub fn is_up(&self) -> bool {
+        match &*self.state() {
+            CurtainState::Pending(up) => *up,
+            CurtainState::Bound(policy) => policy.load().curtain_active(),
+        }
+    }
+
+    pub fn is_locked(&self) -> bool {
+        match &*self.state() {
+            CurtainState::Pending(_) => false,
+            CurtainState::Bound(policy) => {
+                let state = policy.load();
+                state.curtain_active() && state.is_locked(&PolicyLock::Curtain)
+            }
+        }
+    }
+
+    pub fn set(&self, up: bool) -> Vec<crate::runner::SessionEvent> {
+        match &mut *self.state() {
+            CurtainState::Pending(pending) => {
+                *pending = up;
+                Vec::new()
+            }
+            CurtainState::Bound(policy) => crate::runner::set_curtain(policy, up),
+        }
+    }
+
+    pub(crate) fn bind(&self, policy: &PrivacyPolicyHandle) -> Result<(), PolicyRefusal> {
+        let mut state = self.state();
+        if matches!(*state, CurtainState::Pending(true)) {
+            policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session)?;
+        }
+        *state = CurtainState::Bound(policy.clone());
+        Ok(())
+    }
+
+    pub fn unbind(&self) {
+        let mut state = self.state();
+        if let CurtainState::Bound(policy) = &*state {
+            *state = CurtainState::Pending(policy.load().curtain_active());
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, CurtainState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PrivacyOptions {
     pub launcher_policy: Option<LauncherSlot>,
+    pub launcher_curtain: Option<Arc<LauncherCurtain>>,
     pub cli: CliPrivacy,
     pub preferences: Option<Preferences>,
     pub audit_window_titles: bool,
@@ -727,6 +794,38 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn the_launcher_curtain_arms_before_a_session_and_follows_the_bound_one() {
+        let curtain = LauncherCurtain::default();
+        assert!(curtain.set(true).is_empty() && curtain.is_up());
+        let policy = PrivacyPolicyHandle::default();
+        curtain.bind(&policy).unwrap();
+        assert!(policy.load().curtain_active() && !curtain.is_locked());
+        let lowered = curtain.set(false);
+        assert!(!policy.load().curtain_active());
+        assert!(matches!(lowered.as_slice(), [
+            crate::runner::SessionEvent::Privacy { paused: None, curtain: false },
+            crate::runner::SessionEvent::Log(line),
+        ] if line.starts_with("Curtain down")));
+
+        policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Cli).unwrap();
+        assert!(curtain.is_up() && curtain.is_locked());
+        let refused = curtain.set(false);
+        assert!(
+            matches!(refused.as_slice(), [crate::runner::SessionEvent::Log(line)]
+            if line == "Cannot change the curtain: locked by a command-line flag: curtain"),
+            "{refused:?}"
+        );
+        assert!(policy.load().curtain_active());
+
+        curtain.unbind();
+        assert!(curtain.is_up() && !curtain.is_locked(), "the next session starts behind the curtain, unlocked");
+        let next = PrivacyPolicyHandle::default();
+        curtain.set(false);
+        curtain.bind(&next).unwrap();
+        assert!(!next.load().curtain_active());
+    }
 
     fn rule(id: &str, mode: RuleMode, scope: RuleScope) -> AppRule {
         AppRule {

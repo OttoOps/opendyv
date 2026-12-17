@@ -486,23 +486,11 @@ impl EventLoopConfig {
             }
             return;
         }
-        let on = !policy.load().curtain_active();
-        let muted = policy.load().policy().shields.get(Shield::MuteMicOnCurtain);
-        match policy.update(PolicyEdit::SetCurtain(on), PolicyOrigin::Session) {
-            Ok(_) if on && muted => self.local_note(
-                "Curtain up: the video is blank, the microphone is muted and input is refused until /curtain",
-            ),
-            Ok(_) if on => self.local_note("Curtain up: the video is blank and input is refused until /curtain"),
-            Ok(_) => {
-                let paused = policy.health().fail_closed();
-                self.emit(SessionEvent::Privacy { paused, curtain: policy.load().curtain_active() });
-                if paused.is_some() {
-                    self.local_note("Curtain down. Video stays blank while a privacy source is unavailable.");
-                } else {
-                    self.local_note("Curtain down: the video shows the screen again");
-                }
+        for event in set_curtain(policy, !policy.load().curtain_active()) {
+            match event {
+                SessionEvent::Log(line) => self.local_note(&line),
+                event => self.emit(event),
             }
-            Err(refusal) => self.local_note(&format!("Cannot change the curtain: {refusal}")),
         }
     }
 
@@ -964,6 +952,9 @@ impl SessionPrivacy {
             PrivacyError::Flag { .. } => anyhow!("{UNUSABLE_FLAGS}: {error}. {FLAGS_ONLY_RESTRICT}"),
             PrivacyError::Preferences(_) | PrivacyError::Profile(_) => anyhow!(UNUSABLE_PREFERENCES),
         })?;
+        if let Some(curtain) = &options.launcher_curtain {
+            curtain.bind(&policy).map_err(|refusal| anyhow!("Cannot raise the privacy curtain: {refusal}"))?;
+        }
         let mut provider = PrivacyMaskProvider::new(policy);
         if tracker.is_ok() {
             provider = provider.with_windows(publisher.clone());
@@ -3691,6 +3682,30 @@ pub(crate) fn refusal_line(
 /// The code of a result the privacy gate refused, which is all of it the service sees.
 fn privacy_block_code(error: &str) -> Option<&str> {
     error.strip_prefix("blocked_by_privacy_policy:")
+}
+
+/// Raises or lowers the curtain, for `/curtain` and the launcher's curtain controls alike, and
+/// returns what the session reports about it, in order.
+pub(crate) fn set_curtain(policy: &PrivacyPolicyHandle, on: bool) -> Vec<SessionEvent> {
+    let note = |line: &str| SessionEvent::Log(line.to_owned());
+    let muted = policy.load().policy().shields.get(Shield::MuteMicOnCurtain);
+    match policy.update(PolicyEdit::SetCurtain(on), PolicyOrigin::Session) {
+        Ok(_) if on && muted => {
+            vec![note("Curtain up: the video is blank, the microphone is muted and input is refused until /curtain")]
+        }
+        Ok(_) if on => vec![note("Curtain up: the video is blank and input is refused until /curtain")],
+        Ok(_) => {
+            let paused = policy.health().fail_closed();
+            let curtain = policy.load().curtain_active();
+            let line = if paused.is_some() {
+                "Curtain down. Video stays blank while a privacy source is unavailable."
+            } else {
+                "Curtain down: the video shows the screen again"
+            };
+            vec![SessionEvent::Privacy { paused, curtain }, note(line)]
+        }
+        Err(refusal) => vec![note(&format!("Cannot change the curtain: {refusal}"))],
+    }
 }
 
 fn is_privacy_command(text: &str) -> bool {

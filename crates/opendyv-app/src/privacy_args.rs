@@ -333,7 +333,7 @@ mod tests {
 
     fn privacy_of(argv: &[&str]) -> CliPrivacy {
         match Cli::try_parse_from(argv).unwrap().command {
-            Commands::Run(args) | Commands::Gui(args) => RunOptions::from(args).privacy.cli,
+            Commands::Run(args) | Commands::Gui(crate::GuiArgs { args, .. }) => RunOptions::from(args).privacy.cli,
             Commands::Mcp(args) => RunOptions::from(args).privacy.cli,
             Commands::Exec { privacy, .. } => privacy.cli_privacy(),
             _ => unreachable!(),

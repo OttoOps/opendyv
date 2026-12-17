@@ -428,9 +428,10 @@ and refuses input aimed at them:
   which names no window title, app, rule label or region.
 - The confirmation flags ask you on this machine before input switches
   apps or reaches a terminal or password field. The service can't answer them.
-- `/curtain` blanks the video and refuses all input until you enter it
-  again. With the `mute_mic_on_curtain` shield on, it mutes the microphone
-  too.
+- `/curtain`, or the launcher's **Curtain** button or key chord, blanks
+  the video and refuses all input until you lower it again. Raising it
+  stops input already running and releases held keys and buttons. With the
+  `mute_mic_on_curtain` shield on, it mutes the microphone too.
 - Each refusal and question prints a `[privacy]` line locally. It names a
   window title only with `--audit-window-titles` and stderr sent to a file
   or a pipe, since a terminal on the shared screen is streamed.

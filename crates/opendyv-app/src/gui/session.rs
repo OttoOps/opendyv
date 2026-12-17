@@ -1,7 +1,7 @@
 mod confirmation;
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::thread;
 
 use anyhow::{Result, bail};
@@ -11,6 +11,7 @@ use opendyv_platform::{GhostPreview, InputBackendKind, OverlayState};
 use opendyv_protocol::{ClientEvent, MAX_EVENT_BYTES};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::preferences::LauncherCurtain;
 use crate::procedure::{Procedure, SessionTrace};
 use crate::runner::{
     RunOptions, ScreenOverlay, SessionEvent, SessionHooks, ShutdownReason, StdinLine, privacy_audit_line,
@@ -133,6 +134,7 @@ impl Drop for Publisher {
 type Draft = (uuid::Uuid, Procedure);
 
 struct Worker {
+    observe: Weak<dyn Fn(SessionEvent) + Send + Sync>,
     confirmations: Confirmations,
     preview: Option<GhostPreview>,
     input: mpsc::Sender<StdinLine>,
@@ -146,6 +148,7 @@ pub(super) struct Session {
     pub preferences: super::preferences::Panel,
     worker: Option<Worker>,
     pub overlay: Arc<OverlayState>,
+    pub curtain: Arc<LauncherCurtain>,
     pub view: View,
     pub dry_run: bool,
     pub record: bool,
@@ -163,13 +166,28 @@ impl Session {
             options,
             worker: None,
             overlay: Arc::default(),
+            curtain: Arc::default(),
             view: View::default(),
         }
     }
 
+    /// Raises or lowers the curtain this launcher's sessions share, as `/curtain` does in one.
+    pub fn set_curtain(&mut self, up: bool) {
+        let events = self.curtain.set(up);
+        if let Some(observe) = self.worker.as_ref().and_then(|worker| worker.observe.upgrade()) {
+            for event in events {
+                observe(event);
+            }
+        }
+    }
+
+    pub fn toggle_curtain(&mut self) {
+        self.set_curtain(!self.curtain.is_up());
+    }
+
     pub fn privacy_badge(&mut self, ui: &mut egui::Ui) {
         let interactive = self.view.connected && !self.stopping();
-        self.preferences.badge(ui, &self.options.privacy.cli, interactive);
+        self.preferences.badge(ui, &self.options.privacy.cli, interactive, self.curtain.is_up());
     }
 
     pub fn show_preferences(&mut self, ctx: &egui::Context) {
@@ -255,6 +273,7 @@ impl Session {
     fn join(&mut self) {
         if let Some(worker) = self.worker.take() {
             self.preferences.bind(None);
+            self.curtain.unbind();
             self.view.connected = false;
             self.view.privacy = None;
             match worker.thread.join() {
@@ -285,6 +304,10 @@ impl Session {
                     self.overlay.clear();
                     return Ok(());
                 }
+                "/curtain" => {
+                    self.toggle_curtain();
+                    return Ok(());
+                }
                 "/audio-clear" if !self.active() => bail!("Connect before clearing audio"),
                 _ => {}
             }
@@ -308,6 +331,7 @@ impl Session {
         let mut options = self.options.clone();
         let policy = Arc::default();
         options.privacy.launcher_policy = Some(Arc::clone(&policy));
+        options.privacy.launcher_curtain = Some(Arc::clone(&self.curtain));
         let record = self.record;
         let preview = options.ghost.as_mut().filter(|_| !options.no_video).map(|ghost| {
             ghost.preview = GhostPreview::default();
@@ -324,6 +348,7 @@ impl Session {
         let confirmations = Confirmations::default();
         let publisher = Publisher { updates, ctx: ctx.clone() };
         let mut hooks = publisher.hooks(self.overlay.clone(), input, &confirmations);
+        let observe = Arc::downgrade(&hooks.observe);
         let runtime = tokio::runtime::Handle::current();
         let thread = thread::Builder::new().name("opendyv-session".into()).spawn(move || {
             let trace = record.then(|| SessionTrace::attach(&mut hooks));
@@ -335,7 +360,8 @@ impl Session {
         })?;
         self.preferences.bind(Some(policy));
         self.draft = None;
-        self.worker = Some(Worker { confirmations, preview, input: tx, stop: Some(stop), updates: rx, thread });
+        self.worker =
+            Some(Worker { observe, confirmations, preview, input: tx, stop: Some(stop), updates: rx, thread });
         Ok(())
     }
 }
@@ -637,6 +663,46 @@ mod tests {
         assert_eq!(session.overlay.snapshot().len(), 1);
         assert!(session.view.log.back().unwrap().starts_with("inbound_audio outcome=disabled sink=off recv=false"));
         peer.wait_until(WAIT, |seen| seen.channel_closed).await.unwrap();
+        peer.shutdown().await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_launcher_curtain_spans_connect_refuses_input_and_keeps_the_peer() {
+        let peer = MockPeer::new();
+        let (server, mut session, ctx) = launcher(&peer).await;
+        session.submit(&ctx, Some("/curtain"), credentials()).unwrap();
+        assert!(!session.active() && session.curtain.is_up(), "/curtain before a session only arms the curtain");
+        session.submit(&ctx, None, credentials()).unwrap();
+        wait(&mut session, &ctx, |view| view.connected).await;
+        assert!(session.curtain.is_up(), "the session starts behind the curtain");
+
+        peer.act(vec![PeerAction::commands(1, vec![ready("typed", json!({"type":"text","text":"synthetic"}))])])
+            .await
+            .unwrap();
+        let ClientEvent::ComputerCommandResults { results, .. } = peer.wait_for_received(1, WAIT).await.unwrap() else {
+            panic!("missing command results")
+        };
+        assert_eq!(results[0].error.as_deref(), Some("curtain_active"));
+
+        session.set_curtain(false);
+        assert!(!session.curtain.is_up());
+        wait(&mut session, &ctx, |view| view.log.iter().any(|line| line.starts_with("Curtain down"))).await;
+        peer.act(vec![PeerAction::commands(2, vec![ready("again", json!({"type":"text","text":"synthetic"}))])])
+            .await
+            .unwrap();
+        let ClientEvent::ComputerCommandResults { results, .. } = peer.wait_for_received(2, WAIT).await.unwrap() else {
+            panic!("missing command results")
+        };
+        assert!(results[0].ok, "{:?}", results[0]);
+        assert!(session.view.connected && session.active());
+        assert_eq!(peer.observation().answered, 1);
+
+        session.submit(&ctx, Some("/curtain"), credentials()).unwrap();
+        wait(&mut session, &ctx, |view| view.log.iter().any(|line| line.starts_with("Curtain up"))).await;
+        session.stop();
+        wait(&mut session, &ctx, |view| view.finished).await;
+        assert!(session.curtain.is_up(), "the next session starts behind the curtain too");
         peer.shutdown().await;
         server.shutdown().await;
     }
