@@ -101,10 +101,15 @@ impl PrivacyPolicy {
     /// Whether frames need masking at `now`. Rules and regions only ever lapse, so a value taken
     /// when the policy changes stays true for as long as any of them can still hide a pixel.
     pub(crate) fn masks_pixels(&self, now: Instant) -> bool {
+        self.places_masks(now) || self.shields.blank_on_screen_lock
+    }
+
+    /// Whether some rule at `now` masks a place on the desktop rather than the whole frame: a
+    /// window rule, a region or spotlight, or a password or secret shield.
+    pub(crate) fn places_masks(&self, now: Instant) -> bool {
         ProtectedSet::needs_window_tracking(self, &BTreeSet::new(), &[], now)
             || self.regions.iter().any(|region| region.enabled && region.scope.is_active(now))
             || self.accessibility_source().is_some()
-            || self.shields.blank_on_screen_lock
     }
 
     pub(crate) fn accessibility_source(&self) -> Option<MaskSource> {

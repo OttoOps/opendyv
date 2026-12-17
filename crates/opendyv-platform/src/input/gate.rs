@@ -39,6 +39,7 @@ pub enum BlockReason {
     CurtainActive,
     MaskSourceUnavailable,
     LensPaused,
+    LensUnanchored,
     WindowTrackingUnavailable,
     PointerUnknown,
     MaskedRegion,
@@ -58,6 +59,7 @@ impl BlockReason {
             Self::CurtainActive => "curtain_active",
             Self::MaskSourceUnavailable => "mask_source_unavailable",
             Self::LensPaused => "lens_paused",
+            Self::LensUnanchored => "lens_unanchored",
             Self::WindowTrackingUnavailable => "window_tracking_unavailable",
             Self::PointerUnknown => "pointer_unknown",
             Self::MaskedRegion => "masked_region",
@@ -324,6 +326,10 @@ impl Stamp {
     }
 }
 
+fn without_transform(lens: &Lens) -> BlockReason {
+    if lens.is_unanchored() { BlockReason::LensUnanchored } else { BlockReason::LensPaused }
+}
+
 fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -479,6 +485,7 @@ impl PrivacyGate {
         let lens = self.lens.load();
         match (&lens, input.lens) {
             (Some(lens), _) if lens.is_paused() => return blocked(BlockReason::LensPaused),
+            (Some(lens), _) if lens.is_unanchored() => return blocked(BlockReason::LensUnanchored),
             (Some(lens), Some(mapped)) if lens.revision() == mapped => {}
             (None, None) => {}
             _ => return blocked(BlockReason::WindowTrackingUnavailable),
@@ -827,7 +834,7 @@ impl View {
         let Some((snapshot, Ok(focused))) = fresh.map(|snapshot| (snapshot, snapshot.focused())) else {
             return blocked(BlockReason::WindowTrackingUnavailable);
         };
-        let Some(transform) = lens.transform() else { return blocked(BlockReason::LensPaused) };
+        let Some(transform) = lens.transform() else { return blocked(without_transform(lens)) };
         let area = transform.rect();
         if let Some(window) = focused.filter(|window| lens.holds_in(window, snapshot.windows())) {
             let cover = lens
@@ -910,7 +917,7 @@ impl View {
     /// is refused. A window or app lens also refuses bare desktop.
     fn check_lens_path(&self, path: Segment) -> Result<(), PlatformError> {
         let Some(lens) = &self.lens else { return Ok(()) };
-        let Some(transform) = lens.transform() else { return blocked(BlockReason::LensPaused) };
+        let Some(transform) = lens.transform() else { return blocked(without_transform(lens)) };
         let outside = |window: Option<&WindowInfo>| {
             self.note(Some(LENS_LABEL.into()), window);
             blocked(BlockReason::OutsideGeofence)
@@ -2479,7 +2486,7 @@ mod tests {
     mod lens {
         use super::*;
         use crate::display::PictureSize;
-        use crate::lens::{LensPause, LensScope, LensSlot, LensTarget};
+        use crate::lens::{LensError, LensPause, LensScope, LensSlot, LensStep, LensTarget};
         use crate::window_tracking::ShownWorkspace;
 
         const EDITOR_ID: LensTarget = LensTarget::Window(WindowId(2));
@@ -2922,6 +2929,66 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn an_unanchored_portal_window_lens_refuses_every_input_but_release_and_reports_watch_only() {
+            for dry_run in [false, true] {
+                let (gated, slot) = lensed(dry_run);
+                gated.point_at(300, 300);
+                gated.hold_shift().await;
+                let watched = slot.show_portal_window(frame(1000, 800)).unwrap();
+                encode_unmasked(&gated, &slot);
+                assert!(watched.is_unanchored() && watched.transform().is_none());
+                let aimed = [
+                    parse_dsl_line("click 200,100").unwrap(),
+                    parse_dsl_line("click 0.5,0.5").unwrap(),
+                    parse_dsl_line("click").unwrap(),
+                    parse_dsl_line("move 999,799").unwrap(),
+                    parse_dsl_line("scroll -120,40").unwrap(),
+                    drag(Some((10.0, 10.0)), (400.0, 300.0)),
+                    relative(10.0, 0.0),
+                    parse_dsl_line("hold left").unwrap(),
+                    parse_dsl_line("type notes").unwrap(),
+                    parse_dsl_line("press enter").unwrap(),
+                    parse_dsl_line("hotkey ctrl+s").unwrap(),
+                ];
+                for cmd in &aimed {
+                    refused(&gated.run(cmd).await, "lens_unanchored");
+                }
+                let events = gated.take_events();
+                assert!(moves(&events).is_empty() && !pressed(&events), "dry_run={dry_run}: {events:?}");
+                assert!(gated.line("release").await.ok);
+                let inspected = gated.line("inspect").await;
+                assert_eq!(
+                    inspected.output,
+                    Some(format!("display=1000x800 os={} lens=watch_only", std::env::consts::OS)),
+                    "inspect reports the window frame's size and that the session can only watch"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_portal_window_lens_never_takes_a_desktop_rectangle_or_follows_the_tracker() {
+            let (gated, slot) = lensed(false);
+            let watched = slot.show_portal_window(frame(1000, 800)).unwrap();
+            assert_eq!(slot.reshape(editor().bounds, frame(1000, 800)), Err(LensError::PortalWindow));
+            assert_eq!(
+                slot.show(LensTarget::PortalWindow, editor().bounds, frame(1000, 800)),
+                Err(LensError::PortalWindow)
+            );
+            assert_eq!(slot.load().unwrap().revision(), watched.revision());
+            slot.clear();
+            assert_eq!(slot.load(), Some(Arc::clone(&watched)), "the lens stays on the window it streams");
+            assert_eq!(
+                slot.show(EDITOR_ID, editor().bounds, frame(1000, 800)),
+                Err(LensError::PortalWindow),
+                "and never takes a desktop rectangle"
+            );
+            let snapshot = gated.provider.windows().unwrap().load();
+            let display = WindowRect::new(0, 0, 4096, 2160);
+            assert_eq!(watched.follow(&snapshot, display, Instant::now(), Duration::from_secs(5)), LensStep::Keep);
+            refused(&gated.line("click 200,100").await, "lens_unanchored");
+        }
+
+        #[tokio::test]
         async fn following_the_lens_releases_held_input_when_it_pauses_and_refuses_input_until_it_resumes() {
             let (gated, slot) = lensed(false);
             let following = async {
@@ -2992,6 +3059,34 @@ mod tests {
                     events.extend(gated.take_events());
                 }
                 assert_eq!(events, SHIFT_HELD[1..], "the skipped pause still releases the held key");
+            };
+            tokio::select! {
+                () = following => {}
+                () = released => {}
+            }
+        }
+
+        #[tokio::test]
+        async fn following_the_lens_releases_held_input_once_it_turns_into_a_portal_window_lens() {
+            let (gated, slot) = lensed(false);
+            gated.hold_shift().await;
+            assert_eq!(gated.take_events(), SHIFT_HELD[..1]);
+            let before = slot.pauses();
+            slot.show_portal_window(frame(1000, 800)).unwrap();
+            slot.show_portal_window(frame(800, 600)).unwrap();
+            assert_eq!(slot.pauses(), before + 1, "becoming unanchored counts once, a resize does not");
+            let following = async {
+                gated.exec.follow_lens().await;
+                unreachable!("the lens outlives the session");
+            };
+            let released = async {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut events = Vec::new();
+                while Instant::now() < deadline && !events.contains(&SHIFT_HELD[1]) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    events.extend(gated.take_events());
+                }
+                assert_eq!(events, SHIFT_HELD[1..], "held input from before the portal lens is released");
             };
             tokio::select! {
                 () = following => {}

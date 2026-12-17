@@ -23,6 +23,7 @@ use crate::window_tracking::{
 
 const MOVING_CAPTION: &str = "[PROTECTED WINDOW MOVING]";
 const LENS_PAUSED_CAPTION: &str = "[APP LENS PAUSED]";
+const PORTAL_WINDOW_MASKS_CAPTION: &str = "[APP LENS PAUSED: Masks need window positions]";
 
 type Bracket = Arc<[Arc<WindowSnapshot>]>;
 
@@ -353,12 +354,14 @@ impl AccessibilityHistory {
 
 /// The App Lens a frame is captured for. `Shown` carries the lens and the desktop rectangle the
 /// frame was cropped to; `Paused` is a lens that shows nothing, with the reason it paused, or none
-/// when its crop cannot be encoded.
+/// when its crop cannot be encoded; `Unanchored` is a lens whose frame is a portal window stream,
+/// which lies somewhere on the desktop the session cannot tell.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum LensFrame<'a> {
     Off,
     Paused(Option<LensPause>),
     Shown(&'a Lens, WindowRect),
+    Unanchored(&'a Lens),
 }
 
 impl LensFrame<'_> {
@@ -479,7 +482,7 @@ impl MaskStage {
         let size = (capture.encoded_width, capture.encoded_height);
         self.area = area;
         self.lens_revision = match lens {
-            LensFrame::Shown(lens, _) => Some(lens.revision()),
+            LensFrame::Shown(lens, _) | LensFrame::Unanchored(lens) => Some(lens.revision()),
             LensFrame::Off | LensFrame::Paused(_) => None,
         };
         let provider = Arc::clone(&self.provider);
@@ -517,6 +520,16 @@ impl MaskStage {
                 self.current.cover_frame(size);
                 self.lens_paused = Some(reason.map_or(LENS_PAUSED_CAPTION, LensPause::caption));
                 (FramePlan::Curtain, None)
+            } else if let LensFrame::Unanchored(_) = lens {
+                if state.policy().places_masks(now) || !scope.excludes_nothing() {
+                    self.current.cover_frame(size);
+                    self.lens_paused = Some(PORTAL_WINDOW_MASKS_CAPTION);
+                    (FramePlan::Curtain, None)
+                } else {
+                    self.current.clear(size);
+                    self.set = ProtectedSet::default();
+                    (FramePlan::Clear, None)
+                }
             } else {
                 let context = ResolveContext {
                     now,

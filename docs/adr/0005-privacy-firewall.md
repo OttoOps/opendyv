@@ -690,7 +690,7 @@ and are not gated. `release` is never refused.
 For each command the gate loads the state and the snapshot, then:
 
 1. refuses everything while the curtain is up, the fail-closed flag is set
-   or a lens is paused;
+   or a lens is paused or unanchored;
 2. refuses when the policy needs window data and the snapshot is missing,
    failed or stale;
 3. resolves every desktop point the command will produce, with the same
@@ -737,7 +737,7 @@ in `crates/opendyv-protocol/src/events.rs` sends a failed result's `error`
 as the wire `code` and drops any `output` that is not a JSON object, so
 that string is the reason the service sees. The codes are
 `curtain_active`, `mask_source_unavailable`, `lens_paused`,
-`window_tracking_unavailable`, `pointer_unknown`, `masked_region`,
+`lens_unanchored`, `window_tracking_unavailable`, `pointer_unknown`, `masked_region`,
 `outside_geofence`, `denied_app`, `unknown_window`, `self_window`,
 `denied_hotkey`, `confirmation_denied`, `confirmation_unavailable` and
 `release_uncertain`. The result carries no window title, app ID, rule
@@ -918,12 +918,39 @@ App Lens (#187):
   proportional mapping `resolve_frame_point` uses, with the lens rectangle
   in place of the display. `resolve_encoded_point` goes through it, and
   `Inspect` reports the lens size instead of the display size.
-- Portal window lens on GNOME and KDE: `SelectSources` asks for window
-  capture (`types` 2) only when a portal lens is requested, and monitor
-  capture keeps rejecting any other `source_type`. The portal gives no
-  global position for a window stream, so absolute input in this mode is
-  refused with `window_tracking_unavailable` and the session is watch-only,
-  unless it runs in `--ghost`.
+- Portal window lens on GNOME and KDE:
+  `H264ScreenCapturer::open_portal_window_cancellable` has `SelectSources`
+  ask for window capture (`types` 2) alone, and only when the portal's
+  `AvailableSourceTypes` advertises it. Otherwise it fails before any
+  chooser shows. It accepts only a stream whose `source_type` is 2, and
+  monitor capture keeps rejecting any other `source_type`, so neither mode
+  takes the other's stream.
+- The portal reports a stream's `position` only for monitors, and only
+  once, at `Start`, so a window that moved afterwards would leave it
+  stale. A portal window lens never anchors on it, even where a compositor
+  sends one. The lens is unanchored: `LensTarget::PortalWindow` with the
+  stream's encoded size and no `LensTransform`. The capturer points the
+  session's lens slot at it when the lens is set, and follows the window's
+  size with a new revision and an IDR. Capture fails while no lens or
+  mask stage is set, and a frame streams only while the slot holds that
+  unanchored lens; any other state streams a curtain frame. A slot that
+  shows a portal window stays on it: it can pause, but never clears or
+  takes a desktop rectangle, so its input stays refused.
+- An unanchored lens refuses every input command except `release` with
+  `lens_unanchored`, keyboard included: nothing ties the portal's window to
+  a tracker window, and GNOME and KDE have no tracker, so focus cannot be
+  checked. Becoming unanchored releases held input, as a pause does. The
+  session is watch-only: `Inspect` reports `lens=watch_only` with the
+  window's frame size in its local output, and the frames carry the
+  annotations, since the desktop overlay window cannot place them over
+  the window.
+- Region masks, spotlights, window rules, the password and secret shields,
+  and excluded workspaces or displays cannot be placed on a window frame.
+  While any of them is active, the frames are labeled curtain frames. The
+  curtain and the lock shield work as on any capture. A monitor capture
+  never streams through an unanchored lens. A session that needs input on
+  one window uses `--ghost`, or a crop lens where a geometry tracker
+  runs.
 - A move or resize changes `LensTransform`, rebuilds the encoder when the
   encoded size changes, and forces an IDR. When the target is minimized,
   closed, or on a workspace no longer shown, the lens pauses: a labeled
@@ -1086,7 +1113,7 @@ also takes the saved allow rules, because lists combine by union.
 | Masker (#183): `H264ScreenCapturer` to the transport, gate and UI | Encoded input inside every protected rectangle depends on the policy alone. `FrameMask` after each frame. IDRs per the rule above. The enforced protection epoch on every `EncodedVideoFrame`, and the send path drops frames from an older epoch. | A source failure gives curtain IDRs and sets the fail-closed flag. A masker fault returns `PlatformError::Capture` and encodes nothing. |
 | Shields (#185): AT-SPI, the secret scanner and the lock monitor to the resolver, and AT-SPI to the gate | Timestamped rectangle sets with a kind, `is_focused_node_password()`, and the lock state. | With a shield on, an unreachable source stops startup, and mid-session gives fail-closed frames until it recovers or the user turns the shield off. After an unlock the curtain stays up until the user resumes locally. Matched text never leaves the scanner, including in errors and logs. |
 | Input gate (#186): executor to the runner and the wire | One decision per command before any driver call, with the codes above, and a re-check before each event where delivery is not atomic. Held input released on every refusal. Dry runs gated. | An error while deciding refuses the command. A failed release refuses every command except `release` until a release succeeds. |
-| App Lens (#187): lens to the masker, gate and `Inspect` | `LensTransform` with its revision, and the lens state, active or paused. | A lost target pauses the lens, which never widens. A portal window lens without a position is watch-only. |
+| App Lens (#187): lens to the masker, gate and `Inspect` | `LensTransform` with its revision, and the lens state, active or paused. | A lost target pauses the lens, which never widens. A portal window lens is unanchored and watch-only. |
 | Preferences UI (#188, #189, #190): GUI to the handle and the store | An edit applies to the handle first, then persists. The picker resolves identity through the tracker and creates `AppRule` drafts; a sanitized title is shown locally and never sent. The GUI confirm handler denies on close, timeout or revocation. | A locked field refuses the edit. A failed save keeps the live change and shows the error. On an `Unavailable` tracker, the picker offers the portal lens and the app list. |
 | MCP, procedures, ghost sessions and `Inspect` (#191): the policy to each | The same handle and gate. Procedure replay stops at a step that targets a protected window or region, and never skips it. Procedures store no frames today (see `docs/src/security.md`), and any later frame evidence comes from the masked buffer. Ghost trackers use only the ghost's socket. Windows and macOS trackers and lock sources. | As each part above. |
 | Verifier (#192): `opendyv-lab` against the built binary | Checks each promise here: no decoded decoy pixel at native and downscaled sizes, an IDR on the frame that adds a mask, no input at the decoy, and refusal before signaling on an `Unavailable` tracker. | A failed check fails CI. |

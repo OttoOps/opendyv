@@ -2,7 +2,7 @@
 //! and the model addresses the lens instead of the desktop (ADR-0005, "Coordinate spaces and App
 //! Lens").
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,8 @@ pub enum LensError {
     NoLens,
     #[error("the App Lens changed before this change applied")]
     Superseded,
+    #[error("a portal window lens has no desktop rectangle")]
+    PortalWindow,
 }
 
 impl LensTransform {
@@ -162,12 +164,15 @@ fn display_normalized(display: &DisplayInfo, (x, y): (i32, i32)) -> Option<(f64,
     Some((axis(x, display.x, display.width)?, axis(y, display.y, display.height)?))
 }
 
-/// What a lens shows: one window, every window of one application, or one workspace.
+/// What a lens shows: one window, every window of one application, one workspace, or the window
+/// the user picked in the XDG Desktop Portal's chooser, which the portal streams on its own and
+/// never places on the desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LensTarget {
     Window(WindowId),
     App(AppMatch),
     Workspace(String),
+    PortalWindow,
 }
 
 impl LensTarget {
@@ -178,6 +183,7 @@ impl LensTarget {
             Self::Window(id) => window.id == *id,
             Self::App(app) => app.matches(&window.identity()),
             Self::Workspace(name) => window.workspace.as_deref() == Some(name),
+            Self::PortalWindow => false,
         }
     }
 }
@@ -238,13 +244,24 @@ pub enum LensStep {
     Pause(LensPause),
 }
 
+/// Where a lens's frame lies on the desktop: on a known rectangle, nowhere the session can tell,
+/// as for a portal window stream, or nowhere at all while the lens is paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LensView {
+    Anchored(LensTransform),
+    Unanchored(PictureSize),
+    Paused(LensPause),
+}
+
 /// One state of a session's lens. A paused lens has no transform, and every input command but
-/// `release` is refused with `lens_paused` until it shows its target again.
+/// `release` is refused with `lens_paused` until it shows its target again. An unanchored lens
+/// streams its target but cannot place it on the desktop, so it has no transform either, and
+/// every input command but `release` is refused with `lens_unanchored` for as long as it lasts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lens {
     scope: LensScope,
     revision: u64,
-    view: Result<LensTransform, LensPause>,
+    view: LensView,
 }
 
 impl Lens {
@@ -431,7 +448,7 @@ impl Lens {
     /// it is, since the capture fails closed on it anyway, and a target that is gone, hidden,
     /// minimized, on a workspace not shown or off `display` pauses it.
     pub fn follow(&self, snapshot: &WindowSnapshot, display: WindowRect, now: Instant, limit: Duration) -> LensStep {
-        if snapshot.check_fresh(now, limit).is_err() {
+        if matches!(self.target(), LensTarget::PortalWindow) || snapshot.check_fresh(now, limit).is_err() {
             return LensStep::Keep;
         }
         let rects = match self.workspace_bounds(snapshot) {
@@ -470,16 +487,36 @@ impl Lens {
     }
 
     pub fn transform(&self) -> Option<&LensTransform> {
-        self.view.as_ref().ok()
+        match &self.view {
+            LensView::Anchored(transform) => Some(transform),
+            LensView::Unanchored(_) | LensView::Paused(_) => None,
+        }
     }
 
     pub fn is_paused(&self) -> bool {
-        self.view.is_err()
+        matches!(self.view, LensView::Paused(_))
+    }
+
+    /// Whether the lens streams a target it cannot place on the desktop, so it takes no input.
+    pub fn is_unanchored(&self) -> bool {
+        matches!(self.view, LensView::Unanchored(_))
+    }
+
+    /// The size of the frame the model sees while the lens shows its target, anchored or not.
+    pub fn encoded(&self) -> Option<PictureSize> {
+        match self.view {
+            LensView::Anchored(transform) => Some(transform.encoded()),
+            LensView::Unanchored(encoded) => Some(encoded),
+            LensView::Paused(_) => None,
+        }
     }
 
     /// Why the lens is paused, or `None` while it shows its target.
     pub fn pause_reason(&self) -> Option<LensPause> {
-        self.view.err()
+        match self.view {
+            LensView::Paused(reason) => Some(reason),
+            LensView::Anchored(_) | LensView::Unanchored(_) => None,
+        }
     }
 }
 
@@ -491,11 +528,14 @@ static REVISIONS: AtomicU64 = AtomicU64::new(0);
 /// swaps in a whole new state with a new revision, so a reader never sees a transform from one
 /// revision with the target or pause state of another, and a command mapped with one revision is
 /// refused once another is current. [`Self::subscribe`] wakes on every change, and
-/// [`Self::pauses`] counts the pauses a subscriber may have missed between wakes.
+/// [`Self::pauses`] counts the pauses a subscriber may have missed between wakes. Once a slot
+/// shows a portal window it stays on it: it can pause, but never clears or takes a desktop
+/// rectangle, so its input stays refused for as long as the session lasts.
 #[derive(Debug)]
 pub struct LensSlot {
     changing: Mutex<()>,
     current: ArcSwapOption<Lens>,
+    portal: AtomicBool,
     pauses: AtomicU64,
     changes: watch::Sender<Option<Arc<Lens>>>,
 }
@@ -505,6 +545,7 @@ impl Default for LensSlot {
         Self {
             changing: Mutex::default(),
             current: ArcSwapOption::empty(),
+            portal: AtomicBool::new(false),
             pauses: AtomicU64::new(0),
             changes: watch::channel(None).0,
         }
@@ -525,9 +566,22 @@ impl LensSlot {
         encoded: PictureSize,
     ) -> Result<Arc<Lens>, LensError> {
         let scope = scope.into();
+        if scope.target == LensTarget::PortalWindow {
+            return Err(LensError::PortalWindow);
+        }
         self.swap(None, |revision, _| {
-            Ok(Lens { scope, revision, view: Ok(LensTransform::new(revision, rect, encoded)?) })
+            if self.portal.load(Ordering::SeqCst) {
+                return Err(LensError::PortalWindow);
+            }
+            Ok(Lens { scope, revision, view: LensView::Anchored(LensTransform::new(revision, rect, encoded)?) })
         })
+    }
+
+    /// Points the lens at the window a portal window stream shows, as an `encoded` frame. The
+    /// portal never says where that window is, so the lens is unanchored: it takes no input. It
+    /// replaces any lens the session had.
+    pub fn show_portal_window(&self, encoded: PictureSize) -> Result<Arc<Lens>, LensError> {
+        self.unanchored_from(None, encoded)
     }
 
     /// Moves or resizes the lens on its target. A paused lens shows its target again.
@@ -549,7 +603,22 @@ impl LensSlot {
     ) -> Result<Arc<Lens>, LensError> {
         self.swap(seen, |revision, current| {
             let scope = current.ok_or(LensError::NoLens)?.scope.clone();
-            Ok(Lens { scope, revision, view: Ok(LensTransform::new(revision, rect, encoded)?) })
+            if scope.target == LensTarget::PortalWindow {
+                return Err(LensError::PortalWindow);
+            }
+            Ok(Lens { scope, revision, view: LensView::Anchored(LensTransform::new(revision, rect, encoded)?) })
+        })
+    }
+
+    /// [`Self::show_portal_window`], refused with `Superseded` unless the lens is still at
+    /// revision `seen`. `None` replaces whatever lens the slot holds.
+    pub(crate) fn unanchored_from(&self, seen: Option<u64>, encoded: PictureSize) -> Result<Arc<Lens>, LensError> {
+        if encoded.width == 0 || encoded.height == 0 {
+            return Err(LensError::EmptyFrame);
+        }
+        self.swap(seen, |revision, _| {
+            self.portal.store(true, Ordering::SeqCst);
+            Ok(Lens { scope: LensTarget::PortalWindow.into(), revision, view: LensView::Unanchored(encoded) })
         })
     }
 
@@ -557,13 +626,18 @@ impl LensSlot {
     pub(crate) fn pause_from(&self, seen: Option<u64>, reason: LensPause) -> Result<Arc<Lens>, LensError> {
         self.swap(seen, |revision, current| {
             let scope = current.ok_or(LensError::NoLens)?.scope.clone();
-            Ok(Lens { scope, revision, view: Err(reason) })
+            Ok(Lens { scope, revision, view: LensView::Paused(reason) })
         })
     }
 
-    /// Ends the lens, so the session shares and addresses its whole display again.
+    /// Ends the lens, so the session shares and addresses its whole display again. A slot that
+    /// shows a portal window keeps it, since its capture still streams the window.
     pub fn clear(&self) {
         let _changing = self.changing.lock().unwrap_or_else(|e| e.into_inner());
+        if self.portal.load(Ordering::SeqCst) {
+            tracing::warn!("A portal window lens stays on its window for as long as the session lasts");
+            return;
+        }
         self.current.store(None);
         self.changes.send_replace(None);
     }
@@ -574,8 +648,8 @@ impl LensSlot {
         self.changes.subscribe()
     }
 
-    /// How many times the lens has paused, counted once the paused lens is current and before the
-    /// change is published.
+    /// How many times the lens has paused or become unanchored, counted once that lens is current
+    /// and before the change is published. A subscriber releases held input for each.
     pub fn pauses(&self) -> u64 {
         self.pauses.load(Ordering::SeqCst)
     }
@@ -592,8 +666,9 @@ impl LensSlot {
         }
         let revision = REVISIONS.fetch_add(1, Ordering::Relaxed) + 1;
         let lens = Arc::new(next(revision, current.as_deref())?);
+        let newly_unanchored = lens.is_unanchored() && !current.as_deref().is_some_and(Lens::is_unanchored);
         self.current.store(Some(Arc::clone(&lens)));
-        if lens.is_paused() {
+        if lens.is_paused() || newly_unanchored {
             self.pauses.fetch_add(1, Ordering::SeqCst);
         }
         self.changes.send_replace(Some(Arc::clone(&lens)));

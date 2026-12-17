@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize};
-use crate::lens::{Lens, LensError, LensPause, LensSlot, LensStep, LensTransform};
+use crate::lens::{Lens, LensError, LensPause, LensSlot, LensStep, LensTarget, LensTransform};
 use crate::overlay::{Annotations, OverlayLink, OverlayState};
 use crate::privacy::{
     DesktopRect, FrameDecision, FramePlan, LensFrame, MaskStage, PrivacyMaskProvider, Unavailable, staleness_limit,
@@ -62,6 +62,15 @@ pub enum CaptureTarget {
     Id(u32),
     /// Capture the display matching a previously discovered `DisplayInfo` by stable identity.
     Display(DisplayInfo),
+}
+
+/// What `H264ScreenCapturer` streams of its display: the whole monitor, or one window the user
+/// picks in the XDG Desktop Portal's chooser on a Wayland session whose portal can capture windows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CaptureSource {
+    #[default]
+    Monitor,
+    PortalWindow,
 }
 
 /// Source and encoded pixel dimensions for an active `H264ScreenCapturer`.
@@ -245,11 +254,13 @@ impl LensCrop {
     }
 }
 
-/// What one frame shows: the display, a lens and its crop, or a lens that shows nothing.
+/// What one frame shows: the display, a lens and its crop, a portal window stream through its
+/// unanchored lens, or a lens that shows nothing.
 enum LensView<'a> {
     Off,
     Paused(Option<LensPause>),
     Shown(&'a Lens, LensTransform, LensCrop),
+    Unanchored(&'a Lens),
 }
 
 struct OpenedBackend {
@@ -294,6 +305,7 @@ pub struct H264ScreenCapturer {
     privacy: Option<MaskStage>,
     lens: Option<Arc<LensSlot>>,
     encoded_lens: Option<u64>,
+    source: CaptureSource,
 }
 
 impl H264ScreenCapturer {
@@ -343,6 +355,25 @@ impl H264ScreenCapturer {
         Self::from_opened(opened, max_width, fps)
     }
 
+    /// Opens capture of one window the user picks in the XDG Desktop Portal's chooser, on a
+    /// Wayland session whose portal advertises window capture, as GNOME and KDE do. `target` is
+    /// the display the session binds input to. A portal without window capture fails here, before
+    /// any chooser shows. The portal never says where the window lies on the desktop, so the
+    /// stream goes out only through an unanchored App Lens: [`Self::set_lens`] must hand the
+    /// capturer the lens slot of the session's input executor, which refuses every input command
+    /// but `release` with `lens_unanchored`, and capture fails until it does.
+    pub fn open_portal_window_cancellable(
+        target: CaptureTarget,
+        max_width: u32,
+        fps: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self, PlatformError> {
+        let opened = open_portal_window_backend(&target, cancel)?;
+        let mut capturer = Self::from_opened(opened, max_width, fps)?;
+        capturer.source = CaptureSource::PortalWindow;
+        Ok(capturer)
+    }
+
     #[cfg(target_os = "linux")]
     #[doc(hidden)]
     pub fn open_primary_without_shm(max_width: u32, fps: u32) -> Result<Self, PlatformError> {
@@ -389,6 +420,7 @@ impl H264ScreenCapturer {
             privacy: None,
             lens: None,
             encoded_lens: None,
+            source: CaptureSource::Monitor,
         })
     }
 
@@ -399,7 +431,13 @@ impl H264ScreenCapturer {
 
     /// Leaves the drawings out of encoded frames while `link`'s window shows them on the
     /// captured display, so they reach the video once, and tells it the picture size.
+    /// A portal window capture keeps no link: the window stream never holds the overlay window,
+    /// so its frames always carry the drawings.
     pub fn set_desktop_overlay(&mut self, link: OverlayLink) {
+        if self.source == CaptureSource::PortalWindow {
+            tracing::info!("A portal window capture draws the annotations into its frames, never on the desktop");
+            return;
+        }
         self.desktop = Some(link);
         self.closed_window_left = false;
         self.closed_window_checks = None;
@@ -449,8 +487,57 @@ impl H264ScreenCapturer {
     /// leaves the display, and shows it again once it is back, each change with a new revision
     /// and an IDR frame. A lens needs [`Self::set_privacy`]: without a mask stage, capture fails
     /// while one is set.
+    ///
+    /// A portal window capture instead points the lens at its window at once, unanchored, and
+    /// keeps it there: each frame is the whole window stream, and the lens never shows the
+    /// display. Its frames carry no placed mask, so while a rule masks a place on the desktop, as
+    /// a window rule, region, spotlight, password or secret shield, or an excluded workspace or
+    /// display does, they are curtain frames.
     pub fn set_lens(&mut self, lens: Arc<LensSlot>) {
+        if self.source == CaptureSource::PortalWindow {
+            let encoded = PictureSize { width: self.target_width as u32, height: self.target_height as u32 };
+            if let Err(err) = lens.show_portal_window(encoded) {
+                tracing::warn!("Portal window lens could not be shown: {err}");
+            }
+        }
         self.lens = Some(lens);
+    }
+
+    /// What this capturer streams of its display.
+    pub fn source(&self) -> CaptureSource {
+        self.source
+    }
+
+    /// Keeps the lens of a portal window capture on its window at `encoded`, unanchored, unless
+    /// another caller paused it.
+    fn hold_portal_lens(&self, encoded: PictureSize) -> Result<(), PlatformError> {
+        let slot = self.lens.as_ref().ok_or_else(|| {
+            PlatformError::Capture("a portal window capture needs an App Lens, which refuses its input".into())
+        })?;
+        if self.privacy.is_none() {
+            return Err(PlatformError::Capture("an App Lens needs a privacy mask stage".into()));
+        }
+        let current = slot.load();
+        let held = current.as_deref().is_some_and(|lens| {
+            *lens.target() == LensTarget::PortalWindow
+                && (lens.is_paused() || (lens.is_unanchored() && lens.encoded() == Some(encoded)))
+        });
+        if held {
+            return Ok(());
+        }
+        match slot.unanchored_from(current.as_deref().map(Lens::revision), encoded) {
+            Ok(lens) => {
+                tracing::info!(
+                    "Portal window lens streams {}x{}, watch-only (revision {})",
+                    encoded.width,
+                    encoded.height,
+                    lens.revision()
+                );
+                Ok(())
+            }
+            Err(LensError::Superseded) => Ok(()),
+            Err(err) => Err(PlatformError::Capture(format!("portal window lens could not follow its window: {err}"))),
+        }
     }
 
     /// The encoded size for a lens on desktop `rect`: [`compute_encoded_dimensions`] on its crop of
@@ -471,6 +558,9 @@ impl H264ScreenCapturer {
     /// display, for `source`-sized frames, or pauses it when the target cannot be shown. A lens
     /// another caller changes meanwhile keeps that change.
     fn follow_lens(&self, source: (u32, u32)) {
+        if self.source == CaptureSource::PortalWindow {
+            return;
+        }
         let (Some(slot), Some(stage)) = (&self.lens, &self.privacy) else { return };
         let (Some(lens), Some(windows)) = (slot.load(), stage.windows()) else { return };
         let display = WindowRect::from(&self.display);
@@ -652,13 +742,31 @@ impl H264ScreenCapturer {
             self.display = updated_display;
         }
 
+        let window_size = match self.source {
+            CaptureSource::Monitor => None,
+            CaptureSource::PortalWindow => {
+                let (width, height) = compute_encoded_dimensions(src_w, src_h, self.max_width, self.fps)?;
+                let encoded = PictureSize { width: width as u32, height: height as u32 };
+                self.hold_portal_lens(encoded)?;
+                Some(encoded)
+            }
+        };
         let lens = self.lens.as_ref().and_then(|slot| slot.load());
         if lens.is_some() && self.privacy.is_none() {
             return Err(PlatformError::Capture("an App Lens needs a privacy mask stage".into()));
         }
-        let view = match lens.as_deref() {
-            None => LensView::Off,
-            Some(lens) => match lens
+        let view = match (lens.as_deref(), window_size) {
+            (Some(lens), Some(encoded))
+                if *lens.target() == LensTarget::PortalWindow
+                    && lens.is_unanchored()
+                    && lens.encoded() == Some(encoded) =>
+            {
+                LensView::Unanchored(lens)
+            }
+            (lens, Some(_)) => LensView::Paused(lens.and_then(Lens::pause_reason)),
+            (None, None) => LensView::Off,
+            (Some(lens), None) if lens.is_unanchored() => LensView::Paused(None),
+            (Some(lens), None) => match lens
                 .transform()
                 .and_then(|&transform| self.lens_crop(&transform, (src_w, src_h)).map(|crop| (transform, crop)))
             {
@@ -667,7 +775,9 @@ impl H264ScreenCapturer {
             },
         };
         let (new_target_w, new_target_h) = match &view {
-            LensView::Off => compute_encoded_dimensions(src_w, src_h, self.max_width, self.fps)?,
+            LensView::Off | LensView::Unanchored(_) => {
+                compute_encoded_dimensions(src_w, src_h, self.max_width, self.fps)?
+            }
             LensView::Paused(_) => (self.target_width, self.target_height),
             LensView::Shown(_, transform, _) => {
                 let encoded = transform.encoded();
@@ -722,6 +832,9 @@ impl H264ScreenCapturer {
         let (area, geometry, lens_frame) = match &view {
             LensView::Off => (DesktopRect::from(&self.display), self.geometry(), LensFrame::Off),
             LensView::Paused(reason) => (DesktopRect::from(&self.display), self.geometry(), LensFrame::Paused(*reason)),
+            LensView::Unanchored(lens) => {
+                (DesktopRect::from(&self.display), self.geometry(), LensFrame::Unanchored(lens))
+            }
             LensView::Shown(lens, transform, crop) => {
                 (crop.area, crop.geometry(target), LensFrame::Shown(lens, transform.rect()))
             }
@@ -1129,6 +1242,23 @@ pub(crate) fn resample_rgba_triangle(
     Ok(dst.into_vec())
 }
 
+fn open_portal_window_backend(
+    target: &CaptureTarget,
+    cancel: Option<&AtomicBool>,
+) -> Result<OpenedBackend, PlatformError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::open_linux_portal_window(target, cancel)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target, cancel);
+        Err(PlatformError::Capture(
+            "a portal window lens needs a Linux Wayland session whose XDG Desktop Portal captures windows".into(),
+        ))
+    }
+}
+
 fn open_platform_backend_cancellable(
     target: &CaptureTarget,
     cancel: Option<&AtomicBool>,
@@ -1276,9 +1406,28 @@ mod linux {
                 }
                 open_x11_backend(target, allow_shm)
             }
-            DisplayServer::Wayland => super::wayland_pipewire::open_wayland_backend(target, cancel),
+            DisplayServer::Wayland => {
+                super::wayland_pipewire::open_wayland_backend(target, super::CaptureSource::Monitor, cancel)
+            }
             DisplayServer::Headless | DisplayServer::Windows | DisplayServer::MacOS => Err(PlatformError::Capture(
                 "no active graphical session detected ($WAYLAND_DISPLAY and $DISPLAY are unset)".into(),
+            )),
+        }
+    }
+
+    pub(super) fn open_linux_portal_window(
+        target: &CaptureTarget,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<OpenedBackend, PlatformError> {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(PlatformError::Capture("capture shutdown cancelled startup".into()));
+        }
+        match crate::detect_display_server() {
+            DisplayServer::Wayland => {
+                super::wayland_pipewire::open_wayland_backend(target, super::CaptureSource::PortalWindow, cancel)
+            }
+            _ => Err(PlatformError::Capture(
+                "a portal window lens needs a Wayland session whose XDG Desktop Portal captures windows".into(),
             )),
         }
     }

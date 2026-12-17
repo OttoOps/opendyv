@@ -1673,3 +1673,180 @@ mod lens_without_popups {
         assert_eq!(provider.health().fail_closed(), None);
     }
 }
+
+mod portal_window {
+    use super::*;
+    use crate::display::PictureSize;
+    use crate::lens::{LensSlot, LensTarget};
+
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+    /// A window frame `size` pixels large, green over the block `marker`.
+    fn window_frame(size: (usize, usize), marker: Block) -> CapturedFrame {
+        let (x0, y0, x1, y1) = marker;
+        let mut rgba = paint_frame(size, |_, _| false);
+        for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (index % size.0, index / size.0);
+            if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
+                *pixel = GREEN;
+            }
+        }
+        CapturedFrame { width: size.0, height: size.1, rgba, updated_display: None, generation: 0 }
+    }
+
+    fn green_share(rgb: &[u8], width: usize, (x0, y0, x1, y1): Block) -> f64 {
+        let green = (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (y * width + x) * 3))
+            .filter(|&index| rgb[index + 1] > 200 && rgb[index] < 60 && rgb[index + 2] < 60)
+            .count();
+        green as f64 / ((x1 - x0) * (y1 - y0)) as f64
+    }
+
+    /// A capturer of a portal window stream on a 1280 x 720 display, masking with `policy`.
+    fn portal_capturer(
+        source: CaptureSource,
+        policy: PrivacyPolicy,
+        frames: Vec<CapturedFrame>,
+    ) -> (H264ScreenCapturer, Arc<PrivacyMaskProvider>) {
+        let first = (frames[0].width as u32, frames[0].height as u32);
+        let backend = MockBackend::new(frames.into_iter().map(Ok).collect(), Arc::default());
+        let opened = OpenedBackend {
+            backend: Box::new(backend),
+            display: display((1280, 720)),
+            coordinate_space: DisplayCoordinateSpace::Logical,
+            initial_source_size: first,
+        };
+        let mut capturer = H264ScreenCapturer::from_opened(opened, 1280, FPS).unwrap();
+        capturer.source = source;
+        let provider = provider(policy);
+        capturer.set_privacy(Arc::clone(&provider));
+        (capturer, provider)
+    }
+
+    #[test]
+    fn a_portal_window_streams_through_an_unanchored_lens_that_follows_its_size_with_idrs() {
+        let marker = (20, 20, 60, 60);
+        let frames =
+            vec![window_frame((640, 400), marker), window_frame((640, 400), marker), window_frame((800, 500), marker)];
+        let (mut capturer, provider) = portal_capturer(CaptureSource::PortalWindow, PrivacyPolicy::default(), frames);
+        let slot = Arc::new(LensSlot::default());
+        capturer.set_lens(Arc::clone(&slot));
+        let opened = slot.load().expect("the capturer points the lens at its window at once");
+        assert_eq!(*opened.target(), LensTarget::PortalWindow);
+        assert!(opened.is_unanchored() && opened.transform().is_none());
+        assert_eq!(opened.encoded(), Some(PictureSize { width: 640, height: 400 }));
+
+        let mut decoder = Decoder::new().unwrap();
+        let frame = capturer.capture_and_encode().unwrap();
+        let rgb = decode(&mut decoder, &frame);
+        assert_eq!((frame.width, frame.height), (640, 400), "the frame is the window, not the display");
+        assert!(is_idr(&frame));
+        assert!(green_share(&rgb, 640, (24, 24, 56, 56)) > 0.95, "the whole window streams unmasked");
+        assert_eq!(slot.load().unwrap().revision(), opened.revision());
+        assert_eq!(provider.health().frame_mask().unwrap().lens_revision, Some(opened.revision()));
+        provider.health().record_keyframe_written(frame.protect_epoch);
+
+        let frame = capturer.capture_and_encode().unwrap();
+        assert!(!is_idr(&frame), "a window that keeps its size streams P-frames");
+        assert_eq!(slot.load().unwrap().revision(), opened.revision());
+
+        let frame = capturer.capture_and_encode().unwrap();
+        let rgb = decode(&mut decoder, &frame);
+        let resized = slot.load().unwrap();
+        assert!(resized.revision() > opened.revision(), "a resize swaps in a new revision");
+        assert!(resized.is_unanchored(), "and the lens stays unanchored");
+        assert_eq!(resized.encoded(), Some(PictureSize { width: 800, height: 500 }));
+        assert_eq!((frame.width, frame.height), (800, 500), "the encoder follows the window's size");
+        assert!(is_idr(&frame));
+        assert!(green_share(&rgb, 800, (24, 24, 56, 56)) > 0.95);
+        assert_eq!(provider.health().frame_mask().unwrap().lens_revision, Some(resized.revision()));
+    }
+
+    #[test]
+    fn a_portal_window_lens_curtains_frames_while_a_rule_masks_a_place_on_the_desktop() {
+        let marker = (20, 20, 60, 60);
+        let policy = PrivacyPolicy {
+            regions: vec![region("corner", RegionKind::Exclude, (0, 0, 64, 64), (1280, 720))],
+            ..PrivacyPolicy::default()
+        };
+        let (mut capturer, provider) =
+            portal_capturer(CaptureSource::PortalWindow, policy, vec![window_frame((640, 400), marker)]);
+        let slot = Arc::new(LensSlot::default());
+        capturer.set_lens(Arc::clone(&slot));
+        let frame = capturer.capture_and_encode().unwrap();
+        let rgb = decode(&mut Decoder::new().unwrap(), &frame);
+        assert_eq!((frame.width, frame.height), (640, 400));
+        assert_eq!(green_share(&rgb, 640, (24, 24, 56, 56)), 0.0, "a region cannot be placed on the window");
+        assert!(dark_share(&rgb, 640, (0, 0, 640, 400)) > 0.9, "so the frame is blank");
+        assert!(provider.health().frame_mask().unwrap().mask.is_full());
+        assert_eq!(frame.fail_closed, None);
+    }
+
+    #[test]
+    fn a_portal_window_carries_the_annotations_even_while_the_desktop_overlay_shows_them() {
+        use crate::overlay::{OverlayLink, OverlayState};
+        use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle};
+
+        let overlay = Arc::new(OverlayState::new());
+        let mut fill = CommandBody::empty(CommandKind::Fill);
+        fill.from = Some(CommandPoint { x: 0.25, y: 0.25 });
+        fill.to = Some(CommandPoint { x: 0.75, y: 0.75 });
+        fill.style = Some(CommandStyle { color: Some("#0000ff".into()), ..Default::default() });
+        overlay.apply_command(&fill);
+        let frames = vec![window_frame((640, 400), (0, 0, 1, 1)), window_frame((640, 400), (0, 0, 1, 1))];
+        let (mut capturer, _) = portal_capturer(CaptureSource::PortalWindow, PrivacyPolicy::default(), frames);
+        capturer.set_lens(Arc::new(LensSlot::default()));
+        capturer.set_annotations(overlay);
+        let link = OverlayLink::new(PictureSize { width: 1, height: 1 });
+        capturer.set_desktop_overlay(link.clone());
+        link.show(true);
+        let mut decoder = Decoder::new().unwrap();
+        for _ in 0..2 {
+            let frame = capturer.capture_and_encode().unwrap();
+            let rgb = decode(&mut decoder, &frame);
+            let center = &rgb[(200 * 640 + 320) * 3..][..3];
+            assert!(center[2] > 180 && center[0] < 90 && center[1] < 90, "drawn into the window: {center:?}");
+        }
+        assert_eq!(link.picture(), (1, 1), "the desktop overlay is not told a window frame's size");
+    }
+
+    #[test]
+    fn a_portal_window_needs_a_lens_and_a_monitor_capture_never_streams_through_an_unanchored_one() {
+        let marker = (20, 20, 60, 60);
+        let (mut bare, _) = portal_capturer(
+            CaptureSource::PortalWindow,
+            PrivacyPolicy::default(),
+            vec![window_frame((640, 400), marker)],
+        );
+        let err = bare.capture_and_encode().unwrap_err();
+        assert!(err.to_string().contains("needs an App Lens"), "{err}");
+
+        let slot = Arc::new(LensSlot::default());
+        slot.show_portal_window(PictureSize { width: 1280, height: 720 }).unwrap();
+        let (mut monitor, _) =
+            portal_capturer(CaptureSource::Monitor, PrivacyPolicy::default(), vec![window_frame((1280, 720), marker)]);
+        monitor.set_lens(Arc::clone(&slot));
+        let frame = monitor.capture_and_encode().unwrap();
+        let rgb = decode(&mut Decoder::new().unwrap(), &frame);
+        assert_eq!(green_share(&rgb, 1280, (24, 24, 56, 56)), 0.0, "the display never streams");
+        assert!(dark_share(&rgb, 1280, (0, 0, 1280, 720)) > 0.9);
+        assert!(slot.load().unwrap().is_unanchored(), "and the monitor capture leaves the lens as it was");
+
+        let (mut window, _) = portal_capturer(
+            CaptureSource::PortalWindow,
+            PrivacyPolicy::default(),
+            vec![window_frame((640, 400), marker)],
+        );
+        let crop = Arc::new(LensSlot::default());
+        crop.show(
+            LensTarget::Window(crate::window_tracking::WindowId(2)),
+            WindowRect::new(0, 0, 320, 200),
+            PictureSize { width: 320, height: 200 },
+        )
+        .unwrap();
+        window.set_lens(Arc::clone(&crop));
+        assert!(crop.load().unwrap().is_unanchored(), "a portal window capture replaces a crop lens at once");
+        let frame = window.capture_and_encode().unwrap();
+        assert_eq!((frame.width, frame.height), (640, 400));
+    }
+}
