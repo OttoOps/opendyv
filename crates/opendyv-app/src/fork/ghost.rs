@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::manager::BranchRunner;
 use super::state::Branch;
 use super::workspace::{IsolationProvider, Workspace, WriteIsolation};
-use crate::runner::{GhostOptions, RunOptions, SessionEvent, SessionHooks, run_with_hooks};
+use crate::runner::{GhostOptions, RunOptions, SessionEvent, SessionHooks, ShutdownReason, run_with_hooks};
 
 pub(crate) const WORKSPACE: &str = "{workspace}";
 const FRAME_MAGIC: &[u8; 8] = b"ODVGHST1";
@@ -228,6 +228,7 @@ impl Session {
                             observed = observed.recv() => end = observed,
                             _ = stopped => {}
                         }
+                        ShutdownReason::ExplicitQuit
                     };
                     run_with_hooks(options, credentials(), Some(hooks), shutdown).await?;
                     Ok(end.or_else(|| observed.try_recv().ok()))

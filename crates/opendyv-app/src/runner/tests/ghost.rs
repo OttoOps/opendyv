@@ -107,6 +107,7 @@ exec sleep 60
     };
     let mut run = Box::pin(run_with_hooks(opts, async { Ok(synthetic_creds()) }, Some(hooks), async {
         stopped.await.unwrap();
+        ShutdownReason::ExplicitQuit
     }));
     let exercise = async {
         let Some(SessionEvent::Target { width, height, backend }) = observed.recv().await else { panic!() };

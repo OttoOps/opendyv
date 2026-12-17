@@ -3321,6 +3321,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "shlex 2.0.1",
+ "signal-hook-registry",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
