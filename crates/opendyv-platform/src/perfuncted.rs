@@ -365,7 +365,7 @@ impl Perfuncted {
         if let (Err(error), Some(script)) = (&result, script)
             && let Err(cleanup) = script.close().await
         {
-            if matches!(error, PlatformError::Blocked(_)) {
+            if error.is_privacy_stop() {
                 tracing::warn!("Failed to close pf after a privacy refusal: {cleanup}");
                 return result;
             }
@@ -820,7 +820,7 @@ impl Perfuncted {
                 return match outcome {
                     Ok(()) => Ok(()),
                     Err(X11DispatchError { error: PlatformError::Input(msg), .. }) => Err(PlatformError::Input(msg)),
-                    Err(X11DispatchError { error: blocked @ PlatformError::Blocked(_), .. }) => Err(blocked),
+                    Err(X11DispatchError { error, .. }) if error.is_privacy_stop() => Err(error),
                     Err(X11DispatchError { error, .. }) => {
                         Err(input_error(format!("could not verify the selected X11 output: {error}")))
                     }

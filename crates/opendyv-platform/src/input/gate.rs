@@ -1,18 +1,22 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use enigo::{Coordinate, Key};
+use enigo::{Button, Coordinate, Key};
 use opendyv_protocol::{CommandBody, CommandKind};
 use serde::Serialize;
 
+use super::consent::{AppKey, ConfirmationRequest, Consent, Moment, Target};
 use super::{
-    CoordMode, HeldInput, HeldState, InputDriver, parse_hotkey_sequence, parse_key, resolve_move_target,
-    resolve_point_checked,
+    CoordMode, HeldInput, HeldState, InputDriver, parse_hotkey_sequence, parse_key, parse_mouse_button,
+    resolve_move_target, resolve_point_checked,
 };
 use crate::PlatformError;
 use crate::display::DisplayInfo;
-use crate::privacy::{Chord, FrameMask, PrivacyMaskProvider, PrivacyPolicy, Segment, Unavailable, WindowScope};
+use crate::privacy::{
+    Chord, FrameMask, InputGate, PrivacyMaskProvider, PrivacyPolicy, Segment, Unavailable, WindowScope,
+};
 #[cfg(target_os = "linux")]
 use crate::window_tracking::WindowQuery;
 use crate::window_tracking::{
@@ -37,6 +41,8 @@ pub enum BlockReason {
     UnknownWindow,
     SelfWindow,
     DeniedHotkey,
+    ConfirmationDenied,
+    ConfirmationUnavailable,
     ReleaseUncertain,
 }
 
@@ -54,6 +60,8 @@ impl BlockReason {
             Self::UnknownWindow => "unknown_window",
             Self::SelfWindow => "self_window",
             Self::DeniedHotkey => "denied_hotkey",
+            Self::ConfirmationDenied => "confirmation_denied",
+            Self::ConfirmationUnavailable => "confirmation_unavailable",
             Self::ReleaseUncertain => "release_uncertain",
         }
     }
@@ -112,6 +120,13 @@ impl Held {
         Self::Known { keys: Vec::new(), uncertain: false }
     }
 
+    fn keys(&self) -> &[Key] {
+        match self {
+            Self::Known { keys, .. } => keys,
+            Self::Deferred => &[],
+        }
+    }
+
     pub(super) fn of(held: &HeldState, driver: &dyn InputDriver) -> Self {
         let keys = held
             .items
@@ -139,6 +154,7 @@ pub(crate) struct GateInput {
 pub(crate) struct PrivacyGate {
     privacy: InputPrivacy,
     display: DisplayInfo,
+    reached: Mutex<Option<AppKey>>,
 }
 
 /// A command the gate allowed. Before each driver call the backend confirms it, which checks the
@@ -149,6 +165,7 @@ pub(crate) struct Approval<'a> {
     cmd: &'a CommandBody,
     input: GateInput,
     window_rules: bool,
+    consent: &'a Consent,
 }
 
 impl<'a> Approval<'a> {
@@ -156,8 +173,9 @@ impl<'a> Approval<'a> {
         gate: &'a Arc<PrivacyGate>,
         cmd: &'a CommandBody,
         input: GateInput,
+        consent: &'a Consent,
     ) -> Result<Self, PlatformError> {
-        Self::grant_for(gate, cmd, input, gate.window_rules_active())
+        Self::grant_for(gate, cmd, input, gate.window_rules_active(), consent)
     }
 
     /// Allows `cmd` for delivery chosen while window rules were, or were not, active. When they
@@ -168,14 +186,16 @@ impl<'a> Approval<'a> {
         cmd: &'a CommandBody,
         input: GateInput,
         window_rules: bool,
+        consent: &'a Consent,
     ) -> Result<Self, PlatformError> {
-        let approval = Self { gate, cmd, input, window_rules };
-        approval.confirm()?;
+        let approval = Self { gate, cmd, input, window_rules, consent };
+        approval.gate.check(cmd, &approval.input, consent, Moment::Start)?;
+        approval.check_window_rules()?;
         Ok(approval)
     }
 
     pub(crate) fn confirm(&self) -> Result<(), PlatformError> {
-        self.gate.check(self.cmd, &self.input)?;
+        self.gate.check(self.cmd, &self.input, self.consent, Moment::Midway)?;
         self.check_window_rules()
     }
 
@@ -190,7 +210,8 @@ impl<'a> Approval<'a> {
         };
         if let Some(pointer) = pointer {
             let input = GateInput { pointer, ..self.input.clone() };
-            self.gate.check(&CommandBody::empty(CommandKind::Click), &input)?;
+            let press = CommandBody { button: self.cmd.button.clone(), ..CommandBody::empty(CommandKind::Click) };
+            self.gate.check(&press, &input, self.consent, Moment::Midway)?;
         }
         self.check_window_rules()
     }
@@ -210,7 +231,7 @@ impl<'a> Approval<'a> {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn grab_check(&self) -> GrabCheck {
-        GrabCheck { gate: Arc::clone(self.gate), cmd: self.cmd.clone(), input: self.input.clone() }
+        GrabCheck::new(Arc::clone(self.gate), self.cmd.clone(), self.input.clone(), self.consent.clone())
     }
 }
 
@@ -222,16 +243,19 @@ pub(crate) struct GrabCheck {
     gate: Arc<PrivacyGate>,
     cmd: CommandBody,
     input: GateInput,
+    consent: Consent,
+    started: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
 impl GrabCheck {
-    pub(super) fn new(gate: Arc<PrivacyGate>, cmd: CommandBody, input: GateInput) -> Self {
-        Self { gate, cmd, input }
+    pub(super) fn new(gate: Arc<PrivacyGate>, cmd: CommandBody, input: GateInput, consent: Consent) -> Self {
+        Self { gate, cmd, input, consent, started: Arc::default() }
     }
 
     /// Checks the command with the pointer read under the grab and, when the grab read them, the
-    /// windows. Without them it checks against the tracker's latest snapshot.
+    /// windows. Without them it checks against the tracker's latest snapshot. Only the first check
+    /// comes before any of the command's input, so only it can ask for a confirmation.
     pub(crate) fn check(
         &self,
         windows: Option<&Result<WindowQuery, String>>,
@@ -246,7 +270,8 @@ impl GrabCheck {
             };
             Arc::new(snapshot)
         });
-        self.gate.check_with(&self.cmd, &input, read.as_ref())
+        let moment = if self.started.swap(true, Ordering::SeqCst) { Moment::Midway } else { Moment::Start };
+        self.gate.check_with(&self.cmd, &input, read.as_ref(), &self.consent, moment)
     }
 }
 
@@ -274,7 +299,15 @@ impl Stamp {
 
 impl PrivacyGate {
     pub(super) fn new(privacy: InputPrivacy, display: DisplayInfo) -> Self {
-        Self { privacy, display }
+        Self { privacy, display, reached: Mutex::new(None) }
+    }
+
+    /// Records the app `consent`'s command reached last, once it ran, so the app switch gate asks
+    /// when the next command reaches another app.
+    pub(super) fn commit(&self, consent: &Consent) {
+        if let Some(app) = consent.last() {
+            *self.reached.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
+        }
     }
 
     /// Whether the policy needs window data, as app, title and window shield rules do.
@@ -282,8 +315,14 @@ impl PrivacyGate {
         self.privacy.provider.needs_windows(Instant::now())
     }
 
-    fn check(&self, cmd: &CommandBody, input: &GateInput) -> Result<(), PlatformError> {
-        self.check_with(cmd, input, None)
+    fn check(
+        &self,
+        cmd: &CommandBody,
+        input: &GateInput,
+        consent: &Consent,
+        moment: Moment,
+    ) -> Result<(), PlatformError> {
+        self.check_with(cmd, input, None, consent, moment)
     }
 
     /// Checks one command against the current policy, with the windows `read` for it or else the
@@ -294,13 +333,15 @@ impl PrivacyGate {
         cmd: &CommandBody,
         input: &GateInput,
         read: Option<&Arc<WindowSnapshot>>,
+        consent: &Consent,
+        moment: Moment,
     ) -> Result<(), PlatformError> {
         if cmd.kind == CommandKind::Release {
             return Ok(());
         }
         for _ in 0..STABLE_PASSES {
             let before = self.stamp();
-            let verdict = self.evaluate(cmd, input, read);
+            let verdict = self.evaluate(cmd, input, read, consent, moment);
             if self.stamp().same(&before) {
                 return verdict;
             }
@@ -326,6 +367,8 @@ impl PrivacyGate {
         cmd: &CommandBody,
         input: &GateInput,
         read: Option<&Arc<WindowSnapshot>>,
+        consent: &Consent,
+        moment: Moment,
     ) -> Result<(), PlatformError> {
         if let Held::Known { uncertain: true, .. } = input.held {
             return blocked(BlockReason::ReleaseUncertain);
@@ -362,18 +405,17 @@ impl PrivacyGate {
         };
         let set = ProtectedSet::resolve(policy, snapshot.as_deref(), &context)
             .map_err(|_| PlatformError::Blocked(BlockReason::WindowTrackingUnavailable))?;
-        let view = View { set, snapshot: snapshot.filter(|_| tracking), frame };
+        let view = View { set, snapshot: snapshot.clone().filter(|_| tracking), frame };
         if is_keyboard(cmd) {
             view.check_focus()?;
-            return self.check_chords(cmd, policy, input);
+            self.check_chords(cmd, policy, input)?;
+        } else if view.is_spatial() {
+            for (from, to) in self.spans(cmd, input)? {
+                view.check_path(path(from, to))?;
+            }
         }
-        if !view.is_spatial() {
-            return Ok(());
-        }
-        for path in self.paths(cmd, input)? {
-            view.check_path(path)?;
-        }
-        Ok(())
+        let asking = Asking { revision: state.revision(), consent, moment };
+        self.check_confirmations(cmd, policy, input, snapshot.as_ref(), now, &asking)
     }
 
     fn check_chords(&self, cmd: &CommandBody, policy: &PrivacyPolicy, input: &GateInput) -> Result<(), PlatformError> {
@@ -381,79 +423,145 @@ impl PrivacyGate {
         if gates.denied_hotkeys.is_empty() {
             return Ok(());
         }
-        let held = match &input.held {
-            Held::Known { keys, .. } => keys.as_slice(),
-            Held::Deferred => &[],
-        };
-        let denies =
-            |modifiers: &[Key], key: Key| gates.denies_chord(&Chord::new(held.iter().chain(modifiers).copied(), key));
+        let held = input.held.keys();
         let refused = match cmd.kind {
-            CommandKind::Press | CommandKind::Hold => {
-                let missing = match cmd.kind {
-                    CommandKind::Press => "missing key in press command",
-                    _ => "missing button or key in hold command",
-                };
-                let name = cmd.key.as_deref().or(cmd.character.as_deref());
-                denies(&[], parse_key(name.ok_or_else(|| PlatformError::Input(missing.into()))?)?)
-            }
-            CommandKind::Hotkey => {
-                let seq = cmd.name.as_deref().or(cmd.key.as_deref());
-                let seq = seq.ok_or_else(|| PlatformError::Input("missing hotkey sequence".into()))?;
-                let keys = parse_hotkey_sequence(seq)?;
-                let (&key, modifiers) = keys.split_last().ok_or_else(|| PlatformError::Input("empty hotkey".into()))?;
-                denies(modifiers, key)
-            }
-            CommandKind::Text => cmd.text.as_deref().unwrap_or("").chars().any(|ch| denies(&[], Key::Unicode(ch))),
-            _ => false,
+            CommandKind::Text => cmd
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .any(|ch| gates.denies_chord(&Chord::new(held.iter().copied(), Key::Unicode(ch)))),
+            _ => pressed_chord(cmd, held)?.is_some_and(|chord| gates.denies_chord(&chord)),
         };
         if refused { blocked(BlockReason::DeniedHotkey) } else { Ok(()) }
     }
 
-    /// The desktop paths a pointer command takes, in pixel centers: the target of a move or
-    /// click, the pointer for an in-place click, scroll or button hold, both ends of a drag, and
-    /// the stretch between the pointer and the target of a relative move.
-    fn paths(&self, cmd: &CommandBody, input: &GateInput) -> Result<Vec<Segment>, PlatformError> {
+    /// Step 6 of ADR-0005's input gate: the gates that need the user at this machine to confirm a
+    /// command. A password field gate has no source yet (#185), so it refuses keyboard input.
+    fn check_confirmations(
+        &self,
+        cmd: &CommandBody,
+        policy: &PrivacyPolicy,
+        input: &GateInput,
+        snapshot: Option<&Arc<WindowSnapshot>>,
+        now: Instant,
+        asking: &Asking<'_>,
+    ) -> Result<(), PlatformError> {
+        let gates = &policy.input_gates;
+        if gates.confirm_on_password_field && is_keyboard(cmd) {
+            return blocked(BlockReason::MaskSourceUnavailable);
+        }
+        if !gates.needs_windows() {
+            return Ok(());
+        }
+        let Some(targets) = self.targets(cmd, input, snapshot, now)? else { return Ok(()) };
+        if gates.confirm_on_app_switch {
+            let previous = self.reached.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for target in &targets {
+                let known = previous.as_ref().is_none_or(|app| *app == target.app)
+                    || asking.consent.has_reached(&target.app, asking.revision);
+                if known {
+                    asking.consent.reach(&target.app, None);
+                } else {
+                    asking.ask(InputGate::ConfirmOnAppSwitch, target)?;
+                    asking.consent.reach(&target.app, Some(asking.revision));
+                }
+            }
+        }
+        if gates.confirm_on_terminal_type && types_into_terminal(cmd, input.held.keys())? {
+            for target in targets.iter().filter(|target| target.terminal) {
+                asking.ask(InputGate::ConfirmOnTerminalType, target)?;
+            }
+        }
+        if let Some(last) = targets.last() {
+            asking.consent.arrive(last.app.clone());
+        }
+        Ok(())
+    }
+
+    /// The windows `cmd` reaches, in order: the focused window for keyboard input, and the window
+    /// under each press, scroll or release for pointer input. A move reaches none. `None` when the
+    /// pointer is read later, under the X11 grab or on the input worker.
+    fn targets(
+        &self,
+        cmd: &CommandBody,
+        input: &GateInput,
+        snapshot: Option<&Arc<WindowSnapshot>>,
+        now: Instant,
+    ) -> Result<Option<Vec<Target>>, PlatformError> {
+        let unavailable = || PlatformError::Blocked(BlockReason::WindowTrackingUnavailable);
+        let snapshot = || {
+            snapshot
+                .filter(|snapshot| !snapshot.is_failed() && snapshot.age(now) <= self.privacy.max_snapshot_age)
+                .ok_or_else(unavailable)
+        };
+        if is_keyboard(cmd) {
+            let focused = snapshot()?.focused().map_err(|_| unavailable())?;
+            return Ok(Some(focused.map(Target::of).into_iter().collect()));
+        }
+        let points = match cmd.kind {
+            CommandKind::Drag if cmd.from.is_none() && matches!(input.pointer, Pointer::Deferred) => None,
+            CommandKind::Drag => self.spans(cmd, input)?.first().map(|&(from, to)| vec![from, to]),
+            CommandKind::Click | CommandKind::Scroll | CommandKind::Hold => {
+                self.spans(cmd, input)?.first().map(|&(_, to)| vec![to])
+            }
+            _ => Some(Vec::new()),
+        };
+        let Some(points) = points else { return Ok(None) };
+        let mut targets = Vec::new();
+        for (x, y) in points {
+            if let Some(window) = snapshot()?.window_at(x, y).map_err(|_| unavailable())? {
+                targets.push(Target::of(window));
+            }
+        }
+        Ok(Some(targets))
+    }
+
+    /// The desktop spans a pointer command takes: the target of a move or click, the pointer for
+    /// an in-place click, scroll or button hold, both ends of a drag, and the stretch between the
+    /// pointer and the target of a relative move.
+    fn spans(&self, cmd: &CommandBody, input: &GateInput) -> Result<Vec<Span>, PlatformError> {
         let pointer = || match input.pointer {
             Pointer::At(at) => Ok(Some(at)),
             Pointer::Unknown => blocked(BlockReason::PointerUnknown),
             Pointer::Deferred => Ok(None),
         };
         match cmd.kind {
-            CommandKind::Move => self.target_paths(cmd, input.coord_mode, pointer),
+            CommandKind::Move => self.target_spans(cmd, input.coord_mode, pointer),
             CommandKind::Click if cmd.x.is_some() || cmd.y.is_some() => {
-                self.target_paths(cmd, input.coord_mode, pointer)
+                self.target_spans(cmd, input.coord_mode, pointer)
             }
             CommandKind::Click | CommandKind::Scroll | CommandKind::Hold => {
-                Ok(pointer()?.map(|at| path(at, at)).into_iter().collect())
+                Ok(pointer()?.map(|at| (at, at)).into_iter().collect())
             }
-            CommandKind::Drag => self.drag_paths(cmd, input.coord_mode, pointer),
+            CommandKind::Drag => self.drag_spans(cmd, input.coord_mode, pointer),
             _ => Ok(Vec::new()),
         }
     }
 
-    fn target_paths(
+    fn target_spans(
         &self,
         cmd: &CommandBody,
         mode: CoordMode,
         pointer: impl Fn() -> Result<Option<(i32, i32)>, PlatformError>,
-    ) -> Result<Vec<Segment>, PlatformError> {
+    ) -> Result<Vec<Span>, PlatformError> {
         let (x, y, coord) = resolve_move_target(&self.display, cmd, mode)?;
         let raw = (cmd.x.unwrap_or_default(), cmd.y.unwrap_or_default());
         if coord == Coordinate::Abs {
             let to = self.display.resolve_point(raw.0, raw.1, None);
-            return Ok(vec![path(to, to)]);
+            return Ok(vec![(to, to)]);
         }
         let Some(from) = pointer()? else { return Ok(Vec::new()) };
         let to = offset(from, desktop_delta(raw, (x, y), mode)?)?;
-        Ok(vec![path(from, to)])
+        Ok(vec![(from, to)])
     }
 
-    fn drag_paths(
+    fn drag_spans(
         &self,
         cmd: &CommandBody,
         mode: CoordMode,
         pointer: impl Fn() -> Result<Option<(i32, i32)>, PlatformError>,
-    ) -> Result<Vec<Segment>, PlatformError> {
+    ) -> Result<Vec<Span>, PlatformError> {
         let display = &self.display;
         let start = match cmd.from {
             Some(from) => {
@@ -464,13 +572,13 @@ impl PrivacyGate {
         };
         let end = if let Some(to) = cmd.to {
             resolve_point_checked(display, to.x, to.y, mode)?;
-            Target::At(display.resolve_point(to.x, to.y, None))
+            End::At(display.resolve_point(to.x, to.y, None))
         } else if cmd.x.is_some() || cmd.y.is_some() {
             let (x, y, coord) = resolve_move_target(display, cmd, mode)?;
             let raw = (cmd.x.unwrap_or_default(), cmd.y.unwrap_or_default());
             match coord {
-                Coordinate::Abs => Target::At(display.resolve_point(raw.0, raw.1, None)),
-                Coordinate::Rel => Target::By(desktop_delta(raw, (x, y), mode)?),
+                Coordinate::Abs => End::At(display.resolve_point(raw.0, raw.1, None)),
+                Coordinate::Rel => End::By(desktop_delta(raw, (x, y), mode)?),
             }
         } else {
             return Err(PlatformError::Input("missing drag destination coordinates".into()));
@@ -480,17 +588,32 @@ impl PrivacyGate {
             None => pointer()?,
         };
         Ok(match (start, end) {
-            (Some(start), Target::At(end)) => vec![path(start, end)],
-            (Some(start), Target::By(delta)) => vec![path(start, offset(start, delta)?)],
-            (None, Target::At(end)) => vec![path(end, end)],
-            (None, Target::By(_)) => Vec::new(),
+            (Some(start), End::At(end)) => vec![(start, end)],
+            (Some(start), End::By(delta)) => vec![(start, offset(start, delta)?)],
+            (None, End::At(end)) => vec![(end, end)],
+            (None, End::By(_)) => Vec::new(),
         })
     }
 }
 
-enum Target {
+type Span = ((i32, i32), (i32, i32));
+
+enum End {
     At((i32, i32)),
     By((i32, i32)),
+}
+
+/// The revision a check reads and how it asks for a confirmation the command lacks.
+struct Asking<'a> {
+    revision: u64,
+    consent: &'a Consent,
+    moment: Moment,
+}
+
+impl Asking<'_> {
+    fn ask(&self, gate: InputGate, target: &Target) -> Result<(), PlatformError> {
+        self.consent.ask(ConfirmationRequest::new(gate, self.revision, target.clone()), self.moment)
+    }
 }
 
 struct View {
@@ -562,6 +685,41 @@ fn is_keyboard(cmd: &CommandBody) -> bool {
     }
 }
 
+/// The chord a keyboard `press`, `hold` or `hotkey` makes while `held` are down.
+fn pressed_chord(cmd: &CommandBody, held: &[Key]) -> Result<Option<Chord>, PlatformError> {
+    let chord = |modifiers: &[Key], key: Key| Chord::new(held.iter().chain(modifiers).copied(), key);
+    Ok(match cmd.kind {
+        CommandKind::Press | CommandKind::Hold if is_keyboard(cmd) => {
+            let missing = match cmd.kind {
+                CommandKind::Press => "missing key in press command",
+                _ => "missing button or key in hold command",
+            };
+            let name = cmd.key.as_deref().or(cmd.character.as_deref());
+            Some(chord(&[], parse_key(name.ok_or_else(|| PlatformError::Input(missing.into()))?)?))
+        }
+        CommandKind::Hotkey => {
+            let seq = cmd.name.as_deref().or(cmd.key.as_deref());
+            let seq = seq.ok_or_else(|| PlatformError::Input("missing hotkey sequence".into()))?;
+            let keys = parse_hotkey_sequence(seq)?;
+            let (&key, modifiers) = keys.split_last().ok_or_else(|| PlatformError::Input("empty hotkey".into()))?;
+            Some(chord(modifiers, key))
+        }
+        _ => None,
+    })
+}
+
+/// Whether `cmd` types into the window it reaches as a terminal would run it: text, Enter, a
+/// paste shortcut, or a middle-button paste.
+fn types_into_terminal(cmd: &CommandBody, held: &[Key]) -> Result<bool, PlatformError> {
+    Ok(match cmd.kind {
+        CommandKind::Text => cmd.text.as_deref().is_some_and(|text| !text.is_empty()),
+        CommandKind::Click | CommandKind::Drag | CommandKind::Hold if !is_keyboard(cmd) => {
+            parse_mouse_button(cmd.button.as_deref())? == Button::Middle
+        }
+        _ => pressed_chord(cmd, held)?.is_some_and(|chord| chord.enters() || chord.pastes()),
+    })
+}
+
 fn blocked<T>(reason: BlockReason) -> Result<T, PlatformError> {
     Err(PlatformError::Blocked(reason))
 }
@@ -610,9 +768,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::super::x11_pointer::X11PointerRoute;
     use super::super::{
-        CoordMode, DesktopCommandExecutor, DriverFactory, ExecutorConfig, InputBackendKind, InputDriver,
+        ConfirmationRequest, CoordMode, DesktopCommandExecutor, DriverFactory, ExecutorConfig, InputApproval,
+        InputBackendKind, InputDriver, InputOutcome,
     };
-    use super::{Approval, BlockReason, GateInput, Held, InputPrivacy, Pointer, PrivacyGate};
+    use super::{Approval, BlockReason, Consent, GateInput, Held, InputPrivacy, Pointer, PrivacyGate};
     use crate::PlatformError;
     #[cfg(target_os = "linux")]
     use crate::capture::{X11DispatchError, X11InputSnapshot, X11VerifiedPointerAction};
@@ -620,7 +779,7 @@ mod tests {
     use crate::display::{DisplayCoordinateSpace, DisplayDiscovery};
     use crate::overlay::OverlayState;
     use crate::privacy::{
-        AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DesktopRect, EncodedMask, FrameMask, Hotkey,
+        AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DesktopRect, EncodedMask, FrameMask, Hotkey, InputGate,
         InputGateConfig, MaskSource, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyMaskProvider, PrivacyPolicy,
         PrivacyPolicyHandle, PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope, SourceFault, Unavailable,
     };
@@ -730,6 +889,46 @@ mod tests {
         fn curtain(&self, on: bool) {
             self.provider.policy().update(PolicyEdit::SetCurtain(on), PolicyOrigin::Session).unwrap();
         }
+
+        async fn outcome(&self, id: &str, cmd: &CommandBody, approvals: &[InputApproval]) -> InputOutcome {
+            self.exec.execute_confirmable(id, cmd, None, approvals).await
+        }
+
+        #[track_caller]
+        fn revision(&self) -> u64 {
+            self.provider.policy().load().revision()
+        }
+    }
+
+    #[track_caller]
+    fn asked(outcome: InputOutcome) -> ConfirmationRequest {
+        match outcome {
+            InputOutcome::Confirm(request) => request,
+            InputOutcome::Done(result) => panic!("ran without asking: {result:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn ran(outcome: InputOutcome) -> CommandExecutionResult {
+        match outcome {
+            InputOutcome::Done(result) => result,
+            InputOutcome::Confirm(request) => panic!("asked instead of running: {request:?}"),
+        }
+    }
+
+    fn gates(edit: impl FnOnce(&mut InputGateConfig)) -> PrivacyPolicy {
+        let mut input_gates = InputGateConfig::default();
+        edit(&mut input_gates);
+        PrivacyPolicy { input_gates, ..PrivacyPolicy::default() }
+    }
+
+    /// A terminal spanning desktop 700..1000 x 100..400, display 600..900 x 50..350.
+    fn terminal(id: u64) -> WindowInfo {
+        window(id, "org.gnome.Terminal", "~/src", (700, 100, 300, 300))
+    }
+
+    fn line(text: &str) -> CommandBody {
+        parse_dsl_line(text).unwrap()
     }
 
     fn query(windows: Vec<WindowInfo>) -> WindowQuery {
@@ -1276,7 +1475,8 @@ mod tests {
         let gate = Arc::new(PrivacyGate::new(privacy, test_display()));
         let cmd = parse_dsl_line("click").unwrap();
         let input = GateInput { coord_mode: CoordMode::X11I16, pointer: Pointer::At((300, 200)), held: Held::none() };
-        let approval = Approval::grant(&gate, &cmd, input).unwrap();
+        let consent = Consent::default();
+        let approval = Approval::grant(&gate, &cmd, input, &consent).unwrap();
         assert!(approval.confirm_at(Some((300, 200))).is_ok());
         let by_app = AppMatch { app_id: Some(VAULT.into()), ..AppMatch::default() };
         let deny = AppRule { scope: RuleScope::Session, ..rule("vault", RuleMode::Deny, by_app) };
@@ -1305,6 +1505,144 @@ mod tests {
             refused(&gated.line(line).await, "window_tracking_unavailable");
             assert_eq!(gated.take_events(), [first]);
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_typing_releases_held_input_and_asks_before_any_driver_call() {
+        let gated = Gated::new(gates(|gates| gates.confirm_on_terminal_type = true));
+        gated.show(vec![editor(), focused(terminal(3))]);
+        let middle = command("click 700,150", |cmd| cmd.button = Some("middle".into()));
+        let risky =
+            [line("type ls"), line("press enter"), line("hotkey ctrl+shift+v"), line("hotkey shift+insert"), middle];
+        for (index, cmd) in risky.iter().enumerate() {
+            gated.hold_shift().await;
+            let request = asked(gated.outcome("risky", cmd, &[]).await);
+            assert_eq!(gated.take_events(), SHIFT_HELD, "{cmd:?}");
+            assert_eq!(
+                (request.command_id(), request.gate(), request.window(), request.revision()),
+                ("risky", InputGate::ConfirmOnTerminalType, WindowId(3), gated.revision()),
+                "{index}"
+            );
+            assert_eq!(request.app(), Some("org.gnome.Terminal"));
+            let result = ran(gated.outcome("risky", cmd, &[request.approve()]).await);
+            assert!(result.ok, "{cmd:?}: {result:?}");
+            assert!(!gated.take_events().is_empty(), "{cmd:?}");
+        }
+        for cmd in [line("press a"), line("hotkey ctrl+c"), line("click 200,150"), line("move 700,150")] {
+            assert!(ran(gated.outcome("safe", &cmd, &[]).await).ok, "{cmd:?}");
+        }
+        gated.show(vec![focused(editor()), terminal(3)]);
+        assert!(ran(gated.outcome("editor", &line("type ls"), &[]).await).ok);
+        assert_eq!(gated.take_events().last(), Some(&DriverEvent::Text("s".into())));
+    }
+
+    #[tokio::test]
+    async fn an_approval_covers_one_command_revision_target_and_gate() {
+        let gated = Gated::new(gates(|gates| gates.confirm_on_terminal_type = true));
+        gated.show(vec![focused(terminal(3)), terminal(4)]);
+        let typing = line("type ls");
+        let approval = asked(gated.outcome("first", &typing, &[]).await).approve();
+        asked(gated.outcome("second", &typing, std::slice::from_ref(&approval)).await);
+        gated.show(vec![focused(terminal(3)), terminal(4)]);
+        assert!(ran(gated.outcome("first", &typing, std::slice::from_ref(&approval)).await).ok);
+        assert_eq!(gated.take_events(), ["l", "s"].map(|text| DriverEvent::Text(text.into())));
+        asked(gated.outcome("third", &typing, &[]).await);
+
+        gated.show(vec![terminal(3), focused(terminal(4))]);
+        let moved = asked(gated.outcome("first", &typing, std::slice::from_ref(&approval)).await);
+        assert_eq!(moved.window(), WindowId(4));
+
+        let approval = moved.approve();
+        gated.curtain(true);
+        gated.curtain(false);
+        let renewed = asked(gated.outcome("first", &typing, std::slice::from_ref(&approval)).await);
+        assert_eq!((renewed.window(), renewed.revision()), (WindowId(4), gated.revision()));
+        assert_ne!(renewed.revision(), moved.revision());
+        assert!(gated.take_events().is_empty());
+        let refused_here = gated.exec.execute_cancellable("plain", &typing, None).await;
+        refused(&refused_here, "confirmation_unavailable");
+    }
+
+    #[tokio::test]
+    async fn an_app_switch_asks_for_the_new_app_once_and_then_follows_it() {
+        let gated = Gated::new(gates(|gates| gates.confirm_on_app_switch = true));
+        gated.show(vec![focused(editor()), vault()]);
+        assert!(ran(gated.outcome("start", &line("type a"), &[]).await).ok);
+        assert!(ran(gated.outcome("same", &line("click 200,150"), &[]).await).ok);
+        let sibling = window(5, EDITOR, "Other notes", (150, 600, 200, 200));
+        gated.show(vec![editor(), focused(sibling.clone()), vault()]);
+        assert!(ran(gated.outcome("sibling", &line("type b"), &[]).await).ok);
+
+        gated.show(vec![focused(editor()), vault()]);
+        gated.hold_shift().await;
+        gated.take_events();
+        gated.show(vec![editor(), focused(vault())]);
+        let request = asked(gated.outcome("switch", &line("type c"), &[]).await);
+        assert_eq!(
+            (request.gate(), request.window(), request.app()),
+            (InputGate::ConfirmOnAppSwitch, WindowId(1), Some(VAULT))
+        );
+        assert_eq!(gated.take_events(), SHIFT_HELD[1..]);
+        assert!(ran(gated.outcome("switch", &line("type c"), &[request.approve()]).await).ok);
+        assert!(ran(gated.outcome("stay", &line("type d"), &[]).await).ok);
+
+        let back = asked(gated.outcome("back", &line("click 200,150"), &[]).await);
+        assert_eq!((back.gate(), back.window()), (InputGate::ConfirmOnAppSwitch, WindowId(2)));
+        let drag_back = asked(gated.outcome("drag", &drag(Some((1100.0, 150.0)), (100.0, 150.0)), &[]).await);
+        assert_eq!(drag_back.window(), WindowId(2));
+        let dragged = gated.outcome("drag", &drag(Some((1100.0, 150.0)), (100.0, 150.0)), &[drag_back.approve()]).await;
+        assert!(ran(dragged).ok);
+        gated.show(vec![focused(editor()), vault()]);
+        assert!(ran(gated.outcome("editor", &line("type e"), &[]).await).ok);
+    }
+
+    #[tokio::test]
+    async fn a_new_target_mid_command_refuses_the_rest_and_releases_held_input() {
+        let gated = Gated::new(gates(|gates| {
+            gates.confirm_on_app_switch = true;
+            gates.confirm_on_terminal_type = true;
+        }));
+        gated.show(vec![focused(editor()), terminal(3)]);
+        assert!(ran(gated.outcome("start", &line("type a"), &[]).await).ok);
+        gated.hold_shift().await;
+        gated.take_events();
+        let windows = gated.windows.clone();
+        gated.after_event(1, move || {
+            windows.publish_query(query(vec![editor(), focused(terminal(3))]));
+        });
+        let result = ran(gated.outcome("typing", &line("type notes"), &[]).await);
+        refused(&result, "confirmation_unavailable");
+        assert_eq!(
+            gated.take_events(),
+            [DriverEvent::Text("n".into()), DriverEvent::Key { key: Key::Shift, direction: Direction::Release }]
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmation_gates_without_their_source_fail_closed() {
+        let gated = Gated::new(gates(|gates| gates.confirm_on_password_field = true));
+        for text in ["type hunter2", "press enter", "hotkey ctrl+v", "hold a"] {
+            refused(&ran(gated.outcome("password", &line(text), &[]).await), "mask_source_unavailable");
+        }
+        assert!(ran(gated.outcome("click", &line("click 200,150"), &[]).await).ok);
+
+        let gated = Gated::new(gates(|gates| gates.confirm_on_app_switch = true));
+        for text in ["type a", "click 200,150"] {
+            refused(&ran(gated.outcome("blind", &line(text), &[]).await), "window_tracking_unavailable");
+        }
+        assert!(ran(gated.outcome("move", &line("move 200,150"), &[]).await).ok);
+        gated.show_at(Instant::now(), vec![editor()], false);
+        refused(&ran(gated.outcome("focus", &line("type a"), &[]).await), "window_tracking_unavailable");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_asks_too_and_runs_nothing() {
+        let gated = Gated::with(gates(|gates| gates.confirm_on_terminal_type = true), true);
+        gated.show(vec![focused(terminal(3))]);
+        let request = asked(gated.outcome("dry", &line("type ls"), &[]).await);
+        let result = ran(gated.outcome("dry", &line("type ls"), &[request.approve()]).await);
+        assert_eq!(result.output.as_deref(), Some("dry-run"));
+        assert!(!gated.driver_built.load(Ordering::SeqCst));
     }
 
     #[cfg(target_os = "linux")]
@@ -1425,5 +1763,24 @@ mod tests {
         assert!(regions.line("click 100,100").await.ok);
         assert!(!regions.take_events().is_empty());
         assert!(grab.lock().unwrap().sent.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_grab_asks_for_the_window_under_the_pointer_it_reads() {
+        let (gated, grab) = grabbing(gates(|gates| gates.confirm_on_terminal_type = true));
+        gated.show(vec![focused(editor()), terminal(3)]);
+        {
+            let mut grab = grab.lock().unwrap();
+            grab.windows = vec![focused(editor()), terminal(3)];
+            grab.pointer = Some((800, 200));
+        }
+        gated.point_at(300, 200);
+        let paste = command("click", |cmd| cmd.button = Some("middle".into()));
+        let request = asked(gated.outcome("paste", &paste, &[]).await);
+        assert_eq!((request.gate(), request.window()), (InputGate::ConfirmOnTerminalType, WindowId(3)));
+        assert!(grab.lock().unwrap().sent.is_empty());
+        assert!(ran(gated.outcome("paste", &paste, &[request.approve()]).await).ok);
+        assert_eq!(grab.lock().unwrap().sent.len(), 1);
     }
 }
