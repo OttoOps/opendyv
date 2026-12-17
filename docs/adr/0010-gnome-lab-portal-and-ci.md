@@ -57,13 +57,13 @@ without blocking the merge.
 ## Consequences
 
 - The runner now asks for the overlay both before and after it sets
-  Xwayland's `DISPLAY`: the first must refuse for lack of `wlr-layer-shell`,
-  and the second must open the `xwayland` window. This closes the lab gap that
-  the last consequence of ADR-0009 names.
+  Xwayland's `DISPLAY`. The first request must refuse for lack of
+  `wlr-layer-shell`, and the second must open the `xwayland` window. This
+  closes the lab gap that the last consequence of ADR-0009 names.
 - The lab checks GNOME's portal capture, Mutter's EIS input and the XWayland
-  overlay together at 125%: a click on a drawing lands on the native Wayland
-  window beneath it at the logical position the client mapped. It does not
-  check `xdg-desktop-portal-gnome` or its dialogs; the native Ubuntu
+  overlay together at 125%, so a click on a drawing has to land on the native
+  Wayland window beneath it at the logical position the client mapped. It
+  does not check `xdg-desktop-portal-gnome` or its dialogs; the native Ubuntu
   checklist still covers consent.
 - Mutter could restrict who may call its screen cast and remote desktop
   APIs, as GNOME Shell does for `Shell.Screenshot`. The backend would then
