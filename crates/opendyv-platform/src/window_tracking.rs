@@ -348,6 +348,9 @@ pub struct WindowQuery {
     pub capability: WindowTrackingCapability,
     pub windows: Vec<WindowInfo>,
     pub shown_workspaces: Vec<ShownWorkspace>,
+    /// The tracker knows which window has keyboard focus, or that none has. When false, no
+    /// window may be marked focused, and rules that depend on focus assume the worst.
+    pub focus_known: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -360,6 +363,8 @@ pub enum SnapshotError {
     DuplicateStacking(u32),
     #[error("more than one window has keyboard focus")]
     MultipleFocused,
+    #[error("a window is marked focused in a reading without focus tracking")]
+    FocusWithoutTracking,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -372,6 +377,8 @@ pub enum WindowSourceUnavailable {
     IdentityOnly,
     #[error("the window snapshot is {age:?} old, past the {limit:?} limit")]
     Stale { age: Duration, limit: Duration },
+    #[error("window tracking cannot tell which window has keyboard focus")]
+    FocusUnknown,
 }
 
 /// One published tracker reading. A failed query is a snapshot whose capability is
@@ -383,6 +390,7 @@ pub struct WindowSnapshot {
     capability: WindowTrackingCapability,
     windows: Vec<WindowInfo>,
     focused: Option<WindowId>,
+    focus_known: bool,
     shown_workspaces: Vec<ShownWorkspace>,
 }
 
@@ -406,12 +414,16 @@ impl WindowSnapshot {
         if focused.next().is_some() {
             return Err(SnapshotError::MultipleFocused);
         }
+        if focus.is_some() && !query.focus_known {
+            return Err(SnapshotError::FocusWithoutTracking);
+        }
         Ok(Self {
             serial,
             taken_at: query.taken_at,
             capability: query.capability,
             windows,
             focused: focus,
+            focus_known: query.focus_known,
             shown_workspaces: query.shown_workspaces,
         })
     }
@@ -423,6 +435,7 @@ impl WindowSnapshot {
             capability: WindowTrackingCapability::Unavailable { reason: reason.into() },
             windows: Vec::new(),
             focused: None,
+            focus_known: false,
             shown_workspaces: Vec::new(),
         }
     }
@@ -456,8 +469,13 @@ impl WindowSnapshot {
         self.windows.iter().find(|window| window.id == id)
     }
 
-    pub fn focused(&self) -> Option<&WindowInfo> {
-        self.focused.and_then(|id| self.window(id))
+    /// The window with keyboard focus, `Ok(None)` when none has it, or an error when the tracker
+    /// cannot tell.
+    pub fn focused(&self) -> Result<Option<&WindowInfo>, WindowSourceUnavailable> {
+        if !self.focus_known {
+            return Err(WindowSourceUnavailable::FocusUnknown);
+        }
+        Ok(self.focused.and_then(|id| self.window(id)))
     }
 
     /// The topmost shown window containing the point, or `Ok(None)` over the bare desktop. A
@@ -881,11 +899,12 @@ impl<'a> Resolver<'a> {
             }
         }
         self.inherit(&mut decided, ProtectionReason::UnknownWindow, NEW_WINDOW_LABEL);
-        let focused_protected = self
-            .snapshot
-            .focused()
-            .and_then(|focused| windows.iter().position(|window| window.id == focused.id))
-            .is_some_and(|index| decided[index].is_some());
+        let focused_protected = match self.snapshot.focused() {
+            Ok(focused) => focused
+                .and_then(|focused| windows.iter().position(|window| window.id == focused.id))
+                .is_some_and(|index| decided[index].is_some()),
+            Err(_) => decided.iter().any(Option::is_some),
+        };
         let shown_protected =
             windows.iter().zip(&decided).any(|(window, protection)| window.is_shown() && protection.is_some());
         if focused_protected || shown_protected {
@@ -1020,6 +1039,7 @@ mod tests {
             capability: WindowTrackingCapability::Full,
             windows,
             shown_workspaces: Vec::new(),
+            focus_known: true,
         }
     }
 
@@ -1135,7 +1155,7 @@ mod tests {
         };
         let snapshot = WindowSnapshot::new(1, identity_only).unwrap();
         assert_eq!(snapshot.window_at(10, 10), Err(WindowSourceUnavailable::IdentityOnly));
-        assert_eq!(snapshot.focused().map(|window| window.id.0), Some(2));
+        assert_eq!(snapshot.focused().unwrap().map(|window| window.id.0), Some(2));
     }
 
     #[test]
@@ -1158,8 +1178,19 @@ mod tests {
             WindowQuery { capability: WindowTrackingCapability::Unavailable { reason: "x".into() }, ..query(vec![]) };
         assert_eq!(WindowSnapshot::new(1, unavailable), Err(SnapshotError::Unavailable));
 
+        let untracked = WindowQuery { focus_known: false, ..query(vec![window(1, 0, rect), focused(2, 1)]) };
+        assert_eq!(WindowSnapshot::new(1, untracked), Err(SnapshotError::FocusWithoutTracking));
+
         let snapshot = snapshot(vec![window(1, 0, rect), focused(2, 1)]);
-        assert_eq!(snapshot.focused().map(|window| window.id.0), Some(2));
+        assert_eq!(snapshot.focused().unwrap().map(|window| window.id.0), Some(2));
+        let unfocused = WindowSnapshot::new(1, query(vec![window(1, 0, rect)])).unwrap();
+        assert_eq!(unfocused.focused(), Ok(None));
+        let unknown = WindowSnapshot::new(1, WindowQuery { focus_known: false, ..query(vec![window(1, 0, rect)]) });
+        assert_eq!(unknown.unwrap().focused(), Err(WindowSourceUnavailable::FocusUnknown));
+        assert_eq!(
+            WindowSnapshot::failed(2, Instant::now(), "lost").focused(),
+            Err(WindowSourceUnavailable::FocusUnknown)
+        );
     }
 
     #[test]
@@ -1445,7 +1476,11 @@ mod tests {
         assert_eq!(reasons(&set), [(1, ProtectionReason::DeniedApp)]);
 
         let focused_vault = WindowInfo { is_focused: true, ..vault(false) };
-        let set = resolve(&policy, &snapshot(vec![tooltip, focused_vault, editor]));
+        let set = resolve(&policy, &snapshot(vec![tooltip.clone(), focused_vault, editor.clone()]));
+        assert_eq!(reasons(&set), [(1, ProtectionReason::DeniedApp), (9, ProtectionReason::UnownedPopup)]);
+
+        let untracked = WindowQuery { focus_known: false, ..query(vec![tooltip, vault(false), editor]) };
+        let set = resolve(&policy, &WindowSnapshot::new(1, untracked).unwrap());
         assert_eq!(reasons(&set), [(1, ProtectionReason::DeniedApp), (9, ProtectionReason::UnownedPopup)]);
     }
 
