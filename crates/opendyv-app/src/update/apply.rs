@@ -15,25 +15,40 @@ use super::install::Standalone;
 use super::release::{Asset, Releases};
 use super::{archive, verify};
 
-pub(super) async fn apply(install: Standalone, releases: &Releases, asset: &Asset, version: &Version) -> Result<()> {
+/// Resolves when the user interrupts or terminates the command. Registering replaces the default
+/// action of these signals for the rest of the process, so only the CLI calls it.
+pub(super) fn signals() -> io::Result<impl Future<Output = ()>> {
     #[cfg(unix)]
-    let interrupted = {
+    {
         use tokio::signal::unix::{SignalKind, signal};
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
         let mut hangup = signal(SignalKind::hangup())?;
-        async move {
+        Ok(async move {
             tokio::select! {
                 _ = interrupt.recv() => (),
                 _ = terminate.recv() => (),
                 _ = hangup.recv() => (),
             }
-        }
-    };
+        })
+    }
     #[cfg(windows)]
-    let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
-    #[cfg(windows)]
-    let interrupted = ctrl_c.recv();
+    {
+        let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
+        Ok(async move {
+            ctrl_c.recv().await;
+        })
+    }
+}
+
+pub(super) async fn apply(
+    install: Standalone,
+    releases: &Releases,
+    asset: &Asset,
+    version: &Version,
+    interrupted: impl Future<Output = ()>,
+    mut note: impl FnMut(&'static str),
+) -> Result<()> {
     tokio::pin!(interrupted);
 
     #[cfg(unix)]
@@ -53,7 +68,7 @@ pub(super) async fn apply(install: Standalone, releases: &Releases, asset: &Asse
         _ = &mut interrupted => bail!("update interrupted"),
         result = releases.download(asset, &path) => result?,
     }
-    verify::provenance(&path, &mut interrupted).await?;
+    verify::provenance(&path, &mut interrupted, &mut note).await?;
     let probe = scratch.path().join(format!("opendyv{}", std::env::consts::EXE_SUFFIX));
     let mut file = File::create_new(&probe)?;
     archive::extract(&path, &asset.name, &mut file).context("cannot extract opendyv")?;

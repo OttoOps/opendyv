@@ -2,9 +2,10 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
 use opendyv_auth::{AuthSource, Credentials, resolve_credentials};
 use opendyv_protocol::{ClientEvent, CloseReason, CommandKind, MAX_EVENT_BYTES, SafetyOutcome};
+use semver::Version;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -16,15 +17,29 @@ use crate::runner::{
     ConfirmHandler, ConfirmResponse, RunOptions, SessionEvent, SessionHooks, ShutdownReason, command_kind_label,
     run_with_hooks,
 };
+use crate::update::{self, Installed, check};
 use crate::{DoctorReport, collect_diagnostics, inspect_doctor_auth};
 
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE: usize = 8 * MAX_EVENT_BYTES;
 
 fn tools() -> Value {
+    let none = json!({"type":"object","properties":{},"additionalProperties":false});
     json!({"tools":[
         {"name":"opendyv_doctor","description":"Check local platform and sign-in readiness.",
-         "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+         "inputSchema":none},
+        {"name":"opendyv_update_check",
+         "description":"Look up the latest opendyv release and say how this installation updates.",
+         "inputSchema":none,"annotations":{"readOnlyHint":true,"openWorldHint":true}},
+        {"name":"opendyv_update_dismiss",
+         "description":"Hide the opendyv update notice on the screen overlay and in the CLI until a newer release is out.",
+         "inputSchema":none,
+         "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+        {"name":"opendyv_update",
+         "description":"Install the latest opendyv release over this standalone binary, or return the package manager's \
+             update instructions. Restart the MCP server afterwards to run the new version.",
+         "inputSchema":none,
+         "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}},
         {"name":"skydive_task","description":"Run one Skydive desktop task. Can control the desktop unless started with --dry-run.",
          "inputSchema":{"type":"object","properties":{
              "prompt":{"type":"string","minLength":1,"maxLength":MAX_EVENT_BYTES,"pattern":r"\S",
@@ -337,6 +352,140 @@ async fn doctor(output: Output, id: Value) {
     output.tool(&id, DoctorReport::new(platform, auth, privacy).to_mcp_json(), false);
 }
 
+fn installed() -> Version {
+    Version::parse(env!("CARGO_PKG_VERSION")).expect("package version is semver")
+}
+
+async fn check_update(restart: Option<Version>) -> Result<Value> {
+    if update::packaged()? {
+        bail!(update::STORE);
+    }
+    let installed = installed();
+    let release = check::check_now().await?;
+    let latest = release.latest;
+    let available = latest > installed && restart.as_ref().is_none_or(|pending| latest > *pending);
+    let (install, manager) = match release.install {
+        Some(check::InstallKind::Standalone) => ("standalone", None),
+        Some(check::InstallKind::Managed(manager)) => ("managed", Some(manager)),
+        None => ("unknown", None),
+    };
+    let next_step = next_step(available, restart.as_ref(), manager);
+    Ok(json!({
+        "installed": installed.to_string(),
+        "latest": latest.to_string(),
+        "update_available": available,
+        "notice_dismissed": check::dismissed(&latest),
+        "install": install,
+        "manager": manager,
+        "restart_required": restart.is_some(),
+        "next_step": next_step,
+        "save_error": release.unsaved,
+    }))
+}
+
+fn next_step(available: bool, restart: Option<&Version>, manager: Option<&str>) -> Option<String> {
+    match (restart, manager) {
+        (Some(pending), _) => Some(restart_line(pending, "is installed")),
+        _ if !available => None,
+        (None, Some(manager)) => Some(update::managed_instructions(manager)),
+        (None, None) => Some("Call opendyv_update to install it.".to_owned()),
+    }
+}
+
+fn restart_line(version: &Version, state: &str) -> String {
+    format!("opendyv {version} {state}. Restart the opendyv MCP server to run it.")
+}
+
+async fn install_update(
+    restart: Option<Version>,
+    interrupted: oneshot::Receiver<()>,
+) -> Result<(Value, Option<Version>)> {
+    if let Some(pending) = restart {
+        let message = restart_line(&pending, "is already installed");
+        let data = json!({"outcome":"restart_required","latest":pending.to_string(),"restart_required":true,
+            "message":message});
+        return Ok((data, None));
+    }
+    if update::packaged()? {
+        bail!(update::STORE);
+    }
+    let (installed, latest, outcome) = update::install_latest(async {
+        let _ = interrupted.await;
+    })
+    .await?;
+    let (installed, version) = (installed.to_string(), latest.to_string());
+    Ok(match outcome {
+        Installed::Current => {
+            let data = json!({"outcome":"up_to_date","installed":installed,"latest":version,"restart_required":false,
+                "message":"opendyv is up to date."});
+            (data, None)
+        }
+        Installed::Managed(manager) => {
+            let data = json!({"outcome":"managed","installed":installed,"latest":version,"manager":manager,
+                "restart_required":false,"message":update::managed_instructions(manager)});
+            (data, None)
+        }
+        Installed::Updated(provenance) => {
+            let message = format!("Updated opendyv to {latest}. Restart the opendyv MCP server to run it.");
+            let data = json!({"outcome":"updated","installed":installed,"latest":version,"provenance":provenance,
+                "restart_required":true,"message":message});
+            (data, Some(latest))
+        }
+    })
+}
+
+fn dismiss_update() -> (Value, bool) {
+    let Some(update) = check::available().filter(|update| !update.dismissed) else {
+        return (json!({"dismissed":null,"message":"No update notice to dismiss."}), false);
+    };
+    let latest = update.latest.to_string();
+    match check::dismiss(&update.latest) {
+        Ok(()) => (json!({"dismissed":latest,"message":format!("Dismissed the notice for opendyv {latest}.")}), false),
+        Err(err) => (json!({"dismissed":null,"error":format!("{err:#}")}), true),
+    }
+}
+
+/// An update check or install. Dropping `cancel` interrupts it; an install stops only where
+/// `opendyv update` stops on a signal, so it never leaves a partly written binary.
+struct Upkeep {
+    id: Value,
+    cancel: Option<oneshot::Sender<()>>,
+    job: Pin<Box<dyn Future<Output = Option<Version>>>>,
+}
+
+impl Upkeep {
+    fn start(id: Value, install: bool, restart: Option<Version>, output: Output) -> Self {
+        let (cancel, cancelled) = oneshot::channel();
+        let work = tokio::spawn(async move {
+            if install {
+                return install_update(restart, cancelled).await;
+            }
+            tokio::select! {
+                result = check_update(restart) => result.map(|data| (data, None)),
+                _ = cancelled => Err(anyhow!("update check cancelled")),
+            }
+        });
+        let request = id.clone();
+        let job = Box::pin(async move {
+            match work.await {
+                Ok(Ok((data, installed))) => {
+                    output.tool(&request, data, false);
+                    installed
+                }
+                Ok(Err(err)) => {
+                    output.tool(&request, json!({"error":format!("{err:#}")}), true);
+                    None
+                }
+                Err(_) => {
+                    output.error(&request, -32603, "Update task failed");
+                    None
+                }
+            }
+        });
+        Self { id, cancel: Some(cancel), job }
+    }
+}
+
 struct Server {
     options: RunOptions,
     output: Output,
@@ -344,6 +493,8 @@ struct Server {
     initialized: bool,
     active: Option<Active>,
     doctor: Option<Job>,
+    upkeep: Option<Upkeep>,
+    restart: Option<Version>,
 }
 
 impl Server {
@@ -373,6 +524,12 @@ impl Server {
             {
                 stop(&active.stop, "cancelled");
             }
+            if method == "notifications/cancelled"
+                && let Some(upkeep) = &mut self.upkeep
+                && params["requestId"] == upkeep.id
+            {
+                upkeep.cancel.take();
+            }
             return;
         };
         if !id.is_string() && !id.is_number() {
@@ -401,6 +558,20 @@ impl Server {
                             return output.error(id, -32000, "Diagnostics busy");
                         }
                         self.doctor = Some(Box::pin(doctor(output.clone(), id.clone())));
+                    }
+                    Some(name @ ("opendyv_update_check" | "opendyv_update")) if args == &empty => {
+                        if self.upkeep.is_some() {
+                            return output.error(id, -32000, "Update busy");
+                        }
+                        let install = name == "opendyv_update";
+                        self.upkeep = Some(Upkeep::start(id.clone(), install, self.restart.clone(), output.clone()));
+                    }
+                    Some("opendyv_update_dismiss") if args == &empty => {
+                        if self.upkeep.is_some() {
+                            return output.error(id, -32000, "Update busy");
+                        }
+                        let (data, error) = dismiss_update();
+                        output.tool(id, data, error);
                     }
                     Some("skydive_task") => {
                         let Some(args) = TaskArgs::parse(args) else {
@@ -449,7 +620,16 @@ async fn serve<F: Future<Output = Result<()>> + 'static>(
     {
         output.remember(&creds);
     }
-    let mut server = Server { options, output, elicitation: None, initialized: false, active: None, doctor: None };
+    let mut server = Server {
+        options,
+        output,
+        elicitation: None,
+        initialized: false,
+        active: None,
+        doctor: None,
+        upkeep: None,
+        restart: None,
+    };
     let write = async {
         while let Some(message) = queue.recv().await {
             let mut line = serde_json::to_vec(&message)?;
@@ -468,6 +648,10 @@ async fn serve<F: Future<Output = Result<()>> + 'static>(
             _ = failure.changed() => break Err(anyhow::anyhow!("MCP output queue full")),
             _ = async { server.active.as_mut().unwrap().job.as_mut().await }, if server.active.is_some() => server.active = None,
             _ = async { server.doctor.as_mut().unwrap().as_mut().await }, if server.doctor.is_some() => server.doctor = None,
+            installed = async { server.upkeep.as_mut().unwrap().job.as_mut().await }, if server.upkeep.is_some() => {
+                server.upkeep = None;
+                server.restart = installed.or(server.restart.take());
+            }
             read = bounded.read_until(b'\n', &mut line) => {
                 match read {
                     Ok(0) => break Ok(()),
@@ -484,19 +668,33 @@ async fn serve<F: Future<Output = Result<()>> + 'static>(
             }
         }
     };
-    if let Some(active) = server.active.take() {
-        stop(&active.stop, "cancelled");
-        active.job.await;
-    }
-    if let Some(doctor) = server.doctor.take() {
-        doctor.await;
-    }
+    wind_down(server.active.take(), server.doctor.take(), server.upkeep.take()).await;
     drop(server);
     result?;
     write.await
 }
 
+/// Interrupts an update before waiting on the task and the doctor, whose teardown can take long
+/// enough for the update to replace the binary.
+async fn wind_down(active: Option<Active>, doctor: Option<Job>, upkeep: Option<Upkeep>) {
+    let upkeep = upkeep.map(|mut upkeep| {
+        upkeep.cancel.take();
+        upkeep.job
+    });
+    if let Some(active) = active {
+        stop(&active.stop, "cancelled");
+        active.job.await;
+    }
+    if let Some(doctor) = doctor {
+        doctor.await;
+    }
+    if let Some(job) = upkeep {
+        job.await;
+    }
+}
+
 pub async fn run(opts: RunOptions) -> Result<()> {
+    check::refresh_in_background();
     serve(opts, BufReader::new(tokio::io::stdin()), tokio::io::stdout(), session).await
 }
 
@@ -586,6 +784,62 @@ mod tests {
             let (server, ()) = tokio::join!(run, client);
             server.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn update_tools_take_no_arguments() {
+        let (mut writer, input) = duplex(4096);
+        let (output, response) = duplex(4096);
+        let mut lines = BufReader::new(response).lines();
+        let run =
+            serve(options(&[]), BufReader::new(input), output, |_, _, _, _| async { panic!("unexpected session") });
+        let client = async {
+            let init =
+                json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}});
+            send(&mut writer, init).await;
+            read(&mut lines).await;
+            send(&mut writer, json!({"method":"notifications/initialized"})).await;
+            for (id, name) in [(2, "opendyv_update_check"), (3, "opendyv_update_dismiss"), (4, "opendyv_update")] {
+                let call =
+                    json!({"id":id,"method":"tools/call","params":{"name":name,"arguments":{"version":"v1.0.0"}}});
+                send(&mut writer, call).await;
+                assert_eq!(read(&mut lines).await["error"]["code"], -32602, "{name}");
+            }
+            drop(writer);
+        };
+        let (server, ()) = tokio::join!(run, client);
+        server.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_interrupts_an_update_before_waiting_on_other_jobs() {
+        let (cancel, cancelled) = oneshot::channel::<()>();
+        let (stopped, update_stopped) = oneshot::channel();
+        let work = tokio::spawn(async move {
+            let _ = cancelled.await;
+            let _ = stopped.send(());
+        });
+        let update: Pin<Box<dyn Future<Output = Option<Version>>>> = Box::pin(async move {
+            let _ = work.await;
+            None
+        });
+        let upkeep = Upkeep { id: json!(1), cancel: Some(cancel), job: update };
+        let doctor: Job = Box::pin(async move {
+            let _ = update_stopped.await;
+        });
+        timeout(Duration::from_secs(5), wind_down(None, Some(doctor), Some(upkeep)))
+            .await
+            .expect("the update ran on while the doctor's teardown was awaited");
+    }
+
+    #[test]
+    fn a_pending_restart_comes_before_any_newer_release() {
+        let pending = Version::new(0, 2, 0);
+        let restart = "opendyv 0.2.0 is installed. Restart the opendyv MCP server to run it.";
+        assert_eq!(next_step(true, Some(&pending), None).as_deref(), Some(restart));
+        assert_eq!(next_step(false, Some(&pending), None).as_deref(), Some(restart));
+        assert_eq!(next_step(true, None, None).as_deref(), Some("Call opendyv_update to install it."));
+        assert_eq!(next_step(false, None, Some("snap")), None);
     }
 
     async fn exercise(case: &'static str) {

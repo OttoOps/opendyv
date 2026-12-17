@@ -62,7 +62,11 @@ fn absent(program: &std::ffi::OsStr) -> bool {
     })
 }
 
-pub(super) async fn provenance(archive: &Path, stop: &mut (impl Future + Unpin)) -> Result<()> {
+pub(super) async fn provenance(
+    archive: &Path,
+    stop: &mut (impl Future + Unpin),
+    note: &mut impl FnMut(&'static str),
+) -> Result<()> {
     let program = env::var_os("OPENDYV_GH").filter(|s| !s.is_empty()).unwrap_or_else(|| "gh".into());
     let gh = || {
         let mut command = Command::new(&program);
@@ -71,7 +75,7 @@ pub(super) async fn provenance(archive: &Path, stop: &mut (impl Future + Unpin))
     };
     let version = match output(stop, gh().arg("--version")).await {
         Err(e) if e.kind() == io::ErrorKind::NotFound && absent(&program) => {
-            println!("Skipped provenance verification because gh is not installed.");
+            note("Skipped provenance verification because gh is not installed.");
             return Ok(());
         }
         result => result.context("cannot run gh --version")?,
@@ -97,7 +101,7 @@ pub(super) async fn provenance(archive: &Path, stop: &mut (impl Future + Unpin))
                 && config.stdout.is_empty()
                 && config.stderr.trim_ascii() == b"could not find key \"user\""
             {
-                println!("Skipped provenance verification because gh is not signed in to github.com.");
+                note("Skipped provenance verification because gh is not signed in to github.com.");
                 return Ok(());
             }
         }
@@ -111,7 +115,7 @@ pub(super) async fn provenance(archive: &Path, stop: &mut (impl Future + Unpin))
     .await
     .context("cannot run gh attestation verify")?;
     ensure!(result.status.success(), "build provenance verification failed (gh attestation verify)");
-    println!("Verified build provenance for OttoOps/opendyv.");
+    note("Verified build provenance for OttoOps/opendyv.");
     Ok(())
 }
 
