@@ -1,6 +1,6 @@
 use opendyv_platform::{
-    AppMatch, AppPolicyMode, AppRule, Hotkey, InputGate, NormalizedRect, PolicyEdit, PrivacyProfile, RegionKind,
-    RegionMask, RuleMode, RuleScope, Shield,
+    AppMatch, AppPolicyMode, AppRule, Hotkey, InputGate, LensScope, LensTarget, NormalizedRect, PolicyEdit,
+    PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope, Shield, WindowId, WindowSnapshot,
 };
 
 use crate::preferences::CliPrivacy;
@@ -56,6 +56,115 @@ pub struct PrivacyArgs {
     #[arg(long, value_name = "FILE", value_parser = parse_secret_patterns, help_heading = "Privacy",
         help = "Enable secret masking and add literal or regex patterns from a local JSON array")]
     secret_patterns_file: Option<SecretPatterns>,
+}
+
+#[derive(Debug, Default, Clone, clap::Args)]
+pub struct LensArgs {
+    #[arg(long, value_name = "APP|WINDOW_ID|portal", value_parser = parse_app_lens, group = "lens",
+          conflicts_with_all = ["workspace_lens", "no_video", "ghost"], help_heading = "Privacy",
+          help = "Share only one app's windows, by [FIELD=]ID as for --deny-app, or one window by its id; `portal` picks a window in the desktop portal, watch-only")]
+    app_lens: Option<LensRequest>,
+    #[arg(long, value_name = "NAME|INDEX", value_parser = parse_workspace_lens, group = "lens",
+          conflicts_with_all = ["no_video", "ghost"], help_heading = "Privacy",
+          help = "Share only one workspace, by its name or number")]
+    workspace_lens: Option<LensRequest>,
+    #[arg(
+        long,
+        requires = "lens",
+        help_heading = "Privacy",
+        help = "Also share the dialogs, menus and other child windows of the windows a lens shares"
+    )]
+    lens_children: bool,
+}
+
+/// What `--app-lens` or `--workspace-lens` asked to share, before the session's window tracker
+/// names the windows it means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LensRequest {
+    Window(WindowId),
+    App(AppMatcher),
+    Workspace(String),
+    Portal,
+}
+
+/// The lens a session asked for, as the command line gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LensChoice {
+    pub request: LensRequest,
+    pub children: bool,
+}
+
+/// The lens a session runs with: one on its desktop, or the window a portal streams.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionLens {
+    Desktop(LensScope),
+    Portal,
+}
+
+impl LensArgs {
+    pub fn choice(&self) -> Option<LensChoice> {
+        let request = self.app_lens.clone().or_else(|| self.workspace_lens.clone())?;
+        Some(LensChoice { request, children: self.lens_children })
+    }
+}
+
+impl LensChoice {
+    pub fn is_portal(&self) -> bool {
+        self.request == LensRequest::Portal
+    }
+
+    pub fn flag(&self) -> &'static str {
+        if matches!(self.request, LensRequest::Workspace(_)) { "--workspace-lens" } else { "--app-lens" }
+    }
+
+    /// Names the windows this lens means in `snapshot`. A window id must name a window in it, an
+    /// app must have a window in it, and a workspace must be shown or hold a window in it. An app
+    /// with no FIELD= matches by the first identity field, in `--deny-app` order, that any of its
+    /// windows carries.
+    pub fn resolve(&self, snapshot: &WindowSnapshot) -> Result<SessionLens, String> {
+        let flag = self.flag();
+        let target = match &self.request {
+            LensRequest::Portal if self.children => {
+                return Err(format!(
+                    "{flag}: --lens-children needs a window, app or workspace lens, since the portal streams only the window you pick"
+                ));
+            }
+            LensRequest::Portal => return Ok(SessionLens::Portal),
+            LensRequest::Window(id) => {
+                snapshot.window(*id).ok_or_else(|| format!("{flag}: no window {id} is open on this desktop"))?;
+                LensTarget::Window(*id)
+            }
+            LensRequest::App(app) => {
+                let fields = app.field.map_or(AppField::ALL.to_vec(), |field| vec![field]);
+                let matcher = fields
+                    .into_iter()
+                    .map(|field| field.matcher(&app.value))
+                    .find(|matcher| snapshot.windows().iter().any(|window| matcher.matches(&window.identity())))
+                    .ok_or_else(|| {
+                        format!("{flag}: no window of that app is open on this desktop; start the app first")
+                    })?;
+                LensTarget::App(matcher)
+            }
+            LensRequest::Workspace(name) => {
+                let mut known: Vec<&str> = snapshot
+                    .shown_workspaces()
+                    .iter()
+                    .map(|shown| shown.name.as_str())
+                    .chain(snapshot.windows().iter().filter_map(|window| window.workspace.as_deref()))
+                    .collect();
+                known.sort_unstable();
+                known.dedup();
+                if !known.contains(&name.as_str()) {
+                    let known = if known.is_empty() { "none".to_owned() } else { known.join(", ") };
+                    return Err(format!(
+                        "{flag}: no workspace {name:?} is shown or holds a window on this desktop (known: {known})"
+                    ));
+                }
+                LensTarget::Workspace(name.clone())
+            }
+        };
+        Ok(SessionLens::Desktop(LensScope { target, children: self.children }))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +387,33 @@ fn parse_app(raw: &str) -> Result<AppMatcher, String> {
         return Err("expected an app identity".into());
     }
     Ok(AppMatcher { field, value: value.to_owned() })
+}
+
+fn parse_app_lens(raw: &str) -> Result<LensRequest, String> {
+    let raw = raw.trim();
+    if raw == "portal" {
+        return Ok(LensRequest::Portal);
+    }
+    let window = raw.strip_prefix("window=").map(str::trim);
+    let id = window.unwrap_or(raw);
+    let parsed = match id.strip_prefix("0x").or_else(|| id.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) => id.parse().ok(),
+        None => None,
+    };
+    match (parsed, window) {
+        (Some(id), _) => Ok(LensRequest::Window(WindowId(id))),
+        (None, Some(_)) => Err("expected window=ID with a decimal or 0x hexadecimal window id".into()),
+        (None, None) => parse_app(raw).map(LensRequest::App),
+    }
+}
+
+fn parse_workspace_lens(raw: &str) -> Result<LensRequest, String> {
+    let name = raw.trim();
+    if name.is_empty() || name.contains(['\n', '\0']) {
+        return Err("expected a single-line workspace name or number".into());
+    }
+    Ok(LensRequest::Workspace(name.to_owned()))
 }
 
 fn parse_title(raw: &str) -> Result<String, String> {
@@ -546,5 +682,123 @@ mod tests {
         let profile =
             PolicyEdit::SwitchProfile(PrivacyProfile::Coding, Box::new(PrivacyProfile::Coding.template().unwrap()));
         assert_eq!(flag_of(&profile), "--privacy-profile");
+    }
+
+    fn lens_of(argv: &[&str]) -> Result<Option<LensChoice>, String> {
+        let cli = Cli::try_parse_from(argv).map_err(|error| error.to_string())?;
+        Ok(match cli.command {
+            Commands::Run(args) | Commands::Gui(crate::GuiArgs { args, .. }) => RunOptions::from(args).privacy.lens,
+            Commands::Mcp(args) => RunOptions::from(args).privacy.lens,
+            _ => unreachable!(),
+        })
+    }
+
+    fn lens(request: LensRequest, children: bool) -> Option<LensChoice> {
+        Some(LensChoice { request, children })
+    }
+
+    #[test]
+    fn lens_flags_reach_the_session_on_run_gui_and_mcp() {
+        let editor = AppMatcher { field: None, value: "org.example.Editor".into() };
+        let wm_class = AppMatcher { field: Some(AppField::WmClass), value: "Editor".into() };
+        let cases: [(&[&str], Option<LensChoice>); 8] = [
+            (&[], None),
+            (&["--app-lens", "org.example.Editor"], lens(LensRequest::App(editor), false)),
+            (&["--app-lens", "wm_class=Editor", "--lens-children"], lens(LensRequest::App(wm_class), true)),
+            (&["--app-lens", "4194307"], lens(LensRequest::Window(WindowId(4_194_307)), false)),
+            (&["--app-lens", "0x400003"], lens(LensRequest::Window(WindowId(0x40_0003)), false)),
+            (&["--app-lens", "window=12"], lens(LensRequest::Window(WindowId(12)), false)),
+            (&["--app-lens", "portal"], lens(LensRequest::Portal, false)),
+            (&["--workspace-lens", " mail "], lens(LensRequest::Workspace("mail".into()), false)),
+        ];
+        for subcommand in ["run", "gui", "mcp"] {
+            for (flags, expected) in &cases {
+                let argv = [&["opendyv", subcommand][..], flags].concat();
+                assert_eq!(&lens_of(&argv).unwrap(), expected, "{argv:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn lens_flags_refuse_bad_targets_and_each_other() {
+        let refused: [(&[&str], &str); 9] = [
+            (&["--app-lens", "org.example.Editor", "--workspace-lens", "1"], "--workspace-lens"),
+            (&["--app-lens", "title=Editor"], "--app-lens"),
+            (&["--app-lens", "window=editor"], "window=ID"),
+            (&["--app-lens", " "], "--app-lens"),
+            (&["--workspace-lens", ""], "--workspace-lens"),
+            (&["--lens-children"], "--lens-children"),
+            (&["--app-lens", "portal", "--no-video"], "--no-video"),
+            (&["--workspace-lens", "1", "--no-video"], "--no-video"),
+            (&["--app-lens", "org.example.Editor", "--ghost"], "--ghost"),
+        ];
+        for (flags, named) in refused {
+            let argv = [&["opendyv", "run"][..], flags].concat();
+            let error = lens_of(&argv).unwrap_err();
+            assert!(error.contains(named), "{flags:?}: {error}");
+        }
+        let exec = Cli::try_parse_from(["opendyv", "exec", "--app-lens", "portal", "click 1,1"]).unwrap_err();
+        assert!(exec.to_string().contains("--app-lens"), "exec streams no video to crop: {exec}");
+    }
+
+    fn reading(windows: Vec<opendyv_platform::WindowInfo>, shown: &[&str]) -> WindowSnapshot {
+        let shown_workspaces = shown
+            .iter()
+            .map(|name| opendyv_platform::ShownWorkspace {
+                name: (*name).into(),
+                bounds: opendyv_platform::WindowRect::new(0, 0, 1280, 720),
+            })
+            .collect();
+        let query = opendyv_platform::WindowQuery {
+            taken_at: std::time::Instant::now(),
+            capability: opendyv_platform::WindowTrackingCapability::Full,
+            windows,
+            shown_workspaces,
+            focus_known: true,
+            popups_known: true,
+        };
+        WindowSnapshot::new(1, query).unwrap()
+    }
+
+    fn window(id: u64, wm_class: &str, workspace: &str) -> opendyv_platform::WindowInfo {
+        opendyv_platform::WindowInfo {
+            id: WindowId(id),
+            wm_class: Some(wm_class.into()),
+            workspace: Some(workspace.into()),
+            bounds: opendyv_platform::WindowRect::new(10 * id as i32, 0, 100, 100),
+            z_index: id as u32,
+            is_visible: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_lens_names_the_windows_the_tracker_reads() {
+        let snapshot = reading(vec![window(1, "Editor", "1"), window(2, "Mail", "mail")], &["1"]);
+        let resolve = |flags: &[&str]| {
+            let argv = [&["opendyv", "run"][..], flags].concat();
+            lens_of(&argv).unwrap().unwrap().resolve(&snapshot)
+        };
+        let desktop = |target, children| Ok(SessionLens::Desktop(LensScope { target, children }));
+        let wm_class = |value: &str| LensTarget::App(AppMatch { wm_class: Some(value.into()), ..AppMatch::default() });
+
+        assert_eq!(resolve(&["--app-lens", "Editor"]), desktop(wm_class("Editor"), false));
+        assert_eq!(resolve(&["--app-lens", "wm_class=Mail", "--lens-children"]), desktop(wm_class("Mail"), true));
+        assert_eq!(resolve(&["--app-lens", "2"]), desktop(LensTarget::Window(WindowId(2)), false));
+        assert_eq!(resolve(&["--workspace-lens", "1"]), desktop(LensTarget::Workspace("1".into()), false));
+        assert_eq!(resolve(&["--workspace-lens", "mail"]), desktop(LensTarget::Workspace("mail".into()), false));
+        assert_eq!(resolve(&["--app-lens", "portal"]), Ok(SessionLens::Portal));
+
+        let refused: [(&[&str], &str); 5] = [
+            (&["--app-lens", "app_id=Editor"], "no window of that app"),
+            (&["--app-lens", "org.example.Vault"], "no window of that app"),
+            (&["--app-lens", "3"], "no window 0x3 is open"),
+            (&["--workspace-lens", "3"], "known: 1, mail"),
+            (&["--app-lens", "portal", "--lens-children"], "--lens-children"),
+        ];
+        for (flags, why) in refused {
+            let error = resolve(flags).unwrap_err();
+            assert!(error.starts_with(flags[0]) && error.contains(why), "{flags:?}: {error}");
+        }
     }
 }

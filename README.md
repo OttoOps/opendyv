@@ -122,6 +122,7 @@ binaries with a Developer ID and has Apple notarize them.
 | Sessions | ✅ Linux sessions | Sign in, stream H.264 video and control the desktop on X11 or Wayland. The client rechecks the display layout before sending input. |
 | | 🆕 Ghost desktops | Skydive works in a [private Sway desktop](https://ottoops.com/opendyv/platforms.html#ghost-desktops) while you keep yours. See the [launch options](https://ottoops.com/opendyv/cli.html#ghost-desktop-options). Linux only. |
 | | 🚧 Fork sessions | 0.22 adds checkpoint, export and recovery of fork workspaces. You can start a fork once the branch runner, GUI and CLI land in [#156](https://github.com/OttoOps/opendyv/issues/156). |
+| | 🆕 App Lens | [`--app-lens` and `--workspace-lens`](https://ottoops.com/opendyv/cli.html#app-lens) share one app, window or workspace and refuse input outside it, on X11 and Sway. `--app-lens portal` shares one window watch-only on other Wayland desktops. |
 | Launcher | ✅ Launcher | Paste prompts on Wayland and preview streamed drawings and text labels. |
 | | 🆕 Sharing choices | The [launcher](https://ottoops.com/opendyv/cli.html#opendyv-gui) says whether you share your screen, microphone or both before you connect. |
 | Automation | 🆕 Procedures | [Teach, run and verify](https://ottoops.com/opendyv/cli.html#opendyv-procedure) recorded procedures from the CLI or the launcher. |

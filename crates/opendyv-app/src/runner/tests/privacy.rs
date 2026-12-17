@@ -33,7 +33,8 @@ fn capturer(frames: usize, fps: u32) -> H264ScreenCapturer {
 
 fn start(provider: Arc<PrivacyMaskProvider>, frames: usize) -> SessionCapture {
     let video = capturer(frames + 1, FPS);
-    SessionCapture::start(video, display(), false, (Arc::default(), None), provider, &AtomicBool::new(false)).unwrap()
+    SessionCapture::start(video, display(), false, (Arc::default(), None), provider, None, &AtomicBool::new(false))
+        .unwrap()
 }
 
 fn masking(policy: &PrivacyPolicyHandle) -> Arc<PrivacyMaskProvider> {
@@ -336,7 +337,7 @@ async fn a_bracket_wait_cancelled_at_shutdown_is_not_a_fault() {
         let windows = WindowSnapshotPublisher::new();
         windows.publish_query(no_windows(true));
         let provider = Arc::new(PrivacyMaskProvider::new(policy).with_windows(windows));
-        SessionCapture::start(capturer(2, 1), display(), false, (Arc::default(), None), provider, cancel)
+        SessionCapture::start(capturer(2, 1), display(), false, (Arc::default(), None), provider, None, cancel)
     };
 
     let cancel = Arc::new(AtomicBool::new(false));
