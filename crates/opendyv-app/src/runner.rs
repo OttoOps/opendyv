@@ -960,6 +960,9 @@ impl SessionPrivacy {
             PrivacyError::Flag { .. } => anyhow!("{UNUSABLE_FLAGS}: {error}. {FLAGS_ONLY_RESTRICT}"),
             PrivacyError::Preferences(_) | PrivacyError::Profile(_) => anyhow!(UNUSABLE_PREFERENCES),
         })?;
+        if let Some(masks) = &options.launcher_masks {
+            masks.apply(&policy).map_err(|refusal| anyhow!("Cannot apply the launcher's mask zones: {refusal}"))?;
+        }
         let curtain = options
             .launcher_curtain
             .as_ref()
@@ -5156,6 +5159,12 @@ where
     .await
 }
 
+/// The display a launched session captures, with the input backend a live session forces.
+pub(crate) fn launch_display(dry_run: bool, no_video: bool) -> Result<(Option<InputBackendKind>, DisplayInfo)> {
+    let force_backend = (!dry_run).then(|| detect_input_backend(detect_display_server()));
+    Ok((force_backend, session_display(force_backend, no_video, list_displays_detailed())?))
+}
+
 fn session_display(
     backend: Option<InputBackendKind>,
     no_video: bool,
@@ -5358,8 +5367,7 @@ async fn run_on_desktop(
             (target.executor_config(opts.dry_run), ghost.preview, desktop.map(|desktop| (desktop, ghost.launch)))
         }
         None => {
-            let force_backend = (!opts.dry_run).then(|| detect_input_backend(detect_display_server()));
-            let display = session_display(force_backend, opts.no_video, list_displays_detailed())?;
+            let (force_backend, display) = launch_display(opts.dry_run, opts.no_video)?;
             let config = ExecutorConfig { dry_run: opts.dry_run, display, ghost: None, force_backend, privacy: None };
             (config, GhostPreview::default(), None)
         }

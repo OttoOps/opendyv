@@ -6,17 +6,19 @@ use anyhow::{Result, bail, ensure};
 use eframe::egui;
 use opendyv_platform::privacy::{SecretPattern, SecretPatterns};
 use opendyv_platform::{
-    Hotkey, InputGate, PolicyEdit, PolicyLock, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, Shield,
+    DisplayInfo, Hotkey, InputGate, PolicyEdit, PolicyLock, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile,
+    Shield,
 };
 
 use crate::preferences::{
-    CliPrivacy, LauncherPolicy, LauncherSlot, Preferences, ProfileEdit, ProfileEditError, preferences_path,
+    CliPrivacy, LauncherMasks, LauncherPolicy, LauncherSlot, Preferences, ProfileEdit, ProfileEditError,
+    preferences_path,
 };
 
 mod badge;
 mod rules;
 
-const LOCK: &str = "🔒 Locked by launch flag";
+pub(super) const LOCK: &str = "🔒 Locked by launch flag";
 const QUICK: [&str; 4] = ["ctrl+q", "alt+f4", "super+l", "ctrl+alt+del"];
 
 #[derive(Default)]
@@ -26,6 +28,7 @@ pub(super) struct Panel {
     drafts: Vec<SaveDraft>,
     live: Option<LauncherSlot>,
     editor: Option<Result<Editor>>,
+    pub(super) masks: Arc<LauncherMasks>,
 }
 
 struct SaveDraft {
@@ -36,6 +39,10 @@ struct SaveDraft {
 }
 
 impl Panel {
+    pub fn new(masks: Arc<LauncherMasks>) -> Self {
+        Self { masks, ..Self::default() }
+    }
+
     pub fn bind(&mut self, live: Option<LauncherSlot>) {
         self.badge = badge::Badge::default();
         self.live = live;
@@ -68,7 +75,8 @@ impl Panel {
                     }
                     None => None,
                 };
-                match self.editor.get_or_insert_with(|| Editor::load(preferences_path()?, cli, live)) {
+                let masks = &self.masks;
+                match self.editor.get_or_insert_with(|| Editor::load(preferences_path()?, cli, live, masks)) {
                     Ok(editor) => editor.ui(ui, cli),
                     Err(_) => {
                         ui.label("Cannot load privacy preferences. Check opendyv doctor and the launch flags.");
@@ -89,6 +97,90 @@ impl Panel {
         {
             self.editor = None;
         }
+    }
+}
+
+/// The policy the mask editor edits: the running session's, or before one starts the launcher's
+/// own, which Preferences shows too.
+pub(super) enum Access<'a> {
+    Waiting,
+    Failed,
+    Ready(Policy<'a>),
+}
+
+pub(super) struct Policy<'a> {
+    editor: &'a mut Editor,
+    cli: &'a CliPrivacy,
+}
+
+impl Policy<'_> {
+    pub fn state(&self) -> Arc<PrivacyPolicyState> {
+        self.editor.handle.load()
+    }
+
+    /// The ids of the zones every saved profile holds.
+    pub fn saved_region_ids(&self) -> Vec<String> {
+        self.editor.saved.profiles.values().flat_map(|policy| policy.regions.iter().map(|r| r.id.clone())).collect()
+    }
+
+    pub fn save_failed(&self) -> bool {
+        self.editor.unsaved_from.is_some()
+    }
+
+    /// Applies each edit in order. When one is refused, it applies the undo of every edit before
+    /// it, newest first, and returns the refusal.
+    pub fn apply(&mut self, edits: impl IntoIterator<Item = (ProfileEdit, Option<ProfileEdit>)>) -> Result<(), String> {
+        let mut undo = Vec::new();
+        for (edit, back) in edits {
+            if let Err(error) = self.editor.apply(self.cli, edit) {
+                for back in undo.into_iter().rev() {
+                    let _ = self.editor.apply(self.cli, back);
+                }
+                return Err(edit_error(&error));
+            }
+            undo.extend(back);
+        }
+        Ok(())
+    }
+}
+
+impl Panel {
+    pub(super) fn policy<'a>(&'a mut self, cli: &'a CliPrivacy) -> Access<'a> {
+        let live = match &self.live {
+            Some(slot) => match slot.get() {
+                Some(session) => Some(Arc::clone(session)),
+                None => return Access::Waiting,
+            },
+            None => None,
+        };
+        let masks = &self.masks;
+        match self.editor.get_or_insert_with(|| Editor::load(preferences_path()?, cli, live.as_deref(), masks)) {
+            Ok(editor) => Access::Ready(Policy { editor, cli }),
+            Err(_) => Access::Failed,
+        }
+    }
+
+    pub(super) fn reload(&mut self) {
+        if !matches!(&self.editor, Some(Ok(editor)) if editor.unsaved_from.is_some()) {
+            self.editor = None;
+        }
+    }
+
+    /// The display the bound session captures.
+    pub(super) fn session_display(&self) -> Option<DisplayInfo> {
+        self.live.as_ref()?.get().map(|session| session.display.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn loaded(
+        path: PathBuf,
+        cli: &CliPrivacy,
+        live: Option<LauncherSlot>,
+        masks: Arc<LauncherMasks>,
+    ) -> Self {
+        let session = live.as_ref().map(|slot| Arc::clone(slot.get().expect("a bound session")));
+        let editor = Editor::load(path, cli, session.as_deref(), &masks);
+        Self { live, editor: Some(editor), masks, ..Self::default() }
     }
 }
 
@@ -123,14 +215,24 @@ struct Editor {
     saved: Preferences,
     unsaved_from: Option<Preferences>,
     handle: PrivacyPolicyHandle,
+    masks: Arc<LauncherMasks>,
     fields: Fields,
 }
 
 impl Editor {
-    fn load(path: PathBuf, cli: &CliPrivacy, live: Option<&LauncherPolicy>) -> Result<Self> {
+    fn load(
+        path: PathBuf,
+        cli: &CliPrivacy,
+        live: Option<&LauncherPolicy>,
+        masks: &Arc<LauncherMasks>,
+    ) -> Result<Self> {
         let saved = Preferences::load(&path)?.unwrap_or_default();
         let handle = match live {
-            None => saved.policy_handle(cli)?,
+            None => {
+                let handle = saved.policy_handle(cli)?;
+                masks.apply(&handle)?;
+                handle
+            }
             Some(session) => {
                 let handle = session.provider.policy();
                 let state = handle.load();
@@ -150,11 +252,22 @@ impl Editor {
             saved,
             unsaved_from: None,
             handle,
+            masks: Arc::clone(masks),
             fields: Fields::default(),
         })
     }
 
     fn apply(&mut self, cli: &CliPrivacy, edit: ProfileEdit) -> Result<()> {
+        let added = match &edit {
+            ProfileEdit::Session(PolicyEdit::AddRegion(region)) => Some(region.id.clone()),
+            _ => None,
+        };
+        let result = self.apply_edit(cli, edit);
+        self.masks.follow(&self.handle.load(), added.as_deref());
+        result
+    }
+
+    fn apply_edit(&mut self, cli: &CliPrivacy, edit: ProfileEdit) -> Result<()> {
         let session_only = matches!(edit, ProfileEdit::Session(_));
         let before = self.saved.clone();
         match self.saved.edit_profiles(&self.path, cli, &self.handle, self.unsaved_from.as_ref(), edit) {

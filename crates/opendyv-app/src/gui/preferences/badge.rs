@@ -170,7 +170,9 @@ impl Panel {
         mode: Option<RuleMode>,
     ) -> Result<()> {
         if let Some(mode) = mode {
-            let editor = self.editor.get_or_insert_with(|| Editor::load(preferences_path()?, cli, Some(&session)));
+            let masks = &self.masks;
+            let editor =
+                self.editor.get_or_insert_with(|| Editor::load(preferences_path()?, cli, Some(&session), masks));
             let Ok(editor) = editor else { bail!("Cannot load preferences") };
             editor.apply(cli, ProfileEdit::Pending(session, Box::new(window.clone()), mode))?;
         } else {

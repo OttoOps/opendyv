@@ -41,7 +41,7 @@ impl Launcher {
         };
         let session = SessionPrivacy::bind(&options, Err("no tracker".into()), &display, 4).await.unwrap();
         let runner = session.input(4).provider.policy().clone();
-        let editor = Editor::load(path, &cli, Some(slot.get().unwrap())).unwrap();
+        let editor = Editor::load(path, &cli, Some(slot.get().unwrap()), &Arc::default()).unwrap();
         Self { _dir: dir, ctx: egui::Context::default(), editor, cli, runner }
     }
 
@@ -271,10 +271,10 @@ fn disconnected_edits_survive_reopening_and_reject_a_stale_save() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config/preferences.json");
     let cli = CliPrivacy::default();
-    let mut editor = Editor::load(path.clone(), &cli, None).unwrap();
+    let mut editor = Editor::load(path.clone(), &cli, None, &Arc::default()).unwrap();
     let edit = |enabled| ProfileEdit::Policy(PolicyEdit::SetShield(Shield::MaskSelf, enabled));
     editor.apply(&cli, edit(true)).unwrap();
-    let mut reopened = Editor::load(path.clone(), &cli, None).unwrap();
+    let mut reopened = Editor::load(path.clone(), &cli, None, &Arc::default()).unwrap();
     assert!(reopened.handle.load().policy().shields.mask_self);
     reopened.apply(&cli, ProfileEdit::Switch(PrivacyProfile::SingleApp)).unwrap();
     assert!(editor.apply(&cli, edit(false)).is_err());
@@ -309,7 +309,7 @@ async fn retry_preserves_another_launchers_edits() {
     std::fs::create_dir(&lock).unwrap();
     app.editor.apply(&app.cli, ProfileEdit::Switch(named("Demo"))).unwrap();
     std::fs::remove_dir(lock).unwrap();
-    let mut other = Editor::load(app.editor.path.clone(), &app.cli, None).unwrap();
+    let mut other = Editor::load(app.editor.path.clone(), &app.cli, None, &Arc::default()).unwrap();
     other.apply(&app.cli, ProfileEdit::Switch(PrivacyProfile::Strict)).unwrap();
     app.editor.retry_save();
     assert!(app.editor.unsaved_from.is_some());
