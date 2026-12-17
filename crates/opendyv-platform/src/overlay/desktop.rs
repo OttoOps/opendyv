@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::OverlayState;
 #[cfg(target_os = "linux")]
 use super::raster::{Rect, Sheet};
+use super::{OverlayArea, OverlayState};
 use crate::display::{DisplayInfo, PictureSize};
 use crate::window_tracking::WindowId;
 
@@ -84,6 +84,7 @@ struct Link {
     showing: AtomicBool,
     hidden: Mutex<Option<Instant>>,
     picture: AtomicU64,
+    area: Mutex<Option<OverlayArea>>,
     shown_until: Mutex<Option<Instant>>,
     window: AtomicU64,
 }
@@ -94,6 +95,7 @@ impl OverlayLink {
             showing: AtomicBool::new(false),
             hidden: Mutex::new(None),
             picture: AtomicU64::new(0),
+            area: Mutex::new(None),
             shown_until: Mutex::new(None),
             window: AtomicU64::new(0),
         }));
@@ -112,6 +114,17 @@ impl OverlayLink {
     /// Sets the picture whose pixels drawing coordinates address.
     pub fn set_picture(&self, picture: PictureSize) {
         self.0.picture.store(u64::from(picture.width) << 32 | u64::from(picture.height), Ordering::Release);
+    }
+
+    /// Sets where on the display the picture lies, such as the rectangle an App Lens streams, or
+    /// `None` for the whole display.
+    pub(crate) fn set_area(&self, area: Option<OverlayArea>) {
+        *self.0.area.lock().unwrap_or_else(|e| e.into_inner()) = area;
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn area(&self) -> Option<OverlayArea> {
+        *self.0.area.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -317,7 +330,7 @@ fn show(
         let checked = Instant::now();
         let repaint = surface.pump()?;
         let (width, height) = surface.size();
-        let changed = sheet.update(width, height, link.picture());
+        let changed = sheet.update_within(width, height, link.picture(), link.area());
         let whole = Rect { x: 0, y: 0, width, height };
         for area in [changed, repaint.then_some(whole)].into_iter().flatten() {
             pending = Some(pending.map_or(area, |old| union(old, area)));

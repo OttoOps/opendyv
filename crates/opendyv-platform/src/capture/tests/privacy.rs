@@ -1291,6 +1291,39 @@ mod lens {
     }
 
     #[test]
+    fn the_desktop_overlay_draws_the_lens_picture_over_the_lens_rectangle() {
+        use crate::overlay::OverlayArea;
+
+        let source = (1280, 720);
+        let (inside, shifted) = ((100, 60, 320, 200), (160, 90, 320, 180));
+        let frames = vec![desktop(source, 1, &[], &[]); 4];
+        let mut lensed = Lensed::new((640, 360), source, frames);
+        let link = crate::overlay::OverlayLink::new(PictureSize { width: 640, height: 360 });
+        lensed.capturer.set_desktop_overlay(link.clone());
+        let area = |(x, y, width, height): Rect| OverlayArea {
+            x: f64::from(x) / 640.0,
+            y: f64::from(y) / 360.0,
+            width: f64::from(width) / 640.0,
+            height: f64::from(height) / 360.0,
+        };
+        lensed.show(LensTarget::Window(WindowId(2)), inside);
+        lensed.frame(&[window(2, EDITOR, inside)]);
+        assert_eq!(link.area(), Some(area(inside)));
+        assert_eq!(link.picture(), (640, 400), "the overlay picture is the lens frame, not the display");
+
+        lensed.frame(&[window(2, EDITOR, shifted)]);
+        assert_eq!(link.area(), Some(area(shifted)), "the area follows the window");
+
+        lensed.frame(&[WindowInfo { is_minimized: true, ..window(2, EDITOR, shifted) }]);
+        assert!(lensed.lens().is_paused());
+        assert_eq!(link.area(), Some(area(shifted)), "a paused lens keeps the last place");
+
+        lensed.slot.clear();
+        lensed.frame(&[]);
+        assert_eq!((link.area(), link.picture()), (None, (1280, 720)), "without a lens it covers the display");
+    }
+
+    #[test]
     fn an_app_lens_shows_the_apps_windows_and_its_dialogs_only_when_asked() {
         let source = (1280, 720);
         let (first, second) = ((200, 120, 400, 300), (700, 150, 300, 300));

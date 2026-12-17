@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize};
 use crate::lens::{Lens, LensError, LensPause, LensSlot, LensStep, LensTarget, LensTransform};
-use crate::overlay::{Annotations, OverlayLink, OverlayState};
+use crate::overlay::{Annotations, OverlayArea, OverlayLink, OverlayState};
 use crate::privacy::{
     DesktopRect, FrameDecision, FramePlan, LensFrame, MaskStage, PrivacyMaskProvider, Unavailable, staleness_limit,
 };
@@ -222,6 +222,18 @@ impl LensCrop {
                 desktop(y1, display.y, scale_y),
             ),
         })
+    }
+
+    /// Where the crop lies in a `source`-sized frame, as fractions of its size, which is where
+    /// the desktop overlay window over the same display draws the lens's annotations.
+    fn overlay_area(&self, (source_w, source_h): (u32, u32)) -> OverlayArea {
+        let fraction = |at: f64, extent: u32| at / f64::from(extent.max(1));
+        OverlayArea {
+            x: fraction(self.x as f64, source_w),
+            y: fraction(self.y as f64, source_h),
+            width: fraction(self.width as f64, source_w),
+            height: fraction(self.height as f64, source_h),
+        }
     }
 
     /// Copies the crop out of a `width` by `height` RGBA frame. Where it runs past the frame's
@@ -816,6 +828,11 @@ impl H264ScreenCapturer {
 
         let desktop = self.desktop.as_ref().is_some_and(|link| {
             link.set_picture(PictureSize { width: self.target_width as u32, height: self.target_height as u32 });
+            match &view {
+                LensView::Off => link.set_area(None),
+                LensView::Shown(_, _, crop) => link.set_area(Some(crop.overlay_area((src_w, src_h)))),
+                LensView::Paused(_) | LensView::Unanchored(_) => {}
+            }
             let stale = received.zip(link.shown_until()).is_some_and(|(received, until)| received <= until);
             link.shows_annotations() || showed_before || stale
         }) || self.shows_closed_window(&frame.rgba, frame.width, frame.height);
