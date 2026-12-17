@@ -241,11 +241,13 @@ still copies.
   keys that repeat a signal key, until it releases them.
 - The signal keys stay off for at most about 10 seconds at a stretch, so a
   peer that holds a signal key or keeps sending them can't keep your Ctrl+C
-  from stopping `opendyv`. After that they come back on for at least 3
-  seconds, and `opendyv` refuses input that could type one and tells the peer
-  the command failed. A signal key the peer still holds then repeats into the
-  terminal, and if the terminal has focus it stops the session the way your
-  own Ctrl+C would.
+  from stopping `opendyv`. A stretch ends only once they have been back on
+  for 3 seconds, so short gaps between chords count toward it. When a stretch
+  reaches 10 seconds, `opendyv` turns the signal keys back on and refuses
+  input that could type one until they have been on for 3 seconds, and tells
+  the peer each refused command failed. A signal key the peer still holds then
+  repeats into the terminal, and if the terminal has focus it stops the
+  session the way your own Ctrl+C would.
 - If `opendyv` can't turn the signal keys off, it doesn't inject that input
   and tells the peer the command failed. It also refuses text that could
   type a signal key, such as text typed while the peer holds Control, since

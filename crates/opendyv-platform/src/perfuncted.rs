@@ -315,11 +315,24 @@ impl Perfuncted {
         Err(input_error(failure))
     }
 
+    #[cfg(test)]
     pub(crate) async fn execute(
         &self,
         display: &DisplayInfo,
         cmd: &CommandBody,
         cancellation: CommandCancellation<'_>,
+    ) -> Result<Option<String>, PlatformError> {
+        self.execute_guarded(display, cmd, cancellation, &|| true).await
+    }
+
+    /// Runs `cmd`, failing before any key goes out once `still_guarded` says the terminal's
+    /// signal keys are no longer off for it.
+    pub(crate) async fn execute_guarded(
+        &self,
+        display: &DisplayInfo,
+        cmd: &CommandBody,
+        cancellation: CommandCancellation<'_>,
+        still_guarded: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<String>, PlatformError> {
         let start_epoch = self.cancel_epoch();
         let mut state = self.script.lock().await;
@@ -329,7 +342,7 @@ impl Perfuncted {
         // Own the child inside this future, so cancelling any in-flight action
         // drops the connection instead of restoring unconfirmed held state.
         let mut script = state.take();
-        let result = self.execute_ordered(display, cmd, &mut script, cancellation, start_epoch).await;
+        let result = self.execute_ordered(display, cmd, &mut script, cancellation, start_epoch, still_guarded).await;
         let result = result.and_then(|()| {
             self.if_active(cancellation, start_epoch, || {
                 *state = script.take();
@@ -473,7 +486,18 @@ impl Perfuncted {
         held: &mut Option<Script>,
         cancellation: CommandCancellation<'_>,
         start_epoch: u64,
+        still_guarded: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), PlatformError> {
+        let guarded = || {
+            if still_guarded() {
+                Ok(())
+            } else {
+                Err(input_error(
+                    "refused input that could type a signal key into opendyv's own terminal, since its signal keys \
+                     came back on before the input was sent",
+                ))
+            }
+        };
         if cmd.absolute == Some(true) && cmd.relative == Some(true) {
             return Err(input_error("absolute and relative input coordinates are mutually exclusive"));
         }
@@ -540,6 +564,7 @@ impl Perfuncted {
             if !wayland {
                 return Err(input_error("Perfuncted cannot guarantee release of X11 holds after disconnect"));
             }
+            guarded()?;
             return Self::hold(display, cmd, held.as_mut().expect("native Wayland script initialized"), script_cancel)
                 .await;
         }
@@ -574,6 +599,7 @@ impl Perfuncted {
                     self.scoped_display(display, "wayland", cancellation, start_epoch).await?;
                 }
                 self.check_display(display, script_cancel).await?;
+                guarded()?;
                 match (held.as_mut().filter(|script| !script.held.is_empty()), invocation.args[0].as_str()) {
                     (Some(script), "key") => {
                         let keys = &invocation.args[2];
@@ -1580,6 +1606,18 @@ mod tests {
         r#"{"type":"click","x":10,"y":20,"button":"right"}"#,
         r#"{"type":"drag","from":{"x":10,"y":10},"to":{"x":20,"y":30}}"#,
     ];
+
+    #[tokio::test]
+    async fn keys_stay_unsent_once_the_terminal_signal_keys_came_back_on() {
+        let pf = FakePf::new("unchanged");
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let hotkey = serde_json::from_str(r#"{"type":"hotkey","name":"ctrl+c"}"#).unwrap();
+        let err = pf.backend.execute_guarded(&selected, &hotkey, None, &|| false).await.unwrap_err();
+        assert!(err.to_string().contains("came back on"), "{err}");
+        assert!(pf.pf_input().is_empty(), "{:?}", pf.pf_input());
+        pf.backend.execute_guarded(&selected, &hotkey, None, &|| true).await.unwrap();
+        assert_eq!(pf.pf_input(), ["key -- {ctrl+c}"]);
+    }
 
     #[tokio::test]
     async fn x11_gestures_keep_targeting_an_unchanged_secondary_output() {

@@ -19,7 +19,8 @@ const SETTLE: Duration = Duration::from_secs(1);
 #[cfg_attr(not(unix), allow(dead_code))]
 const LONGEST_OFF: Duration = Duration::from_secs(10);
 
-/// How long the signal keys then stay on before injected input may turn them off again.
+/// How long the signal keys must stay on before injected input may start a new stretch. A shorter
+/// time on counts as part of the stretch.
 #[cfg_attr(not(unix), allow(dead_code))]
 const REST: Duration = Duration::from_secs(3);
 
@@ -38,8 +39,8 @@ pub(crate) trait Tty: Send {
 }
 
 /// Turns the terminal's signal keys off while any `Suspension` lives and for `settle` after the
-/// last one ends, for at most `longest_off` plus `settle` at a stretch. A stretch that reaches
-/// `longest_off` is followed by at least `rest` with them on.
+/// last one ends, for at most `longest_off` plus `settle` at a stretch. A stretch only ends once
+/// they have been on for `rest`.
 pub(crate) struct TtySignals {
     state: Mutex<TtyState>,
     settle: Duration,
@@ -52,16 +53,22 @@ struct TtyState {
     holders: usize,
     generation: u64,
     stretch: u64,
-    suspended: Option<Off>,
-    resting_until: Option<Instant>,
-}
-
-struct Off {
-    signals: Vec<u8>,
-    since: Instant,
+    suspended: Option<Vec<u8>>,
+    off_since: Option<Instant>,
+    on_since: Option<Instant>,
 }
 
 pub(crate) struct Suspension(Arc<TtySignals>, u64);
+
+impl Suspension {
+    /// Whether the signal keys are still off for this suspension, rather than back on because its
+    /// stretch reached the limit.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) fn holds(&self) -> bool {
+        let state = self.0.state();
+        state.stretch == self.1 && state.suspended.is_some()
+    }
+}
 
 impl TtySignals {
     #[cfg_attr(not(any(unix, test)), allow(dead_code))]
@@ -71,7 +78,8 @@ impl TtySignals {
 
     #[cfg_attr(not(any(unix, test)), allow(dead_code))]
     fn with_limits(tty: Box<dyn Tty>, settle: Duration, longest_off: Duration, rest: Duration) -> Arc<Self> {
-        let state = TtyState { tty, holders: 0, generation: 0, stretch: 0, suspended: None, resting_until: None };
+        let state =
+            TtyState { tty, holders: 0, generation: 0, stretch: 0, suspended: None, off_since: None, on_since: None };
         Arc::new(Self { state: Mutex::new(state), settle, longest_off, rest })
     }
 
@@ -98,62 +106,68 @@ impl TtySignals {
         let mut state = self.state();
         let Some(signals) = state.signals_in(typed)? else { return Ok(None) };
         let now = Instant::now();
-        if let Some(off) = &state.suspended
-            && now >= off.since + self.longest_off
-        {
-            state.resting_until = Some(off.since + self.longest_off + self.settle + self.rest);
-        }
-        if state.resting_until.is_some_and(|until| now < until) {
+        let since = match (state.off_since, state.on_since) {
+            (Some(since), on) if on.is_none_or(|on| now < on + self.rest) => since,
+            _ => now,
+        };
+        if now >= since + self.longest_off {
             return Err(io::Error::other(format!(
-                "they stay on for {:?} after {:?} off, so the operator can stop opendyv with Ctrl+C",
-                self.rest, self.longest_off
+                "they stay off for at most {:?} and must then be on for {:?}, so the operator can stop opendyv \
+                 with Ctrl+C",
+                self.longest_off, self.rest
             )));
         }
         if state.suspended.is_none() {
             state.stretch += 1;
-            self.limit(state.stretch)?;
+            self.limit(state.stretch, since + self.longest_off + self.settle)?;
             state.tty.set_signals(false)?;
             debug!("Turned this terminal's signal keys off for injected input");
-            state.suspended = Some(Off { signals, since: now });
+            state.suspended = Some(signals);
+            state.off_since = Some(since);
+            state.on_since = None;
         }
         state.holders += 1;
         state.generation += 1;
         Ok(Some(Suspension(Arc::clone(self), state.stretch)))
     }
 
-    fn limit(self: &Arc<Self>, stretch: u64) -> io::Result<()> {
+    fn limit(self: &Arc<Self>, stretch: u64, deadline: Instant) -> io::Result<()> {
         let later = Arc::downgrade(self);
-        let longest = self.longest_off + self.settle;
+        let retry = self.settle / 10;
         thread::Builder::new()
             .name("opendyv-tty-limit".into())
             .spawn(move || {
-                thread::sleep(longest);
-                if let Some(signals) = later.upgrade() {
-                    signals.end_stretch(stretch);
+                thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                for attempt in 0u64.. {
+                    let Some(signals) = later.upgrade() else { return };
+                    match signals.end_stretch(stretch) {
+                        Ok(()) => return,
+                        Err(err) if attempt == 0 => warn!("Cannot turn this terminal's signal keys back on: {err}"),
+                        Err(err) => debug!("Still cannot turn this terminal's signal keys back on: {err}"),
+                    }
+                    drop(signals);
+                    thread::sleep(retry);
                 }
             })
             .map(drop)
     }
 
     /// Turns the signal keys back on when `stretch` still keeps them off, whatever still holds it.
-    fn end_stretch(&self, stretch: u64) {
+    fn end_stretch(&self, stretch: u64) -> io::Result<()> {
         let mut state = self.state();
         if state.stretch != stretch || state.suspended.is_none() {
-            return;
+            return Ok(());
         }
-        match state.tty.set_signals(true) {
-            Ok(()) => {
-                state.suspended = None;
-                state.holders = 0;
-                state.generation += 1;
-                state.resting_until = Some(Instant::now() + self.rest);
-                warn!(
-                    "Turned this terminal's signal keys back on after {:?} off, so Ctrl+C can stop opendyv",
-                    self.longest_off
-                );
-            }
-            Err(err) => warn!("Cannot turn this terminal's signal keys back on: {err}"),
-        }
+        state.tty.set_signals(true)?;
+        state.suspended = None;
+        state.on_since = Some(Instant::now());
+        state.holders = 0;
+        state.generation += 1;
+        warn!(
+            "Turned this terminal's signal keys back on after {:?} off, so Ctrl+C can stop opendyv",
+            self.longest_off
+        );
+        Ok(())
     }
 
     /// Turns the signal keys back on now, unless injected input still holds them off.
@@ -169,6 +183,7 @@ impl TtySignals {
         match state.tty.set_signals(true) {
             Ok(()) => {
                 state.suspended = None;
+                state.on_since = Some(Instant::now());
                 debug!("Turned this terminal's signal keys back on");
             }
             Err(err) => warn!("Cannot turn this terminal's signal keys back on: {err}"),
@@ -183,7 +198,7 @@ impl TtyState {
             return Ok(None);
         }
         let signals = match &self.suspended {
-            Some(off) => off.signals.clone(),
+            Some(signals) => signals.clone(),
             None => match self.tty.signal_chars() {
                 Ok(signals) => signals,
                 Err(err) if DEFAULT_SIGNAL_CHARS.iter().any(|&byte| typed.includes(byte)) => return Err(err),
@@ -534,10 +549,17 @@ mod unix {
             libc::sigemptyset(ttou.as_mut_ptr());
             libc::sigaddset(ttou.as_mut_ptr(), libc::SIGTTOU);
             libc::pthread_sigmask(libc::SIG_BLOCK, ttou.as_ptr(), previous.as_mut_ptr());
-            let set = libc::tcsetattr(fd, libc::TCSANOW, &attrs);
-            let error = io::Error::last_os_error();
+            let set = loop {
+                if libc::tcsetattr(fd, libc::TCSANOW, &attrs) == 0 {
+                    break Ok(());
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    break Err(error);
+                }
+            };
             libc::pthread_sigmask(libc::SIG_SETMASK, previous.as_ptr(), ptr::null_mut());
-            if set == 0 { Ok(()) } else { Err(error) }
+            set
         }
     }
 }
@@ -556,6 +578,7 @@ pub(crate) mod fake {
         pub(crate) marker: Box<dyn Fn() -> usize + Send>,
         pub(crate) unreadable: bool,
         pub(crate) fail: bool,
+        pub(crate) failing_restores: usize,
     }
 
     impl FakeTty {
@@ -566,6 +589,7 @@ pub(crate) mod fake {
                 marker: Box::new(|| 0),
                 unreadable: false,
                 fail: false,
+                failing_restores: 0,
             }
         }
     }
@@ -581,6 +605,10 @@ pub(crate) mod fake {
         fn set_signals(&mut self, enabled: bool) -> io::Result<()> {
             if self.fail {
                 return Err(io::Error::other("not a terminal"));
+            }
+            if enabled && self.failing_restores > 0 {
+                self.failing_restores -= 1;
+                return Err(io::Error::other("interrupted"));
             }
             self.changes.lock().unwrap().push((enabled, (self.marker)()));
             Ok(())
@@ -805,6 +833,36 @@ mod tests {
         assert_eq!(wait_for(&changes, 2), [(false, 0), (true, 0)]);
         assert!(tty.suspend_for(&ctrl_c()).is_err(), "the signal keys stay on for a while");
         assert!(tty.suspend_for(&Typed { bytes: vec![0x01], printable: true }).unwrap().is_none());
+    }
+
+    #[test]
+    fn time_on_shorter_than_the_rest_counts_toward_the_stretch() {
+        let changes = Arc::default();
+        let rest = Duration::from_secs(1);
+        let tty =
+            TtySignals::with_limits(Box::new(FakeTty::new(&changes)), TEST_SETTLE, Duration::from_millis(400), rest);
+        drop(tty.suspend_for(&ctrl_c()).unwrap().unwrap());
+        assert_eq!(wait_for(&changes, 2), [(false, 0), (true, 0)]);
+        let second = tty.suspend_for(&ctrl_c()).unwrap().expect("the stretch has time left");
+        assert!(second.holds());
+        assert_eq!(wait_for(&changes, 4), [(false, 0), (true, 0), (false, 0), (true, 0)]);
+        assert!(!second.holds(), "the limit counts from the first chord, not the second");
+        assert!(tty.suspend_for(&ctrl_c()).is_err());
+        drop(second);
+        thread::sleep(TEST_SETTLE * 2);
+        assert_eq!(changes.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn signal_keys_that_fail_to_come_back_on_are_retried_at_the_limit() {
+        let changes = Arc::default();
+        let failing = FakeTty { failing_restores: 4, ..FakeTty::new(&changes) };
+        let tty = TtySignals::with_limits(Box::new(failing), TEST_SETTLE, Duration::from_millis(500), REST);
+        drop(tty.suspend_for(&ctrl_c()).unwrap().unwrap());
+        thread::sleep(TEST_SETTLE * 2);
+        assert_eq!(*changes.lock().unwrap(), [(false, 0)], "the settled restore failed");
+        assert_eq!(wait_for(&changes, 2), [(false, 0), (true, 0)]);
+        assert!(tty.suspend_for(&ctrl_c()).is_err());
     }
 
     #[test]
