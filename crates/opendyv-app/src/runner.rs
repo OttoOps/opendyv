@@ -3309,6 +3309,7 @@ struct ConfirmPrompt<'a> {
     label: &'a str,
     handler: &'a str,
     terminal: &'a str,
+    asked: Option<&'a (dyn Fn() + Sync)>,
 }
 
 fn bypasses_batch_suppression(kind: &CommandKind) -> bool {
@@ -4066,6 +4067,9 @@ where
     let config = busy.config;
     let response = async {
         let Some(confirm) = &config.confirm else { return std::future::pending().await };
+        if let Some(asked) = prompt.asked {
+            asked();
+        }
         confirm(ConfirmRequest {
             command_id: config.redactor.safe(command_id),
             prompt: config.redactor.safe(prompt.handler),
@@ -4106,6 +4110,9 @@ where
                 return ConfirmDecision::Unavailable { reason: "confirmation denied: stdin closed".into() };
             }
             challenge.get_or_insert_with(|| {
+                if let Some(asked) = prompt.asked {
+                    asked();
+                }
                 let code = new_confirm_challenge();
                 let (label, text) = (prompt.label, config.redactor.safe(prompt.terminal));
                 config.prompt(format_args!("[{label} #{code}] \"{text}\" -> reply [y {code} / n]: "));
@@ -4744,7 +4751,7 @@ where
                             }
                         } else {
                             let text = confirm_prompt_text(cmd);
-                            let prompt = ConfirmPrompt { label: "confirm", handler: text, terminal: text };
+                            let prompt = ConfirmPrompt { label: "confirm", handler: text, terminal: text, asked: None };
                             wait_for_confirmation(
                                 &mut busy,
                                 &u.id,
@@ -4825,13 +4832,18 @@ where
                                 break (Some(refused_result(&u.id, BlockReason::ConfirmationUnavailable)), false);
                             }
                             let asks = (config.interactive_stdin || config.confirm.is_some()) && !config.dry_run;
-                            if asks && (config.confirm.is_some() || *busy.stdin_open) {
-                                let detail = BlockDetail { label: None, title };
-                                let action = PrivacyAction::Asked(request.gate());
-                                config.privacy_audit(command_seq, &cmd.kind, action, detail);
-                            }
+                            let gate = request.gate();
+                            let audit = || {
+                                let detail = BlockDetail { label: None, title: title.clone() };
+                                config.privacy_audit(command_seq, &cmd.kind, PrivacyAction::Asked(gate), detail);
+                            };
                             let (handler, terminal) = local_confirm_prompts(&request);
-                            let prompt = ConfirmPrompt { label: "privacy", handler: &handler, terminal: &terminal };
+                            let prompt = ConfirmPrompt {
+                                label: "privacy",
+                                handler: &handler,
+                                terminal: &terminal,
+                                asked: Some(&audit),
+                            };
                             let discard = std::mem::replace(&mut busy.discard_stdin, asks);
                             let decision = wait_for_confirmation(
                                 &mut busy,
@@ -10732,7 +10744,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
 
-            let prompt = ConfirmPrompt { label: "confirm", handler: "Second?", terminal: "Second?" };
+            let prompt = ConfirmPrompt { label: "confirm", handler: "Second?", terminal: "Second?", asked: None };
             let decision = wait_for_confirmation(
                 &mut BusySession {
                     session: &mut session,

@@ -118,10 +118,13 @@ impl Desk {
     }
 
     async fn run(&self, config: EventLoopConfig, lines: &[&str]) -> Vec<CommandExecutionResult> {
+        self.run_commands(config, lines.iter().map(|line| parse_dsl_line(line).unwrap()).collect()).await
+    }
+
+    async fn run_commands(&self, config: EventLoopConfig, bodies: Vec<CommandBody>) -> Vec<CommandExecutionResult> {
         let (tx, rx) = mpsc::channel(4);
         let (mut session, _closed) = FakeSession::new(rx);
-        let updates =
-            lines.iter().enumerate().map(|(i, line)| ready_update(&format!("c{i}"), parse_dsl_line(line).unwrap()));
+        let updates = bodies.into_iter().enumerate().map(|(i, command)| ready_update(&format!("c{i}"), command));
         tx.try_send(commands(1, updates.collect())).unwrap();
         close_after_results(tx, session.results_watcher(), 1);
         tokio::time::timeout(
@@ -526,6 +529,19 @@ async fn an_approval_voided_while_answering_is_audited_with_the_question_it_answ
             (PrivacyAction::Refused("confirmation_unavailable".into()), gate, Some(TITLE.into())),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_question_cancelled_before_it_is_asked_is_not_audited_as_asked() {
+    let desk = Desk::new(gates(false, false, true));
+    desk.show(desktop(TERMINAL));
+    let (config, audits) = auditing(desk.answering(Some(true)));
+    let cancel = CommandBody::empty(CommandKind::CancelConfirmation);
+    let results = desk.run_commands(config, vec![parse_dsl_line("type ls").unwrap(), cancel]).await;
+    assert!(!results[0].ok, "{results:?}");
+    assert_eq!(desk.asked(), ids(&[]));
+    let audits = audits.lock().unwrap();
+    assert!(!audits.iter().any(|(action, ..)| matches!(action, PrivacyAction::Asked(_))), "{audits:?}");
 }
 
 #[tokio::test]
