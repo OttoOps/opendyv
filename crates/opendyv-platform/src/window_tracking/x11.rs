@@ -104,8 +104,9 @@ impl X11WindowReader {
         let atoms = Atoms::new(conn).map_err(sent("InternAtom"))?;
         let selection =
             xproto::intern_atom(conn, false, format!("WM_S{screen_num}").as_bytes()).map_err(sent("InternAtom"))?;
-        let atoms = atoms.reply().map_err(failed("InternAtom"))?;
-        let wm_selection = selection.reply().map_err(failed("InternAtom"))?.atom;
+        let (atoms, selection) = (atoms.reply(), selection.reply());
+        let atoms = atoms.map_err(failed("InternAtom"))?;
+        let wm_selection = selection.map_err(failed("InternAtom"))?.atom;
         Ok(Self { root, atoms, wm_selection, hostname: hostname() })
     }
 
@@ -139,10 +140,16 @@ impl X11WindowReader {
                 clients: Vec::new(),
             })
             .collect();
-        for request in requests {
-            let top_level = request.top_level;
+        let clients: Vec<_> = requests
+            .into_iter()
+            .map(|request| {
+                let top_level = request.top_level;
+                (top_level, self.collect_client(request, &candidates[top_level]))
+            })
+            .collect();
+        for (top_level, client) in clients {
             let candidate = &candidates[top_level];
-            if let Some(client) = self.collect_client(request, candidate)?
+            if let Some(client) = client?
                 && (candidate.viewable || managed_state(client.wm_state))
             {
                 top_levels[top_level].clients.push(client);
@@ -163,14 +170,20 @@ impl X11WindowReader {
         let desktop = property(conn, self.root, atoms._NET_CURRENT_DESKTOP, AtomEnum::CARDINAL, 1)?;
         let names = property(conn, self.root, atoms._NET_DESKTOP_NAMES, atoms.UTF8_STRING, TEXT_WORDS)?;
 
-        let children = required(tree, "QueryTree")?.children;
-        let geometry = required(geometry, "GetGeometry")?;
-        let managed = required(owner, "GetSelectionOwner")?.owner != x11rb::NONE;
-        let check = first_u32(&required(check, "GetProperty")?).filter(|&window| window != x11rb::NONE);
-        let supported = required(supported, "GetProperty")?;
-        let active = first_u32(&required(active, "GetProperty")?).filter(|&window| window != x11rb::NONE);
-        let desktop = first_u32(&required(desktop, "GetProperty")?);
-        let names = required(names, "GetProperty")?;
+        let children = required(tree, "QueryTree");
+        let geometry = required(geometry, "GetGeometry");
+        let owner = required(owner, "GetSelectionOwner");
+        let [check, supported, active, desktop, names] =
+            [check, supported, active, desktop, names].map(|cookie| required(cookie, "GetProperty"));
+
+        let children = children?.children;
+        let geometry = geometry?;
+        let managed = owner?.owner != x11rb::NONE;
+        let check = first_u32(&check?).filter(|&window| window != x11rb::NONE);
+        let supported = supported?;
+        let active = first_u32(&active?).filter(|&window| window != x11rb::NONE);
+        let desktop = first_u32(&desktop?);
+        let names = names?;
 
         let ewmh = match check {
             Some(window) => {
@@ -198,13 +211,17 @@ impl X11WindowReader {
             let state = property(conn, window, self.atoms.WM_STATE, self.atoms.WM_STATE, 2)?;
             cookies.push((window, attributes, geometry, state));
         }
-        let mut candidates = Vec::with_capacity(cookies.len());
-        for (id, attributes, geometry, state) in cookies {
-            let (Some(attributes), Some(geometry), Some(state)) = (
-                optional(attributes, "GetWindowAttributes")?,
-                optional(geometry, "GetGeometry")?,
-                optional(state, "GetProperty")?,
-            ) else {
+        let replies: Vec<_> = cookies
+            .into_iter()
+            .map(|(id, attributes, geometry, state)| {
+                let attributes = optional(attributes, "GetWindowAttributes");
+                let geometry = optional(geometry, "GetGeometry");
+                (id, attributes, geometry, optional(state, "GetProperty"))
+            })
+            .collect();
+        let mut candidates = Vec::with_capacity(replies.len());
+        for (id, attributes, geometry, state) in replies {
+            let (Some(attributes), Some(geometry), Some(state)) = (attributes?, geometry?, state?) else {
                 continue;
             };
             if attributes.class == WindowClass::INPUT_ONLY {
@@ -239,13 +256,20 @@ impl X11WindowReader {
             for (frame, path, window) in pending.drain(..) {
                 trees.push((frame, path, xproto::query_tree(conn, window).map_err(sent("QueryTree"))?));
             }
-            let mut children = Vec::new();
+            let trees: Vec<_> =
+                trees.into_iter().map(|(frame, path, tree)| (frame, path, optional(tree, "QueryTree"))).collect();
+            let mut found_trees = Vec::with_capacity(trees.len());
             for (frame, path, tree) in trees {
-                let Some(tree) = optional(tree, "QueryTree")? else { continue };
-                searched += tree.children.len();
-                if searched > MAX_SEARCHED_WINDOWS {
-                    return Err(format!("X11 window tree has more than {MAX_SEARCHED_WINDOWS} frame windows"));
+                if let Some(tree) = tree? {
+                    found_trees.push((frame, path, tree));
                 }
+            }
+            searched += found_trees.iter().map(|(_, _, tree)| tree.children.len()).sum::<usize>();
+            if searched > MAX_SEARCHED_WINDOWS {
+                return Err(format!("X11 window tree has more than {MAX_SEARCHED_WINDOWS} frame windows"));
+            }
+            let mut children = Vec::new();
+            for (frame, path, tree) in found_trees {
                 for (index, child) in tree.children.into_iter().enumerate() {
                     let state = property(conn, child, self.atoms.WM_STATE, self.atoms.WM_STATE, 2)?;
                     let mut path = path.clone();
@@ -253,8 +277,12 @@ impl X11WindowReader {
                     children.push((frame, path, child, state));
                 }
             }
-            for (frame, path, child, state) in children {
-                match optional(state, "GetProperty")? {
+            let states: Vec<_> = children
+                .into_iter()
+                .map(|(frame, path, child, state)| (frame, path, child, optional(state, "GetProperty")))
+                .collect();
+            for (frame, path, child, state) in states {
+                match state? {
                     Some(state) if state.value_len > 0 => found[frame].push((path, child)),
                     Some(_) => pending.push((frame, path, child)),
                     None => {}
@@ -310,14 +338,16 @@ impl X11WindowReader {
         top_level: &Candidate,
     ) -> Result<Option<Client>, String> {
         let window = request.window;
-        let place = match request.nested {
+        let nested = request.nested.map(|nested| {
+            let attributes = optional(nested.attributes, "GetWindowAttributes");
+            let geometry = optional(nested.geometry, "GetGeometry");
+            let origin = optional(nested.origin, "TranslateCoordinates");
+            (attributes, geometry, origin, optional(nested.state, "GetProperty"))
+        });
+        let replies: Vec<_> = request.properties.into_iter().map(|cookie| optional(cookie, "GetProperty")).collect();
+        let place = match nested {
             None => Some((top_level.outer, top_level.viewable, top_level.wm_state)),
-            Some(nested) => match (
-                optional(nested.attributes, "GetWindowAttributes")?,
-                optional(nested.geometry, "GetGeometry")?,
-                optional(nested.origin, "TranslateCoordinates")?,
-                optional(nested.state, "GetProperty")?,
-            ) {
+            Some((attributes, geometry, origin, state)) => match (attributes?, geometry?, origin?, state?) {
                 (Some(attributes), Some(geometry), Some(origin), Some(state)) => {
                     let border = i32::from(geometry.border_width);
                     let rect = outer_rect(
@@ -332,12 +362,7 @@ impl X11WindowReader {
                 _ => None,
             },
         };
-        let replies = request
-            .properties
-            .into_iter()
-            .map(|cookie| optional(cookie, "GetProperty"))
-            .collect::<Result<Vec<_>, _>>()?;
-        let replies = replies.into_iter().collect::<Option<Vec<_>>>();
+        let replies = replies.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().collect::<Option<Vec<_>>>();
         let (
             Some((rect, viewable, wm_state)),
             Some([class, net_name, name, pid, machine, types, state, desktop, extents, transient]),
@@ -1058,6 +1083,8 @@ mod tests {
         let request = reader.request_client(&conn, 0, candidate.id, false).unwrap();
         let error = reader.collect_client(request, &candidate).unwrap_err();
         assert!(error.contains("GetProperty"), "{error}");
+        xproto::intern_atom(&conn, false, b"SYNC").unwrap().reply().unwrap();
+        assert!(conn.poll_for_event().unwrap().is_none(), "unread errors land in the caller's event queue");
         drop(conn);
         server.join().unwrap();
     }

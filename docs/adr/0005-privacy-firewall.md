@@ -502,8 +502,10 @@ stream on their own. The service cannot lift it.
   that belongs to an unrelated local process.
 - When no grab holds the server, a window can disappear between two
   requests, and the tracker leaves it out of the reading. Any other failed
-  request fails the whole reading. The X11 tracker never sets `is_opaque`,
-  because it cannot vouch that nothing shows through a window.
+  request fails the whole reading, once the reader has collected every reply
+  it asked for, so no error is left in a caller's event queue. The X11
+  tracker never sets `is_opaque`, because it cannot vouch that nothing
+  shows through a window.
 - `PrivacyMaskProvider` is what `H264ScreenCapturer` masks with: the
   handle, the tracker's `WindowSnapshotPublisher`, and the session's
   `WindowScope`, which holds the known windows and the excluded workspaces
