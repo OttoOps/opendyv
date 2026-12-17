@@ -1,12 +1,10 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use opendyv_platform::{OverlayNotice, OverlayState};
 use tokio::sync::oneshot;
 
 use super::check::{self, Update};
 
-const POLL: Duration = Duration::from_secs(2);
 const DETAIL: &str = "Ask your agent to update opendyv or to dismiss this notice.";
 
 /// Keeps the update notice on a session's desktop overlay in step with the saved answer and the
@@ -28,19 +26,8 @@ fn notice(update: &Update) -> OverlayNotice {
     OverlayNotice { title: format!("opendyv {} is available", update.latest), detail: DETAIL.into() }
 }
 
-async fn follow(overlay: Arc<OverlayState>, mut stop: oneshot::Receiver<()>, current: impl Fn() -> Option<Update>) {
-    loop {
-        let changed = check::changed();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
-        overlay.set_notice(current().filter(|update| !update.dismissed).as_ref().map(notice));
-        tokio::select! {
-            _ = &mut stop => break,
-            () = changed => {}
-            () = tokio::time::sleep(POLL) => {}
-        }
-    }
-    overlay.set_notice(None);
+async fn follow(overlay: Arc<OverlayState>, stop: oneshot::Receiver<()>, current: impl Fn() -> Option<Update>) {
+    check::follow(current, stop, |update| overlay.set_notice(update.as_ref().map(notice))).await;
 }
 
 #[cfg(test)]
@@ -49,6 +36,7 @@ mod tests {
 
     use semver::Version;
 
+    use super::check::POLL;
     use super::*;
 
     fn update(dismissed: bool) -> Update {

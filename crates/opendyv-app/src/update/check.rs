@@ -9,8 +9,8 @@ use anyhow::{Context, Result};
 use semver::Version;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
+use tokio::sync::{Notify, oneshot};
 
 use super::{install, installed, managed_instructions, release, stable};
 use crate::preferences;
@@ -23,6 +23,7 @@ const FRESH: u64 = 24 * 60 * 60;
 const RETRY: u64 = 60 * 60;
 const MAX_FILE: u64 = 64 * 1024;
 const DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const POLL: Duration = Duration::from_secs(2);
 
 static CHANGED: Notify = Notify::const_new();
 
@@ -190,6 +191,27 @@ fn dismissed_in(dir: &Path, latest: &Version) -> bool {
 /// Resolves once this process dismisses a notice; enable it before reading the state it guards.
 pub fn changed() -> Notified<'static> {
     CHANGED.notified()
+}
+
+/// Hands `show` the update to announce, or `None`, at once, every `POLL` and whenever this process
+/// dismisses a notice, until `stop` resolves or its sender drops, and then `None`.
+pub async fn follow<T>(
+    current: impl Fn() -> Option<Update>,
+    mut stop: oneshot::Receiver<T>,
+    mut show: impl FnMut(Option<Update>),
+) {
+    loop {
+        let changed = changed();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        show(current().filter(|update| !update.dismissed));
+        tokio::select! {
+            _ = &mut stop => break,
+            () = changed => {}
+            () = tokio::time::sleep(POLL) => {}
+        }
+    }
+    show(None);
 }
 
 /// Starts a background check when the saved answer is stale. The caller never writes, waits or
