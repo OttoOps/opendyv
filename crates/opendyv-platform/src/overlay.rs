@@ -9,7 +9,7 @@ mod raster;
 
 pub use desktop::{AnnotationCapability, DesktopOverlay, OverlayLink, probe_desktop_annotations};
 use erase::Eraser;
-pub(crate) use raster::Annotations;
+pub(crate) use raster::{Annotations, OverlayArea};
 
 use crate::display::PictureSize;
 

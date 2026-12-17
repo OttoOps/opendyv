@@ -81,11 +81,39 @@ impl From<Bounds> for Rect {
     }
 }
 
+/// Where a window over the display shows the picture, as fractions of the window's width and
+/// height, such as the desktop rectangle an App Lens streams.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct OverlayArea {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl OverlayArea {
+    /// The window pixels a `width` x `height` window gives the area, or `None` when it covers none.
+    fn bounds(&self, width: usize, height: usize) -> Option<Bounds> {
+        let edge = |at: f64, extent: usize| (at * extent as f64).round().clamp(0.0, extent as f64) as usize;
+        let bounds = Bounds {
+            x0: edge(self.x, width),
+            y0: edge(self.y, height),
+            x1: edge(self.x + self.width, width),
+            y1: edge(self.y + self.height, height),
+        };
+        (bounds.x0 < bounds.x1 && bounds.y0 < bounds.y1).then_some(bounds)
+    }
+}
+
 /// The drawings as a transparent, premultiplied RGBA picture for a window over the display.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct Sheet {
     annotations: Annotations,
+    window: (usize, usize),
     space: Option<Space>,
+    area: Option<Bounds>,
     bounds: Option<Bounds>,
     rgba: Vec<u8>,
 }
@@ -93,11 +121,18 @@ pub(crate) struct Sheet {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Sheet {
     pub(crate) fn new(overlay: Arc<OverlayState>) -> Self {
-        Self { annotations: Annotations::new(overlay), space: None, bounds: None, rgba: Vec::new() }
+        Self {
+            annotations: Annotations::new(overlay),
+            window: (0, 0),
+            space: None,
+            area: None,
+            bounds: None,
+            rgba: Vec::new(),
+        }
     }
 
     pub(crate) fn width(&self) -> usize {
-        self.space.map_or(0, |space| space.width)
+        self.window.0
     }
 
     pub(crate) fn rgba(&self) -> &[u8] {
@@ -114,14 +149,32 @@ impl Sheet {
     }
 
     /// Redraws for a `width` x `height` window showing `picture`, returning the area that changed.
+    #[cfg(test)]
     pub(crate) fn update(&mut self, width: usize, height: usize, picture: (usize, usize)) -> Option<Rect> {
+        self.update_within(width, height, picture, None)
+    }
+
+    /// Redraws for a `width` x `height` window that shows `picture` over `area`, or over the
+    /// whole window without one, returning the area that changed. Nothing is drawn outside
+    /// `area`, and nothing at all when it covers no window pixel.
+    pub(crate) fn update_within(
+        &mut self,
+        width: usize,
+        height: usize,
+        picture: (usize, usize),
+        area: Option<OverlayArea>,
+    ) -> Option<Rect> {
         let changed = self.annotations.refresh();
-        let space = Space::new(width, height, picture);
-        if !changed && self.space == Some(space) {
+        let whole = Bounds { x0: 0, y0: 0, x1: width, y1: height };
+        let place = match area {
+            Some(area) => area.bounds(width, height),
+            None => (width > 0 && height > 0).then_some(whole),
+        };
+        let space = place.map(|place| Space::new(place.width(), place.height(), picture));
+        if !changed && self.window == (width, height) && self.space == space && self.area == place {
             return None;
         }
-        let whole = Bounds { x0: 0, y0: 0, x1: width, y1: height };
-        let dirty = if self.space.is_some_and(|old| (old.width, old.height) == (width, height)) {
+        let dirty = if self.window == (width, height) {
             if let Some(old) = self.bounds {
                 for row in self.rgba.chunks_exact_mut(width * 4).take(old.y1).skip(old.y0) {
                     row[old.x0 * 4..old.x1 * 4].fill(0);
@@ -132,10 +185,13 @@ impl Sheet {
             self.rgba = vec![0; width.checked_mul(height)?.checked_mul(4)?];
             Some(whole)
         };
-        self.space = Some(space);
-        let layer = self.annotations.layer(space);
-        layer.write(&mut self.rgba);
-        self.bounds = layer.bounds;
+        (self.window, self.space, self.area) = ((width, height), space, place);
+        self.bounds = None;
+        if let (Some(space), Some(place)) = (space, place) {
+            let layer = self.annotations.layer(space);
+            layer.write_at(&mut self.rgba, width, (place.x0, place.y0));
+            self.bounds = layer.bounds.map(|drawn| drawn.shifted(place.x0, place.y0));
+        }
         match (dirty, self.bounds) {
             (Some(a), Some(b)) => Some(a.union(b)),
             (area, None) | (None, area) => area,
@@ -215,6 +271,10 @@ impl Bounds {
             x1: self.x1.max(other.x1),
             y1: self.y1.max(other.y1),
         }
+    }
+
+    fn shifted(self, x: usize, y: usize) -> Self {
+        Self { x0: self.x0 + x, y0: self.y0 + y, x1: self.x1 + x, y1: self.y1 + y }
     }
 
     fn intersect(self, other: Self) -> Option<Self> {
@@ -376,11 +436,15 @@ impl Layer {
         layer
     }
 
+    /// Copies the drawn pixels into an RGBA buffer `stride` pixels wide, with the layer's top
+    /// left corner at `origin`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn write(&self, rgba: &mut [u8]) {
+    fn write_at(&self, rgba: &mut [u8], stride: usize, (x, y): (usize, usize)) {
         let frame = rgba.as_chunks_mut::<4>().0;
         for span in &self.spans {
-            frame[span.start..span.start + span.len].copy_from_slice(&self.pixels[span.offset..span.offset + span.len]);
+            let (row, column) = (span.start / self.space.width, span.start % self.space.width);
+            let start = (row + y) * stride + column + x;
+            frame[start..start + span.len].copy_from_slice(&self.pixels[span.offset..span.offset + span.len]);
         }
     }
 
@@ -848,6 +912,45 @@ mod tests {
         assert_eq!(sheet.drawn_area(), None);
         assert_eq!(sheet.update(640, 360, picture(1280, 720)), Some(Rect { x: 0, y: 0, width: 640, height: 360 }));
         assert_eq!(sheet.width(), 640);
+    }
+
+    #[test]
+    fn a_sheet_draws_the_picture_only_inside_its_area() {
+        let overlay = issue_annotations();
+        let mut lens = Sheet::new(Arc::clone(&overlay));
+        lens.update(320, 180, picture(1280, 720)).unwrap();
+        let mut sheet = Sheet::new(Arc::clone(&overlay));
+        let area = OverlayArea { x: 0.5, y: 0.5, width: 0.25, height: 0.25 };
+        assert_eq!(
+            sheet.update_within(1280, 720, picture(1280, 720), Some(area)),
+            Some(Rect { x: 0, y: 0, width: 1280, height: 720 })
+        );
+        assert_eq!(sheet.update_within(1280, 720, picture(1280, 720), Some(area)), None);
+        let pixel = |sheet: &Sheet, x: usize, y: usize| sheet.rgba().as_chunks::<4>().0[y * sheet.width() + x];
+        let drawn = sheet.drawn_area().unwrap();
+        let inside = lens.drawn_area().unwrap();
+        assert_eq!(
+            (drawn.x, drawn.y, drawn.width, drawn.height),
+            (inside.x + 640, inside.y + 360, inside.width, inside.height)
+        );
+        for y in 0..720 {
+            for x in 0..1280 {
+                let expected = if (640..960).contains(&x) && (360..540).contains(&y) {
+                    pixel(&lens, x - 640, y - 360)
+                } else {
+                    TRANSPARENT
+                };
+                assert_eq!(pixel(&sheet, x, y), expected, "({x}, {y})");
+            }
+        }
+
+        let moved = OverlayArea { x: 0.0, y: 0.0, width: 0.25, height: 0.25 };
+        let changed = sheet.update_within(1280, 720, picture(1280, 720), Some(moved)).unwrap();
+        assert!(changed.x <= drawn.x && changed.x + changed.width >= drawn.x + drawn.width, "{changed:?}");
+        assert_eq!(sheet.drawn_area().map(|area| (area.x, area.y)), Some((inside.x, inside.y)));
+        let off = OverlayArea { x: 1.0, y: 0.0, width: 0.25, height: 0.25 };
+        sheet.update_within(1280, 720, picture(1280, 720), Some(off));
+        assert!(!sheet.drawn() && sheet.rgba().iter().all(|&byte| byte == 0));
     }
 
     #[test]
