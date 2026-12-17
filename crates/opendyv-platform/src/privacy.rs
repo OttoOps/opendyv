@@ -12,6 +12,7 @@ mod lock;
 mod masker;
 mod pending;
 mod provider;
+mod reveal;
 mod secrets;
 mod segment;
 mod sources;
@@ -25,6 +26,7 @@ pub use masker::{
 pub use pending::PendingWindow;
 pub(crate) use provider::{FrameDecision, FramePlan, LensFrame, MaskStage};
 pub use provider::{MissingSource, PrivacyMaskProvider, WindowScope, paint_region_preview};
+pub use reveal::{ActiveReveal, Reveal, RevealFor, RevealTarget};
 pub use secrets::{SecretPattern, SecretPatterns};
 pub(crate) use segment::Segment;
 pub use sources::{MaskSource, SourceFault, Unavailable, staleness_limit};
@@ -1210,6 +1212,8 @@ pub enum PolicyEdit {
     SwitchProfile(PrivacyProfile, Box<PrivacyPolicy>),
     RenameProfile(PrivacyProfile),
     ExpireTemporary(Instant),
+    Reveal(Reveal),
+    EndReveal(RevealTarget),
 }
 
 impl PolicyEdit {
@@ -1252,7 +1256,7 @@ impl PolicyEdit {
                         }))
             }
             Self::SetShield(_, on) | Self::SetInputGate(_, on) | Self::SetCurtain(on) => *on,
-            Self::AddSecretPatterns(_) | Self::AddPreset(_) | Self::AddDeniedHotkey(_) => true,
+            Self::AddSecretPatterns(_) | Self::AddPreset(_) | Self::AddDeniedHotkey(_) | Self::EndReveal(_) => true,
             Self::SetAppPolicyMode(mode) => *mode == AppPolicyMode::Allowlist,
             Self::SetMaskStyle(style) => *style == MaskStyle::SolidBlack,
             Self::SwitchProfile(..) => origin == PolicyOrigin::Cli,
@@ -1261,6 +1265,7 @@ impl PolicyEdit {
             | Self::PromoteRegion(_)
             | Self::RemoveAppRule(_)
             | Self::ExpireTemporary(_)
+            | Self::Reveal(_)
             | Self::UpdateRegion(_)
             | Self::RemoveRegion(_)
             | Self::RemovePreset(_)
@@ -1280,6 +1285,7 @@ impl PolicyEdit {
                 | Self::SetCurtain(false)
                 | Self::SetMaskStyle(_)
                 | Self::SetAppPolicyMode(AppPolicyMode::Denylist)
+                | Self::Reveal(_)
         )
     }
 
@@ -1297,6 +1303,7 @@ impl PolicyEdit {
             Self::SetMaskStyle(MaskStyle::OpaqueLabeled) => PolicyLock::MaskStyle,
             Self::SetCurtain(false) => PolicyLock::Curtain,
             Self::SwitchProfile(..) | Self::RenameProfile(_) => PolicyLock::Profile,
+            Self::Reveal(reveal) => reveal.target().lock(),
             _ => return None,
         })
     }
@@ -1361,6 +1368,8 @@ pub enum PolicyError {
     InvalidHotkey { hotkey: String, reason: &'static str },
     #[error("{origin} edits cannot add entries with that scope")]
     ScopeMismatch { origin: PolicyOrigin },
+    #[error("that mask is off or gone, so it hides nothing to reveal")]
+    NothingToReveal,
     #[error("the policy revision counter is exhausted")]
     RevisionExhausted,
 }
@@ -1371,6 +1380,8 @@ pub enum PolicyRefusal {
     ScreenLocked,
     #[error("locked by a command-line flag: {0}")]
     Locked(PolicyLock),
+    #[error("this desktop does not report which window has focus; reveal the mask for a set time instead")]
+    FocusUntracked,
     #[error("{0} edits may only add session-scoped restrictions")]
     RestrictOnly(PolicyOrigin),
     #[error(transparent)]
@@ -1497,7 +1508,9 @@ impl PolicyOverlay {
             PolicyEdit::SetCurtain(_)
             | PolicyEdit::SwitchProfile(..)
             | PolicyEdit::RenameProfile(_)
-            | PolicyEdit::ExpireTemporary(_) => {}
+            | PolicyEdit::ExpireTemporary(_)
+            | PolicyEdit::Reveal(_)
+            | PolicyEdit::EndReveal(_) => {}
         }
         Ok(())
     }
@@ -1551,6 +1564,7 @@ struct Layers {
     profile_locked: bool,
     curtain_active: bool,
     curtain_locked: bool,
+    reveals: Vec<Reveal>,
 }
 
 impl Layers {
@@ -1573,6 +1587,9 @@ impl Layers {
             PolicyEdit::SetCurtain(on) => {
                 self.curtain_active = on;
                 self.curtain_locked |= origin == PolicyOrigin::Cli;
+                if on {
+                    self.reveals.clear();
+                }
             }
             PolicyEdit::RenameProfile(name) => self.active_profile = name,
             PolicyEdit::SwitchProfile(profile, policy) => {
@@ -1580,11 +1597,21 @@ impl Layers {
                 self.profile = *policy;
                 self.profile_locked |= origin == PolicyOrigin::Cli;
                 self.session.forget_saved_overrides();
+                self.reveals.clear();
             }
             PolicyEdit::ExpireTemporary(now) => {
                 self.session.expire(now);
                 self.cli.expire(now);
+                self.reveals.retain(|reveal| !reveal.lapsed(now));
             }
+            PolicyEdit::Reveal(reveal) => {
+                if !reveal.target().masks_in(effective) {
+                    return Err(PolicyError::NothingToReveal);
+                }
+                self.reveals.retain(|other| other.target() != reveal.target());
+                self.reveals.push(reveal);
+            }
+            PolicyEdit::EndReveal(target) => self.reveals.retain(|reveal| *reveal.target() != target),
             edit => match origin {
                 PolicyOrigin::Profile => self.edit_profile(edit, effective)?,
                 PolicyOrigin::Session | PolicyOrigin::Mcp => self.session.edit(edit, effective)?,
@@ -1688,7 +1715,9 @@ impl Layers {
             PolicyEdit::SetCurtain(_)
             | PolicyEdit::SwitchProfile(..)
             | PolicyEdit::RenameProfile(_)
-            | PolicyEdit::ExpireTemporary(_) => {}
+            | PolicyEdit::ExpireTemporary(_)
+            | PolicyEdit::Reveal(_)
+            | PolicyEdit::EndReveal(_) => {}
         }
         Ok(())
     }
@@ -1794,8 +1823,21 @@ impl PrivacyPolicyState {
         if layers == self.layers && layers.active_profile.name() == self.layers.active_profile.name() {
             return Ok(None);
         }
+        let next = self.succeed(layers)?;
+        if checks_cli_widening {
+            next.check_cli_widening(&self.policy)?;
+        }
+        Ok(Some(next))
+    }
+
+    /// The state that publishes `layers` after this one.
+    fn succeed(&self, layers: Layers) -> Result<Self, PolicyError> {
         let revision = self.revision.checked_add(1).ok_or(PolicyError::RevisionExhausted)?;
         let mut next = Self::build(revision, layers)?;
+        let Self { policy, layers, locks, .. } = &mut next;
+        layers.reveals.retain(|reveal| {
+            reveal.target().unchanged(&self.policy, policy) && !locks.contains(&reveal.target().lock())
+        });
         next.resumed_at =
             if self.curtain_active() && !next.curtain_active() { Some(Instant::now()) } else { self.resumed_at };
         next.mic_resumed_at = if self.curtain_mutes_mic() && !next.curtain_mutes_mic() {
@@ -1803,10 +1845,7 @@ impl PrivacyPolicyState {
         } else {
             self.mic_resumed_at
         };
-        if checks_cli_widening {
-            next.check_cli_widening(&self.policy)?;
-        }
-        Ok(Some(next))
+        Ok(next)
     }
 
     pub fn spotlight_lock(&self, region: &RegionMask) -> Option<PolicyLock> {

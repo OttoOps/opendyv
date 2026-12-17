@@ -1,8 +1,8 @@
 use super::*;
 use crate::privacy::{
     AppMatch, AppPolicyMode, AppRule, MASK_FILL, MaskSource, MaskStyle, NormalizedRect, PolicyEdit, PolicyOrigin,
-    PrivacyPolicy, PrivacyPolicyHandle, PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope, SourceFault,
-    Unavailable, paint_region_preview, staleness_limit,
+    PrivacyPolicy, PrivacyPolicyHandle, PrivacyProfile, RegionKind, RegionMask, Reveal, RevealFor, RevealTarget,
+    RuleMode, RuleScope, SourceFault, Unavailable, paint_region_preview, staleness_limit,
 };
 use crate::window_tracking::{
     WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshotPublisher, WindowTrackingCapability,
@@ -413,6 +413,156 @@ fn mask_added_between_frames_flushes_the_reference_with_an_idr() {
         assert_eq!(frame.protect_epoch, epoch);
         assert_eq!(magenta_pixels(&decode(&mut decoder, &frame)), 0, "frame {index}");
     }
+}
+
+/// A reveal that started long enough ago to lapse in `left`.
+fn lapsing(target: RevealTarget, left: Duration) -> PolicyEdit {
+    PolicyEdit::Reveal(Reveal::new(target, RevealFor::Seconds15, Instant::now() + left - Duration::from_secs(15)))
+}
+
+#[test]
+fn a_timed_reveal_shows_its_region_and_masks_it_again_behind_an_idr_when_it_lapses() {
+    let source = (640, 360);
+    let blocks = [blocks(source)[0]];
+    let provider = provider(PrivacyPolicy { regions: exclusions(source, &blocks), ..PrivacyPolicy::default() });
+    let health = provider.health();
+    let mut capturer = masked(source, 640, vec![with_blocks(source, &blocks); 5], &provider);
+    let mut decoder = Decoder::new().unwrap();
+    let mut next = || {
+        let frame = capturer.capture_and_encode().unwrap();
+        health.record_keyframe_written(frame.protect_epoch);
+        let shown = magenta_pixels(&decode(&mut decoder, &frame));
+        (frame, shown)
+    };
+    assert_eq!(next().1, 0);
+    assert_eq!(next().1, 0);
+
+    let left = Duration::from_secs(2);
+    let started = Instant::now();
+    provider.policy().update(lapsing(RevealTarget::Region("z0".into()), left), PolicyOrigin::Session).unwrap();
+    let state = provider.policy().load();
+    let (frame, shown) = next();
+    assert!(shown > 1000, "the region shows while it is revealed");
+    let epoch = health.protect_epoch();
+    assert_eq!(frame.protect_epoch, epoch);
+
+    std::thread::sleep((started + left).saturating_duration_since(Instant::now()) + Duration::from_millis(20));
+    assert_eq!(provider.policy().load(), state, "nothing edits the policy when the reveal lapses");
+    let (frame, shown) = next();
+    assert_eq!(shown, 0);
+    assert!(is_idr(&frame) && frame.protect_epoch > epoch);
+    assert_eq!(magenta_pixels(&decode(&mut Decoder::new().unwrap(), &frame)), 0);
+    let (frame, shown) = next();
+    assert!(!frame.is_keyframe && shown == 0);
+}
+
+#[test]
+fn a_reveal_lifts_no_other_mask_over_its_area_and_not_the_curtain() {
+    let source = (640, 360);
+    let blocks = [blocks(source)[0]];
+    let mut regions = exclusions(source, &blocks);
+    regions.push(RegionMask { id: "over".into(), ..regions[0].clone() });
+    let provider = provider(PrivacyPolicy { regions, ..PrivacyPolicy::default() });
+    let mut capturer = masked(source, 640, vec![with_blocks(source, &blocks); 4], &provider);
+    let mut decoder = Decoder::new().unwrap();
+    let mut shown = || magenta_pixels(&decode(&mut decoder, &capturer.capture_and_encode().unwrap()));
+    let edit = |edit| provider.policy().update(edit, PolicyOrigin::Session).unwrap();
+    let minute = |id: &str| {
+        PolicyEdit::Reveal(Reveal::new(RevealTarget::Region(id.into()), RevealFor::Seconds60, Instant::now()))
+    };
+
+    edit(minute("z0"));
+    assert_eq!(shown(), 0, "the other region over the same area still masks it");
+    edit(minute("over"));
+    assert!(shown() > 1000, "both masks are revealed");
+    edit(PolicyEdit::SetCurtain(true));
+    assert_eq!(shown(), 0, "the curtain covers a revealed area");
+    edit(PolicyEdit::SetCurtain(false));
+    assert_eq!(shown(), 0, "the curtain ended both reveals");
+}
+
+#[test]
+fn a_focus_reveal_masks_its_window_again_behind_an_idr_in_the_first_frame_after_focus_leaves() {
+    let source = (640, 360);
+    let blocks = [blocks(source)[0]];
+    let (x0, y0, x1, y1) = blocks[0];
+    let vault = |is_focused| WindowInfo {
+        id: WindowId(1),
+        app_id: Some("org.example.Vault".into()),
+        bounds: WindowRect::new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32),
+        z_index: 1,
+        is_visible: true,
+        is_focused,
+        ..WindowInfo::default()
+    };
+    let windows = Windows::default();
+    let provider = windows.provider(deny_vault());
+    let mut capturer = windows.masked(source, 640, vec![with_blocks(source, &blocks); 4], &provider);
+    let mut decoder = Decoder::new().unwrap();
+    let mut next = || {
+        let frame = capturer.capture_and_encode().unwrap();
+        provider.health().record_keyframe_written(frame.protect_epoch);
+        let shown = magenta_pixels(&decode(&mut decoder, &frame));
+        (frame, shown)
+    };
+    windows.show_windows(&[vault(false)]);
+    assert_eq!(next().1, 0);
+
+    provider.reveal(RevealTarget::AppRule("vault".into()), RevealFor::WindowFocus).unwrap();
+    windows.show_windows(&[vault(true)]);
+    provider.follow_focus(&windows.publisher.load(), &display(source), staleness_limit(FPS));
+    let (frame, shown) = next();
+    assert!(shown > 1000, "the window shows while it has focus");
+
+    windows.show_windows(&[vault(false)]);
+    let (masked, shown) = next();
+    assert_eq!(shown, 0);
+    assert!(is_idr(&masked) && masked.protect_epoch > frame.protect_epoch);
+    assert_eq!(provider.health().fail_closed(), None, "only the window is masked");
+}
+
+#[test]
+fn a_focus_reveal_waits_for_a_reading_after_the_capture_before_it_shows_a_frame() {
+    let source = (640, 360);
+    let blocks = [blocks(source)[0]];
+    let (x0, y0, x1, y1) = blocks[0];
+    let bounds = WindowRect::new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32);
+    let window = move |id, is_focused| WindowInfo {
+        id: WindowId(id),
+        app_id: Some(format!("org.example.App{id}")),
+        bounds,
+        z_index: id as u32,
+        is_visible: true,
+        is_focused,
+        ..WindowInfo::default()
+    };
+    let windows = Windows::default();
+    let provider = windows.provider(PrivacyPolicy { regions: exclusions(source, &blocks), ..PrivacyPolicy::default() });
+    let received = Instant::now();
+    let held = [window(1, true), window(2, false)];
+    windows.publish_windows(received - Windows::READ_GAP, held.to_vec());
+    provider.reveal(RevealTarget::Region("z0".into()), RevealFor::WindowFocus).unwrap();
+    provider.follow_focus(&windows.publisher.load(), &display(source), staleness_limit(1));
+    let mut capturer =
+        receiving_capturer(source, 640, 1, vec![with_blocks(source, &blocks)], &windows.received, &windows.newest);
+    capturer.set_privacy(Arc::clone(&provider));
+    *windows.received.lock().unwrap() = Some(received);
+
+    let tracker = {
+        let publisher = windows.publisher.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            let windows = Windows { publisher, ..Windows::default() };
+            windows.publish_windows(received + Windows::READ_GAP, vec![window(1, false), window(2, true)])
+        })
+    };
+    let frame = capturer.capture_and_encode().unwrap();
+    tracker.join().unwrap();
+    assert_eq!(
+        magenta_pixels(&decode(&mut Decoder::new().unwrap(), &frame)),
+        0,
+        "the window that took focus during the capture stays masked"
+    );
 }
 
 #[test]

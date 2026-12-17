@@ -852,8 +852,19 @@ impl WindowSnapshotPublisher {
     }
 
     pub fn refresh(&self, tracker: &dyn WindowTracker) -> Arc<WindowSnapshot> {
+        self.refresh_after(tracker, |_| {})
+    }
+
+    /// Queries the windows and runs `before` with the time they were read, then publishes them.
+    pub(crate) fn refresh_after(
+        &self,
+        tracker: &dyn WindowTracker,
+        before: impl FnOnce(Instant),
+    ) -> Arc<WindowSnapshot> {
         let started = Instant::now();
-        match tracker.query() {
+        let reading = tracker.query();
+        before(reading.as_ref().map_or(started, |query| query.taken_at));
+        match reading {
             Ok(query) => self.publish_query(query),
             Err(reason) => self.publish_failure(started, reason),
         }
