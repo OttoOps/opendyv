@@ -6,6 +6,8 @@ Thank you to the people who build and maintain opendyv.
 - Nicholas Skaggs added [opt-in Perfuncted input for X11 and Wayland](https://github.com/OttoOps/opendyv/pull/44).
 - Falk Pfisterer [diagnosed a Windows build failure and tested a fix](https://github.com/OttoOps/opendyv/pull/141) with MSVC,
   and [vectorized frame resampling](https://github.com/OttoOps/opendyv/pull/145), cutting it by about 5x.
+- emptygpt [fixed intermittent Wayland input startup failures](https://github.com/OttoOps/opendyv/pull/262)
+  by waiting for EIS input devices that arrive late.
 
 ## Keeping this list current
 
