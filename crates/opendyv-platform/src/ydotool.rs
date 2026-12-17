@@ -1485,6 +1485,10 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
         self.pending_cleanup.iter().any(|entry| entry.item == PendingYdotoolRelease::Key(mapped.code))
     }
 
+    fn has_any_uncertain_hold(&self) -> bool {
+        !self.pending_cleanup.is_empty()
+    }
+
     fn has_any_uncertain_modifier_hold(&self) -> bool {
         self.pending_cleanup.iter().any(|entry| {
             matches!(
@@ -1907,6 +1911,7 @@ mod tests {
                 display,
                 ghost: None,
                 force_backend: Some(InputBackendKind::LinuxYdotool),
+                privacy: None,
             },
             Arc::new(OverlayState::new()),
             factory,
@@ -2271,6 +2276,25 @@ mod tests {
         assert_eq!(attempts.len(), 3);
         assert_eq!(attempts[0].args, argv_text("a").unwrap());
         assert!(attempts[1..].iter().all(|a| a.args == ["key", "--", "30:0"] && !a.succeeded));
+    }
+
+    #[test]
+    fn an_unconfirmed_ordinary_key_release_counts_as_an_uncertain_hold() {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        let state = Arc::new(Mutex::new(MockYdotoolState {
+            cancel_during: Some((1, sender)),
+            fail_on_prefix: Some((argv_key_events(&[(30, false)]), "transient".into())),
+            ..Default::default()
+        }));
+        let mut driver =
+            YdotoolDriver::with_runner_and_timeouts(MockYdotoolRunner { state }, YdotoolTimeouts::default());
+        assert!(driver.key_cancellable(Key::Unicode('a'), Direction::Click, &|| *receiver.borrow()).is_err());
+        assert!(driver.has_uncertain_key_hold(Key::Unicode('a')));
+        assert!(!driver.has_uncertain_button_hold() && !driver.has_any_uncertain_modifier_hold());
+        assert!(driver.has_any_uncertain_hold());
+        let outcome = driver.release_held(&[], ReleasePassKind::Standard);
+        assert!(outcome.first_error.is_none());
+        assert!(!driver.has_any_uncertain_hold());
     }
 
     #[test]

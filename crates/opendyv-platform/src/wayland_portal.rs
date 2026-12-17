@@ -2609,6 +2609,7 @@ xkb_symbols "test" {
                 display,
                 ghost: None,
                 force_backend: Some(InputBackendKind::LinuxWaylandPortal),
+                privacy: None,
             },
             Arc::new(OverlayState::new()),
             factory,

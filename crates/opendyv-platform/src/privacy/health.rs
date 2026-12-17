@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use arc_swap::ArcSwapOption;
 
-use super::{DesktopRect, MaskGeometry, PixelRect, Unavailable};
+use super::{DesktopRect, MaskGeometry, PixelRect, Segment, Unavailable};
 use crate::PlatformError;
 use crate::window_tracking::{ProtectedSet, WindowId};
 
@@ -95,6 +95,24 @@ impl FrameMask {
             (Some(x), Some(y)) => self.mask.masks(x, y),
             _ => false,
         }
+    }
+
+    /// Whether a desktop path touches the closed footprint of an encoded pixel this frame masked.
+    pub(crate) fn masks_path(&self, path: Segment) -> bool {
+        let (width, height) = self.mask.size();
+        let (span_x, span_y) = (self.area.x1 - self.area.x0, self.area.y1 - self.area.y0);
+        if width == 0 || height == 0 || span_x <= 0.0 || span_y <= 0.0 {
+            return false;
+        }
+        let (scale_x, scale_y) = (f64::from(width) / span_x, f64::from(height) / span_y);
+        let encoded = path.map(|(x, y)| ((x - self.area.x0) * scale_x, (y - self.area.y0) * scale_y));
+        let Some(inside) = encoded.clip([0.0, 0.0, f64::from(width), f64::from(height)]) else {
+            return false;
+        };
+        let bounds = |rect: &PixelRect| [rect.x0, rect.y0, rect.x1, rect.y1].map(f64::from);
+        self.mask.full
+            || self.mask.exclusions.iter().any(|rect| encoded.clip(bounds(rect)).is_some())
+            || (self.mask.spotlight && !encoded.covered_by(inside, self.mask.visible.iter().map(bounds)))
     }
 }
 
@@ -339,6 +357,33 @@ mod tests {
         assert!(!mask.masks_point(-1280.0 + 256.0, 72.0));
         assert!(!mask.masks_point(-1280.0 + 127.9, 72.0));
         assert!(!mask.masks_point(5.0, 72.0) && !mask.masks_point(f64::NAN, 72.0));
+    }
+
+    #[test]
+    fn a_desktop_path_is_masked_where_it_touches_a_masked_encoded_pixel() {
+        let frame = |mask| FrameMask {
+            revision: 0,
+            protect_epoch: 0,
+            snapshot_serial: None,
+            area: DesktopRect::from_origin_size(-1280.0, 0.0, 1280.0, 720.0),
+            mask,
+        };
+        let point = |x: f64, y: f64| Segment::new((x, y), (x, y));
+        let path = |from, to| Segment::new(from, to);
+        let excluded = frame(excluding(&[rect(64, 36, 128, 72)]));
+        assert!(excluded.masks_path(point(-1280.0 + 128.5, 72.5)));
+        assert!(!excluded.masks_path(point(-1280.0 + 300.5, 72.5)));
+        assert!(excluded.masks_path(path((-1280.0 + 10.5, 100.5), (-1280.0 + 300.5, 100.5))));
+        assert!(!excluded.masks_path(path((-1280.0 + 10.5, 10.5), (-1280.0 + 300.5, 10.5))));
+        assert!(!excluded.masks_path(path((10.5, 100.5), (300.5, 100.5))), "outside the captured area");
+        let spot = frame(spotlight(&[rect(0, 0, 320, 180)]));
+        assert!(!spot.masks_path(path((-1280.0 + 0.5, 0.5), (-1280.0 + 639.5, 359.5))));
+        assert!(spot.masks_path(path((-1280.0 + 0.5, 0.5), (-1280.0 + 700.5, 0.5))));
+        assert!(spot.masks_path(path((-1280.0 + 0.5, 0.5), (300.5, 0.5))));
+        let top = frame(spotlight(&[rect(0, 0, 640, 180)]));
+        assert!(!top.masks_path(path((-1280.0 + 0.5, 0.5), (300.5, 0.5))), "leaves the frame from a visible pixel");
+        assert!(frame(full()).masks_path(point(-0.5, 719.5)) && !frame(full()).masks_path(point(0.5, 0.5)));
+        assert!(!frame(excluding(&[])).masks_path(point(-1000.5, 10.5)));
     }
 
     #[test]

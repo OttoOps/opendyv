@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 mod health;
 mod masker;
 mod provider;
+mod segment;
 mod sources;
 
 pub use health::{EncodedMask, FrameMask, PrivacyHealth};
@@ -17,6 +18,7 @@ pub use masker::{
 };
 pub(crate) use provider::{FrameDecision, FramePlan, MaskStage};
 pub use provider::{MissingSource, PrivacyMaskProvider, WindowScope};
+pub(crate) use segment::Segment;
 pub use sources::{MaskSource, SourceFault, Unavailable, staleness_limit};
 
 const RECT_EDGE_TOLERANCE: f64 = 1e-9;
@@ -451,8 +453,58 @@ impl InputGateConfig {
     }
 
     pub fn denies(&self, pressed: &Hotkey) -> bool {
-        let pressed = pressed.resolved();
-        self.denied_hotkeys.iter().any(|denied| denied.resolved() == pressed)
+        self.denies_chord(&pressed.chord())
+    }
+
+    pub(crate) fn denies_chord(&self, pressed: &Chord) -> bool {
+        self.denied_hotkeys.iter().any(|denied| denied.chord() == *pressed)
+    }
+}
+
+/// A chord as the input driver sends it: its modifiers and the key it presses, with a character
+/// that needs Shift folded into Shift and the unshifted key, as the evdev keymap types it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Chord {
+    modifiers: u8,
+    key: Option<ChordKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChordKey {
+    Evdev(u32),
+    Other(String),
+}
+
+impl Chord {
+    /// The chord pressing `key` makes while `held` are down. Held keys that are no modifier do
+    /// not change which shortcut fires.
+    pub(crate) fn new(held: impl IntoIterator<Item = enigo::Key>, key: enigo::Key) -> Self {
+        let modifiers = held.into_iter().filter_map(modifier_of).fold(0, |bits, bit| bits | bit);
+        match modifier_of(key) {
+            Some(bit) => Self { modifiers: modifiers | bit, key: None },
+            None => {
+                let (shift, key) = chord_key(key);
+                Self { modifiers: modifiers | shift, key: Some(key) }
+            }
+        }
+    }
+}
+
+fn modifier_of(key: enigo::Key) -> Option<u8> {
+    use enigo::Key;
+    match key {
+        Key::Shift | Key::LShift | Key::RShift => Some(SHIFT),
+        Key::Control | Key::LControl | Key::RControl => Some(CTRL),
+        Key::Alt | Key::Option => Some(ALT),
+        Key::Meta => Some(SUPER),
+        _ => None,
+    }
+}
+
+fn chord_key(key: enigo::Key) -> (u8, ChordKey) {
+    match crate::linux_evdev::evdev_for_key(key) {
+        Ok(evdev) => (if evdev.needs_shift { SHIFT } else { 0 }, ChordKey::Evdev(evdev.code)),
+        Err(_) => (0, ChordKey::Other(format!("{key:?}"))),
     }
 }
 
@@ -509,6 +561,18 @@ impl Hotkey {
             modifiers |= if cmd_is_super { SUPER } else { CTRL };
         }
         Self { modifiers, key: self.key.clone() }
+    }
+
+    pub(crate) fn chord(&self) -> Chord {
+        let resolved = self.resolved();
+        let Some(name) = resolved.key else {
+            return Chord { modifiers: resolved.modifiers, key: None };
+        };
+        let (shift, key) = match crate::input::parse_key(&name) {
+            Ok(key) => chord_key(key),
+            Err(_) => (0, ChordKey::Other(name)),
+        };
+        Chord { modifiers: resolved.modifiers | shift, key: Some(key) }
     }
 }
 
@@ -1917,6 +1981,25 @@ mod tests {
         let quit = if cfg!(target_os = "macos") { ["super", "q"] } else { ["ctrl", "q"] };
         assert!(gates.denies(&Hotkey::from_keys(quit).unwrap()));
         assert!(gates.denies(&hotkey("command+q")));
+    }
+
+    #[test]
+    fn denied_hotkeys_match_every_spelling_of_the_keys_the_driver_presses() {
+        let plus = InputGateConfig { denied_hotkeys: BTreeSet::from([hotkey("ctrl+plus")]), ..Default::default() };
+        assert!(plus.denies(&hotkey("ctrl+shift+=")));
+        assert!(!plus.denies(&hotkey("ctrl+=")) && !plus.denies(&hotkey("ctrl+alt+shift+=")));
+        let shifted =
+            InputGateConfig { denied_hotkeys: BTreeSet::from([hotkey("ctrl+shift+=")]), ..Default::default() };
+        assert!(shifted.denies(&hotkey("ctrl+plus")));
+        let bang = InputGateConfig { denied_hotkeys: BTreeSet::from([hotkey("super+shift+1")]), ..Default::default() };
+        assert!(bang.denies(&hotkey("super+!")));
+        assert!(bang.denies_chord(&Chord::new([enigo::Key::Meta], enigo::Key::Unicode('!'))));
+        assert!(bang.denies_chord(&Chord::new([enigo::Key::Meta, enigo::Key::LShift], enigo::Key::Unicode('1'))));
+        assert!(
+            !bang.denies_chord(&Chord::new([enigo::Key::Meta, enigo::Key::Unicode('a')], enigo::Key::Unicode('1')))
+        );
+        let alt = InputGateConfig { denied_hotkeys: BTreeSet::from([hotkey("ctrl+alt")]), ..Default::default() };
+        assert!(alt.denies_chord(&Chord::new([enigo::Key::Control], enigo::Key::Alt)));
     }
 
     const ADR_PROFILE: &str = r#"{

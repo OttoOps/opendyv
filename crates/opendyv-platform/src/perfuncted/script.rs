@@ -9,7 +9,7 @@ use tokio::{
 };
 
 use super::{CLEANUP_TIMEOUT, COMMAND_TIMEOUT, MAX_RESPONSE_BYTES, Perfuncted, PlatformError, input_error, terminate};
-use crate::input::{CommandCancellation, wait_for_command_cancellation};
+use crate::input::{Approval, CommandCancellation, wait_for_command_cancellation};
 
 pub(super) const ARGS: &[&str] = &["run", "-", "--input-only"];
 
@@ -18,6 +18,7 @@ pub(super) struct Cancellation<'a> {
     pub(super) session: &'a Perfuncted,
     pub(super) start_epoch: u64,
     pub(super) signal: CommandCancellation<'a>,
+    pub(super) approval: Option<&'a Approval<'a>>,
 }
 
 pub(super) enum Record<'a> {

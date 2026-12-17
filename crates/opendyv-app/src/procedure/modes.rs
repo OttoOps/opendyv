@@ -151,8 +151,13 @@ impl Desktop {
         let discovery = list_displays_detailed()?;
         let display = discovery.primary_for_input_backend(backend)?;
         let space = discovery.coordinate_space;
-        let config =
-            ExecutorConfig { display: display.clone(), dry_run: false, force_backend: Some(backend), ghost: None };
+        let config = ExecutorConfig {
+            display: display.clone(),
+            dry_run: false,
+            force_backend: Some(backend),
+            ghost: None,
+            privacy: None,
+        };
         Ok(Self {
             display,
             space,

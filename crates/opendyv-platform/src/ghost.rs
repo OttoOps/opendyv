@@ -56,7 +56,13 @@ impl GhostTarget {
     }
 
     pub fn executor_config(&self, dry_run: bool) -> ExecutorConfig {
-        ExecutorConfig { dry_run, display: self.display.clone(), force_backend: None, ghost: Some(self.clone()) }
+        ExecutorConfig {
+            dry_run,
+            display: self.display.clone(),
+            force_backend: None,
+            ghost: Some(self.clone()),
+            privacy: None,
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -70,6 +70,10 @@ impl PrivacyMaskProvider {
         self.policy.health()
     }
 
+    pub(crate) fn windows(&self) -> Option<&crate::window_tracking::WindowSnapshotPublisher> {
+        self.windows.as_ref()
+    }
+
     pub fn window_scope(&self) -> Arc<WindowScope> {
         self.scope.load_full()
     }
