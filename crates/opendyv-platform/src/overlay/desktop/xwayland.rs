@@ -11,7 +11,7 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use super::wayland::{dispatch, dispatch_ready};
 use super::x11::{self, X11Surface};
 use super::{AnnotationCapability, Rect, Sheet, Surface};
-use crate::display::{DisplayInfo, NoXwaylandOutput, OutputRect, xwayland_output_on};
+use crate::display::{DisplayInfo, NoXwaylandOutput, OutputRect, connect_xwayland, xwayland_output_on};
 
 pub(super) const BACKEND: &str = "xwayland";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -44,8 +44,11 @@ pub(super) fn capability(
         return unavailable(&reason);
     }
     let Some(display) = display else { return unavailable(&"no display was found") };
-    let Ok((conn, screen_num, _)) = crate::display::x11::connect_x11_with_deadline(deadline) else {
-        return super::unknown(NO_ANSWER);
+    let Ok(wayland) = crate::display::connect_wayland_display(deadline) else { return super::unknown(NO_ANSWER) };
+    let (conn, screen_num) = match connect_xwayland(&wayland, deadline) {
+        Ok(connected) => connected,
+        Err(NoXwaylandOutput::Query(_)) => return super::unknown(NO_ANSWER),
+        Err(reason) => return unavailable(&reason),
     };
     match xwayland_output_on(display, &conn, screen_num, deadline).map(|_| x11::missing(&conn, screen_num)) {
         Ok(Ok(None)) => AnnotationCapability::Available { backend: BACKEND.into() },
@@ -72,9 +75,12 @@ impl XwaylandSurface {
     pub(super) fn open(display: &DisplayInfo, no_layer_shell: &'static str) -> Result<Self, &'static str> {
         crate::display::xwayland_session().map_err(|_| no_layer_shell)?;
         let deadline = Instant::now() + SETUP_TIMEOUT;
-        let (conn, screen_num) = x11::connect(None)?;
-        x11::watch_outputs(&conn, screen_num)?;
         let outputs = OutputWatch::open(deadline)?;
+        let (conn, screen_num) = connect_xwayland(&outputs.conn, deadline).map_err(|reason| match reason {
+            NoXwaylandOutput::Query(_) => x11::NO_SERVER,
+            reason => reason.fixed(),
+        })?;
+        x11::watch_outputs(&conn, screen_num)?;
         let output = xwayland_output_on(display, &conn, screen_num, deadline).map_err(|reason| reason.fixed())?;
         let window = X11Surface::create(conn, screen_num, output.xwayland)?;
         let (bound, placed) = (display.clone(), output.xwayland);
@@ -182,7 +188,7 @@ impl Follow {
 struct OutputWatch {
     queue: EventQueue<Outputs>,
     state: Outputs,
-    _conn: Connection,
+    conn: Connection,
 }
 
 #[derive(Default)]
@@ -206,7 +212,7 @@ impl OutputWatch {
             }
         }
         state.changed = false;
-        Ok(Self { queue, state, _conn: conn })
+        Ok(Self { queue, state, conn })
     }
 
     /// Whether an output came, went or changed since the last call.

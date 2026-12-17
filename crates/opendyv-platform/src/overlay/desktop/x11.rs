@@ -23,7 +23,7 @@ const NO_INPUT_SHAPES: &str = "the X server has no SHAPE 1.1 extension to let cl
 const NO_COMPOSITOR: &str =
     "the X11 desktop runs no compositing manager, so no see-through window can be drawn above it";
 const NO_ARGB: &str = "the X server offers no 32-bit ARGB visual for a see-through window";
-const NO_SERVER: &str = "cannot reach the X server";
+pub(super) const NO_SERVER: &str = "cannot reach the X server";
 const NO_ANSWER: &str = "the X server did not answer the overlay checks";
 const NO_SCREEN: &str = "the X server has no such screen";
 const TOO_LARGE: &str = "the display does not fit X11 window coordinates";

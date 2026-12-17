@@ -51,7 +51,9 @@ unless all of these hold:
   inherited `WAYLAND_SOCKET` gives `InheritedConnection`, since its peer
   cannot be tied to `$DISPLAY`. On GNOME 51 Mutter creates the X sockets
   and hands them to Xwayland with `-listenfd`, so both peers are
-  `gnome-shell`.
+  `gnome-shell`. The overlay, `opendyv doctor` and `display::xwayland_output`
+  check that peer as soon as the socket connects, before the X11 setup
+  request carries any Xauthority entry.
 - **Output identity.** Outputs match only by protocol name,
   `wl_output.name` or else `xdg_output.name`. A description, a make and
   model, or a `Wayland-<id>` label gives `Unnamed`. Names must be unique on
