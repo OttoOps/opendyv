@@ -7,10 +7,11 @@ use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use opendyv_auth::sanitize_diagnostic_text;
 use opendyv_platform::{
     CaptureTarget, DisplayInfo, DisplayStill, NormalizedRect, PolicyEdit, PolicyLock, PrivacyPolicyState,
-    PrivacyProfile, RegionKind, RegionMask, RuleScope, capture_still, paint_region_preview, same_session_display,
+    PrivacyProfile, RegionKind, RegionMask, RevealTarget, RuleScope, capture_still, paint_region_preview,
+    same_session_display,
 };
 
-use super::preferences::{Access, Panel, Policy};
+use super::preferences::{Access, Panel, Policy, Reveals};
 use crate::preferences::{CliPrivacy, ProfileEdit};
 
 const MIN_DRAG: f32 = 8.0;
@@ -126,6 +127,8 @@ pub(super) struct MaskEditor {
     model_view: bool,
     drag: Option<Drag>,
     selected: Option<String>,
+    menu: Option<String>,
+    reveal: Option<ProfileEdit>,
     name: String,
     undo: Vec<(PrivacyProfile, Step)>,
     saved_ids: Vec<String>,
@@ -198,6 +201,7 @@ impl MaskEditor {
         let active = state.active_profile();
         self.undo.retain(|(profile, step)| *profile == active && current(&state, step));
         self.saved_ids = policy.saved_region_ids();
+        let reveals = policy.reveals();
         let mut step = self.toolbar(ui, &state, display.as_deref(), launcher, session);
         let undo = self.drag.is_none()
             && ui.memory(|memory| memory.focused().is_none())
@@ -212,11 +216,15 @@ impl MaskEditor {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         let hidden = launcher.sharing;
-        let (canvas, drawn) = self.canvas(ui, &state, display.as_deref(), launcher, hidden);
+        let (canvas, drawn) = self.canvas(ui, &state, display.as_deref(), launcher, hidden, &reveals);
         step = step.or(drawn);
-        step = step.or_else(|| self.details(ui, &state, display.as_deref()));
+        step = step.or_else(|| self.details(ui, &state, display.as_deref(), &reveals));
         if let Some(step) = step {
             self.commit(&mut policy, step);
+        }
+        if let Some(reveal) = self.reveal.take() {
+            self.error = policy.apply([(reveal, None)]).err();
+            ui.ctx().request_repaint();
         }
         Some(canvas)
     }
@@ -280,6 +288,7 @@ impl MaskEditor {
         .inner
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn canvas(
         &mut self,
         ui: &mut egui::Ui,
@@ -287,6 +296,7 @@ impl MaskEditor {
         display: Option<&str>,
         launcher: Launcher,
         hidden: bool,
+        reveals: &Reveals,
     ) -> (Rect, Option<Step>) {
         let size = match self.snapshot.still() {
             Some(still) => vec2(still.picture.width as f32, still.picture.height as f32),
@@ -304,7 +314,10 @@ impl MaskEditor {
             Some(texture) => {
                 painter.image(texture, canvas, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
             }
-            None if self.model_view => paint_model(&painter, canvas, curtained, &regions),
+            None if self.model_view => {
+                let shown = |region: &&RegionMask| !reveals.active(&RevealTarget::Region(region.id.clone()));
+                paint_model(&painter, canvas, curtained, &regions.iter().copied().filter(shown).collect::<Vec<_>>());
+            }
             None => {}
         }
         if !self.model_view || picture.is_none() {
@@ -325,10 +338,20 @@ impl MaskEditor {
         if !self.model_view {
             for region in &regions {
                 let selected = self.selected.as_deref() == Some(region.id.as_str());
-                paint_zone(&painter, canvas, region, selected, state.is_locked(&PolicyLock::Region(region.id.clone())));
+                let locked = state.is_locked(&PolicyLock::Region(region.id.clone()));
+                let revealed = reveals.active(&RevealTarget::Region(region.id.clone()));
+                paint_zone(&painter, canvas, region, selected, locked, revealed);
             }
         }
         let step = self.interact(ui, &response, canvas, state, &regions);
+        if response.secondary_clicked()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            self.menu = zone_at(canvas, &regions, pos).map(|region| region.id.clone());
+        }
+        if let Some(region) = regions.iter().find(|region| self.menu.as_deref() == Some(region.id.as_str())) {
+            response.context_menu(|ui| self.reveal_items(ui, state, region, reveals));
+        }
         if let Some(drag) = &self.drag
             && let Some(rect) = drag_rect(drag, canvas)
         {
@@ -338,6 +361,16 @@ impl MaskEditor {
             painter.rect_stroke(rect, 0, Stroke::new(1.5, color), egui::StrokeKind::Middle);
         }
         (canvas, step)
+    }
+
+    fn reveal_items(&mut self, ui: &mut egui::Ui, state: &PrivacyPolicyState, region: &RegionMask, reveals: &Reveals) {
+        ui.strong(name(region));
+        if hides(region) {
+            let edit = reveals.items(ui, state, &RevealTarget::Region(region.id.clone()));
+            self.reveal = edit.or(self.reveal.take());
+        } else {
+            ui.small("Only an enabled Exclude zone hides its area");
+        }
     }
 
     fn tool_color(&self) -> Color32 {
@@ -355,7 +388,7 @@ impl MaskEditor {
         if self.drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.drag = None;
         }
-        if response.drag_started()
+        if response.drag_started_by(egui::PointerButton::Primary)
             && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         {
             let from = to_unit(canvas, origin);
@@ -383,8 +416,7 @@ impl MaskEditor {
         if response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {
-            let hit = regions.iter().rev().find(|region| project(canvas, &region.rect).expand(GRIP).contains(pos));
-            match hit {
+            match zone_at(canvas, regions, pos) {
                 Some(region) if self.selected.as_deref() != Some(region.id.as_str()) => self.select(region),
                 _ => self.selected = None,
             }
@@ -414,7 +446,13 @@ impl MaskEditor {
         }
     }
 
-    fn details(&mut self, ui: &mut egui::Ui, state: &PrivacyPolicyState, display: Option<&str>) -> Option<Step> {
+    fn details(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &PrivacyPolicyState,
+        display: Option<&str>,
+        reveals: &Reveals,
+    ) -> Option<Step> {
         let mut step = None;
         ui.separator();
         let regions = &state.policy().regions;
@@ -428,7 +466,9 @@ impl MaskEditor {
                 if let Some(other) = region.display.as_deref().filter(|other| display != Some(*other)) {
                     text.push_str(&format!(" · {other}"));
                 }
-                if ui.selectable_label(selected, text).clicked() {
+                let label = ui.selectable_label(selected, text);
+                label.context_menu(|ui| self.reveal_items(ui, state, region, reveals));
+                if label.clicked() {
                     self.select(region);
                 }
             }
@@ -483,6 +523,10 @@ impl MaskEditor {
             if ui.add_enabled(!locked, egui::Button::new("Delete")).clicked() {
                 let undo = MaskEdit::on(region, PolicyEdit::AddRegion(region.clone()));
                 step = Some(vec![(MaskEdit::on(region, PolicyEdit::RemoveRegion(region.id.clone())), Some(undo))]);
+            }
+            if hides(region) && active {
+                let edit = reveals.button(ui, state, &RevealTarget::Region(region.id.clone()));
+                self.reveal = edit.or(self.reveal.take());
             }
         });
         step
@@ -632,6 +676,16 @@ fn name(region: &RegionMask) -> &str {
     if region.label.is_empty() { &region.id } else { &region.label }
 }
 
+/// Whether the zone hides the area it covers, which a reveal can lift.
+fn hides(region: &RegionMask) -> bool {
+    region.enabled && region.kind == RegionKind::Exclude
+}
+
+/// The topmost zone on the canvas at `pos`.
+fn zone_at<'a>(canvas: Rect, regions: &[&'a RegionMask], pos: Pos2) -> Option<&'a RegionMask> {
+    regions.iter().rev().copied().find(|region| project(canvas, &region.rect).expand(GRIP).contains(pos))
+}
+
 fn kind_name(kind: RegionKind) -> &'static str {
     match kind {
         RegionKind::Exclude => "Exclude",
@@ -764,7 +818,14 @@ fn drag_rect(drag: &Drag, canvas: Rect) -> Option<NormalizedRect> {
     NormalizedRect::new(x0, y0, x1 - x0, y1 - y0).ok()
 }
 
-fn paint_zone(painter: &egui::Painter, canvas: Rect, region: &RegionMask, selected: bool, locked: bool) {
+fn paint_zone(
+    painter: &egui::Painter,
+    canvas: Rect,
+    region: &RegionMask,
+    selected: bool,
+    locked: bool,
+    revealed: bool,
+) {
     let rect = project(canvas, &region.rect);
     let color = match (region.enabled, region.kind) {
         (false, _) => OFF,
@@ -787,6 +848,8 @@ fn paint_zone(painter: &egui::Painter, canvas: Rect, region: &RegionMask, select
     }
     if !region.enabled {
         text.push_str(" (off)");
+    } else if revealed {
+        text.push_str(" (revealed)");
     }
     painter.text(
         rect.left_top() + vec2(4.0, 3.0),
