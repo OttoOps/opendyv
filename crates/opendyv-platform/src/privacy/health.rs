@@ -78,6 +78,8 @@ pub struct FrameMask {
     pub revision: u64,
     pub protect_epoch: u64,
     pub snapshot_serial: Option<u64>,
+    /// The revision of the App Lens the frame was cropped to, if one showed it.
+    pub lens_revision: Option<u64>,
     /// The captured area in desktop coordinates, which the encoded frame spans.
     pub area: DesktopRect,
     pub mask: EncodedMask,
@@ -291,6 +293,7 @@ mod tests {
             revision: 0,
             protect_epoch: 0,
             snapshot_serial: None,
+            lens_revision: None,
             area: DesktopRect::from_origin_size(100.0, 50.0, 1280.0, 720.0),
             mask,
         };
@@ -401,6 +404,7 @@ mod tests {
             revision: 3,
             protect_epoch: 2,
             snapshot_serial: None,
+            lens_revision: None,
             area: DesktopRect::from_origin_size(-1280.0, 0.0, 1280.0, 720.0),
             mask: excluding(&[rect(64, 36, 128, 72)]),
         };
@@ -417,6 +421,7 @@ mod tests {
             revision: 0,
             protect_epoch: 0,
             snapshot_serial: None,
+            lens_revision: None,
             area: DesktopRect::from_origin_size(-1280.0, 0.0, 1280.0, 720.0),
             mask,
         };
@@ -450,6 +455,7 @@ mod tests {
                     revision: 0,
                     protect_epoch: 0,
                     snapshot_serial: None,
+                    lens_revision: None,
                     area: DesktopRect::from_origin_size(0.0, 0.0, 1920.0, 4.0),
                     mask,
                 };

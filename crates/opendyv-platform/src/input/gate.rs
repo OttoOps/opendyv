@@ -843,8 +843,13 @@ impl View {
 
     /// Whether some of `bounds` inside the lens `area` and the display is left unmasked by the
     /// lens's `masks`, the policy's masks and spotlights, and the last encoded frame's masks, which
-    /// round outward to whole pixels. Too many pieces to count is `false`.
+    /// round outward to whole pixels. Before the lens's first encoded frame, or past too many pieces
+    /// to count, nothing is.
     fn shows_some_of(&self, bounds: WindowRect, area: WindowRect, masks: &[ProtectedRect]) -> bool {
+        let shown_by_lens = |frame: &&Arc<FrameMask>| {
+            self.lens.as_ref().is_some_and(|lens| frame.lens_revision == Some(lens.revision()))
+        };
+        let Some(frame) = self.frame.as_ref().filter(shown_by_lens) else { return false };
         let Some(inside) = bounds.intersection(&area).and_then(|inside| inside.intersection(&self.display)) else {
             return false;
         };
@@ -855,7 +860,7 @@ impl View {
             let whole = spotlights.is_empty().then_some(*piece);
             whole.into_iter().chain(spotlights.iter().filter_map(|lit| piece.intersection(lit)))
         });
-        lit.into_iter().any(|piece| self.frame.as_ref().is_none_or(|frame| frame.shows_some_of(piece)))
+        lit.into_iter().any(|piece| frame.shows_some_of(piece))
     }
 
     fn check_window(&self, window: &WindowInfo) -> Result<(), PlatformError> {
@@ -1648,6 +1653,7 @@ mod tests {
             revision: 0,
             protect_epoch: 0,
             snapshot_serial: None,
+            lens_revision: None,
             area: DesktopRect::from_origin_size(100.0, 50.0, 1920.0, 1080.0),
             mask,
         };
@@ -2434,8 +2440,27 @@ mod tests {
         }
 
         /// A gate with the editor shown and focused, and a HiDPI lens on it: its 500 x 400 desktop
-        /// rectangle at (150, 100) encoded as 1000 x 800 pixels.
+        /// rectangle at (150, 100) encoded as 1000 x 800 pixels, after an unmasked encoded frame.
         fn lensed(dry_run: bool) -> (Gated, Arc<LensSlot>) {
+            let (gated, slot) = lensed_before_a_frame(dry_run);
+            encode_unmasked(&gated, &slot);
+            (gated, slot)
+        }
+
+        /// Publishes an unmasked frame of the whole desktop for the lens in `slot` now.
+        fn encode_unmasked(gated: &Gated, slot: &LensSlot) {
+            let area = DesktopRect::from_origin_size(0.0, 0.0, 4096.0, 2160.0);
+            let mask = EncodedMask::excluding((4096, 2160), Vec::new());
+            encode(gated, slot, area, mask);
+        }
+
+        fn encode(gated: &Gated, slot: &LensSlot, area: DesktopRect, mask: EncodedMask) {
+            let lens_revision = slot.load().map(|lens| lens.revision());
+            let frame = FrameMask { revision: 0, protect_epoch: 0, snapshot_serial: None, lens_revision, area, mask };
+            gated.provider.health().publish_frame_mask(Arc::new(frame));
+        }
+
+        fn lensed_before_a_frame(dry_run: bool) -> (Gated, Arc<LensSlot>) {
             let gated = Gated::with(PrivacyPolicy::default(), dry_run);
             gated.show(vec![focused(editor()), vault()]);
             let slot = gated.exec.lens().expect("a privacy gate carries a lens");
@@ -2658,6 +2683,7 @@ mod tests {
             assert_eq!(gated.take_events(), []);
 
             slot.show(LensScope { target: EDITOR_ID, children: true }, editor().bounds, frame(1000, 800)).unwrap();
+            encode_unmasked(&gated, &slot);
             sway(vec![focused(editor()), vault()]);
             assert!(gated.line("type a").await.ok, "another output's window hides nothing in the lens");
             assert!(!gated.take_events().is_empty());
@@ -2725,16 +2751,23 @@ mod tests {
 
         #[tokio::test]
         async fn keyboard_input_needs_the_window_in_the_encoded_frame_and_past_redactions() {
-            let (gated, _slot) = lensed(false);
+            let (gated, _slot) = lensed_before_a_frame(false);
+            refused(&gated.line("type a").await, "outside_geofence");
+            assert_eq!(gated.take_events(), []);
+            let (gated, slot) = lensed(false);
             let publish = |exclusion: (u32, u32, u32, u32)| {
                 let (x0, y0, x1, y1) = exclusion;
                 let mask = EncodedMask::excluding((1000, 800), vec![crate::privacy::PixelRect { x0, y0, x1, y1 }]);
-                let area = DesktopRect::from_origin_size(150.0, 100.0, 500.0, 400.0);
-                let frame = FrameMask { revision: 0, protect_epoch: 0, snapshot_serial: None, area, mask };
-                gated.provider.health().publish_frame_mask(Arc::new(frame));
+                encode(&gated, &slot, DesktopRect::from_origin_size(150.0, 100.0, 500.0, 400.0), mask);
             };
             publish((0, 0, 1000, 800));
             refused(&gated.line("type a").await, "outside_geofence");
+            publish((0, 0, 500, 800));
+            assert!(gated.line("type a").await.ok);
+            gated.take_events();
+            slot.reshape(editor().bounds, frame(1000, 800)).unwrap();
+            refused(&gated.line("type a").await, "outside_geofence");
+            assert_eq!(gated.take_events(), [], "a frame of the lens before it moved shows nothing");
             publish((0, 0, 500, 800));
             assert!(gated.line("type a").await.ok);
             gated.take_events();
@@ -2745,6 +2778,7 @@ mod tests {
             gated.show(vec![focused(editor()), vault()]);
             let slot = gated.exec.lens().unwrap();
             slot.show(EDITOR_ID, editor().bounds, frame(1000, 800)).unwrap();
+            encode_unmasked(&gated, &slot);
             let redacting =
                 |rect| crate::privacy::a11y::Reading { rects: vec![(rect, "Password")], focused: Some(false) };
             gated.provider.set_password_reading(Ok(redacting(editor().bounds)));
@@ -2781,6 +2815,7 @@ mod tests {
             let on = |id: u64, workspace: &str| WindowInfo { workspace: Some(workspace.into()), ..terminal(id) };
             slot.show(LensTarget::Workspace("2".into()), WindowRect::new(100, 50, 1920, 1080), frame(1920, 1080))
                 .unwrap();
+            encode_unmasked(&gated, &slot);
             let (lens_output, other_output) =
                 (WindowRect::new(100, 50, 1920, 1080), WindowRect::new(2020, 50, 1920, 1080));
             let showing = |outputs: &[(&str, WindowRect)], windows: Vec<WindowInfo>| {
@@ -2806,6 +2841,7 @@ mod tests {
 
             let by_app = AppMatch { app_id: Some(EDITOR.into()), ..AppMatch::default() };
             slot.show(LensTarget::App(by_app), editor().bounds, frame(1000, 800)).unwrap();
+            encode_unmasked(&gated, &slot);
             let dialog = window(7, EDITOR, "Save as", (300, 200, 200, 100));
             gated.show(vec![focused(dialog), editor(), vault()]);
             assert!(gated.line("type notes").await.ok);
