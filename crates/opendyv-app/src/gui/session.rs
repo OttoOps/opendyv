@@ -157,7 +157,9 @@ pub(super) struct Session {
 
 impl Session {
     pub fn new(options: RunOptions) -> Self {
-        let options = RunOptions { launcher: true, ..options };
+        let mut options = RunOptions { launcher: true, ..options };
+        let curtain = Arc::<LauncherCurtain>::default();
+        options.privacy.launcher_curtain = Some(Arc::clone(&curtain));
         Self {
             preferences: super::preferences::Panel::default(),
             record: options.record_procedure,
@@ -166,7 +168,7 @@ impl Session {
             options,
             worker: None,
             overlay: Arc::default(),
-            curtain: Arc::default(),
+            curtain,
             view: View::default(),
         }
     }
@@ -273,7 +275,6 @@ impl Session {
     fn join(&mut self) {
         if let Some(worker) = self.worker.take() {
             self.preferences.bind(None);
-            self.curtain.unbind();
             self.view.connected = false;
             self.view.privacy = None;
             match worker.thread.join() {
@@ -331,7 +332,6 @@ impl Session {
         let mut options = self.options.clone();
         let policy = Arc::default();
         options.privacy.launcher_policy = Some(Arc::clone(&policy));
-        options.privacy.launcher_curtain = Some(Arc::clone(&self.curtain));
         let record = self.record;
         let preview = options.ghost.as_mut().filter(|_| !options.no_video).map(|ghost| {
             ghost.preview = GhostPreview::default();
@@ -423,7 +423,13 @@ mod tests {
         let crate::Commands::Gui(args) = crate::Cli::try_parse_from(["opendyv", "gui"]).unwrap().command else {
             unreachable!()
         };
-        assert!(Session::new(args.into()).options.launcher, "launcher sessions must name the preview");
+        let session = Session::new(args.into());
+        assert!(session.options.launcher, "launcher sessions must name the preview");
+        let shared = session.options.privacy.launcher_curtain.as_ref();
+        assert!(
+            shared.is_some_and(|curtain| Arc::ptr_eq(curtain, &session.curtain)),
+            "every session started from these options, a fork's branches included, joins the launcher's curtain"
+        );
     }
 
     #[test]

@@ -286,7 +286,8 @@ settings make a signal key:
   the video is blank and every input command is refused with
   `curtain_active`. Raising it stops any input still running and releases
   held keys and buttons at once. A command it stops does not resume when
-  the curtain lowers. If the profile's `mute_mic_on_curtain`
+  the curtain lowers, and the rest of a batch the model sent before then
+  is refused with `curtain_active`. If the profile's `mute_mic_on_curtain`
   shield is on, as in Strict, Coding and Single-App, the microphone is muted
   too. Lowering it resumes the video with a fresh keyframe, and the session
   stays connected throughout. The line never reaches Skydive. With `blank_on_screen_lock` enabled, unlocking
@@ -308,9 +309,10 @@ queues up to 16 other lines and drops extra lines with a warning.
 
 While a command is running, `/quit` and `/exit` request cancellation of the
 running command as soon as `opendyv` receives the line, give it up to 250 ms to
-settle, and start tearing down the session. `/audio-clear`, `/curtain` and
-`/privacy` also run immediately while a command is active without cancelling
-the command. `opendyv`
+settle, and start tearing down the session. `/audio-clear` and `/privacy`
+also run immediately without cancelling the command. `/curtain` runs
+immediately too, and raising it stops the running desktop input and refuses
+the rest of the batch it belongs to. `opendyv`
 defers up to 16 other lines it receives while executing commands and drops any
 further lines beyond 16. Once the current command batch finishes, `opendyv`
 handles those deferred lines as ordinary input if the session continues.

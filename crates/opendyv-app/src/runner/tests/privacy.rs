@@ -659,3 +659,66 @@ async fn curtain_and_privacy_run_here_and_never_reach_the_service() {
     assert!(!handle_stdin_line(&session, &overlay, None, StdinLine::now("/curtain"), &config).await);
     assert!(session.sent_texts.lock().unwrap().is_empty(), "with no policy the line is still kept here");
 }
+
+struct CurtainCycle {
+    policy: PrivacyPolicyHandle,
+    ran: Mutex<Vec<String>>,
+}
+
+impl CommandRunner for CurtainCycle {
+    async fn execute_cancellable(
+        &self,
+        command_id: &str,
+        _: &CommandBody,
+        _: Option<&watch::Receiver<bool>>,
+    ) -> CommandExecutionResult {
+        self.ran.lock().unwrap().push(command_id.into());
+        if command_id == "w1" {
+            for up in [true, false] {
+                self.policy.update(PolicyEdit::SetCurtain(up), PolicyOrigin::Session).unwrap();
+            }
+        }
+        CommandExecutionResult { command_id: command_id.into(), ok: true, error: None, output: None, timing: None }
+    }
+
+    async fn cancel_owned_input(&self) {}
+
+    async fn release_all(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_curtain_raised_and_lowered_during_a_batch_refuses_the_rest_of_it() {
+    let policy = PrivacyPolicyHandle::default();
+    let runner = CurtainCycle { policy: policy.clone(), ran: Mutex::default() };
+    let (events, rx) = mpsc::channel(4);
+    let (mut session, _closed) = FakeSession::new(rx);
+    let (_frames, mut frame_rx) = mpsc::channel(1);
+    let (_stdin, mut lines) = mpsc::channel(1);
+    let config = EventLoopConfig { privacy: Some(policy), quiet_stdout: true, ..Default::default() };
+    let updates = vec![
+        ready_update("w1", parse_dsl_line("sleep 5000").unwrap()),
+        ready_update("p1", parse_dsl_line("press s").unwrap()),
+        ready_update("s1", CommandBody::empty(CommandKind::Stop)),
+    ];
+    events.send(ServerEvent::ComputerCommands { batch_seq: Some(1), updates }).await.unwrap();
+    let overlay = OverlayState::new();
+    run_event_loop_with_config(
+        &mut session,
+        &runner,
+        &overlay,
+        None,
+        None,
+        &mut frame_rx,
+        &mut lines,
+        config,
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(*runner.ran.lock().unwrap(), ["w1", "s1"], "the press issued before the curtain never runs");
+    let sent = session.sent_results.lock().unwrap();
+    let press = &sent[0].1[1];
+    assert!(!press.ok && press.error.as_deref().is_some_and(|error| error.ends_with("curtain_active")), "{press:?}");
+}

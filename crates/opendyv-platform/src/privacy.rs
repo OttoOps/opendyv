@@ -1730,7 +1730,7 @@ impl PrivacyPolicyState {
     }
 
     /// When the curtain was last lowered.
-    pub(crate) fn resumed_at(&self) -> Option<Instant> {
+    pub fn resumed_at(&self) -> Option<Instant> {
         self.resumed_at
     }
 
