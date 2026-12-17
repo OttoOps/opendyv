@@ -123,7 +123,8 @@ and only the lines above say whether a window draws it on your screen.
 
 When a newer release is out, the window also shows the
 [update notice](cli.md#update-notices) as a card in the top-right corner
-of the screen, outside `opendyv gui`.
+of the screen, outside `opendyv gui`, which shows
+[its own banner](cli.md#updates-in-the-launcher).
 
 #### GNOME Wayland
 
