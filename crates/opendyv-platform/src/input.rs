@@ -539,6 +539,23 @@ impl HeldState {
             .any(|entry| entry.release_uncertain && matches!(entry.input, HeldInput::Key(k) if is_modifier_key(k)))
     }
 
+    /// The keys held down, counting a modifier whose hold the driver is unsure of as Control and
+    /// Alt.
+    fn keys(&self, driver: &dyn InputDriver) -> Vec<Key> {
+        let mut keys: Vec<Key> = self
+            .items
+            .iter()
+            .filter_map(|entry| match entry.input {
+                HeldInput::Key(key) => Some(key),
+                HeldInput::Button(_) => None,
+            })
+            .collect();
+        if driver.has_any_uncertain_modifier_hold() {
+            keys.extend([Key::Control, Key::Alt]);
+        }
+        keys
+    }
+
     fn has_any_button_held(&self) -> bool {
         self.items.iter().any(|entry| matches!(entry.input, HeldInput::Button(_)))
     }
@@ -653,6 +670,7 @@ struct WorkerSignals {
     teardown_epoch: Arc<AtomicU64>,
     shutdown_flag: Arc<AtomicBool>,
     driver_initialized: Arc<AtomicBool>,
+    signal_keys: SignalKeys,
 }
 
 struct InputWorker {
@@ -670,6 +688,7 @@ impl InputWorker {
         driver_factory: DriverFactory,
         coord_mode: CoordMode,
         discover: DiscoverDisplays,
+        signal_keys: SignalKeys,
     ) -> Result<Self, PlatformError> {
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
         let teardown_epoch = Arc::new(AtomicU64::new(0));
@@ -680,6 +699,7 @@ impl InputWorker {
             teardown_epoch: Arc::clone(&teardown_epoch),
             shutdown_flag: Arc::clone(&shutdown_flag),
             driver_initialized: Arc::clone(&driver_initialized),
+            signal_keys,
         };
         let handle = thread::Builder::new()
             .name("opendyv-input".into())
@@ -766,6 +786,7 @@ struct WorkerState {
     driver: Option<Box<dyn InputDriver>>,
     init_error: Option<String>,
     held: HeldState,
+    signal_keys: SignalKeys,
 }
 
 impl WorkerState {
@@ -775,6 +796,7 @@ impl WorkerState {
         driver_factory: DriverFactory,
         default_coord_mode: CoordMode,
         shutdown_flag: Arc<AtomicBool>,
+        signal_keys: SignalKeys,
     ) -> Self {
         let (driver, coord_mode, init_error) = match driver_factory(shutdown_flag) {
             Ok((driver, coord_mode)) => (Some(driver), coord_mode, None),
@@ -784,7 +806,7 @@ impl WorkerState {
             }
         };
 
-        Self { backend, display, coord_mode, driver, init_error, held: HeldState::default() }
+        Self { backend, display, coord_mode, driver, init_error, held: HeldState::default(), signal_keys }
     }
 
     fn driver_mut(&mut self) -> Result<&mut dyn InputDriver, PlatformError> {
@@ -823,7 +845,10 @@ impl WorkerState {
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
         let invalidated = driver.take_invalidated_holds();
         self.held.apply_invalidation(invalidated);
-        execute_on_driver(driver, &self.display, self.coord_mode, &mut self.held, cmd, &guard)
+        let during = self.signal_keys.before(cmd, &self.held.keys(driver))?;
+        let result = execute_on_driver(driver, &self.display, self.coord_mode, &mut self.held, cmd, &guard);
+        self.signal_keys.after(&self.held.keys(driver), during);
+        result
     }
 
     fn release_all(&mut self, pass_kind: ReleasePassKind) -> Result<(), PlatformError> {
@@ -836,7 +861,9 @@ impl WorkerState {
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
         let invalidated = driver.take_invalidated_holds();
         self.held.apply_invalidation(invalidated);
-        release_all_on_driver(driver, &mut self.held, pass_kind)
+        let result = release_all_on_driver(driver, &mut self.held, pass_kind);
+        self.signal_keys.after(&self.held.keys(driver), None);
+        result
     }
 }
 
@@ -848,7 +875,8 @@ fn run_input_worker(
     rx: mpsc::Receiver<WorkerRequest>,
     signals: WorkerSignals,
 ) {
-    let mut state = WorkerState::new(backend, display, driver_factory, coord_mode, signals.shutdown_flag);
+    let mut state =
+        WorkerState::new(backend, display, driver_factory, coord_mode, signals.shutdown_flag, signals.signal_keys);
     signals.driver_initialized.store(true, Ordering::SeqCst);
 
     while let Ok(req) = rx.recv() {
@@ -875,6 +903,7 @@ fn run_input_worker(
     if let Err(err) = state.release_all(ReleasePassKind::FinalTeardown) {
         warn!("Failed to release held inputs during input worker shutdown: {err}");
     }
+    state.signal_keys.shut_down();
 }
 
 fn command_kind_label(kind: &CommandKind) -> &'static str {
@@ -985,6 +1014,7 @@ impl DesktopCommandExecutor {
                     factory,
                     CoordMode::WaylandLogical,
                     discover,
+                    None,
                 );
             }
         }
@@ -1000,23 +1030,8 @@ impl DesktopCommandExecutor {
         let discover = linux_input_discovery(DisplayWarnings::discover);
         #[cfg(not(target_os = "linux"))]
         let discover = Arc::new(crate::list_displays_detailed);
-        let mut executor =
-            Self::new_with_resolved_backend(config, server, backend, overlay, factory, coord_mode, discover)?;
-        if executor.injects_into_this_desktop() {
-            executor.signal_keys = SignalKeys::new(TtySignals::controlling());
-        }
-        Ok(executor)
-    }
-
-    fn injects_into_this_desktop(&self) -> bool {
-        !self.config.dry_run
-            && matches!(
-                self.backend,
-                InputBackendKind::Enigo
-                    | InputBackendKind::LinuxWaylandPortal
-                    | InputBackendKind::LinuxYdotool
-                    | InputBackendKind::LinuxPerfuncted
-            )
+        let tty = injects_into_this_desktop(&config, backend).then(TtySignals::controlling).flatten();
+        Self::new_with_resolved_backend(config, server, backend, overlay, factory, coord_mode, discover, tty)
     }
 
     #[cfg(test)]
@@ -1025,6 +1040,17 @@ impl DesktopCommandExecutor {
         overlay: Arc<OverlayState>,
         driver_factory: DriverFactory,
         coord_mode: CoordMode,
+    ) -> Result<Self, PlatformError> {
+        Self::new_with_terminal(config, overlay, driver_factory, coord_mode, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_terminal(
+        config: ExecutorConfig,
+        overlay: Arc<OverlayState>,
+        driver_factory: DriverFactory,
+        coord_mode: CoordMode,
+        tty: Option<Arc<TtySignals>>,
     ) -> Result<Self, PlatformError> {
         let server = detect_display_server();
         let backend = if config.dry_run {
@@ -1036,9 +1062,10 @@ impl DesktopCommandExecutor {
         let discover = Arc::new(move || {
             Ok(crate::DisplayDiscovery::with_authority(vec![display.clone()], coord_mode.layout().1, true))
         });
-        Self::new_with_resolved_backend(config, server, backend, overlay, driver_factory, coord_mode, discover)
+        Self::new_with_resolved_backend(config, server, backend, overlay, driver_factory, coord_mode, discover, tty)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_resolved_backend(
         config: ExecutorConfig,
         server: DisplayServer,
@@ -1047,6 +1074,7 @@ impl DesktopCommandExecutor {
         driver_factory: DriverFactory,
         coord_mode: CoordMode,
         discover: DiscoverDisplays,
+        tty: Option<Arc<TtySignals>>,
     ) -> Result<Self, PlatformError> {
         #[cfg(target_os = "linux")]
         let perfuncted = (backend == InputBackendKind::LinuxPerfuncted)
@@ -1068,7 +1096,14 @@ impl DesktopCommandExecutor {
             ) {
             None
         } else {
-            Some(InputWorker::spawn(backend, config.display.clone(), driver_factory, coord_mode, discover)?)
+            Some(InputWorker::spawn(
+                backend,
+                config.display.clone(),
+                driver_factory,
+                coord_mode,
+                discover,
+                SignalKeys::new(tty.clone()),
+            )?)
         };
 
         Ok(Self {
@@ -1079,7 +1114,7 @@ impl DesktopCommandExecutor {
             perfuncted,
             overlay,
             picture: Mutex::new(None),
-            signal_keys: SignalKeys::default(),
+            signal_keys: SignalKeys::new(tty),
         })
     }
 
@@ -1340,20 +1375,12 @@ impl DesktopCommandExecutor {
         let mapped = picture.and_then(|picture| picture_command(cmd, &self.config.display, picture));
         let cmd = mapped.as_ref().unwrap_or(cmd);
 
-        let during = self.signal_keys.before(cmd);
-        let result = self.dispatch_input(cmd, cancellation).await;
-        self.signal_keys.after(cmd, result.is_ok(), during);
-        result
-    }
-
-    async fn dispatch_input(
-        &self,
-        cmd: &CommandBody,
-        cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
-    ) -> Result<Option<String>, PlatformError> {
         #[cfg(target_os = "linux")]
         if let Some(perfuncted) = &self.perfuncted {
-            return perfuncted.execute(&self.config.display, cmd, cancellation).await;
+            let during = self.signal_keys.before(cmd, &perfuncted_keys(perfuncted).await)?;
+            let result = perfuncted.execute(&self.config.display, cmd, cancellation).await;
+            self.signal_keys.after(&perfuncted_keys(perfuncted).await, during);
+            return result;
         }
 
         let Some(worker) = &self.worker else {
@@ -1378,9 +1405,24 @@ impl DesktopCommandExecutor {
             }
         }
         let _ = self.release_worker_held(false).await;
-        self.signal_keys.released();
         Err(PlatformError::Input("input command cancelled".into()))
     }
+}
+
+fn injects_into_this_desktop(config: &ExecutorConfig, backend: InputBackendKind) -> bool {
+    !config.dry_run
+        && matches!(
+            backend,
+            InputBackendKind::Enigo
+                | InputBackendKind::LinuxWaylandPortal
+                | InputBackendKind::LinuxYdotool
+                | InputBackendKind::LinuxPerfuncted
+        )
+}
+
+#[cfg(target_os = "linux")]
+async fn perfuncted_keys(perfuncted: &crate::perfuncted::Perfuncted) -> Vec<Key> {
+    perfuncted.held_keys().await.iter().filter_map(|name| parse_key(name).ok()).collect()
 }
 
 impl Drop for DesktopCommandExecutor {
@@ -2279,6 +2321,7 @@ mod tests {
             }),
             initial_mode,
             Arc::new(move || Ok(live.lock().unwrap().clone())),
+            None,
         )
         .unwrap();
         (exec, state)
@@ -2618,15 +2661,45 @@ mod tests {
 
     type TtyChanges = Arc<Mutex<Vec<(bool, usize)>>>;
 
-    fn guarding_terminal(exec: &mut DesktopCommandExecutor, state: &Arc<Mutex<MockDriverState>>) -> TtyChanges {
+    fn guarded_executor(
+        tty: impl FnOnce(&TtyChanges) -> signal_keys::fake::FakeTty,
+        ready: Option<mpsc::Receiver<()>>,
+    ) -> (DesktopCommandExecutor, Arc<Mutex<MockDriverState>>, TtyChanges) {
+        let state = Arc::new(Mutex::new(MockDriverState::default()));
         let changes = TtyChanges::default();
-        let driver = Arc::clone(state);
+        let events = Arc::clone(&state);
         let tty = signal_keys::fake::FakeTty {
-            marker: Box::new(move || driver.lock().unwrap().events.len()),
-            ..signal_keys::fake::FakeTty::new(&changes)
+            marker: Box::new(move || events.lock().unwrap().events.len()),
+            ..tty(&changes)
         };
-        exec.signal_keys = SignalKeys::new(Some(TtySignals::new(Box::new(tty), Duration::from_millis(50))));
-        changes
+        let driver_state = Arc::clone(&state);
+        let factory: DriverFactory = Box::new(move |_| {
+            if let Some(ready) = ready {
+                let _ = ready.recv();
+            }
+            Ok((
+                Box::new(MockDriver { state: driver_state, x11_mode: true }) as Box<dyn InputDriver>,
+                CoordMode::X11I16,
+            ))
+        });
+        let exec = DesktopCommandExecutor::new_with_terminal(
+            ExecutorConfig {
+                dry_run: false,
+                display: test_display(),
+                ghost: None,
+                force_backend: Some(InputBackendKind::Enigo),
+            },
+            Arc::new(OverlayState::new()),
+            factory,
+            CoordMode::X11I16,
+            Some(TtySignals::new(Box::new(tty), Duration::from_millis(50))),
+        )
+        .unwrap();
+        (exec, state, changes)
+    }
+
+    fn guarding_terminal() -> (DesktopCommandExecutor, Arc<Mutex<MockDriverState>>, TtyChanges) {
+        guarded_executor(signal_keys::fake::FakeTty::new, None)
     }
 
     fn tty_changes_after(changes: &TtyChanges, count: usize) -> Vec<(bool, usize)> {
@@ -2642,10 +2715,9 @@ mod tests {
         assert!(res.ok, "{line} failed: {:?}", res.error);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_injected_ctrl_c_reaches_the_desktop_with_this_terminal_signal_keys_off() {
-        let (mut exec, state, _) = mock_executor(false);
-        let changes = guarding_terminal(&mut exec, &state);
+        let (exec, state, changes) = guarding_terminal();
         run_ok(&exec, "hotkey ctrl+c").await;
         assert_eq!(state.lock().unwrap().events.len(), 4);
         assert_eq!(*changes.lock().unwrap(), [(false, 0)], "signal keys go off before Control goes down");
@@ -2653,13 +2725,12 @@ mod tests {
         run_ok(&exec, "hotkey ctrl+a").await;
         run_ok(&exec, "press c").await;
         thread::sleep(Duration::from_millis(150));
-        assert_eq!(changes.lock().unwrap().len(), 2, "chords that send no signal key leave the terminal alone");
+        assert_eq!(changes.lock().unwrap().len(), 2, "input that types no signal key leaves the terminal alone");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_held_ctrl_c_keeps_this_terminal_signal_keys_off_until_released() {
-        let (mut exec, state, _) = mock_executor(false);
-        let changes = guarding_terminal(&mut exec, &state);
+        let (exec, _, changes) = guarding_terminal();
         run_ok(&exec, "hold ctrl").await;
         assert!(changes.lock().unwrap().is_empty());
         run_ok(&exec, "press c").await;
@@ -2674,6 +2745,48 @@ mod tests {
         exec.release_all().await.unwrap();
         assert_eq!(tty_changes_after(&changes, 6)[4..], [(false, 7), (true, 10)]);
         exec.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_pressed_after_its_hold_no_longer_counts_as_held() {
+        let (exec, _, changes) = guarding_terminal();
+        run_ok(&exec, "hold c").await;
+        run_ok(&exec, "press c").await;
+        run_ok(&exec, "hold ctrl").await;
+        thread::sleep(Duration::from_millis(150));
+        assert!(changes.lock().unwrap().is_empty(), "Control alone repeats nothing");
+        exec.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn this_terminal_keeps_its_signal_keys_while_the_backend_starts() {
+        let (ready_tx, ready) = mpsc::channel();
+        let (exec, state, changes) = guarded_executor(signal_keys::fake::FakeTty::new, Some(ready));
+        let exec = Arc::new(exec);
+        let chord = tokio::spawn({
+            let exec = Arc::clone(&exec);
+            async move { exec.execute("c", &parse_dsl_line("hotkey ctrl+c").unwrap()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(changes.lock().unwrap().is_empty(), "the operator's Ctrl+C still works during consent");
+        ready_tx.send(()).unwrap();
+        assert!(chord.await.unwrap().ok);
+        assert_eq!(state.lock().unwrap().events.len(), 4);
+        assert_eq!(tty_changes_after(&changes, 2), [(false, 0), (true, 4)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_signal_chord_fails_without_typing_when_this_terminal_keeps_its_signal_keys() {
+        let (exec, state, changes) = guarded_executor(
+            |changes| signal_keys::fake::FakeTty { fail: true, ..signal_keys::fake::FakeTty::new(changes) },
+            None,
+        );
+        let res = exec.execute("c", &parse_dsl_line("hotkey ctrl+c").unwrap()).await;
+        assert!(!res.ok);
+        assert!(res.error.unwrap().contains("signal keys"));
+        assert!(state.lock().unwrap().events.is_empty(), "nothing reaches the desktop");
+        run_ok(&exec, "hotkey ctrl+a").await;
+        assert!(changes.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3125,6 +3238,7 @@ mod tests {
                 }
                 Ok(DisplayDiscovery::with_authority(vec![test_display()], DisplayCoordinateSpace::Physical, true))
             }),
+            None,
         )
         .unwrap();
         assert!(exec.execute("hold", &parse_dsl_line("hold shift").unwrap()).await.ok);
