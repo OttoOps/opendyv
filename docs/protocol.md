@@ -154,7 +154,7 @@ them at all, only on its own machine.
 | `code` | The firewall refused the command because |
 | --- | --- |
 | `curtain_active` | the privacy curtain is up, including after a screen lock |
-| `mask_source_unavailable` | a source the policy needs failed or doesn't exist yet. `confirm_on_password_field` refuses every keyboard command with it until a password-field detector exists |
+| `mask_source_unavailable` | a required source failed or is unavailable, including unreadable password focus for `confirm_on_password_field` |
 | `lens_paused` | the App Lens is paused because it lost its target. No command-line flag turns on an App Lens yet, so the client doesn't send this code yet |
 | `window_tracking_unavailable` | the policy or the App Lens needs window positions and the latest window snapshot is missing, failed, stale, or taken before the previous command's input settled, or the App Lens moved, resized or ended after the command's coordinates were mapped |
 | `pointer_unknown` | the command acts at the pointer, a spatial rule is active, and the input backend can't read the pointer |

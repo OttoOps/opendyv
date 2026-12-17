@@ -114,6 +114,7 @@ fn doctor_json_emits_single_json_object_on_stdout_when_wayland_falls_back() {
 
     let parsed: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("stdout is not a single valid JSON object: {e}\n{stdout}"));
+    assert_eq!(parsed["privacy"]["at_spi"], serde_json::json!({"available": false}));
     assert_eq!(parsed["privacy"]["lock_monitor"], serde_json::json!({"available": false}));
     assert!(parsed.get("platform").is_some(), "missing platform field in doctor JSON: {parsed}");
     assert!(

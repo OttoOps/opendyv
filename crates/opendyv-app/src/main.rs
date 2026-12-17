@@ -1047,6 +1047,8 @@ fn format_privacy_human(out: &mut String, privacy: &PrivacyDiagnostics) {
             presence(summary.has_regions)
         );
     }
+    let at_spi = if privacy.at_spi_available { "available" } else { "unavailable" };
+    let _ = writeln!(out, "    AT-SPI2      : {at_spi}");
     let lock_monitor = if privacy.lock_monitor_available { "available" } else { "unavailable" };
     let _ = writeln!(out, "    Lock monitor : {lock_monitor}");
     let probe = &privacy.window_tracking;
@@ -1869,6 +1871,7 @@ mod tests {
             status,
             summary,
             lock_monitor_available: false,
+            at_spi_available: false,
             window_tracking: opendyv_platform::WindowTrackingProbe {
                 capability: WindowTrackingCapability::Unavailable { reason: "not built".into() },
                 source: None,
@@ -1951,6 +1954,7 @@ mod tests {
             let mut diagnostics = sample_privacy(status.clone());
             let available = matches!(status, PreferencesStatus::Loaded);
             diagnostics.lock_monitor_available = available;
+            diagnostics.at_spi_available = !available;
             let report = DoctorReport::new(diag, auth(), diagnostics);
             let json = report.to_json();
             let keys: Vec<_> = json.as_object().unwrap().keys().map(String::as_str).collect();
@@ -1966,6 +1970,9 @@ mod tests {
                 serde_json::json!({"capability": "unavailable", "reason": "not built"})
             );
             let human = format_doctor_report_human(&report);
+            assert_eq!(privacy["at_spi"], serde_json::json!({"available": !available}));
+            let at_spi = if available { "unavailable" } else { "available" };
+            assert!(human.contains(&format!("AT-SPI2      : {at_spi}")), "{human}");
             assert_eq!(privacy["lock_monitor"], serde_json::json!({"available": available}));
             let label = if available { "available" } else { "unavailable" };
             assert!(human.contains(&format!("Lock monitor : {label}")), "{human}");

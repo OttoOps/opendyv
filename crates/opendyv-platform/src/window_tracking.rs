@@ -355,6 +355,7 @@ pub struct WindowInfo {
     pub bundle_id: Option<String>,
     pub title: Option<String>,
     pub pid: Option<u32>,
+    pub client_origin: Option<(i32, i32)>,
     pub bounds: WindowRect,
     pub display: Option<u32>,
     pub z_index: u32,
@@ -1072,6 +1073,18 @@ impl ProtectedSet {
         Ok(union)
     }
 
+    pub(crate) fn has_protected_windows(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
+    pub(crate) fn add_passwords(&mut self, rects: &[WindowRect]) {
+        self.rects.extend(rects.iter().map(|&rect| ProtectedRect {
+            rect,
+            window: None,
+            protection: Protection::new(ProtectionReason::MaskedRegion, "Password"),
+        }));
+    }
+
     pub fn rects(&self) -> &[ProtectedRect] {
         &self.rects
     }
@@ -1455,6 +1468,15 @@ mod tests {
 
     fn resolve(policy: &PrivacyPolicy, snapshot: &WindowSnapshot) -> ProtectedSet {
         resolve_with(policy, snapshot, &KnownWindows::seeded_from(snapshot), &BTreeSet::new())
+    }
+
+    #[test]
+    fn password_rects_use_the_maskers_redaction_label_and_cover_input() {
+        let mut set = ProtectedSet::default();
+        set.add_passwords(&[WindowRect::new(-5, 3, 100, 36)]);
+        assert_eq!(set.rects()[0].protection.label, "Password");
+        assert!(set.protects(20, 10));
+        assert!(!set.protects(95, 10));
     }
 
     fn display(id: u32, x: i32) -> DisplayInfo {

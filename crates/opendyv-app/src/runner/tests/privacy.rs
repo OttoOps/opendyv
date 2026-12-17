@@ -208,11 +208,11 @@ async fn a_session_without_privacy_rules_encodes_and_sends_as_before() {
 #[tokio::test]
 async fn fail_closed_frames_report_their_source_and_recovery() {
     let policy = PrivacyPolicyHandle::default();
-    policy.update(PolicyEdit::SetShield(Shield::MaskPasswordFields, true), PolicyOrigin::Session).unwrap();
+    policy.update(PolicyEdit::SetShield(Shield::RedactSecretPatterns, true), PolicyOrigin::Session).unwrap();
     let mut capture = start(masking(&policy), 2);
     let cancel = AtomicBool::new(false);
     let failed = capture.frame(&cancel).unwrap();
-    policy.update(PolicyEdit::SetShield(Shield::MaskPasswordFields, false), PolicyOrigin::Session).unwrap();
+    policy.update(PolicyEdit::SetShield(Shield::RedactSecretPatterns, false), PolicyOrigin::Session).unwrap();
     let recovered = capture.frame(&cancel).unwrap();
     assert_eq!(policy.health().fail_closed(), None, "the source recovered before either frame was sent");
     let (_events, events) = mpsc::channel(1);
@@ -250,7 +250,7 @@ async fn fail_closed_frames_report_their_source_and_recovery() {
             _ => None,
         })
         .collect();
-    let missing = Unavailable { source: MaskSource::PasswordFields, fault: SourceFault::Missing };
+    let missing = Unavailable { source: MaskSource::SecretPatterns, fault: SourceFault::Missing };
     assert_eq!(paused, [Some(missing), None]);
 }
 
@@ -263,8 +263,8 @@ async fn a_policy_missing_a_source_stops_before_signaling() {
     let crate::Commands::Run(args) = crate::Cli::try_parse_from(argv).unwrap().command else { unreachable!() };
     let mut opts = RunOptions::from(args);
     let cases = [
-        (PrivacyProfile::Strict, "mask_password_fields", "password field detection"),
-        (PrivacyProfile::Coding, "mask_password_fields", "password field detection"),
+        (PrivacyProfile::Strict, "redact_secret_patterns", "secret scanning"),
+        (PrivacyProfile::Coding, "redact_secret_patterns", "secret scanning"),
         #[cfg(not(target_os = "linux"))]
         (PrivacyProfile::SingleApp, "blank_on_screen_lock", "screen lock monitor"),
     ];
@@ -369,11 +369,11 @@ async fn a_full_channel_never_drops_a_change_of_fail_closed_state() {
 #[tokio::test]
 async fn a_shield_without_a_detector_refuses_before_any_window_is_read() {
     let mut policy = PrivacyPolicy { app_rules: vec![deny_vault(RuleScope::Persistent)], ..PrivacyPolicy::default() };
-    policy.shields.mask_password_fields = true;
+    policy.shields.redact_secret_patterns = true;
     let read = Arc::new(AtomicBool::new(false));
     let tracker: Box<dyn WindowTracker> = Box::new(Watched(Arc::clone(&read)));
     let error = SessionPrivacy::bind(&default_profile(policy), Ok(tracker), &display(), FPS).await.err().unwrap();
-    assert!(error.to_string().contains("mask_password_fields"), "{error}");
+    assert!(error.to_string().contains("redact_secret_patterns"), "{error}");
     assert!(!read.load(Ordering::Acquire), "the refusal needed no window read");
 }
 

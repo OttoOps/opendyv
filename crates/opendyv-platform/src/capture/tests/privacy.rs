@@ -282,6 +282,51 @@ fn magenta_under_exclusions_never_decodes_at_native_odd_and_downscaled_sizes() {
 }
 
 #[test]
+fn password_source_refuses_startup_masks_before_encoding_and_recovers() {
+    use crate::privacy::{MissingSource, ProbeError, Shield, a11y::Reading};
+    let source = (640, 360);
+    let mut policy = PrivacyPolicy::default();
+    policy.shields.mask_password_fields = true;
+    let windows = Windows::default();
+    let provider = windows.provider(policy);
+    provider.set_password_reading(Err(ProbeError));
+    assert_eq!(
+        provider.check_sources(&display(source), FPS),
+        Err(MissingSource::Shield { shield: Shield::MaskPasswordFields, needs: MaskSource::PasswordFields })
+    );
+    windows.show(&[]);
+    provider.set_password_reading(Ok(Reading::default()));
+    provider.check_sources(&display(source), FPS).unwrap();
+    let mut capturer = windows.masked(source, 320, vec![with_blocks(source, &[blocks(source)[0]]); 5], &provider);
+    let mut decoder = Decoder::new().unwrap();
+    let first = capturer.capture_and_encode().unwrap();
+    assert!(magenta_pixels(&decode(&mut decoder, &first)) > 100);
+    provider.health().record_keyframe_written(first.protect_epoch);
+    provider.set_password_reading(Ok(Reading { rects: vec![WindowRect::new(93, 69, 248, 140)], focused: None }));
+    let hidden = capturer.capture_and_encode().unwrap();
+    assert!(is_idr(&hidden) && hidden.protect_epoch > first.protect_epoch);
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &hidden)), 0);
+    assert!(provider.health().frame_mask().unwrap().masks_point(120., 100.));
+    provider.health().record_keyframe_written(hidden.protect_epoch);
+    provider.set_password_reading(Err(ProbeError));
+    let failed = capturer.capture_and_encode().unwrap();
+    assert!(is_idr(&failed));
+    assert_eq!(
+        failed.fail_closed,
+        Some(Unavailable { source: MaskSource::PasswordFields, fault: SourceFault::Failed })
+    );
+    assert_eq!(provider.health().fail_closed(), failed.fail_closed);
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &failed)), 0);
+    provider.set_password_reading(Ok(Reading::default()));
+    let retained = capturer.capture_and_encode().unwrap();
+    assert_eq!(retained.fail_closed, None);
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &retained)), 0);
+    windows.show(&[]);
+    assert!(magenta_pixels(&decode(&mut decoder, &capturer.capture_and_encode().unwrap())) > 100);
+    assert_eq!(provider.health().fail_closed(), None);
+}
+
+#[test]
 fn mask_added_between_frames_flushes_the_reference_with_an_idr() {
     let (source, encoded) = ((1920, 1080), (1280, 720));
     let blocks = blocks(source);

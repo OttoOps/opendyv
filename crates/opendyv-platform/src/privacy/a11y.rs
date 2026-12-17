@@ -1,0 +1,495 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+use super::{MaskSource, SourceFault, Unavailable};
+use crate::window_tracking::{ProtectedSet, WindowId, WindowRect, WindowSnapshot};
+
+pub(super) const MAX_NODES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("AT-SPI2 password field detection unavailable")]
+pub struct ProbeError;
+
+pub fn at_spi_available() -> bool {
+    Probe::default().available()
+}
+
+pub fn is_focused_node_password() -> Result<bool, ProbeError> {
+    Probe::default().read(Query { focus: true, ..Query::default() })?.is_focused_node_password()
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(crate) struct Query {
+    capability_only: bool,
+    focus: bool,
+    target: Option<(WindowId, u32)>,
+    masks: bool,
+    blocked: BTreeSet<u32>,
+    origins: Option<BTreeMap<u32, Vec<(i32, i32)>>>,
+    siblings: Vec<WindowRect>,
+}
+
+impl Query {
+    pub(crate) fn windows(
+        masks: bool,
+        focus: bool,
+        set: &ProtectedSet,
+        snapshot: Option<&WindowSnapshot>,
+        limit: Duration,
+    ) -> Result<Self, ProbeError> {
+        let mut query = Self { masks, focus, ..Self::default() };
+        let relative = masks && needs_origins();
+        if relative || focus || set.has_protected_windows() {
+            let snapshot = snapshot.ok_or(ProbeError)?;
+            snapshot.check_fresh(Instant::now(), limit).map_err(|_| ProbeError)?;
+            if focus {
+                let focused = snapshot.focused().map_err(|_| ProbeError)?.filter(|w| w.is_shown()).ok_or(ProbeError)?;
+                query.target = Some((focused.id, focused.pid.filter(|&pid| pid != 0).ok_or(ProbeError)?));
+            }
+            for window in snapshot.windows().iter().filter(|w| set.window(w.id).is_some()) {
+                query.blocked.insert(window.pid.filter(|&pid| pid != 0).ok_or(ProbeError)?);
+            }
+            if query.target.is_some_and(|(_, pid)| query.blocked.contains(&pid)) {
+                return Err(ProbeError);
+            }
+            if relative {
+                query.origins = Some(BTreeMap::new());
+            }
+            for window in snapshot.windows().iter().filter(|w| w.is_shown()) {
+                let Some(pid) = window.pid else { continue };
+                if query.blocked.contains(&pid) {
+                    if set.window(window.id).is_none() {
+                        query.siblings.push(window.bounds);
+                    }
+                } else if let Some(origins) = &mut query.origins {
+                    origins
+                        .entry(pid)
+                        .or_default()
+                        .push(window.client_origin.unwrap_or((window.bounds.x, window.bounds.y)));
+                }
+            }
+        }
+        Ok(query)
+    }
+}
+
+pub(super) fn needs_origins() -> bool {
+    matches!(crate::detect_display_server(), crate::DisplayServer::Wayland)
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct Reading {
+    pub(crate) rects: Vec<WindowRect>,
+    pub(crate) focused: Option<bool>,
+}
+
+impl Reading {
+    pub(crate) fn is_focused_node_password(&self) -> Result<bool, ProbeError> {
+        self.focused.ok_or(ProbeError)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Probe {
+    #[cfg(target_os = "linux")]
+    worker: std::sync::OnceLock<Option<linux::Worker>>,
+    #[cfg(test)]
+    pub(crate) fixture: std::sync::Mutex<Option<Result<Reading, ProbeError>>>,
+}
+
+impl Probe {
+    pub(super) fn available(&self) -> bool {
+        self.read(Query { capability_only: true, ..Query::default() }).is_ok()
+    }
+
+    pub(super) fn read(&self, query: Query) -> Result<Reading, ProbeError> {
+        #[cfg(test)]
+        if let Some(reading) = self.fixture.lock().unwrap().clone() {
+            return reading;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.worker.get_or_init(linux::Worker::start).as_ref().ok_or(ProbeError)?.read(query)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = query;
+            Err(ProbeError)
+        }
+    }
+}
+
+impl From<ProbeError> for Unavailable {
+    fn from(_: ProbeError) -> Self {
+        Self { source: MaskSource::PasswordFields, fault: SourceFault::Failed }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use dbus::blocking::{Connection, stdintf::org_freedesktop_dbus::Properties};
+    use dbus::{Path, strings::BusName};
+    use std::sync::mpsc;
+
+    use super::*;
+
+    const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+    const BUS: &str = "org.a11y.Bus";
+    const REGISTRY: &str = "org.a11y.atspi.Registry";
+    const ROOT: &str = "/org/a11y/atspi/accessible/root";
+    const ROLE_PASSWORD_TEXT: u32 = 40;
+    const ROLE_UNKNOWN: u32 = 67;
+    const INVALID: u32 = 1;
+    const DEFUNCT: u32 = 1 << 6;
+    const FOCUSED: u32 = 1 << 12;
+    const SHOWING: u32 = 1 << 25;
+    const VISIBLE: u32 = 1 << 30;
+
+    const BUDGET: Duration = Duration::from_millis(240);
+    const CALL: Duration = Duration::from_millis(80);
+
+    type Node = (String, Path<'static>);
+    type Extents = (i32, i32, i32, i32);
+
+    struct Request {
+        query: Query,
+        deadline: Instant,
+        reply: mpsc::Sender<Result<Reading, ProbeError>>,
+    }
+
+    pub(super) struct Worker(mpsc::SyncSender<Request>);
+
+    impl Worker {
+        pub(super) fn start() -> Option<Self> {
+            let (tx, rx) = mpsc::sync_channel::<Request>(1);
+            std::thread::Builder::new()
+                .name("at-spi".into())
+                .spawn(move || {
+                    for request in rx {
+                        let result = Tree::connect(request.deadline).and_then(|tree| tree.scan(request.query));
+                        let _ = request.reply.send(result);
+                    }
+                })
+                .ok()?;
+            Some(Self(tx))
+        }
+
+        pub(super) fn read(&self, query: Query) -> Result<Reading, ProbeError> {
+            let (reply, rx) = mpsc::channel();
+            let deadline = Instant::now() + BUDGET;
+            self.0.try_send(Request { query, deadline, reply }).map_err(|_| ProbeError)?;
+            let reading =
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_| ProbeError)??;
+            timeout(deadline)?;
+            Ok(reading)
+        }
+    }
+
+    fn timeout(deadline: Instant) -> Result<Duration, ProbeError> {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| d.as_millis() > 0)
+            .map(|d| d.min(CALL))
+            .ok_or(ProbeError)
+    }
+
+    impl From<dbus::Error> for ProbeError {
+        fn from(_: dbus::Error) -> Self {
+            Self
+        }
+    }
+
+    struct Tree {
+        bus: Connection,
+        deadline: Instant,
+    }
+
+    impl Tree {
+        fn connect(deadline: Instant) -> Result<Self, ProbeError> {
+            timeout(deadline)?;
+            let session = Connection::new_session()?;
+            let proxy = session.with_proxy(BUS, "/org/a11y/bus", timeout(deadline)?);
+            if !proxy.get::<bool>("org.a11y.Status", "IsEnabled")? {
+                return Err(ProbeError);
+            }
+            let (address,): (String,) = proxy.method_call(BUS, "GetAddress", ())?;
+            if !address.starts_with("unix:") || address.contains(';') || address.contains('\0') {
+                return Err(ProbeError);
+            }
+            Ok(Self { bus: Connection::new_address(&address)?, deadline })
+        }
+
+        fn call<R: dbus::arg::ReadAll>(&self, node: &Node, method: &str) -> Result<R, ProbeError> {
+            let name = BusName::new(node.0.as_str()).map_err(|_| ProbeError)?;
+            Ok(self.bus.with_proxy(name, &node.1, timeout(self.deadline)?).method_call(ACCESSIBLE, method, ())?)
+        }
+
+        fn pid(&self, name: &str) -> Result<u32, ProbeError> {
+            if !name.starts_with(':') || name.contains('\0') {
+                return Err(ProbeError);
+            }
+            let proxy = self.bus.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", timeout(self.deadline)?);
+            let (pid,): (u32,) = proxy.method_call("org.freedesktop.DBus", "GetConnectionUnixProcessID", (name,))?;
+            Ok(pid)
+        }
+
+        fn scan(&self, mut query: Query) -> Result<Reading, ProbeError> {
+            let (roots,): (Vec<Node>,) = self.call(&(REGISTRY.into(), ROOT.into()), "GetChildren")?;
+            if query.capability_only {
+                return Ok(Reading::default());
+            }
+            let mut reading = Reading { rects: std::mem::take(&mut query.siblings), focused: None };
+            self.walk(roots, &query, |node, pid, state| {
+                let focused =
+                    query.focus && query.target.is_none_or(|(_, target)| target == pid) && state & FOCUSED != 0;
+                if !focused && !query.masks {
+                    return Ok(());
+                }
+                let (role,): (u32,) = self.call(node, "GetRole")?;
+                if role == 0
+                    || (focused
+                        && (role == ROLE_UNKNOWN || reading.focused.replace(role == ROLE_PASSWORD_TEXT).is_some()))
+                {
+                    return Err(ProbeError);
+                }
+                if query.masks && role == ROLE_PASSWORD_TEXT {
+                    let proxy = self.bus.with_proxy(&node.0, &node.1, timeout(self.deadline)?);
+                    let mode = u32::from(query.origins.is_some());
+                    let (bounds,): (Extents,) = proxy.method_call("org.a11y.atspi.Component", "GetExtents", (mode,))?;
+                    let origins = match &query.origins {
+                        Some(map) => map.get(&pid).ok_or(ProbeError)?.as_slice(),
+                        None => &[(0, 0)],
+                    };
+                    for &origin in origins {
+                        if reading.rects.len() >= MAX_NODES {
+                            return Err(ProbeError);
+                        }
+                        reading.rects.push(padded(bounds, origin)?);
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(reading)
+        }
+
+        fn walk(
+            &self,
+            mut pending: Vec<Node>,
+            query: &Query,
+            mut visit: impl FnMut(&Node, u32, u32) -> Result<(), ProbeError>,
+        ) -> Result<(), ProbeError> {
+            if pending.len() > MAX_NODES {
+                return Err(ProbeError);
+            }
+            let mut owners = BTreeMap::new();
+            let mut remaining = MAX_NODES;
+            while let Some(node) = pending.pop() {
+                remaining = remaining.checked_sub(1).ok_or(ProbeError)?;
+                let pid = match owners.get(&node.0) {
+                    Some(&pid) => pid,
+                    None => {
+                        let pid = self.pid(&node.0)?;
+                        owners.insert(node.0.clone(), pid);
+                        pid
+                    }
+                };
+                if query.blocked.contains(&pid)
+                    || (!query.masks && query.target.is_some_and(|(_, target)| target != pid))
+                {
+                    continue;
+                }
+                let (states,): (Vec<u32>,) = self.call(&node, "GetState")?;
+                let state = *states.first().ok_or(ProbeError)?;
+                if state & (INVALID | DEFUNCT) != 0 {
+                    return Err(ProbeError);
+                }
+                if state & (SHOWING | VISIBLE) == SHOWING | VISIBLE {
+                    visit(&node, pid, state)?;
+                } else if query.focus && query.target.is_none_or(|(_, target)| target == pid) && state & FOCUSED != 0 {
+                    return Err(ProbeError);
+                }
+                let (children,): (Vec<Node>,) = self.call(&node, "GetChildren")?;
+                if children.len() + pending.len() > remaining {
+                    return Err(ProbeError);
+                }
+                pending.extend(children);
+            }
+            Ok(())
+        }
+    }
+
+    fn padded((x, y, w, h): Extents, (ox, oy): (i32, i32)) -> Result<WindowRect, ProbeError> {
+        const PAD: i32 = 8;
+        if w <= 0 || h <= 0 || x == i32::MIN || y == i32::MIN {
+            return Err(ProbeError);
+        }
+        let start =
+            |offset: i32, origin: i32| offset.checked_add(origin).and_then(|v| v.checked_sub(PAD)).ok_or(ProbeError);
+        Ok(WindowRect::new(start(x, ox)?, start(y, oy)?, w as u32 + 2 * PAD as u32, h as u32 + 2 * PAD as u32))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use dbus::arg::Variant;
+        use dbus::channel::{MatchingReceiver, Sender};
+        use dbus::message::MatchRule;
+        use std::process::Command;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[test]
+        fn padding_keeps_negative_screen_origins_and_rejects_bad_extents() {
+            assert_eq!(padded((2, 4, 31, 17), (-1920, 100)), Ok(WindowRect::new(-1926, 96, 47, 33)));
+            for bounds in [(0, 0, 0, 2), (0, 0, 4, -1), (i32::MIN, 0, 10, 10), (i32::MAX, 0, 2, 2)] {
+                assert_eq!(padded(bounds, (1, 0)), Err(ProbeError));
+            }
+        }
+
+        fn blocked_query(pid: u32) -> Query {
+            use crate::{
+                DisplayInfo, PrivacyPolicy, ResolveContext, WindowInfo, WindowQuery, WindowTrackingCapability,
+            };
+            let window = |id, x, is_self| WindowInfo {
+                id: WindowId(id),
+                z_index: id as u32,
+                bounds: WindowRect::new(x, 0, 100, 40),
+                pid: Some(pid),
+                is_visible: true,
+                is_self,
+                ..WindowInfo::default()
+            };
+            let now = Instant::now();
+            let snapshot = WindowSnapshot::new(
+                1,
+                WindowQuery {
+                    windows: vec![window(1, 0, true), window(2, 100, false)],
+                    taken_at: now,
+                    capability: WindowTrackingCapability::Full,
+                    shown_workspaces: vec![],
+                    focus_known: true,
+                    popups_known: true,
+                },
+            )
+            .unwrap();
+            let mut policy = PrivacyPolicy::default();
+            policy.shields.mask_self = true;
+            let context = ResolveContext {
+                now,
+                pixels_at: now,
+                display: &DisplayInfo {
+                    id: 1,
+                    name: "test".into(),
+                    x: 0,
+                    y: 0,
+                    width: 200,
+                    height: 100,
+                    scale_factor: 1.0,
+                    is_primary: true,
+                },
+                max_snapshot_age: BUDGET,
+                known_windows: &Default::default(),
+                excluded_workspaces: &Default::default(),
+                excluded_displays: &[],
+            };
+            let set = ProtectedSet::resolve(&policy, Some(&snapshot), &context).unwrap();
+            Query::windows(true, false, &set, Some(&snapshot), BUDGET).unwrap()
+        }
+
+        #[test]
+        fn password_roles_on_an_isolated_accessibility_bus() {
+            const CHILD: &str = "OPENDYV_TEST_PRIVATE_AT_SPI";
+            if std::env::var_os(CHILD).is_none() {
+                let result = Command::new("dbus-run-session")
+                    .arg("--")
+                    .arg(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, "1")
+                    .status();
+                if let Err(error) = &result
+                    && error.kind() == std::io::ErrorKind::NotFound
+                {
+                    return;
+                }
+                assert!(result.unwrap().success());
+                return;
+            }
+            let service = Connection::new_session().unwrap();
+            for name in [BUS, REGISTRY] {
+                service.request_name(name, false, false, true).unwrap();
+            }
+            let enabled = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let active = enabled.clone();
+            let reads = calls.clone();
+            let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+            let owner = service.unique_name().to_string();
+            service.start_receive(
+                MatchRule::new_method_call(),
+                Box::new(move |msg, conn| {
+                    let path = msg.path().unwrap().to_string();
+                    if path.starts_with("/app") {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let reply = msg.method_return();
+                    let result = match msg.member().unwrap().to_string().as_str() {
+                        "Get" => reply.append1(Variant(active.load(Ordering::Relaxed))),
+                        "GetAddress" => reply.append1(address.clone()),
+                        "GetChildren" => {
+                            let paths: &[&str] = match path.as_str() {
+                                ROOT => &["/app"],
+                                "/app" => &["/app/field", "/app/hidden", "/app/ordinary"],
+                                _ => &[],
+                            };
+                            reply.append1(
+                                paths.iter().map(|p| (owner.clone(), Path::new(*p).unwrap())).collect::<Vec<Node>>(),
+                            )
+                        }
+                        "GetState" => {
+                            let state: u32 = match path.as_str() {
+                                "/app/field" => (1 << 30) | (1 << 25) | (1 << 12),
+                                "/app/ordinary" => (1 << 30) | (1 << 25),
+                                "/app/hidden" => 1 << 30,
+                                _ => 0,
+                            };
+                            reply.append1(vec![state, 0])
+                        }
+                        "GetRole" => reply.append1(if path == "/app/ordinary" { 61u32 } else { 40u32 }),
+                        "GetExtents" => {
+                            let mode = msg.read1::<u32>().unwrap();
+                            assert_eq!(path, "/app/field");
+                            reply.append1((if mode == 0 { -10i32 } else { 10 }, 20i32, 60i32, 30i32))
+                        }
+                        _ => panic!("unexpected metadata read"),
+                    };
+                    conn.send(result).unwrap();
+                    true
+                }),
+            );
+            let stop = Arc::new(AtomicBool::new(false));
+            let done = stop.clone();
+            let server = std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    service.process(Duration::from_millis(10)).unwrap();
+                }
+            });
+            assert!(!at_spi_available());
+            enabled.store(true, Ordering::Relaxed);
+            assert!(at_spi_available());
+            let pid = std::process::id();
+            let probe = Probe::default();
+            let mut query = blocked_query(pid);
+            assert_eq!(probe.read(query.clone()).unwrap().rects, [WindowRect::new(100, 0, 100, 40)]);
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            query = Query { masks: true, ..Query::default() };
+            assert_eq!(is_focused_node_password(), Ok(true));
+            assert_eq!(probe.read(query.clone()).unwrap().rects, [WindowRect::new(-18, 12, 76, 46)]);
+            query.origins = Some(BTreeMap::from([(pid, vec![(100, 200)])]));
+            assert_eq!(probe.read(query.clone()).unwrap().rects, [WindowRect::new(102, 212, 76, 46)]);
+            enabled.store(false, Ordering::Relaxed);
+            assert!(probe.read(query).is_err());
+            stop.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+        }
+    }
+}
