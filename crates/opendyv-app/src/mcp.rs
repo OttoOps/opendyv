@@ -13,7 +13,8 @@ use tokio::time::Instant;
 
 use crate::preferences::PrivacyDiagnostics;
 use crate::runner::{
-    ConfirmHandler, ConfirmResponse, RunOptions, SessionEvent, SessionHooks, command_kind_label, run_with_hooks,
+    ConfirmHandler, ConfirmResponse, RunOptions, SessionEvent, SessionHooks, ShutdownReason, command_kind_label,
+    run_with_hooks,
 };
 use crate::{DoctorReport, collect_diagnostics, inspect_doctor_auth};
 
@@ -232,7 +233,7 @@ impl Summary {
     }
 }
 
-type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
+type Shutdown = Pin<Box<dyn Future<Output = ShutdownReason> + Send>>;
 type Job = Pin<Box<dyn Future<Output = ()>>>;
 
 struct Active {
@@ -289,6 +290,7 @@ impl Active {
             } else {
                 let _ = rx.changed().await;
             }
+            ShutdownReason::ExplicitQuit
         });
         let run = runner(opts, hooks, shutdown, output.clone());
         let request_id = id.clone();

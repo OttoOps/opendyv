@@ -1,4 +1,5 @@
 mod audio_summary;
+mod shutdown;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -34,6 +35,8 @@ use opendyv_protocol::{
 use opendyv_transceiver::{
     AudioSendDiagnostics, InboundAudioReceiver, PeerConfig, SessionConfig, SkydiveSession, TransceiverError,
 };
+pub use shutdown::ShutdownReason;
+use shutdown::{Interrupts, SessionEnd};
 
 const MAX_PENDING_EVENTS: usize = 64;
 const MAX_PENDING_EVENT_BYTES: usize = 512 * 1024;
@@ -312,6 +315,7 @@ struct EventLoopConfig {
     send_telemetry_reports: bool,
     startup_timing: Option<StartupTiming>,
     redactor: TokenRedactor,
+    end: SessionEnd,
     #[cfg(test)]
     confirm_observer: Option<mpsc::UnboundedSender<String>>,
 }
@@ -3060,7 +3064,10 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
     async fn line(&mut self, line: Option<StdinLine>) {
         match line {
             None => *self.stdin_open = false,
-            Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => self.exit = Some(SessionExit::Local),
+            Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => {
+                self.config.end.record(ShutdownReason::ExplicitQuit);
+                self.exit = Some(SessionExit::Local);
+            }
             Some(line) if line.text.trim() == "/audio-clear" => {
                 if let Err(err) = self.session.clear_audio().await {
                     warn!("Failed to send audio_clear during command execution: {err}");
@@ -3800,6 +3807,7 @@ where
 
 #[derive(Default)]
 struct StartupInput {
+    quit: bool,
     burst: usize,
     closed: bool,
     pending_clears: usize,
@@ -3823,7 +3831,10 @@ impl StartupInput {
             }
             line = stdin.recv(), if !self.closed => match line {
                 None => self.closed = true,
-                Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => return false,
+                Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => {
+                    self.quit = true;
+                    return false;
+                }
                 Some(line) if line.text.trim() == "/audio-clear" => self.pending_clears += 1,
                 Some(line) if deferred.len() < MAX_PENDING_STDIN => deferred.push_back(line),
                 Some(_) => warn!("Dropping deferred stdin line during session startup"),
@@ -3893,11 +3904,12 @@ where
     F: Future<Output = ()>,
 {
     let finished = capture.as_ref().map(|worker| worker.finished.clone());
+    let end = config.end.clone();
     let shutdown = async move {
         if let Some(mut state) = finished {
             tokio::select! {
                 _ = shutdown => {},
-                _ = state.changed() => {},
+                _ = state.changed() => end.record(ShutdownReason::Unknown),
             }
         } else {
             shutdown.await;
@@ -3938,7 +3950,10 @@ where
                 tokio::select! {
                     biased;
                     _ = &mut busy.shutdown => return Ok(false),
-                    _ = wait_for_closed(busy.closed) => return Ok(false),
+                    _ = wait_for_closed(busy.closed) => {
+                        config.end.record(ShutdownReason::RemoteClose);
+                        return Ok(false);
+                    }
                     proceed = input.next(busy.stdin, busy.deferred) => {
                         if !proceed {
                             return Ok(false);
@@ -3957,7 +3972,10 @@ where
                                 result.map_err(|_| anyhow!("failed to send the first video frame"))?;
                                 break;
                             }
-                            MediaItem::Video(VideoActivity::Closed) => return Ok(false),
+                            MediaItem::Video(VideoActivity::Closed) => {
+                                config.end.record(ShutdownReason::Unknown);
+                                return Ok(false);
+                            }
                             other => handle_media_item(busy.session, &mut video, busy.audio, other),
                         }
                     }
@@ -3978,7 +3996,10 @@ where
         tokio::select! {
             biased;
             _ = &mut busy.shutdown => Ok(false),
-            _ = wait_for_closed(busy.closed) => Ok(false),
+            _ = wait_for_closed(busy.closed) => {
+                config.end.record(ShutdownReason::RemoteClose);
+                Ok(false)
+            }
             result = startup => result,
         }
     }
@@ -4006,11 +4027,17 @@ where
         started = tokio::select! {
             biased;
             _ = &mut busy.shutdown => Ok(false),
-            _ = wait_for_closed(busy.closed) => Ok(false),
+            _ = wait_for_closed(busy.closed) => {
+                config.end.record(ShutdownReason::RemoteClose);
+                Ok(false)
+            }
             result = drive_startup_step(busy.session, busy.audio, busy.stdin, busy.deferred, &mut input, submit) => result,
         };
     }
     *busy.stdin_open &= !input.closed;
+    if input.quit {
+        config.end.record(ShutdownReason::ExplicitQuit);
+    }
     drop(input);
     let connected = matches!(started, Ok(true)) && busy.exit.is_none();
     if connected {
@@ -4018,9 +4045,11 @@ where
     }
     while connected && busy.exit.is_none() {
         if capture.as_ref().is_some_and(|worker| worker.finished.has_changed().is_err()) {
+            config.end.record(ShutdownReason::Unknown);
             break;
         }
         if *busy.closed.borrow() {
+            config.end.record(ShutdownReason::RemoteClose);
             config.print_line(format_args!("Session transport closed."));
             break;
         }
@@ -4028,7 +4057,12 @@ where
             if tokio::select! {
                 biased;
                 _ = &mut busy.shutdown => true,
-                quit = handle_stdin_line(busy.session, overlay, busy.audio.playback(), line, &config) => quit,
+                quit = handle_stdin_line(busy.session, overlay, busy.audio.playback(), line, &config) => {
+                    if quit {
+                        config.end.record(ShutdownReason::ExplicitQuit);
+                    }
+                    quit
+                }
             } {
                 busy.exit = Some(SessionExit::Local);
                 break;
@@ -4046,6 +4080,7 @@ where
                     break;
                 }
                 _ = wait_for_closed(busy.closed) => {
+                    config.end.record(ShutdownReason::RemoteClose);
                     config.print_line(format_args!("Session transport closed."));
                     break;
                 }
@@ -4060,6 +4095,7 @@ where
                 }
                 ev = config.next_event(busy.session) => {
                     let Some(event) = ev else {
+                        config.end.record(ShutdownReason::RemoteClose);
                         config.print_line(format_args!("Session stream closed."));
                         break;
                     };
@@ -4316,6 +4352,7 @@ where
                 )
                 .await;
                 if terminal_executed {
+                    config.end.record(ShutdownReason::RemoteClose);
                     break;
                 }
             }
@@ -4353,6 +4390,11 @@ where
         busy.drain().await;
     }
     drop(video);
+    match busy.exit {
+        Some(SessionExit::Closed | SessionExit::Terminal(_)) => config.end.record(ShutdownReason::RemoteClose),
+        Some(SessionExit::Fatal(_)) => config.end.record(ShutdownReason::Failure),
+        Some(SessionExit::Local) | None => {}
+    }
     let cancelled = matches!(busy.exit, Some(SessionExit::Local));
     let exit_result = match busy.exit {
         Some(SessionExit::Terminal(batch)) => {
@@ -4434,8 +4476,12 @@ fn session_display(
 }
 
 pub async fn run_session(opts: RunOptions) -> Result<()> {
-    run_with_hooks(opts, resolve_credentials(), None, async {
-        let _ = tokio::signal::ctrl_c().await;
+    let interrupts = Interrupts::watch();
+    run_with_hooks(opts, resolve_credentials(), None, async move {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => ShutdownReason::LocalInterrupt(interrupts.source()),
+            Err(_) => ShutdownReason::Failure,
+        }
     })
     .await
 }
@@ -4444,7 +4490,20 @@ pub async fn run_with_hooks(
     opts: RunOptions,
     credentials: impl Future<Output = Result<Credentials, AuthError>>,
     hooks: Option<SessionHooks>,
+    shutdown: impl Future<Output = ShutdownReason>,
+) -> Result<()> {
+    let end = SessionEnd::default();
+    let result = start_session(opts, credentials, hooks, end.watch(shutdown), &end).await;
+    end.finish(&result);
+    result
+}
+
+async fn start_session(
+    opts: RunOptions,
+    credentials: impl Future<Output = Result<Credentials, AuthError>>,
+    hooks: Option<SessionHooks>,
     shutdown: impl Future<Output = ()>,
+    end: &SessionEnd,
 ) -> Result<()> {
     tokio::pin!(shutdown);
     let creds = tokio::select! {
@@ -4458,7 +4517,7 @@ pub async fn run_with_hooks(
             }
         })?,
     };
-    run_authenticated(opts, &creds, hooks, shutdown)
+    run_authenticated(opts, &creds, hooks, shutdown, end)
         .await
         .map_err(|err| anyhow!("{}", sanitize_terminal_text(&creds.redact(&format!("{err:#}")))))
 }
@@ -4468,6 +4527,7 @@ async fn run_authenticated(
     creds: &Credentials,
     hooks: Option<SessionHooks>,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
+    end: &SessionEnd,
 ) -> Result<()> {
     info!(auth_source = ?creds.source, has_account_id = creds.account_id.is_some(), "Authenticated ({creds})");
 
@@ -4482,16 +4542,15 @@ async fn run_authenticated(
     if let Some(ghost) = opts.ghost.take() {
         if ghost.attached.is_some() {
             ensure!(ghost.launch.is_empty(), "an attached ghost desktop launches its own applications");
-            run_on_desktop(opts, creds, target, hooks, shutdown, Some((None, ghost)), &mut recording).await?;
+            run_on_desktop(opts, creds, target, hooks, shutdown, Some((None, ghost)), &mut recording, end).await?;
         } else {
             let mut desktop = GhostDesktop::start(ghost.size.0, ghost.size.1, opts.dry_run)?;
-            let result =
-                run_on_desktop(opts, creds, target, hooks, shutdown, Some((Some(&mut desktop), ghost)), &mut recording)
-                    .await;
+            let ghost = Some((Some(&mut desktop), ghost));
+            let result = run_on_desktop(opts, creds, target, hooks, shutdown, ghost, &mut recording, end).await;
             finish_ghost(result, desktop.stop())?;
         }
     } else {
-        run_on_desktop(opts, creds, target, hooks, shutdown, None, &mut recording).await?;
+        run_on_desktop(opts, creds, target, hooks, shutdown, None, &mut recording, end).await?;
     }
     if let Some(trace) = recording {
         let draft = trace.draft()?;
@@ -4542,6 +4601,7 @@ fn finish_ghost(session: Result<()>, cleanup: Result<(), PlatformError>) -> Resu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_on_desktop(
     opts: RunOptions,
     creds: &Credentials,
@@ -4550,6 +4610,7 @@ async fn run_on_desktop(
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
     ghost: Option<(Option<&mut GhostDesktop>, GhostOptions)>,
     recording: &mut Option<crate::procedure::SessionTrace>,
+    end: &SessionEnd,
 ) -> Result<()> {
     let on_desktop = ghost.is_none();
     let (config, preview) = match ghost {
@@ -4645,6 +4706,7 @@ async fn run_on_desktop(
         startup_timing: Some(session.startup_timing.clone()),
         redactor: TokenRedactor(Some(creds.clone())),
         quiet_stdout: hooks.as_ref().is_some_and(|hooks| hooks.quiet_stdout),
+        end: end.clone(),
         ..Default::default()
     };
     loop_config
@@ -5711,6 +5773,63 @@ pub(crate) mod tests {
 
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
         assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn records_why_each_session_ended() {
+        use shutdown::InterruptSource;
+
+        let interrupt = ShutdownReason::LocalInterrupt(InterruptSource::Terminal);
+        for (case, expected) in [
+            ("interrupt", interrupt),
+            ("quit", ShutdownReason::ExplicitQuit),
+            ("startup quit", ShutdownReason::ExplicitQuit),
+            ("session closed", ShutdownReason::RemoteClose),
+            ("transport closed", ShutdownReason::RemoteClose),
+            ("stream ended", ShutdownReason::RemoteClose),
+            ("stop", ShutdownReason::RemoteClose),
+            ("hangup", ShutdownReason::RemoteClose),
+            ("server error", ShutdownReason::Failure),
+        ] {
+            let (ev_tx, ev_rx) = mpsc::channel(4);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(2);
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let (mut session, closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let overlay = OverlayState::new();
+            let config = EventLoopConfig::default();
+            let end = config.end.clone();
+            let _stop = match case {
+                "interrupt" => stop_tx.send(()).ok(),
+                "quit" | "startup quit" => stdin_tx.send(StdinLine::now("/quit")).await.ok(),
+                "session closed" => {
+                    let closed = ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None };
+                    ev_tx.send(closed).await.ok()
+                }
+                "transport closed" => closed_tx.send(true).ok(),
+                "stream ended" => {
+                    drop(ev_tx);
+                    Some(())
+                }
+                "stop" | "hangup" => {
+                    let kind = if case == "stop" { CommandKind::Stop } else { CommandKind::Hangup };
+                    ev_tx.send(commands(1, vec![ready_update(case, CommandBody::empty(kind))])).await.ok()
+                }
+                _ => ev_tx.send(ServerEvent::Error { code: Some("lab".into()), message: None }).await.ok(),
+            };
+            let stop = end.watch(async move {
+                let _ = stop_rx.await;
+                interrupt
+            });
+            let prompt = (case == "startup quit").then(|| "hello".to_owned());
+            let (frames, input) = (&mut frame_rx, &mut stdin_rx);
+            let result =
+                run_managed_session(&mut session, &runner, &overlay, prompt, None, None, frames, input, config, stop)
+                    .await;
+            assert_eq!(end.finish(&result), expected, "{case}");
+            assert_eq!(result.is_err(), expected == ShutdownReason::Failure, "{case}");
+        }
     }
 
     #[tokio::test]
@@ -8214,7 +8333,7 @@ pub(crate) mod tests {
 
     pub(crate) async fn run_mock_commands(
         mut hooks: SessionHooks,
-        shutdown: impl Future<Output = ()>,
+        shutdown: impl Future<Output = ShutdownReason>,
         batch: Vec<CommandBody>,
     ) -> Result<Vec<CommandKind>> {
         let (tx, rx) = mpsc::channel(4);
@@ -8238,7 +8357,7 @@ pub(crate) mod tests {
             &mut mpsc::channel(1).1,
             &mut hooks.input,
             config,
-            shutdown,
+            SessionEnd::default().watch(shutdown),
         )
         .await?;
         assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);

@@ -10,7 +10,7 @@ use opendyv_protocol::{ClientEvent, MAX_EVENT_BYTES};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::procedure::{Procedure, SessionTrace};
-use crate::runner::{RunOptions, SessionEvent, SessionHooks, StdinLine, run_with_hooks};
+use crate::runner::{RunOptions, SessionEvent, SessionHooks, ShutdownReason, StdinLine, run_with_hooks};
 
 const LOG_CAPACITY: usize = 100;
 
@@ -258,6 +258,7 @@ impl Session {
             let trace = record.then(|| SessionTrace::attach(&mut hooks));
             runtime.block_on(run_with_hooks(options, credentials, Some(hooks), async {
                 let _ = stopped.await;
+                ShutdownReason::ExplicitQuit
             }))?;
             Ok(trace.and_then(|trace| trace.draft().ok().map(|draft| (trace.session_id(), draft))))
         })?;
