@@ -277,8 +277,9 @@ settings make a signal key:
   the video is blank and every input command is refused with
   `curtain_active`. The line never reaches Skydive.
 - `/privacy`: print the active privacy profile, whether the curtain is up,
-  and how many rules, regions, shields and gates are on. It names no app,
-  title or region, and the line never reaches Skydive.
+  how many app rules and regions the policy has, which presets, shields and
+  input gates are on, and which hotkeys it denies. It names no app, title
+  pattern or region, and the line never reaches Skydive.
 - Any other non-blank line: send it to Skydive as a prompt. `opendyv` ignores
   blank lines, discards lines longer than 64 KiB in the Unix and Windows stdin
   readers, and logs an error without sending if the serialized DataChannel
@@ -450,8 +451,8 @@ names and a code, as it does for a Skydive [`confirm`](#opendyv-run-prompt).
 terminal-less `run` can't ask, so they refuse the command with
 `confirmation_unavailable`.
 
-Each refused command and each question prints a `[privacy]` line on this
-machine, such as `[privacy] refused click: denied_app (Hidden window)`. The
+Each refused command and each question prints a `[privacy]` line to stderr
+on this machine, such as `[privacy] refused click: denied_app (Hidden window)`. The
 line names the code or the gate, and the rule label for a refusal. With
 `--audit-window-titles` it also names the window's title. The launcher
 shows the same lines in its log. Skydive gets only the reason code listed in
