@@ -761,11 +761,12 @@ pub(super) fn offset(from: (i32, i32), (dx, dy): (i32, i32)) -> Result<(i32, i32
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     use enigo::{Axis, Button, Direction, Key};
     use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandPoint, parse_dsl_line};
+    use tokio::sync::oneshot;
 
     use super::super::tests::{DriverEvent, MockDriver, MockDriverState, test_display};
     #[cfg(target_os = "linux")]
@@ -1621,6 +1622,45 @@ mod tests {
             let midway = ran(gated.outcome("switch", &typing, &[approval]).await);
             refused(&midway, "confirmation_unavailable");
             assert_eq!(gated.take_events(), [DriverEvent::Text("c".into())]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_stays_spent_when_held_input_is_not_released_before_the_next_ask() {
+        let typing = line("type ls");
+        for cancel in [false, true] {
+            let gated = Gated::new(gates(|gates| {
+                gates.confirm_on_app_switch = true;
+                gates.confirm_on_terminal_type = true;
+            }));
+            gated.show(vec![focused(editor()), terminal(3)]);
+            assert!(gated.line("type x").await.ok);
+            gated.show(vec![editor(), focused(terminal(3))]);
+            let approvals = [asked(gated.outcome("first", &typing, &[]).await).approve()];
+            gated.show(vec![focused(editor()), terminal(3)]);
+            gated.hold_shift().await;
+            gated.show(vec![editor(), focused(terminal(3))]);
+            if cancel {
+                let (released, reached_release) = oneshot::channel();
+                let (resume, paused) = mpsc::channel();
+                {
+                    let mut driver = gated.driver.lock().unwrap();
+                    driver.fail_on_key = Some((Key::Shift, Direction::Release, "release failed".into()));
+                    driver.pause_key_release = Some((released, paused));
+                }
+                tokio::select! {
+                    _ = gated.outcome("first", &typing, &approvals) => panic!("finished before cancellation"),
+                    released = reached_release => released.unwrap(),
+                }
+                resume.send(()).unwrap();
+            } else {
+                gated.driver.lock().unwrap().stuck_key = Some(Key::Shift);
+                refused(&ran(gated.outcome("first", &typing, &approvals).await), "release_uncertain");
+                gated.driver.lock().unwrap().stuck_key = None;
+            }
+            assert!(gated.line("release").await.ok);
+            let again = asked(gated.outcome("first", &typing, &approvals).await);
+            assert_eq!(again.gate(), InputGate::ConfirmOnAppSwitch);
         }
     }
 

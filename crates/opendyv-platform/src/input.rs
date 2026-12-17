@@ -1474,16 +1474,16 @@ impl DesktopCommandExecutor {
         let started = Instant::now();
         let claim = consent::Claim::take(command_id, approvals);
         let res = match self.execute_inner(cmd, cancellation, &claim.consent()).await {
-            Err(PlatformError::ConfirmationRequired(request)) => {
-                claim.hand_back();
-                match self.release_all().await {
-                    Ok(()) => return InputOutcome::Confirm(request.for_command(command_id)),
-                    Err(error) => {
-                        warn!("Failed to release held input before asking for confirmation: {error}");
-                        Err(PlatformError::Blocked(BlockReason::ReleaseUncertain))
-                    }
+            Err(PlatformError::ConfirmationRequired(request)) => match self.release_all().await {
+                Ok(()) => {
+                    claim.hand_back();
+                    return InputOutcome::Confirm(request.for_command(command_id));
                 }
-            }
+                Err(error) => {
+                    warn!("Failed to release held input before asking for confirmation: {error}");
+                    Err(PlatformError::Blocked(BlockReason::ReleaseUncertain))
+                }
+            },
             res => res,
         };
         InputOutcome::Done(command_result(command_id, res, started))
@@ -2486,10 +2486,11 @@ mod tests {
         in_tokio_runtime: Vec<bool>,
         fail_on_move: Option<String>,
         pub(super) fail_on_key: Option<(Key, Direction, String)>,
+        pub(super) stuck_key: Option<Key>,
         fail_on_button: Option<(Button, Direction, String)>,
         text_chunk_delay: Option<Duration>,
         key_press_delay: Option<Duration>,
-        pause_key_release: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
+        pub(super) pause_key_release: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
         invalidated: InvalidatedHolds,
     }
 
@@ -2609,6 +2610,9 @@ mod tests {
                     let err = err.clone();
                     st.fail_on_key = None;
                     return Err(PlatformError::Input(err));
+                }
+                if direction == Direction::Release && st.stuck_key == Some(key) {
+                    return Err(PlatformError::Input("key stuck".into()));
                 }
                 st.record(DriverEvent::Key { key, direction });
                 if direction == Direction::Release
