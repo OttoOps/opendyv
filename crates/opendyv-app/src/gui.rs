@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod fork;
+mod preferences;
 mod procedures;
 mod session;
 
@@ -225,6 +226,9 @@ impl OpenDyvGui {
                     .fill(egui::Color32::from_rgb(172, 35, 42));
                 if ui.add_enabled(active && !stopping, stop).clicked() {
                     self.session.stop();
+                }
+                if ui.button("Preferences").clicked() {
+                    self.session.preferences.open = true;
                 }
             });
         });
@@ -525,6 +529,7 @@ impl eframe::App for OpenDyvGui {
                 ui.add_space(6.0);
                 self.preview(ui);
             });
+        self.session.show_preferences(ui.ctx());
         self.session.show_confirmation(ui.ctx());
     }
 }
@@ -578,6 +583,51 @@ mod tests {
 
     fn key(key: Key, modifiers: Modifiers) -> Event {
         Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn header_opens_preferences_before_and_during_a_session() {
+        let (ctx, mut app) = launcher();
+        let bounds = Rect::from_min_size(pos2(0., 0.), vec2(500., 320.));
+        let frame = |app: &mut OpenDyvGui, events| {
+            let input = egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.controls(ui));
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    Shape::Text(label) if label.galley.text() == "Preferences" => Some(label.visual_bounding_rect()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        for connected in [false, true] {
+            if connected {
+                app.session.submit(&ctx, None, std::future::pending()).unwrap();
+                app.session.view.connected = true;
+            }
+            let button = frame(&mut app, vec![]);
+            assert!(bounds.contains_rect(button));
+            let pos = button.center();
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert!(app.session.preferences.open);
+            app.session.preferences.open = false;
+        }
     }
 
     #[test]

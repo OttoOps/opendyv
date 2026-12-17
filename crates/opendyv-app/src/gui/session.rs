@@ -143,6 +143,7 @@ struct Worker {
 
 pub(super) struct Session {
     options: RunOptions,
+    pub preferences: super::preferences::Panel,
     worker: Option<Worker>,
     pub overlay: Arc<OverlayState>,
     pub view: View,
@@ -155,6 +156,7 @@ impl Session {
     pub fn new(options: RunOptions) -> Self {
         let options = RunOptions { launcher: true, ..options };
         Self {
+            preferences: super::preferences::Panel::default(),
             record: options.record_procedure,
             draft: None,
             dry_run: options.dry_run,
@@ -162,6 +164,12 @@ impl Session {
             worker: None,
             overlay: Arc::default(),
             view: View::default(),
+        }
+    }
+
+    pub fn show_preferences(&mut self, ctx: &egui::Context) {
+        if self.preferences.open {
+            self.preferences.show(ctx, &self.options.privacy.cli);
         }
     }
 
@@ -241,6 +249,7 @@ impl Session {
 
     fn join(&mut self) {
         if let Some(worker) = self.worker.take() {
+            self.preferences.bind(None);
             self.view.connected = false;
             match worker.thread.join() {
                 Ok(Ok(draft)) => self.draft = draft,
@@ -291,6 +300,8 @@ impl Session {
         }
 
         let mut options = self.options.clone();
+        let policy = Arc::default();
+        options.privacy.launcher_policy = Some(Arc::clone(&policy));
         let record = self.record;
         let preview = options.ghost.as_mut().filter(|_| !options.no_video).map(|ghost| {
             ghost.preview = GhostPreview::default();
@@ -316,6 +327,7 @@ impl Session {
             }))?;
             Ok(trace.and_then(|trace| trace.draft().ok().map(|draft| (trace.session_id(), draft))))
         })?;
+        self.preferences.bind(Some(policy));
         self.draft = None;
         self.worker = Some(Worker { confirmations, preview, input: tx, stop: Some(stop), updates: rx, thread });
         Ok(())

@@ -23,7 +23,7 @@ pub use masker::{
 };
 pub(crate) use provider::{FrameDecision, FramePlan, MaskStage};
 pub use provider::{MissingSource, PrivacyMaskProvider, WindowScope};
-pub use secrets::SecretPatterns;
+pub use secrets::{SecretPattern, SecretPatterns};
 pub(crate) use segment::Segment;
 pub use sources::{MaskSource, SourceFault, Unavailable, staleness_limit};
 
@@ -1178,6 +1178,7 @@ pub enum PolicyEdit {
     UpdateRegion(RegionMask),
     RemoveRegion(String),
     AddSecretPatterns(SecretPatterns),
+    SetSecretPatterns(SecretPatterns),
     SetShield(Shield, bool),
     SetInputGate(InputGate, bool),
     AddPreset(SensitiveAppPreset),
@@ -1188,6 +1189,7 @@ pub enum PolicyEdit {
     SetMaskStyle(MaskStyle),
     SetCurtain(bool),
     SwitchProfile(PrivacyProfile, Box<PrivacyPolicy>),
+    RenameProfile(PrivacyProfile),
     ExpireTemporary(Instant),
 }
 
@@ -1231,6 +1233,7 @@ impl PolicyEdit {
             Self::SetAppPolicyMode(mode) => *mode == AppPolicyMode::Allowlist,
             Self::SetMaskStyle(style) => *style == MaskStyle::SolidBlack,
             Self::SwitchProfile(..) => origin == PolicyOrigin::Cli,
+            Self::RenameProfile(_) | Self::SetSecretPatterns(_) => false,
             Self::RemoveAppRule(_)
             | Self::ExpireTemporary(_)
             | Self::UpdateRegion(_)
@@ -1267,7 +1270,7 @@ impl PolicyEdit {
             Self::SetAppPolicyMode(AppPolicyMode::Denylist) => PolicyLock::AppPolicyMode,
             Self::SetMaskStyle(MaskStyle::OpaqueLabeled) => PolicyLock::MaskStyle,
             Self::SetCurtain(false) => PolicyLock::Curtain,
-            Self::SwitchProfile(..) => PolicyLock::Profile,
+            Self::SwitchProfile(..) | Self::RenameProfile(_) => PolicyLock::Profile,
             _ => return None,
         })
     }
@@ -1438,6 +1441,7 @@ impl PolicyOverlay {
                 }
             }
             PolicyEdit::AddSecretPatterns(patterns) => self.secret_patterns.extend(&patterns),
+            PolicyEdit::SetSecretPatterns(patterns) => self.secret_patterns = patterns,
             PolicyEdit::SetShield(shield, on) => {
                 self.shields.insert(shield, on);
             }
@@ -1462,7 +1466,10 @@ impl PolicyOverlay {
             }
             PolicyEdit::SetAppPolicyMode(mode) => self.app_policy_mode = Some(mode),
             PolicyEdit::SetMaskStyle(style) => self.mask_style = Some(style),
-            PolicyEdit::SetCurtain(_) | PolicyEdit::SwitchProfile(..) | PolicyEdit::ExpireTemporary(_) => {}
+            PolicyEdit::SetCurtain(_)
+            | PolicyEdit::SwitchProfile(..)
+            | PolicyEdit::RenameProfile(_)
+            | PolicyEdit::ExpireTemporary(_) => {}
         }
         Ok(())
     }
@@ -1532,6 +1539,7 @@ impl Layers {
                 self.curtain_active = on;
                 self.curtain_locked |= origin == PolicyOrigin::Cli;
             }
+            PolicyEdit::RenameProfile(name) => self.active_profile = name,
             PolicyEdit::SwitchProfile(profile, policy) => {
                 self.active_profile = profile;
                 self.profile = *policy;
@@ -1590,6 +1598,7 @@ impl Layers {
                 session.regions.retain(|region| region.id != id);
             }
             PolicyEdit::AddSecretPatterns(patterns) => profile.secret_patterns.extend(&patterns),
+            PolicyEdit::SetSecretPatterns(patterns) => profile.secret_patterns = patterns,
             PolicyEdit::SetShield(shield, on) => {
                 profile.shields.set(shield, on);
                 session.shields.remove(&shield);
@@ -1622,7 +1631,10 @@ impl Layers {
                 profile.mask_style = style;
                 session.mask_style = None;
             }
-            PolicyEdit::SetCurtain(_) | PolicyEdit::SwitchProfile(..) | PolicyEdit::ExpireTemporary(_) => {}
+            PolicyEdit::SetCurtain(_)
+            | PolicyEdit::SwitchProfile(..)
+            | PolicyEdit::RenameProfile(_)
+            | PolicyEdit::ExpireTemporary(_) => {}
         }
         Ok(())
     }
@@ -1720,7 +1732,7 @@ impl PrivacyPolicyState {
         let checks_cli_widening = origin != PolicyOrigin::Cli || matches!(edit, PolicyEdit::SwitchProfile(..));
         let mut layers = self.layers.clone();
         layers.apply(edit, origin, &self.policy)?;
-        if layers == self.layers {
+        if layers == self.layers && layers.active_profile.name() == self.layers.active_profile.name() {
             return Ok(None);
         }
         let revision = self.revision.checked_add(1).ok_or(PolicyError::RevisionExhausted)?;
