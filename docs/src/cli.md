@@ -541,7 +541,8 @@ opendyv run --workspace-lens 2 "Tidy this workspace"
   GNOME, KDE or another Wayland desktop whose portal offers window capture.
   The session is watch-only. The portal never says where the window is, so
   every command except `release` is refused with `lens_unanchored`. The
-  session says so when it starts. To let Skydive act in one app, use an app
+  session says so when it starts, and it opens no input backend, as with
+  `--dry-run`. To let Skydive act in one app, use an app
   or window lens on X11 or Sway, or run the app on a [ghost desktop](#ghost-desktop-options).
   A region mask, a spotlight or a password or secret shield curtains the
   window, since the portal doesn't say where it sits. A policy that needs

@@ -5425,6 +5425,10 @@ fn report_screen_overlay(state: ScreenOverlay, video: bool, preview: bool, obser
 /// its state once. An open window that closes on its own reports once more, never before `Active`.
 /// The window holds `report` weakly, so a window thread stuck past the session keeps no observer
 /// alive, and a loss reaches the log only while the caller still holds `report`.
+fn injects_nothing(dry_run: bool, lens: Option<&LensChoice>) -> bool {
+    dry_run || lens.is_some_and(LensChoice::is_portal)
+}
+
 fn desktop_overlay_wanted(wanted: bool, lens: Option<&SessionLens>) -> bool {
     wanted && !matches!(lens, Some(SessionLens::Portal))
 }
@@ -5500,8 +5504,9 @@ async fn run_on_desktop(
             (target.executor_config(opts.dry_run), ghost.preview, desktop.map(|desktop| (desktop, ghost.launch)))
         }
         None => {
-            let (force_backend, display) = launch_display(opts.dry_run, opts.no_video)?;
-            let config = ExecutorConfig { dry_run: opts.dry_run, display, ghost: None, force_backend, privacy: None };
+            let dry_run = injects_nothing(opts.dry_run, opts.privacy.lens.as_ref());
+            let (force_backend, display) = launch_display(dry_run, opts.no_video)?;
+            let config = ExecutorConfig { dry_run, display, ghost: None, force_backend, privacy: None };
             (config, GhostPreview::default(), None)
         }
     };
