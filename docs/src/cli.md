@@ -583,7 +583,7 @@ opendyv run --workspace-lens 2 "Tidy this workspace"
   lens needs `--lens-children` to stream anything.
 - `--app-lens portal` asks the desktop portal to let you pick one window on
   GNOME, KDE or another Wayland desktop whose portal offers window capture.
-  The session is watch-only: the portal never says where the window is, so
+  The session is watch-only. The portal never says where the window is, so
   every command except `release` is refused with `lens_unanchored`. The
   session says so when it starts. To let Skydive act in one app, use an app
   or window lens on X11 or Sway, or run the app on a [ghost desktop](#ghost-desktop-options).
@@ -591,7 +591,7 @@ opendyv run --workspace-lens 2 "Tidy this workspace"
   window, since the portal doesn't say where it sits. A policy that needs
   window tracking, such as an app rule, still stops the session before it
   connects, as it does without a lens. No overlay window draws on the
-  desktop: the annotations go into the streamed frames only.
+  desktop, and the annotations go into the streamed frames only.
 
 Give one lens per session. `--app-lens` and `--workspace-lens` refuse each
 other, `--no-video` and `--ghost`. A window, app or workspace lens needs
@@ -601,7 +601,7 @@ desktop the session stops before it connects, and the error names
 
 While the session runs, the lens follows its target. When the target moves
 or resizes, the video follows with a fresh keyframe, and `inspect` reports
-the lens's frame size, not the display's. When the target is minimized or
+the size of the lens's frame. When the target is minimized or
 closed, its workspace is switched away, or it leaves the display, the video
 shows a blank frame with a `[LENS PAUSED: ...]` caption, held keys and
 buttons are released, and every command except `release` is refused with
