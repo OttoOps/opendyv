@@ -37,11 +37,11 @@ temporary mode.
 - An automation module inside GNOME Shell creates the virtual pointer before
   any client starts and exports a small `org.opendyv.LabShell` service that
   describes the stage, monitors, pointer and focused window. The runner
-  reads geometry from that service and from `DisplayConfig`, not from
-  screen pixels.
+  reads geometry from that service and from `DisplayConfig`, and looks at
+  screen pixels only to check the capture.
 - The runner owns `org.gnome.SettingsDaemon.MediaKeys` on the private bus,
-  one of the names GNOME Shell trusts for `Shell.Screenshot`, rather than
-  running GNOME Shell in unsafe mode.
+  one of the names GNOME Shell trusts for `Shell.Screenshot`, so that GNOME
+  Shell never has to run in unsafe mode.
 - The container renders on the CPU. A native run uses the host GPU's render
   node, because forcing software rendering beside the NVIDIA driver crashes
   Mutter.
