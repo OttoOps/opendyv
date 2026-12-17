@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.0](https://github.com/OttoOps/opendyv/compare/v0.36.0...v0.37.0) - 2026-12-17
+
+### Added
+
+- *(app)* add --app-lens and --workspace-lens
+- *(app)* add cached update check and CLI notice
+- *(platform)* draw lens annotations on the lens
+
+### Fixed
+
+- *(app)* open a portal lens without input
+- *(app)* keep a portal lens off the desktop overlay
+
 ## [0.36.0](https://github.com/OttoOps/opendyv/compare/v0.35.0...v0.36.0) - 2026-12-17
 
 ### Added
