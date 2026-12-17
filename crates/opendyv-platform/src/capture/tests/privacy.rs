@@ -810,6 +810,29 @@ fn a_static_buffer_whose_snapshots_failed_recovers_once_the_tracker_reads_again(
 }
 
 #[test]
+fn a_tracker_failure_after_a_moving_window_curtain_encodes_an_idr() {
+    let source = (640, 360);
+    let [old, new, ..] = blocks(source);
+    let windows = Windows::default();
+    let provider = windows.provider(deny_vault());
+    let health = provider.health();
+    let mut capturer = windows.masked(source, 640, vec![with_blocks(source, &[new]); 2], &provider);
+
+    let at = windows.arrive();
+    windows.publish(at - Windows::READ_GAP, &[old]);
+    windows.publish(at + Windows::READ_GAP, &[new]);
+    let moving = capturer.capture_and_encode().unwrap();
+    assert!(is_idr(&moving) && health.frame_mask().unwrap().mask.is_full());
+    health.record_keyframe_written(moving.protect_epoch);
+
+    windows.fail();
+    let failed = capturer.capture_and_encode().unwrap();
+    assert!(is_idr(&failed), "entering a source failure encodes its curtain as an IDR");
+    assert!(failed.protect_epoch > moving.protect_epoch);
+    assert!(health.fail_closed().is_some());
+}
+
+#[test]
 fn a_cancel_while_waiting_for_a_window_snapshot_returns_promptly() {
     let source = (640, 360);
     let blocks = blocks(source);

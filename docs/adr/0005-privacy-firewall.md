@@ -453,7 +453,9 @@ When a required source fails or goes stale, the masker:
    up, until the source recovers or the user removes the rule that needs
    it.
 
-Recovery needs no IDR, because revealing cannot leak. A fault in the
+Entering a failure forces the IDR and an epoch increase even when the
+previous frame already covered the whole screen, as a moving-window
+frame does. Recovery needs no IDR, because revealing cannot leak. A fault in the
 masker itself, such as a buffer it cannot paint or an arithmetic overflow,
 returns `PlatformError::Capture` and encodes nothing. The capture worker
 already stops on an error. No path encodes the unmasked frame instead.
