@@ -275,7 +275,9 @@ settings make a signal key:
 - `/quit` or `/exit`: end the session cleanly.
 - `/curtain`: raise the privacy curtain, or lower it again. While it's up,
   the video is blank and every input command is refused with
-  `curtain_active`. The line never reaches Skydive.
+  `curtain_active`. If the profile's `mute_mic_on_curtain` shield is on, as
+  in Strict, Coding and Single-App, the microphone is muted too. The line
+  never reaches Skydive.
 - `/privacy`: print the active privacy profile, whether the curtain is up,
   how many app rules and regions the policy has, which presets, shields and
   input gates are on, and which hotkeys it denies. It names no app, title
@@ -410,9 +412,11 @@ opendyv run --deny-app org.example.Vault --mask-region 0.75,0,0.25,0.1:Clock "Ti
 - `--deny-title GLOB`: hide windows whose title matches GLOB, where `*` and
   `?` are wildcards, and refuse input to them. Repeatable.
 - `--allow-app [FIELD=]ID` and `--allow-title GLOB`: show only the apps and
-  windows they name, hide the rest and refuse input to it. Repeatable. A
-  profile that already shows only chosen apps, such as Single-App, refuses
-  them, since they would show more.
+  windows they name, along with any the profile already allows, hide the
+  rest and refuse input to it. Repeatable. A profile that already shows
+  only chosen apps, such as Single-App, refuses them, since they would show
+  more. So does a profile that hides windows you haven't accepted, such as
+  Strict, since an allow rule accepts the windows it names.
 - `--mask-region X,Y,W,H[:LABEL]`: hide a rectangle of the display and
   refuse input to it. X, Y, W and H are fractions of the display from `0` to
   `1`, so `0.75,0,0.25,0.1` is the top-right corner. The mask shows LABEL, or
@@ -433,15 +437,17 @@ opendyv run --deny-app org.example.Vault --mask-region 0.75,0,0.25,0.1:Clock "Ti
   command with `mask_source_unavailable`.
 - `--mask-unknown-windows`: hide windows you haven't accepted, and refuse
   input to them. There's no way to accept a window yet, so this hides every
-  window that no `--allow-app` or `--allow-title` rule covers.
+  window that no allow rule covers.
 - `--mask-self`: hide opendyv's own windows, and refuse input to them.
-- `--audit-window-titles`: name the window in local privacy audit lines.
-  Only `run` and `gui` take it.
+- `--audit-window-titles`: name the window in local privacy audit lines
+  when stderr goes to a file or a pipe. Only `run` and `gui` take it.
 
 App and title rules, `--mask-unknown-windows`, `--mask-self`,
 `--confirm-on-app-switch` and `--confirm-on-terminal-type` need window
 positions, which opendyv reads on X11 and on Sway. Elsewhere, and in
-`--ghost` sessions, they stop the session before it connects. Region masks,
+`--ghost` sessions, they stop the session before it connects. The two
+confirmation flags also need to know which window has focus, which X11
+reports only under a window manager that supports EWMH. Region masks,
 spotlights and denied hotkeys work everywhere. A flag the profile refuses
 also stops the session before it connects, and the error names the flag.
 
@@ -454,8 +460,11 @@ terminal-less `run` can't ask, so they refuse the command with
 Each refused command and each question prints a `[privacy]` line to stderr
 on this machine, such as `[privacy] refused click: denied_app (Hidden window)`. The
 line names the code or the gate, and the rule label for a refusal. With
-`--audit-window-titles` it also names the window's title. The launcher
-shows the same lines in its log. Skydive gets only the reason code listed in
+`--audit-window-titles` and stderr sent to a file or a pipe, such as
+`2>privacy.log`, it also names the window's title. A terminal on the
+shared screen streams like any other window, so the line leaves the title
+out there. The launcher shows the same lines in its log, without titles,
+since its window is on the screen too. Skydive gets only the reason code listed in
 the [wire protocol](https://github.com/OttoOps/opendyv/blob/main/docs/protocol.md#privacy-refusals),
 which names no title, app, rule label or region.
 

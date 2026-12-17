@@ -107,7 +107,7 @@ struct SessionArgs {
     #[arg(
         long,
         help_heading = "Privacy",
-        help = "Name the window in local privacy audit lines; the service never sees it"
+        help = "Name the window in local privacy audit lines when stderr is a file or a pipe"
     )]
     audit_window_titles: bool,
     #[command(flatten)]

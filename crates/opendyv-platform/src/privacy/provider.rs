@@ -123,6 +123,7 @@ impl PrivacyMaskProvider {
         if policy.input_gates.needs_windows() {
             let snapshot = snapshot.ok_or(MissingSource::ConfirmWindows(WindowSourceUnavailable::Missing))?;
             snapshot.check_fresh(now, context.max_snapshot_age).map_err(MissingSource::ConfirmWindows)?;
+            snapshot.focused().map_err(MissingSource::ConfirmWindows)?;
         }
         Ok(())
     }

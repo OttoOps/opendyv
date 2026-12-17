@@ -744,7 +744,7 @@ that string is the reason the service sees. The codes are
 label, field contents or matched text. `ComputerInputNack` stays a batch
 message. The local audit `SessionEvent::PrivacyAudit` names the code and
 the rule label, and adds the window title only with
-`--audit-window-titles`. Each confirmation the gate asks locally writes one
+`--audit-window-titles`, as the flag list below limits it. Each confirmation the gate asks locally writes one
 too, naming the gate. Neither reaches the wire or an MCP client.
 
 When a release fails, `HeldState` keeps the entry marked
@@ -1016,7 +1016,9 @@ overrides, CLI flags.
   to a denylist. The GUI shows locked fields as read-only.
 - Session overrides come from the user, through the GUI and the runner's
   `/curtain` command. They may weaken profile and default settings for the
-  current session, since the user chooses to. `/privacy` changes nothing.
+  current session, since the user chooses to. While the curtain is up and
+  the `mute_mic_on_curtain` shield is on, the runner drops captured
+  microphone frames before they reach the transport. `/privacy` changes nothing.
   It prints the profile, the curtain, how many app rules and regions the
   policy has, which presets, shields and input gates are on and which
   hotkeys it denies, and names no app rule, title pattern or region.
@@ -1037,10 +1039,15 @@ as it was and returns the lock that refused it.
 becomes a session-scoped edit with origin `Cli`. `--privacy-profile`
 switches the profile first. The restrictions follow: `--deny-app` and
 `--deny-title` rules, `--mask-region` regions, the `--spotlight` region,
-`--deny-hotkeys`, the three `--confirm-on-*` gates, and the
-`--mask-unknown-windows` and `--mask-self` shields. The `--allow-app` and
-`--allow-title` rules come last, followed by the switch to an allowlist
-they need, so `only_restricts` sees a denylist when it checks them.
+`--deny-hotkeys` and the three `--confirm-on-*` gates. The `--allow-app`
+and `--allow-title` rules come next, followed by the switch to an
+allowlist they need, so `only_restricts` sees a denylist when it checks
+them. The `--mask-unknown-windows` and `--mask-self` shields come last.
+`only_restricts` refuses an allow rule while the unknown-window shield is
+on, since the rule would accept windows the shield hides. Putting the
+shields last lets a session pass `--mask-unknown-windows` with allow flags,
+while a profile that already has the shield on refuses them. An allowlist
+also takes the saved allow rules, because lists combine by union.
 
 - A rule or region a flag adds has an id that starts with `cli-`, with a
   `-2`, `-3` or later suffix when a saved rule or region already has that
@@ -1057,7 +1064,10 @@ they need, so `only_restricts` sees a denylist when it checks them.
   one to ask, so a confirmation gate refuses with
   `confirmation_unavailable`.
 - `--audit-window-titles`, on `run` and `gui` only, adds window titles to
-  the local audit. `mcp` has no such flag.
+  the local audit. `mcp` has no such flag. The stderr line names the title
+  only when stderr is a file or a pipe, and the launcher log never does,
+  since a terminal or launcher on the shared screen streams like any other
+  window.
 
 ### Boundaries between the sub-issues
 

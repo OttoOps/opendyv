@@ -73,8 +73,8 @@ impl View {
                 self.privacy = None;
                 "Privacy masks resumed".into()
             }
-            SessionEvent::PrivacyAudit { kind, action, label, title, .. } => {
-                format!("Privacy: {}", privacy_audit_line(&kind, &action, label.as_deref(), title.as_deref()))
+            SessionEvent::PrivacyAudit { kind, action, label, .. } => {
+                format!("Privacy: {}", privacy_audit_line(&kind, &action, label.as_deref(), None))
             }
             SessionEvent::Action { .. }
             | SessionEvent::CommandResult { .. }
@@ -369,6 +369,19 @@ mod tests {
         view.apply(SessionEvent::Privacy { paused: None });
         assert_eq!(view.privacy, None);
         assert_eq!(view.log, [paused, "Privacy masks resumed".into()]);
+    }
+
+    #[test]
+    fn the_launcher_log_names_no_window_title_since_the_launcher_is_on_screen() {
+        let mut view = View::default();
+        view.apply(SessionEvent::PrivacyAudit {
+            seq: 1,
+            kind: opendyv_protocol::CommandKind::Click,
+            action: crate::runner::PrivacyAction::Refused("denied_app".into()),
+            label: Some("Inbox".into()),
+            title: Some("synthetic title".into()),
+        });
+        assert_eq!(view.log, ["Privacy: refused click: denied_app (Inbox)"]);
     }
 
     #[test]
