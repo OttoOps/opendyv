@@ -712,12 +712,19 @@ For each command the gate loads the state and the snapshot, then:
    elicitation. The request carries the state revision, the target
    window's identity and the gate that asked, and an approval covers that
    command ID with those three values, once. With no handler and no
-   interactive terminal, the command is refused;
+   interactive terminal, the command is refused. While a held key is down,
+   the gate refuses with `confirmation_unavailable` instead of asking,
+   because the command would run without that key once it is released;
 7. records the state revision and snapshot serial it used. If either
    changes before the driver call, steps 1 to 6 run again. A new snapshot
    alone leaves an approval standing while the re-run asks the same gate
    about the same target at the same revision. Any other difference voids
-   it, so the command asks again or is refused.
+   it, so the command asks again or is refused. A command reads windows
+   only from a snapshot taken at least 50 ms after the previous command's
+   input ended, and after any approval it uses, so a click, a shortcut or
+   an answer that moves focus shows in the windows it is checked against.
+   The executor waits for such a snapshot up to the snapshot age limit and
+   then refuses with `window_tracking_unavailable`.
 
 A refused command releases every held key and button and calls no driver.
 It returns `CommandExecutionResult` with `ok: false`, `error` set to
