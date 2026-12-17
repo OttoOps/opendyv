@@ -1841,9 +1841,12 @@ mod unix_stdin {
         Ok(StdinHandle { wake_tx: Some(wake_tx), join: Some(handle) })
     }
 
-    fn decode_stdin_line(bytes: &[u8]) -> String {
+    /// Drops control characters, such as the `^C` an injected Ctrl+C leaves while the input
+    /// executor holds this terminal's signal keys off, so `/quit` still matches after one.
+    pub(super) fn decode_stdin_line(bytes: &[u8]) -> String {
         let trimmed = bytes.strip_suffix(b"\r").unwrap_or(bytes);
-        String::from_utf8_lossy(trimmed).trim().to_string()
+        let text = String::from_utf8_lossy(trimmed);
+        text.chars().filter(|&ch| ch == '\t' || !ch.is_control()).collect::<String>().trim().to_string()
     }
 }
 
@@ -7402,6 +7405,14 @@ pub(crate) mod tests {
         assert!(chunks[0][0].output.is_none());
         assert!(chunks[0][0].error.is_none());
         assert!(ClientEvent::command_results(chunks[0].clone()).to_wire_bytes().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_stdin_lines_drop_control_characters_left_by_an_injected_ctrl_c() {
+        assert_eq!(unix_stdin::decode_stdin_line(b"\x03/quit\r"), "/quit");
+        assert_eq!(unix_stdin::decode_stdin_line(b"y \x1a\x1cab12"), "y ab12");
+        assert_eq!(unix_stdin::decode_stdin_line("a\tcaf\u{e9}".as_bytes()), "a\tcaf\u{e9}");
     }
 
     #[cfg(unix)]
