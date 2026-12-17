@@ -1178,12 +1178,45 @@ mod lens {
             let at = |x: i32, y: i32| mask.masks_point(f64::from(x) / scale as f64, f64::from(y) / scale as f64);
             assert!(at(700, 400), "scale {scale}: the gate reads the overlap as masked");
             assert!(!at(300, 300), "scale {scale}: and the lensed window as shown");
+            let (x, y, ..) = down(editor);
+            assert_eq!(
+                lensed.capturer.resolve_encoded_point(1.0, 1.0),
+                (x + 1, y + 1),
+                "scale {scale}: a pixel, never a fraction"
+            );
 
             lensed.slot.clear();
             let (frame, rgb) = lensed.frame(&shown);
             assert_eq!((frame.width, frame.height), (1280, 720), "scale {scale}: no lens streams the display");
             assert!(magenta_pixels(&rgb) > 0, "scale {scale}");
         }
+    }
+
+    #[test]
+    fn a_foreign_window_dragged_across_the_lens_masks_the_lens_until_it_settles() {
+        let source = (1280, 720);
+        let editor = (200, 120, 640, 400);
+        let marker = (220, 140, 40, 40);
+        let (before, between, after) = ((0, 200, 150, 100), (450, 250, 150, 100), (900, 200, 150, 100));
+        let frames = vec![desktop(source, 1, &[between], &[marker]), desktop(source, 1, &[after], &[marker])];
+        let mut lensed = Lensed::new((1280, 720), source, frames);
+        lensed.show(LensTarget::Window(WindowId(2)), editor);
+        let windows = |vault| vec![window(1, VAULT, vault), window(2, EDITOR, editor)];
+
+        let at = lensed.windows.arrive();
+        lensed.windows.publish_windows(at - Windows::READ_GAP, windows(before));
+        lensed.windows.publish_windows(at + Windows::READ_GAP, windows(after));
+        let frame = lensed.capturer.capture_and_encode().unwrap();
+        let rgb = decode(&mut lensed.decoder, &frame);
+        assert_eq!(magenta_pixels(&rgb), 0, "the pixels caught the window between its two positions");
+        assert!(dark_share(&rgb, 640, (0, 0, 640, 400)) > 0.97, "a window moving across the lens masks all of it");
+        assert!(lensed.provider.health().frame_mask().unwrap().mask.is_full());
+        assert_eq!(lensed.provider.health().fail_closed(), None);
+        assert!(is_idr(&frame));
+
+        let (_, rgb) = lensed.frame(&windows(after));
+        assert!(green_share(&rgb, 640, (24, 24, 56, 56)) > 0.95, "the lens shows again once the window settles");
+        assert!(dark_share(&rgb, 640, (80, 80, 380, 380)) < 0.01);
     }
 
     #[test]
