@@ -587,8 +587,11 @@ opendyv run --workspace-lens 2 "Tidy this workspace"
   every command except `release` is refused with `lens_unanchored`. The
   session says so when it starts. To let Skydive act in one app, use an app
   or window lens on X11 or Sway, or run the app on a [ghost desktop](#ghost-desktop-options).
-  Masks that need window positions, such as app rules and region masks,
-  curtain the window, since the portal doesn't say where it sits.
+  A region mask, a spotlight or a password or secret shield curtains the
+  window, since the portal doesn't say where it sits. A policy that needs
+  window tracking, such as an app rule, still stops the session before it
+  connects, as it does without a lens. No overlay window draws on the
+  desktop: the annotations go into the streamed frames only.
 
 Give one lens per session. `--app-lens` and `--workspace-lens` refuse each
 other, `--no-video` and `--ghost`. A window, app or workspace lens needs

@@ -5425,6 +5425,10 @@ fn report_screen_overlay(state: ScreenOverlay, video: bool, preview: bool, obser
 /// its state once. An open window that closes on its own reports once more, never before `Active`.
 /// The window holds `report` weakly, so a window thread stuck past the session keeps no observer
 /// alive, and a loss reaches the log only while the caller still holds `report`.
+fn desktop_overlay_wanted(wanted: bool, lens: Option<&SessionLens>) -> bool {
+    wanted && !matches!(lens, Some(SessionLens::Portal))
+}
+
 fn screen_overlay<W>(
     on_desktop: bool,
     wanted: bool,
@@ -5532,7 +5536,8 @@ async fn run_on_desktop(
         let (video, preview) = (!opts.no_video, opts.launcher);
         Arc::new(move |state| report_screen_overlay(state, video, preview, observe.as_ref()))
     };
-    let desktop_overlay = screen_overlay(on_desktop, opts.desktop_overlay, &report, |lost| {
+    let wanted = desktop_overlay_wanted(opts.desktop_overlay, privacy.lens());
+    let desktop_overlay = screen_overlay(on_desktop, wanted, &report, |lost| {
         let window = DesktopOverlay::start(primary, Arc::clone(&overlay), lost)?;
         let backend = window.backend();
         Ok((window, backend))

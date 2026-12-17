@@ -1,6 +1,6 @@
 use clap::Parser;
 use opendyv_lab::mock::{MockConfig, MockServer};
-use opendyv_platform::{WindowId, WindowInfo, WindowQuery, WindowTrackingCapability};
+use opendyv_platform::{LensScope, WindowId, WindowInfo, WindowQuery, WindowTrackingCapability};
 use opendyv_protocol::parse_dsl_line;
 
 use super::*;
@@ -285,4 +285,13 @@ async fn a_managed_session_follows_the_lens_until_it_ends() {
     );
     tokio::time::timeout(Duration::from_secs(2), session).await.unwrap().unwrap();
     assert!(runner.ended.load(Ordering::SeqCst), "and stops with it");
+}
+
+#[test]
+fn a_portal_lens_starts_no_desktop_overlay_window() {
+    let desktop = SessionLens::Desktop(LensScope { target: LensTarget::Workspace("1".into()), children: false });
+    assert!(desktop_overlay_wanted(true, None));
+    assert!(desktop_overlay_wanted(true, Some(&desktop)));
+    assert!(!desktop_overlay_wanted(true, Some(&SessionLens::Portal)));
+    assert!(!desktop_overlay_wanted(false, None));
 }
