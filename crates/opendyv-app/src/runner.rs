@@ -24,10 +24,10 @@ use opendyv_auth::{
 use opendyv_platform::{
     AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot, DesktopCommandExecutor,
     DesktopOverlay, DisplayDiscovery, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, GhostDesktop,
-    GhostPreview, GhostTarget, H264ScreenCapturer, InputBackendKind, MissingSource, OverlayLink, OverlayState,
-    PictureSize, PlatformError, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicyHandle, Unavailable,
+    GhostPreview, GhostTarget, H264ScreenCapturer, InputBackendKind, InputPrivacy, MissingSource, OverlayLink,
+    OverlayState, PictureSize, PlatformError, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicyHandle, Unavailable,
     WindowSnapshotPublisher, WindowSourceUnavailable, WindowTracker, detect_display_server, detect_input_backend,
-    list_displays_detailed, session_window_tracker,
+    list_displays_detailed, session_window_tracker, staleness_limit,
 };
 use opendyv_protocol::{
     ClientEvent, CloseReason, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming,
@@ -4914,7 +4914,7 @@ async fn run_on_desktop(
     end: &SessionEnd,
 ) -> Result<()> {
     let on_desktop = ghost.is_none();
-    let (config, preview, launcher) = match ghost {
+    let (mut config, preview, launcher) = match ghost {
         Some((desktop, ghost)) => {
             let target = match &desktop {
                 Some(desktop) => desktop.target().clone(),
@@ -4936,6 +4936,8 @@ async fn run_on_desktop(
         _ = &mut shutdown => return Ok(()),
         privacy = SessionPrivacy::bind(&opts.privacy, tracker, &config.display, fps) => privacy?,
     };
+    config.privacy =
+        Some(InputPrivacy { provider: Arc::clone(&privacy.provider), max_snapshot_age: staleness_limit(fps) });
     if let Some((desktop, launch)) = launcher {
         for (i, argv) in launch.iter().enumerate() {
             tokio::select! {
