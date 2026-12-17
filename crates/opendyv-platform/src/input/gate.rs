@@ -529,19 +529,19 @@ impl PrivacyGate {
             return Err(error);
         }
         let focus = policy.input_gates.confirm_on_password_field && is_keyboard(cmd);
-        let masks = policy.shields.mask_password_fields;
+        let masks = policy.accessibility_source().is_some();
         let mut password = None;
         if focus || masks {
             let unavailable = |_| PlatformError::Blocked(BlockReason::MaskSourceUnavailable);
-            let query = Query::windows(masks, focus, &view.set, snapshot.as_deref(), context.max_snapshot_age)
+            let query = Query::windows(policy, focus, &view.set, snapshot.as_deref(), context.max_snapshot_age)
                 .map_err(unavailable)?;
             if passwords.as_ref().is_none_or(|(last, at, _)| last != &query || at.elapsed() > context.max_snapshot_age)
             {
-                let reading = provider.read_passwords(query.clone()).map_err(unavailable)?;
+                let reading = provider.read_accessibility(query.clone()).map_err(unavailable)?;
                 *passwords = Some((query, now, reading));
             }
             if let Some((_, _, reading)) = passwords {
-                view.set.add_passwords(&reading.rects);
+                view.set.add_redactions(&reading.rects);
                 password = Some(&*reading);
             }
         }

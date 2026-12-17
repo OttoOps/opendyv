@@ -1056,6 +1056,7 @@ fn format_privacy_human(out: &mut String, privacy: &PrivacyDiagnostics) {
     }
     let at_spi = if privacy.at_spi_available { "available" } else { "unavailable" };
     let _ = writeln!(out, "    AT-SPI2      : {at_spi}");
+    let _ = writeln!(out, "    Secret scan  : {at_spi}");
     let lock_monitor = if privacy.lock_monitor_available { "available" } else { "unavailable" };
     let _ = writeln!(out, "    Lock monitor : {lock_monitor}");
     let probe = &privacy.window_tracking;
@@ -1978,8 +1979,10 @@ mod tests {
             );
             let human = format_doctor_report_human(&report);
             assert_eq!(privacy["at_spi"], serde_json::json!({"available": !available}));
+            assert_eq!(privacy["secret_scanning"], privacy["at_spi"]);
             let at_spi = if available { "unavailable" } else { "available" };
             assert!(human.contains(&format!("AT-SPI2      : {at_spi}")), "{human}");
+            assert!(human.contains(&format!("Secret scan  : {at_spi}")), "{human}");
             assert_eq!(privacy["lock_monitor"], serde_json::json!({"available": available}));
             let label = if available { "available" } else { "unavailable" };
             assert!(human.contains(&format!("Lock monitor : {label}")), "{human}");

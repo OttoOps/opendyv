@@ -399,12 +399,23 @@ and refuses input aimed at them:
   roles and geometry without reading field values. A field can appear
   between scans, and an application can omit or mislabel a field. For
   sensitive applications, deny the whole window.
-- The detector skips processes that own protected windows and covers their
-  other visible windows too. On Wayland it needs window positions from Sway.
+- On Linux, `redact_secret_patterns` scans visible AT-SPI2 text locally
+  before and after capture. The Default profile leaves it off. Strict
+  and Coding turn it on. It looks for JWTs, Bearer tokens, OpenAI and
+  GitHub tokens, AWS access key IDs, PEM private key headers and common
+  password, key, token and secret assignments. You can
+  [add your own patterns](cli.md#privacy-options).
+  The scanner gives the masker the bounds of each match, or the whole
+  text box if the application can't locate the match. It discards the text.
+  A token split across nodes, drawn as an image or displayed between scans
+  can still show through. Deny the window if you need to hide all its contents.
+- Both detectors skip processes that own protected windows and cover their
+  other visible windows too. On Wayland they need window positions from Sway.
   If several windows share a process, the mask covers each possible position.
   Without a working detector the session stops before connecting.
-- The secret-pattern shield still has no detector. Profiles that turn it
-  on, including Strict and Coding, stop before connecting.
+- Each secret scan allows up to 256 text nodes and 64 KiB of text.
+  Exceeding either limit or the 240 ms scan deadline counts as a failure,
+  so a large document can prevent the session from starting or pause it.
 - When a source the profile needs fails during a session, the video shows
   a curtain that names the failure until the source recovers.
 - Before any input reaches the desktop, `--dry-run` included, the client

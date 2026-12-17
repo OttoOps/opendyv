@@ -544,6 +544,7 @@ impl PrivacyDiagnostics {
             _ => None,
         };
         value["at_spi"] = json!({ "available": self.at_spi_available });
+        value["secret_scanning"] = value["at_spi"].clone();
         value["lock_monitor"] = json!({ "available": self.lock_monitor_available });
         value["preferences"] = json!({
             "path": self.path.as_ref().map(|path| path.display().to_string()),

@@ -4,6 +4,7 @@ use opendyv_platform::{
 };
 
 use crate::preferences::CliPrivacy;
+use opendyv_platform::privacy::SecretPatterns;
 
 #[derive(Debug, Default, Clone, clap::Args)]
 pub struct PrivacyArgs {
@@ -50,6 +51,11 @@ pub struct PrivacyArgs {
     mask_unknown_windows: bool,
     #[arg(long, help_heading = "Privacy", help = "Hide opendyv's own windows")]
     mask_self: bool,
+    #[arg(long, help_heading = "Privacy", help = "Mask secrets in visible AT-SPI2 text before encoding")]
+    redact_secret_patterns: bool,
+    #[arg(long, value_name = "FILE", value_parser = parse_secret_patterns, help_heading = "Privacy",
+        help = "Enable secret masking and add literal or regex patterns from a local JSON array")]
+    secret_patterns_file: Option<SecretPatterns>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,9 +178,14 @@ impl PrivacyArgs {
             edits.extend(allows);
             edits.push(PolicyEdit::SetAppPolicyMode(AppPolicyMode::Allowlist));
         }
-        for (on, shield) in
-            [(self.mask_unknown_windows, Shield::MaskUnknownWindows), (self.mask_self, Shield::MaskSelf)]
-        {
+        if let Some(patterns) = &self.secret_patterns_file {
+            edits.push(PolicyEdit::AddSecretPatterns(patterns.clone()));
+        }
+        for (on, shield) in [
+            (self.redact_secret_patterns || self.secret_patterns_file.is_some(), Shield::RedactSecretPatterns),
+            (self.mask_unknown_windows, Shield::MaskUnknownWindows),
+            (self.mask_self, Shield::MaskSelf),
+        ] {
             if on {
                 edits.push(PolicyEdit::SetShield(shield, true));
             }
@@ -196,6 +207,7 @@ pub fn flag_of(edit: &PolicyEdit) -> String {
         PolicyEdit::AddRegion(_) => "--mask-region".into(),
         PolicyEdit::AddDeniedHotkey(_) => "--deny-hotkeys".into(),
         PolicyEdit::SetInputGate(gate, _) => kebab(gate.name()),
+        PolicyEdit::AddSecretPatterns(_) => "--secret-patterns-file".into(),
         PolicyEdit::SetShield(shield, _) => kebab(shield.name()),
         PolicyEdit::SwitchProfile(..) => "--privacy-profile".into(),
         _ => "a privacy flag".into(),
@@ -221,6 +233,27 @@ impl clap::builder::TypedValueParser for ParseProfile {
         let raw = value.to_str().ok_or_else(|| invalid("expected an ASCII name"))?;
         PrivacyProfile::try_from(raw.to_owned()).map_err(invalid)
     }
+}
+
+fn parse_secret_patterns(path: &str) -> Result<SecretPatterns, &'static str> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| "cannot open secret patterns file")?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err("expected a regular file for secret patterns");
+    }
+    let mut bytes = Vec::new();
+    file.take(65537).read_to_end(&mut bytes).map_err(|_| "cannot read secret patterns file")?;
+    if bytes.len() > 65536 {
+        return Err("secret patterns file exceeds 64 KiB");
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "expected a JSON array of up to 16 literal or regex patterns, each 1 to 512 bytes, with valid bounded expressions")
 }
 
 fn parse_app(raw: &str) -> Result<AppMatcher, String> {
@@ -307,6 +340,32 @@ mod tests {
             unreachable!()
         };
         privacy
+    }
+
+    #[test]
+    fn custom_secret_patterns_stay_local_and_only_add_to_the_profile() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        let marker = "synthetic-marker";
+        std::fs::write(path, r#"[{"literal":"synthetic-marker"}]"#).unwrap();
+        let cli = args(&["--secret-patterns-file", path]).cli_privacy();
+        let mut prefs = Preferences::default();
+        let policy = serde_json::from_str(r#"{"secret_patterns":[{"regex":"example[0-9]+"}]}"#).unwrap();
+        prefs.profiles.insert(PrivacyProfile::Default, policy);
+        let handle = prefs.policy_handle(&cli).unwrap();
+        let state = handle.load();
+        assert!(state.policy().shields.redact_secret_patterns);
+        assert!(!state.persistent_policy().shields.redact_secret_patterns);
+        assert!(!format!("{cli:?} {handle:?} {state:?}").contains(marker));
+        assert_eq!(serde_json::to_value(&state.policy().secret_patterns).unwrap().as_array().unwrap().len(), 2);
+        assert_eq!(&prefs.profile(&PrivacyProfile::Default).unwrap(), state.persistent_policy());
+        assert!(
+            handle.update(PolicyEdit::SetShield(Shield::RedactSecretPatterns, false), PolicyOrigin::Session).is_err()
+        );
+        std::fs::write(path, r#"[{"regex":"synthetic-marker(?=x)"}]"#).unwrap();
+        let err = Cli::try_parse_from(["opendyv", "exec", "--secret-patterns-file", path, "click 1,1"]).unwrap_err();
+        assert!(err.to_string().contains("patterns"));
+        assert!(!format!("{err} {err:?}").contains(marker));
     }
 
     fn rules(edits: &[PolicyEdit]) -> Vec<(&str, RuleMode, &AppMatch)> {

@@ -11,6 +11,7 @@ mod health;
 mod lock;
 mod masker;
 mod provider;
+mod secrets;
 mod segment;
 mod sources;
 
@@ -22,6 +23,7 @@ pub use masker::{
 };
 pub(crate) use provider::{FrameDecision, FramePlan, MaskStage};
 pub use provider::{MissingSource, PrivacyMaskProvider, WindowScope};
+pub use secrets::SecretPatterns;
 pub(crate) use segment::Segment;
 pub use sources::{MaskSource, SourceFault, Unavailable, staleness_limit};
 
@@ -1016,6 +1018,8 @@ pub struct PrivacyPolicy {
     pub app_rules: Vec<AppRule>,
     pub regions: Vec<RegionMask>,
     pub mask_style: MaskStyle,
+    #[serde(skip_serializing_if = "SecretPatterns::is_empty")]
+    pub secret_patterns: SecretPatterns,
     pub shields: AutoShieldConfig,
     pub input_gates: InputGateConfig,
 }
@@ -1028,6 +1032,7 @@ struct RawPrivacyPolicy {
     app_rules: Vec<AppRule>,
     regions: Vec<RegionMask>,
     mask_style: MaskStyle,
+    secret_patterns: SecretPatterns,
     shields: AutoShieldConfig,
     input_gates: InputGateConfig,
 }
@@ -1042,6 +1047,7 @@ impl TryFrom<RawPrivacyPolicy> for PrivacyPolicy {
             app_rules: raw.app_rules,
             regions: raw.regions,
             mask_style: raw.mask_style,
+            secret_patterns: raw.secret_patterns,
             shields: raw.shields,
             input_gates: raw.input_gates,
         };
@@ -1080,6 +1086,7 @@ impl DenyMatch<'_> {
 
 impl PrivacyPolicy {
     pub fn validate(&self) -> Result<(), PolicyError> {
+        self.secret_patterns.validate()?;
         let mut rule_ids = BTreeSet::new();
         for rule in &self.app_rules {
             rule.validate()?;
@@ -1170,6 +1177,7 @@ pub enum PolicyEdit {
     AddRegion(RegionMask),
     UpdateRegion(RegionMask),
     RemoveRegion(String),
+    AddSecretPatterns(SecretPatterns),
     SetShield(Shield, bool),
     SetInputGate(InputGate, bool),
     AddPreset(SensitiveAppPreset),
@@ -1219,7 +1227,7 @@ impl PolicyEdit {
                         }))
             }
             Self::SetShield(_, on) | Self::SetInputGate(_, on) | Self::SetCurtain(on) => *on,
-            Self::AddPreset(_) | Self::AddDeniedHotkey(_) => true,
+            Self::AddSecretPatterns(_) | Self::AddPreset(_) | Self::AddDeniedHotkey(_) => true,
             Self::SetAppPolicyMode(mode) => *mode == AppPolicyMode::Allowlist,
             Self::SetMaskStyle(style) => *style == MaskStyle::SolidBlack,
             Self::SwitchProfile(..) => origin == PolicyOrigin::Cli,
@@ -1298,6 +1306,8 @@ impl fmt::Display for PolicyLock {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum PolicyError {
+    #[error("at most 16 custom secret patterns are allowed across the profile and session")]
+    TooManySecretPatterns,
     #[error("a rule or region id is empty")]
     EmptyId,
     #[error("duplicate app rule id `{0}`")]
@@ -1342,6 +1352,7 @@ pub enum PolicyRefusal {
 struct PolicyOverlay {
     app_policy_mode: Option<AppPolicyMode>,
     mask_style: Option<MaskStyle>,
+    secret_patterns: SecretPatterns,
     shields: BTreeMap<Shield, bool>,
     input_gates: BTreeMap<InputGate, bool>,
     presets: BTreeMap<SensitiveAppPreset, bool>,
@@ -1360,6 +1371,7 @@ impl PolicyOverlay {
         if let Some(style) = self.mask_style {
             policy.mask_style = style;
         }
+        policy.secret_patterns.extend(&self.secret_patterns);
         for (&shield, &on) in &self.shields {
             policy.shields.set(shield, on);
         }
@@ -1425,6 +1437,7 @@ impl PolicyOverlay {
                     return Err(PolicyError::UnknownRegion(id));
                 }
             }
+            PolicyEdit::AddSecretPatterns(patterns) => self.secret_patterns.extend(&patterns),
             PolicyEdit::SetShield(shield, on) => {
                 self.shields.insert(shield, on);
             }
@@ -1576,6 +1589,7 @@ impl Layers {
                 session.removed_regions.remove(&id);
                 session.regions.retain(|region| region.id != id);
             }
+            PolicyEdit::AddSecretPatterns(patterns) => profile.secret_patterns.extend(&patterns),
             PolicyEdit::SetShield(shield, on) => {
                 profile.shields.set(shield, on);
                 session.shields.remove(&shield);

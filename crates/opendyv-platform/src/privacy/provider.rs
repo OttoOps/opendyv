@@ -12,12 +12,12 @@ use super::{
     CURTAIN_CAPTION, DesktopRect, EncodedMask, ExclusionRect, FrameMask, MaskGeometry, MaskPlan, MaskSource, MaskStyle,
     Masker, PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, Shield, SourceFault, Unavailable, staleness_limit,
 };
+use crate::PlatformError;
 use crate::capture::CaptureGeometry;
 use crate::display::DisplayInfo;
 use crate::window_tracking::{
     BracketError, CaptureSpan, KnownWindows, ProtectedSet, ResolveContext, WindowSnapshot, WindowSourceUnavailable,
 };
-use crate::{PlatformError, WindowRect};
 
 const MOVING_CAPTION: &str = "[PROTECTED WINDOW MOVING]";
 
@@ -51,14 +51,14 @@ pub struct PrivacyMaskProvider {
     policy: PrivacyPolicyHandle,
     windows: Option<crate::window_tracking::WindowSnapshotPublisher>,
     scope: ArcSwap<WindowScope>,
-    passwords: a11y::Probe,
+    accessibility: a11y::Probe,
 }
 
 impl PrivacyMaskProvider {
     pub fn new(policy: PrivacyPolicyHandle) -> Self {
         Self {
             policy,
-            passwords: a11y::Probe::default(),
+            accessibility: a11y::Probe::default(),
             windows: None,
             scope: ArcSwap::from_pointee(WindowScope::default()),
         }
@@ -97,18 +97,17 @@ impl PrivacyMaskProvider {
         let policy = state.policy();
         policy.input_gates.needs_windows()
             || policy.input_gates.confirm_on_password_field
-            || (policy.shields.mask_password_fields && a11y::needs_origins())
+            || (policy.accessibility_source().is_some() && a11y::needs_origins())
             || ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now)
     }
 
     /// Starts the lock monitor if required and checks the shields before signaling.
     pub fn check_shields(&self) -> Result<(), MissingSource> {
         let state = self.policy.load();
-        if let Some((shield, needs)) = state.policy().unsourced_shield() {
-            return Err(MissingSource::Shield { shield, needs });
-        }
-        if state.policy().shields.mask_password_fields && !self.passwords.available() {
-            return Err(MissingSource::passwords());
+        if let Some(source) = state.policy().accessibility_source()
+            && !self.accessibility.available()
+        {
+            return Err(MissingSource::accessibility(source));
         }
         if state.policy().shields.blank_on_screen_lock {
             self.policy.start_lock_monitor(true);
@@ -121,11 +120,6 @@ impl PrivacyMaskProvider {
 
     pub(crate) fn shield_failure(&self, state: &super::PrivacyPolicyState, limit: Duration) -> Option<Unavailable> {
         let policy = state.policy();
-        if !state.curtain_active()
-            && let Some((_, source)) = policy.unsourced_shield()
-        {
-            return Some(Unavailable { source, fault: SourceFault::Missing });
-        }
         if policy.shields.blank_on_screen_lock {
             self.policy.start_lock_monitor(false);
             let fault = match self.policy.lock_state(limit) {
@@ -145,20 +139,20 @@ impl PrivacyMaskProvider {
 
     #[cfg(test)]
     pub(crate) fn set_password_readings(&self, readings: impl IntoIterator<Item = Result<Reading, ProbeError>>) {
-        *self.passwords.fixture.lock().unwrap() = readings.into_iter().collect();
+        *self.accessibility.fixture.lock().unwrap() = readings.into_iter().collect();
     }
 
-    pub(crate) fn read_passwords(&self, query: Query) -> Result<Reading, ProbeError> {
-        self.passwords.read(query)
+    pub(crate) fn read_accessibility(&self, query: Query) -> Result<Reading, ProbeError> {
+        self.accessibility.read(query)
     }
 
-    fn password_sample(
+    fn accessibility_sample(
         &self,
         policy: &PrivacyPolicy,
         context: &ResolveContext<'_>,
         captured: &ProtectedSet,
         bracket: &[Arc<WindowSnapshot>],
-    ) -> Result<PasswordSample, ProbeError> {
+    ) -> Result<AccessibilitySample, ProbeError> {
         let start = Instant::now();
         let current = ResolveContext { now: start, pixels_at: start, ..*context };
         let tracking = a11y::needs_origins()
@@ -176,13 +170,13 @@ impl PrivacyMaskProvider {
             vec![]
         };
         let set = ProtectedSet::resolve_bracket(policy, &recent, &current).map_err(|_| ProbeError)?;
-        let query = Query::capture(&set, &recent, captured, bracket)?;
-        let reading = self.read_passwords(query)?;
+        let query = Query::capture(policy, &set, &recent, captured, bracket)?;
+        let reading = self.read_accessibility(query)?;
         let end = Instant::now();
         if end.duration_since(start) > current.max_snapshot_age {
             return Err(ProbeError);
         }
-        Ok(PasswordSample { start, end, rects: reading.rects })
+        Ok(AccessibilitySample { start, end, rects: reading.rects })
     }
 
     /// Resolves the current policy once, as the first frame would, against the newest window
@@ -205,9 +199,9 @@ impl PrivacyMaskProvider {
             excluded_displays: &scope.excluded_displays,
         };
         ProtectedSet::resolve(policy, snapshot.as_deref(), &context).map_err(MissingSource::Windows)?;
-        if policy.shields.mask_password_fields {
-            self.password_sample(policy, &context, &ProtectedSet::default(), &[])
-                .map_err(|_| MissingSource::passwords())?;
+        if let Some(source) = policy.accessibility_source() {
+            self.accessibility_sample(policy, &context, &ProtectedSet::default(), &[])
+                .map_err(|_| MissingSource::accessibility(source))?;
         }
         if policy.input_gates.needs_windows() {
             let snapshot = snapshot.ok_or(MissingSource::ConfirmWindows(WindowSourceUnavailable::Missing))?;
@@ -233,8 +227,10 @@ pub enum MissingSource {
 }
 
 impl MissingSource {
-    fn passwords() -> Self {
-        Self::Shield { shield: Shield::MaskPasswordFields, needs: MaskSource::PasswordFields }
+    fn accessibility(needs: MaskSource) -> Self {
+        let shield =
+            if needs == MaskSource::SecretPatterns { Shield::RedactSecretPatterns } else { Shield::MaskPasswordFields };
+        Self::Shield { shield, needs }
     }
 }
 
@@ -265,21 +261,22 @@ impl FrameDecision {
     pub(crate) const UNMASKED: Self = Self { plan: FramePlan::Clear, epoch: 0, keyframe: false };
 }
 
-struct PasswordSample {
+struct AccessibilitySample {
     start: Instant,
     end: Instant,
-    rects: Vec<WindowRect>,
+    rects: Vec<a11y::Redaction>,
 }
 
 #[derive(Default)]
-struct PasswordHistory {
-    samples: VecDeque<PasswordSample>,
+struct AccessibilityHistory {
+    revision: Option<u64>,
+    samples: VecDeque<AccessibilitySample>,
     retained: Option<CaptureSpan>,
-    rects: Vec<WindowRect>,
+    rects: Vec<a11y::Redaction>,
 }
 
-impl PasswordHistory {
-    fn record(&mut self, sample: Result<PasswordSample, ProbeError>) -> Result<(), ProbeError> {
+impl AccessibilityHistory {
+    fn record(&mut self, sample: Result<AccessibilitySample, ProbeError>) -> Result<(), ProbeError> {
         let Ok(sample) = sample else {
             self.samples.clear();
             return Err(ProbeError);
@@ -306,6 +303,7 @@ impl PasswordHistory {
         newest_at: Option<Instant>,
         limit: Duration,
         set: &mut ProtectedSet,
+        source: MaskSource,
     ) -> Result<(), Unavailable> {
         let first = if self.retained == Some(span) {
             self.samples.len().saturating_sub(2)
@@ -316,7 +314,7 @@ impl PasswordHistory {
                     let later = newest_at?.checked_sub(limit).filter(|&at| at > span.until)?;
                     self.bracket(CaptureSpan::at(later), limit)
                 })
-                .ok_or(Unavailable { source: MaskSource::PasswordFields, fault: SourceFault::Stale })?;
+                .ok_or(Unavailable { source, fault: SourceFault::Stale })?;
             self.rects.clear();
             first
         };
@@ -326,14 +324,14 @@ impl PasswordHistory {
                 if known.insert(rect) {
                     if self.rects.len() >= a11y::MAX_NODES {
                         self.retained = None;
-                        return Err(ProbeError.into());
+                        return Err(Unavailable { source, fault: SourceFault::Failed });
                     }
                     self.rects.push(rect);
                 }
             }
         }
         self.retained = Some(span);
-        set.add_passwords(&self.rects);
+        set.add_redactions(&self.rects);
         Ok(())
     }
 }
@@ -356,7 +354,7 @@ pub(crate) struct MaskStage {
     fail_caption: String,
     moving: bool,
     bracket: Option<CachedBracket>,
-    passwords: PasswordHistory,
+    accessibility: AccessibilityHistory,
     curtain: Vec<u8>,
     published: Option<Arc<FrameMask>>,
 }
@@ -380,7 +378,7 @@ impl MaskStage {
             last_epoch: None,
             moving: false,
             bracket: None,
-            passwords: PasswordHistory::default(),
+            accessibility: AccessibilityHistory::default(),
             curtain: Vec::new(),
             published: None,
         }
@@ -389,8 +387,12 @@ impl MaskStage {
     pub(crate) fn before_capture(&mut self, display: &DisplayInfo, fps: u32) {
         let state = self.provider.policy.load();
         let policy = state.policy();
-        if !policy.shields.mask_password_fields || state.curtain_active() || policy.unsourced_shield().is_some() {
-            self.passwords.samples.clear();
+        if self.accessibility.revision != Some(state.revision()) {
+            self.accessibility.revision = Some(state.revision());
+            self.accessibility.samples.clear();
+        }
+        if policy.accessibility_source().is_none() || state.curtain_active() {
+            self.accessibility.samples.clear();
             return;
         }
         let now = Instant::now();
@@ -404,8 +406,8 @@ impl MaskStage {
             excluded_workspaces: &scope.excluded_workspaces,
             excluded_displays: &scope.excluded_displays,
         };
-        let sample = self.provider.password_sample(policy, &context, &ProtectedSet::default(), &[]);
-        let _ = self.passwords.record(sample);
+        let sample = self.provider.accessibility_sample(policy, &context, &ProtectedSet::default(), &[]);
+        let _ = self.accessibility.record(sample);
     }
 
     pub(crate) fn prepare(
@@ -486,15 +488,21 @@ impl MaskStage {
                     ProtectedSet::resolve(policy, None, &context)
                 };
                 let resolved = resolved.map_err(|e| Unavailable::from(&e)).and_then(|mut set| {
-                    if policy.shields.mask_password_fields && set.moving().is_empty() {
-                        if self.passwords.samples.is_empty() {
-                            return Err(ProbeError.into());
+                    if let Some(source) = policy.accessibility_source()
+                        && set.moving().is_empty()
+                    {
+                        if self.accessibility.revision != Some(state.revision())
+                            || self.accessibility.samples.is_empty()
+                        {
+                            return Err(Unavailable { source, fault: SourceFault::Failed });
                         }
                         let bracket =
                             self.bracket.as_ref().filter(|b| b.span == span).map_or(&[][..], |b| b.snapshots.as_ref());
-                        let sample = provider.password_sample(policy, &context, &set, bracket);
-                        self.passwords.record(sample)?;
-                        self.passwords.cover(span, newest_at, limit, &mut set)?;
+                        let sample = provider.accessibility_sample(policy, &context, &set, bracket);
+                        self.accessibility
+                            .record(sample)
+                            .map_err(|_| Unavailable { source, fault: SourceFault::Failed })?;
+                        self.accessibility.cover(span, newest_at, limit, &mut set, source)?;
                     }
                     Ok::<_, Unavailable>(set)
                 });

@@ -282,76 +282,86 @@ fn magenta_under_exclusions_never_decodes_at_native_odd_and_downscaled_sizes() {
 }
 
 #[test]
-fn a_password_that_disappears_during_capture_stays_masked() {
-    use crate::privacy::a11y::Reading;
-    let source = (640, 360);
-    let mut policy = PrivacyPolicy::default();
-    policy.shields.mask_password_fields = true;
-    let windows = Windows::default();
-    windows.publish(Instant::now(), &[]);
-    let provider = windows.provider(policy);
-    provider.set_password_readings([
-        Ok(Reading { rects: vec![WindowRect::new(93, 69, 248, 140)], focused: None }),
-        Ok(Reading::default()),
-    ]);
-    let mut capturer = masked(source, 320, vec![with_blocks(source, &[blocks(source)[0]]); 2], &provider);
-    let mut decoder = Decoder::new().unwrap();
-    let first = capturer.capture_and_encode().unwrap();
-    assert_eq!(first.fail_closed, None);
-    assert_eq!(magenta_pixels(&decode(&mut decoder, &first)), 0);
-    assert!(magenta_pixels(&decode(&mut decoder, &capturer.capture_and_encode().unwrap())) > 100);
+fn accessibility_matches_that_disappear_during_capture_stay_masked() {
+    for (shield, label) in
+        [(crate::Shield::MaskPasswordFields, "Password"), (crate::Shield::RedactSecretPatterns, "Secret")]
+    {
+        use crate::privacy::a11y::Reading;
+        let source = (640, 360);
+        let mut policy = PrivacyPolicy::default();
+        policy.shields.set(shield, true);
+        let windows = Windows::default();
+        windows.publish(Instant::now(), &[]);
+        let provider = windows.provider(policy);
+        provider.set_password_readings([
+            Ok(Reading { rects: vec![(WindowRect::new(93, 69, 248, 140), label)], focused: None }),
+            Ok(Reading::default()),
+        ]);
+        let mut capturer = masked(source, 320, vec![with_blocks(source, &[blocks(source)[0]]); 2], &provider);
+        let mut decoder = Decoder::new().unwrap();
+        let first = capturer.capture_and_encode().unwrap();
+        assert_eq!(first.fail_closed, None);
+        assert_eq!(magenta_pixels(&decode(&mut decoder, &first)), 0);
+        assert!(magenta_pixels(&decode(&mut decoder, &capturer.capture_and_encode().unwrap())) > 100);
+    }
 }
 
 #[test]
-fn password_source_refuses_startup_masks_before_encoding_and_recovers() {
+fn accessibility_source_refuses_startup_masks_before_encoding_and_recovers() {
     use crate::privacy::{MissingSource, ProbeError, Shield, a11y::Reading};
-    let source = (640, 360);
-    let mut policy = PrivacyPolicy::default();
-    policy.shields.mask_password_fields = true;
-    let windows = Windows::default();
-    let provider = windows.provider(policy);
-    provider.set_password_reading(Err(ProbeError));
-    assert_eq!(
-        provider.check_sources(&display(source), FPS),
-        Err(MissingSource::Shield { shield: Shield::MaskPasswordFields, needs: MaskSource::PasswordFields })
-    );
-    windows.publish(Instant::now(), &[]);
-    provider.set_password_reading(Ok(Reading::default()));
-    provider.check_sources(&display(source), FPS).unwrap();
-    let mut capturer = windows.masked(source, 320, vec![with_blocks(source, &[blocks(source)[0]]); 6], &provider);
-    let mut decoder = Decoder::new().unwrap();
-    *windows.received.lock().unwrap() = Some(Instant::now() - Duration::from_secs(3));
-    windows.newest.store(false, Ordering::Release);
-    let stale = capturer.capture_and_encode().unwrap();
-    assert_eq!(stale.fail_closed, Some(Unavailable { source: MaskSource::PasswordFields, fault: SourceFault::Stale }));
-    assert_eq!(magenta_pixels(&decode(&mut decoder, &stale)), 0);
-    *windows.received.lock().unwrap() = None;
-    let first = capturer.capture_and_encode().unwrap();
-    assert!(magenta_pixels(&decode(&mut decoder, &first)) > 100);
-    provider.health().record_keyframe_written(first.protect_epoch);
-    provider.set_password_reading(Ok(Reading { rects: vec![WindowRect::new(93, 69, 248, 140)], focused: None }));
-    *windows.received.lock().unwrap() = Some(Instant::now());
-    let hidden = capturer.capture_and_encode().unwrap();
-    assert!(is_idr(&hidden) && hidden.protect_epoch > first.protect_epoch);
-    assert_eq!(magenta_pixels(&decode(&mut decoder, &hidden)), 0);
-    assert!(provider.health().frame_mask().unwrap().masks_point(120., 100.));
-    provider.health().record_keyframe_written(hidden.protect_epoch);
-    provider.set_password_reading(Err(ProbeError));
-    let failed = capturer.capture_and_encode().unwrap();
-    assert!(is_idr(&failed));
-    assert_eq!(
-        failed.fail_closed,
-        Some(Unavailable { source: MaskSource::PasswordFields, fault: SourceFault::Failed })
-    );
-    assert_eq!(provider.health().fail_closed(), failed.fail_closed);
-    assert_eq!(magenta_pixels(&decode(&mut decoder, &failed)), 0);
-    provider.set_password_reading(Ok(Reading::default()));
-    let retained = capturer.capture_and_encode().unwrap();
-    assert_eq!(retained.fail_closed, None);
-    assert_eq!(magenta_pixels(&decode(&mut decoder, &retained)), 0);
-    *windows.received.lock().unwrap() = None;
-    assert!(magenta_pixels(&decode(&mut decoder, &capturer.capture_and_encode().unwrap())) > 100);
-    assert_eq!(provider.health().fail_closed(), None);
+    for (shield, detector, label) in [
+        (Shield::MaskPasswordFields, MaskSource::PasswordFields, "Password"),
+        (Shield::RedactSecretPatterns, MaskSource::SecretPatterns, "Secret"),
+    ] {
+        let source = (640, 360);
+        let mut policy = PrivacyPolicy::default();
+        policy.shields.set(shield, true);
+        let windows = Windows::default();
+        let provider = windows.provider(policy);
+        provider.set_password_reading(Err(ProbeError));
+        assert_eq!(
+            provider.check_sources(&display(source), FPS),
+            Err(MissingSource::Shield { shield, needs: detector })
+        );
+        windows.publish(Instant::now(), &[]);
+        provider.set_password_reading(Ok(Reading::default()));
+        provider.check_sources(&display(source), FPS).unwrap();
+        let mut capturer = windows.masked(source, 320, vec![with_blocks(source, &[blocks(source)[0]]); 6], &provider);
+        let mut decoder = Decoder::new().unwrap();
+        *windows.received.lock().unwrap() = Some(Instant::now() - Duration::from_secs(3));
+        windows.newest.store(false, Ordering::Release);
+        let stale = capturer.capture_and_encode().unwrap();
+        assert_eq!(stale.fail_closed, Some(Unavailable { source: detector, fault: SourceFault::Stale }));
+        assert_eq!(magenta_pixels(&decode(&mut decoder, &stale)), 0);
+        *windows.received.lock().unwrap() = None;
+        let first = capturer.capture_and_encode().unwrap();
+        assert!(magenta_pixels(&decode(&mut decoder, &first)) > 100);
+        provider.health().record_keyframe_written(first.protect_epoch);
+        provider.set_password_reading(Ok(Reading {
+            rects: vec![(WindowRect::new(93, 69, 248, 140), label)],
+            focused: None,
+        }));
+        *windows.received.lock().unwrap() = Some(Instant::now());
+        let hidden = capturer.capture_and_encode().unwrap();
+        assert!(is_idr(&hidden) && hidden.protect_epoch > first.protect_epoch);
+        assert_eq!(magenta_pixels(&decode(&mut decoder, &hidden)), 0);
+        assert!(provider.health().frame_mask().unwrap().masks_point(120., 100.));
+        provider.health().record_keyframe_written(hidden.protect_epoch);
+        provider.set_password_reading(Err(ProbeError));
+        let failed = capturer.capture_and_encode().unwrap();
+        assert!(is_idr(&failed));
+        assert_eq!(failed.fail_closed, Some(Unavailable { source: detector, fault: SourceFault::Failed }));
+        assert_eq!(provider.health().fail_closed(), failed.fail_closed);
+        assert_eq!(magenta_pixels(&decode(&mut decoder, &failed)), 0);
+        provider.set_password_reading(Ok(Reading::default()));
+        provider.policy().update(PolicyEdit::SetMaskStyle(MaskStyle::SolidBlack), PolicyOrigin::Session).unwrap();
+        let retained = capturer.capture_and_encode().unwrap();
+        assert_eq!(retained.fail_closed, None);
+        assert_eq!(magenta_pixels(&decode(&mut decoder, &retained)), 0);
+        *windows.received.lock().unwrap() = None;
+        assert!(magenta_pixels(&decode(&mut decoder, &capturer.capture_and_encode().unwrap())) > 100);
+        assert_eq!(provider.health().fail_closed(), None);
+    }
 }
 
 #[test]
