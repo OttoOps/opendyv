@@ -294,6 +294,60 @@ to `run` and `mcp` so WebRTC uses only host candidates.
    EOF. It rejects screen images in MCP messages and checks every message
    and the stderr log for the synthetic token and account ID.
 
+## Shutdown reasons and an injected Ctrl+C
+
+`opendyv run` logs one `Session ended` line when a session ends. The line
+names a category and nothing else:
+
+| Reason | Meaning |
+| --- | --- |
+| `local_interrupt` | SIGINT or Ctrl+C reached the process. `source=terminal` means the terminal turned a Ctrl+C keystroke into the signal; `source=process` means another process sent it; `source=unknown` means the runner cannot tell |
+| `explicit_quit` | `/quit`, or a GUI or MCP host stopped the session |
+| `remote_close` | the peer sent `stop`, `hangup` or `session.closed`, or closed the connection |
+| `failure` | the session ended with an error |
+| `unknown` | the session ended without anything the runner could attribute, such as capture ending |
+
+On Linux the source comes from the `si_code` of the SIGINT. The kernel
+sets its own code when the terminal's line discipline raises the signal,
+and `SI_USER`, `SI_QUEUE` or `SI_TKILL` when a process calls `kill`,
+`sigqueue` or `tgkill`. Other platforms log `source=unknown`. The line
+never holds keys, prompts, window titles or screen contents.
+
+The X11 and Wayland runs test which of these an injected copy shortcut
+causes, as in [#244](https://github.com/OttoOps/opendyv/issues/244), before
+the fullscreen lab target starts. `opendyv-lab --terminal --log <path> --
+<command>` runs the command on a pseudo-terminal that becomes the command's
+controlling terminal, in a 1280x720 window that prints the command's
+output. Keys typed into the window reach the terminal as a terminal
+emulator sends them: Ctrl with a letter becomes its control character and
+Enter becomes a carriage return. A second `opendyv-lab --windowed` window
+stands in for an editor. The runner tiles the editor into the left half of
+the screen and the terminal into the right half, then starts a fresh live
+`opendyv run` in the terminal for each scenario:
+
+| Scenario | Trigger | Recorded reason | `^C` echoed |
+| --- | --- | --- | --- |
+| Copy in the terminal | `hotkey ctrl+c` with the terminal focused | `local_interrupt source=terminal` | yes |
+| Copy in the editor | `hotkey ctrl+c` with the editor focused, then `stop` | `remote_close` | no |
+| Focus to the terminal | a `click` on the terminal while the editor is focused, then `hold ctrl`, `press c` and `release` | `local_interrupt source=terminal` | yes |
+| Focus to the editor | the same click and keys aimed from the terminal at the editor, then `stop` | `remote_close` | no |
+| SIGINT | the runner sends SIGINT to the CLI | `local_interrupt source=process` | no |
+| Peer disconnect | the mock peer closes its DataChannel and peer connection | `remote_close` | no |
+
+Each scenario checks that the C key reached only the focused window and
+that Control came up after it, that the CLI exited zero and left its
+process group empty, and that the transcript holds no synthetic token.
+When the shortcut reaches the editor, the CLI must stay connected for
+750 ms after the editor logs the key. On Wayland each CLI uses its own EIS
+bridge, and the runner checks every EIS session's device lifecycle and
+waits for the CLI's PipeWire video nodes to disappear.
+
+The runs show that an injected Ctrl+C stops the CLI only when the CLI's
+own terminal has keyboard focus, including when the peer's click moved
+focus there just before the shortcut. The terminal then raises SIGINT
+exactly as it does for a Ctrl+C typed on the local keyboard, so the
+signal's origin cannot tell the two apart.
+
 ## Ghost isolation
 
 `lab/container ghost` starts the Wayland session above as the outer
@@ -651,6 +705,9 @@ handles Wayland input so a stalled compositor cannot block cleanup.
 - The six scenarios use one output at scale 1. Separate probes cover X11
   capture at high DPI and Wayland display discovery with a second scaled
   output. They do not verify live control across mixed-DPI monitors.
+- The `--terminal` window maps keys to terminal input the way common
+  terminal emulators do by default. It does not test emulators that bind
+  Ctrl+C to copy while text is selected, or other custom shortcuts.
 - The container exposes no ALSA devices even with WirePlumber's defaults,
   so the lab cannot verify the effect of disabling its device monitors.
 
