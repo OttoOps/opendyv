@@ -453,9 +453,9 @@ also stops the session before it connects, and the error names the flag.
 
 When a confirmation flag asks, `run` prints the question with the app it
 names and a code, as it does for a Skydive [`confirm`](#opendyv-run-prompt).
-`mcp` asks the MCP client with `elicitation/create`. `gui`, `exec` and a
-terminal-less `run` can't ask, so they refuse the command with
-`confirmation_unavailable`.
+`gui` shows a [dialog](#opendyv-gui) and `mcp` asks the MCP client with
+`elicitation/create`. `exec` and a terminal-less `run` can't ask, so they
+refuse the command with `confirmation_unavailable`.
 
 Each refused command and each question prints a `[privacy]` line to stderr
 on this machine, such as `[privacy] refused click: denied_app (Hidden window)`. The
@@ -829,10 +829,11 @@ the mode while disconnected. If you launch with `--dry-run`, the launcher
 stays in DRY RUN until you quit.
 
 The window shows the session status, safety decisions, command results and
-[privacy audit lines](#privacy-options). The launcher denies live Skydive
-confirmation requests and refuses commands that a confirmation flag would ask
-about, because it has no interactive terminal. Use `opendyv run` if you need
-to approve them.
+[privacy audit lines](#privacy-options). In LIVE CONTROL, choose **Approve**
+or **Deny** when a **Local privacy check** or **Skydive request** appears.
+Clicking outside the dialog or waiting 60 seconds denies the request.
+The dialog closes without approval if you close the launcher, disconnect
+or Skydive cancels the request. In DRY RUN the launcher simulates approval.
 
 The annotation preview places pixel coordinates on the picture the session
 last sent, which `--max-width` can make smaller than the desktop. Before the

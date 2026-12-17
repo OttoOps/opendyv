@@ -93,6 +93,7 @@ impl Desk {
         let (asked, releases) = (Arc::clone(&self.asked), Arc::clone(&self.releases));
         let confirm: Option<ConfirmHandler> = approve.map(|approve| {
             Arc::new(move |request: ConfirmRequest| {
+                assert!(matches!(request.source, ConfirmSource::Privacy));
                 let released = releases.load(Ordering::SeqCst) > 0;
                 asked.lock().unwrap().push(Asked { command_id: request.command_id, prompt: request.prompt, released });
                 Box::pin(async move {
