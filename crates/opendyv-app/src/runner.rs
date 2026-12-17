@@ -28,7 +28,7 @@ use opendyv_platform::{
     GhostTarget, H264ScreenCapturer, InputApproval, InputBackendKind, InputGate, InputOutcome, InputPrivacy, Lens,
     LensSlot, LensTarget, MissingSource, OverlayLink, OverlayState, PictureSize, PlatformError, PolicyEdit,
     PolicyOrigin, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicyHandle, PrivacyPolicyState, RegionKind, RuleMode,
-    Shield, Unavailable, WindowRect, WindowSnapshotPublisher, WindowSourceUnavailable, WindowTracker,
+    ScreenGuards, Shield, Unavailable, WindowRect, WindowSnapshotPublisher, WindowSourceUnavailable, WindowTracker,
     WindowTrackingCapability, detect_display_server, detect_input_backend, list_displays_detailed, staleness_limit,
 };
 use opendyv_protocol::{
@@ -993,8 +993,11 @@ impl SessionPrivacy {
             PrivacyError::Flag { .. } => anyhow!("{UNUSABLE_FLAGS}: {error}. {FLAGS_ONLY_RESTRICT}"),
             PrivacyError::Preferences(_) | PrivacyError::Profile(_) => anyhow!(UNUSABLE_PREFERENCES),
         })?;
-        if let Some(masks) = &options.launcher_masks {
-            masks.apply(&policy).map_err(|refusal| anyhow!("Cannot apply the launcher's mask zones: {refusal}"))?;
+        match &options.launcher_masks {
+            Some(masks) => {
+                masks.apply(&policy).map_err(|refusal| anyhow!("Cannot apply the launcher's mask zones: {refusal}"))?;
+            }
+            None => policy.share_guards(&ScreenGuards::on_desktop()),
         }
         let curtain = options
             .launcher_curtain

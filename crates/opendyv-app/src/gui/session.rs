@@ -161,7 +161,7 @@ impl Session {
         let mut options = RunOptions { launcher: true, ..options };
         let curtain = Arc::<LauncherCurtain>::default();
         options.privacy.launcher_curtain = Some(Arc::clone(&curtain));
-        let masks = Arc::<LauncherMasks>::default();
+        let masks = Arc::new(LauncherMasks::on_desktop());
         options.privacy.launcher_masks = Some(Arc::clone(&masks));
         Self {
             preferences: super::preferences::Panel::new(masks),
