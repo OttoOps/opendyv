@@ -1734,7 +1734,11 @@ mod tests {
     }
 
     fn gated_config(provider: &Arc<PrivacyMaskProvider>, display: DisplayInfo) -> ExecutorConfig {
-        let privacy = InputPrivacy { provider: Arc::clone(provider), max_snapshot_age: Duration::from_secs(5) };
+        let privacy = InputPrivacy {
+            provider: Arc::clone(provider),
+            max_snapshot_age: Duration::from_secs(5),
+            settle: Duration::ZERO,
+        };
         ExecutorConfig {
             dry_run: false,
             display,
@@ -1830,15 +1834,17 @@ mod tests {
         let vault = window(1, "org.example.Vault", (1300, 0, 400, 300), false);
         let editor = window(2, "org.example.Editor", (800, 0, 400, 700), true);
         let (provider, windows) = denying_vault();
-        windows.publish_query(query(vec![editor.clone()]));
-        pf.layout.lock().unwrap().windows = Some(Ok(query(vec![editor, vault])));
+        let show = || windows.publish_query(query(vec![editor.clone()]));
+        pf.layout.lock().unwrap().windows = Some(Ok(query(vec![editor.clone(), vault])));
         *pf.cursor.lock().unwrap() = Some((1400, 10));
         let exec = DesktopCommandExecutor::with_perfuncted(gated_config(&provider, selected), pf.another_backend());
         for json in [r#"{"type":"click","x":600,"y":20}"#, r#"{"type":"move","x":-500,"y":0,"relative":true}"#] {
+            show();
             let result = gated(&exec, json).await;
             assert_eq!(result.error.as_deref(), Some("blocked_by_privacy_policy:denied_app"), "{json}");
         }
         assert!(pf.x11_actions().is_empty(), "{:?}", pf.x11_actions());
+        show();
         assert!(gated(&exec, r#"{"type":"click","x":100,"y":20}"#).await.ok);
         assert_eq!(pf.x11_actions().len(), 1);
     }
@@ -1848,7 +1854,8 @@ mod tests {
         let (pf, _socket) = FakePf::wayland("gated-drag");
         let selected = monitor(1, "test", 0, 800, 600);
         let (provider, windows) = denying_vault();
-        windows.publish_query(query(vec![window(2, "org.example.Editor", (0, 0, 800, 600), true)]));
+        let show = || windows.publish_query(query(vec![window(2, "org.example.Editor", (0, 0, 800, 600), true)]));
+        show();
         let mut backend = pf.another_backend();
         let socket = pf.dir.join("wayland");
         backend.target = Target::Wayland(socket.clone(), socket_identity(&socket).unwrap());
@@ -1858,9 +1865,12 @@ mod tests {
             dragged.error.as_deref().is_some_and(|error| error.contains("Perfuncted Wayland drags")),
             "{dragged:?}"
         );
+        show();
         let chord = gated(&exec, r#"{"type":"hotkey","name":"ctrl+c"}"#).await;
         assert!(chord.error.as_deref().is_some_and(|error| error.contains("Perfuncted hotkeys")), "{chord:?}");
+        show();
         assert!(gated(&exec, r#"{"type":"click","x":10,"y":10}"#).await.ok);
+        show();
         assert!(gated(&exec, r#"{"type":"hotkey","name":"enter"}"#).await.ok);
         assert!(
             pf.pf_input().iter().all(|line| !line.starts_with("drag") && !line.contains("ctrl")),

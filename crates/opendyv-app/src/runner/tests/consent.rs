@@ -18,11 +18,32 @@ struct Asked {
     released: bool,
 }
 
+/// A stand-in for the window tracker: it publishes the desktop last shown again before each
+/// command, as the tracker does between commands.
+#[derive(Clone)]
+struct Tracker {
+    publisher: WindowSnapshotPublisher,
+    shown: Arc<Mutex<Option<Vec<WindowInfo>>>>,
+}
+
+impl Tracker {
+    fn show(&self, windows: Vec<WindowInfo>) {
+        *self.shown.lock().unwrap() = Some(windows);
+        self.refresh();
+    }
+
+    fn refresh(&self) {
+        if let Some(windows) = self.shown.lock().unwrap().clone() {
+            publish(&self.publisher, windows);
+        }
+    }
+}
+
 /// A dry-run executor behind the real input gate, counting the releases and approvals the
 /// runner hands it.
 struct Desk {
     exec: DesktopCommandExecutor,
-    windows: WindowSnapshotPublisher,
+    windows: Tracker,
     releases: Arc<AtomicUsize>,
     approvals: Mutex<Vec<usize>>,
     asked: Arc<Mutex<Vec<Asked>>>,
@@ -34,7 +55,7 @@ impl Desk {
         let policy = PrivacyPolicy { input_gates, ..PrivacyPolicy::default() };
         let policy = PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap();
         let provider = Arc::new(PrivacyMaskProvider::new(policy).with_windows(windows.clone()));
-        let privacy = InputPrivacy { provider, max_snapshot_age: Duration::from_secs(60) };
+        let privacy = InputPrivacy { provider, max_snapshot_age: Duration::from_secs(60), settle: Duration::ZERO };
         let display = DisplayInfo {
             id: 0,
             name: "Synthetic".into(),
@@ -49,7 +70,7 @@ impl Desk {
             ExecutorConfig { dry_run: true, display, ghost: None, force_backend: None, privacy: Some(privacy) };
         Self {
             exec: DesktopCommandExecutor::new(config, Arc::default()).unwrap(),
-            windows,
+            windows: Tracker { publisher: windows, shown: Arc::default() },
             releases: Arc::default(),
             approvals: Mutex::default(),
             asked: Arc::default(),
@@ -57,7 +78,7 @@ impl Desk {
     }
 
     fn show(&self, windows: Vec<WindowInfo>) {
-        show(&self.windows, windows);
+        self.windows.show(windows);
     }
 
     fn answering(&self, approve: Option<bool>) -> EventLoopConfig {
@@ -139,6 +160,7 @@ impl CommandRunner for Desk {
         approvals: &[InputApproval],
     ) -> InputOutcome {
         self.approvals.lock().unwrap().push(approvals.len());
+        self.windows.refresh();
         self.exec.execute_confirmable(command_id, cmd, cancellation, approvals).await
     }
 
@@ -152,7 +174,7 @@ impl CommandRunner for Desk {
     }
 }
 
-fn show(publisher: &WindowSnapshotPublisher, windows: Vec<WindowInfo>) {
+fn publish(publisher: &WindowSnapshotPublisher, windows: Vec<WindowInfo>) {
     publisher.publish_query(WindowQuery {
         taken_at: Instant::now(),
         capability: WindowTrackingCapability::Full,
@@ -269,7 +291,7 @@ async fn focus_that_moves_while_the_person_answers_voids_the_approval() {
     let mut config = desk.answering(Some(true));
     let (answer, windows) = (config.confirm.take().unwrap(), desk.windows.clone());
     config.confirm = Some(Arc::new(move |request| {
-        show(&windows, desktop(EDITOR));
+        windows.show(desktop(EDITOR));
         answer(request)
     }));
     let results = desk.run(config, &["type rm -rf build"]).await;

@@ -3,6 +3,7 @@
 //! command's ID, the policy revision, the target window and the gate that asked.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use opendyv_protocol::CommandExecutionResult;
 
@@ -88,7 +89,7 @@ impl ConfirmationRequest {
     }
 
     pub fn approve(self) -> InputApproval {
-        InputApproval { request: self, taken: AtomicBool::new(false) }
+        InputApproval { request: self, taken: AtomicBool::new(false), approved_at: Instant::now() }
     }
 
     fn copy(&self) -> Self {
@@ -106,11 +107,13 @@ impl ConfirmationRequest {
 }
 
 /// The user's approval of one [`ConfirmationRequest`]. It covers its command's retries until a
-/// run goes ahead with it, and no run after that. One run at a time holds it.
+/// run goes ahead with it, and no run after that. One run at a time holds it. A run that uses it
+/// reads windows only from a snapshot taken after the approval, since answering may move focus.
 #[derive(Debug)]
 pub struct InputApproval {
     request: ConfirmationRequest,
     taken: AtomicBool,
+    approved_at: Instant,
 }
 
 /// The approvals one run took. They stay taken, so no other run can use them, unless the run
@@ -126,9 +129,12 @@ impl<'a> Claim<'a> {
         Self(approvals.iter().filter(free).collect())
     }
 
-    pub(super) fn consent(&self) -> Consent {
+    /// The consent the run checks with. It reads windows only from a snapshot taken after
+    /// `sent`, the end of the last input, and after each approval it took.
+    pub(super) fn consent(&self, sent: Option<Instant>) -> Consent {
         let approvals = self.0.iter().map(|approval| approval.request.copy()).collect();
-        Consent { approvals, last: Arc::default() }
+        let windows_after = self.0.iter().map(|approval| approval.approved_at).chain(sent).max();
+        Consent { approvals, last: Arc::default(), windows_after }
     }
 
     pub(super) fn hand_back(self) {
@@ -157,15 +163,23 @@ pub(super) enum Moment {
     Point,
 }
 
-/// The approvals one command runs with, and the app its last passing check reached. Clones
-/// share them, so the checks on the executor, on the input worker and under the X11 grab add up.
+/// The approvals one command runs with, the app its last passing check reached, and the moment
+/// its window snapshot must postdate. Clones share them, so the checks on the executor, on the
+/// input worker and under the X11 grab add up.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Consent {
     approvals: Arc<[ConfirmationRequest]>,
     last: Arc<Mutex<Option<AppKey>>>,
+    windows_after: Option<Instant>,
 }
 
 impl Consent {
+    /// The last input, or approval, that may have moved focus before this command. A snapshot
+    /// taken before it may show the wrong window focused or under a point.
+    pub(super) fn windows_after(&self) -> Option<Instant> {
+        self.windows_after
+    }
+
     pub(super) fn arrive(&self, app: AppKey) {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
     }
@@ -224,7 +238,7 @@ mod tests {
         let request = ConfirmationRequest::new(InputGate::ConfirmOnTerminalType, 1, target).for_command("c");
         let approvals = [request.approve()];
         let first = Claim::take("c", &approvals);
-        assert_eq!(first.consent().approvals.len(), 1);
+        assert_eq!(first.consent(None).approvals.len(), 1);
         assert!(Claim::take("c", &approvals).0.is_empty());
         first.hand_back();
         assert!(Claim::take("other", &approvals).0.is_empty());

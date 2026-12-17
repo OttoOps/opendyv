@@ -28,7 +28,7 @@ pub use consent::{ConfirmationRequest, InputApproval, InputOutcome};
 pub(crate) use gate::Approval;
 #[cfg(target_os = "linux")]
 pub(crate) use gate::GrabCheck;
-pub use gate::{BlockReason, InputPrivacy};
+pub use gate::{BlockReason, FOCUS_SETTLE, InputPrivacy};
 use gate::{GateInput, Held, Pointer, PrivacyGate};
 use signal_keys::{SignalKeys, TtySignals};
 #[cfg(target_os = "linux")]
@@ -42,6 +42,7 @@ const TEXT_CHUNK_GRAPHEMES: usize = 8;
 /// How often an idle input worker checks whether the backend let go of keys that keep this
 /// terminal's signal keys off.
 const HELD_KEYS_RECHECK: Duration = Duration::from_millis(250);
+const WINDOWS_POLL: Duration = Duration::from_millis(10);
 /// Maximum scroll ticks emitted per driver call so large scrolls stay interruptible on cancel.
 const SCROLL_CHUNK_TICKS: i32 = 4;
 /// Maximum cleanup attempts per held input before retiring it from retry tracking.
@@ -1473,7 +1474,13 @@ impl DesktopCommandExecutor {
     ) -> InputOutcome {
         let started = Instant::now();
         let claim = consent::Claim::take(command_id, approvals);
-        let res = match self.execute_inner(cmd, cancellation, &claim.consent()).await {
+        let consent = claim.consent(self.gate.as_ref().and_then(|gate| gate.last_sent()));
+        self.await_windows(&consent, cancellation).await;
+        let res = self.execute_inner(cmd, cancellation, &consent).await;
+        if let Some(gate) = &self.gate {
+            gate.sent();
+        }
+        let res = match res {
             Err(PlatformError::ConfirmationRequired(request)) => match self.release_all().await {
                 Ok(()) => {
                     claim.hand_back();
@@ -1776,9 +1783,25 @@ impl DesktopCommandExecutor {
         result
     }
 
+    /// Waits, briefly, for the window tracker to publish a snapshot taken after the input or
+    /// approval that may have moved focus, so the gate reads where input goes now. When none
+    /// arrives in time, the gate refuses with `window_tracking_unavailable`.
+    async fn await_windows(&self, consent: &Consent, cancellation: Option<&tokio::sync::watch::Receiver<bool>>) {
+        let Some(gate) = &self.gate else { return };
+        let Some((after, deadline)) = gate.windows_due(consent) else { return };
+        while gate.windows_taken_at().is_some_and(|taken| taken < after)
+            && Instant::now() < deadline
+            && !is_command_cancelled(cancellation)
+        {
+            tokio::time::sleep(WINDOWS_POLL).await;
+        }
+    }
+
     async fn gate_input(&self) -> GateInput {
         if self.worker.is_some() {
-            return GateInput { coord_mode: self.coord_mode, pointer: Pointer::Deferred, held: Held::Deferred };
+            let simulated = self.config.dry_run || self.backend == InputBackendKind::DryRun;
+            let held = if simulated { Held::none() } else { Held::Deferred };
+            return GateInput { coord_mode: self.coord_mode, pointer: Pointer::Deferred, held };
         }
         #[cfg(target_os = "linux")]
         if let Some(perfuncted) = &self.perfuncted {
@@ -2486,11 +2509,11 @@ mod tests {
         in_tokio_runtime: Vec<bool>,
         fail_on_move: Option<String>,
         pub(super) fail_on_key: Option<(Key, Direction, String)>,
-        pub(super) stuck_key: Option<Key>,
-        fail_on_button: Option<(Button, Direction, String)>,
+        pub(super) stuck_button: Option<Button>,
+        pub(super) fail_on_button: Option<(Button, Direction, String)>,
         text_chunk_delay: Option<Duration>,
         key_press_delay: Option<Duration>,
-        pub(super) pause_key_release: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
+        pub(super) pause_release: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
         invalidated: InvalidatedHolds,
     }
 
@@ -2571,7 +2594,17 @@ mod tests {
                 st.fail_on_button = None;
                 return Err(PlatformError::Input(err));
             }
+            if direction == Direction::Release && st.stuck_button == Some(button) {
+                return Err(PlatformError::Input("button stuck".into()));
+            }
             st.record(DriverEvent::Button { button, direction });
+            if direction == Direction::Release
+                && let Some((released, resume)) = st.pause_release.take()
+            {
+                drop(st);
+                released.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
             Ok(())
         }
 
@@ -2611,12 +2644,9 @@ mod tests {
                     st.fail_on_key = None;
                     return Err(PlatformError::Input(err));
                 }
-                if direction == Direction::Release && st.stuck_key == Some(key) {
-                    return Err(PlatformError::Input("key stuck".into()));
-                }
                 st.record(DriverEvent::Key { key, direction });
                 if direction == Direction::Release
-                    && let Some((released, resume)) = st.pause_key_release.take()
+                    && let Some((released, resume)) = st.pause_release.take()
                 {
                     drop(st);
                     released.send(()).unwrap();
@@ -3704,7 +3734,7 @@ mod tests {
         assert!(exec.execute("hold", &parse_dsl_line("hold shift").unwrap()).await.ok);
         let (released, reached_release) = oneshot::channel();
         let (resume, paused) = mpsc::channel();
-        state.lock().unwrap().pause_key_release = Some((released, paused));
+        state.lock().unwrap().pause_release = Some((released, paused));
         let plus = parse_dsl_line("press plus").unwrap();
         tokio::select! {
             result = exec.execute("plus", &plus) => panic!("press finished before cancellation: {result:?}"),
