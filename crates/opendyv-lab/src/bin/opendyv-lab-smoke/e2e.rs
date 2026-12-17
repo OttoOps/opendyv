@@ -94,11 +94,68 @@ fn verify_doctor(context: &Context, session: DisplayServer, report: &Value) -> R
         let readiness = &report["readiness"][check];
         ensure!(readiness["status"] == "ready", "doctor {check} not ready: {readiness}");
     }
+    let tracking = &report["privacy"]["window_tracking"];
+    let source = match session {
+        DisplayServer::X11 => {
+            ensure!(tracking.get("limits").is_none(), "X11 window tracking has no limits: {tracking}");
+            "x11"
+        }
+        _ => {
+            let limits = tracking["limits"].as_array().map_or(0, Vec::len);
+            ensure!(limits == 2, "sway window tracking names its two limits: {tracking}");
+            "sway"
+        }
+    };
+    ensure!(
+        tracking["capability"] == "full" && tracking["source"] == source,
+        "doctor must report full {source} window tracking: {tracking}"
+    );
     ensure!(
         report["auth"]["authenticated"] == true && report["auth"]["source"] == "env_var",
         "doctor did not recognize synthetic environment auth"
     );
-    (context.say)(&format!("e2e doctor: linux {display} {space} {WIDTH}x{HEIGHT}, capture, {backend} and auth ready"));
+    (context.say)(&format!(
+        "e2e doctor: linux {display} {space} {WIDTH}x{HEIGHT}, capture, {backend} and auth ready, {source} window tracking full"
+    ));
+    Ok(())
+}
+
+fn doctor_tracking(supervisor: &mut Supervisor, context: &Context) -> Result<Value> {
+    let output = cli(supervisor, context, &["doctor", "--json"], &synthetic_token()?)?;
+    ensure!(output.success(), "doctor failed ({}): {}", describe_status(output.status), output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).context("invalid doctor JSON")?;
+    Ok(report["privacy"]["window_tracking"].clone())
+}
+
+/// A Wayland session without sway IPC reads no windows, the same way every time, and never falls
+/// back to X11. A `$SWAYSOCK` that another process serves is refused.
+pub fn doctor_without_sway_ipc(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
+    let swaysock = supervisor.remove_env("SWAYSOCK").context("the sway session has no $SWAYSOCK")?;
+    let first = doctor_tracking(supervisor, context);
+    let second = doctor_tracking(supervisor, context);
+    let stray = supervisor.dir().join("stray-sway-ipc.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&stray).context("cannot bind a stray sway socket")?;
+    supervisor.set_env("SWAYSOCK", &stray);
+    let foreign = doctor_tracking(supervisor, context);
+    supervisor.set_env("SWAYSOCK", swaysock);
+    drop(listener);
+    let (first, second, foreign) = (first?, second?, foreign?);
+    ensure!(first == second, "window tracking must answer the same way twice: {first} then {second}");
+    ensure!(
+        first["capability"] == "unavailable"
+            && first.get("source").is_none()
+            && first["reason"].as_str().is_some_and(|reason| reason.contains("--ghost")),
+        "a Wayland session without a geometry IPC must report unavailable with the alternatives: {first}"
+    );
+    ensure!(
+        foreign["capability"] == "unavailable"
+            && foreign["source"] == "sway"
+            && foreign["reason"].as_str().is_some_and(|reason| reason.contains("another compositor")),
+        "a $SWAYSOCK served by another process must be refused: {foreign}"
+    );
+    (context.say)(
+        "e2e doctor: without $SWAYSOCK window tracking is unavailable and names the alternatives, the same both times; a stray $SWAYSOCK is refused",
+    );
     Ok(())
 }
 
