@@ -7,7 +7,9 @@ use arc_swap::ArcSwap;
 use serde::Serialize;
 
 use crate::display::DisplayInfo;
-use crate::privacy::{AppDecision, AppPolicyMode, PrivacyPolicy, RuleMode, SensitiveAppPreset, WindowIdentity};
+use crate::privacy::{
+    AppDecision, AppPolicyMode, DesktopRect, PrivacyPolicy, RegionKind, RuleMode, SensitiveAppPreset, WindowIdentity,
+};
 
 const HIDDEN_WINDOW_LABEL: &str = "Hidden window";
 const NEW_WINDOW_LABEL: &str = "New window";
@@ -15,6 +17,7 @@ const NOTIFICATION_LABEL: &str = "Notification";
 const SELF_LABEL: &str = "opendyv";
 const HIDDEN_WORKSPACE_LABEL: &str = "Hidden workspace";
 const HIDDEN_DISPLAY_LABEL: &str = "Hidden display";
+const MASKED_REGION_LABEL: &str = "Masked region";
 const MAX_VISIBLE_PIECES: usize = 256;
 
 const NOTIFICATION_DAEMONS: &[&str] = &[
@@ -120,6 +123,20 @@ impl WindowRect {
         i64::from(self.y) + i64::from(self.height)
     }
 
+    /// The smallest rectangle that covers `rect`, whose edges may fall between pixels.
+    pub(crate) fn covering(rect: DesktopRect) -> Self {
+        Self::from_float_edges(rect.x0.floor(), rect.y0.floor(), rect.x1.ceil(), rect.y1.ceil())
+    }
+
+    /// The largest rectangle inside `rect`, whose edges may fall between pixels.
+    pub(crate) fn inside(rect: DesktopRect) -> Self {
+        Self::from_float_edges(rect.x0.ceil(), rect.y0.ceil(), rect.x1.floor(), rect.y1.floor())
+    }
+
+    fn from_float_edges(left: f64, top: f64, right: f64, bottom: f64) -> Self {
+        Self::from_edges(left as i64, top as i64, right as i64, bottom as i64)
+    }
+
     fn from_edges(left: i64, top: i64, right: i64, bottom: i64) -> Self {
         let origin = |edge: i64| edge.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         let length = |start: i32, end: i64| (end - i64::from(start)).clamp(0, i64::from(u32::MAX)) as u32;
@@ -149,6 +166,12 @@ impl WindowRect {
 impl From<&DisplayInfo> for WindowRect {
     fn from(display: &DisplayInfo) -> Self {
         WindowRect::new(display.x, display.y, display.width, display.height)
+    }
+}
+
+impl From<WindowRect> for DesktopRect {
+    fn from(rect: WindowRect) -> Self {
+        DesktopRect::from_edges(rect.left() as f64, rect.top() as f64, rect.right() as f64, rect.bottom() as f64)
     }
 }
 
@@ -611,6 +634,7 @@ pub enum ProtectionReason {
     UnknownWindow,
     ExcludedWorkspace,
     ExcludedDisplay,
+    MaskedRegion,
 }
 
 /// Why something is protected, and the label a mask may show. The label is a rule's own label or
@@ -623,7 +647,11 @@ pub struct Protection {
 
 impl Protection {
     fn new(reason: ProtectionReason, label: &str) -> Self {
-        let label = if label.trim().is_empty() { HIDDEN_WINDOW_LABEL } else { label };
+        Self::named(reason, label, HIDDEN_WINDOW_LABEL)
+    }
+
+    fn named(reason: ProtectionReason, label: &str, default: &str) -> Self {
+        let label = if label.trim().is_empty() { default } else { label };
         Self { reason, label: label.to_owned() }
     }
 }
@@ -638,17 +666,22 @@ pub struct ProtectedRect {
 #[derive(Debug, Clone, Copy)]
 pub struct ResolveContext<'a> {
     pub now: Instant,
+    /// The display whose region masks apply, mapped onto its bounds.
+    pub display: &'a DisplayInfo,
     pub max_snapshot_age: Duration,
     pub known_windows: &'a KnownWindows,
     pub excluded_workspaces: &'a BTreeSet<String>,
     pub excluded_displays: &'a [DisplayInfo],
 }
 
-/// The window-derived protected set: rectangles in desktop coordinates, the protection decided for
-/// every window in the snapshot, shown or not, and the windows waiting for acknowledgment.
+/// The protected set: rectangles in desktop coordinates from windows and region masks, the
+/// spotlight boxes, the protection decided for every window in the snapshot, shown or not, and the
+/// windows waiting for acknowledgment. While any spotlight is set, everything outside the boxes is
+/// protected too.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProtectedSet {
     rects: Vec<ProtectedRect>,
+    spotlights: Vec<WindowRect>,
     windows: BTreeMap<WindowId, Protection>,
     pending: Vec<WindowId>,
 }
@@ -673,21 +706,43 @@ impl ProtectedSet {
 
     /// Resolves the protected set. When the policy needs window data and the snapshot is missing,
     /// failed, identity-only or stale, it returns the reason instead, and callers fail closed.
+    /// Region masks need no snapshot: an exclusion covers every pixel its edges touch, and a
+    /// spotlight shows only the pixels wholly inside it.
     pub fn resolve(
         policy: &PrivacyPolicy,
         snapshot: Option<&WindowSnapshot>,
         context: &ResolveContext<'_>,
     ) -> Result<Self, WindowSourceUnavailable> {
-        if !Self::needs_window_tracking(policy, context.excluded_workspaces, context.excluded_displays, context.now) {
-            return Ok(Self::default());
+        let mut set =
+            if Self::needs_window_tracking(policy, context.excluded_workspaces, context.excluded_displays, context.now)
+            {
+                let snapshot = snapshot.ok_or(WindowSourceUnavailable::Missing)?;
+                snapshot.check_fresh(context.now, context.max_snapshot_age)?;
+                Resolver::new(policy, snapshot, context).resolve()
+            } else {
+                Self::default()
+            };
+        for region in policy.regions.iter().filter(|region| region.applies_to(context.display, context.now)) {
+            let rect = region.rect.on(context.display);
+            match region.kind {
+                RegionKind::Exclude => set.rects.push(ProtectedRect {
+                    rect: WindowRect::covering(rect),
+                    window: None,
+                    protection: Protection::named(ProtectionReason::MaskedRegion, &region.label, MASKED_REGION_LABEL),
+                }),
+                RegionKind::Spotlight => set.spotlights.push(WindowRect::inside(rect)),
+            }
         }
-        let snapshot = snapshot.ok_or(WindowSourceUnavailable::Missing)?;
-        snapshot.check_fresh(context.now, context.max_snapshot_age)?;
-        Ok(Resolver::new(policy, snapshot, context).resolve())
+        Ok(set)
     }
 
     pub fn rects(&self) -> &[ProtectedRect] {
         &self.rects
+    }
+
+    /// The boxes a spotlight shows. When there are any, every point outside them is protected.
+    pub fn spotlights(&self) -> &[WindowRect] {
+        &self.spotlights
     }
 
     pub fn window(&self, id: WindowId) -> Option<&Protection> {
@@ -702,8 +757,14 @@ impl ProtectedSet {
         self.rects.iter().find(|protected| protected.rect.contains(x, y))
     }
 
+    /// Whether the point lies in a protected rectangle or outside every spotlight box.
+    pub fn protects(&self, x: i32, y: i32) -> bool {
+        self.rect_at(x, y).is_some()
+            || (!self.spotlights.is_empty() && !self.spotlights.iter().any(|spotlight| spotlight.contains(x, y)))
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.rects.is_empty() && self.windows.is_empty()
+        self.rects.is_empty() && self.spotlights.is_empty() && self.windows.is_empty()
     }
 }
 
@@ -941,7 +1002,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
-    use crate::privacy::{AppMatch, AppRule, AutoShieldConfig, RuleScope};
+    use crate::privacy::{AppMatch, AppRule, AutoShieldConfig, NormalizedRect, RegionMask, RuleScope};
 
     const LIMIT: Duration = Duration::from_millis(250);
 
@@ -1000,6 +1061,7 @@ mod tests {
     ) -> ProtectedSet {
         let context = ResolveContext {
             now: Instant::now(),
+            display: &display(1, 0),
             max_snapshot_age: LIMIT,
             known_windows: known,
             excluded_workspaces: excluded,
@@ -1231,6 +1293,7 @@ mod tests {
         let excluded = [display(2, 1920)];
         let context = ResolveContext {
             now: Instant::now(),
+            display: &display(1, 0),
             max_snapshot_age: LIMIT,
             known_windows: &known,
             excluded_workspaces: &workspaces,
@@ -1540,6 +1603,80 @@ mod tests {
         assert!(!format!("{secret:?}").contains("Bank statement"));
     }
 
+    fn region(id: &str, label: &str, kind: RegionKind, rect: [f64; 4], display: Option<&str>) -> RegionMask {
+        RegionMask {
+            id: id.into(),
+            label: label.into(),
+            kind,
+            display: display.map(Into::into),
+            rect: NormalizedRect::try_from(rect).unwrap(),
+            enabled: true,
+            scope: RuleScope::Session,
+        }
+    }
+
+    fn resolve_regions(policy: &PrivacyPolicy, on: &DisplayInfo, now: Instant) -> ProtectedSet {
+        let (known, excluded) = (KnownWindows::default(), BTreeSet::new());
+        let context = ResolveContext {
+            now,
+            display: on,
+            max_snapshot_age: LIMIT,
+            known_windows: &known,
+            excluded_workspaces: &excluded,
+            excluded_displays: &[],
+        };
+        ProtectedSet::resolve(policy, None, &context).unwrap()
+    }
+
+    #[test]
+    fn region_masks_need_no_snapshot_and_round_toward_protection() {
+        let now = Instant::now();
+        let policy = PrivacyPolicy {
+            regions: vec![
+                region("chat", "Chat", RegionKind::Exclude, [0.1001, 0.1001, 0.25, 0.5], Some("OUT-2")),
+                region("blank", " ", RegionKind::Exclude, [0.0, 0.0, 0.01, 0.01], None),
+                region("elsewhere", "Other", RegionKind::Exclude, [0.0, 0.0, 1.0, 1.0], Some("OUT-1")),
+                region("box", "Box", RegionKind::Spotlight, [0.5001, 0.5001, 0.25, 0.25], None),
+                RegionMask { enabled: false, ..region("off", "Off", RegionKind::Exclude, [0.0, 0.0, 1.0, 1.0], None) },
+                RegionMask {
+                    scope: RuleScope::TemporaryUntil(now),
+                    ..region("lapsed", "Lapsed", RegionKind::Exclude, [0.0, 0.0, 1.0, 1.0], None)
+                },
+            ],
+            ..PrivacyPolicy::default()
+        };
+        let set = resolve_regions(&policy, &display(2, 1920), now);
+        let chat = &set.rects()[0];
+        assert_eq!(chat.rect, WindowRect::new(1920 + 192, 108, 481, 541));
+        assert_eq!((chat.window, chat.protection.reason), (None, ProtectionReason::MaskedRegion));
+        assert_eq!(chat.protection.label, "Chat");
+        assert_eq!(set.rects()[1].protection.label, "Masked region");
+        assert_eq!(set.rects().len(), 2);
+        assert_eq!(set.spotlights(), [WindowRect::new(1920 + 961, 541, 479, 269)]);
+        assert!(set.protects(1920 + 192, 108) && set.protects(1920 + 192, 600), "inside the exclusion");
+        assert!(set.protects(1920 + 960, 600) && set.protects(0, 0), "outside the spotlight");
+        assert!(!set.protects(1920 + 961, 541) && !set.protects(1920 + 1439, 809), "inside the spotlight");
+        assert!(resolve_regions(&PrivacyPolicy::default(), &display(2, 1920), now).is_empty());
+    }
+
+    #[test]
+    fn region_masks_still_need_the_snapshot_a_window_rule_needs() {
+        let policy = PrivacyPolicy {
+            regions: vec![region("chat", "Chat", RegionKind::Exclude, [0.0, 0.0, 0.5, 0.5], None)],
+            ..policy_with(vec![deny("Vault", "org.example.Vault")], AutoShieldConfig::default())
+        };
+        let (known, excluded) = (KnownWindows::default(), BTreeSet::new());
+        let context = ResolveContext {
+            now: Instant::now(),
+            display: &display(1, 0),
+            max_snapshot_age: LIMIT,
+            known_windows: &known,
+            excluded_workspaces: &excluded,
+            excluded_displays: &[],
+        };
+        assert_eq!(ProtectedSet::resolve(&policy, None, &context), Err(WindowSourceUnavailable::Missing));
+    }
+
     #[test]
     fn resolving_fails_closed_when_the_policy_needs_windows_it_lacks() {
         let known = KnownWindows::default();
@@ -1547,6 +1684,7 @@ mod tests {
         let now = Instant::now();
         let context = ResolveContext {
             now,
+            display: &display(1, 0),
             max_snapshot_age: LIMIT,
             known_windows: &known,
             excluded_workspaces: &excluded,

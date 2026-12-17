@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize};
 use crate::overlay::{Annotations, OverlayLink, OverlayState};
+use crate::privacy::{FrameDecision, FramePlan, MaskStage, PrivacyMaskProvider};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod screencopy;
@@ -39,6 +40,8 @@ pub struct EncodedVideoFrame {
     pub is_keyframe: bool,
     pub captured_at: Instant,
     pub duration: Duration,
+    /// The privacy protection epoch this frame enforced, 0 without a mask provider.
+    pub protect_epoch: u64,
 }
 
 /// Selects which display `H264ScreenCapturer` captures.
@@ -188,6 +191,7 @@ pub struct H264ScreenCapturer {
     desktop_showed: bool,
     closed_window_left: bool,
     closed_window_checks: Option<Instant>,
+    privacy: Option<MaskStage>,
 }
 
 impl H264ScreenCapturer {
@@ -279,6 +283,7 @@ impl H264ScreenCapturer {
             desktop_showed: false,
             closed_window_left: false,
             closed_window_checks: None,
+            privacy: None,
         })
     }
 
@@ -317,6 +322,11 @@ impl H264ScreenCapturer {
             }
             None => false,
         }
+    }
+
+    /// Masks every frame this capturer encodes from now on with `provider`'s policy and sources.
+    pub fn set_privacy(&mut self, provider: Arc<PrivacyMaskProvider>) {
+        self.privacy = Some(MaskStage::new(provider));
     }
 
     /// Returns the name of the active capture backend (e.g. `"wayland-pipewire"`, `"x11-shm"`,
@@ -463,19 +473,48 @@ impl H264ScreenCapturer {
                 tracing::info!("Drawing the annotations into encoded frames");
             }
         }
-        if let Some(annotations) = &mut self.annotations
-            && !desktop
-        {
-            annotations.paint(&mut frame.rgba, frame.width, frame.height, (self.target_width, self.target_height));
+
+        let geometry = self.geometry();
+        let decision = match self.privacy.as_mut() {
+            Some(stage) => stage.prepare(&self.display, geometry, self.fps)?,
+            None => FrameDecision::UNMASKED,
+        };
+        if decision.keyframe {
+            self.request_keyframe();
         }
 
-        let scaled;
-        let rgba_slice: &[u8] = if frame.width == self.target_width && frame.height == self.target_height {
-            &frame.rgba
-        } else {
-            scaled =
-                resample_rgba_triangle(&frame.rgba, frame.width, frame.height, self.target_width, self.target_height)?;
-            &scaled
+        let mut scaled;
+        let rgba_slice: &[u8] = match (self.privacy.as_mut(), decision.plan) {
+            (Some(stage), FramePlan::Curtain) => stage.curtain_frame()?,
+            (stage, FramePlan::Clear) | (stage @ Some(_), FramePlan::Mask) => {
+                if let Some(annotations) = &mut self.annotations
+                    && !desktop
+                {
+                    annotations.paint(
+                        &mut frame.rgba,
+                        frame.width,
+                        frame.height,
+                        (self.target_width, self.target_height),
+                    );
+                }
+                let rgba = if frame.width == self.target_width && frame.height == self.target_height {
+                    &mut frame.rgba
+                } else {
+                    scaled = resample_rgba_triangle(
+                        &frame.rgba,
+                        frame.width,
+                        frame.height,
+                        self.target_width,
+                        self.target_height,
+                    )?;
+                    &mut scaled
+                };
+                if let (Some(stage), FramePlan::Mask) = (stage, decision.plan) {
+                    stage.paint(rgba)?;
+                }
+                rgba.as_slice()
+            }
+            (None, _) => return Err(PlatformError::Capture("privacy mask plan has no mask stage".into())),
         };
 
         self.yuv_buf.read_rgba8(RgbaSliceU8::new(rgba_slice, (self.target_width, self.target_height)));
@@ -497,6 +536,9 @@ impl H264ScreenCapturer {
         }
 
         let is_keyframe = matches!(frame_type, FrameType::IDR | FrameType::I);
+        if let Some(stage) = self.privacy.as_mut() {
+            stage.commit(decision.epoch);
+        }
         self.encoded_generation = Some(frame.generation);
         self.frame_index += 1;
         self.frames_since_reinit += 1;
@@ -508,6 +550,7 @@ impl H264ScreenCapturer {
             is_keyframe,
             captured_at,
             duration: Duration::from_secs_f64(1.0 / f64::from(self.fps)),
+            protect_epoch: decision.epoch,
         })
     }
 }
@@ -2432,6 +2475,8 @@ mod tests {
     use openh264::formats::YUVSource;
 
     use super::*;
+
+    mod privacy;
 
     struct MockBackend {
         frames: VecDeque<Result<CapturedFrame, PlatformError>>,

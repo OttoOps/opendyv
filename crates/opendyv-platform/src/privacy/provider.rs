@@ -1,0 +1,282 @@
+use std::collections::BTreeSet;
+use std::fmt;
+use std::mem;
+use std::sync::Arc;
+use std::time::Instant;
+
+use arc_swap::ArcSwap;
+
+use super::{
+    CURTAIN_CAPTION, DesktopRect, EncodedMask, ExclusionRect, FrameMask, MaskGeometry, MaskPlan, MaskStyle, Masker,
+    PrivacyHealth, PrivacyPolicyHandle, SourceFault, Unavailable, staleness_limit,
+};
+use crate::PlatformError;
+use crate::capture::CaptureGeometry;
+use crate::display::DisplayInfo;
+use crate::window_tracking::{KnownWindows, ProtectedSet, ResolveContext, WindowSnapshotPublisher};
+
+/// The session's side of window resolution: the windows the user has accepted, which the
+/// unknown-window shield shows, and the workspaces and displays the session excludes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WindowScope {
+    pub known_windows: KnownWindows,
+    pub excluded_workspaces: BTreeSet<String>,
+    pub excluded_displays: Vec<DisplayInfo>,
+}
+
+impl WindowScope {
+    fn excludes_nothing(&self) -> bool {
+        self.excluded_workspaces.is_empty() && self.excluded_displays.is_empty()
+    }
+}
+
+/// What `H264ScreenCapturer` masks each frame with: the policy handle, whose [`PrivacyHealth`] it
+/// writes, the window tracker's snapshots and the session's [`WindowScope`]. A change to any of
+/// them applies from the next captured frame.
+pub struct PrivacyMaskProvider {
+    policy: PrivacyPolicyHandle,
+    windows: Option<WindowSnapshotPublisher>,
+    scope: ArcSwap<WindowScope>,
+}
+
+impl PrivacyMaskProvider {
+    pub fn new(policy: PrivacyPolicyHandle) -> Self {
+        Self { policy, windows: None, scope: ArcSwap::from_pointee(WindowScope::default()) }
+    }
+
+    pub fn with_windows(mut self, windows: WindowSnapshotPublisher) -> Self {
+        self.windows = Some(windows);
+        self
+    }
+
+    pub fn policy(&self) -> &PrivacyPolicyHandle {
+        &self.policy
+    }
+
+    pub fn health(&self) -> &PrivacyHealth {
+        self.policy.health()
+    }
+
+    pub fn window_scope(&self) -> Arc<WindowScope> {
+        self.scope.load_full()
+    }
+
+    pub fn set_window_scope(&self, scope: WindowScope) {
+        self.scope.store(Arc::new(scope));
+    }
+}
+
+impl fmt::Debug for PrivacyMaskProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrivacyMaskProvider")
+            .field("policy", &self.policy)
+            .field("windows", &self.windows.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FramePlan {
+    Clear,
+    Mask,
+    Curtain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameDecision {
+    pub(crate) plan: FramePlan,
+    pub(crate) epoch: u64,
+    pub(crate) keyframe: bool,
+}
+
+impl FrameDecision {
+    pub(crate) const UNMASKED: Self = Self { plan: FramePlan::Clear, epoch: 0, keyframe: false };
+}
+
+/// The capturer's per-frame masking state. `prepare` runs before resampling, `paint` or
+/// `curtain_frame` builds the encoder input, and `commit` runs once the frame is encoded.
+pub(crate) struct MaskStage {
+    provider: Arc<PrivacyMaskProvider>,
+    masker: Masker,
+    set: ProtectedSet,
+    geometry: Option<MaskGeometry>,
+    area: DesktopRect,
+    style: MaskStyle,
+    revision: u64,
+    serial: Option<u64>,
+    current: EncodedMask,
+    previous: Option<EncodedMask>,
+    last_epoch: Option<u64>,
+    fail_closed: Option<Unavailable>,
+    fail_caption: String,
+    curtain: Vec<u8>,
+    published: Option<Arc<FrameMask>>,
+}
+
+impl MaskStage {
+    pub(crate) fn new(provider: Arc<PrivacyMaskProvider>) -> Self {
+        Self {
+            provider,
+            masker: Masker::new(),
+            set: ProtectedSet::default(),
+            geometry: None,
+            area: DesktopRect::from_edges(0.0, 0.0, 0.0, 0.0),
+            style: MaskStyle::default(),
+            revision: 0,
+            serial: None,
+            current: EncodedMask::default(),
+            previous: None,
+            last_epoch: None,
+            fail_closed: None,
+            fail_caption: String::new(),
+            curtain: Vec::new(),
+            published: None,
+        }
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        display: &DisplayInfo,
+        capture: CaptureGeometry,
+        fps: u32,
+    ) -> Result<FrameDecision, PlatformError> {
+        let size = (capture.encoded_width, capture.encoded_height);
+        self.area = DesktopRect::from(display);
+        let provider = Arc::clone(&self.provider);
+        let health = provider.health();
+        loop {
+            let epoch = health.protect_epoch();
+            let state = provider.policy().load();
+            self.revision = state.revision();
+            self.serial = None;
+            let scope = provider.scope.load();
+            if !state.masks_pixels() && scope.excludes_nothing() {
+                self.current.clear(size);
+                self.fail_closed_transition(None);
+                return Ok(FrameDecision { plan: FramePlan::Clear, epoch, keyframe: health.keyframe_epoch() < epoch });
+            }
+
+            let now = Instant::now();
+            let policy = state.policy();
+            let geometry = MaskGeometry::new(self.area, capture)?;
+            let (plan, failure) = if state.curtain_active() {
+                self.current.cover_frame(size);
+                (FramePlan::Curtain, None)
+            } else if let Some(source) = policy.unsourced_shield() {
+                self.current.cover_frame(size);
+                (FramePlan::Curtain, Some(Unavailable { source, fault: SourceFault::Missing }))
+            } else {
+                let snapshot = provider.windows.as_ref().map(WindowSnapshotPublisher::load);
+                let context = ResolveContext {
+                    now,
+                    display,
+                    max_snapshot_age: staleness_limit(fps),
+                    known_windows: &scope.known_windows,
+                    excluded_workspaces: &scope.excluded_workspaces,
+                    excluded_displays: &scope.excluded_displays,
+                };
+                match ProtectedSet::resolve(policy, snapshot.as_deref(), &context) {
+                    Ok(set) => {
+                        self.current.cover(&geometry, &set)?;
+                        if ProtectedSet::needs_window_tracking(
+                            policy,
+                            &scope.excluded_workspaces,
+                            &scope.excluded_displays,
+                            now,
+                        ) {
+                            self.serial = snapshot.as_ref().map(|snapshot| snapshot.serial());
+                        }
+                        self.set = set;
+                        (if self.current.is_empty() { FramePlan::Clear } else { FramePlan::Mask }, None)
+                    }
+                    Err(unavailable) => {
+                        self.current.cover_frame(size);
+                        (FramePlan::Curtain, Some(Unavailable::from(&unavailable)))
+                    }
+                }
+            };
+
+            let growth = self.current.grows_from(self.previous.as_ref());
+            let moved = self.last_epoch.is_some_and(|last| epoch > last);
+            let epoch = if growth && !moved {
+                match health.raise_protect_epoch_from(epoch)? {
+                    Some(raised) => raised,
+                    None => continue,
+                }
+            } else {
+                epoch
+            };
+            self.fail_closed_transition(failure);
+            self.geometry = Some(geometry);
+            self.style = state.policy().mask_style;
+            return Ok(FrameDecision { plan, epoch, keyframe: growth || health.keyframe_epoch() < epoch });
+        }
+    }
+
+    pub(crate) fn paint(&mut self, rgba: &mut [u8]) -> Result<(), PlatformError> {
+        let geometry = self.geometry.as_ref().ok_or_else(missing_geometry)?;
+        let exclusions: Vec<ExclusionRect<'_>> = self
+            .set
+            .rects()
+            .iter()
+            .map(|protected| ExclusionRect { rect: protected.rect.into(), label: &protected.protection.label })
+            .collect();
+        let spotlights: Vec<DesktopRect> = self.set.spotlights().iter().map(|&rect| rect.into()).collect();
+        let plan = MaskPlan { style: self.style, curtain: None, exclusions: &exclusions, spotlights: &spotlights };
+        self.masker.paint(rgba, geometry, &plan)
+    }
+
+    pub(crate) fn curtain_frame(&mut self) -> Result<&[u8], PlatformError> {
+        let geometry = self.geometry.as_ref().ok_or_else(missing_geometry)?;
+        let (width, height) = geometry.encoded_size();
+        self.curtain.resize(width as usize * height as usize * 4, 0);
+        let (caption, style) = match self.fail_closed {
+            Some(_) => (self.fail_caption.as_str(), MaskStyle::OpaqueLabeled),
+            None => (CURTAIN_CAPTION, self.style),
+        };
+        let plan = MaskPlan { style, curtain: Some(caption), exclusions: &[], spotlights: &[] };
+        self.masker.paint(&mut self.curtain, geometry, &plan)?;
+        Ok(&self.curtain)
+    }
+
+    pub(crate) fn commit(&mut self, epoch: u64) {
+        let encoded = self.previous.get_or_insert_with(EncodedMask::default);
+        mem::swap(encoded, &mut self.current);
+        self.last_epoch = Some(epoch);
+        let unchanged = self.published.as_deref().is_some_and(|last| {
+            (last.revision, last.protect_epoch, last.snapshot_serial, last.area)
+                == (self.revision, epoch, self.serial, self.area)
+                && last.mask == *encoded
+        });
+        if !unchanged {
+            let mask = Arc::new(FrameMask {
+                revision: self.revision,
+                protect_epoch: epoch,
+                snapshot_serial: self.serial,
+                area: self.area,
+                mask: encoded.clone(),
+            });
+            self.provider.health().publish_frame_mask(Arc::clone(&mask));
+            self.published = Some(mask);
+        }
+    }
+
+    fn fail_closed_transition(&mut self, next: Option<Unavailable>) {
+        if next == self.fail_closed {
+            return;
+        }
+        match next {
+            Some(reason) => {
+                tracing::warn!("Privacy mask source failed ({reason}); streaming curtain frames until it recovers");
+                self.fail_caption = reason.caption();
+            }
+            None => tracing::info!("Privacy mask sources recovered; streaming masked frames again"),
+        }
+        self.provider.health().set_fail_closed(next);
+        self.fail_closed = next;
+    }
+}
+
+fn missing_geometry() -> PlatformError {
+    PlatformError::Capture("privacy mask geometry was not prepared for this frame".into())
+}
