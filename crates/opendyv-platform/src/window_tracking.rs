@@ -737,6 +737,10 @@ impl WindowSnapshotPublisher {
         self.inner.current.load_full()
     }
 
+    pub(crate) fn recent(&self, now: Instant, limit: Duration) -> Vec<Arc<WindowSnapshot>> {
+        self.history().snapshots.iter().filter(|s| s.age(now) <= limit).cloned().collect()
+    }
+
     pub fn publish_query(&self, query: WindowQuery) -> Arc<WindowSnapshot> {
         let taken_at = query.taken_at;
         self.publish_with(|serial| {
@@ -966,6 +970,7 @@ pub struct ProtectedSet {
     rects: Vec<ProtectedRect>,
     spotlights: Vec<WindowRect>,
     windows: BTreeMap<WindowId, Protection>,
+    protected_processes: BTreeSet<Option<u32>>,
     pending: Vec<WindowId>,
     moving: Vec<WindowId>,
 }
@@ -1048,6 +1053,7 @@ impl ProtectedSet {
             resolved = snapshot;
             let set = Self::resolve(policy, Some(snapshot), context)?;
             union.rects.extend(set.rects.into_iter().filter(|rect| rects.insert(rect.clone())));
+            union.protected_processes.extend(set.protected_processes);
             for (id, protection) in set.windows {
                 union.windows.entry(id).or_insert(protection);
             }
@@ -1073,8 +1079,8 @@ impl ProtectedSet {
         Ok(union)
     }
 
-    pub(crate) fn has_protected_windows(&self) -> bool {
-        !self.windows.is_empty()
+    pub(crate) fn protected_processes(&self) -> &BTreeSet<Option<u32>> {
+        &self.protected_processes
     }
 
     pub(crate) fn add_passwords(&mut self, rects: &[WindowRect]) {
@@ -1268,6 +1274,7 @@ impl<'a> Resolver<'a> {
                     exposed.push((window.bounds, protection.label.clone()));
                 }
             }
+            set.protected_processes.insert(window.pid);
             set.windows.insert(window.id, protection);
         }
         if !self.snapshot.popups_known() {

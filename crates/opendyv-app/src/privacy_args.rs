@@ -37,7 +37,7 @@ pub struct PrivacyArgs {
     #[arg(
         long,
         help_heading = "Privacy",
-        help = "Ask here before typing into a password field; with no detector yet, refuse all keyboard input"
+        help = "Ask before typing into a password field. Refuse keyboard input if AT-SPI2 focus is unreadable"
     )]
     confirm_on_password_field: bool,
     #[arg(long, help_heading = "Privacy", help = "Ask here before text, Enter or a paste reaches a terminal")]

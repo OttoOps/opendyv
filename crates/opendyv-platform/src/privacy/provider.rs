@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::mem;
 use std::sync::Arc;
@@ -12,12 +12,12 @@ use super::{
     CURTAIN_CAPTION, DesktopRect, EncodedMask, ExclusionRect, FrameMask, MaskGeometry, MaskPlan, MaskSource, MaskStyle,
     Masker, PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, Shield, SourceFault, Unavailable, staleness_limit,
 };
-use crate::PlatformError;
 use crate::capture::CaptureGeometry;
 use crate::display::DisplayInfo;
 use crate::window_tracking::{
     BracketError, CaptureSpan, KnownWindows, ProtectedSet, ResolveContext, WindowSnapshot, WindowSourceUnavailable,
 };
+use crate::{PlatformError, WindowRect};
 
 const MOVING_CAPTION: &str = "[PROTECTED WINDOW MOVING]";
 
@@ -140,20 +140,49 @@ impl PrivacyMaskProvider {
 
     #[cfg(test)]
     pub(crate) fn set_password_reading(&self, reading: Result<Reading, ProbeError>) {
-        *self.passwords.fixture.lock().unwrap() = Some(reading);
+        self.set_password_readings([reading]);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_password_readings(&self, readings: impl IntoIterator<Item = Result<Reading, ProbeError>>) {
+        *self.passwords.fixture.lock().unwrap() = readings.into_iter().collect();
     }
 
     pub(crate) fn read_passwords(&self, query: Query) -> Result<Reading, ProbeError> {
         self.passwords.read(query)
     }
 
-    fn password_rects(&self, policy: &PrivacyPolicy, context: &ResolveContext<'_>) -> Result<Reading, ProbeError> {
-        let snapshot = self.windows.as_ref().map(|windows| windows.load());
-        let now = Instant::now();
-        let current = ResolveContext { now, pixels_at: now, ..*context };
-        let set = ProtectedSet::resolve(policy, snapshot.as_deref(), &current).map_err(|_| ProbeError)?;
-        let query = Query::windows(true, false, &set, snapshot.as_deref(), context.max_snapshot_age)?;
-        self.read_passwords(query)
+    fn password_sample(
+        &self,
+        policy: &PrivacyPolicy,
+        context: &ResolveContext<'_>,
+        captured: &ProtectedSet,
+        bracket: &[Arc<WindowSnapshot>],
+    ) -> Result<PasswordSample, ProbeError> {
+        let start = Instant::now();
+        let current = ResolveContext { now: start, pixels_at: start, ..*context };
+        let tracking = a11y::needs_origins()
+            || ProtectedSet::needs_window_tracking(
+                policy,
+                current.excluded_workspaces,
+                current.excluded_displays,
+                start,
+            );
+        let recent = if tracking {
+            let snapshots = self.windows.as_ref().ok_or(ProbeError)?.recent(start, current.max_snapshot_age);
+            snapshots.last().ok_or(ProbeError)?.check_fresh(start, current.max_snapshot_age).map_err(|_| ProbeError)?;
+            snapshots
+        } else {
+            vec![]
+        };
+        let set = ProtectedSet::resolve_bracket(policy, &recent, &current).map_err(|_| ProbeError)?;
+        let query = Query::capture(&set, &recent, captured, bracket)?;
+        let reading = self.read_passwords(query)?;
+        let end = Instant::now();
+        if end.duration_since(start) > current.max_snapshot_age {
+            return Err(ProbeError);
+        }
+        Ok(PasswordSample { start, end, rects: reading.rects })
     }
 
     /// Resolves the current policy once, as the first frame would, against the newest window
@@ -177,7 +206,8 @@ impl PrivacyMaskProvider {
         };
         ProtectedSet::resolve(policy, snapshot.as_deref(), &context).map_err(MissingSource::Windows)?;
         if policy.shields.mask_password_fields {
-            self.password_rects(policy, &context).map_err(|_| MissingSource::passwords())?;
+            self.password_sample(policy, &context, &ProtectedSet::default(), &[])
+                .map_err(|_| MissingSource::passwords())?;
         }
         if policy.input_gates.needs_windows() {
             let snapshot = snapshot.ok_or(MissingSource::ConfirmWindows(WindowSourceUnavailable::Missing))?;
@@ -235,6 +265,79 @@ impl FrameDecision {
     pub(crate) const UNMASKED: Self = Self { plan: FramePlan::Clear, epoch: 0, keyframe: false };
 }
 
+struct PasswordSample {
+    start: Instant,
+    end: Instant,
+    rects: Vec<WindowRect>,
+}
+
+#[derive(Default)]
+struct PasswordHistory {
+    samples: VecDeque<PasswordSample>,
+    retained: Option<CaptureSpan>,
+    rects: Vec<WindowRect>,
+}
+
+impl PasswordHistory {
+    fn record(&mut self, sample: Result<PasswordSample, ProbeError>) -> Result<(), ProbeError> {
+        let Ok(sample) = sample else {
+            self.samples.clear();
+            return Err(ProbeError);
+        };
+        if self.samples.len() == 512 {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+        Ok(())
+    }
+
+    fn bracket(&self, span: CaptureSpan, limit: Duration) -> Option<usize> {
+        let first = self.samples.iter().rposition(|s| s.end <= span.from)?;
+        if span.from.duration_since(self.samples[first].start) > limit {
+            return None;
+        }
+        let after = self.samples.iter().find(|s| s.start >= span.until)?;
+        (after.end.duration_since(span.until) <= limit).then_some(first)
+    }
+
+    fn cover(
+        &mut self,
+        span: CaptureSpan,
+        newest_at: Option<Instant>,
+        limit: Duration,
+        set: &mut ProtectedSet,
+    ) -> Result<(), Unavailable> {
+        let first = if self.retained == Some(span) {
+            self.samples.len().saturating_sub(2)
+        } else {
+            let first = self
+                .bracket(span, limit)
+                .or_else(|| {
+                    let later = newest_at?.checked_sub(limit).filter(|&at| at > span.until)?;
+                    self.bracket(CaptureSpan::at(later), limit)
+                })
+                .ok_or(Unavailable { source: MaskSource::PasswordFields, fault: SourceFault::Stale })?;
+            self.rects.clear();
+            first
+        };
+        let mut known: HashSet<_> = self.rects.iter().copied().collect();
+        for sample in self.samples.iter().skip(first) {
+            for &rect in &sample.rects {
+                if known.insert(rect) {
+                    if self.rects.len() >= a11y::MAX_NODES {
+                        self.retained = None;
+                        return Err(ProbeError.into());
+                    }
+                    self.rects.push(rect);
+                }
+            }
+        }
+        self.retained = Some(span);
+        set.add_passwords(&self.rects);
+        Ok(())
+    }
+}
+
 /// The capturer's per-frame masking state. `prepare` runs before resampling, `paint` or
 /// `curtain_frame` builds the encoder input, and `commit` runs once the frame is encoded.
 pub(crate) struct MaskStage {
@@ -253,8 +356,7 @@ pub(crate) struct MaskStage {
     fail_caption: String,
     moving: bool,
     bracket: Option<CachedBracket>,
-    password_span: Option<CaptureSpan>,
-    passwords: Vec<crate::WindowRect>,
+    passwords: PasswordHistory,
     curtain: Vec<u8>,
     published: Option<Arc<FrameMask>>,
 }
@@ -278,11 +380,32 @@ impl MaskStage {
             last_epoch: None,
             moving: false,
             bracket: None,
-            password_span: None,
-            passwords: Vec::new(),
+            passwords: PasswordHistory::default(),
             curtain: Vec::new(),
             published: None,
         }
+    }
+
+    pub(crate) fn before_capture(&mut self, display: &DisplayInfo, fps: u32) {
+        let state = self.provider.policy.load();
+        let policy = state.policy();
+        if !policy.shields.mask_password_fields || state.curtain_active() || policy.unsourced_shield().is_some() {
+            self.passwords.samples.clear();
+            return;
+        }
+        let now = Instant::now();
+        let scope = self.provider.scope.load();
+        let context = ResolveContext {
+            now,
+            pixels_at: now,
+            display,
+            max_snapshot_age: staleness_limit(fps),
+            known_windows: &scope.known_windows,
+            excluded_workspaces: &scope.excluded_workspaces,
+            excluded_displays: &scope.excluded_displays,
+        };
+        let sample = self.provider.password_sample(policy, &context, &ProtectedSet::default(), &[]);
+        let _ = self.passwords.record(sample);
     }
 
     pub(crate) fn prepare(
@@ -364,9 +487,14 @@ impl MaskStage {
                 };
                 let resolved = resolved.map_err(|e| Unavailable::from(&e)).and_then(|mut set| {
                     if policy.shields.mask_password_fields && set.moving().is_empty() {
-                        let reading = provider.password_rects(policy, &context)?;
-                        self.retain_passwords(span, reading)?;
-                        set.add_passwords(&self.passwords);
+                        if self.passwords.samples.is_empty() {
+                            return Err(ProbeError.into());
+                        }
+                        let bracket =
+                            self.bracket.as_ref().filter(|b| b.span == span).map_or(&[][..], |b| b.snapshots.as_ref());
+                        let sample = provider.password_sample(policy, &context, &set, bracket);
+                        self.passwords.record(sample)?;
+                        self.passwords.cover(span, newest_at, limit, &mut set)?;
                     }
                     Ok::<_, Unavailable>(set)
                 });
@@ -405,23 +533,6 @@ impl MaskStage {
             self.style = state.policy().mask_style;
             return Ok(FrameDecision { plan, epoch, keyframe: growth || health.keyframe_epoch() < epoch });
         }
-    }
-
-    fn retain_passwords(&mut self, span: CaptureSpan, reading: Reading) -> Result<(), ProbeError> {
-        if self.password_span != Some(span) {
-            self.password_span = Some(span);
-            self.passwords = reading.rects;
-            return Ok(());
-        }
-        for rect in reading.rects {
-            if !self.passwords.contains(&rect) {
-                if self.passwords.len() >= a11y::MAX_NODES {
-                    return Err(ProbeError);
-                }
-                self.passwords.push(rect);
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn paint(&mut self, rgba: &mut [u8]) -> Result<(), PlatformError> {
