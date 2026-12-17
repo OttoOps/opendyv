@@ -47,7 +47,8 @@ manager to use.
 
 opendyv prints the notice only when stderr is a terminal, so scripts that
 read `opendyv --version` see no change. `opendyv mcp`,
-`opendyv doctor --json`, `opendyv update` and the help of a subcommand
+`opendyv doctor --json`, `opendyv privacy status --json`,
+`opendyv privacy list --json`, `opendyv update` and the help of a subcommand
 never print it.
 
 opendyv reads the notice from a saved answer, so no command waits for the
@@ -1134,6 +1135,73 @@ display, prints the JSON execution result, and releases any held inputs.
 ```sh
 opendyv exec "move 640,360" --dry-run
 ```
+
+### `opendyv privacy`
+
+Inspect saved privacy preferences and compositor window-tracking capability, or
+persist application rules in `preferences.json`. Every subcommand respects
+`OPENDYV_CONFIG_DIR` (when set to an absolute path) and fails closed if the
+preferences file is unreadable, invalid, uses an unknown field or newer schema,
+or has unsafe permissions on Unix.
+
+```sh
+opendyv privacy status --json
+opendyv privacy list
+opendyv privacy block-app app_id=org.example.Vault
+opendyv privacy block-app firefox --title "*Private*" --profile Coding
+opendyv privacy allow-app app_id=org.example.Editor --title "*Docs*" --profile Single-App
+opendyv privacy unblock-app org.example.Vault
+```
+
+- `opendyv privacy status [--profile NAME] [--json]`: print the preferences
+  file status, active profile, available profiles, rule and region counts,
+  enabled presets, shields, input gates, denied hotkeys, compositor
+  window-tracking capability (`full`, `identity_only`, or `unavailable` with
+  its source and limits), App Lens capability (checking desktop tracking and
+  passive Wayland ScreenCast portal `SOURCE_TYPE_WINDOW` support; an idle
+  portal reports `false` because passive probes do not activate D-Bus
+  services), AT-SPI2 availability, and lock monitor availability. `status`
+  never prints saved rule names, app identifiers, title patterns, region
+  labels, window titles, or custom secret patterns.
+- `opendyv privacy list [--profile NAME] [--json]`: list currently tracked
+  windows (when the desktop's window tracker is available) with their
+  evaluated status under the saved profile (`visible`, `masked` for windows
+  covered by saved exclude regions on any display they overlap, outside
+  spotlights, on a Sway output masked by a shown protected window, or
+  inheriting protection from a protected owner, `denied`, `not_allowlisted`,
+  `pending`, `self_window`, `notification`, or `unknown` when saved regions
+  exist but authoritative display geometry cannot be read), followed by saved
+  app rules, enabled presets, and saved regions. Because `list` evaluates the
+  saved profile in `preferences.json` (`evaluation_scope: "saved_profile"`),
+  it does not read in-memory state from a running session such as a live
+  curtain, App Lens, command-line overrides, or per-session "Reveal once"
+  acknowledgements; under `mask_unknown_windows`, any window without a saved
+  allow rule reports `pending`. Tracked window titles and identities stay local
+  and are sanitized to strip terminal escape sequences, control characters, and
+  Unicode bidirectional override controls. Custom secret patterns are never
+  listed.
+- `opendyv privacy block-app <NAME> [--title GLOB] [--profile NAME]`: save a
+  persistent `deny` rule for `<NAME>` in the selected profile (or the active
+  profile by default), preserving unrelated rules, presets, regions, shields,
+  and other profiles. `<NAME>` takes `[FIELD=]ID` where `FIELD` is `app_id`,
+  `wm_class`, `executable`, or `bundle_id`; without `FIELD=`, opendyv saves
+  one rule per identity field. Pass the executable basename without a path
+  (for example, `executable=keepassxc`), because Linux window trackers report
+  only the executable filename. When `--title GLOB` is given, every generated
+  rule requires both the app identity and the title glob together rather than
+  broadening the match. Saved or re-enabled deny rules keep their mask label
+  empty so shared masks never reveal the app name or title pattern.
+- `opendyv privacy allow-app <NAME> [--title GLOB] [--profile NAME]`: save a
+  persistent `allow` rule with the same `[FIELD=]ID` and `--title GLOB`
+  matching rules. It does not change `app_policy_mode` or remove existing
+  `deny` rules; deny rules and presets continue to take precedence over allow
+  rules.
+- `opendyv privacy unblock-app <NAME> [--title GLOB] [--profile NAME]`: remove
+  matching saved `deny` rules for `<NAME>` from the selected profile while
+  preserving `allow` rules, title-only rules, presets, unrelated rules, and
+  other profiles. Pass `--title GLOB` to remove only rules matching that title
+  pattern. Exits nonzero without modifying preferences if no saved block rule
+  matches, and notes any enabled preset that still blocks the app.
 
 ## Environment variables
 

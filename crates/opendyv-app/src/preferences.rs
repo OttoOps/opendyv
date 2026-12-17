@@ -340,7 +340,7 @@ impl Preferences {
         self.resolve(&self.active_profile).ok_or_else(|| PreferencesError::UnknownActive { path: path.to_owned() })
     }
 
-    fn resolve(&self, name: &PrivacyProfile) -> Option<PrivacyProfile> {
+    pub fn resolve(&self, name: &PrivacyProfile) -> Option<PrivacyProfile> {
         if name.is_builtin() {
             Some(name.clone())
         } else {
@@ -538,6 +538,52 @@ impl Preferences {
         let _guard = self.lock_for_edit(path, baseline)?;
         self.save(path)?;
         Ok(())
+    }
+
+    /// Applies one persistent edit to `profile` (or the saved active profile when `None`),
+    /// preserving `active_profile` and every other profile. Acquires the preferences lock before
+    /// reading and writing whenever the config directory exists, so concurrent edits cannot race
+    /// with a no-op result. When the config directory does not exist yet, a failing or no-op edit
+    /// returns without creating it.
+    pub fn edit_profile_file<T, E>(
+        path: &Path,
+        profile: Option<&PrivacyProfile>,
+        mut edit: impl FnMut(&PrivacyProfile, &PrivacyPolicyHandle) -> Result<(bool, T), E>,
+    ) -> Result<T, E>
+    where
+        E: From<ProfileEditError> + From<PreferencesError> + From<PolicyRefusal>,
+    {
+        if fs::symlink_metadata(parent(path)).is_err() {
+            let mut preview = Self::default();
+            let (changed, output) = preview.apply_profile_edit(profile, &mut edit)?;
+            if !changed {
+                return Ok(output);
+            }
+        }
+
+        let _guard = lock_preferences(path)?;
+        let mut locked = Self::load(path)?.unwrap_or_default();
+        let (changed, output) = locked.apply_profile_edit(profile, &mut edit)?;
+        if changed {
+            locked.save(path)?;
+        }
+        Ok(output)
+    }
+
+    fn apply_profile_edit<T, E, F>(&mut self, profile: Option<&PrivacyProfile>, edit: &mut F) -> Result<(bool, T), E>
+    where
+        F: FnMut(&PrivacyProfile, &PrivacyPolicyHandle) -> Result<(bool, T), E>,
+        E: From<ProfileEditError> + From<PolicyRefusal>,
+    {
+        let requested = profile.unwrap_or(&self.active_profile);
+        let target = self.resolve(requested).ok_or(ProfileEditError::Unknown)?;
+        let policy = self.profile(&target).ok_or(ProfileEditError::Unknown)?;
+        let handle = PrivacyPolicyHandle::new(target.clone(), policy).map_err(PolicyRefusal::from)?;
+        let (changed, output) = edit(&target, &handle)?;
+        if changed {
+            self.remember(&handle.load());
+        }
+        Ok((changed, output))
     }
 
     fn switch_edit(&self) -> Result<PolicyEdit, ProfileEditError> {

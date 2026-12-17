@@ -84,17 +84,26 @@ const NOT_IMPLEMENTED: &str = "window tracking is not implemented on this platfo
 
 /// Picks the session's window source and reads it once, within a bounded time and without prompting.
 pub fn probe_window_tracking() -> WindowTrackingProbe {
+    snapshot_window_tracking().0
+}
+
+/// Picks the session's window source, reads it once without prompting, and returns both the probe
+/// metadata and the snapshot when the reading succeeded.
+pub fn snapshot_window_tracking() -> (WindowTrackingProbe, Option<WindowSnapshot>) {
     #[cfg(target_os = "linux")]
     {
-        probe::probe()
+        probe::snapshot()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        WindowTrackingProbe {
-            capability: WindowTrackingCapability::Unavailable { reason: NOT_IMPLEMENTED.into() },
-            source: None,
-            limits: Vec::new(),
-        }
+        (
+            WindowTrackingProbe {
+                capability: WindowTrackingCapability::Unavailable { reason: NOT_IMPLEMENTED.into() },
+                source: None,
+                limits: Vec::new(),
+            },
+            None,
+        )
     }
 }
 
