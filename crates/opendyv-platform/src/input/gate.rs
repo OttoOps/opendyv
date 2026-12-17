@@ -966,12 +966,12 @@ mod tests {
         }
 
         fn show(&self, windows: Vec<WindowInfo>) {
-            self.show_at(Instant::now(), windows, true);
+            self.show_aged(Duration::ZERO, windows, true);
         }
 
-        fn show_at(&self, taken_at: Instant, windows: Vec<WindowInfo>, focus_known: bool) {
-            *self.shown.lock().unwrap() = Some((taken_at.elapsed(), windows.clone(), focus_known));
-            self.publish(taken_at, windows, focus_known);
+        fn show_aged(&self, age: Duration, windows: Vec<WindowInfo>, focus_known: bool) {
+            *self.shown.lock().unwrap() = Some((age, windows.clone(), focus_known));
+            self.publish(Instant::now() - age, windows, focus_known);
         }
 
         fn curtain(&self, on: bool) {
@@ -1264,9 +1264,9 @@ mod tests {
         for line in ["type a", "click 200,150", "hotkey ctrl+c"] {
             refused(&gated.line(line).await, "window_tracking_unavailable");
         }
-        gated.show_at(Instant::now() - Duration::from_secs(30), vec![focused(editor())], true);
+        gated.show_aged(Duration::from_secs(30), vec![focused(editor())], true);
         refused(&gated.line("click 200,150").await, "window_tracking_unavailable");
-        gated.show_at(Instant::now(), vec![editor()], false);
+        gated.show_aged(Duration::ZERO, vec![editor()], false);
         refused(&gated.line("type a").await, "window_tracking_unavailable");
         assert!(gated.line("click 200,150").await.ok);
         gated.fail_windows("query failed");
@@ -1437,7 +1437,7 @@ mod tests {
         refused(&gated.line("click 1100,150").await, "denied_app");
         assert_eq!(gated.take_events(), [DriverEvent::Move { x: 1200, y: 200, coord: enigo::Coordinate::Abs }]);
         let aging = Gated::new(deny_vault());
-        aging.show_at(Instant::now() - Duration::from_secs(4), vec![focused(editor())], true);
+        aging.show_aged(Duration::from_secs(4), vec![focused(editor())], true);
         aging.driver.lock().unwrap().on_event = Some(Arc::new(|| std::thread::sleep(Duration::from_millis(1500))));
         refused(&aging.line("click 200,150").await, "window_tracking_unavailable");
         assert_eq!(aging.take_events(), [DriverEvent::Move { x: 300, y: 200, coord: enigo::Coordinate::Abs }]);
@@ -1931,7 +1931,7 @@ mod tests {
             refused(&ran(gated.outcome("blind", &line(text), &[]).await), "window_tracking_unavailable");
         }
         assert!(ran(gated.outcome("move", &line("move 200,150"), &[]).await).ok);
-        gated.show_at(Instant::now(), vec![editor()], false);
+        gated.show_aged(Duration::ZERO, vec![editor()], false);
         refused(&ran(gated.outcome("focus", &line("type a"), &[]).await), "window_tracking_unavailable");
     }
 
