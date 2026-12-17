@@ -284,9 +284,12 @@ settings make a signal key:
 - `/quit` or `/exit`: end the session cleanly.
 - `/curtain`: raise the privacy curtain, or lower it again. While it's up,
   the video is blank and every input command is refused with
-  `curtain_active`. If the profile's `mute_mic_on_curtain` shield is on, as
-  in Strict, Coding and Single-App, the microphone is muted too. The line
-  never reaches Skydive. With `blank_on_screen_lock` enabled, unlocking
+  `curtain_active`. Raising it stops any input still running and releases
+  held keys and buttons at once. A command it stops does not resume when
+  the curtain lowers. If the profile's `mute_mic_on_curtain`
+  shield is on, as in Strict, Coding and Single-App, the microphone is muted
+  too. Lowering it resumes the video with a fresh keyframe, and the session
+  stays connected throughout. The line never reaches Skydive. With `blank_on_screen_lock` enabled, unlocking
   the screen leaves the curtain up. Enter `/curtain` locally to resume
   once the monitor reports an unlocked screen.
 - `/privacy`: print the active privacy profile, whether the curtain is up,
@@ -871,9 +874,9 @@ The Windows MSIX Start menu entry opens an idle launcher locked in dry
 run. To allow live input, explicitly launch `opendyv gui` from a terminal.
 Confirm which executable your PATH selects if you also have a portable copy.
 
-The launcher takes the [same flags and optional prompt as `run`](#opendyv-run-prompt).
-With a prompt, it starts the session as the window opens. Otherwise, choose
-Connect or send your first prompt to start a session.
+The launcher takes the [same flags and optional prompt as `run`](#opendyv-run-prompt),
+plus `--curtain-hotkey`. With a prompt, it starts the session as the window
+opens. Otherwise, choose Connect or send your first prompt to start a session.
 
 ```sh
 opendyv gui --dry-run --no-audio --no-video
@@ -891,6 +894,14 @@ or **Deny** when a **Local privacy check** or **Skydive request** appears.
 Clicking outside the dialog or waiting 60 seconds denies the request.
 The dialog closes without approval if you close the launcher, disconnect
 or Skydive cancels the request. In DRY RUN the launcher simulates approval.
+
+**Curtain** in the header raises the [privacy curtain](#opendyv-run-prompt),
+and **CURTAIN ON** lowers it, as `/curtain` does. So do `/curtain` in the
+prompt and the launcher's key chord while the window has focus: Ctrl+Shift+P
+unless `--curtain-hotkey` names another chord, such as `alt+f9`, or `none`.
+The chord needs Ctrl, Cmd or Alt. Raised before you connect, the curtain is
+up from the session's first frame. A session that ends with the curtain up
+leaves it up for the next one.
 
 The privacy badge counts enabled app rules, zones and spotlights in the
 saved profile while disconnected and in the live policy during a session.
