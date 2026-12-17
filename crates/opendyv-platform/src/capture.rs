@@ -483,7 +483,7 @@ impl H264ScreenCapturer {
         if desktop != self.desktop_showed {
             self.desktop_showed = desktop;
             if desktop {
-                tracing::info!("The desktop overlay window shows the annotations, so frames are encoded as captured");
+                tracing::info!("The desktop overlay window drew the annotations, so frames are encoded as captured");
             } else {
                 tracing::info!("Drawing the annotations into encoded frames");
             }

@@ -110,6 +110,10 @@ exec sleep 60
         ShutdownReason::ExplicitQuit
     }));
     let exercise = async {
+        let Some(SessionEvent::ScreenOverlay { state: ScreenOverlay::Ghost, line }) = observed.recv().await else {
+            panic!()
+        };
+        assert_eq!(line, "Annotations stay off your screen (ghost desktop); only the shared video shows them");
         let Some(SessionEvent::Target { width, height, backend }) = observed.recv().await else { panic!() };
         assert_eq!((width, height), desktop);
         assert_eq!(backend, if dry { InputBackendKind::DryRun } else { InputBackendKind::LinuxGhost });

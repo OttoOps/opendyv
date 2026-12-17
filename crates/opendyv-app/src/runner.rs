@@ -74,6 +74,8 @@ pub struct RunOptions {
     pub dry_run: bool,
     pub no_video: bool,
     pub desktop_overlay: bool,
+    /// The session runs in the launcher, whose preview shows the annotations too.
+    pub launcher: bool,
     pub no_audio: bool,
     pub audio_summary: bool,
     pub outbound_audio_summary: bool,
@@ -122,11 +124,53 @@ pub enum SessionEvent {
         reason: Option<CloseReason>,
         message: Option<String>,
     },
+    ScreenOverlay {
+        state: ScreenOverlay,
+        line: String,
+    },
     Log(String),
     Error(String),
 }
 
+/// Whether the session draws Skydive's annotations in a window over the local screen. Ink results
+/// and decoded frames never say; only this does, and only `Active` names a window that draws them.
+/// Each reason is one of the fixed strings `DesktopOverlay::start` gives, so none can quote the
+/// environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenOverlay {
+    Off,
+    Ghost,
+    Unavailable(&'static str),
+    Active(&'static str),
+    Lost(&'static str),
+}
+
+impl ScreenOverlay {
+    /// The one line a session logs for this state. A line for an off-screen state names the only
+    /// places the drawings still show: the shared video, and the launcher's `preview`.
+    pub fn line(self, video: bool, preview: bool) -> String {
+        let why = match self {
+            Self::Active(backend) => {
+                return format!("Opened a window over the shared display for annotations ({backend})");
+            }
+            Self::Off => "--no-desktop-overlay".to_owned(),
+            Self::Ghost => "ghost desktop".to_owned(),
+            Self::Unavailable(reason) => reason.to_owned(),
+            Self::Lost(reason) => format!("the window closed: {reason}"),
+        };
+        let shown = match (video, preview) {
+            (true, true) => "the shared video and the launcher preview show them",
+            (true, false) => "only the shared video shows them",
+            (false, true) => "only the launcher preview shows them",
+            (false, false) => "no video or preview shows them",
+        };
+        format!("Annotations stay off your screen ({why}); {shown}")
+    }
+}
+
 type Observer = Arc<dyn Fn(SessionEvent) + Send + Sync>;
+type OverlayReport = Arc<dyn Fn(ScreenOverlay) + Send + Sync>;
+type OverlayLost = Box<dyn FnOnce(&'static str) + Send>;
 
 #[derive(Debug)]
 pub struct ConfirmRequest {
@@ -352,7 +396,8 @@ impl EventLoopConfig {
             | SessionEvent::Stopping
             | SessionEvent::Action { .. }
             | SessionEvent::Ended { .. }
-            | SessionEvent::TaskFinished { .. } => event,
+            | SessionEvent::TaskFinished { .. }
+            | SessionEvent::ScreenOverlay { .. } => event,
         };
         observe(event);
     }
@@ -432,7 +477,7 @@ impl EventLoopConfig {
     fn command(&self, seq: u64, kind: &CommandKind, result: &CommandExecutionResult) {
         self.command_result(seq, kind, result);
         let detail = match result.output.as_deref() {
-            Some("overlay_updated") => " (overlay updated)",
+            Some("overlay_updated") => " (annotations changed)",
             Some("nothing_erased") => " (nothing erased)",
             Some("annotations_cleared") => " (annotations cleared)",
             Some("non_drawing") => " (non-drawing gesture)",
@@ -4565,25 +4610,55 @@ async fn run_authenticated(
     Ok(())
 }
 
-fn start_desktop_overlay(
-    display: &DisplayInfo,
-    overlay: &Arc<OverlayState>,
-    observe: Option<&Observer>,
-) -> Option<DesktopOverlay> {
-    let lost = |reason| warn!("Desktop overlay window closed: {reason}. Annotations are drawn into the video again");
-    match DesktopOverlay::start(display, Arc::clone(overlay), lost) {
-        Ok(window) => {
-            info!(backend = window.backend(), "Showing annotations on the shared display");
+fn report_screen_overlay(state: ScreenOverlay, video: bool, preview: bool, observe: Option<&Observer>) {
+    let line = state.line(video, preview);
+    match state {
+        ScreenOverlay::Unavailable(_) | ScreenOverlay::Lost(_) => warn!("{line}"),
+        ScreenOverlay::Off | ScreenOverlay::Ghost | ScreenOverlay::Active(_) => info!("{line}"),
+    }
+    if let Some(observe) = observe {
+        observe(SessionEvent::ScreenOverlay { state, line });
+    }
+}
+
+/// Opens the desktop overlay window when this session draws on the user's own screen, and reports
+/// its state once. An open window that closes on its own reports once more, never before `Active`.
+/// The window holds `report` weakly, so a window thread stuck past the session keeps no observer
+/// alive, and a loss reaches the log only while the caller still holds `report`.
+fn screen_overlay<W>(
+    on_desktop: bool,
+    wanted: bool,
+    report: &OverlayReport,
+    start: impl FnOnce(OverlayLost) -> Result<(W, &'static str), &'static str>,
+) -> Option<W> {
+    if !on_desktop {
+        report(ScreenOverlay::Ghost);
+        return None;
+    }
+    if !wanted {
+        report(ScreenOverlay::Off);
+        return None;
+    }
+    let active = Arc::new(Mutex::new(false));
+    let mut reported = active.lock().unwrap_or_else(|e| e.into_inner());
+    let lost = {
+        let (active, report) = (Arc::clone(&active), Arc::downgrade(report));
+        Box::new(move |reason| {
+            if *active.lock().unwrap_or_else(|e| e.into_inner())
+                && let Some(report) = report.upgrade()
+            {
+                report(ScreenOverlay::Lost(reason));
+            }
+        })
+    };
+    match start(lost) {
+        Ok((window, backend)) => {
+            report(ScreenOverlay::Active(backend));
+            *reported = true;
             Some(window)
         }
         Err(reason) => {
-            let line = sanitize_terminal_text(&format!(
-                "Annotations stay off the local screen ({reason}); the video and the launcher preview still show them"
-            ));
-            warn!("{line}");
-            if let Some(observe) = observe {
-                observe(SessionEvent::Log(line));
-            }
+            report(ScreenOverlay::Unavailable(reason));
             None
         }
     }
@@ -4636,9 +4711,16 @@ async fn run_on_desktop(
     let primary = &config.display;
     let overlay = hooks.as_ref().map(|hooks| hooks.overlay.clone()).unwrap_or_default();
     let executor = DesktopCommandExecutor::new(config.clone(), Arc::clone(&overlay))?;
-    let desktop_overlay = (on_desktop && opts.desktop_overlay)
-        .then(|| start_desktop_overlay(primary, &overlay, hooks.as_ref().map(|hooks| &hooks.observe)))
-        .flatten();
+    let report: OverlayReport = {
+        let observe = hooks.as_ref().map(|hooks| Arc::clone(&hooks.observe));
+        let (video, preview) = (!opts.no_video, opts.launcher);
+        Arc::new(move |state| report_screen_overlay(state, video, preview, observe.as_ref()))
+    };
+    let desktop_overlay = screen_overlay(on_desktop, opts.desktop_overlay, &report, |lost| {
+        let window = DesktopOverlay::start(primary, Arc::clone(&overlay), lost)?;
+        let backend = window.backend();
+        Ok((window, backend))
+    });
 
     info!(
         display_width = primary.width,
@@ -4840,6 +4922,7 @@ pub(crate) mod tests {
     mod ghost;
     mod inbound_audio;
     mod recording;
+    mod screen_overlay;
 
     use std::io;
     use std::sync::Mutex;
