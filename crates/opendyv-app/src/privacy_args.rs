@@ -20,7 +20,7 @@ pub struct PrivacyArgs {
           help = "Show only apps and windows an allow rule covers, saved ones included, hiding the rest and refusing input to them (repeatable)")]
     allow_apps: Vec<AppMatcher>,
     #[arg(long = "allow-title", value_name = "GLOB", value_parser = parse_title, help_heading = "Privacy",
-          help = "Show only windows whose title matches GLOB, with any --allow-app apps (repeatable)")]
+          help = "Show only windows whose title matches GLOB, with --allow-app apps and saved allow rules (repeatable)")]
     allow_titles: Vec<String>,
     #[arg(long = "mask-region", value_name = "X,Y,W,H[:LABEL]", value_parser = parse_region, help_heading = "Privacy",
           help = "Hide a region of the display, in fractions of its size, and refuse input there (repeatable)")]
