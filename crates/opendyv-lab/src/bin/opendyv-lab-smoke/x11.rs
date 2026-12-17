@@ -21,6 +21,11 @@ pub const TOOLS: &[&str] =
     &["Xvfb", "openbox", "xcompmgr", "xprop", "xdpyinfo", "xwininfo", "xwd", "xdotool", "wmctrl"];
 
 pub fn start(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
+    start_server(supervisor, context)?;
+    start_openbox(supervisor, context)
+}
+
+fn start_server(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let display = start_xvfb(supervisor, context)?;
     supervisor.set_env("DISPLAY", &display);
     supervisor.set_env("XDG_SESSION_TYPE", "x11");
@@ -43,7 +48,10 @@ pub fn start(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         probe.primary.scale_factor,
         probe.primary.is_primary,
     ));
+    Ok(())
+}
 
+fn start_openbox(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     supervisor.start("openbox", "openbox", ["--sm-disable"])?;
     supervisor.wait_for(context.timeout, "openbox to manage the screen", |supervisor, until| {
         let output = supervisor.try_run("xprop", ["-root", "_NET_SUPPORTING_WM_CHECK"], until)?;
@@ -69,7 +77,13 @@ pub fn start(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
 }
 
 pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
-    start(supervisor, context)?;
+    start_server(supervisor, context)?;
+    crate::windows::verify(supervisor, context, false)?;
+    (context.say)(
+        "window tracking (x11 bare): stacking, bounds and override-redirect popups read, focus reported unknown",
+    );
+    start_openbox(supervisor, context)?;
+    crate::windows::verify(supervisor, context, true)?;
     crate::gui::verify(supervisor, context, capture_screen, close_gui)?;
 
     let log_path = supervisor.dir().join("lab-x11.jsonl");

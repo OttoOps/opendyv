@@ -13,6 +13,8 @@ mod supervisor;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
+mod windows;
+#[cfg(target_os = "linux")]
 mod x11;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -144,6 +146,12 @@ mod linux {
 
         #[arg(long, hide = true)]
         force_backend: Option<String>,
+
+        #[arg(long, hide = true)]
+        fixture_out: Option<PathBuf>,
+
+        #[arg(long, hide = true)]
+        fixture_wm: bool,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -160,6 +168,10 @@ mod linux {
         ProbeInput,
         #[value(name = "probe-diagnostics", hide = true)]
         ProbeDiagnostics,
+        #[value(name = "probe-windows", hide = true)]
+        ProbeWindows,
+        #[value(name = "window-fixture", hide = true)]
+        WindowFixture,
     }
 
     impl Session {
@@ -173,6 +185,8 @@ mod linux {
                 Session::ProbeCapture => "probe-capture",
                 Session::ProbeInput => "probe-input",
                 Session::ProbeDiagnostics => "probe-diagnostics",
+                Session::ProbeWindows => "probe-windows",
+                Session::WindowFixture => "window-fixture",
             }
         }
 
@@ -180,7 +194,12 @@ mod linux {
             match self {
                 Session::X11 => x11::TOOLS,
                 Session::Wayland | Session::Ghost | Session::Fork => wayland::TOOLS,
-                Session::ProbeDisplays | Session::ProbeCapture | Session::ProbeInput | Session::ProbeDiagnostics => &[],
+                Session::ProbeDisplays
+                | Session::ProbeCapture
+                | Session::ProbeInput
+                | Session::ProbeDiagnostics
+                | Session::ProbeWindows
+                | Session::WindowFixture => &[],
             }
         }
     }
@@ -974,6 +993,12 @@ mod linux {
         if args.session == Session::ProbeDiagnostics {
             return crate::input_verify::run_probe_diagnostics();
         }
+        if args.session == Session::ProbeWindows {
+            return crate::windows::run_probe_windows();
+        }
+        if args.session == Session::WindowFixture {
+            return crate::windows::run_fixture(args.fixture_out.as_deref(), args.fixture_wm);
+        }
         if args.session == Session::ProbeInput {
             let Some(socket) = args.control_socket.as_deref() else {
                 eprintln!("probe-input requires --control-socket");
@@ -1050,9 +1075,12 @@ mod linux {
                 Session::Wayland => wayland::run(supervisor, &context),
                 Session::Ghost => crate::e2e::ghost::run(supervisor, &context),
                 Session::Fork => crate::e2e::fork::run(supervisor, &context),
-                Session::ProbeDisplays | Session::ProbeCapture | Session::ProbeInput | Session::ProbeDiagnostics => {
-                    unreachable!("handled before supervisor setup")
-                }
+                Session::ProbeDisplays
+                | Session::ProbeCapture
+                | Session::ProbeInput
+                | Session::ProbeDiagnostics
+                | Session::ProbeWindows
+                | Session::WindowFixture => unreachable!("handled before supervisor setup"),
             }
         });
         let cleanup = supervisor.as_mut().map(Supervisor::shutdown).unwrap_or_default();
