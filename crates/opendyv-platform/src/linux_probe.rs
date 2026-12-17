@@ -263,6 +263,12 @@ pub fn probe_portal_window_lens() -> bool {
     }
 }
 
+/// Passively probes the XDG Desktop Portal on Linux without activating D-Bus services.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_portal_passive() -> LinuxPortalProbe {
+    live::probe_portal()
+}
+
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_screencast_properties(
     version: Option<u32>,

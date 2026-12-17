@@ -11,6 +11,8 @@ mod gui;
 #[cfg(target_os = "linux")]
 mod input_verify;
 #[cfg(target_os = "linux")]
+mod picker;
+#[cfg(target_os = "linux")]
 mod supervisor;
 #[cfg(target_os = "linux")]
 mod sway_windows;
@@ -179,6 +181,12 @@ mod linux {
         WindowFixture,
         #[value(name = "sway-window-fixture", hide = true)]
         SwayWindowFixture,
+        #[value(name = "picker-x11-fixture", hide = true)]
+        PickerX11Fixture,
+        #[value(name = "picker-sway-fixture", hide = true)]
+        PickerSwayFixture,
+        #[value(name = "probe-x11-grabs", hide = true)]
+        ProbeX11Grabs,
         #[value(name = "probe-overlay", hide = true)]
         ProbeOverlay,
     }
@@ -198,6 +206,9 @@ mod linux {
                 Session::ProbeWindows => "probe-windows",
                 Session::WindowFixture => "window-fixture",
                 Session::SwayWindowFixture => "sway-window-fixture",
+                Session::PickerX11Fixture => "picker-x11-fixture",
+                Session::PickerSwayFixture => "picker-sway-fixture",
+                Session::ProbeX11Grabs => "probe-x11-grabs",
                 Session::ProbeOverlay => "probe-overlay",
             }
         }
@@ -214,6 +225,9 @@ mod linux {
                 | Session::ProbeWindows
                 | Session::WindowFixture
                 | Session::SwayWindowFixture
+                | Session::PickerX11Fixture
+                | Session::PickerSwayFixture
+                | Session::ProbeX11Grabs
                 | Session::ProbeOverlay => &[],
             }
         }
@@ -1021,6 +1035,15 @@ mod linux {
         if args.session == Session::SwayWindowFixture {
             return crate::sway_windows::run_fixture(args.fixture_out.as_deref());
         }
+        if args.session == Session::PickerX11Fixture {
+            return crate::picker::run_x11_fixture(args.fixture_out.as_deref());
+        }
+        if args.session == Session::PickerSwayFixture {
+            return crate::picker::run_sway_fixture(args.fixture_out.as_deref());
+        }
+        if args.session == Session::ProbeX11Grabs {
+            return crate::picker::run_probe_x11_grabs();
+        }
         if args.session == Session::ProbeOverlay {
             return gnome::run_probe_overlay();
         }
@@ -1108,6 +1131,9 @@ mod linux {
                 | Session::ProbeWindows
                 | Session::WindowFixture
                 | Session::SwayWindowFixture
+                | Session::PickerX11Fixture
+                | Session::PickerSwayFixture
+                | Session::ProbeX11Grabs
                 | Session::ProbeOverlay => unreachable!("handled before supervisor setup"),
             }
         });

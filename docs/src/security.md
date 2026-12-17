@@ -361,9 +361,12 @@ before anything is sent to it:
   leave sensitive details out of it. A load error can quote text from the file,
   including rule and region IDs. Their summary fields and counts report rule and
   region presence without naming them, any window, or custom secret patterns.
-  `opendyv privacy list` stays local and sanitizes tracked window titles and
-  identities to strip terminal escape sequences, control characters and Unicode
-  bidirectional overrides, and never prints custom secret patterns. The MCP
+  `opendyv privacy list` and `opendyv privacy pick` stay local and sanitize
+  tracked window titles and identities to strip terminal escape sequences,
+  control characters and Unicode bidirectional overrides, and never print
+  custom secret patterns. On unsupported Wayland compositors, `pick`'s fallback
+  app list reads only current-user executable basenames and installed
+  `.desktop` metadata (never process command lines or environments). The MCP
   `opendyv_doctor` tool leaves out the file, its status and error, and the
   profile.
 - Other output carries no redaction promise, including `opendyv auth status`,

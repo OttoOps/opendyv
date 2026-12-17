@@ -1120,3 +1120,107 @@ fn list_and_status_read_live_sway_windows_classify_rules_and_sanitize_titles() {
     server.join().unwrap();
     wl_server.join().unwrap();
 }
+
+#[test]
+fn privacy_pick_unsupported_wayland_returns_actionable_fallback_without_hanging_or_editing() {
+    let temp = TempDirGuard::new("opendyv-privacy-pick-unsup");
+    let config_dir = temp.path().join("config");
+    let data_dir = temp.path().join("xdg-data");
+    let apps_dir = data_dir.join("applications");
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::write(
+        apps_dir.join("org.example.Vault.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Example Vault\nExec=/usr/bin/example-vault %u\nStartupWMClass=ExampleVault\n",
+    )
+    .unwrap();
+
+    // Simulate an unsupported Wayland compositor (WAYLAND_DISPLAY set, SWAYSOCK unset).
+    let mut cmd = isolated_privacy_cmd(temp.path(), &config_dir);
+    cmd.env("XDG_SESSION_TYPE", "wayland")
+        .env("WAYLAND_DISPLAY", "wayland-nonexistent")
+        .env("XDG_DATA_HOME", &data_dir)
+        .env("XDG_DATA_DIRS", &data_dir)
+        .args(["privacy", "pick", "--block", "--json"]);
+
+    let output = cmd.output().expect("run opendyv privacy pick");
+    assert!(!output.status.success(), "unsupported compositor pick must exit nonzero");
+    assert!(
+        !config_dir.join("preferences.json").exists(),
+        "unsupported pick --block must not create or modify preferences.json"
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: Value = serde_json::from_str(&stdout).expect("pick --json emits valid JSON");
+    assert_eq!(report["outcome"], "unsupported");
+    assert_eq!(report["saved"], false);
+    assert_eq!(report["fallback"]["portal_window_lens"]["command"], "opendyv run --app-lens portal");
+    let apps = report["fallback"]["apps"].as_array().expect("fallback apps array");
+    let vault =
+        apps.iter().find(|entry| entry["app_id"] == "org.example.Vault").expect("synthetic .desktop entry discovered");
+    assert_eq!(vault["name"], "Example Vault");
+    assert_eq!(vault["wm_class"], "ExampleVault");
+    assert_eq!(vault["executable"], "example-vault");
+    assert_eq!(vault["rule_spec"], "app_id=org.example.Vault");
+
+    // Human mode also exits promptly with portal App Lens and app list guidance, and no edits for --allow.
+    let mut human_cmd = isolated_privacy_cmd(temp.path(), &config_dir);
+    human_cmd
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("WAYLAND_DISPLAY", "wayland-nonexistent")
+        .env("XDG_DATA_HOME", &data_dir)
+        .env("XDG_DATA_DIRS", &data_dir)
+        .args(["privacy", "pick", "--allow"]);
+    let human = human_cmd.output().expect("run opendyv privacy pick human");
+    assert!(!human.status.success());
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(stderr.contains("opendyv run --app-lens portal"), "{stderr}");
+    assert!(stderr.contains("Example Vault"), "{stderr}");
+    assert!(stderr.contains("opendyv privacy allow-app app_id=org.example.Vault"), "{stderr}");
+    assert!(!config_dir.join("preferences.json").exists());
+}
+
+#[test]
+fn privacy_pick_validates_flags_and_preferences_before_arming() {
+    let temp = TempDirGuard::new("opendyv-privacy-pick-validate");
+    let config_dir = temp.path().join("config");
+
+    // --block and --allow conflict.
+    let conflict = isolated_privacy_cmd(temp.path(), &config_dir)
+        .args(["privacy", "pick", "--block", "--allow"])
+        .output()
+        .expect("run conflict");
+    assert!(!conflict.status.success());
+
+    // --title requires --block or --allow.
+    let title_only = isolated_privacy_cmd(temp.path(), &config_dir)
+        .args(["privacy", "pick", "--title", "*Secret*"])
+        .output()
+        .expect("run title only");
+    assert!(!title_only.status.success());
+
+    // Unknown profile fails closed before arming.
+    let unknown = isolated_privacy_cmd(temp.path(), &config_dir)
+        .args(["privacy", "pick", "--block", "--profile", "DoesNotExist"])
+        .output()
+        .expect("run unknown profile");
+    assert!(!unknown.status.success());
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(stderr.contains("unknown privacy profile"), "{stderr}");
+    assert!(!config_dir.join("preferences.json").exists());
+
+    // Corrupt preferences.json fails closed before arming and leaves file untouched.
+    fs::create_dir_all(&config_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let prefs_path = config_dir.join("preferences.json");
+    let corrupt = "{ not valid json";
+    write_private_file(&prefs_path, corrupt);
+    for args in [&["privacy", "pick"][..], &["privacy", "pick", "--block"][..]] {
+        let failed = isolated_privacy_cmd(temp.path(), &config_dir).args(args).output().expect("run corrupt prefs");
+        assert!(!failed.status.success(), "corrupt preferences must fail closed for {args:?}");
+        assert_eq!(fs::read_to_string(&prefs_path).unwrap(), corrupt);
+    }
+}

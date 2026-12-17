@@ -250,6 +250,15 @@ impl Supervisor {
         self.env.get(OsStr::new(key)).map(OsString::as_os_str)
     }
 
+    pub fn env_vars(&self) -> &BTreeMap<OsString, OsString> {
+        &self.env
+    }
+
+    pub fn take_exit_status(&mut self, pid: i32) -> Option<i32> {
+        self.reap();
+        self.exited.remove(&pid)
+    }
+
     fn command<I, S>(&self, program: &OsStr, args: I, extra_env: &[(&str, &str)], handed_fd: Option<RawFd>) -> Command
     where
         I: IntoIterator<Item = S>,

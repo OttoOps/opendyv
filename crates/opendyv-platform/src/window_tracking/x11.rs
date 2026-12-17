@@ -130,6 +130,14 @@ impl X11WindowReader {
     }
 
     pub(crate) fn read<C: Connection>(&self, conn: &C, displays: &[DisplayInfo]) -> Result<WindowQuery, String> {
+        Ok(self.read_with_frames(conn, displays)?.0)
+    }
+
+    pub(crate) fn read_with_frames<C: Connection>(
+        &self,
+        conn: &C,
+        displays: &[DisplayInfo],
+    ) -> Result<(WindowQuery, BTreeMap<WindowId, Window>), String> {
         let taken_at = Instant::now();
         let (root, children, managed) = self.read_root(conn)?;
         let candidates = self.read_top_levels(conn, &children)?;
@@ -175,7 +183,13 @@ impl X11WindowReader {
             }
         }
         top_levels.retain(|top_level| !top_level.clients.is_empty());
-        Ok(assemble(&root, &top_levels, displays, taken_at))
+        let mut frame_by_client = BTreeMap::new();
+        for top_level in &top_levels {
+            for client in &top_level.clients {
+                frame_by_client.insert(WindowId(u64::from(client.id)), top_level.id);
+            }
+        }
+        Ok((assemble(&root, &top_levels, displays, taken_at), frame_by_client))
     }
 
     fn read_root<C: Connection>(&self, conn: &C) -> Result<(RootState, Vec<Window>, bool), String> {

@@ -444,7 +444,9 @@ async fn main() -> Result<ExitCode> {
             | Commands::Mcp(_)
             | Commands::Doctor { json: true }
             | Commands::Privacy(
-                privacy_cli::Command::Status { json: true, .. } | privacy_cli::Command::List { json: true, .. }
+                privacy_cli::Command::Status { json: true, .. }
+                    | privacy_cli::Command::List { json: true, .. }
+                    | privacy_cli::Command::Pick { json: true, .. },
             )
     ) {
         update::cli_notice();
@@ -518,7 +520,7 @@ async fn main() -> Result<ExitCode> {
             }
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
-        Commands::Privacy(command) => privacy_cli::run(command)?,
+        Commands::Privacy(command) => return privacy_cli::run(command),
     }
 
     Ok(ExitCode::SUCCESS)

@@ -1241,6 +1241,9 @@ or has unsafe permissions on Unix.
 ```sh
 opendyv privacy status --json
 opendyv privacy list
+opendyv privacy pick
+opendyv privacy pick --block --profile Coding
+opendyv privacy pick --allow --title "*Docs*" --profile Single-App
 opendyv privacy block-app app_id=org.example.Vault
 opendyv privacy block-app firefox --title "*Private*" --profile Coding
 opendyv privacy allow-app app_id=org.example.Editor --title "*Docs*" --profile Single-App
@@ -1296,6 +1299,28 @@ opendyv privacy unblock-app org.example.Vault
   other profiles. Pass `--title GLOB` to remove only rules matching that title
   pattern. Exits nonzero without modifying preferences if no saved block rule
   matches, and notes any enabled preset that still blocks the app.
+- `opendyv privacy pick [--block | --allow] [--title GLOB] [--profile NAME] [--json]`:
+  interactively click a window to inspect its local identity (`app_id`,
+  `wm_class`, `wm_instance`, `executable`, `bundle_id`, and sanitized local
+  title) and optionally persist a `deny` (`--block`) or `allow` (`--allow`)
+  rule in `preferences.json` using the same locked save and empty deny mask
+  label rules as `block-app` and `allow-app`. `--title GLOB` requires `--block`
+  or `--allow`. On X11, opendyv grabs the pointer and keyboard with a crosshair
+  cursor; on Sway/wlroots (and ghost desktops), it maps a temporary opaque
+  `wlr-layer-shell` selection overlay across outputs showing only tracked
+  top-level windows (so untracked popups or layer surfaces cannot occlude the
+  clicked target, and mid-click layout changes are rejected as ambiguous). In
+  both cases the picker consumes both press and release without forwarding the
+  click or cancellation to the target window, resolves the clicked top-level
+  client via the window tracker, and releases its grabs or overlay on selection,
+  Esc, right click, errors, or interruption. Cancellation, empty desktop clicks,
+  ambiguous targets, or windows with no stable app identity exit nonzero without
+  modifying `preferences.json`. On unsupported Wayland compositors (such as
+  GNOME or KDE), `pick` exits promptly without hanging or editing preferences
+  and offers both XDG ScreenCast portal App Lens
+  (`opendyv run --app-lens portal`) and a local list of running processes
+  (current user, executable basename only) and installed `.desktop`
+  applications.
 
 ## Environment variables
 

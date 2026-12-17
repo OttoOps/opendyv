@@ -1,17 +1,22 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use opendyv_platform::{
     AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, DisplayDiscovery, DisplayInfo,
-    InputGate, InputGateConfig, KnownWindows, MaskStyle, PlatformError, PolicyEdit, PolicyOrigin, PolicyRefusal,
-    PrivacyPolicy, PrivacyPolicyHandle, PrivacyProfile, ProtectedSet, ProtectionReason, RegionKind, RegionMask,
-    ResolveContext, RuleMode, RuleScope, SensitiveAppPreset, Shield, WindowId, WindowIdentity, WindowInfo, WindowRect,
-    WindowSnapshot, WindowSource, WindowTrackingCapability, WindowTrackingProbe, WindowType, list_displays_detailed,
-    probe_portal_window_lens, snapshot_window_tracking,
+    FallbackAppEntry, FallbackAppSource, InputGate, InputGateConfig, KnownWindows, MaskStyle, PickOptions, PickOutcome,
+    PickedWindow, PickerCancellation, PickerFallback, PlatformError, PolicyEdit, PolicyOrigin, PolicyRefusal,
+    PortalWindowLensFallback, PrivacyPolicy, PrivacyPolicyHandle, PrivacyProfile, ProtectedSet, ProtectionReason,
+    RegionKind, RegionMask, ResolveContext, RuleMode, RuleScope, SensitiveAppPreset, Shield, WindowId, WindowIdentity,
+    WindowInfo, WindowRect, WindowSnapshot, WindowSource, WindowTrackingCapability, WindowTrackingProbe, WindowType,
+    list_displays_detailed, pick_window, probe_portal_window_lens, snapshot_window_tracking,
 };
 use serde::Serialize;
 
@@ -80,9 +85,27 @@ pub enum Command {
         #[arg(long, value_name = "NAME", value_parser = ParseProfile)]
         profile: Option<PrivacyProfile>,
     },
+    /// Interactively click a window to inspect its local identity and optionally block or allow it
+    Pick {
+        /// Permanently block the picked application in saved privacy preferences
+        #[arg(long, conflicts_with = "allow", group = "persist")]
+        block: bool,
+        /// Permanently allow the picked application in saved privacy preferences
+        #[arg(long, conflicts_with = "block", group = "persist")]
+        allow: bool,
+        /// Narrow the saved rule to windows whose title matches GLOB (* and ?)
+        #[arg(long, value_name = "GLOB", value_parser = parse_title, requires = "persist")]
+        title: Option<String>,
+        /// Save to a specific saved or built-in profile instead of the active profile
+        #[arg(long, value_name = "NAME", value_parser = ParseProfile)]
+        profile: Option<PrivacyProfile>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
-pub fn run(command: Command) -> Result<()> {
+pub fn run(command: Command) -> Result<ExitCode> {
     let path = preferences_path()?;
     match command {
         Command::Status { profile, json } => {
@@ -100,7 +123,7 @@ pub fn run(command: Command) -> Result<()> {
             } else {
                 print!("{}", format_status_human(&report));
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::List { profile, json } => {
             let (probe, snapshot) = snapshot_window_tracking();
@@ -111,22 +134,49 @@ pub fn run(command: Command) -> Result<()> {
             } else {
                 print!("{}", format_list_human(&report));
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::BlockApp { name, title, profile } => {
             let outcome = save_app_rule(&path, profile.as_ref(), &name, title.as_deref(), RuleMode::Deny)?;
             print!("{}", format_save_outcome(&outcome));
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::AllowApp { name, title, profile } => {
             let outcome = save_app_rule(&path, profile.as_ref(), &name, title.as_deref(), RuleMode::Allow)?;
             print!("{}", format_save_outcome(&outcome));
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::UnblockApp { name, title, profile } => {
             let outcome = unblock_app(&path, profile.as_ref(), &name, title.as_deref())?;
             print!("{}", format_unblock_outcome(&outcome));
-            Ok(())
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Pick { block, allow, title, profile, json } => {
+            let mode = if block {
+                Some(RuleMode::Deny)
+            } else if allow {
+                Some(RuleMode::Allow)
+            } else {
+                None
+            };
+            // Validate saved preferences and requested profile before grabbing the pointer/overlay.
+            let _ = load_selected(&path, profile.as_ref())?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let _interrupt_guard = install_interrupt_flag(Arc::clone(&cancel));
+            let options = PickOptions::default().with_cancel(cancel).with_on_ready(|| {
+                let _ = writeln!(std::io::stderr(), "Click a window to target (Esc or right-click to cancel)...");
+                let _ = std::io::stderr().flush();
+            });
+            let outcome = pick_window(options)?;
+            let report = handle_pick_outcome(&path, profile.as_ref(), mode, title.as_deref(), outcome)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if report.is_success() {
+                print!("{}", format_pick_human(&report, mode));
+            } else {
+                eprint!("{}", format_pick_human(&report, mode));
+            }
+            Ok(if report.is_success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
         }
     }
 }
@@ -1317,6 +1367,470 @@ fn format_unblock_outcome(outcome: &UnblockOutcome) -> String {
     out
 }
 
+const MAX_HUMAN_FALLBACK_SECTION: usize = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PickReportOutcome {
+    Picked,
+    Cancelled,
+    NoTarget,
+    Ambiguous,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PickedWindowReport {
+    pub id: WindowId,
+    pub source: WindowSource,
+    pub app_id: Option<String>,
+    pub wm_class: Option<String>,
+    pub wm_instance: Option<String>,
+    pub executable: Option<String>,
+    pub bundle_id: Option<String>,
+    pub title: Option<String>,
+    pub pid: Option<u32>,
+    pub workspace: Option<String>,
+    pub window_type: WindowType,
+    pub bounds: WindowRect,
+    pub is_self: bool,
+    pub is_notification: bool,
+    pub is_auth_prompt: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_spec: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PickSavedReport {
+    profile: PrivacyProfile,
+    mode: RuleMode,
+    spec: String,
+    added: usize,
+    enabled_existing: usize,
+    already_enabled: usize,
+    app_policy_mode: AppPolicyMode,
+    mask_unknown_windows: bool,
+    deny_rules_present: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    matching_presets: Vec<SensitiveAppPreset>,
+}
+
+impl From<SaveOutcome> for PickSavedReport {
+    fn from(outcome: SaveOutcome) -> Self {
+        Self {
+            profile: outcome.profile,
+            mode: outcome.mode,
+            spec: outcome.spec,
+            added: outcome.added,
+            enabled_existing: outcome.enabled_existing,
+            already_enabled: outcome.already_enabled,
+            app_policy_mode: outcome.app_policy_mode,
+            mask_unknown_windows: outcome.mask_unknown_windows,
+            deny_rules_present: outcome.deny_rules_present,
+            matching_presets: outcome.matching_presets,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct FallbackAppReport {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wm_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+    pub sources: Vec<FallbackAppSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_spec: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PickerFallbackReport {
+    pub reason: String,
+    pub portal_window_lens: PortalWindowLensFallback,
+    pub apps: Vec<FallbackAppReport>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PickReport {
+    outcome: PickReportOutcome,
+    saved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cancellation: Option<PickerCancellation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<PickedWindowReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<PickSavedReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback: Option<PickerFallbackReport>,
+}
+
+impl PickReport {
+    fn is_success(&self) -> bool {
+        self.outcome == PickReportOutcome::Picked
+    }
+}
+
+/// Converts a picked window's preferred stable identity into a single-field `AppMatcher`.
+/// Shared between `opendyv privacy pick` and GUI confirmation flows.
+pub(crate) fn app_matcher_from_picked(picked: &PickedWindow) -> Option<AppMatcher> {
+    let (field_name, value) = picked.primary_identity_spec()?;
+    let field = match field_name {
+        "app_id" => AppField::AppId,
+        "wm_class" => AppField::WmClass,
+        "executable" => AppField::Executable,
+        "bundle_id" => AppField::BundleId,
+        _ => return None,
+    };
+    Some(AppMatcher { field: Some(field), value: value.to_owned() })
+}
+
+/// Converts a fallback application entry into a single-field `AppMatcher`.
+/// Shared between CLI fallback suggestions and GUI unsupported-compositor pickers.
+#[allow(dead_code)]
+pub(crate) fn app_matcher_from_fallback(entry: &FallbackAppEntry) -> Option<AppMatcher> {
+    let matcher = entry.primary_app_match()?;
+    if let Some(app_id) = matcher.app_id {
+        Some(AppMatcher { field: Some(AppField::AppId), value: app_id })
+    } else if let Some(wm_class) = matcher.wm_class {
+        Some(AppMatcher { field: Some(AppField::WmClass), value: wm_class })
+    } else {
+        matcher.executable.map(|executable| AppMatcher { field: Some(AppField::Executable), value: executable })
+    }
+}
+
+/// Produces a sanitized local-only representation of a picked window safe for CLI or GUI display.
+pub(crate) fn sanitize_picked_window(picked: &PickedWindow) -> PickedWindowReport {
+    let rule_spec =
+        picked.primary_identity_spec().map(|(field, value)| format!("{field}={}", sanitize_local_text(value)));
+    PickedWindowReport {
+        id: picked.id,
+        source: picked.source,
+        app_id: picked.app_id.as_deref().map(sanitize_local_text),
+        wm_class: picked.wm_class.as_deref().map(sanitize_local_text),
+        wm_instance: picked.wm_instance.as_deref().map(sanitize_local_text),
+        executable: picked.executable.as_deref().map(sanitize_local_text),
+        bundle_id: picked.bundle_id.as_deref().map(sanitize_local_text),
+        title: picked.title.as_deref().map(sanitize_local_text),
+        pid: picked.pid,
+        workspace: picked.workspace.as_deref().map(sanitize_local_text),
+        window_type: picked.window_type,
+        bounds: picked.bounds,
+        is_self: picked.is_self,
+        is_notification: picked.is_notification,
+        is_auth_prompt: picked.is_auth_prompt,
+        rule_spec,
+    }
+}
+
+/// Produces a sanitized local-only representation of an unsupported-compositor fallback payload.
+pub(crate) fn sanitize_picker_fallback(fallback: &PickerFallback) -> PickerFallbackReport {
+    PickerFallbackReport {
+        reason: sanitize_local_text(&fallback.reason),
+        portal_window_lens: PortalWindowLensFallback {
+            available: fallback.portal_window_lens.available,
+            activatable: fallback.portal_window_lens.activatable,
+            command: sanitize_local_text(&fallback.portal_window_lens.command),
+            note: sanitize_local_text(&fallback.portal_window_lens.note),
+        },
+        apps: fallback
+            .apps
+            .iter()
+            .map(|entry| FallbackAppReport {
+                name: sanitize_local_text(&entry.name),
+                app_id: entry.app_id.as_deref().map(sanitize_local_text),
+                wm_class: entry.wm_class.as_deref().map(sanitize_local_text),
+                executable: entry.executable.as_deref().map(sanitize_local_text),
+                sources: entry.sources.clone(),
+                pid_count: entry.pid_count,
+                rule_spec: entry.primary_cli_spec().map(|spec| sanitize_local_text(&spec)),
+            })
+            .collect(),
+    }
+}
+
+fn handle_pick_outcome(
+    path: &Path,
+    profile: Option<&PrivacyProfile>,
+    mode: Option<RuleMode>,
+    title: Option<&str>,
+    outcome: PickOutcome,
+) -> Result<PickReport> {
+    match outcome {
+        PickOutcome::Picked(picked) => {
+            let window = sanitize_picked_window(&picked);
+            let Some(matcher) = app_matcher_from_picked(&picked) else {
+                return Ok(PickReport {
+                    outcome: PickReportOutcome::Ambiguous,
+                    saved: false,
+                    cancellation: None,
+                    reason: Some(
+                        "the picked window has no stable app identity \
+                         (app_id, bundle_id, wm_class or executable); no preferences were changed"
+                            .into(),
+                    ),
+                    window: Some(window),
+                    rule: None,
+                    fallback: None,
+                });
+            };
+            if let Some(rule_mode) = mode {
+                let saved = save_app_rule(path, profile, &matcher, title, rule_mode)?;
+                return Ok(PickReport {
+                    outcome: PickReportOutcome::Picked,
+                    saved: true,
+                    cancellation: None,
+                    reason: None,
+                    window: Some(window),
+                    rule: Some(saved.into()),
+                    fallback: None,
+                });
+            }
+            Ok(PickReport {
+                outcome: PickReportOutcome::Picked,
+                saved: false,
+                cancellation: None,
+                reason: None,
+                window: Some(window),
+                rule: None,
+                fallback: None,
+            })
+        }
+        PickOutcome::Cancelled(reason) => Ok(PickReport {
+            outcome: PickReportOutcome::Cancelled,
+            saved: false,
+            cancellation: Some(reason),
+            reason: Some(format!("window selection cancelled ({}); no preferences were changed", reason.label())),
+            window: None,
+            rule: None,
+            fallback: None,
+        }),
+        PickOutcome::NoTarget { reason } => Ok(PickReport {
+            outcome: PickReportOutcome::NoTarget,
+            saved: false,
+            cancellation: None,
+            reason: Some(sanitize_local_text(&reason)),
+            window: None,
+            rule: None,
+            fallback: None,
+        }),
+        PickOutcome::Ambiguous { reason } => Ok(PickReport {
+            outcome: PickReportOutcome::Ambiguous,
+            saved: false,
+            cancellation: None,
+            reason: Some(sanitize_local_text(&reason)),
+            window: None,
+            rule: None,
+            fallback: None,
+        }),
+        PickOutcome::Unsupported(fallback) => Ok(PickReport {
+            outcome: PickReportOutcome::Unsupported,
+            saved: false,
+            cancellation: None,
+            reason: Some(sanitize_local_text(&fallback.reason)),
+            window: None,
+            rule: None,
+            fallback: Some(sanitize_picker_fallback(&fallback)),
+        }),
+    }
+}
+
+fn format_pick_human(report: &PickReport, requested_mode: Option<RuleMode>) -> String {
+    let suggested_cmd = match requested_mode {
+        Some(RuleMode::Allow) => "allow-app",
+        Some(RuleMode::Deny) | None => "block-app",
+    };
+    let mut out = String::new();
+    match report.outcome {
+        PickReportOutcome::Picked => {
+            if let Some(window) = &report.window {
+                let source = match window.source {
+                    WindowSource::X11 => "x11",
+                    WindowSource::Sway => "sway",
+                };
+                let _ = writeln!(out, "Picked window {} ({source})", window.id);
+                if let Some(app_id) = &window.app_id {
+                    let _ = writeln!(out, "  app_id      : {app_id}");
+                }
+                if let Some(wm_class) = &window.wm_class {
+                    let _ = writeln!(out, "  wm_class    : {wm_class}");
+                }
+                if let Some(wm_instance) = &window.wm_instance {
+                    let _ = writeln!(out, "  wm_instance : {wm_instance}");
+                }
+                if let Some(executable) = &window.executable {
+                    let _ = writeln!(out, "  executable  : {executable}");
+                }
+                if let Some(bundle_id) = &window.bundle_id {
+                    let _ = writeln!(out, "  bundle_id   : {bundle_id}");
+                }
+                if let Some(title) = &window.title
+                    && !title.is_empty()
+                {
+                    let _ = writeln!(out, "  title       : {title} (local only)");
+                }
+                if let Some(pid) = window.pid {
+                    let _ = writeln!(out, "  pid         : {pid}");
+                }
+                if let Some(workspace) = &window.workspace {
+                    let _ = writeln!(out, "  workspace   : {workspace}");
+                }
+                if let Some(spec) = &window.rule_spec
+                    && report.rule.is_none()
+                {
+                    let _ = writeln!(out, "  rule target : {spec}");
+                }
+            }
+            if let Some(rule) = &report.rule {
+                let outcome = SaveOutcome {
+                    profile: rule.profile.clone(),
+                    mode: rule.mode,
+                    spec: rule.spec.clone(),
+                    added: rule.added,
+                    enabled_existing: rule.enabled_existing,
+                    already_enabled: rule.already_enabled,
+                    app_policy_mode: rule.app_policy_mode,
+                    mask_unknown_windows: rule.mask_unknown_windows,
+                    deny_rules_present: rule.deny_rules_present,
+                    matching_presets: rule.matching_presets.clone(),
+                };
+                out.push_str(&format_save_outcome(&outcome));
+            }
+        }
+        PickReportOutcome::Cancelled => {
+            if let Some(reason) = &report.reason {
+                let _ = writeln!(out, "{reason}");
+            }
+        }
+        PickReportOutcome::NoTarget | PickReportOutcome::Ambiguous => {
+            if let Some(reason) = &report.reason {
+                let _ = writeln!(out, "{reason}");
+            }
+            if let Some(window) = &report.window {
+                let _ = writeln!(out, "Picked window {} had no usable app identifier.", window.id);
+            }
+        }
+        PickReportOutcome::Unsupported => {
+            let _ = writeln!(out, "Interactive window picking is unavailable on this desktop.");
+            if let Some(fallback) = &report.fallback {
+                let _ = writeln!(out, "  Reason: {}", fallback.reason);
+                let _ = writeln!(out, "\nAlternative 1 - Share a single window via XDG ScreenCast App Lens:");
+                let portal = &fallback.portal_window_lens;
+                let portal_state = if portal.available {
+                    "ready"
+                } else if portal.activatable {
+                    "D-Bus activatable"
+                } else {
+                    "unavailable"
+                };
+                let _ = writeln!(out, "  Portal  : {portal_state} ({})", portal.note);
+                let _ = writeln!(out, "  Command : {}", portal.command);
+
+                let _ = writeln!(
+                    out,
+                    "\nAlternative 2 - Target an app by name from running processes and installed .desktop entries ({}):",
+                    fallback.apps.len()
+                );
+                if fallback.apps.is_empty() {
+                    let _ = writeln!(out, "  (no running processes or installed .desktop applications found)");
+                } else {
+                    let running: Vec<&FallbackAppReport> = fallback
+                        .apps
+                        .iter()
+                        .filter(|app| app.sources.contains(&FallbackAppSource::RunningProcess))
+                        .collect();
+                    let installed_only: Vec<&FallbackAppReport> = fallback
+                        .apps
+                        .iter()
+                        .filter(|app| {
+                            !app.sources.contains(&FallbackAppSource::RunningProcess)
+                                && app.sources.contains(&FallbackAppSource::InstalledDesktop)
+                        })
+                        .collect();
+                    let write_entries = |out: &mut String, heading: &str, list: &[&FallbackAppReport]| {
+                        if list.is_empty() {
+                            return;
+                        }
+                        let _ = writeln!(out, "  {heading} ({}):", list.len());
+                        for app in list.iter().take(MAX_HUMAN_FALLBACK_SECTION) {
+                            let source_tags = app
+                                .sources
+                                .iter()
+                                .map(|source| match source {
+                                    FallbackAppSource::RunningProcess => "running",
+                                    FallbackAppSource::InstalledDesktop => "desktop",
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            if let Some(spec) = &app.rule_spec {
+                                let _ = writeln!(
+                                    out,
+                                    "    [{source_tags}] {} -> opendyv privacy {suggested_cmd} {spec}",
+                                    app.name
+                                );
+                            } else {
+                                let _ = writeln!(out, "    [{source_tags}] {}", app.name);
+                            }
+                        }
+                        if list.len() > MAX_HUMAN_FALLBACK_SECTION {
+                            let extra = list.len() - MAX_HUMAN_FALLBACK_SECTION;
+                            let _ = writeln!(out, "    ... and {extra} more (pass `--json` for the full list)");
+                        }
+                    };
+                    write_entries(&mut out, "Running", &running);
+                    write_entries(&mut out, "Installed .desktop applications", &installed_only);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+struct InterruptGuard {
+    ids: Vec<signal_hook_registry::SigId>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook_registry::unregister(id);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn install_interrupt_flag(cancel: Arc<AtomicBool>) -> InterruptGuard {
+    let mut ids = Vec::new();
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        let flag = Arc::clone(&cancel);
+        // SAFETY: closure only sets an AtomicBool, which is async-signal-safe.
+        if let Ok(id) = unsafe {
+            signal_hook_registry::register(sig, move || {
+                flag.store(true, Ordering::Release);
+            })
+        } {
+            ids.push(id);
+        }
+    }
+    InterruptGuard { ids }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct InterruptGuard;
+
+#[cfg(not(target_os = "linux"))]
+fn install_interrupt_flag(_cancel: Arc<AtomicBool>) -> InterruptGuard {
+    InterruptGuard
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1657,5 +2171,168 @@ mod tests {
         assert!(non_authoritative.is_none());
         let report = build_list(&path, None, probe, Some(&snapshot), non_authoritative.as_deref()).unwrap();
         assert!(report.windows.iter().all(|w| w.status == WindowStatus::Unknown), "{:?}", report.windows);
+    }
+
+    #[test]
+    fn handle_pick_outcome_persists_block_and_allow_and_sanitizes_titles() {
+        let dir = private_dir();
+        let path = dir.path().join("preferences.json");
+
+        let picked = PickedWindow {
+            id: WindowId(0x201),
+            source: WindowSource::Sway,
+            app_id: Some("org.example.Vault".into()),
+            wm_class: None,
+            wm_instance: None,
+            executable: Some("vault".into()),
+            bundle_id: None,
+            title: Some("\x1b]0;spoof\x07Secret \u{202e}Vault".into()),
+            pid: Some(4242),
+            bounds: WindowRect::new(10, 20, 400, 300),
+            workspace: Some("1".into()),
+            window_type: WindowType::Normal,
+            is_self: false,
+            is_notification: false,
+            is_auth_prompt: false,
+        };
+
+        // 1. Inspect-only pick does not create preferences.json and sanitizes title.
+        let inspect = handle_pick_outcome(&path, None, None, None, PickOutcome::Picked(picked.clone())).unwrap();
+        assert!(inspect.is_success());
+        assert!(!inspect.saved);
+        assert!(!path.exists());
+        let win = inspect.window.as_ref().unwrap();
+        assert_eq!(win.title.as_deref(), Some("Secret Vault"));
+        assert_eq!(win.rule_spec.as_deref(), Some("app_id=org.example.Vault"));
+
+        // 2. --block persists a single deny rule with empty mask label and optional title glob.
+        let blocked = handle_pick_outcome(
+            &path,
+            Some(&PrivacyProfile::Coding),
+            Some(RuleMode::Deny),
+            Some("*Private*"),
+            PickOutcome::Picked(picked.clone()),
+        )
+        .unwrap();
+        assert!(blocked.is_success());
+        assert!(blocked.saved);
+        let prefs = Preferences::load(&path).unwrap().unwrap();
+        let coding = prefs.profile(&PrivacyProfile::Coding).unwrap();
+        let added_rule = coding
+            .app_rules
+            .iter()
+            .find(|rule| rule.matcher.app_id.as_deref() == Some("org.example.Vault"))
+            .expect("picked Vault deny rule saved in Coding");
+        assert_eq!(added_rule.mode, RuleMode::Deny);
+        assert!(added_rule.label.is_empty());
+        assert_eq!(added_rule.matcher.title_glob.as_deref(), Some("*Private*"));
+        let coding_count = coding.app_rules.len();
+
+        // 3. --allow persists an allow rule for an X11 WM_CLASS window without disturbing Coding.
+        let x11_picked = PickedWindow {
+            id: WindowId(0x305),
+            source: WindowSource::X11,
+            app_id: None,
+            wm_class: Some("ExampleEditor".into()),
+            wm_instance: Some("example-editor".into()),
+            executable: Some("editor".into()),
+            bundle_id: None,
+            title: Some("Notes".into()),
+            pid: Some(5000),
+            bounds: WindowRect::new(0, 0, 640, 480),
+            workspace: Some("0".into()),
+            window_type: WindowType::Normal,
+            is_self: false,
+            is_notification: false,
+            is_auth_prompt: false,
+        };
+        let allowed = handle_pick_outcome(
+            &path,
+            Some(&PrivacyProfile::SingleApp),
+            Some(RuleMode::Allow),
+            None,
+            PickOutcome::Picked(x11_picked),
+        )
+        .unwrap();
+        assert!(allowed.is_success());
+        assert!(allowed.saved);
+        let prefs2 = Preferences::load(&path).unwrap().unwrap();
+        assert_eq!(prefs2.profile(&PrivacyProfile::Coding).unwrap().app_rules.len(), coding_count);
+        let single = prefs2.profile(&PrivacyProfile::SingleApp).unwrap();
+        assert_eq!(single.app_rules.len(), 1);
+        assert_eq!(single.app_rules[0].mode, RuleMode::Allow);
+        assert_eq!(single.app_rules[0].matcher.wm_class.as_deref(), Some("ExampleEditor"));
+    }
+
+    #[test]
+    fn handle_pick_outcome_never_edits_on_cancel_ambiguity_no_target_missing_id_or_unsupported() {
+        let dir = private_dir();
+        let path = dir.path().join("preferences.json");
+
+        let nameless = PickedWindow {
+            id: WindowId(0x99),
+            source: WindowSource::X11,
+            app_id: None,
+            wm_class: None,
+            wm_instance: None,
+            executable: None,
+            bundle_id: None,
+            title: Some("Untitled".into()),
+            pid: None,
+            bounds: WindowRect::new(0, 0, 100, 100),
+            workspace: None,
+            window_type: WindowType::Normal,
+            is_self: false,
+            is_notification: false,
+            is_auth_prompt: false,
+        };
+
+        let cases = [
+            PickOutcome::Cancelled(PickerCancellation::Escape),
+            PickOutcome::Cancelled(PickerCancellation::RightClick),
+            PickOutcome::Cancelled(PickerCancellation::Interrupted),
+            PickOutcome::NoTarget { reason: "clicked background".into() },
+            PickOutcome::Ambiguous { reason: "ambiguous popup".into() },
+            PickOutcome::Picked(nameless),
+            PickOutcome::Unsupported(PickerFallback {
+                reason: "unsupported compositor".into(),
+                portal_window_lens: PortalWindowLensFallback {
+                    available: true,
+                    activatable: false,
+                    command: "opendyv run --app-lens portal".into(),
+                    note: "ready".into(),
+                },
+                apps: vec![FallbackAppEntry {
+                    name: "KeePassXC".into(),
+                    app_id: Some("org.keepassxc.KeePassXC".into()),
+                    wm_class: Some("KeePassXC".into()),
+                    executable: Some("keepassxc".into()),
+                    sources: vec![FallbackAppSource::InstalledDesktop],
+                    pid_count: None,
+                }],
+            }),
+        ];
+
+        for outcome in cases {
+            for mode in [None, Some(RuleMode::Deny), Some(RuleMode::Allow)] {
+                let report = handle_pick_outcome(&path, None, mode, None, outcome.clone()).unwrap();
+                assert!(!report.is_success(), "expected failure for {outcome:?} (mode={mode:?})");
+                assert!(!report.saved, "must not save for {outcome:?} (mode={mode:?})");
+                assert!(!path.exists(), "preferences.json must not be created for {outcome:?} (mode={mode:?})");
+            }
+        }
+
+        // Verify fallback app matcher conversion for shared GUI reuse.
+        let fallback_entry = FallbackAppEntry {
+            name: "KeePassXC".into(),
+            app_id: Some("org.keepassxc.KeePassXC".into()),
+            wm_class: Some("KeePassXC".into()),
+            executable: Some("keepassxc".into()),
+            sources: vec![FallbackAppSource::RunningProcess, FallbackAppSource::InstalledDesktop],
+            pid_count: Some(1),
+        };
+        let matcher = app_matcher_from_fallback(&fallback_entry).unwrap();
+        assert_eq!(matcher.field, Some(AppField::AppId));
+        assert_eq!(matcher.value, "org.keepassxc.KeePassXC");
     }
 }

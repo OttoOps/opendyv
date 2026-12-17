@@ -123,6 +123,7 @@ pub fn start_target(supervisor: &mut Supervisor, context: &Context, invert: bool
 pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let (runtime, mut input, _portal_relay) = start(supervisor, context)?;
     crate::sway_windows::verify(supervisor, context)?;
+    crate::picker::verify_sway(supervisor, context, &mut input)?;
     crate::gui::verify(supervisor, context, capture_screen, close_gui)?;
     verify_interrupts(supervisor, context, &runtime, &input)?;
     let (mut log, barrier_sock) = start_target(supervisor, context, false)?;
