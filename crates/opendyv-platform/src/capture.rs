@@ -438,6 +438,9 @@ impl H264ScreenCapturer {
         &mut self,
         cancel: Option<&AtomicBool>,
     ) -> Result<EncodedVideoFrame, PlatformError> {
+        if let Some(stage) = &mut self.privacy {
+            stage.before_capture(&self.display, self.fps);
+        }
         let captured_at = Instant::now();
         let showed_before = self.desktop.as_ref().is_some_and(OverlayLink::shows_annotations);
         let (mut frame, received, newest, returned) = {

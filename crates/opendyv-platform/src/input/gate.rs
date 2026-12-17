@@ -507,26 +507,9 @@ impl PrivacyGate {
             excluded_workspaces: &scope.excluded_workspaces,
             excluded_displays: &scope.excluded_displays,
         };
-        let mut set = ProtectedSet::resolve(policy, snapshot.as_deref(), &context)
+        let set = ProtectedSet::resolve(policy, snapshot.as_deref(), &context)
             .map_err(|_| PlatformError::Blocked(BlockReason::WindowTrackingUnavailable))?;
-        let focus = policy.input_gates.confirm_on_password_field && is_keyboard(cmd);
-        let masks = policy.shields.mask_password_fields;
-        let mut password = None;
-        if focus || masks {
-            let unavailable = |_| PlatformError::Blocked(BlockReason::MaskSourceUnavailable);
-            let query = Query::windows(masks, focus, &set, snapshot.as_deref(), context.max_snapshot_age)
-                .map_err(unavailable)?;
-            if passwords.as_ref().is_none_or(|(last, at, _)| last != &query || at.elapsed() > context.max_snapshot_age)
-            {
-                let reading = provider.read_passwords(query.clone()).map_err(unavailable)?;
-                *passwords = Some((query, now, reading));
-            }
-            if let Some((_, _, reading)) = passwords {
-                set.add_passwords(&reading.rects);
-                password = Some(&*reading);
-            }
-        }
-        let view = View {
+        let mut view = View {
             set,
             snapshot: snapshot.clone().filter(|_| tracking),
             frame,
@@ -536,17 +519,38 @@ impl PrivacyGate {
             max_age: self.privacy.max_snapshot_age,
             noted: RefCell::default(),
         };
-        let checked = if is_keyboard(cmd) {
-            view.check_focus()
+        if is_keyboard(cmd)
+            && let Err(error) = view
+                .check_focus()
                 .and_then(|()| view.check_lens_focus())
                 .and_then(|()| self.check_chords(cmd, policy, input))
-        } else if view.is_spatial() {
-            self.spans(cmd, input)
+        {
+            *self.noted.lock().unwrap_or_else(|e| e.into_inner()) = view.noted.take();
+            return Err(error);
+        }
+        let focus = policy.input_gates.confirm_on_password_field && is_keyboard(cmd);
+        let masks = policy.shields.mask_password_fields;
+        let mut password = None;
+        if focus || masks {
+            let unavailable = |_| PlatformError::Blocked(BlockReason::MaskSourceUnavailable);
+            let query = Query::windows(masks, focus, &view.set, snapshot.as_deref(), context.max_snapshot_age)
+                .map_err(unavailable)?;
+            if passwords.as_ref().is_none_or(|(last, at, _)| last != &query || at.elapsed() > context.max_snapshot_age)
+            {
+                let reading = provider.read_passwords(query.clone()).map_err(unavailable)?;
+                *passwords = Some((query, now, reading));
+            }
+            if let Some((_, _, reading)) = passwords {
+                view.set.add_passwords(&reading.rects);
+                password = Some(&*reading);
+            }
+        }
+        if !is_keyboard(cmd)
+            && view.is_spatial()
+            && let Err(error) = self
+                .spans(cmd, input)
                 .and_then(|spans| spans.into_iter().try_for_each(|(from, to)| view.check_path(path(from, to))))
-        } else {
-            Ok(())
-        };
-        if let Err(error) = checked {
+        {
             *self.noted.lock().unwrap_or_else(|e| e.into_inner()) = view.noted.take();
             return Err(error);
         }
@@ -2118,6 +2122,17 @@ mod tests {
             gated.take_events(),
             [DriverEvent::Text("n".into()), DriverEvent::Key { key: Key::Shift, direction: Direction::Release }]
         );
+    }
+
+    #[tokio::test]
+    async fn denied_focus_precedes_password_confirmation() {
+        let mut policy = deny_vault();
+        policy.input_gates.confirm_on_password_field = true;
+        let gated = Gated::new(policy);
+        gated.show(vec![focused(WindowInfo { pid: Some(7), ..vault() })]);
+        gated.provider.set_password_reading(Err(crate::privacy::ProbeError));
+        refused(&gated.line("press enter").await, "denied_app");
+        assert!(gated.take_events().is_empty());
     }
 
     #[tokio::test]

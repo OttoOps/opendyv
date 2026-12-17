@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{MaskSource, SourceFault, Unavailable};
@@ -37,39 +38,59 @@ impl Query {
         snapshot: Option<&WindowSnapshot>,
         limit: Duration,
     ) -> Result<Self, ProbeError> {
-        let mut query = Self { masks, focus, ..Self::default() };
-        let relative = masks && needs_origins();
-        if relative || focus || set.has_protected_windows() {
+        let mut query =
+            Self { masks, focus, origins: (masks && needs_origins()).then(BTreeMap::new), ..Self::default() };
+        query.block(set)?;
+        if query.origins.is_some() || focus || !query.blocked.is_empty() {
             let snapshot = snapshot.ok_or(ProbeError)?;
             snapshot.check_fresh(Instant::now(), limit).map_err(|_| ProbeError)?;
             if focus {
                 let focused = snapshot.focused().map_err(|_| ProbeError)?.filter(|w| w.is_shown()).ok_or(ProbeError)?;
-                query.target = Some((focused.id, focused.pid.filter(|&pid| pid != 0).ok_or(ProbeError)?));
+                let pid = focused.pid.filter(|&pid| pid != 0 && !query.blocked.contains(&pid)).ok_or(ProbeError)?;
+                query.target = Some((focused.id, pid));
             }
-            for window in snapshot.windows().iter().filter(|w| set.window(w.id).is_some()) {
-                query.blocked.insert(window.pid.filter(|&pid| pid != 0).ok_or(ProbeError)?);
-            }
-            if query.target.is_some_and(|(_, pid)| query.blocked.contains(&pid)) {
-                return Err(ProbeError);
-            }
-            if relative {
-                query.origins = Some(BTreeMap::new());
-            }
-            for window in snapshot.windows().iter().filter(|w| w.is_shown()) {
-                let Some(pid) = window.pid else { continue };
-                if query.blocked.contains(&pid) {
-                    if set.window(window.id).is_none() {
-                        query.siblings.push(window.bounds);
-                    }
-                } else if let Some(origins) = &mut query.origins {
-                    origins
-                        .entry(pid)
-                        .or_default()
-                        .push(window.client_origin.unwrap_or((window.bounds.x, window.bounds.y)));
+            query.positions(snapshot, set);
+        }
+        Ok(query)
+    }
+
+    pub(super) fn capture(
+        current: &ProtectedSet,
+        recent: &[Arc<WindowSnapshot>],
+        captured: &ProtectedSet,
+        bracket: &[Arc<WindowSnapshot>],
+    ) -> Result<Self, ProbeError> {
+        let mut query = Self { masks: true, origins: needs_origins().then(BTreeMap::new), ..Self::default() };
+        query.block(current)?;
+        query.block(captured)?;
+        for snapshot in recent.iter().chain(bracket) {
+            query.positions(snapshot, captured);
+        }
+        Ok(query)
+    }
+
+    fn block(&mut self, set: &ProtectedSet) -> Result<(), ProbeError> {
+        for pid in set.protected_processes() {
+            self.blocked.insert(pid.filter(|&pid| pid != 0).ok_or(ProbeError)?);
+        }
+        Ok(())
+    }
+
+    fn positions(&mut self, snapshot: &WindowSnapshot, set: &ProtectedSet) {
+        for window in snapshot.windows().iter().filter(|w| w.is_shown()) {
+            let Some(pid) = window.pid else { continue };
+            if self.blocked.contains(&pid) {
+                if set.window(window.id).is_none() && !self.siblings.contains(&window.bounds) {
+                    self.siblings.push(window.bounds);
+                }
+            } else if let Some(origins) = &mut self.origins {
+                let origin = window.client_origin.unwrap_or((window.bounds.x, window.bounds.y));
+                let positions = origins.entry(pid).or_default();
+                if !positions.contains(&origin) {
+                    positions.push(origin);
                 }
             }
         }
-        Ok(query)
     }
 }
 
@@ -94,7 +115,7 @@ pub(crate) struct Probe {
     #[cfg(target_os = "linux")]
     worker: std::sync::OnceLock<Option<linux::Worker>>,
     #[cfg(test)]
-    pub(crate) fixture: std::sync::Mutex<Option<Result<Reading, ProbeError>>>,
+    pub(crate) fixture: std::sync::Mutex<std::collections::VecDeque<Result<Reading, ProbeError>>>,
 }
 
 impl Probe {
@@ -104,8 +125,14 @@ impl Probe {
 
     pub(super) fn read(&self, query: Query) -> Result<Reading, ProbeError> {
         #[cfg(test)]
-        if let Some(reading) = self.fixture.lock().unwrap().clone() {
-            return reading;
+        {
+            let mut fixture = self.fixture.lock().unwrap();
+            if fixture.len() > 1 {
+                return fixture.pop_front().unwrap();
+            }
+            if let Some(reading) = fixture.front() {
+                return reading.clone();
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -360,18 +387,22 @@ mod linux {
                 ..WindowInfo::default()
             };
             let now = Instant::now();
-            let snapshot = WindowSnapshot::new(
-                1,
-                WindowQuery {
-                    windows: vec![window(1, 0, true), window(2, 100, false)],
-                    taken_at: now,
-                    capability: WindowTrackingCapability::Full,
-                    shown_workspaces: vec![],
-                    focus_known: true,
-                    popups_known: true,
-                },
-            )
-            .unwrap();
+            let snapshot = |serial, windows| {
+                Arc::new(
+                    WindowSnapshot::new(
+                        serial,
+                        WindowQuery {
+                            windows,
+                            taken_at: now,
+                            capability: WindowTrackingCapability::Full,
+                            shown_workspaces: vec![],
+                            focus_known: true,
+                            popups_known: true,
+                        },
+                    )
+                    .unwrap(),
+                )
+            };
             let mut policy = PrivacyPolicy::default();
             policy.shields.mask_self = true;
             let context = ResolveContext {
@@ -392,8 +423,12 @@ mod linux {
                 excluded_workspaces: &Default::default(),
                 excluded_displays: &[],
             };
-            let set = ProtectedSet::resolve(&policy, Some(&snapshot), &context).unwrap();
-            Query::windows(true, false, &set, Some(&snapshot), BUDGET).unwrap()
+            let before = snapshot(1, vec![window(1, 0, true), window(2, 100, false)]);
+            let latest = snapshot(2, vec![window(2, 100, false)]);
+            let bracket = [before, latest.clone()];
+            let captured = ProtectedSet::resolve_bracket(&policy, &bracket, &context).unwrap();
+            let current = ProtectedSet::resolve(&policy, Some(&latest), &context).unwrap();
+            Query::capture(&current, &[latest], &captured, &bracket).unwrap()
         }
 
         #[test]
