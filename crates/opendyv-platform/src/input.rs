@@ -1455,6 +1455,9 @@ impl DesktopCommandExecutor {
         }
         let _ = self.release_worker_held(false).await;
         self.signal_keys.released();
+        if let Some(gate) = &self.gate {
+            gate.sent();
+        }
     }
 
     async fn release_worker_held(&self, for_shutdown: bool) -> Result<(), PlatformError> {
@@ -1553,11 +1556,14 @@ impl DesktopCommandExecutor {
         approvals: &[InputApproval],
     ) -> InputOutcome {
         let started = Instant::now();
+        let is_input = is_input_command(&cmd.kind);
         let claim = consent::Claim::take(command_id, approvals);
         let consent = claim.consent(self.gate.as_ref().and_then(|gate| gate.last_sent()));
-        self.await_windows(&consent, cancellation).await;
+        if is_input && cmd.kind != CommandKind::Release {
+            self.await_windows(&consent, cancellation).await;
+        }
         let res = self.execute_inner(cmd, cancellation, &consent).await;
-        if let Some(gate) = &self.gate {
+        if is_input && let Some(gate) = &self.gate {
             gate.sent();
         }
         let res = match res {
@@ -4573,5 +4579,151 @@ mod tests {
                 DriverEvent::Key { key: Key::Control, direction: Direction::Release },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn annotations_skip_window_settle_while_input_commands_keep_privacy_gate() {
+        use crate::privacy::{
+            PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyProfile, SensitiveAppPreset,
+        };
+        use crate::window_tracking::{
+            WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshotPublisher, WindowTracker,
+            WindowTrackingCapability,
+        };
+        use opendyv_protocol::{InkCommand, InkGesture, InkTool};
+
+        struct StaticTracker {
+            app_id: &'static str,
+        }
+        impl WindowTracker for StaticTracker {
+            fn capability(&self) -> WindowTrackingCapability {
+                WindowTrackingCapability::Full
+            }
+            fn query(&self) -> Result<WindowQuery, String> {
+                Ok(WindowQuery {
+                    taken_at: Instant::now(),
+                    capability: WindowTrackingCapability::Full,
+                    windows: vec![WindowInfo {
+                        id: WindowId(1),
+                        title: Some("Window".into()),
+                        app_id: Some(self.app_id.into()),
+                        bounds: WindowRect { x: 0, y: 0, width: 1280, height: 720 },
+                        is_visible: true,
+                        is_focused: true,
+                        ..WindowInfo::default()
+                    }],
+                    shown_workspaces: vec![],
+                    focus_known: true,
+                    popups_known: true,
+                })
+            }
+        }
+
+        for dry_run in [false, true] {
+            let mut policy = PrivacyPolicy::default();
+            policy.presets.insert(SensitiveAppPreset::PasswordManagers);
+            let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap();
+            let publisher = WindowSnapshotPublisher::new();
+            publisher.refresh(&StaticTracker { app_id: "editor" });
+            let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(publisher.clone()));
+
+            let overlay = Arc::new(OverlayState::new());
+            let state = Arc::new(Mutex::new(MockDriverState::default()));
+            let state_clone = Arc::clone(&state);
+            let factory: DriverFactory = Box::new(move |_| {
+                Ok((
+                    Box::new(MockDriver { state: state_clone, x11_mode: false }) as Box<dyn InputDriver>,
+                    CoordMode::WaylandLogical,
+                ))
+            });
+            let exec = DesktopCommandExecutor::new_with_driver_factory(
+                ExecutorConfig {
+                    dry_run,
+                    display: test_display(),
+                    ghost: None,
+                    force_backend: Some(InputBackendKind::Enigo),
+                    privacy: Some(InputPrivacy {
+                        provider,
+                        max_snapshot_age: Duration::from_millis(500),
+                        settle: FOCUS_SETTLE,
+                    }),
+                },
+                Arc::clone(&overlay),
+                factory,
+                CoordMode::WaylandLogical,
+            )
+            .unwrap();
+
+            // Even with no background window refresh thread, consecutive annotations must not wait
+            // on `await_windows` or advance `gate.sent()`.
+            let started = Instant::now();
+            for i in 0..5 {
+                let mut cmd = CommandBody::empty(CommandKind::Ink);
+                cmd.ink = Some(InkCommand {
+                    tool: InkTool::Pen,
+                    gesture: InkGesture::Stroke,
+                    color: Some("#0000ff".into()),
+                    size: Some(3.0),
+                    speed: None,
+                    points: vec![
+                        CommandPoint { x: 100.0 + i as f64 * 10.0, y: 100.0 },
+                        CommandPoint { x: 150.0 + i as f64 * 10.0, y: 100.0 },
+                    ],
+                    text: None,
+                });
+                let res = exec.execute(&format!("ink-{i}"), &cmd).await;
+                assert!(res.ok, "annotation failed in dry_run={dry_run}: {:?}", res.error);
+            }
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < FOCUS_SETTLE,
+                "annotations stalled on window settle (dry_run={dry_run}): {elapsed:?} >= {FOCUS_SETTLE:?}"
+            );
+            assert_eq!(overlay.snapshot().len(), 5);
+            assert!(
+                exec.gate.as_ref().and_then(|g| g.last_sent()).is_none(),
+                "annotations must not advance input settle timestamp"
+            );
+
+            let clear = exec.execute("clear", &CommandBody::empty(CommandKind::ClearAnnotations)).await;
+            assert!(clear.ok);
+            assert!(overlay.snapshot().is_empty());
+            assert!(
+                exec.gate.as_ref().and_then(|g| g.last_sent()).is_none(),
+                "clear annotations must not advance input settle timestamp"
+            );
+
+            // Real input commands still advance `gate.sent()`, respect `--dry-run`, and enforce
+            // privacy window rules.
+            let click_ok = exec.execute("c1", &parse_dsl_line("click 100,100").unwrap()).await;
+            assert!(click_ok.ok, "click failed in dry_run={dry_run}: {:?}", click_ok.error);
+            let sent_after_click = exec.gate.as_ref().and_then(|g| g.last_sent());
+            assert!(sent_after_click.is_some(), "input commands must record gate.sent() for subsequent settle checks");
+            if dry_run {
+                assert_eq!(click_ok.output.as_deref(), Some("dry-run"));
+                assert!(state.lock().unwrap().events.is_empty());
+            } else {
+                assert!(!state.lock().unwrap().events.is_empty());
+            }
+
+            // `confirm.cancel` releases held inputs via `cancel_owned_input()`, so it MUST advance
+            // `gate.sent()` so a following input command waits for a post-settle window snapshot.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let cancel_confirm = exec.execute("cc1", &CommandBody::empty(CommandKind::CancelConfirmation)).await;
+            assert!(cancel_confirm.ok);
+            let sent_after_cancel = exec.gate.as_ref().and_then(|g| g.last_sent());
+            assert!(
+                sent_after_cancel > sent_after_click,
+                "confirm.cancel releases held inputs and must advance gate.sent()"
+            );
+
+            // Switch focused window to a password manager after settle: click must be blocked.
+            tokio::time::sleep(FOCUS_SETTLE + Duration::from_millis(10)).await;
+            publisher.refresh(&StaticTracker { app_id: "org.keepassxc.KeePassXC" });
+            let click_blocked = exec.execute("c2", &parse_dsl_line("click 100,100").unwrap()).await;
+            assert!(!click_blocked.ok, "privacy gate must still block input on sensitive window");
+
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+        }
     }
 }

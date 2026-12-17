@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]
-use super::raster::{Rect, Sheet};
+use super::raster::{Rect, Sheet, coalesce_tile_mask, mark_rect_tiles};
 use super::{OverlayArea, OverlayState};
 use crate::display::{DisplayInfo, PictureSize};
 use crate::window_tracking::WindowId;
@@ -20,6 +20,8 @@ mod xwayland;
 
 #[cfg(target_os = "linux")]
 const TICK: Duration = Duration::from_millis(33);
+#[cfg(target_os = "linux")]
+const RETRY_TICK: Duration = Duration::from_millis(4);
 /// Captures can lag the compositor, so the capturer paints again only once no frame can still show
 /// the closed window.
 const HIDE_GRACE: Duration = Duration::from_millis(250);
@@ -87,10 +89,16 @@ struct Link {
     area: Mutex<Option<OverlayArea>>,
     shown_until: Mutex<Option<Instant>>,
     window: AtomicU64,
+    overlay: Option<Arc<OverlayState>>,
 }
 
 impl OverlayLink {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(picture: PictureSize) -> Self {
+        Self::new_with_overlay(picture, None)
+    }
+
+    fn new_with_overlay(picture: PictureSize, overlay: Option<Arc<OverlayState>>) -> Self {
         let link = Self(Arc::new(Link {
             showing: AtomicBool::new(false),
             hidden: Mutex::new(None),
@@ -98,6 +106,7 @@ impl OverlayLink {
             area: Mutex::new(None),
             shown_until: Mutex::new(None),
             window: AtomicU64::new(0),
+            overlay,
         }));
         link.set_picture(picture);
         link
@@ -113,13 +122,29 @@ impl OverlayLink {
 
     /// Sets the picture whose pixels drawing coordinates address.
     pub fn set_picture(&self, picture: PictureSize) {
-        self.0.picture.store(u64::from(picture.width) << 32 | u64::from(picture.height), Ordering::Release);
+        let packed = u64::from(picture.width) << 32 | u64::from(picture.height);
+        if self.0.picture.swap(packed, Ordering::AcqRel) != packed
+            && let Some(overlay) = &self.0.overlay
+        {
+            overlay.notify();
+        }
     }
 
     /// Sets where on the display the picture lies, such as the rectangle an App Lens streams, or
     /// `None` for the whole display.
     pub(crate) fn set_area(&self, area: Option<OverlayArea>) {
-        *self.0.area.lock().unwrap_or_else(|e| e.into_inner()) = area;
+        let changed = {
+            let mut slot = self.0.area.lock().unwrap_or_else(|e| e.into_inner());
+            if *slot != area {
+                *slot = area;
+                true
+            } else {
+                false
+            }
+        };
+        if changed && let Some(overlay) = &self.0.overlay {
+            overlay.notify();
+        }
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -171,7 +196,8 @@ impl OverlayLink {
 pub struct DesktopOverlay {
     link: OverlayLink,
     backend: &'static str,
-    stop: mpsc::Sender<()>,
+    overlay: Arc<OverlayState>,
+    stop: Arc<AtomicBool>,
     finished: mpsc::Receiver<()>,
 }
 
@@ -185,16 +211,21 @@ impl DesktopOverlay {
         overlay: Arc<OverlayState>,
         lost: impl FnOnce(&'static str) + Send + 'static,
     ) -> Result<Self, &'static str> {
-        let link = OverlayLink::new(PictureSize { width: display.width, height: display.height });
-        let (stop, stopped) = mpsc::channel();
+        let link = OverlayLink::new_with_overlay(
+            PictureSize { width: display.width, height: display.height },
+            Some(Arc::clone(&overlay)),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
         let (ready_tx, ready) = mpsc::sync_channel(1);
         let (done, finished) = mpsc::sync_channel(1);
         let shared = link.clone();
+        let thread_overlay = Arc::clone(&overlay);
         let display = display.clone();
         thread::Builder::new()
             .name("opendyv-overlay".into())
             .spawn(move || {
-                let closed = run(&display, overlay, &shared, &stopped, &ready_tx);
+                let closed = run(&display, thread_overlay, &shared, &stopped, &ready_tx);
                 shared.show(false);
                 if let Some(reason) = closed {
                     lost(reason);
@@ -207,11 +238,12 @@ impl DesktopOverlay {
             Ok(Ok(backend)) => backend,
             Ok(Err(reason)) => return Err(reason),
             Err(_) => {
-                let _ = stop.send(());
+                stop.store(true, Ordering::Release);
+                overlay.notify();
                 return Err(NO_ANSWER);
             }
         };
-        Ok(Self { link, backend, stop, finished })
+        Ok(Self { link, backend, overlay, stop, finished })
     }
 
     pub fn backend(&self) -> &'static str {
@@ -225,7 +257,8 @@ impl DesktopOverlay {
 
 impl Drop for DesktopOverlay {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        self.stop.store(true, Ordering::Release);
+        self.overlay.notify();
         if self.finished.recv_timeout(STOP_TIMEOUT).is_err() {
             tracing::warn!("Desktop overlay window did not close in time");
         }
@@ -235,13 +268,7 @@ impl Drop for DesktopOverlay {
 type Ready = mpsc::SyncSender<Result<&'static str, &'static str>>;
 
 #[cfg(not(target_os = "linux"))]
-fn run(
-    _: &DisplayInfo,
-    _: Arc<OverlayState>,
-    _: &OverlayLink,
-    _: &mpsc::Receiver<()>,
-    ready: &Ready,
-) -> Option<&'static str> {
+fn run(_: &DisplayInfo, _: Arc<OverlayState>, _: &OverlayLink, _: &AtomicBool, ready: &Ready) -> Option<&'static str> {
     let _ = ready.send(Err(NOT_LINUX));
     None
 }
@@ -259,8 +286,8 @@ trait Surface {
     }
     /// Handles pending events; returns `true` when the window must be drawn again in full.
     fn pump(&mut self) -> Result<bool, &'static str>;
-    /// Shows `sheet`, whose `dirty` area changed; returns `false` to be asked again later.
-    fn present(&mut self, sheet: &Sheet, dirty: Rect) -> Result<bool, &'static str>;
+    /// Shows `sheet`, whose `dirty` areas changed; returns `false` to be asked again later.
+    fn present(&mut self, sheet: &Sheet, dirty: &[Rect]) -> Result<bool, &'static str>;
 }
 
 #[cfg(target_os = "linux")]
@@ -283,7 +310,7 @@ fn run(
     display: &DisplayInfo,
     overlay: Arc<OverlayState>,
     link: &OverlayLink,
-    stop: &mpsc::Receiver<()>,
+    stop: &AtomicBool,
     ready: &Ready,
 ) -> Option<&'static str> {
     let (mut surface, backend) = match open(display) {
@@ -297,9 +324,9 @@ fn run(
         return None;
     }
     link.set_window(surface.x11_window());
-    let mut sheet = Sheet::new(overlay);
+    let mut sheet = Sheet::new(Arc::clone(&overlay));
     let mut shown = None;
-    let outcome = show(surface.as_mut(), &mut sheet, link, stop, &mut shown);
+    let outcome = show(backend, surface.as_mut(), &mut sheet, &overlay, link, stop, &mut shown);
     drop(surface);
     link.set_window(None);
     let reason = outcome.err()?;
@@ -317,33 +344,76 @@ fn run(
 /// as it does after a close.
 #[cfg(target_os = "linux")]
 fn show(
+    backend: &'static str,
     surface: &mut dyn Surface,
     sheet: &mut Sheet,
+    overlay: &OverlayState,
     link: &OverlayLink,
-    stop: &mpsc::Receiver<()>,
+    stop: &AtomicBool,
     shown: &mut Option<Instant>,
 ) -> Result<(), &'static str> {
-    let mut pending: Option<Rect> = None;
+    let mut pending: Vec<Rect> = Vec::new();
+    let mut pending_full = false;
     let mut held = false;
     let mut hidden = false;
+    let mut presented_revision = 0u64;
     loop {
         let checked = Instant::now();
         let repaint = surface.pump()?;
+        let seen = overlay.wake_seq();
         let (width, height) = surface.size();
+        let raster_start = Instant::now();
         let changed = sheet.update_within(width, height, link.picture(), link.area());
-        let whole = Rect { x: 0, y: 0, width, height };
-        for area in [changed, repaint.then_some(whole)].into_iter().flatten() {
-            pending = Some(pending.map_or(area, |old| union(old, area)));
-        }
-        if let Some(dirty) = pending
-            && surface.present(sheet, dirty)?
-        {
-            pending = None;
-            held = sheet.has_drawings();
-            if !held {
-                *shown = None;
+        let raster_ms = raster_start.elapsed().as_millis() as u64;
+        if repaint && width > 0 && height > 0 {
+            pending.clear();
+            pending.push(Rect { x: 0, y: 0, width, height });
+            pending_full = true;
+        } else if !changed.is_empty() && !pending_full {
+            if pending.is_empty() {
+                pending = changed;
+            } else {
+                pending.extend(changed);
+                let (tiles_x, tiles_y) = sheet.tile_grid();
+                if tiles_x > 0 && tiles_y > 0 {
+                    let mut mask = vec![false; tiles_x * tiles_y];
+                    for &rect in &pending {
+                        mark_rect_tiles(&mut mask, tiles_x, tiles_y, rect);
+                    }
+                    pending = coalesce_tile_mask(&mask, tiles_x, tiles_y, width, height);
+                }
             }
-            link.show(true);
+        }
+        if !pending.is_empty() {
+            let present_start = Instant::now();
+            if surface.present(sheet, &pending)? {
+                let present_ms = present_start.elapsed().as_millis() as u64;
+                let revision = sheet.revision();
+                if revision > presented_revision {
+                    presented_revision = revision;
+                    let revision_to_present_ms = sheet.updated_at().map(|at| at.elapsed().as_millis() as u64);
+                    let dirty_pixels: usize = pending.iter().map(|r| r.width * r.height).sum();
+                    tracing::debug!(
+                        target: "opendyv_platform::overlay",
+                        event = "overlay_presented",
+                        backend,
+                        revision,
+                        revision_to_present_ms,
+                        raster_ms,
+                        present_ms,
+                        dirty_rects = pending.len(),
+                        dirty_pixels,
+                        "Presented desktop overlay revision (local surface submission; compositor scanout follows)"
+                    );
+                }
+                pending.clear();
+                pending_full = false;
+                held = sheet.has_drawings();
+                if !held {
+                    *shown = None;
+                }
+                link.show(true);
+            }
         }
         if surface.visible() {
             hidden = false;
@@ -357,19 +427,21 @@ fn show(
             }
             link.hide(Instant::now());
         }
-        match stop.recv_timeout(TICK) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            _ => return Ok(()),
+        let wait = if pending.is_empty() { TICK } else { RETRY_TICK };
+        if overlay.wait_for_change(seen, wait, stop) {
+            return Ok(());
         }
     }
 }
 
+#[cfg(test)]
 #[cfg(target_os = "linux")]
 fn union(a: Rect, b: Rect) -> Rect {
     let (x, y) = (a.x.min(b.x), a.y.min(b.y));
     Rect { x, y, width: (a.x + a.width).max(b.x + b.width) - x, height: (a.y + a.height).max(b.y + b.height) - y }
 }
 
+#[cfg(test)]
 #[cfg(target_os = "linux")]
 fn intersection(a: Rect, b: Rect) -> Option<Rect> {
     let (x, y) = (a.x.max(b.x), a.y.max(b.y));
@@ -421,7 +493,7 @@ mod tests {
             if self.pumps == 3 { Err("gone") } else { Ok(false) }
         }
 
-        fn present(&mut self, _: &Sheet, _: Rect) -> Result<bool, &'static str> {
+        fn present(&mut self, _: &Sheet, _: &[Rect]) -> Result<bool, &'static str> {
             self.presents
         }
     }
@@ -456,11 +528,14 @@ mod tests {
             overlay.apply_command(&fill);
         }
         let link = OverlayLink::new(PictureSize { width: 64, height: 36 });
-        let (_running, stop) = mpsc::channel();
+        let stop = AtomicBool::new(false);
         let mut shown = None;
         let started = Instant::now();
         let mut surface = Flaky { pumps: 0, presents, clears: cleared.then(|| Arc::clone(&overlay)), hides };
-        assert!(show(&mut surface, &mut Sheet::new(overlay), &link, &stop, &mut shown).is_err());
+        assert!(
+            show("test", &mut surface, &mut Sheet::new(Arc::clone(&overlay)), &overlay, &link, &stop, &mut shown)
+                .is_err()
+        );
         (started, shown)
     }
 
@@ -525,7 +600,7 @@ mod tests {
             Ok(false)
         }
 
-        fn present(&mut self, _: &Sheet, _: Rect) -> Result<bool, &'static str> {
+        fn present(&mut self, _: &Sheet, _: &[Rect]) -> Result<bool, &'static str> {
             Ok(self.visible())
         }
     }
@@ -540,10 +615,13 @@ mod tests {
         fill.to = Some(CommandPoint { x: 0.75, y: 0.75 });
         overlay.apply_command(&fill);
         let link = OverlayLink::new(PictureSize { width: 64, height: 36 });
-        let (_running, stop) = mpsc::channel();
+        let stop = AtomicBool::new(false);
         let mut surface = Hiding { link: link.clone(), pumps: 0, hid: None, back: false, while_hidden: None };
         let mut shown = None;
-        assert!(show(&mut surface, &mut Sheet::new(overlay), &link, &stop, &mut shown).is_err());
+        assert!(
+            show("test", &mut surface, &mut Sheet::new(Arc::clone(&overlay)), &overlay, &link, &stop, &mut shown)
+                .is_err()
+        );
         let hid = surface.hid.expect("the window hid");
         let (showing, until) = surface.while_hidden.expect("the window came back");
         assert!(!showing, "the capturer left the drawings out while the window was hidden");
@@ -561,5 +639,201 @@ mod tests {
             intersection(a, Rect { x: 12, y: 0, width: 100, height: 22 }),
             Some(Rect { x: 12, y: 20, width: 3, height: 2 })
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+        type Writer = LogSink;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    type RecordedPresents = Arc<Mutex<Vec<(Instant, Vec<Rect>)>>>;
+
+    struct RecordingSurface {
+        size: (usize, usize),
+        defer_first: bool,
+        presents: RecordedPresents,
+    }
+
+    impl Surface for RecordingSurface {
+        fn size(&self) -> (usize, usize) {
+            self.size
+        }
+
+        fn pump(&mut self) -> Result<bool, &'static str> {
+            Ok(false)
+        }
+
+        fn present(&mut self, _: &Sheet, dirty: &[Rect]) -> Result<bool, &'static str> {
+            if self.defer_first {
+                self.defer_first = false;
+                return Ok(false);
+            }
+            self.presents.lock().unwrap().push((Instant::now(), dirty.to_vec()));
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn show_wakes_promptly_on_overlay_change_and_logs_privacy_safe_metrics() {
+        use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, InkCommand, InkGesture, InkTool};
+
+        let overlay = Arc::new(OverlayState::new());
+        let link = OverlayLink::new_with_overlay(PictureSize { width: 1280, height: 720 }, Some(Arc::clone(&overlay)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let presents = Arc::new(Mutex::new(Vec::new()));
+        let logs = LogSink::default();
+
+        let overlay_bg = Arc::clone(&overlay);
+        let link_bg = link.clone();
+        let stop_bg = Arc::clone(&stop);
+        let presents_bg = Arc::clone(&presents);
+        let logs_bg = logs.clone();
+        let handle = thread::spawn(move || {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(logs_bg)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let mut surface = RecordingSurface { size: (1280, 720), defer_first: false, presents: presents_bg };
+                let mut sheet = Sheet::new(Arc::clone(&overlay_bg));
+                let mut shown = None;
+                let _ = show("test-backend", &mut surface, &mut sheet, &overlay_bg, &link_bg, &stop_bg, &mut shown);
+            });
+        });
+
+        // Wait until the loop is parked in wait_for_change.
+        thread::sleep(Duration::from_millis(20));
+        presents.lock().unwrap().clear();
+
+        let secret = "SECRET_ANNOTATION_TEXT_99123";
+        let mut latencies = Vec::new();
+        for i in 0..6 {
+            thread::sleep(Duration::from_millis(11));
+            let before = presents.lock().unwrap().len();
+            let applied = Instant::now();
+            let mut cmd = CommandBody::empty(CommandKind::Ink);
+            cmd.ink = Some(InkCommand {
+                tool: if i == 0 { InkTool::Text1 } else { InkTool::Pen },
+                gesture: InkGesture::Stroke,
+                color: Some("#0000ff".into()),
+                size: Some(3.0),
+                speed: None,
+                points: if i == 0 {
+                    vec![CommandPoint { x: 321.0, y: 456.0 }]
+                } else {
+                    vec![
+                        CommandPoint { x: 100.0 + i as f64 * 25.0, y: 200.0 },
+                        CommandPoint { x: 140.0 + i as f64 * 25.0, y: 200.0 },
+                    ]
+                },
+                text: (i == 0).then(|| secret.into()),
+            });
+            overlay.apply_command(&cmd);
+
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let presented_at = loop {
+                let guard = presents.lock().unwrap();
+                if guard.len() > before {
+                    break guard[before].0;
+                }
+                drop(guard);
+                assert!(Instant::now() < deadline, "timed out waiting for overlay present #{i}");
+                thread::sleep(Duration::from_micros(200));
+            };
+            latencies.push(presented_at.saturating_duration_since(applied));
+        }
+
+        // Link picture change should also wake the thread immediately.
+        let before = presents.lock().unwrap().len();
+        let changed_at = Instant::now();
+        link.set_picture(PictureSize { width: 640, height: 360 });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let picture_presented = loop {
+            let guard = presents.lock().unwrap();
+            if guard.len() > before {
+                break guard[before].0;
+            }
+            drop(guard);
+            assert!(Instant::now() < deadline, "timed out waiting for picture-change present");
+            thread::sleep(Duration::from_micros(200));
+        };
+        latencies.push(picture_presented.saturating_duration_since(changed_at));
+
+        stop.store(true, Ordering::Release);
+        overlay.notify();
+        handle.join().unwrap();
+
+        latencies.sort();
+        let median = latencies[latencies.len() / 2];
+        assert!(
+            median < TICK / 2,
+            "overlay loop did not wake promptly on change: median={median:?}, all={latencies:?}"
+        );
+
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("overlay_presented"), "expected overlay_presented debug event, got: {output}");
+        assert!(output.contains("local surface submission"), "log must distinguish local submission from scanout");
+        assert!(!output.contains(secret), "overlay log must never leak annotation text");
+        assert!(!output.contains("321") && !output.contains("456"), "overlay log must never leak coordinates");
+    }
+
+    #[test]
+    fn show_retries_deferred_present_within_retry_tick() {
+        use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
+
+        let overlay = Arc::new(OverlayState::new());
+        let link = OverlayLink::new_with_overlay(PictureSize { width: 128, height: 72 }, Some(Arc::clone(&overlay)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let presents = Arc::new(Mutex::new(Vec::new()));
+
+        let mut fill = CommandBody::empty(CommandKind::Fill);
+        fill.from = Some(CommandPoint { x: 0.25, y: 0.25 });
+        fill.to = Some(CommandPoint { x: 0.75, y: 0.75 });
+        overlay.apply_command(&fill);
+
+        let overlay_bg = Arc::clone(&overlay);
+        let link_bg = link.clone();
+        let stop_bg = Arc::clone(&stop);
+        let presents_bg = Arc::clone(&presents);
+        let started = Instant::now();
+        let handle = thread::spawn(move || {
+            let mut surface = RecordingSurface { size: (128, 72), defer_first: true, presents: presents_bg };
+            let mut sheet = Sheet::new(Arc::clone(&overlay_bg));
+            let mut shown = None;
+            let _ = show("test-retry", &mut surface, &mut sheet, &overlay_bg, &link_bg, &stop_bg, &mut shown);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let presented_at = loop {
+            let guard = presents.lock().unwrap();
+            if !guard.is_empty() {
+                break guard[0].0;
+            }
+            drop(guard);
+            assert!(Instant::now() < deadline, "timed out waiting for deferred retry present");
+            thread::sleep(Duration::from_micros(200));
+        };
+        stop.store(true, Ordering::Release);
+        overlay.notify();
+        handle.join().unwrap();
+
+        let retry_elapsed = presented_at.saturating_duration_since(started);
+        assert!(retry_elapsed < TICK, "deferred present waited for full TICK instead of RETRY_TICK: {retry_elapsed:?}");
     }
 }

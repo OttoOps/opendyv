@@ -13,7 +13,8 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{AnnotationCapability, Rect, Sheet, Surface, intersection, union};
+use super::super::raster::{TILE_SIZE, coalesce_tile_mask, mark_rect_tiles};
+use super::{AnnotationCapability, Rect, Sheet, Surface};
 use crate::display::x11::{DeadlineStream, connect_x11_to};
 use crate::display::{DisplayInfo, OutputRect};
 
@@ -89,9 +90,12 @@ pub(super) struct X11Surface {
     msb_pixels: bool,
     mapped: bool,
     outputs_changed: bool,
-    /// Where the window can hold drawn pixels. The server keeps the rest transparent, since it
-    /// paints the window's transparent background wherever it clears it.
-    painted: Option<Rect>,
+    /// Which `TILE_SIZE` x `TILE_SIZE` tiles of the window can hold drawn pixels. The server keeps
+    /// the rest transparent, since it paints the window's transparent background wherever it clears
+    /// it.
+    painted_tiles: Vec<bool>,
+    painted_grid: (usize, usize),
+    scratch: Vec<u8>,
 }
 
 /// An X11 window's origin and size.
@@ -153,6 +157,7 @@ impl X11Surface {
         let window = conn.generate_id().map_err(|_| REFUSED)?;
         conn.create_window(32, window, screen.root, x, y, width, height, 0, WindowClass::INPUT_OUTPUT, visual, &aux)
             .map_err(|_| REFUSED)?;
+        let grid = (usize::from(width).div_ceil(TILE_SIZE), usize::from(height).div_ceil(TILE_SIZE));
         let surface = Self {
             gc: conn.generate_id().map_err(|_| REFUSED)?,
             screen_num,
@@ -166,7 +171,9 @@ impl X11Surface {
             msb_pixels: setup.image_byte_order == ImageOrder::MSB_FIRST,
             mapped: true,
             outputs_changed: false,
-            painted: None,
+            painted_tiles: vec![false; grid.0 * grid.1],
+            painted_grid: grid,
+            scratch: Vec::new(),
             conn,
         };
         surface.prepare().map_err(|_| REFUSED)?;
@@ -232,7 +239,9 @@ impl X11Surface {
         };
         place().map_err(|_| REFUSED)?;
         if (width, height) != self.size {
-            self.painted = None;
+            let grid = (usize::from(width).div_ceil(TILE_SIZE), usize::from(height).div_ceil(TILE_SIZE));
+            self.painted_grid = grid;
+            self.painted_tiles = vec![false; grid.0 * grid.1];
         }
         (self.origin, self.size) = ((x, y), (width, height));
         Ok(())
@@ -256,7 +265,7 @@ impl X11Surface {
         };
         change().map_err(|_| REFUSED)?;
         self.mapped = mapped;
-        self.painted = None;
+        self.painted_tiles.fill(false);
         Ok(())
     }
 
@@ -285,11 +294,24 @@ impl X11Surface {
         let children = self.conn.query_tree(self.root)?.reply()?.children;
         let Some(at) = children.iter().position(|&w| w == self.window) else { return Ok(()) };
         let above = &children[at + 1..];
-        if self.locker(above)?.is_some() {
+        if above.is_empty() {
             return Ok(());
         }
         let cookies = above.iter().map(|&w| self.conn.get_window_attributes(w)).collect::<Result<Vec<_>, _>>()?;
-        let covered = cookies.into_iter().any(|c| c.reply().is_ok_and(|a| a.map_state == MapState::VIEWABLE));
+        let mut covered = false;
+        for (&window, cookie) in above.iter().zip(cookies) {
+            let Ok(attributes) = cookie.reply() else { continue };
+            if attributes.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            if attributes.override_redirect
+                && let Ok(geometry) = self.conn.get_geometry(window)?.reply()
+                && self.covers((geometry.x, geometry.y, geometry.width, geometry.height))
+            {
+                return Ok(());
+            }
+            covered = true;
+        }
         if covered {
             self.conn.configure_window(self.window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
         }
@@ -304,22 +326,20 @@ impl X11Surface {
             && i32::from(y) + i32::from(height) >= top + i32::from(self.size.1)
     }
 
-    fn pixel(&self, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
-        let value = u32::from_be_bytes([a, r, g, b]);
-        if self.msb_pixels { value.to_be_bytes() } else { value.to_le_bytes() }
-    }
-
-    fn put_pixels(&self, sheet: &Sheet, dirty: Rect) -> Result<(), Box<dyn std::error::Error>> {
+    fn put_pixels(&mut self, sheet: &Sheet, dirty: Rect) -> Result<(), Box<dyn std::error::Error>> {
         let width = sheet.width();
         let pixels = sheet.rgba().as_chunks::<4>().0;
         let room = self.conn.maximum_request_bytes().saturating_sub(64) / (dirty.width * 4).max(1);
+        let msb = self.msb_pixels;
         let mut row = dirty.y;
         while row < dirty.y + dirty.height {
             let rows = room.clamp(1, dirty.y + dirty.height - row);
-            let mut data = Vec::with_capacity(rows * dirty.width * 4);
+            self.scratch.clear();
+            self.scratch.reserve(rows * dirty.width * 4);
             for y in row..row + rows {
                 for &pixel in &pixels[y * width + dirty.x..y * width + dirty.x + dirty.width] {
-                    data.extend_from_slice(&self.pixel(pixel));
+                    let value = u32::from_be_bytes([pixel[3], pixel[0], pixel[1], pixel[2]]);
+                    self.scratch.extend_from_slice(&if msb { value.to_be_bytes() } else { value.to_le_bytes() });
                 }
             }
             self.conn.put_image(
@@ -332,12 +352,49 @@ impl X11Surface {
                 row as i16,
                 0,
                 32,
-                &data,
+                &self.scratch,
             )?;
             row += rows;
         }
         Ok(())
     }
+}
+
+/// Plans minimal X11 `clear_area` and `put_image` rectangles from tile-level occupancy.
+/// Tiles transparent on both sides produce neither request.
+fn plan_tile_updates(
+    painted: &mut [bool],
+    occupied: &[bool],
+    (tiles_x, tiles_y): (usize, usize),
+    (width, height): (usize, usize),
+    dirty: &[Rect],
+) -> (Vec<Rect>, Vec<Rect>) {
+    let total = tiles_x * tiles_y;
+    if total == 0 || painted.len() != total || occupied.len() != total {
+        return (Vec::new(), Vec::new());
+    }
+    let mut dirty_mask = vec![false; total];
+    for &rect in dirty {
+        mark_rect_tiles(&mut dirty_mask, tiles_x, tiles_y, rect);
+    }
+    let mut clear_mask = vec![false; total];
+    let mut put_mask = vec![false; total];
+    for idx in 0..total {
+        if !dirty_mask[idx] {
+            continue;
+        }
+        if occupied[idx] {
+            put_mask[idx] = true;
+            painted[idx] = true;
+        } else if painted[idx] {
+            clear_mask[idx] = true;
+            painted[idx] = false;
+        }
+    }
+    (
+        coalesce_tile_mask(&clear_mask, tiles_x, tiles_y, width, height),
+        coalesce_tile_mask(&put_mask, tiles_x, tiles_y, width, height),
+    )
 }
 
 /// Without a compositing manager a 32-bit window is shown opaque, and its transparent pixels
@@ -359,18 +416,6 @@ fn compositing_manager(
     }
     let owner = conn.get_selection_owner(atom).map_err(|_| NO_ANSWER)?.reply().map_err(|_| NO_ANSWER)?.owner;
     Ok((atom, (owner != x11rb::NONE).then_some(owner)))
-}
-
-/// What to send of `dirty` to a window that can hold drawn pixels only in `painted`, for a sheet
-/// drawn only in `drawn`, and where the window can hold them afterwards. Pixels outside both are
-/// transparent on either side, so they are never sent.
-fn push_area(painted: Option<Rect>, drawn: Option<Rect>, dirty: Rect) -> (Option<Rect>, Option<Rect>) {
-    let reach = match (painted, drawn) {
-        (Some(painted), Some(drawn)) => Some(union(painted, drawn)),
-        (area, None) | (None, area) => area,
-    };
-    let replaced = painted.is_none_or(|painted| intersection(painted, dirty) == Some(painted));
-    (reach.and_then(|reach| intersection(reach, dirty)), if replaced { drawn } else { reach })
 }
 
 fn argb_visual(setup: &Setup, screen: &Screen) -> Option<u32> {
@@ -418,19 +463,41 @@ impl Surface for X11Surface {
         Ok(repaint)
     }
 
-    fn present(&mut self, sheet: &Sheet, dirty: Rect) -> Result<bool, &'static str> {
+    fn present(&mut self, sheet: &Sheet, dirty: &[Rect]) -> Result<bool, &'static str> {
+        let (width, height) = self.size();
+        if sheet.width() != width || sheet.height() != height {
+            return Ok(false);
+        }
+        let grid = sheet.tile_grid();
+        if self.painted_grid != grid {
+            self.painted_grid = grid;
+            self.painted_tiles = vec![false; grid.0 * grid.1];
+        }
         self.conn.stream().set_deadline(Instant::now() + IO_TIMEOUT);
-        let (sent, painted) = push_area(self.painted, sheet.drawn_area(), dirty);
-        let shown = || -> Result<(), Box<dyn std::error::Error>> {
-            if let Some(area) = sent {
+        let mut next_painted = self.painted_tiles.clone();
+        let (clears, puts) = plan_tile_updates(&mut next_painted, sheet.occupied_tiles(), grid, (width, height), dirty);
+        let mut send = || -> Result<(), Box<dyn std::error::Error>> {
+            for area in &clears {
+                self.conn.clear_area(
+                    false,
+                    self.window,
+                    area.x as i16,
+                    area.y as i16,
+                    area.width as u16,
+                    area.height as u16,
+                )?;
+            }
+            for &area in &puts {
                 self.put_pixels(sheet, area)?;
             }
-            self.raise()?;
-            self.conn.flush()?;
+            if !clears.is_empty() || !puts.is_empty() {
+                self.raise()?;
+                self.conn.flush()?;
+            }
             Ok(())
         };
-        shown().map_err(|_| REFUSED)?;
-        self.painted = painted;
+        send().map_err(|_| REFUSED)?;
+        self.painted_tiles = next_painted;
         Ok(true)
     }
 }
@@ -609,22 +676,33 @@ mod tests {
     }
 
     #[test]
-    fn pushes_skip_pixels_transparent_on_both_sides() {
-        let rect = |x, y, width, height| Rect { x, y, width, height };
-        let whole = rect(0, 0, 6144, 3456);
-        let callout = rect(2000, 1500, 300, 80);
-        assert_eq!(push_area(None, None, whole), (None, None), "an empty window gets nothing to draw");
-        assert_eq!(push_area(None, Some(callout), whole), (Some(callout), Some(callout)));
-        let stroke = rect(2100, 1600, 200, 20);
-        let both = rect(2000, 1500, 300, 120);
-        assert_eq!(push_area(Some(callout), Some(stroke), both), (Some(both), Some(stroke)));
-        assert_eq!(push_area(Some(stroke), None, stroke), (Some(stroke), None), "a clear erases what was drawn");
-        let part = rect(2100, 1600, 50, 20);
+    fn pushes_skip_pixels_transparent_on_both_sides_and_clear_erased_tiles() {
+        let (width, height): (usize, usize) = (6144, 3456);
+        let grid = (width.div_ceil(TILE_SIZE), height.div_ceil(TILE_SIZE));
+        let total = grid.0 * grid.1;
+        let whole = [Rect { x: 0, y: 0, width, height }];
+        let mut painted = vec![false; total];
+        let mut occupied = vec![false; total];
         assert_eq!(
-            push_area(Some(both), Some(stroke), part),
-            (Some(part), Some(both)),
-            "pixels outside the update stay where they were drawn"
+            plan_tile_updates(&mut painted, &occupied, grid, (width, height), &whole),
+            (vec![], vec![]),
+            "an empty window gets nothing to draw"
         );
+
+        let top_left = Rect { x: 64, y: 64, width: 128, height: 64 };
+        let bottom_right = Rect { x: 5888, y: 3200, width: 128, height: 64 };
+        mark_rect_tiles(&mut occupied, grid.0, grid.1, top_left);
+        mark_rect_tiles(&mut occupied, grid.0, grid.1, bottom_right);
+        let (clears, puts) = plan_tile_updates(&mut painted, &occupied, grid, (width, height), &whole);
+        assert!(clears.is_empty());
+        assert_eq!(puts, vec![top_left, bottom_right], "opposite corners stay two tight puts, not one full-screen put");
+
+        occupied.fill(false);
+        let (clears, puts) =
+            plan_tile_updates(&mut painted, &occupied, grid, (width, height), &[top_left, bottom_right]);
+        assert_eq!(clears, vec![top_left, bottom_right], "clearing emits clear_area only on previously painted tiles");
+        assert!(puts.is_empty());
+        assert!(painted.iter().all(|&p| !p));
     }
 
     #[test]
@@ -680,8 +758,9 @@ mod tests {
         };
         let mut surface = open(&display);
         let mut sheet = Sheet::new(Arc::clone(&overlay));
-        let dirty = sheet.update(usize::from(width), usize::from(height), (1280, 720)).unwrap();
-        assert!(surface.present(&sheet, dirty).unwrap());
+        let dirty = sheet.update(usize::from(width), usize::from(height), (1280, 720));
+        assert!(!dirty.is_empty());
+        assert!(surface.present(&sheet, &dirty).unwrap());
         surface.conn.sync().unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -736,6 +815,14 @@ mod tests {
         window(0, 300, 200);
         let children = stacking(&mut surface);
         assert_eq!(children.last(), Some(&surface.window), "a newly mapped window stayed above the drawings");
+        // An override-redirect popup (smaller than the display) must not keep subsequent
+        // annotations behind it when present() draws.
+        let popup = window(1, 200, 120);
+        assert!(surface.present(&sheet, &dirty).unwrap());
+        let children = stacking(&mut surface);
+        assert!(position(&children, surface.window) > position(&children, popup), "annotations stayed behind a popup");
+        conn.unmap_window(popup).unwrap();
+        conn.sync().unwrap();
         let locker = window(1, width, height);
         window(0, 300, 200);
         let children = stacking(&mut surface);
@@ -743,7 +830,7 @@ mod tests {
 
         drop(surface);
         let mut surface = open(&display);
-        assert!(surface.present(&sheet, dirty).unwrap());
+        assert!(surface.present(&sheet, &dirty).unwrap());
         let children = stacking(&mut surface);
         assert!(position(&children, surface.window) < position(&children, locker), "opened above a locker");
         conn.unmap_window(locker).unwrap();

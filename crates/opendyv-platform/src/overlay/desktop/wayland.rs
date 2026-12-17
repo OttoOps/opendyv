@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
 use wayland_client::backend::ReadEventsGuard;
@@ -24,6 +23,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
 
+use super::super::raster::{TILE_SIZE, coalesce_tile_mask, mark_rect_tiles};
 use super::{AnnotationCapability, Rect, Sheet, Surface};
 use crate::PlatformError;
 use crate::display::{DisplayInfo, poll_fd_io_cancellable};
@@ -167,6 +167,56 @@ delegate_noop!(State: ignore WlSurface);
 delegate_noop!(State: WlRegion);
 delegate_noop!(State: ZwlrLayerShellV1);
 
+struct ShmMapping {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: `ShmMapping` owns an exclusive writable mapping of a private unlinked tempfile
+// owned by `LayerSurface` on the overlay thread.
+unsafe impl Send for ShmMapping {}
+
+impl ShmMapping {
+    fn new(file: &File, len: usize) -> Option<Self> {
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: `file` was sized to at least `len` bytes by `set_len` right before mapping.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        Some(Self { ptr: ptr.cast::<u8>(), len })
+    }
+
+    fn slice_mut(&mut self, offset: usize, len: usize) -> Option<&mut [u8]> {
+        let end = offset.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        // SAFETY: `[offset, end)` is within the valid writable mapping owned by `&mut self`.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr.add(offset), len) })
+    }
+}
+
+impl Drop for ShmMapping {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` come from a successful `libc::mmap`.
+        unsafe {
+            let _ = libc::munmap(self.ptr.cast(), self.len);
+        }
+    }
+}
+
 pub(super) struct LayerSurface {
     conn: Connection,
     queue: EventQueue<State>,
@@ -176,8 +226,11 @@ pub(super) struct LayerSurface {
     fallback: (u32, u32),
     scale: u32,
     size: (usize, usize),
+    grid: (usize, usize),
+    mapping: Option<ShmMapping>,
     storage: Option<File>,
     buffers: Vec<WlBuffer>,
+    buffer_dirty: [Vec<bool>; 2],
     unsent: bool,
 }
 
@@ -240,8 +293,11 @@ impl LayerSurface {
             fallback,
             scale,
             size: (0, 0),
+            grid: (0, 0),
+            mapping: None,
             storage: None,
             buffers: Vec::new(),
+            buffer_dirty: [Vec::new(), Vec::new()],
             unsent: false,
         };
         while opened.state.configure.is_none() && !opened.state.closed {
@@ -279,6 +335,7 @@ impl LayerSurface {
         let total = i32::try_from(frame * 2).map_err(|_| TOO_LARGE)?;
         let storage = tempfile::tempfile().map_err(|_| NO_BUFFER)?;
         storage.set_len(total as u64).map_err(|_| NO_BUFFER)?;
+        let mapping = ShmMapping::new(&storage, total as usize).ok_or(NO_BUFFER)?;
         let qh = self.queue.handle();
         let shm = self.state.shm.as_ref().ok_or(NO_SHM)?;
         let pool = shm.create_pool(storage.as_fd(), total, &qh, ());
@@ -287,9 +344,13 @@ impl LayerSurface {
             .map(|i| pool.create_buffer(i * frame as i32, w, h, stride, Format::Argb8888, &qh, i as usize))
             .collect();
         pool.destroy();
+        let grid = (size.0.div_ceil(TILE_SIZE), size.1.div_ceil(TILE_SIZE));
         self.state.busy = [false; 2];
+        self.mapping = Some(mapping);
         self.storage = Some(storage);
         self.size = size;
+        self.grid = grid;
+        self.buffer_dirty = [vec![false; grid.0 * grid.1], vec![false; grid.0 * grid.1]];
         Ok(true)
     }
 }
@@ -367,23 +428,61 @@ impl Surface for LayerSurface {
         self.configure()
     }
 
-    fn present(&mut self, sheet: &Sheet, _: Rect) -> Result<bool, &'static str> {
-        let Some(index) = (0..2).find(|&i| !self.state.busy[i]) else { return Ok(false) };
-        let Some(storage) = &self.storage else { return Ok(false) };
-        if sheet.width() != self.size.0 {
+    fn present(&mut self, sheet: &Sheet, dirty: &[Rect]) -> Result<bool, &'static str> {
+        if self.unsent && !self.flush()? {
             return Ok(false);
         }
-        let bytes: Vec<u8> = sheet.rgba().as_chunks::<4>().0.iter().flat_map(|&[r, g, b, a]| [b, g, r, a]).collect();
-        storage.write_all_at(&bytes, (index * bytes.len()) as u64).map_err(|_| NO_BUFFER)?;
+        let Some(index) = (0..2).find(|&i| !self.state.busy[i]) else { return Ok(false) };
+        if sheet.width() != self.size.0 || sheet.height() != self.size.1 {
+            return Ok(false);
+        }
+        let Some(mapping) = self.mapping.as_mut() else { return Ok(false) };
+        let (width, height) = self.size;
+        let (tiles_x, tiles_y) = self.grid;
+        for buf_dirty in &mut self.buffer_dirty {
+            for &rect in dirty {
+                mark_rect_tiles(buf_dirty, tiles_x, tiles_y, rect);
+            }
+        }
+        let damage = coalesce_tile_mask(&self.buffer_dirty[index], tiles_x, tiles_y, width, height);
+        self.buffer_dirty[index].fill(false);
+        if damage.is_empty() {
+            return Ok(true);
+        }
+        let frame_bytes = width * height * 4;
+        let Some(dst_bytes) = mapping.slice_mut(index * frame_bytes, frame_bytes) else {
+            return Err(NO_BUFFER);
+        };
+        let src_pixels = sheet.rgba().as_chunks::<4>().0;
+        let dst_pixels = dst_bytes.as_chunks_mut::<4>().0;
+        for &rect in &damage {
+            for y in rect.y..rect.y + rect.height {
+                let start = y * width + rect.x;
+                let end = start + rect.width;
+                for (dst, &[r, g, b, a]) in dst_pixels[start..end].iter_mut().zip(&src_pixels[start..end]) {
+                    *dst = [b, g, r, a];
+                }
+            }
+        }
         self.surface.attach(Some(&self.buffers[index]), 0, 0);
         if self.surface.version() >= 4 {
-            self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            for &rect in &damage {
+                self.surface.damage_buffer(rect.x as i32, rect.y as i32, rect.width as i32, rect.height as i32);
+            }
         } else {
-            self.surface.damage(0, 0, i32::MAX, i32::MAX);
+            let scale = self.scale.max(1) as usize;
+            for &rect in &damage {
+                let lx0 = rect.x / scale;
+                let ly0 = rect.y / scale;
+                let lx1 = (rect.x + rect.width).div_ceil(scale);
+                let ly1 = (rect.y + rect.height).div_ceil(scale);
+                self.surface.damage(lx0 as i32, ly0 as i32, (lx1 - lx0) as i32, (ly1 - ly0) as i32);
+            }
         }
         self.surface.commit();
         self.state.busy[index] = true;
-        self.flush()
+        let _ = self.flush()?;
+        Ok(true)
     }
 }
 

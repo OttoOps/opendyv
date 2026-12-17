@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use ab_glyph::{Font, FontRef, GlyphId, OutlinedGlyph, PxScale, PxScaleFont, ScaleFont, point};
 use opendyv_protocol::CommandPoint;
@@ -17,6 +18,8 @@ const MAX_RASTER_WORK: usize = 1 << 25;
 const HALO_ALPHA: u8 = 160;
 const SHOWN_TOLERANCE: u8 = 8;
 const TRANSPARENT: Rgba = [0; 4];
+const TILE_SHIFT: usize = 6;
+pub(crate) const TILE_SIZE: usize = 1 << TILE_SHIFT;
 
 type Rgba = [u8; 4];
 type Point = (f64, f64);
@@ -25,13 +28,23 @@ type Scaled<'a> = PxScaleFont<&'a FontRef<'static>>;
 pub(crate) struct Annotations {
     overlay: Arc<OverlayState>,
     revision: u64,
+    updated_at: Option<Instant>,
     drawables: Vec<OverlayDrawable>,
     layer: Option<Layer>,
+    appended_from: Option<usize>,
 }
 
 impl Annotations {
     pub(crate) fn new(overlay: Arc<OverlayState>) -> Self {
-        Self { overlay, revision: 0, drawables: Vec::new(), layer: None }
+        Self { overlay, revision: 0, updated_at: None, drawables: Vec::new(), layer: None, appended_from: None }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn updated_at(&self) -> Option<Instant> {
+        self.updated_at
     }
 
     pub(crate) fn paint(&mut self, rgba: &mut [u8], width: usize, height: usize, picture: (usize, usize)) {
@@ -59,16 +72,43 @@ impl Annotations {
     }
 
     fn refresh(&mut self) -> bool {
-        let Some((revision, drawables)) = self.overlay.snapshot_since(self.revision) else { return false };
+        let Some((revision, updated_at, drawables)) = self.overlay.snapshot_since_with_timestamp(self.revision) else {
+            return false;
+        };
+        let is_append = self.layer.is_some()
+            && drawables.len() > self.drawables.len()
+            && drawables[..self.drawables.len()] == self.drawables[..];
+        if is_append {
+            self.appended_from.get_or_insert(self.drawables.len());
+        } else {
+            self.layer = None;
+            self.appended_from = None;
+        }
         self.revision = revision;
+        self.updated_at = updated_at;
         self.drawables = drawables;
-        self.layer = None;
         true
     }
 
+    /// Updates the cached `Layer` for `space`. Returns `Some(touched_bounds)` when the layer was
+    /// updated incrementally (or unchanged), or `None` when a full rebuild occurred.
+    fn sync_layer(&mut self, space: Space) -> Option<Vec<Bounds>> {
+        if let Some(layer) = self.layer.as_mut().filter(|layer| layer.space == space) {
+            let Some(from) = self.appended_from.take() else {
+                return Some(Vec::new());
+            };
+            if let Some(touched) = layer.try_append(&self.drawables[from..]) {
+                return Some(touched);
+            }
+        }
+        self.appended_from = None;
+        self.layer = Some(Layer::render(&self.drawables, space));
+        None
+    }
+
     fn layer(&mut self, space: Space) -> &Layer {
-        let layer = self.layer.take().filter(|layer| layer.space == space);
-        self.layer.insert(layer.unwrap_or_else(|| Layer::render(&self.drawables, space)))
+        let _ = self.sync_layer(space);
+        self.layer.as_ref().expect("sync_layer initializes layer")
     }
 }
 
@@ -137,6 +177,101 @@ impl Notice {
     }
 }
 
+/// Coalesces a `tiles_x` x `tiles_y` boolean tile mask into minimal non-overlapping pixel `Rect`s
+/// clamped to `width` x `height`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn coalesce_tile_mask(
+    mask: &[bool],
+    tiles_x: usize,
+    tiles_y: usize,
+    width: usize,
+    height: usize,
+) -> Vec<Rect> {
+    if tiles_x == 0 || tiles_y == 0 || width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let mut rects = Vec::new();
+    // Active vertical runs: (tx0, tx1, ty0, ty1)
+    let mut active: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut next_active: Vec<(usize, usize, usize, usize)> = Vec::new();
+
+    for ty in 0..tiles_y {
+        let row = &mask[ty * tiles_x..(ty + 1) * tiles_x];
+        let mut row_runs: Vec<(usize, usize)> = Vec::new();
+        let mut tx = 0;
+        while tx < tiles_x {
+            if !row[tx] {
+                tx += 1;
+                continue;
+            }
+            let start = tx;
+            while tx < tiles_x && row[tx] {
+                tx += 1;
+            }
+            row_runs.push((start, tx));
+        }
+
+        let mut ai = 0;
+        let mut ri = 0;
+        next_active.clear();
+        while ai < active.len() && ri < row_runs.len() {
+            let (ax0, ax1, ay0, ay1) = active[ai];
+            let (rx0, rx1) = row_runs[ri];
+            if (ax0, ax1) == (rx0, rx1) {
+                next_active.push((ax0, ax1, ay0, ty + 1));
+                ai += 1;
+                ri += 1;
+            } else if ax0 < rx0 || (ax0 == rx0 && ax1 < rx1) {
+                rects.push(tile_rect(ax0, ay0, ax1, ay1, width, height));
+                ai += 1;
+            } else {
+                next_active.push((rx0, rx1, ty, ty + 1));
+                ri += 1;
+            }
+        }
+        while ai < active.len() {
+            let (ax0, ax1, ay0, ay1) = active[ai];
+            rects.push(tile_rect(ax0, ay0, ax1, ay1, width, height));
+            ai += 1;
+        }
+        while ri < row_runs.len() {
+            let (rx0, rx1) = row_runs[ri];
+            next_active.push((rx0, rx1, ty, ty + 1));
+            ri += 1;
+        }
+        std::mem::swap(&mut active, &mut next_active);
+    }
+    for (ax0, ax1, ay0, ay1) in active {
+        rects.push(tile_rect(ax0, ay0, ax1, ay1, width, height));
+    }
+    rects
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn tile_rect(tx0: usize, ty0: usize, tx1: usize, ty1: usize, width: usize, height: usize) -> Rect {
+    let x = tx0 * TILE_SIZE;
+    let y = ty0 * TILE_SIZE;
+    let x1 = (tx1 * TILE_SIZE).min(width);
+    let y1 = (ty1 * TILE_SIZE).min(height);
+    Rect { x, y, width: x1.saturating_sub(x), height: y1.saturating_sub(y) }
+}
+
+/// Marks every tile overlapping `rect` in a `tiles_x` x `tiles_y` mask.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn mark_rect_tiles(mask: &mut [bool], tiles_x: usize, tiles_y: usize, rect: Rect) {
+    if rect.width == 0 || rect.height == 0 || tiles_x == 0 || tiles_y == 0 {
+        return;
+    }
+    let tx0 = (rect.x >> TILE_SHIFT).min(tiles_x);
+    let tx1 = (rect.x + rect.width).div_ceil(TILE_SIZE).min(tiles_x);
+    let ty0 = (rect.y >> TILE_SHIFT).min(tiles_y);
+    let ty1 = (rect.y + rect.height).div_ceil(TILE_SIZE).min(tiles_y);
+    for ty in ty0..ty1 {
+        let row = &mut mask[ty * tiles_x + tx0..ty * tiles_x + tx1];
+        row.fill(true);
+    }
+}
+
 /// The drawings, and the notice over them, as a transparent, premultiplied RGBA picture for a
 /// window over the display.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -144,6 +279,9 @@ pub(crate) struct Sheet {
     annotations: Annotations,
     notice: Notice,
     window: (usize, usize),
+    tiles_x: usize,
+    tiles_y: usize,
+    occupied: Vec<bool>,
     space: Option<Space>,
     area: Option<Bounds>,
     bounds: Option<Bounds>,
@@ -159,6 +297,9 @@ impl Sheet {
             annotations: Annotations::new(overlay),
             notice,
             window: (0, 0),
+            tiles_x: 0,
+            tiles_y: 0,
+            occupied: Vec::new(),
             space: None,
             area: None,
             bounds: None,
@@ -171,8 +312,28 @@ impl Sheet {
         self.window.0
     }
 
+    pub(crate) fn height(&self) -> usize {
+        self.window.1
+    }
+
     pub(crate) fn rgba(&self) -> &[u8] {
         &self.rgba
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.annotations.revision()
+    }
+
+    pub(crate) fn updated_at(&self) -> Option<Instant> {
+        self.annotations.updated_at()
+    }
+
+    pub(crate) fn tile_grid(&self) -> (usize, usize) {
+        (self.tiles_x, self.tiles_y)
+    }
+
+    pub(crate) fn occupied_tiles(&self) -> &[bool] {
+        &self.occupied
     }
 
     /// Whether the sheet holds drawings, which the capturer would otherwise paint; the notice
@@ -182,65 +343,146 @@ impl Sheet {
     }
 
     /// The area outside which every pixel is transparent, or `None` when nothing is drawn.
+    #[cfg(test)]
     pub(crate) fn drawn_area(&self) -> Option<Rect> {
         self.bounds.map(Rect::from)
     }
 
-    /// Redraws for a `width` x `height` window showing `picture`, returning the area that changed.
+    /// Redraws for a `width` x `height` window showing `picture`, returning the disjoint areas that
+    /// changed.
     #[cfg(test)]
-    pub(crate) fn update(&mut self, width: usize, height: usize, picture: (usize, usize)) -> Option<Rect> {
+    pub(crate) fn update(&mut self, width: usize, height: usize, picture: (usize, usize)) -> Vec<Rect> {
         self.update_within(width, height, picture, None)
     }
 
     /// Redraws for a `width` x `height` window that shows `picture` over `area`, or over the
-    /// whole window without one, returning the area that changed. No drawing lies outside
-    /// `area`, and none at all when it covers no window pixel. The notice keeps to the window's
-    /// top-right corner.
+    /// whole window without one, returning the disjoint areas that changed. No drawing lies
+    /// outside `area`, and none at all when it covers no window pixel. The notice keeps to the
+    /// window's top-right corner.
     pub(crate) fn update_within(
         &mut self,
         width: usize,
         height: usize,
         picture: (usize, usize),
         area: Option<OverlayArea>,
-    ) -> Option<Rect> {
-        let changed = self.annotations.refresh() | self.notice.refresh();
+    ) -> Vec<Rect> {
+        let ann_changed = self.annotations.refresh();
+        let notice_changed = self.notice.refresh();
         let whole = Bounds { x0: 0, y0: 0, x1: width, y1: height };
         let place = match area {
             Some(area) => area.bounds(width, height),
             None => (width > 0 && height > 0).then_some(whole),
         };
         let space = place.map(|place| Space::new(place.width(), place.height(), picture));
-        if !changed && self.window == (width, height) && self.space == space && self.area == place {
-            return None;
+        let same_layout = self.window == (width, height) && self.space == space && self.area == place;
+        if !ann_changed && !notice_changed && same_layout {
+            return Vec::new();
         }
-        let dirty = if self.window == (width, height) {
-            if let Some(old) = self.bounds {
-                for row in self.rgba.chunks_exact_mut(width * 4).take(old.y1).skip(old.y0) {
-                    row[old.x0 * 4..old.x1 * 4].fill(0);
+
+        let tiles_x = width.div_ceil(TILE_SIZE);
+        let tiles_y = height.div_ceil(TILE_SIZE);
+
+        // Fast path: incremental annotation append on unchanged window/layout/notice.
+        if same_layout
+            && ann_changed
+            && !notice_changed
+            && let (Some(space), Some(place)) = (space, place)
+            && let Some(touched) = self.annotations.sync_layer(space)
+        {
+            if touched.is_empty() {
+                return Vec::new();
+            }
+            let ann_layer = self.annotations.layer.as_ref().expect("synced");
+            let notice_layer = self.notice.layer(Space::new(width, height, (width, height)));
+            let mut dirty_mask = vec![false; tiles_x * tiles_y];
+            for bounds in touched {
+                let shifted = bounds.shifted(place.x0, place.y0);
+                if let Some(clipped) = shifted.intersect(place) {
+                    mark_rect_tiles(&mut dirty_mask, tiles_x, tiles_y, Rect::from(clipped));
                 }
             }
-            self.bounds
+            for ty in 0..tiles_y {
+                for tx in 0..tiles_x {
+                    let idx = ty * tiles_x + tx;
+                    if !dirty_mask[idx] {
+                        continue;
+                    }
+                    let tile_bounds = Bounds {
+                        x0: tx * TILE_SIZE,
+                        y0: ty * TILE_SIZE,
+                        x1: ((tx + 1) * TILE_SIZE).min(width),
+                        y1: ((ty + 1) * TILE_SIZE).min(height),
+                    };
+                    zero_bounds(&mut self.rgba, width, tile_bounds);
+                    let mut has_pixels =
+                        ann_layer.write_clipped(&mut self.rgba, width, (place.x0, place.y0), tile_bounds);
+                    has_pixels |= notice_layer.over_clipped(&mut self.rgba, width, tile_bounds);
+                    self.occupied[idx] = has_pixels;
+                }
+            }
+            let ann_bounds = ann_layer.bounds.map(|drawn| drawn.shifted(place.x0, place.y0));
+            self.drawings = ann_bounds.is_some();
+            self.bounds = [ann_bounds, notice_layer.bounds].into_iter().flatten().reduce(Bounds::union);
+            return coalesce_tile_mask(&dirty_mask, tiles_x, tiles_y, width, height);
+        }
+
+        let resized = self.window != (width, height);
+        let mut dirty_mask = if resized {
+            let Some(bytes) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+                return Vec::new();
+            };
+            self.rgba = vec![0; bytes];
+            self.tiles_x = tiles_x;
+            self.tiles_y = tiles_y;
+            self.occupied = vec![false; tiles_x * tiles_y];
+            vec![true; tiles_x * tiles_y]
         } else {
-            self.rgba = vec![0; width.checked_mul(height)?.checked_mul(4)?];
-            Some(whole)
+            let prev = std::mem::replace(&mut self.occupied, vec![false; tiles_x * tiles_y]);
+            for ty in 0..tiles_y {
+                for tx in 0..tiles_x {
+                    if prev[ty * tiles_x + tx] {
+                        let tile_bounds = Bounds {
+                            x0: tx * TILE_SIZE,
+                            y0: ty * TILE_SIZE,
+                            x1: ((tx + 1) * TILE_SIZE).min(width),
+                            y1: ((ty + 1) * TILE_SIZE).min(height),
+                        };
+                        zero_bounds(&mut self.rgba, width, tile_bounds);
+                    }
+                }
+            }
+            prev
         };
+
         (self.window, self.space, self.area) = ((width, height), space, place);
         let mut bounds = None;
         if let (Some(space), Some(place)) = (space, place) {
             let layer = self.annotations.layer(space);
-            layer.write_at(&mut self.rgba, width, (place.x0, place.y0));
+            layer.write_at_marking(&mut self.rgba, width, (place.x0, place.y0), &mut self.occupied, tiles_x);
             bounds = layer.bounds.map(|drawn| drawn.shifted(place.x0, place.y0));
         }
         self.drawings = bounds.is_some();
         let notice = self.notice.layer(Space::new(width, height, (width, height)));
-        notice.over(&mut self.rgba);
+        notice.over_marking(&mut self.rgba, width, &mut self.occupied, tiles_x);
         self.bounds = [bounds, notice.bounds].into_iter().flatten().reduce(Bounds::union);
-        match (dirty, self.bounds) {
-            (Some(a), Some(b)) => Some(a.union(b)),
-            (area, None) | (None, area) => area,
+
+        if resized {
+            return if width > 0 && height > 0 { vec![Rect::from(whole)] } else { Vec::new() };
         }
-        .filter(|area| area.width() > 0 && area.height() > 0)
-        .map(Rect::from)
+        for (dirty, &occ) in dirty_mask.iter_mut().zip(&self.occupied) {
+            *dirty |= occ;
+        }
+        coalesce_tile_mask(&dirty_mask, tiles_x, tiles_y, width, height)
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn zero_bounds(rgba: &mut [u8], stride: usize, bounds: Bounds) {
+    let row_bytes = stride * 4;
+    let x_start = bounds.x0 * 4;
+    let x_end = bounds.x1 * 4;
+    for row in rgba.chunks_exact_mut(row_bytes).take(bounds.y1).skip(bounds.y0) {
+        row[x_start..x_end].fill(0);
     }
 }
 
@@ -367,18 +609,39 @@ impl Mask {
         self.coverage[index] = self.coverage[index].max(value);
     }
 
-    fn at(&self, x: usize, y: usize) -> u8 {
-        self.coverage[self.bounds.index(x, y)]
-    }
-
     fn dilate(&self, radius: usize) -> Self {
-        Self::from_fn(self.bounds, |cx, cy| {
-            let (x, y) = (cx as usize, cy as usize);
-            let rows = y.saturating_sub(radius).max(self.bounds.y0)..(y + radius + 1).min(self.bounds.y1);
-            let columns = x.saturating_sub(radius).max(self.bounds.x0)..(x + radius + 1).min(self.bounds.x1);
-            let peak = rows.flat_map(|y| columns.clone().map(move |x| (x, y))).map(|(x, y)| self.at(x, y)).max();
-            f64::from(peak.unwrap_or(0)) / 255.0
-        })
+        let w = self.bounds.width();
+        let h = self.bounds.height();
+        if radius == 0 || w == 0 || h == 0 {
+            return Self { bounds: self.bounds, coverage: self.coverage.clone() };
+        }
+        let mut horiz = vec![0u8; w * h];
+        for y in 0..h {
+            let src = &self.coverage[y * w..(y + 1) * w];
+            let dst = &mut horiz[y * w..(y + 1) * w];
+            for (x, slot) in dst.iter_mut().enumerate() {
+                let x0 = x.saturating_sub(radius);
+                let x1 = (x + radius + 1).min(w);
+                let mut peak = 0u8;
+                for &v in &src[x0..x1] {
+                    peak = peak.max(v);
+                }
+                *slot = peak;
+            }
+        }
+        let mut coverage = vec![0u8; w * h];
+        for y in 0..h {
+            let y0 = y.saturating_sub(radius);
+            let y1 = (y + radius + 1).min(h);
+            let dst = &mut coverage[y * w..(y + 1) * w];
+            for yy in y0..y1 {
+                let src = &horiz[yy * w..(yy + 1) * w];
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = (*d).max(s);
+                }
+            }
+        }
+        Self { bounds: self.bounds, coverage }
     }
 }
 
@@ -387,53 +650,219 @@ fn mul(a: u8, b: u8) -> u8 {
     ((product + (product >> 8)) >> 8) as u8
 }
 
-struct Canvas {
-    bounds: Bounds,
-    pixels: Vec<Rgba>,
+struct TileSpan {
+    row: u8,
+    col: u8,
+    len: u8,
+    offset: u16,
 }
 
-impl Canvas {
+struct Tile {
+    pixels: Box<[Rgba; TILE_SIZE * TILE_SIZE]>,
+    spans: Vec<TileSpan>,
+    span_pixels: Vec<Rgba>,
+    bounds: Option<Bounds>,
+}
+
+impl Tile {
+    fn new() -> Self {
+        Self {
+            pixels: Box::new([TRANSPARENT; TILE_SIZE * TILE_SIZE]),
+            spans: Vec::new(),
+            span_pixels: Vec::new(),
+            bounds: None,
+        }
+    }
+
+    fn rebuild_spans(&mut self, tx: usize, ty: usize, space_w: usize, space_h: usize) {
+        self.spans.clear();
+        self.span_pixels.clear();
+        let ox = tx * TILE_SIZE;
+        let oy = ty * TILE_SIZE;
+        let tile_w = TILE_SIZE.min(space_w.saturating_sub(ox));
+        let tile_h = TILE_SIZE.min(space_h.saturating_sub(oy));
+        let mut bounds: Option<Bounds> = None;
+        for ly in 0..tile_h {
+            let line = &self.pixels[ly * TILE_SIZE..ly * TILE_SIZE + tile_w];
+            let mut lx = 0;
+            while lx < tile_w {
+                let start = lx;
+                while lx < tile_w && line[lx][3] != 0 {
+                    lx += 1;
+                }
+                if lx > start {
+                    let offset = self.span_pixels.len() as u16;
+                    self.span_pixels.extend_from_slice(&line[start..lx]);
+                    self.spans.push(TileSpan { row: ly as u8, col: start as u8, len: (lx - start) as u8, offset });
+                    let span_bounds = Bounds { x0: ox + start, y0: oy + ly, x1: ox + lx, y1: oy + ly + 1 };
+                    bounds = Some(bounds.map_or(span_bounds, |b| b.union(span_bounds)));
+                }
+                lx += 1;
+            }
+        }
+        self.bounds = bounds;
+    }
+}
+
+struct Canvas<'a> {
+    space: Space,
+    tiles_x: usize,
+    tiles: &'a mut Vec<Option<Tile>>,
+    active: &'a mut Vec<usize>,
+    touched: Vec<usize>,
+}
+
+impl<'a> Canvas<'a> {
+    fn new(space: Space, tiles_x: usize, tiles: &'a mut Vec<Option<Tile>>, active: &'a mut Vec<usize>) -> Self {
+        Self { space, tiles_x, tiles, active, touched: Vec::new() }
+    }
+
     fn paint(&mut self, mask: &Mask, color: Rgba) {
         if color[3] == 0 {
             return;
         }
-        for (x, y) in mask.bounds.pixels() {
-            let alpha = mul(color[3], mask.at(x, y));
-            if alpha == 0 {
-                continue;
-            }
-            let keep = 255 - alpha;
-            let pixel = &mut self.pixels[self.bounds.index(x, y)];
-            let paint = [mul(color[0], alpha), mul(color[1], alpha), mul(color[2], alpha), alpha];
-            for (target, value) in pixel.iter_mut().zip(paint) {
-                *target = value.saturating_add(mul(*target, keep));
+        let Some(clipped) = mask.bounds.intersect(Bounds { x0: 0, y0: 0, x1: self.space.width, y1: self.space.height })
+        else {
+            return;
+        };
+        let tx0 = clipped.x0 >> TILE_SHIFT;
+        let tx1 = clipped.x1.div_ceil(TILE_SIZE);
+        let ty0 = clipped.y0 >> TILE_SHIFT;
+        let ty1 = clipped.y1.div_ceil(TILE_SIZE);
+        let mask_w = mask.bounds.width();
+
+        for ty in ty0..ty1 {
+            let y0 = clipped.y0.max(ty * TILE_SIZE);
+            let y1 = clipped.y1.min((ty + 1) * TILE_SIZE);
+            for tx in tx0..tx1 {
+                let x0 = clipped.x0.max(tx * TILE_SIZE);
+                let x1 = clipped.x1.min((tx + 1) * TILE_SIZE);
+                let idx = ty * self.tiles_x + tx;
+                let mut wrote = false;
+                if self.tiles[idx].is_none() {
+                    let any_opaque = (y0..y1).any(|y| {
+                        let row = &mask.coverage[(y - mask.bounds.y0) * mask_w..];
+                        row[x0 - mask.bounds.x0..x1 - mask.bounds.x0].iter().any(|&c| mul(color[3], c) != 0)
+                    });
+                    if !any_opaque {
+                        continue;
+                    }
+                    self.tiles[idx] = Some(Tile::new());
+                    self.active.push(idx);
+                }
+                let tile = self.tiles[idx].as_mut().expect("tile initialized above");
+                for y in y0..y1 {
+                    let ly = y - ty * TILE_SIZE;
+                    let mask_row = &mask.coverage[(y - mask.bounds.y0) * mask_w..];
+                    let tile_row = &mut tile.pixels[ly * TILE_SIZE..];
+                    for x in x0..x1 {
+                        let alpha = mul(color[3], mask_row[x - mask.bounds.x0]);
+                        if alpha == 0 {
+                            continue;
+                        }
+                        wrote = true;
+                        let keep = 255 - alpha;
+                        let pixel = &mut tile_row[x - tx * TILE_SIZE];
+                        let paint = [mul(color[0], alpha), mul(color[1], alpha), mul(color[2], alpha), alpha];
+                        for (target, value) in pixel.iter_mut().zip(paint) {
+                            *target = value.saturating_add(mul(*target, keep));
+                        }
+                    }
+                }
+                if wrote {
+                    self.touched.push(idx);
+                }
             }
         }
     }
-}
 
-struct Span {
-    start: usize,
-    len: usize,
-    offset: usize,
+    fn paint_pixel(&mut self, x: usize, y: usize, color: Rgba, coverage: f64) {
+        if color[3] == 0 || x >= self.space.width || y >= self.space.height {
+            return;
+        }
+        let cov = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let alpha = mul(color[3], cov);
+        if alpha == 0 {
+            return;
+        }
+        let tx = x >> TILE_SHIFT;
+        let ty = y >> TILE_SHIFT;
+        let idx = ty * self.tiles_x + tx;
+        if self.tiles[idx].is_none() {
+            self.tiles[idx] = Some(Tile::new());
+            self.active.push(idx);
+        }
+        let tile = self.tiles[idx].as_mut().expect("tile initialized above");
+        let lx = x & (TILE_SIZE - 1);
+        let ly = y & (TILE_SIZE - 1);
+        let keep = 255 - alpha;
+        let pixel = &mut tile.pixels[ly * TILE_SIZE + lx];
+        let paint = [mul(color[0], alpha), mul(color[1], alpha), mul(color[2], alpha), alpha];
+        for (target, value) in pixel.iter_mut().zip(paint) {
+            *target = value.saturating_add(mul(*target, keep));
+        }
+        if self.touched.last() != Some(&idx) {
+            self.touched.push(idx);
+        }
+    }
+
+    fn finish(mut self) -> Vec<Bounds> {
+        self.touched.sort_unstable();
+        self.touched.dedup();
+        self.active.sort_unstable();
+        self.active.dedup();
+        let mut bounds = Vec::with_capacity(self.touched.len());
+        for idx in self.touched {
+            let tx = idx % self.tiles_x;
+            let ty = idx / self.tiles_x;
+            if let Some(tile) = self.tiles[idx].as_mut() {
+                tile.rebuild_spans(tx, ty, self.space.width, self.space.height);
+                if let Some(tile_bounds) = tile.bounds {
+                    bounds.push(tile_bounds);
+                }
+            }
+        }
+        bounds
+    }
 }
 
 struct Layer {
     space: Space,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     bounds: Option<Bounds>,
-    spans: Vec<Span>,
-    pixels: Vec<Rgba>,
+    tiles_x: usize,
+    tiles: Vec<Option<Tile>>,
+    active: Vec<usize>,
+    budget_left: usize,
+    has_skipped: bool,
 }
 
 impl Layer {
+    fn empty_with_budget(space: Space, budget_left: usize, has_skipped: bool) -> Self {
+        let tiles_x = space.width.div_ceil(TILE_SIZE);
+        let tiles_y = space.height.div_ceil(TILE_SIZE);
+        Self {
+            space,
+            bounds: None,
+            tiles_x,
+            tiles: (0..tiles_x * tiles_y).map(|_| None).collect(),
+            active: Vec::new(),
+            budget_left,
+            has_skipped,
+        }
+    }
+
+    fn empty(space: Space) -> Self {
+        Self::empty_with_budget(space, MAX_RASTER_WORK, false)
+    }
+
     fn render(drawables: &[OverlayDrawable], space: Space) -> Self {
-        let fonts = Fonts::load();
+        let fonts = Fonts::cached();
         let (mut budget, mut skipped) = (MAX_RASTER_WORK, 0);
         let mut shapes: Vec<_> = drawables
             .iter()
             .rev()
-            .filter_map(|item| Shape::new(item, &space, fonts.as_ref()))
+            .filter_map(|item| Shape::new(item, &space, fonts))
             .filter_map(|shape| Some((shape.bounds(&space)?, shape)))
             .filter(|(bounds, shape)| match budget.checked_sub(shape.cost(&space, *bounds)) {
                 Some(left) => {
@@ -450,25 +879,55 @@ impl Layer {
         if skipped > 0 {
             tracing::warn!(skipped, "left drawings out of the video that would take too long to draw");
         }
-        let Some(bounds) = shapes.iter().map(|(bounds, _)| *bounds).reduce(Bounds::union) else {
-            return Self::empty(space);
-        };
-        let mut canvas = Canvas { bounds, pixels: vec![TRANSPARENT; bounds.width() * bounds.height()] };
+        let mut layer = Self::empty_with_budget(space, budget, skipped > 0);
+        if shapes.is_empty() {
+            return layer;
+        }
+        let mut canvas = Canvas::new(space, layer.tiles_x, &mut layer.tiles, &mut layer.active);
         for (bounds, shape) in &shapes {
             shape.draw(&mut canvas, &space, *bounds);
         }
-        Self::from_canvas(space, canvas)
+        let touched = canvas.finish();
+        layer.bounds = touched.into_iter().reduce(Bounds::union);
+        layer
     }
 
-    fn empty(space: Space) -> Self {
-        Self { space, bounds: None, spans: Vec::new(), pixels: Vec::new() }
+    /// Incrementally draws appended `extra` drawables on top of this layer when the remaining
+    /// budget covers all of them (preserving newest-first budget priority). Returns `None` when
+    /// a full rebuild is required.
+    fn try_append(&mut self, extra: &[OverlayDrawable]) -> Option<Vec<Bounds>> {
+        if self.has_skipped {
+            return None;
+        }
+        let fonts = Fonts::cached();
+        let mut budget = self.budget_left;
+        let mut shapes = Vec::with_capacity(extra.len());
+        for item in extra {
+            let Some(shape) = Shape::new(item, &self.space, fonts) else { continue };
+            let Some(bounds) = shape.bounds(&self.space) else { continue };
+            budget = budget.checked_sub(shape.cost(&self.space, bounds))?;
+            shapes.push((bounds, shape));
+        }
+        self.budget_left = budget;
+        if shapes.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut canvas = Canvas::new(self.space, self.tiles_x, &mut self.tiles, &mut self.active);
+        for (bounds, shape) in &shapes {
+            shape.draw(&mut canvas, &self.space, *bounds);
+        }
+        let touched = canvas.finish();
+        for &b in &touched {
+            self.bounds = Some(self.bounds.map_or(b, |old| old.union(b)));
+        }
+        Some(touched)
     }
 
     /// Draws `notice` as a card in the top-right corner, sized from the window's height rather
     /// than the picture's, so it reads the same whatever the video size.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn notice(notice: Option<&OverlayNotice>, space: Space) -> Self {
-        let (Some(notice), Some(fonts)) = (notice, Fonts::load()) else { return Self::empty(space) };
+        let (Some(notice), Some(fonts)) = (notice, Fonts::cached()) else { return Self::empty(space) };
         let size = (space.height as f64 / NOTICE_ROWS).clamp(12.0, 96.0);
         let (detail_size, pad, accent) = (size * 0.8, size * 0.6, (size * 0.2).max(2.0));
         let title = fonts.extent(&notice.title, size);
@@ -477,7 +936,8 @@ impl Layer {
         let left = (right - title.0.max(detail.0) - 2.0 * pad - accent).max(0.0);
         let card = [left, top, right, top + title.1 + detail.1 + 2.0 * pad];
         let Some(bounds) = space.clip((card[0], card[1]), (card[2], card[3])) else { return Self::empty(space) };
-        let mut canvas = Canvas { bounds, pixels: vec![TRANSPARENT; bounds.width() * bounds.height()] };
+        let mut layer = Self::empty(space);
+        let mut canvas = Canvas::new(space, layer.tiles_x, &mut layer.tiles, &mut layer.active);
         let rounded = |x, y| rounded_coverage((x, y), card, pad * 0.6);
         canvas.paint(&Mask::from_fn(bounds, rounded), NOTICE_BACKDROP);
         let stripe = [left, card[1], left + accent, card[3]];
@@ -489,57 +949,193 @@ impl Layer {
         ] {
             canvas.paint(&glyph_mask(&fonts.layout(line, (text, at), size, &space), bounds), color);
         }
-        Self::from_canvas(space, canvas)
-    }
-
-    fn from_canvas(space: Space, canvas: Canvas) -> Self {
-        let bounds = canvas.bounds;
-        let mut layer = Self { space, bounds: Some(bounds), spans: Vec::new(), pixels: Vec::new() };
-        for (row, line) in canvas.pixels.chunks_exact(bounds.width()).enumerate() {
-            let mut x = 0;
-            while x < line.len() {
-                let start = x;
-                while x < line.len() && line[x][3] != 0 {
-                    x += 1;
-                }
-                if x > start {
-                    let span = Span {
-                        start: (bounds.y0 + row) * space.width + bounds.x0 + start,
-                        len: x - start,
-                        offset: layer.pixels.len(),
-                    };
-                    layer.pixels.extend_from_slice(&line[start..x]);
-                    layer.spans.push(span);
-                }
-                x += 1;
-            }
-        }
+        let touched = canvas.finish();
+        layer.bounds = touched.into_iter().reduce(Bounds::union);
         layer
     }
 
-    /// Copies the drawn pixels into an RGBA buffer `stride` pixels wide, with the layer's top
-    /// left corner at `origin`.
+    /// Copies the drawn pixels into an RGBA buffer `stride` pixels wide with the layer's top-left
+    /// corner at `(ox, oy)`, marking every touched window tile in `occupied`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn write_at(&self, rgba: &mut [u8], stride: usize, (x, y): (usize, usize)) {
+    fn write_at_marking(
+        &self,
+        rgba: &mut [u8],
+        stride: usize,
+        (ox, oy): (usize, usize),
+        occupied: &mut [bool],
+        win_tiles_x: usize,
+    ) {
         let frame = rgba.as_chunks_mut::<4>().0;
-        for span in &self.spans {
-            let (row, column) = (span.start / self.space.width, span.start % self.space.width);
-            let start = (row + y) * stride + column + x;
-            frame[start..start + span.len].copy_from_slice(&self.pixels[span.offset..span.offset + span.len]);
+        for &idx in &self.active {
+            let Some(tile) = self.tiles[idx].as_ref() else { continue };
+            let tx = idx % self.tiles_x;
+            let ty = idx / self.tiles_x;
+            let base_x = tx * TILE_SIZE + ox;
+            let base_y = ty * TILE_SIZE + oy;
+            for span in &tile.spans {
+                let y = base_y + usize::from(span.row);
+                let x0 = base_x + usize::from(span.col);
+                let len = usize::from(span.len);
+                let start = y * stride + x0;
+                let off = usize::from(span.offset);
+                frame[start..start + len].copy_from_slice(&tile.span_pixels[off..off + len]);
+                let wty = y >> TILE_SHIFT;
+                let wtx0 = x0 >> TILE_SHIFT;
+                let wtx1 = (x0 + len - 1) >> TILE_SHIFT;
+                for wtx in wtx0..=wtx1 {
+                    occupied[wty * win_tiles_x + wtx] = true;
+                }
+            }
+        }
+    }
+
+    /// Copies the drawn pixels that fall inside `clip` (in window coordinates) into `rgba`,
+    /// returning `true` if any pixel was written.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn write_clipped(&self, rgba: &mut [u8], stride: usize, (ox, oy): (usize, usize), clip: Bounds) -> bool {
+        let Some(local_clip) = Bounds {
+            x0: clip.x0.saturating_sub(ox),
+            y0: clip.y0.saturating_sub(oy),
+            x1: clip.x1.saturating_sub(ox).min(self.space.width),
+            y1: clip.y1.saturating_sub(oy).min(self.space.height),
+        }
+        .intersect(Bounds { x0: 0, y0: 0, x1: self.space.width, y1: self.space.height }) else {
+            return false;
+        };
+        let frame = rgba.as_chunks_mut::<4>().0;
+        let tx0 = local_clip.x0 >> TILE_SHIFT;
+        let tx1 = local_clip.x1.div_ceil(TILE_SIZE);
+        let ty0 = local_clip.y0 >> TILE_SHIFT;
+        let ty1 = local_clip.y1.div_ceil(TILE_SIZE);
+        let mut wrote = false;
+        for ty in ty0..ty1 {
+            for tx in tx0..tx1 {
+                let Some(tile) = self.tiles[ty * self.tiles_x + tx].as_ref() else { continue };
+                let base_x = tx * TILE_SIZE + ox;
+                let base_y = ty * TILE_SIZE + oy;
+                for span in &tile.spans {
+                    let y = base_y + usize::from(span.row);
+                    if y < clip.y0 || y >= clip.y1 {
+                        continue;
+                    }
+                    let sx0 = base_x + usize::from(span.col);
+                    let sx1 = sx0 + usize::from(span.len);
+                    let cx0 = sx0.max(clip.x0);
+                    let cx1 = sx1.min(clip.x1);
+                    if cx0 >= cx1 {
+                        continue;
+                    }
+                    let skip = cx0 - sx0;
+                    let off = usize::from(span.offset) + skip;
+                    let len = cx1 - cx0;
+                    let start = y * stride + cx0;
+                    frame[start..start + len].copy_from_slice(&tile.span_pixels[off..off + len]);
+                    wrote = true;
+                }
+            }
+        }
+        wrote
+    }
+
+    /// Composites drawn pixels inside `clip` over `rgba`, returning `true` if any pixel was written.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn over_clipped(&self, rgba: &mut [u8], stride: usize, clip: Bounds) -> bool {
+        let Some(local_clip) = clip.intersect(Bounds { x0: 0, y0: 0, x1: self.space.width, y1: self.space.height })
+        else {
+            return false;
+        };
+        let frame = rgba.as_chunks_mut::<4>().0;
+        let tx0 = local_clip.x0 >> TILE_SHIFT;
+        let tx1 = local_clip.x1.div_ceil(TILE_SIZE);
+        let ty0 = local_clip.y0 >> TILE_SHIFT;
+        let ty1 = local_clip.y1.div_ceil(TILE_SIZE);
+        let mut wrote = false;
+        for ty in ty0..ty1 {
+            for tx in tx0..tx1 {
+                let Some(tile) = self.tiles[ty * self.tiles_x + tx].as_ref() else { continue };
+                let base_x = tx * TILE_SIZE;
+                let base_y = ty * TILE_SIZE;
+                for span in &tile.spans {
+                    let y = base_y + usize::from(span.row);
+                    if y < local_clip.y0 || y >= local_clip.y1 {
+                        continue;
+                    }
+                    let sx0 = base_x + usize::from(span.col);
+                    let sx1 = sx0 + usize::from(span.len);
+                    let cx0 = sx0.max(local_clip.x0);
+                    let cx1 = sx1.min(local_clip.x1);
+                    if cx0 >= cx1 {
+                        continue;
+                    }
+                    let skip = cx0 - sx0;
+                    let off = usize::from(span.offset) + skip;
+                    let len = cx1 - cx0;
+                    let start = y * stride + cx0;
+                    for (pixel, paint) in frame[start..start + len].iter_mut().zip(&tile.span_pixels[off..off + len]) {
+                        let keep = 255 - paint[3];
+                        for (target, value) in pixel.iter_mut().zip(paint) {
+                            *target = value.saturating_add(mul(*target, keep));
+                        }
+                    }
+                    wrote = true;
+                }
+            }
+        }
+        wrote
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn over_marking(&self, rgba: &mut [u8], stride: usize, occupied: &mut [bool], win_tiles_x: usize) {
+        let frame = rgba.as_chunks_mut::<4>().0;
+        for &idx in &self.active {
+            let Some(tile) = self.tiles[idx].as_ref() else { continue };
+            let tx = idx % self.tiles_x;
+            let ty = idx / self.tiles_x;
+            let base_x = tx * TILE_SIZE;
+            let base_y = ty * TILE_SIZE;
+            for span in &tile.spans {
+                let y = base_y + usize::from(span.row);
+                let x0 = base_x + usize::from(span.col);
+                let len = usize::from(span.len);
+                let start = y * stride + x0;
+                let off = usize::from(span.offset);
+                for (pixel, paint) in frame[start..start + len].iter_mut().zip(&tile.span_pixels[off..off + len]) {
+                    let keep = 255 - paint[3];
+                    for (target, value) in pixel.iter_mut().zip(paint) {
+                        *target = value.saturating_add(mul(*target, keep));
+                    }
+                }
+                let wty = y >> TILE_SHIFT;
+                let wtx0 = x0 >> TILE_SHIFT;
+                let wtx1 = (x0 + len - 1) >> TILE_SHIFT;
+                for wtx in wtx0..=wtx1 {
+                    occupied[wty * win_tiles_x + wtx] = true;
+                }
+            }
         }
     }
 
     fn shown_in(&self, rgba: &[u8]) -> Option<bool> {
         let frame = rgba.as_chunks::<4>().0;
         let mut opaque = false;
-        for span in &self.spans {
-            let source = &self.pixels[span.offset..span.offset + span.len];
-            for (pixel, paint) in frame[span.start..span.start + span.len].iter().zip(source) {
-                if paint[3] == u8::MAX {
-                    if pixel.iter().zip(paint).take(3).any(|(a, b)| a.abs_diff(*b) > SHOWN_TOLERANCE) {
-                        return Some(false);
+        for &idx in &self.active {
+            let Some(tile) = self.tiles[idx].as_ref() else { continue };
+            let tx = idx % self.tiles_x;
+            let ty = idx / self.tiles_x;
+            let base_x = tx * TILE_SIZE;
+            let base_y = ty * TILE_SIZE;
+            for span in &tile.spans {
+                let start = (base_y + usize::from(span.row)) * self.space.width + base_x + usize::from(span.col);
+                let len = usize::from(span.len);
+                let off = usize::from(span.offset);
+                let source = &tile.span_pixels[off..off + len];
+                for (pixel, paint) in frame[start..start + len].iter().zip(source) {
+                    if paint[3] == u8::MAX {
+                        if pixel.iter().zip(paint).take(3).any(|(a, b)| a.abs_diff(*b) > SHOWN_TOLERANCE) {
+                            return Some(false);
+                        }
+                        opaque = true;
                     }
-                    opaque = true;
                 }
             }
         }
@@ -547,22 +1143,23 @@ impl Layer {
     }
 
     fn blend(&self, rgba: &mut [u8]) {
-        self.composite(rgba, 3);
-    }
-
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn over(&self, rgba: &mut [u8]) {
-        self.composite(rgba, 4);
-    }
-
-    fn composite(&self, rgba: &mut [u8], channels: usize) {
         let frame = rgba.as_chunks_mut::<4>().0;
-        for span in &self.spans {
-            let source = &self.pixels[span.offset..span.offset + span.len];
-            for (pixel, paint) in frame[span.start..span.start + span.len].iter_mut().zip(source) {
-                let keep = 255 - paint[3];
-                for (target, value) in pixel.iter_mut().zip(paint).take(channels) {
-                    *target = value.saturating_add(mul(*target, keep));
+        for &idx in &self.active {
+            let Some(tile) = self.tiles[idx].as_ref() else { continue };
+            let tx = idx % self.tiles_x;
+            let ty = idx / self.tiles_x;
+            let base_x = tx * TILE_SIZE;
+            let base_y = ty * TILE_SIZE;
+            for span in &tile.spans {
+                let start = (base_y + usize::from(span.row)) * self.space.width + base_x + usize::from(span.col);
+                let len = usize::from(span.len);
+                let off = usize::from(span.offset);
+                let source = &tile.span_pixels[off..off + len];
+                for (pixel, paint) in frame[start..start + len].iter_mut().zip(source) {
+                    let keep = 255 - paint[3];
+                    for (target, value) in pixel.iter_mut().zip(paint).take(3) {
+                        *target = value.saturating_add(mul(*target, keep));
+                    }
                 }
             }
         }
@@ -575,6 +1172,11 @@ struct Fonts {
 }
 
 impl Fonts {
+    fn cached() -> Option<&'static Self> {
+        static FONTS: OnceLock<Option<Fonts>> = OnceLock::new();
+        FONTS.get_or_init(Self::load).as_ref()
+    }
+
     fn load() -> Option<Self> {
         Some(Self {
             primary: FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).ok()?,
@@ -651,7 +1253,7 @@ fn run<'a>(fonts: &'a [Scaled<'a>; 2], line: &'a str) -> impl Iterator<Item = (u
 }
 
 pub(super) fn label_extent(text: &str) -> Point {
-    Fonts::load().map_or((0.0, 0.0), |fonts| fonts.extent(text, LABEL_SIZE))
+    Fonts::cached().map_or((0.0, 0.0), |fonts| fonts.extent(text, LABEL_SIZE))
 }
 
 fn span(center: f64, low: f64, high: f64) -> f64 {
@@ -831,7 +1433,32 @@ impl Shape {
     fn cost(&self, space: &Space, bounds: Bounds) -> usize {
         let area = bounds.width() * bounds.height();
         match self {
-            Self::Rect { paints, .. } | Self::Circle { paints, .. } => 3 * area * paints.layers(),
+            Self::Rect { rect, paints } => {
+                let fill_cost = if paints.fill[3] != 0 { 3 * area } else { 0 };
+                let stroke_cost = if paints.stroke[3] != 0 {
+                    let border = rect_stroke_strips(*rect, paints.half, bounds)
+                        .into_iter()
+                        .flatten()
+                        .map(|strip| strip.width() * strip.height())
+                        .sum::<usize>();
+                    3 * border
+                } else {
+                    0
+                };
+                fill_cost.saturating_add(stroke_cost)
+            }
+            Self::Circle { radius, paints, .. } => {
+                let fill_cost = if paints.fill[3] != 0 { 3 * area } else { 0 };
+                let stroke_cost = if paints.stroke[3] != 0 {
+                    let r_out = *radius + paints.half + 1.0;
+                    let r_in = (*radius - paints.half - 1.0).max(0.0);
+                    let ring_area = (std::f64::consts::PI * (r_out * r_out - r_in * r_in)).ceil().max(1.0) as usize;
+                    3 * ring_area.min(area)
+                } else {
+                    0
+                };
+                fill_cost.saturating_add(stroke_cost)
+            }
             Self::Path { points, half, .. } => {
                 segments(points, half + 1.0, space, bounds).fold(2 * area, |cost, (a, b, rows)| {
                     let columns = (row_reach(a, b, half + 1.0).ceil() as usize).min(rows.width());
@@ -841,13 +1468,13 @@ impl Shape {
             Self::Text { glyphs, halo, .. } => glyphs
                 .iter()
                 .map(OutlinedGlyph::px_bounds)
-                .fold(area.saturating_mul((2 * halo + 1).saturating_pow(2) + 4), |cost, b| {
+                .fold(area.saturating_mul((2 * halo + 1).saturating_mul(2) + 4), |cost, b| {
                     cost.saturating_add((b.width() * b.height()) as usize)
                 }),
         }
     }
 
-    fn draw(&self, canvas: &mut Canvas, space: &Space, bounds: Bounds) {
+    fn draw(&self, canvas: &mut Canvas<'_>, space: &Space, bounds: Bounds) {
         match self {
             Self::Rect { rect, paints } => {
                 let [x0, y0, x1, y1] = *rect;
@@ -859,7 +1486,9 @@ impl Shape {
                     let outer = [x0 - half, y0 - half, x1 + half, y1 + half];
                     let inner = [x0 + half, y0 + half, x1 - half, y1 - half];
                     let ring = |x, y| rect_coverage((x, y), outer) - rect_coverage((x, y), inner);
-                    canvas.paint(&Mask::from_fn(bounds, ring), paints.stroke);
+                    for strip in rect_stroke_strips(*rect, half, bounds).into_iter().flatten() {
+                        canvas.paint(&Mask::from_fn(strip, ring), paints.stroke);
+                    }
                 }
             }
             Self::Circle { center, radius, paints } => {
@@ -868,8 +1497,32 @@ impl Shape {
                     canvas.paint(&Mask::from_fn(fill, |x, y| radius + 0.5 - distance(x, y)), paints.fill);
                 }
                 if paints.stroke[3] != 0 {
-                    let ring = |x, y| paints.half + 0.5 - (distance(x, y) - radius).abs();
-                    canvas.paint(&Mask::from_fn(bounds, ring), paints.stroke);
+                    let r_out = *radius + paints.half + 0.5;
+                    let r_in = (*radius - paints.half - 0.5).max(0.0);
+                    for y in bounds.y0..bounds.y1 {
+                        let cy = y as f64 + 0.5;
+                        let dy = cy - center.1;
+                        if dy.abs() > r_out {
+                            continue;
+                        }
+                        let dx_out = (r_out * r_out - dy * dy).max(0.0).sqrt();
+                        let x_left = ((center.0 - dx_out).floor() as isize).max(bounds.x0 as isize) as usize;
+                        let x_right = ((center.0 + dx_out).ceil() as usize + 1).min(bounds.x1);
+                        if r_in > 0.0 && dy.abs() < r_in {
+                            let dx_in = (r_in * r_in - dy * dy).max(0.0).sqrt();
+                            let hole_l = ((center.0 - dx_in).ceil() as usize).clamp(x_left, x_right);
+                            let hole_r = ((center.0 + dx_in).floor() as usize).clamp(hole_l, x_right);
+                            for x in (x_left..hole_l).chain(hole_r..x_right) {
+                                let cov = paints.half + 0.5 - (distance(x as f64 + 0.5, cy) - radius).abs();
+                                canvas.paint_pixel(x, y, paints.stroke, cov);
+                            }
+                        } else {
+                            for x in x_left..x_right {
+                                let cov = paints.half + 0.5 - (distance(x as f64 + 0.5, cy) - radius).abs();
+                                canvas.paint_pixel(x, y, paints.stroke, cov);
+                            }
+                        }
+                    }
                 }
             }
             Self::Path { points, color, half } => {
@@ -893,6 +1546,27 @@ impl Shape {
             }
         }
     }
+}
+
+fn rect_stroke_strips([x0, y0, x1, y1]: [f64; 4], half: f64, bounds: Bounds) -> [Option<Bounds>; 4] {
+    let inner = [x0 + half, y0 + half, x1 - half, y1 - half];
+    if inner[2] <= inner[0] || inner[3] <= inner[1] {
+        return [Some(bounds), None, None, None];
+    }
+    let hx0 = (inner[0].ceil().max(0.0) as usize).clamp(bounds.x0, bounds.x1);
+    let hx1 = (inner[2].floor().max(0.0) as usize).clamp(hx0, bounds.x1);
+    let hy0 = (inner[1].ceil().max(0.0) as usize).clamp(bounds.y0, bounds.y1);
+    let hy1 = (inner[3].floor().max(0.0) as usize).clamp(hy0, bounds.y1);
+    if hx0 >= hx1 || hy0 >= hy1 {
+        return [Some(bounds), None, None, None];
+    }
+    let non_empty = |b: Bounds| (b.x0 < b.x1 && b.y0 < b.y1).then_some(b);
+    [
+        non_empty(Bounds { x0: bounds.x0, y0: bounds.y0, x1: bounds.x1, y1: hy0 }),
+        non_empty(Bounds { x0: bounds.x0, y0: hy1, x1: bounds.x1, y1: bounds.y1 }),
+        non_empty(Bounds { x0: bounds.x0, y0: hy0, x1: hx0, y1: hy1 }),
+        non_empty(Bounds { x0: hx1, y0: hy0, x1: bounds.x1, y1: hy1 }),
+    ]
 }
 
 #[cfg(test)]
@@ -992,13 +1666,20 @@ mod tests {
         }));
     }
 
+    fn covers_rect(rects: &[Rect], target: Rect) -> bool {
+        (target.y..target.y + target.height).all(|y| {
+            (target.x..target.x + target.width)
+                .all(|x| rects.iter().any(|r| (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y)))
+        })
+    }
+
     #[test]
     fn sheets_hold_the_video_drawings_and_report_what_changed() {
         let overlay = issue_annotations();
         let mut sheet = Sheet::new(Arc::clone(&overlay));
         let whole = Rect { x: 0, y: 0, width: 1280, height: 720 };
-        assert_eq!(sheet.update(1280, 720, picture(1280, 720)), Some(whole));
-        assert_eq!(sheet.update(1280, 720, picture(1280, 720)), None);
+        assert_eq!(sheet.update(1280, 720, picture(1280, 720)), vec![whole]);
+        assert!(sheet.update(1280, 720, picture(1280, 720)).is_empty());
 
         let mut frame = Frame::new(1280, 720, BLACK);
         frame.paint(&mut Annotations::new(Arc::clone(&overlay)), picture(1280, 720));
@@ -1011,10 +1692,11 @@ mod tests {
         assert!((920..1010).contains(&right) && (702..710).contains(&bottom), "{drawn:?}");
 
         overlay.apply_command(&CommandBody::empty(CommandKind::ClearAnnotations));
-        assert_eq!(sheet.update(1280, 720, picture(1280, 720)), Some(drawn));
+        let cleared = sheet.update(1280, 720, picture(1280, 720));
+        assert!(covers_rect(&cleared, drawn), "{cleared:?} did not cover {drawn:?}");
         assert!(sheet.rgba().iter().all(|&byte| byte == 0));
         assert_eq!(sheet.drawn_area(), None);
-        assert_eq!(sheet.update(640, 360, picture(1280, 720)), Some(Rect { x: 0, y: 0, width: 640, height: 360 }));
+        assert_eq!(sheet.update(640, 360, picture(1280, 720)), vec![Rect { x: 0, y: 0, width: 640, height: 360 }]);
         assert_eq!(sheet.width(), 640);
     }
 
@@ -1042,10 +1724,10 @@ mod tests {
         assert!(video.rgba == drawings.rgba, "the capturer painted the notice");
 
         overlay.apply_command(&CommandBody::empty(CommandKind::ClearAnnotations));
-        let dirty = sheet.update(1920, 1080, picture(1280, 720)).unwrap();
+        let dirty = sheet.update(1920, 1080, picture(1280, 720));
         assert!(!sheet.has_drawings());
         let card = sheet.drawn_area().unwrap();
-        assert!(dirty.x < card.x && dirty.y + dirty.height > 1000, "{dirty:?} {card:?}");
+        assert!(dirty.iter().any(|r| r.x < card.x && r.y + r.height > 1000), "{dirty:?} {card:?}");
         assert!(card.x > 1200 && card.x + card.width == 1902 && card.y == 18 && card.height < 100, "{card:?}");
         let pixels = sheet.rgba().as_chunks::<4>().0;
         let on_card = |x, y| inside((x, y), [card.x, card.y, card.x + card.width, card.y + card.height]);
@@ -1055,9 +1737,10 @@ mod tests {
         assert!(pixels.iter().any(|&[r, g, b, a]| a == 255 && r == g && g == b && r > 200), "no title text");
 
         overlay.set_notice(None);
-        assert_eq!(sheet.update(1920, 1080, picture(1280, 720)), Some(card));
+        let cleared = sheet.update(1920, 1080, picture(1280, 720));
+        assert!(covers_rect(&cleared, card), "{cleared:?} did not cover {card:?}");
         assert!(sheet.rgba().iter().all(|&byte| byte == 0));
-        assert_eq!(sheet.update(1920, 1080, picture(1280, 720)), None);
+        assert!(sheet.update(1920, 1080, picture(1280, 720)).is_empty());
     }
 
     #[test]
@@ -1084,14 +1767,14 @@ mod tests {
     fn a_sheet_draws_the_picture_only_inside_its_area() {
         let overlay = issue_annotations();
         let mut lens = Sheet::new(Arc::clone(&overlay));
-        lens.update(320, 180, picture(1280, 720)).unwrap();
+        assert!(!lens.update(320, 180, picture(1280, 720)).is_empty());
         let mut sheet = Sheet::new(Arc::clone(&overlay));
         let area = OverlayArea { x: 0.5, y: 0.5, width: 0.25, height: 0.25 };
         assert_eq!(
             sheet.update_within(1280, 720, picture(1280, 720), Some(area)),
-            Some(Rect { x: 0, y: 0, width: 1280, height: 720 })
+            vec![Rect { x: 0, y: 0, width: 1280, height: 720 }]
         );
-        assert_eq!(sheet.update_within(1280, 720, picture(1280, 720), Some(area)), None);
+        assert!(sheet.update_within(1280, 720, picture(1280, 720), Some(area)).is_empty());
         let pixel = |sheet: &Sheet, x: usize, y: usize| sheet.rgba().as_chunks::<4>().0[y * sheet.width() + x];
         let drawn = sheet.drawn_area().unwrap();
         let inside = lens.drawn_area().unwrap();
@@ -1111,8 +1794,8 @@ mod tests {
         }
 
         let moved = OverlayArea { x: 0.0, y: 0.0, width: 0.25, height: 0.25 };
-        let changed = sheet.update_within(1280, 720, picture(1280, 720), Some(moved)).unwrap();
-        assert!(changed.x <= drawn.x && changed.x + changed.width >= drawn.x + drawn.width, "{changed:?}");
+        let changed = sheet.update_within(1280, 720, picture(1280, 720), Some(moved));
+        assert!(covers_rect(&changed, drawn), "{changed:?} did not cover {drawn:?}");
         assert_eq!(sheet.drawn_area().map(|area| (area.x, area.y)), Some((inside.x, inside.y)));
         let off = OverlayArea { x: 1.0, y: 0.0, width: 0.25, height: 0.25 };
         sheet.update_within(1280, 720, picture(1280, 720), Some(off));
@@ -1335,5 +2018,171 @@ mod tests {
         assert!(changed.iter().any(|&(_, y)| y < 30));
         assert!(changed.iter().any(|&(_, y)| y > 35));
         assert!(changed.iter().all(|&(_, y)| (9..60).contains(&y)));
+    }
+
+    #[test]
+    fn incremental_append_matches_full_render_including_area_notice_and_budget_fallback() {
+        let overlay = Arc::new(OverlayState::new());
+        overlay.set_notice(Some(OverlayNotice { title: "Update ready".into(), detail: "Restart to apply".into() }));
+        let area = Some(OverlayArea { x: 0.05, y: 0.05, width: 0.7, height: 0.7 });
+        let pic = (640, 360);
+        let mut incremental = Sheet::new(Arc::clone(&overlay));
+        incremental.update_within(640, 360, pic, area);
+
+        let mut boxed = CommandBody::empty(CommandKind::Box);
+        boxed.from = Some(CommandPoint { x: 20.0, y: 20.0 });
+        boxed.to = Some(CommandPoint { x: 240.0, y: 140.0 });
+        boxed.style = Some(CommandStyle { color: Some("#ff0000".into()), width: Some(3.0), ..Default::default() });
+
+        let mut circle = CommandBody::empty(CommandKind::Circle);
+        circle.center = Some(CommandPoint { x: 180.0, y: 120.0 });
+        circle.radius = Some(45.0);
+        circle.style = Some(CommandStyle {
+            color: Some("#00ff00".into()),
+            fill: Some("#0000ff40".into()),
+            width: Some(4.0),
+            ..Default::default()
+        });
+
+        let commands = [
+            ink(InkTool::Text1, &[(40.0, 40.0)], Some("Step 1"), Some("#38bdf8")),
+            ink(InkTool::Pen, &[(30.0, 60.0), (190.0, 95.0), (260.0, 70.0)], None, Some("#ff00ff")),
+            ink(InkTool::Pen2, &[(80.0, 50.0), (220.0, 110.0)], None, Some("#ffff00")),
+            boxed,
+            circle,
+            ink(InkTool::Text1, &[(150.0, 110.0)], Some("Overlap"), Some("#ffffff")),
+        ];
+        for cmd in &commands {
+            overlay.apply_command(cmd);
+            incremental.update_within(640, 360, pic, area);
+        }
+
+        let mut fresh = Sheet::new(Arc::clone(&overlay));
+        fresh.update_within(640, 360, pic, area);
+        assert_eq!(incremental.rgba(), fresh.rgba(), "incremental append diverged from fresh full render");
+
+        // Budget overflow fallback: add an over-budget zigzag followed by a cheap stroke; both
+        // incremental and fresh sheets must still agree byte-for-byte.
+        let zigzag: Vec<_> = (0..7690).map(|i| if i % 2 == 0 { (0.0, 0.0) } else { (639.0, 359.0) }).collect();
+        overlay.apply_command(&ink(InkTool::Pen, &zigzag, None, Some("#0000ff")));
+        incremental.update_within(640, 360, pic, area);
+        overlay.apply_command(&ink(InkTool::Pen, &[(20.0, 300.0), (100.0, 300.0)], None, Some("#00ff00")));
+        incremental.update_within(640, 360, pic, area);
+
+        let mut fresh_after_budget = Sheet::new(Arc::clone(&overlay));
+        fresh_after_budget.update_within(640, 360, pic, area);
+        assert_eq!(
+            incremental.rgba(),
+            fresh_after_budget.rgba(),
+            "incremental append diverged after budget-skipped drawable"
+        );
+    }
+
+    #[test]
+    fn disjoint_annotations_and_notice_return_tight_dirty_rects() {
+        let (w, h) = (3840, 2160);
+        let pic = (1280, 720);
+        let total_px = w * h;
+        let dirty_px = |rects: &[Rect]| -> usize { rects.iter().map(|r| r.width * r.height).sum() };
+
+        // Opposite-corner labels + small center stroke.
+        let overlay = Arc::new(OverlayState::new());
+        let mut sheet = Sheet::new(Arc::clone(&overlay));
+        sheet.update_within(w, h, pic, None);
+        overlay.apply_command(&ink(InkTool::Text1, &[(20.0, 20.0)], Some("Top left"), Some("#38bdf8")));
+        overlay.apply_command(&ink(InkTool::Text1, &[(1150.0, 680.0)], Some("Bottom right"), Some("#38bdf8")));
+        sheet.update_within(w, h, pic, None);
+
+        overlay.apply_command(&ink(InkTool::Pen, &[(600.0, 360.0), (650.0, 360.0)], None, Some("#ff0000")));
+        let stroke_dirty = sheet.update_within(w, h, pic, None);
+        assert!(!stroke_dirty.is_empty());
+        assert!(
+            dirty_px(&stroke_dirty) * 100 < total_px,
+            "small stroke dirtied too much of 4K sheet: {} px across {} rects",
+            dirty_px(&stroke_dirty),
+            stroke_dirty.len()
+        );
+
+        // Clear should dirty only the previously occupied tiles and leave all pixels transparent.
+        overlay.apply_command(&CommandBody::empty(CommandKind::ClearAnnotations));
+        let clear_dirty = sheet.update_within(w, h, pic, None);
+        assert!(!clear_dirty.is_empty());
+        assert!(
+            dirty_px(&clear_dirty) * 50 < total_px,
+            "clear dirtied too much of 4K sheet: {} px across {} rects",
+            dirty_px(&clear_dirty),
+            clear_dirty.len()
+        );
+        assert!(sheet.rgba().iter().all(|&b| b == 0), "sheet must be completely transparent after clear");
+
+        // Top-right UpdateNotice + bottom-left stroke must not stretch dirty rect across screen.
+        overlay
+            .set_notice(Some(OverlayNotice { title: "Update available".into(), detail: "Run opendyv update".into() }));
+        sheet.update_within(w, h, pic, None);
+        overlay.apply_command(&ink(InkTool::Pen, &[(40.0, 680.0), (140.0, 680.0)], None, Some("#00ff00")));
+        let notice_dirty = sheet.update_within(w, h, pic, None);
+        assert!(!notice_dirty.is_empty());
+        assert!(
+            dirty_px(&notice_dirty) * 100 < total_px,
+            "notice stretched bottom-left stroke dirty area: {} px across {} rects",
+            dirty_px(&notice_dirty),
+            notice_dirty.len()
+        );
+    }
+
+    #[test]
+    fn large_hollow_stroked_box_renders_at_6k_within_budget() {
+        let (w, h) = (6144, 3456);
+        let overlay = Arc::new(OverlayState::new());
+        let mut sheet = Sheet::new(Arc::clone(&overlay));
+        sheet.update_within(w, h, (1280, 720), None);
+
+        let mut rect = CommandBody::empty(CommandKind::Box);
+        rect.from = Some(CommandPoint { x: 0.05, y: 0.05 });
+        rect.to = Some(CommandPoint { x: 0.95, y: 0.95 });
+        rect.style = Some(CommandStyle { color: Some("#ff0000".into()), width: Some(4.0), ..Default::default() });
+        overlay.apply_command(&rect);
+
+        let dirty = sheet.update_within(w, h, (1280, 720), None);
+        let dirty_px: usize = dirty.iter().map(|r| r.width * r.height).sum();
+        assert!(!dirty.is_empty(), "large hollow stroked box at 6K must not be dropped by MAX_RASTER_WORK");
+        assert!(dirty_px * 10 < w * h, "hollow stroked box should only dirty border tiles, got {dirty_px} px");
+        // Top border center pixel must be red, center interior must be transparent.
+        let top_y = (0.05 * h as f64).round() as usize;
+        let mid_x = w / 2;
+        let mid_y = h / 2;
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * w + x) * 4;
+            sheet.rgba()[i..i + 4].try_into().unwrap()
+        };
+        assert_eq!(px(mid_x, top_y), [255, 0, 0, 255]);
+        assert_eq!(px(mid_x, mid_y), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn separable_mask_dilate_matches_naive_2d() {
+        let bounds = Bounds { x0: 0, y0: 0, x1: 29, y1: 23 };
+        let mut mask = Mask::new(bounds);
+        for &(x, y, v) in &[(0, 0, 0.4), (3, 4, 0.8), (14, 11, 1.0), (15, 12, 0.6), (28, 22, 0.9), (20, 2, 0.3)] {
+            mask.raise(x, y, v);
+        }
+        let w = bounds.width();
+        let h = bounds.height();
+        for radius in [0usize, 1, 2, 5] {
+            let fast = mask.dilate(radius);
+            let mut naive = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let mut peak = 0u8;
+                    for dy in y.saturating_sub(radius)..=(y + radius).min(h - 1) {
+                        for dx in x.saturating_sub(radius)..=(x + radius).min(w - 1) {
+                            peak = peak.max(mask.coverage[dy * w + dx]);
+                        }
+                    }
+                    naive[y * w + x] = peak;
+                }
+            }
+            assert_eq!(fast.coverage, naive, "dilate mismatch for radius={radius}");
+        }
     }
 }
