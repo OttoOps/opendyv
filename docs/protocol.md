@@ -153,7 +153,7 @@ them at all, only on its own machine.
 
 | `code` | The firewall refused the command because |
 | --- | --- |
-| `curtain_active` | the user raised the privacy curtain |
+| `curtain_active` | the privacy curtain is up, including after a screen lock |
 | `mask_source_unavailable` | a source the policy needs failed or doesn't exist yet. `confirm_on_password_field` refuses every keyboard command with it until a password-field detector exists |
 | `lens_paused` | the App Lens lost its target. The client has no App Lens yet and doesn't send this code yet |
 | `window_tracking_unavailable` | the policy needs window positions and the latest window snapshot is missing, failed, stale, or taken before the previous command's input settled |

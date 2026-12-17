@@ -265,6 +265,7 @@ async fn a_policy_missing_a_source_stops_before_signaling() {
     let cases = [
         (PrivacyProfile::Strict, "mask_password_fields", "password field detection"),
         (PrivacyProfile::Coding, "mask_password_fields", "password field detection"),
+        #[cfg(not(target_os = "linux"))]
         (PrivacyProfile::SingleApp, "blank_on_screen_lock", "screen lock monitor"),
     ];
     for (profile, shield, source) in cases {

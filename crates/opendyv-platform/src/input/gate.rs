@@ -436,10 +436,13 @@ impl PrivacyGate {
         let provider = &self.privacy.provider;
         let state = provider.policy().load();
         let policy = state.policy();
+        if provider.shield_failure(&state, self.privacy.max_snapshot_age).is_some() {
+            return blocked(BlockReason::MaskSourceUnavailable);
+        }
         if state.curtain_active() {
             return blocked(BlockReason::CurtainActive);
         }
-        if provider.health().fail_closed().is_some() || policy.unsourced_shield().is_some() {
+        if provider.health().fail_closed().is_some() {
             return blocked(BlockReason::MaskSourceUnavailable);
         }
         let frame = provider.health().frame_mask();
@@ -1335,6 +1338,32 @@ mod tests {
             let result = gated.line(line).await;
             assert!(result.ok, "{line}: {result:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn screen_lock_refuses_input_even_without_a_video_frame_until_local_resume() {
+        let mut policy = PrivacyPolicy::default();
+        policy.shields.blank_on_screen_lock = true;
+        let gated = Gated::new(policy);
+        let handle = gated.provider.policy();
+        handle.publish_lock(Instant::now(), Ok(false));
+        gated.hold_shift().await;
+        handle.publish_lock(Instant::now(), Ok(true));
+        refused(&gated.line("type a").await, "curtain_active");
+        assert_eq!(gated.take_events(), SHIFT_HELD);
+        assert!(handle.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).is_err());
+        handle.publish_lock(Instant::now(), Ok(false));
+        assert!(handle.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Mcp).is_err());
+        refused(&gated.line("click 10,20").await, "curtain_active");
+        assert!(gated.take_events().is_empty());
+        gated.curtain(false);
+        assert!(gated.line("click 10,20").await.ok);
+
+        handle.publish_lock(Instant::now() - Duration::from_secs(6), Ok(false));
+        refused(&gated.line("type a").await, "mask_source_unavailable");
+        handle.publish_lock(Instant::now(), Err(SourceFault::Failed));
+        refused(&gated.line("type a").await, "mask_source_unavailable");
+        assert!(handle.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).is_err());
     }
 
     #[tokio::test]

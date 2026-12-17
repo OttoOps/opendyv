@@ -121,6 +121,10 @@ through the [privacy firewall](security.md#privacy-firewall). The
   `privacy.has_regions`: the active profile, whether it has any app rules
   or presets, and whether it has region masks. They name no rules or
   windows, and are `null` on an error.
+- `privacy.lock_monitor.available` reports whether the client can read
+  and watch screen lock changes. The human report calls this `Lock monitor`.
+  Neither report exposes the current lock state or counts the monitor
+  toward readiness.
 - `privacy.window_tracking.capability`: `full`, `identity_only` or
   `unavailable`, with a `reason` when unavailable. `doctor` takes one
   reading of the windows to decide, and gives up after a few seconds
@@ -277,7 +281,9 @@ settings make a signal key:
   the video is blank and every input command is refused with
   `curtain_active`. If the profile's `mute_mic_on_curtain` shield is on, as
   in Strict, Coding and Single-App, the microphone is muted too. The line
-  never reaches Skydive.
+  never reaches Skydive. With `blank_on_screen_lock` enabled, unlocking
+  the screen leaves the curtain up. Enter `/curtain` locally to resume
+  once the monitor reports an unlocked screen.
 - `/privacy`: print the active privacy profile, whether the curtain is up,
   how many app rules and regions the policy has, which presets, shields and
   input gates are on, and which hotkeys it denies. It names no app, title

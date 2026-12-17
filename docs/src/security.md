@@ -386,9 +386,15 @@ and refuses input aimed at them:
   self shields need window positions. opendyv reads them on X11 and on
   Sway. Elsewhere, and in `--ghost` sessions for now, a profile that has
   them stops the session before it connects.
-- The password-field, secret-pattern and screen-lock shields have no
-  detector yet. A profile that turns one on stops the session before it
-  connects. The Strict, Coding and Single-App profiles all do.
+- On Linux, `blank_on_screen_lock` watches logind and the desktop's
+  ScreenSaver service when available. A lock from either raises the
+  curtain. Unlocking leaves it up until you enter `/curtain` locally.
+  If a monitor fails, wait for it to recover before resuming.
+  Without a working monitor, including on Windows and macOS, a session
+  with this shield enabled stops before it connects.
+- The password-field and secret-pattern shields have no detector yet.
+  A profile that turns one on, including Strict and Coding, stops the
+  session before it connects.
 - When a source the profile needs fails during a session, the video shows
   a curtain that names the failure until the source recovers.
 - Before any input reaches the desktop, `--dry-run` included, the client

@@ -950,7 +950,8 @@ impl SessionPrivacy {
             provider = provider.with_windows(publisher.clone());
         }
         let provider = Arc::new(provider);
-        if let Err(missing) = provider.check_shields() {
+        let check = Arc::clone(&provider);
+        if let Err(missing) = tokio::task::spawn_blocking(move || check.check_shields()).await? {
             bail!("{}", refusal(missing, None));
         }
         let tracker = match tracker {

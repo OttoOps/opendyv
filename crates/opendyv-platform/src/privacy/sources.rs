@@ -6,11 +6,10 @@ use super::{DesktopRect, NormalizedRect, PrivacyPolicy, RegionMask, Shield};
 use crate::display::DisplayInfo;
 use crate::window_tracking::{ProtectedSet, WindowSourceUnavailable};
 
-const MIN_STALE_AFTER: Duration = Duration::from_millis(250);
-const SHIELD_SOURCES: [(Shield, MaskSource); 3] = [
+pub(super) const MIN_STALE_AFTER: Duration = Duration::from_millis(250);
+const SHIELD_SOURCES: [(Shield, MaskSource); 2] = [
     (Shield::MaskPasswordFields, MaskSource::PasswordFields),
     (Shield::RedactSecretPatterns, MaskSource::SecretPatterns),
-    (Shield::BlankOnScreenLock, MaskSource::LockState),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -109,6 +108,7 @@ impl PrivacyPolicy {
     pub(crate) fn masks_pixels(&self, now: Instant) -> bool {
         ProtectedSet::needs_window_tracking(self, &BTreeSet::new(), &[], now)
             || self.regions.iter().any(|region| region.enabled && region.scope.is_active(now))
+            || self.shields.blank_on_screen_lock
             || self.unsourced_shield().is_some()
     }
 
