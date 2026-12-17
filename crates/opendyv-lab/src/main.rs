@@ -60,7 +60,7 @@ struct Args {
         long,
         requires_all = ["log", "command"],
         conflicts_with_all = ["notes", "orders"],
-        help = "Run COMMAND on a pseudo-terminal it controls, in a 1280x720 window that types keys into it like a terminal emulator. Prints the command's output"
+        help = "Run COMMAND on a pseudo-terminal it controls, in a 1280x720 window that types keys into it like a terminal emulator. Prints the command's output. SIGUSR1 types Ctrl+C as the local keyboard would"
     )]
     terminal: bool,
 
