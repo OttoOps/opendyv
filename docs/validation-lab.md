@@ -156,7 +156,7 @@ events.
 3840x2160 --wayland-display opendyv-lab-display --automation-script <module>`.
 The module, `gnome/shell.js` beside the runner's source, runs inside GNOME
 Shell. It turns off notification banners and hot corners, creates the virtual
-pointer and parks it in the middle of the screen, and exports
+pointer and moves it to the middle of the screen, and exports
 `org.opendyv.LabShell` on the private session bus. That service's `Describe`
 method returns the shell version, Xwayland's `DISPLAY` and `XAUTHORITY`, the
 stage and monitor geometry, the pointer and the focused window, so the runner
@@ -677,9 +677,9 @@ Every child process starts with an empty environment plus these variables:
   `TMPDIR` do not exceed the Unix socket path limit,
 - `DBUS_SESSION_BUS_ADDRESS`, pointing at a socket in that runtime directory,
 - `DBUS_SYSTEM_BUS_ADDRESS`, pointing to an unused path in that directory
-  so a service cannot fall back to the host system bus (the GNOME session
+  so a service cannot fall back to the host system bus; the GNOME session
   starts an empty private system bus there, because GNOME Shell will not
-  start without one),
+  start without one,
 - `YDOTOOL_SOCKET`, pointing to an unused path in that directory so native
   runs cannot fall back to a host `/tmp/.ydotool_socket` daemon,
 - `DISPLAY` and a fresh `XAUTHORITY` for X11, or `WAYLAND_DISPLAY`, `SWAYSOCK` and
