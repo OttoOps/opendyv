@@ -115,7 +115,10 @@ pub(crate) struct MaskStage {
 
 impl MaskStage {
     pub(crate) fn new(provider: Arc<PrivacyMaskProvider>) -> Self {
+        let fail_closed = provider.health().fail_closed();
         Self {
+            fail_closed,
+            fail_caption: fail_closed.map(Unavailable::caption).unwrap_or_default(),
             provider,
             masker: Masker::new(),
             set: ProtectedSet::default(),
@@ -127,8 +130,6 @@ impl MaskStage {
             current: EncodedMask::default(),
             previous: None,
             last_epoch: None,
-            fail_closed: None,
-            fail_caption: String::new(),
             curtain: Vec::new(),
             published: None,
         }
