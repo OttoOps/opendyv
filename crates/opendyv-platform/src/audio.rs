@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::PlatformError;
+use crate::privacy::PrivacyPolicyHandle;
 
 /// Skydive WebRTC Opus audio sample rate (48 kHz).
 pub const OPUS_SAMPLE_RATE: u32 = 48_000;
@@ -78,6 +79,7 @@ pub struct AudioStreamFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedAudioFrame {
     pub opus: Bytes,
+    pub captured_at: Instant,
     pub duration: Duration,
     /// Complete 20 ms intervals lost before this packet to callback drops, encoding or channel backpressure.
     pub prev_dropped_packets: u16,
@@ -85,12 +87,13 @@ pub struct EncodedAudioFrame {
 
 impl EncodedAudioFrame {
     pub fn new(opus: Bytes) -> Self {
-        Self { opus, duration: OPUS_FRAME_DURATION, prev_dropped_packets: 0 }
+        Self { opus, captured_at: Instant::now(), duration: OPUS_FRAME_DURATION, prev_dropped_packets: 0 }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct AudioCaptureConfig {
+    pub privacy: Option<PrivacyPolicyHandle>,
     /// Bounded capacity of the outbound encoded Opus frame channel.
     pub channel_capacity: usize,
     /// Timeout for stream preparation (host/device/config query and stream build) and waiting for
@@ -106,7 +109,11 @@ pub struct AudioCaptureConfig {
 
 impl Default for AudioCaptureConfig {
     fn default() -> Self {
-        Self { channel_capacity: DEFAULT_CAPTURE_CHANNEL_CAPACITY, startup_timeout: DEFAULT_STREAM_STARTUP_TIMEOUT }
+        Self {
+            privacy: None,
+            channel_capacity: DEFAULT_CAPTURE_CHANNEL_CAPACITY,
+            startup_timeout: DEFAULT_STREAM_STARTUP_TIMEOUT,
+        }
     }
 }
 
@@ -1336,6 +1343,7 @@ impl AudioPlaybackBuffer {
 }
 
 struct CaptureChunk {
+    captured_at: Instant,
     first_sample_frame: u64,
     stereo: Vec<f32>,
 }
@@ -1500,7 +1508,12 @@ impl CaptureSignal {
         }
     }
 
+    #[cfg(test)]
     fn push_callback_chunk(&self, stereo_chunk: Vec<f32>) {
+        self.push_callback_chunk_at(Instant::now(), stereo_chunk);
+    }
+
+    fn push_callback_chunk_at(&self, captured_at: Instant, stereo_chunk: Vec<f32>) {
         if self.is_cancelled() || !self.running.load(Ordering::Acquire) {
             return;
         }
@@ -1520,7 +1533,7 @@ impl CaptureSignal {
                 queue.chunks.pop_front();
                 self.callback_drops.fetch_add(1, Ordering::Relaxed);
             }
-            queue.chunks.push_back(CaptureChunk { first_sample_frame, stereo: stereo_chunk });
+            queue.chunks.push_back(CaptureChunk { captured_at, first_sample_frame, stereo: stereo_chunk });
             self.condvar.notify_one();
         } else {
             self.callback_drops.fetch_add(1, Ordering::Relaxed);
@@ -1745,6 +1758,7 @@ impl AudioCaptureStream {
                 let mut next_sample_frame = 0;
                 let mut gap_remainder = 0;
                 let mut pending_gap = 0_u16;
+                let mut reset_on_resume = false;
                 'capture: loop {
                     if frame_tx.is_closed() || worker_signal.is_cancelled() {
                         debug!("Outbound audio capture stopped or receiver dropped; stopping microphone stream");
@@ -1768,7 +1782,7 @@ impl AudioCaptureStream {
                         queue.chunks.pop_front()
                     };
 
-                    let Some(CaptureChunk { first_sample_frame, stereo }) = chunk else {
+                    let Some(CaptureChunk { captured_at, first_sample_frame, stereo }) = chunk else {
                         continue;
                     };
                     let missed = first_sample_frame.saturating_sub(next_sample_frame);
@@ -1776,12 +1790,21 @@ impl AudioCaptureStream {
                     let gap = gap_remainder + missed * (1000 / OPUS_FRAME_DURATION_MS);
                     gap_remainder = gap % input_rate;
                     pending_gap = pending_gap.saturating_add(u16::try_from(gap / input_rate).unwrap_or(u16::MAX));
+                    if config.privacy.as_ref().is_some_and(|p| !p.admits_microphone(captured_at)) {
+                        reset_on_resume = true;
+                        continue;
+                    }
+                    if std::mem::take(&mut reset_on_resume) && pipeline.reset().is_err() {
+                        worker_signal.fail("could not reset microphone encoder".into());
+                        break 'capture;
+                    }
                     let result = pipeline.push_stereo_f32(&stereo);
                     *worker_signal.frames.lock().unwrap_or_else(|e| e.into_inner()) = pipeline.diagnostics();
                     match result {
                         Ok(frames) => {
                             let mut frames = frames.into_iter();
                             while let Some(mut frame) = frames.next() {
+                                frame.captured_at = captured_at;
                                 frame.prev_dropped_packets = frame.prev_dropped_packets.saturating_add(pending_gap);
                                 match frame_tx.try_send(frame) {
                                     Ok(()) => pending_gap = 0,
@@ -3565,16 +3588,22 @@ where
         warn!("Terminal audio input stream error ({:?}): {err}", err.kind());
         err_signal.fail(err.to_string());
     };
+    let rate = stream_config.sample_rate;
     device.build_input_stream(
         stream_config,
-        move |data: &[T], _| {
+        move |data: &[T], info| {
+            let now = Instant::now();
+            let timestamp = info.timestamp();
+            let delay = timestamp.callback.duration_since(timestamp.capture);
+            let duration = Duration::from_secs_f64(data.len() as f64 / f64::from(channels) / f64::from(rate));
+            let Some(captured_at) = now.checked_sub(delay.max(duration)) else { return };
             if !signal.running.load(Ordering::Acquire) || signal.is_cancelled() {
                 return;
             }
             signal.mark_callback_seen();
             let mut stereo = Vec::new();
             mix_to_stereo_f32(data, channels, &mut stereo);
-            signal.push_callback_chunk(stereo);
+            signal.push_callback_chunk_at(captured_at, stereo);
         },
         err_fn,
         timeout,
@@ -4012,13 +4041,21 @@ fn open_direct_pulseaudio_input_on_socket(
 
     let cb_signal = Arc::clone(&signal);
     let mut leftover = Vec::new();
+    let mut partial_since = None;
     let callback = move |bytes: &[u8]| {
         if !cb_signal.running.load(Ordering::Acquire) || cb_signal.is_cancelled() {
             return;
         }
+        let now = Instant::now();
         cb_signal.mark_callback_seen();
         let stereo = decode_pulseaudio_f32le_stereo_chunk(bytes, &mut leftover);
-        cb_signal.push_callback_chunk(stereo);
+        let duration = Duration::from_secs_f64((stereo.len() / 2) as f64 / f64::from(OPUS_SAMPLE_RATE));
+        let Some(start) = now.checked_sub(duration) else { return };
+        let captured_at = partial_since.take().map_or(start, |previous| start.min(previous));
+        if !leftover.is_empty() {
+            partial_since = Some(if stereo.is_empty() { captured_at } else { start });
+        }
+        cb_signal.push_callback_chunk_at(captured_at, stereo);
     };
 
     let create_timeout = remaining()?;
@@ -6175,6 +6212,40 @@ mod tests {
         let gaps = std::array::from_fn::<_, 3, _>(|_| rx.try_recv().unwrap().prev_dropped_packets);
         assert_eq!(gaps, [0, 1, 0]);
         assert_eq!(capture.diagnostics().callback_drops, 2);
+    }
+
+    #[test]
+    fn microphone_resume_discards_queued_samples_and_partial_packets() {
+        use crate::privacy::{PolicyEdit, PolicyOrigin, Shield};
+        let policy = PrivacyPolicyHandle::default();
+        policy.update(PolicyEdit::SetShield(Shield::MuteMicOnCurtain, true), PolicyOrigin::Session).unwrap();
+        let config = AudioCaptureConfig { privacy: Some(policy.clone()), ..Default::default() };
+        let (mut capture, mut rx) = AudioCaptureStream::start_with_opener_and_pipeline(
+            config,
+            move |signal| {
+                policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+                signal.push_callback_chunk(vec![0.5; OPUS_FRAME_INTERLEAVED_SAMPLES]);
+                policy.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
+                signal.push_callback_chunk(vec![0.0; OPUS_FRAME_INTERLEAVED_SAMPLES]);
+                Ok((AudioStreamFormat { sample_rate: OPUS_SAMPLE_RATE, channels: 2, device_name: None }, ()))
+            },
+            |format, _| {
+                let mut pipeline = AudioCapturePipeline::new(format.sample_rate, format.channels)?;
+                pipeline.push_stereo_f32(&vec![0.5; OPUS_FRAME_INTERLEAVED_SAMPLES / 2])?;
+                Ok(pipeline)
+            },
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || !rx.is_empty()));
+        let frame = rx.try_recv().unwrap();
+        capture.stop();
+        assert!(rx.try_recv().is_err());
+        let stats = capture.diagnostics().frames;
+        assert_eq!((stats.silent_frames, stats.non_silent_frames), (1, 0));
+        assert_eq!(
+            frame.opus,
+            OpusAudioEncoder::new().unwrap().encode_frame(&[0.0; OPUS_FRAME_INTERLEAVED_SAMPLES]).unwrap().opus
+        );
     }
 
     #[test]

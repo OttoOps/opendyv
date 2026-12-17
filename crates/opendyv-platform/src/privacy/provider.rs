@@ -469,10 +469,10 @@ impl MaskStage {
         }
         match next {
             Some(reason) => {
-                tracing::warn!("Privacy mask source failed ({reason}); streaming curtain frames until it recovers");
+                tracing::warn!("Privacy mask source failed ({reason}). Streaming curtain frames");
                 self.fail_caption = reason.caption();
             }
-            None => tracing::info!("Privacy mask sources recovered; streaming masked frames again"),
+            None => tracing::info!("Privacy mask sources recovered"),
         }
         self.provider.health().set_fail_closed(next);
         self.fail_closed = next;

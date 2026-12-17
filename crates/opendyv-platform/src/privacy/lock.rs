@@ -34,12 +34,14 @@ impl PrivacyPolicyHandle {
         self.inner.lock.read(limit)
     }
 
-    pub fn mic_muted_by_curtain(&self) -> bool {
+    pub fn admits_microphone(&self, captured_at: Instant) -> bool {
         let state = self.load();
         let shields = &state.policy().shields;
-        shields.mute_mic_on_curtain
-            && (state.curtain_active()
-                || (shields.blank_on_screen_lock && self.lock_state(super::sources::MIN_STALE_AFTER) != Ok(false)))
+        state.mic_resumed_at.is_none_or(|resume| captured_at > resume)
+            && !state.curtain_mutes_mic()
+            && (!shields.mute_mic_on_curtain
+                || !shields.blank_on_screen_lock
+                || self.lock_state(super::sources::MIN_STALE_AFTER) == Ok(false))
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -378,14 +380,16 @@ mod tests {
             handle.update(PolicyEdit::SetShield(shield, true), PolicyOrigin::Session).unwrap();
         }
         handle.publish_lock(Instant::now(), Ok(false));
-        assert!(!handle.mic_muted_by_curtain());
+        assert!(handle.admits_microphone(Instant::now()));
         handle.publish_lock(Instant::now() - Duration::from_secs(1), Ok(false));
-        assert!(handle.mic_muted_by_curtain());
+        assert!(!handle.admits_microphone(Instant::now()));
         handle.publish_lock(Instant::now(), Ok(false));
         assert!(handle.load().curtain_active());
-        assert!(handle.mic_muted_by_curtain());
+        let protected = Instant::now();
+        assert!(!handle.admits_microphone(protected));
         handle.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
-        assert!(!handle.mic_muted_by_curtain());
+        assert!(!handle.admits_microphone(protected));
+        assert!(handle.admits_microphone(Instant::now()));
     }
 
     #[test]
