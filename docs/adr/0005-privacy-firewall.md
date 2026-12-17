@@ -936,10 +936,14 @@ App Lens (#187):
   unanchored lens; any other state streams a curtain frame. A slot that
   shows a portal window stays on it: it can pause, but never clears or
   takes a desktop rectangle, so its input stays refused.
-- An unanchored lens refuses every input command except `release` with
-  `lens_unanchored`, keyboard included: nothing ties the portal's window to
-  a tracker window, and GNOME and KDE have no tracker, so focus cannot be
-  checked. Becoming unanchored releases held input, as a pause does. The
+- An unanchored lens refuses every input command except `release`,
+  keyboard included. The gate checks it last in step 1, so
+  `release_uncertain`, `mask_source_unavailable`, `curtain_active` and
+  `lens_paused` take precedence while they apply, and `lens_unanchored`
+  is the code only when none of them does. Each of those refuses the
+  command too, so the session stays watch-only whichever code it reports.
+  Nothing ties the portal's window to a tracker window, and GNOME and KDE
+  have no tracker, so focus cannot be checked. Becoming unanchored releases held input, as a pause does. The
   session is watch-only: `Inspect` reports `lens=watch_only` with the
   window's frame size in its local output, and the frames carry the
   annotations, since the desktop overlay window cannot place them over
