@@ -87,7 +87,9 @@ impl fmt::Display for Unavailable {
 impl From<&WindowSourceUnavailable> for Unavailable {
     fn from(unavailable: &WindowSourceUnavailable) -> Self {
         let fault = match unavailable {
-            WindowSourceUnavailable::Missing | WindowSourceUnavailable::IdentityOnly => SourceFault::Missing,
+            WindowSourceUnavailable::Missing
+            | WindowSourceUnavailable::IdentityOnly
+            | WindowSourceUnavailable::FocusUnknown => SourceFault::Missing,
             WindowSourceUnavailable::Failed(_) => SourceFault::Failed,
             WindowSourceUnavailable::Stale { .. } => SourceFault::Stale,
         };
