@@ -132,7 +132,7 @@ those preferences yet, and the `privacy` fields never change `readiness`.
   there instead: region masks or a spotlight, the curtain, the portal
   window lens, or `--ghost`. opendyv never reads XWayland's X11 windows in
   place of a Wayland desktop's.
-- `privacy.window_tracking.limits`: what the source cannot see, absent
+- `privacy.window_tracking.limits`: what the source leaves out, absent
   when there is nothing to report. On Sway,
   menus, tooltips and notifications have no position, so a protected
   window protects its whole display while it is shown, and the
