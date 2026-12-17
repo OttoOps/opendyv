@@ -1,21 +1,70 @@
+use std::time::Instant;
+
 use x11rb::connection::{Connection, RequestConnection};
+use x11rb::errors::ReplyError;
 use x11rb::protocol::Event;
 use x11rb::protocol::shape::{self, ConnectionExt as _, SK, SO};
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _,
-    CreateGCAux, CreateWindowAux, EventMask, ImageFormat, ImageOrder, MapState, PropMode, Screen, StackMode,
+    CreateGCAux, CreateWindowAux, EventMask, ImageFormat, ImageOrder, MapState, PropMode, Screen, Setup, StackMode,
     VisualClass, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{Rect, Sheet, Surface};
+use super::{AnnotationCapability, Rect, Sheet, Surface};
 use crate::display::DisplayInfo;
 
+pub(super) const BACKEND: &str = "x11";
 const NAME: &[u8] = b"opendyv annotations";
+const NO_INPUT_SHAPES: &str = "the X server has no SHAPE 1.1 extension to let clicks through a window";
+const NO_COMPOSITOR: &str =
+    "the X11 desktop runs no compositing manager, so no see-through window can be drawn above it";
+const NO_ARGB: &str = "the X server offers no 32-bit ARGB visual for a see-through window";
+const NO_SERVER: &str = "cannot reach the X server";
+const NO_ANSWER: &str = "the X server did not answer the overlay checks";
 
 fn failed(what: &str, err: impl std::fmt::Display) -> String {
     format!("X11 {what}: {err}")
+}
+
+pub(super) fn capability(deadline: Instant) -> AnnotationCapability {
+    match crate::display::x11::connect_x11_with_deadline(deadline) {
+        Ok((conn, screen_num, _)) => capability_on(&conn, screen_num),
+        Err(_) => super::unknown(NO_SERVER),
+    }
+}
+
+/// Reads only what `X11Surface::open_on` checks, and interns no atom, so the server is left as found.
+fn capability_on(conn: &impl Connection, screen_num: usize) -> AnnotationCapability {
+    match missing(conn, screen_num) {
+        Ok(None) => AnnotationCapability::Available { backend: BACKEND.into() },
+        Ok(Some(reason)) => AnnotationCapability::Unavailable { reason: reason.into() },
+        Err(_) => super::unknown(NO_ANSWER),
+    }
+}
+
+fn missing(conn: &impl Connection, screen_num: usize) -> Result<Option<&'static str>, String> {
+    if !has_input_shapes(conn)? {
+        return Ok(Some(NO_INPUT_SHAPES));
+    }
+    let setup = conn.setup();
+    let screen = setup.roots.get(screen_num).ok_or("the X server has no such screen")?;
+    if compositing_manager(conn, screen_num, false)?.1.is_none() {
+        return Ok(Some(NO_COMPOSITOR));
+    }
+    Ok(argb_visual(setup, screen).is_none().then_some(NO_ARGB))
+}
+
+fn has_input_shapes(conn: &impl RequestConnection) -> Result<bool, String> {
+    if conn.extension_information(shape::X11_EXTENSION_NAME).map_err(|e| failed("extension query", e))?.is_none() {
+        return Ok(false);
+    }
+    match conn.shape_query_version().map_err(|e| failed("SHAPE query", e))?.reply() {
+        Ok(version) => Ok((version.major_version, version.minor_version) >= (1, 1)),
+        Err(ReplyError::X11Error(_)) => Ok(false),
+        Err(err) => Err(failed("SHAPE query", err)),
+    }
 }
 
 pub(super) struct X11Surface {
@@ -38,15 +87,8 @@ impl X11Surface {
 
     pub(super) fn open_on(name: Option<&str>, display: &DisplayInfo) -> Result<Self, String> {
         let (conn, screen_num) = RustConnection::connect(name).map_err(|e| failed("connection", e))?;
-        let has_input_shapes =
-            conn.extension_information(shape::X11_EXTENSION_NAME).map_err(|e| failed("extension query", e))?.is_some()
-                && conn
-                    .shape_query_version()
-                    .map_err(|e| failed("SHAPE query", e))?
-                    .reply()
-                    .is_ok_and(|v| (v.major_version, v.minor_version) >= (1, 1));
-        if !has_input_shapes {
-            return Err("the X server has no SHAPE 1.1 extension to let clicks through a window".into());
+        if !has_input_shapes(&conn)? {
+            return Err(NO_INPUT_SHAPES.into());
         }
         let setup = conn.setup();
         let screen = setup.roots.get(screen_num).ok_or("the X server has no such screen")?.clone();
@@ -58,12 +100,9 @@ impl X11Surface {
         ) else {
             return Err("the display does not fit X11 window coordinates".into());
         };
-        let (compositing, manager) = compositing_manager(&conn, screen_num)?;
-        let manager = manager
-            .ok_or("the X11 desktop runs no compositing manager, so no see-through window can be drawn above it")?;
-        let visual = argb_visual(&screen)
-            .filter(|_| setup.pixmap_formats.iter().any(|f| f.depth == 32 && f.bits_per_pixel == 32))
-            .ok_or("the X server offers no 32-bit ARGB visual for a see-through window")?;
+        let (compositing, manager) = compositing_manager(&conn, screen_num, true)?;
+        let manager = manager.ok_or(NO_COMPOSITOR)?;
+        let visual = argb_visual(setup, &screen).ok_or(NO_ARGB)?;
         let colormap = conn.generate_id().map_err(|e| failed("id", e))?;
         conn.create_colormap(ColormapAlloc::NONE, colormap, screen.root, visual).map_err(|e| failed("colormap", e))?;
         let aux = CreateWindowAux::new()
@@ -195,13 +234,17 @@ impl X11Surface {
 
 /// Without a compositing manager a 32-bit window is shown opaque, and its transparent pixels
 /// would black out the screen, so the window exists only while one window owns `_NET_WM_CM_S<n>`.
-fn compositing_manager(conn: &RustConnection, screen_num: usize) -> Result<(u32, Option<u32>), String> {
+/// Unless `create`, a selection whose atom was never interned has no owner.
+fn compositing_manager(conn: &impl Connection, screen_num: usize, create: bool) -> Result<(u32, Option<u32>), String> {
     let atom = conn
-        .intern_atom(false, format!("_NET_WM_CM_S{screen_num}").as_bytes())
+        .intern_atom(!create, format!("_NET_WM_CM_S{screen_num}").as_bytes())
         .map_err(|e| failed("atom", e))?
         .reply()
         .map_err(|e| failed("atom", e))?
         .atom;
+    if atom == x11rb::NONE {
+        return Ok((atom, None));
+    }
     let owner = conn
         .get_selection_owner(atom)
         .map_err(|e| failed("selection", e))?
@@ -211,11 +254,11 @@ fn compositing_manager(conn: &RustConnection, screen_num: usize) -> Result<(u32,
     Ok((atom, (owner != x11rb::NONE).then_some(owner)))
 }
 
-fn argb_visual(screen: &Screen) -> Option<u32> {
+fn argb_visual(setup: &Setup, screen: &Screen) -> Option<u32> {
     let visual = screen.allowed_depths.iter().filter(|d| d.depth == 32).flat_map(|d| &d.visuals).find(|v| {
         v.class == VisualClass::TRUE_COLOR && (v.red_mask, v.green_mask, v.blue_mask) == (0xff0000, 0xff00, 0xff)
     })?;
-    Some(visual.visual_id)
+    setup.pixmap_formats.iter().any(|f| f.depth == 32 && f.bits_per_pixel == 32).then_some(visual.visual_id)
 }
 
 impl Surface for X11Surface {
@@ -271,15 +314,172 @@ impl Drop for X11Surface {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
     use std::sync::Arc;
     use std::time::Duration;
 
     use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, InkCommand, InkGesture, InkTool};
-    use x11rb::protocol::xproto::ButtonPressEvent;
+    use x11rb::protocol::xproto::{self, ButtonPressEvent, Depth, Format, Visualtype};
     use x11rb::protocol::xtest::ConnectionExt as _;
+    use x11rb::x11_utils::Serialize;
 
     use super::*;
+    use crate::display::x11::connect_x11_unix_stream;
     use crate::overlay::OverlayState;
+
+    #[derive(Clone, Copy)]
+    struct Desktop {
+        shape: Option<(u16, u16)>,
+        manager: bool,
+        argb: bool,
+        answers_selection: bool,
+    }
+
+    const COMPOSITED: Desktop = Desktop { shape: Some((1, 1)), manager: true, argb: true, answers_selection: true };
+    const SHAPE_OPCODE: u8 = 129;
+    const READS: [u8; 4] = [
+        xproto::QUERY_EXTENSION_REQUEST,
+        SHAPE_OPCODE,
+        xproto::INTERN_ATOM_REQUEST,
+        xproto::GET_SELECTION_OWNER_REQUEST,
+    ];
+
+    fn setup(argb: bool) -> Vec<u8> {
+        let depth = |depth, visual_id| Depth {
+            depth,
+            visuals: vec![Visualtype {
+                visual_id,
+                class: VisualClass::TRUE_COLOR,
+                bits_per_rgb_value: 8,
+                colormap_entries: 256,
+                red_mask: 0xff0000,
+                green_mask: 0xff00,
+                blue_mask: 0xff,
+            }],
+        };
+        let mut allowed_depths = vec![depth(24, 0x20)];
+        let mut pixmap_formats = vec![Format { depth: 24, bits_per_pixel: 32, scanline_pad: 32 }];
+        if argb {
+            allowed_depths.push(depth(32, 0x21));
+            pixmap_formats.push(Format { depth: 32, bits_per_pixel: 32, scanline_pad: 32 });
+        }
+        let setup = Setup {
+            status: 1,
+            protocol_major_version: 11,
+            resource_id_base: 0x0040_0000,
+            resource_id_mask: 0x001f_ffff,
+            maximum_request_length: u16::MAX,
+            vendor: b"fake".to_vec(),
+            pixmap_formats,
+            roots: vec![Screen {
+                root: 0x100,
+                width_in_pixels: 1280,
+                height_in_pixels: 720,
+                root_depth: 24,
+                allowed_depths,
+                ..Screen::default()
+            }],
+            ..Setup::default()
+        };
+        let mut bytes = setup.serialize();
+        let words = ((bytes.len() - 8) / 4) as u16;
+        bytes[6..8].copy_from_slice(&words.to_ne_bytes());
+        bytes
+    }
+
+    /// Answers the probe's reads as `desktop` would, and returns each request's opcode and data byte.
+    fn serve(mut server: UnixStream, desktop: Desktop) -> Vec<(u8, u8)> {
+        let mut requests = Vec::new();
+        let mut handshake = [0; 12];
+        if server.read_exact(&mut handshake).is_err() || server.write_all(&setup(desktop.argb)).is_err() {
+            return requests;
+        }
+        let mut sequence = 0u16;
+        let mut header = [0; 4];
+        while server.read_exact(&mut header).is_ok() {
+            let mut body = vec![0; usize::from(u16::from_ne_bytes([header[2], header[3]])).saturating_sub(1) * 4];
+            if server.read_exact(&mut body).is_err() {
+                break;
+            }
+            requests.push((header[0], header[1]));
+            sequence = sequence.wrapping_add(1);
+            let name = || &body[4..4 + usize::from(u16::from_ne_bytes([body[0], body[1]]))];
+            let mut reply = [0u8; 32];
+            reply[0] = 1;
+            reply[2..4].copy_from_slice(&sequence.to_ne_bytes());
+            match header[0] {
+                xproto::QUERY_EXTENSION_REQUEST if name() == b"SHAPE" && desktop.shape.is_some() => {
+                    reply[8] = 1;
+                    reply[9] = SHAPE_OPCODE;
+                }
+                xproto::QUERY_EXTENSION_REQUEST => {}
+                SHAPE_OPCODE => {
+                    let (major, minor) = desktop.shape.unwrap();
+                    reply[8..10].copy_from_slice(&major.to_ne_bytes());
+                    reply[10..12].copy_from_slice(&minor.to_ne_bytes());
+                }
+                xproto::INTERN_ATOM_REQUEST if desktop.manager || header[1] == 0 => {
+                    reply[8..12].copy_from_slice(&0x1ffu32.to_ne_bytes());
+                }
+                xproto::INTERN_ATOM_REQUEST => {}
+                xproto::GET_SELECTION_OWNER_REQUEST if !desktop.answers_selection => break,
+                xproto::GET_SELECTION_OWNER_REQUEST if desktop.manager => {
+                    reply[8..12].copy_from_slice(&0x0060_0001u32.to_ne_bytes());
+                }
+                xproto::GET_SELECTION_OWNER_REQUEST => {}
+                opcode => {
+                    reply[0] = 0;
+                    reply[1] = 1;
+                    reply[10] = opcode;
+                }
+            }
+            if server.write_all(&reply).is_err() {
+                break;
+            }
+        }
+        requests
+    }
+
+    fn probe(desktop: Desktop) -> AnnotationCapability {
+        let (client, server) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || serve(server, desktop));
+        let (conn, _deadline) = connect_x11_unix_stream(client, 0, Instant::now() + Duration::from_secs(2)).unwrap();
+        let capability = capability_on(&conn, 0);
+        drop(conn);
+        let requests = server.join().unwrap();
+        assert!(
+            requests.iter().all(|(opcode, _)| READS.contains(opcode)),
+            "the probe changed the server: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|&(opcode, only_if_exists)| opcode != xproto::INTERN_ATOM_REQUEST || only_if_exists == 1),
+            "the probe interned an atom: {requests:?}"
+        );
+        capability
+    }
+
+    #[test]
+    fn composited_desktops_report_the_x11_backend() {
+        assert_eq!(probe(COMPOSITED), AnnotationCapability::Available { backend: BACKEND.into() });
+    }
+
+    #[test]
+    fn desktops_missing_a_requirement_report_it() {
+        let unavailable = |reason: &str| AnnotationCapability::Unavailable { reason: reason.into() };
+        assert_eq!(probe(Desktop { manager: false, ..COMPOSITED }), unavailable(NO_COMPOSITOR));
+        assert_eq!(probe(Desktop { shape: None, ..COMPOSITED }), unavailable(NO_INPUT_SHAPES));
+        assert_eq!(probe(Desktop { shape: Some((1, 0)), ..COMPOSITED }), unavailable(NO_INPUT_SHAPES));
+        assert_eq!(probe(Desktop { argb: false, ..COMPOSITED }), unavailable(NO_ARGB));
+    }
+
+    #[test]
+    fn unanswered_reads_leave_the_capability_unknown() {
+        let capability = probe(Desktop { answers_selection: false, ..COMPOSITED });
+        assert_eq!(capability, AnnotationCapability::Unknown { reason: NO_ANSWER.into() });
+    }
 
     fn ink(tool: InkTool, points: &[(f64, f64)], text: Option<&str>, color: Option<&str>) -> CommandBody {
         let mut cmd = CommandBody::empty(CommandKind::Ink);

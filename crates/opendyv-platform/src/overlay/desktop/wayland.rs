@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
@@ -23,11 +24,33 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
 
-use super::{Rect, Sheet, Surface};
+use super::{AnnotationCapability, Rect, Sheet, Surface};
+use crate::PlatformError;
 use crate::display::{DisplayInfo, poll_fd_io_cancellable};
 
+pub(super) const BACKEND: &str = "wlr-layer-shell";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
 const NAMESPACE: &str = "opendyv-annotations";
+const NO_SHM: &str = "the compositor offers no wl_compositor or wl_shm";
+const NO_LAYER_SHELL: &str = "the compositor has no wlr-layer-shell (GNOME has none) to draw above other windows";
+const NO_OUTPUT: &str = "the compositor offers no output to draw on";
+const NO_ANSWER: &str = "cannot read what the Wayland compositor offers";
+
+/// Reads the verdict from the globals the compositor advertises, so no surface is ever created.
+pub(super) fn capability(interfaces: Result<BTreeSet<String>, PlatformError>) -> AnnotationCapability {
+    let Ok(interfaces) = interfaces else { return super::unknown(NO_ANSWER) };
+    let offers = |name: &str| interfaces.contains(name);
+    let reason = if !offers(WlCompositor::interface().name) || !offers(WlShm::interface().name) {
+        NO_SHM
+    } else if !offers(ZwlrLayerShellV1::interface().name) {
+        NO_LAYER_SHELL
+    } else if !offers(WlOutput::interface().name) {
+        NO_OUTPUT
+    } else {
+        return AnnotationCapability::Available { backend: BACKEND.into() };
+    };
+    AnnotationCapability::Unavailable { reason: reason.into() }
+}
 
 fn failed(what: &str, err: impl std::fmt::Display) -> String {
     format!("Wayland {what}: {err}")
@@ -172,10 +195,10 @@ impl LayerSurface {
             roundtrip(&conn, &mut queue, &mut state, deadline)?;
         }
         let (Some(compositor), Some(_)) = (state.compositor.clone(), &state.shm) else {
-            return Err("the compositor offers no wl_compositor or wl_shm".into());
+            return Err(NO_SHM.into());
         };
         let Some(shell) = state.shell.clone() else {
-            return Err("the compositor has no wlr-layer-shell (GNOME has none) to draw above other windows".into());
+            return Err(NO_LAYER_SHELL.into());
         };
         let matching = state
             .outputs
@@ -185,6 +208,7 @@ impl LayerSurface {
         let output = match matching {
             Some(index) => &state.outputs[index],
             None if state.outputs.len() == 1 => &state.outputs[0],
+            None if state.outputs.is_empty() => return Err(NO_OUTPUT.into()),
             None => return Err(format!("no Wayland output is named {}", display.name)),
         };
         let surface = compositor.create_surface(&qh, ());
@@ -390,15 +414,18 @@ mod tests {
         args
     }
 
-    fn serve(mut stream: UnixStream, globals: &[(&str, u32)]) {
+    /// Answers registry and sync requests, and returns every request as its object and opcode.
+    fn serve(mut stream: UnixStream, globals: &[(&str, u32)]) -> Vec<(u32, u32)> {
+        let mut requests = Vec::new();
         let mut header = [0; 8];
         while stream.read_exact(&mut header).is_ok() {
             let object = u32::from_ne_bytes(header[..4].try_into().unwrap());
             let word = u32::from_ne_bytes(header[4..].try_into().unwrap());
             let mut body = vec![0; (word >> 16) as usize - 8];
             if stream.read_exact(&mut body).is_err() {
-                return;
+                break;
             }
+            requests.push((object, word & 0xffff));
             let id = || u32::from_ne_bytes(body[..4].try_into().unwrap());
             let replies = match (object, word & 0xffff) {
                 (1, 1) => globals
@@ -410,9 +437,56 @@ mod tests {
                 _ => Vec::new(),
             };
             if stream.write_all(&replies).is_err() {
-                return;
+                break;
             }
         }
+        requests
+    }
+
+    const GET_REGISTRY: (u32, u32) = (1, 1);
+    const SYNC: (u32, u32) = (1, 0);
+    const GNOME: [(&str, u32); 4] = [("wl_compositor", 4), ("wl_shm", 1), ("wl_output", 4), ("xdg_wm_base", 2)];
+    const SWAY: [(&str, u32); 5] =
+        [("wl_compositor", 4), ("wl_shm", 1), ("wl_output", 4), ("xdg_wm_base", 2), ("zwlr_layer_shell_v1", 4)];
+
+    fn probe(globals: &'static [(&'static str, u32)]) -> (AnnotationCapability, Vec<(u32, u32)>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let compositor = std::thread::spawn(move || serve(server, globals));
+        let conn = Connection::from_socket(client).unwrap();
+        let interfaces = crate::display::advertised_wayland_interfaces_on(conn, Instant::now() + SETUP_TIMEOUT);
+        (capability(interfaces), compositor.join().unwrap())
+    }
+
+    #[test]
+    fn gnome_reports_no_layer_shell_without_creating_a_surface() {
+        let (capability, requests) = probe(&GNOME);
+        assert_eq!(capability, AnnotationCapability::Unavailable { reason: NO_LAYER_SHELL.into() });
+        assert_eq!(requests, [GET_REGISTRY, SYNC], "the probe must bind nothing, so it cannot open a window");
+    }
+
+    #[test]
+    fn layer_shell_compositors_report_the_overlay_backend_without_creating_a_surface() {
+        let (capability, requests) = probe(&SWAY);
+        assert_eq!(capability, AnnotationCapability::Available { backend: BACKEND.into() });
+        assert_eq!(requests, [GET_REGISTRY, SYNC]);
+    }
+
+    #[test]
+    fn compositors_missing_buffers_or_outputs_are_unavailable() {
+        let offered = |names: &[&str]| Ok(names.iter().map(|name| name.to_string()).collect());
+        let unavailable = |reason: &str| AnnotationCapability::Unavailable { reason: reason.into() };
+        assert_eq!(capability(offered(&["wl_compositor", "zwlr_layer_shell_v1", "wl_output"])), unavailable(NO_SHM));
+        assert_eq!(capability(offered(&["wl_compositor", "wl_shm", "zwlr_layer_shell_v1"])), unavailable(NO_OUTPUT));
+    }
+
+    #[test]
+    fn silent_compositors_leave_the_capability_unknown() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let started = Instant::now();
+        let interfaces = crate::display::advertised_wayland_interfaces_on(conn, started + Duration::from_millis(100));
+        assert_eq!(capability(interfaces), AnnotationCapability::Unknown { reason: NO_ANSWER.into() });
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

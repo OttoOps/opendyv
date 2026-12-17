@@ -7,7 +7,7 @@ mod desktop;
 mod erase;
 mod raster;
 
-pub use desktop::{DesktopOverlay, OverlayLink};
+pub use desktop::{AnnotationCapability, DesktopOverlay, OverlayLink, probe_desktop_annotations};
 use erase::Eraser;
 pub(crate) use raster::Annotations;
 
