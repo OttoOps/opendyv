@@ -1,7 +1,7 @@
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use enigo::Key;
 use opendyv_protocol::{CommandBody, CommandKind};
@@ -13,6 +13,15 @@ use super::{PlatformError, is_modifier_key, parse_hotkey_sequence, parse_key};
 /// emulator that turns the chord into a control character late still finds them off.
 #[cfg_attr(not(unix), allow(dead_code))]
 const SETTLE: Duration = Duration::from_secs(1);
+
+/// The longest stretch injected input may keep the signal keys off, so the operator's own Ctrl+C
+/// still stops opendyv while a peer holds a signal chord or keeps sending them.
+#[cfg_attr(not(unix), allow(dead_code))]
+const LONGEST_OFF: Duration = Duration::from_secs(10);
+
+/// How long the signal keys then stay on before injected input may turn them off again.
+#[cfg_attr(not(unix), allow(dead_code))]
+const REST: Duration = Duration::from_secs(3);
 
 /// The signal keys of a terminal with the default `stty` settings.
 #[cfg(not(target_vendor = "apple"))]
@@ -29,25 +38,41 @@ pub(crate) trait Tty: Send {
 }
 
 /// Turns the terminal's signal keys off while any `Suspension` lives and for `settle` after the
-/// last one ends.
+/// last one ends, for at most `longest_off` plus `settle` at a stretch. A stretch that reaches
+/// `longest_off` is followed by at least `rest` with them on.
 pub(crate) struct TtySignals {
     state: Mutex<TtyState>,
     settle: Duration,
+    longest_off: Duration,
+    rest: Duration,
 }
 
 struct TtyState {
     tty: Box<dyn Tty>,
     holders: usize,
     generation: u64,
-    suspended: Option<Vec<u8>>,
+    stretch: u64,
+    suspended: Option<Off>,
+    resting_until: Option<Instant>,
 }
 
-pub(crate) struct Suspension(Arc<TtySignals>);
+struct Off {
+    signals: Vec<u8>,
+    since: Instant,
+}
+
+pub(crate) struct Suspension(Arc<TtySignals>, u64);
 
 impl TtySignals {
     #[cfg_attr(not(any(unix, test)), allow(dead_code))]
     pub(crate) fn new(tty: Box<dyn Tty>, settle: Duration) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::new(TtyState { tty, holders: 0, generation: 0, suspended: None }), settle })
+        Self::with_limits(tty, settle, LONGEST_OFF, REST)
+    }
+
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    fn with_limits(tty: Box<dyn Tty>, settle: Duration, longest_off: Duration, rest: Duration) -> Arc<Self> {
+        let state = TtyState { tty, holders: 0, generation: 0, stretch: 0, suspended: None, resting_until: None };
+        Arc::new(Self { state: Mutex::new(state), settle, longest_off, rest })
     }
 
     /// The process's controlling terminal, opened once. `None` without one.
@@ -68,18 +93,67 @@ impl TtySignals {
     }
 
     /// Turns the signal keys off when the terminal could read one of them in `typed`. Fails when
-    /// it could and they can't be turned off.
+    /// it could and they can't be turned off, or must stay on so the operator can stop opendyv.
     fn suspend_for(self: &Arc<Self>, typed: &Typed) -> io::Result<Option<Suspension>> {
         let mut state = self.state();
         let Some(signals) = state.signals_in(typed)? else { return Ok(None) };
+        let now = Instant::now();
+        if let Some(off) = &state.suspended
+            && now >= off.since + self.longest_off
+        {
+            state.resting_until = Some(off.since + self.longest_off + self.settle + self.rest);
+        }
+        if state.resting_until.is_some_and(|until| now < until) {
+            return Err(io::Error::other(format!(
+                "they stay on for {:?} after {:?} off, so the operator can stop opendyv with Ctrl+C",
+                self.rest, self.longest_off
+            )));
+        }
         if state.suspended.is_none() {
+            state.stretch += 1;
+            self.limit(state.stretch)?;
             state.tty.set_signals(false)?;
             debug!("Turned this terminal's signal keys off for injected input");
-            state.suspended = Some(signals);
+            state.suspended = Some(Off { signals, since: now });
         }
         state.holders += 1;
         state.generation += 1;
-        Ok(Some(Suspension(Arc::clone(self))))
+        Ok(Some(Suspension(Arc::clone(self), state.stretch)))
+    }
+
+    fn limit(self: &Arc<Self>, stretch: u64) -> io::Result<()> {
+        let later = Arc::downgrade(self);
+        let longest = self.longest_off + self.settle;
+        thread::Builder::new()
+            .name("opendyv-tty-limit".into())
+            .spawn(move || {
+                thread::sleep(longest);
+                if let Some(signals) = later.upgrade() {
+                    signals.end_stretch(stretch);
+                }
+            })
+            .map(drop)
+    }
+
+    /// Turns the signal keys back on when `stretch` still keeps them off, whatever still holds it.
+    fn end_stretch(&self, stretch: u64) {
+        let mut state = self.state();
+        if state.stretch != stretch || state.suspended.is_none() {
+            return;
+        }
+        match state.tty.set_signals(true) {
+            Ok(()) => {
+                state.suspended = None;
+                state.holders = 0;
+                state.generation += 1;
+                state.resting_until = Some(Instant::now() + self.rest);
+                warn!(
+                    "Turned this terminal's signal keys back on after {:?} off, so Ctrl+C can stop opendyv",
+                    self.longest_off
+                );
+            }
+            Err(err) => warn!("Cannot turn this terminal's signal keys back on: {err}"),
+        }
     }
 
     /// Turns the signal keys back on now, unless injected input still holds them off.
@@ -109,7 +183,7 @@ impl TtyState {
             return Ok(None);
         }
         let signals = match &self.suspended {
-            Some(signals) => signals.clone(),
+            Some(off) => off.signals.clone(),
             None => match self.tty.signal_chars() {
                 Ok(signals) => signals,
                 Err(err) if DEFAULT_SIGNAL_CHARS.iter().any(|&byte| typed.includes(byte)) => return Err(err),
@@ -125,9 +199,12 @@ impl TtyState {
 
 impl Drop for Suspension {
     fn drop(&mut self) {
-        let signals = &self.0;
+        let Self(signals, stretch) = self;
         let generation = {
             let mut state = signals.state();
+            if state.stretch != *stretch || state.suspended.is_none() {
+                return;
+            }
             state.holders -= 1;
             state.generation += 1;
             state.generation
@@ -685,6 +762,49 @@ mod tests {
         assert_eq!(wait_for(&changes, 2), [(false, 0), (true, 0)]);
         thread::sleep(TEST_SETTLE * 2);
         assert_eq!(changes.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_held_signal_chord_keeps_the_signal_keys_off_for_the_longest_stretch_only() {
+        let changes = Arc::default();
+        let rest = Duration::from_millis(600);
+        let tty =
+            TtySignals::with_limits(Box::new(FakeTty::new(&changes)), TEST_SETTLE, Duration::from_millis(100), rest);
+        let keys = SignalKeys::new(Some(tty));
+        let held = [Key::Control, Key::Unicode('c')];
+        let during = keys.before(&parse_dsl_line("hold c").unwrap(), &[Key::Control]).unwrap();
+        keys.after(&held, during);
+        assert_eq!(wait_for(&changes, 2), [(false, 0), (true, 0)]);
+        let ctrl_c = parse_dsl_line("hotkey ctrl+c").unwrap();
+        assert!(keys.before(&ctrl_c, &[]).is_err_and(|err| err.to_string().contains("can stop opendyv")));
+        keys.after(&held, None);
+        keys.released();
+        thread::sleep(rest);
+        let during = keys.before(&ctrl_c, &[]).unwrap();
+        assert!(during.is_some());
+        keys.after(&[], during);
+        assert_eq!(wait_for(&changes, 4), [(false, 0), (true, 0), (false, 0), (true, 0)]);
+    }
+
+    #[test]
+    fn steady_signal_chords_are_refused_once_the_signal_keys_were_off_for_the_longest_stretch() {
+        let changes = Arc::default();
+        let longest_off = Duration::from_millis(100);
+        let tty =
+            TtySignals::with_limits(Box::new(FakeTty::new(&changes)), TEST_SETTLE, longest_off, Duration::from_secs(5));
+        let started = Instant::now();
+        let refused = loop {
+            match tty.suspend_for(&ctrl_c()) {
+                Ok(suspension) => drop(suspension),
+                Err(_) => break started.elapsed(),
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "steady chords are never refused");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(refused >= longest_off);
+        assert_eq!(wait_for(&changes, 2), [(false, 0), (true, 0)]);
+        assert!(tty.suspend_for(&ctrl_c()).is_err(), "the signal keys stay on for a while");
+        assert!(tty.suspend_for(&Typed { bytes: vec![0x01], printable: true }).unwrap().is_none());
     }
 
     #[test]

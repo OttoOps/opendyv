@@ -239,6 +239,13 @@ still copies.
 - The signal keys stay on while the input backend starts, including while a
   desktop consent prompt waits for you. They stay off while the peer holds
   keys that repeat a signal key, until it releases them.
+- The signal keys stay off for at most about 10 seconds at a stretch, so a
+  peer that holds a signal key or keeps sending them can't keep your Ctrl+C
+  from stopping `opendyv`. After that they come back on for at least 3
+  seconds, and `opendyv` refuses input that could type one and tells the peer
+  the command failed. A signal key the peer still holds then repeats into the
+  terminal, and if the terminal has focus it stops the session the way your
+  own Ctrl+C would.
 - If `opendyv` can't turn the signal keys off, it doesn't inject that input
   and tells the peer the command failed. It also refuses text that could
   type a signal key, such as text typed while the peer holds Control, since
