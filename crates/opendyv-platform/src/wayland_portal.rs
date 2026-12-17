@@ -563,6 +563,14 @@ impl EisClient {
             self.sync_roundtrip(deadline)?;
             self.check_connected()?;
 
+            // A sync reply can precede asynchronous device creation after seat.bind.
+            // Wait for the first complete device, using the original setup deadline.
+            while !self.devices.values().any(|device| device.done) {
+                poll_fd_events(self.context.as_raw_fd(), libc::POLLIN, deadline)?;
+                self.drain_incoming_nonblocking(&|| false)?;
+                self.check_connected()?;
+            }
+
             // Roundtrip 3: allow EIS device v3 servers to send `resumed` after `device.ready()`.
             if self.devices.values().any(|d| d.state == DeviceState::Paused) {
                 self.sync_roundtrip(deadline)?;
@@ -2141,7 +2149,8 @@ mod tests {
     use crate::display::DisplayInfo;
     use crate::input::{CoordMode, DesktopCommandExecutor, DriverFactory, ExecutorConfig, InputBackendKind};
     use crate::linux_evdev::{
-        BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, KEY_A, KEY_DELETE, KEY_ENTER, KEY_EQUAL, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_TAB,
+        BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, KEY_A, KEY_DELETE, KEY_ENTER, KEY_EQUAL, KEY_LEFTALT, KEY_LEFTCTRL,
+        KEY_LEFTSHIFT, KEY_TAB,
     };
     use crate::overlay::OverlayState;
 
@@ -2271,6 +2280,15 @@ xkb_symbols "test" {
             keymap_mode: MockKeymap,
             pointer_regions: Vec<Option<(u32, u32, u32, u32)>>,
         ) -> (UnixStream, Self) {
+            Self::spawn_with_bind_delay(with_text_iface, keymap_mode, pointer_regions, false)
+        }
+
+        fn spawn_with_bind_delay(
+            with_text_iface: bool,
+            keymap_mode: MockKeymap,
+            pointer_regions: Vec<Option<(u32, u32, u32, u32)>>,
+            delay_devices: bool,
+        ) -> (UnixStream, Self) {
             let (client_stream, server_stream) = UnixStream::pair().unwrap();
             let events = Arc::new(Mutex::new(Vec::new()));
             let events_clone = Arc::clone(&events);
@@ -2322,6 +2340,7 @@ xkb_symbols "test" {
                 let seat = converter.handle().add_seat(Some("test-seat"), seat_caps);
                 let _ = context.flush();
 
+                let mut deferred_bind = None;
                 let mut active_devices: Vec<reis::request::Device> = Vec::new();
                 let mut keyboard_device: Option<reis::request::Device> = None;
                 let keymap_bytes: Option<&[u8]> = match keymap_mode {
@@ -2433,7 +2452,19 @@ xkb_symbols "test" {
 
                     while let Some(res) = context.pending_request() {
                         if let PendingRequestResult::Request(req) = res {
+                            // Model a compositor that acknowledges sync before its backend
+                            // has finished provisioning the devices requested by seat.bind.
+                            if delay_devices && matches!(req, eis::Request::Seat(_, eis::seat::Request::Bind { .. })) {
+                                deferred_bind = Some(req);
+                                continue;
+                            }
+                            let sync =
+                                matches!(req, eis::Request::Connection(_, eis::connection::Request::Sync { .. }));
                             let _ = converter.handle_request(req);
+                            if sync && let Some(bind) = deferred_bind.take() {
+                                thread::sleep(Duration::from_millis(30));
+                                converter.handle_request(bind).unwrap();
+                            }
                         }
                         while let Some(req) = converter.next_request() {
                             match req {
@@ -3400,6 +3431,25 @@ xkb_symbols "test" {
             std::thread::spawn(move || drop(exec)).join().unwrap();
             assert!(input_events(server.finish()).is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn portal_eis_waits_for_delayed_keyboard_before_alt_tab() {
+        let (stream, server) = MockEisServer::spawn_with_bind_delay(false, MockKeymap::None, vec![], true);
+        let exec = eis_executor(stream, wayland_display());
+        let result = exec.execute("switch", &parse_dsl_line("hotkey alt+tab").unwrap()).await;
+        assert!(result.ok, "{:?}", result.error);
+        exec.release_all().await.unwrap();
+        drop(exec);
+        assert_eq!(
+            input_events(server.finish()),
+            vec![
+                RecordedEisEvent::Key(KEY_LEFTALT, true),
+                RecordedEisEvent::Key(KEY_TAB, true),
+                RecordedEisEvent::Key(KEY_TAB, false),
+                RecordedEisEvent::Key(KEY_LEFTALT, false),
+            ]
+        );
     }
 
     #[tokio::test]
