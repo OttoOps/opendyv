@@ -389,6 +389,7 @@ pub(crate) struct MaskStage {
     style: MaskStyle,
     revision: u64,
     serial: Option<u64>,
+    lens_revision: Option<u64>,
     current: EncodedMask,
     previous: Option<EncodedMask>,
     last_epoch: Option<u64>,
@@ -415,6 +416,7 @@ impl MaskStage {
             area: DesktopRect::from_edges(0.0, 0.0, 0.0, 0.0),
             style: MaskStyle::default(),
             revision: 0,
+            lens_revision: None,
             serial: None,
             current: EncodedMask::default(),
             previous: None,
@@ -474,6 +476,10 @@ impl MaskStage {
     ) -> Result<FrameDecision, PlatformError> {
         let size = (capture.encoded_width, capture.encoded_height);
         self.area = area;
+        self.lens_revision = match lens {
+            LensFrame::Shown(lens, _) => Some(lens.revision()),
+            LensFrame::Off | LensFrame::Paused => None,
+        };
         let provider = Arc::clone(&self.provider);
         let health = provider.health();
         let limit = staleness_limit(fps);
@@ -636,8 +642,8 @@ impl MaskStage {
         mem::swap(encoded, &mut self.current);
         self.last_epoch = Some(epoch);
         let unchanged = self.published.as_deref().is_some_and(|last| {
-            (last.revision, last.protect_epoch, last.snapshot_serial, last.area)
-                == (self.revision, epoch, self.serial, self.area)
+            (last.revision, last.protect_epoch, last.snapshot_serial, last.lens_revision, last.area)
+                == (self.revision, epoch, self.serial, self.lens_revision, self.area)
                 && last.mask == *encoded
         });
         if !unchanged {
@@ -645,6 +651,7 @@ impl MaskStage {
                 revision: self.revision,
                 protect_epoch: epoch,
                 snapshot_serial: self.serial,
+                lens_revision: self.lens_revision,
                 area: self.area,
                 mask: encoded.clone(),
             });

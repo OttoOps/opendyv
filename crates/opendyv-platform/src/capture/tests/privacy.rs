@@ -1194,6 +1194,35 @@ mod lens {
     }
 
     #[test]
+    fn each_frame_mask_names_the_lens_revision_it_was_cropped_for() {
+        let source = (1280, 720);
+        let editor = (200, 120, 640, 400);
+        let frames = vec![desktop(source, 1, &[], &[(220, 140, 40, 40)]); 3];
+        let mut lensed = Lensed::new((1280, 720), source, frames);
+        let shown = [window(2, EDITOR, editor)];
+        let revision = |lensed: &Lensed| lensed.slot.load().map(|lens| lens.revision());
+
+        lensed.show(LensTarget::Window(WindowId(2)), editor);
+        lensed.frame(&shown);
+        let first = lensed.provider.health().frame_mask().unwrap();
+        assert_eq!(first.lens_revision, revision(&lensed));
+
+        lensed.show(LensTarget::Window(WindowId(2)), editor);
+        lensed.capturer.capture_and_encode().unwrap();
+        let again = lensed.provider.health().frame_mask().unwrap();
+        assert_eq!(
+            (again.revision, again.protect_epoch, again.snapshot_serial, again.area, &again.mask),
+            (first.revision, first.protect_epoch, first.snapshot_serial, first.area, &first.mask)
+        );
+        assert_eq!(again.lens_revision, revision(&lensed), "the same pixels under a new lens revision are a new mask");
+        assert_ne!(again.lens_revision, first.lens_revision);
+
+        lensed.slot.clear();
+        lensed.frame(&shown);
+        assert_eq!(lensed.provider.health().frame_mask().unwrap().lens_revision, None);
+    }
+
+    #[test]
     fn a_foreign_window_dragged_across_the_lens_masks_the_lens_until_it_settles() {
         let source = (1280, 720);
         let editor = (200, 120, 640, 400);
