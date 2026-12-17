@@ -64,17 +64,22 @@ pub fn doctor(supervisor: &mut Supervisor, context: &Context, session: DisplaySe
 
 fn verify_doctor(context: &Context, session: DisplayServer, report: &Value) -> Result<()> {
     let platform = &report["platform"];
-    let (display, space, backend) = match session {
+    let (display, space, backend, overlay) = match session {
         DisplayServer::X11 => {
             ensure!(platform["linux"]["x11"]["xtest_available"] == true, "XTEST unavailable");
-            ("x11", "physical", "enigo")
+            ("x11", "physical", "enigo", "x11")
         }
         DisplayServer::Wayland => {
             ensure!(platform["linux"]["portal"]["libei_socket_reachable"] == true, "lab EIS unreachable");
-            ("wayland", "logical", "linux_wayland_portal")
+            ("wayland", "logical", "linux_wayland_portal", "wlr-layer-shell")
         }
         _ => anyhow::bail!("unsupported lab session {session:?}"),
     };
+    ensure!(
+        platform["desktop_annotations"] == serde_json::json!({"status": "available", "backend": overlay}),
+        "doctor did not find the {overlay} screen overlay: {}",
+        platform["desktop_annotations"]
+    );
     ensure!(
         platform["os"] == "linux"
             && platform["display_server"] == display
@@ -115,7 +120,7 @@ fn verify_doctor(context: &Context, session: DisplayServer, report: &Value) -> R
         "doctor did not recognize synthetic environment auth"
     );
     (context.say)(&format!(
-        "e2e doctor: linux {display} {space} {WIDTH}x{HEIGHT}, capture, {backend} and auth ready, {source} window tracking full"
+        "e2e doctor: linux {display} {space} {WIDTH}x{HEIGHT}, capture, {backend} and auth ready, {source} window tracking full, {overlay} overlay"
     ));
     Ok(())
 }
