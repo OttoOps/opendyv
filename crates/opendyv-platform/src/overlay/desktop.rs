@@ -14,6 +14,8 @@ use crate::display::{DisplayInfo, PictureSize};
 mod wayland;
 #[cfg(target_os = "linux")]
 mod x11;
+#[cfg(target_os = "linux")]
+mod xwayland;
 
 #[cfg(target_os = "linux")]
 const TICK: Duration = Duration::from_millis(33);
@@ -41,22 +43,29 @@ pub enum AnnotationCapability {
     Unknown { reason: String },
 }
 
-/// Asks the display server what `DesktopOverlay::start` needs, without opening, mapping or
-/// drawing a window.
-pub fn probe_desktop_annotations() -> AnnotationCapability {
-    probe(Instant::now() + PROBE_TIMEOUT)
+/// Asks the display server what `DesktopOverlay::start` needs to draw over `display`, without
+/// opening, mapping or drawing a window.
+pub fn probe_desktop_annotations(display: Option<&DisplayInfo>) -> AnnotationCapability {
+    probe(display, Instant::now() + PROBE_TIMEOUT)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn probe(_: Instant) -> AnnotationCapability {
+fn probe(_: Option<&DisplayInfo>, _: Instant) -> AnnotationCapability {
     AnnotationCapability::Unavailable { reason: NOT_LINUX.into() }
 }
 
 #[cfg(target_os = "linux")]
-fn probe(deadline: Instant) -> AnnotationCapability {
+fn probe(display: Option<&DisplayInfo>, deadline: Instant) -> AnnotationCapability {
     match crate::detect_display_server() {
         crate::DisplayServer::X11 => x11::capability(deadline),
-        crate::DisplayServer::Wayland => wayland::capability(crate::display::advertised_wayland_interfaces(deadline)),
+        crate::DisplayServer::Wayland => {
+            match wayland::capability(crate::display::advertised_wayland_interfaces(deadline)) {
+                AnnotationCapability::Unavailable { reason } if reason == wayland::NO_LAYER_SHELL => {
+                    xwayland::capability(&reason, display, deadline)
+                }
+                capability => capability,
+            }
+        }
         _ => AnnotationCapability::Unavailable { reason: NO_DESKTOP.into() },
     }
 }
@@ -204,6 +213,10 @@ fn run(
 #[cfg(target_os = "linux")]
 trait Surface {
     fn size(&self) -> (usize, usize);
+    /// Whether the window is on screen; drawings it holds while hidden are not shown.
+    fn visible(&self) -> bool {
+        true
+    }
     /// Handles pending events; returns `true` when the window must be drawn again in full.
     fn pump(&mut self) -> Result<bool, &'static str>;
     /// Shows `sheet`, whose `dirty` area changed; returns `false` to be asked again later.
@@ -214,7 +227,12 @@ trait Surface {
 fn open(display: &DisplayInfo) -> Result<(Box<dyn Surface>, &'static str), &'static str> {
     match crate::detect_display_server() {
         crate::DisplayServer::X11 => Ok((Box::new(x11::X11Surface::open(display)?), x11::BACKEND)),
-        crate::DisplayServer::Wayland => Ok((Box::new(wayland::LayerSurface::open(display)?), wayland::BACKEND)),
+        crate::DisplayServer::Wayland => match wayland::LayerSurface::open(display)? {
+            Some(surface) => Ok((Box::new(surface), wayland::BACKEND)),
+            None => {
+                Ok((Box::new(xwayland::XwaylandSurface::open(display, wayland::NO_LAYER_SHELL)?), xwayland::BACKEND))
+            }
+        },
         _ => Err(NO_DESKTOP),
     }
 }
@@ -252,7 +270,8 @@ fn run(
 /// Keeps the window in step with the annotations until `stop`. `shown` follows the last moment
 /// the window was known to be up while it showed drawings; the window may have gone at any time
 /// after that. Showing an empty sheet clears it, since a frame from before then holds no drawing
-/// the capturer would paint again.
+/// the capturer would paint again. While the window is hidden, the capturer paints the drawings
+/// as it does after a close.
 #[cfg(target_os = "linux")]
 fn show(
     surface: &mut dyn Surface,
@@ -263,6 +282,7 @@ fn show(
 ) -> Result<(), &'static str> {
     let mut pending: Option<Rect> = None;
     let mut held = false;
+    let mut hidden: Option<Instant> = None;
     loop {
         let checked = Instant::now();
         let repaint = surface.pump()?;
@@ -282,8 +302,21 @@ fn show(
             }
             link.show(true);
         }
-        if held {
-            *shown = Some(checked);
+        if surface.visible() {
+            hidden = None;
+            if held {
+                *shown = Some(checked);
+            }
+        } else if link.shows_annotations() {
+            let since = *hidden.get_or_insert_with(|| {
+                if let Some(until) = *shown {
+                    link.closed(until);
+                }
+                checked
+            });
+            if checked >= since + HIDE_GRACE {
+                link.show(false);
+            }
         }
         match stop.recv_timeout(TICK) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -296,6 +329,13 @@ fn show(
 fn union(a: Rect, b: Rect) -> Rect {
     let (x, y) = (a.x.min(b.x), a.y.min(b.y));
     Rect { x, y, width: (a.x + a.width).max(b.x + b.width) - x, height: (a.y + a.height).max(b.y + b.height) - y }
+}
+
+#[cfg(target_os = "linux")]
+fn intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    let (right, bottom) = ((a.x + a.width).min(b.x + b.width), (a.y + a.height).min(b.y + b.height));
+    (x < right && y < bottom).then(|| Rect { x, y, width: right - x, height: bottom - y })
 }
 
 #[cfg(test)]
@@ -318,11 +358,16 @@ mod tests {
         pumps: usize,
         presents: Result<bool, &'static str>,
         clears: Option<Arc<OverlayState>>,
+        hides: bool,
     }
 
     impl Surface for Flaky {
         fn size(&self) -> (usize, usize) {
             (64, 36)
+        }
+
+        fn visible(&self) -> bool {
+            !self.hides || self.pumps < 2
         }
 
         fn pump(&mut self) -> Result<bool, &'static str> {
@@ -343,6 +388,15 @@ mod tests {
     }
 
     fn shown_until(drawings: bool, presents: Result<bool, &'static str>, cleared: bool) -> (Instant, Option<Instant>) {
+        shown_until_hiding(drawings, presents, cleared, false)
+    }
+
+    fn shown_until_hiding(
+        drawings: bool,
+        presents: Result<bool, &'static str>,
+        cleared: bool,
+        hides: bool,
+    ) -> (Instant, Option<Instant>) {
         use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle};
 
         let overlay = Arc::new(OverlayState::new());
@@ -357,7 +411,7 @@ mod tests {
         let (_running, stop) = mpsc::channel();
         let mut shown = None;
         let started = Instant::now();
-        let mut surface = Flaky { pumps: 0, presents, clears: cleared.then(|| Arc::clone(&overlay)) };
+        let mut surface = Flaky { pumps: 0, presents, clears: cleared.then(|| Arc::clone(&overlay)), hides };
         assert!(show(&mut surface, &mut Sheet::new(overlay), &link, &stop, &mut shown).is_err());
         (started, shown)
     }
@@ -371,6 +425,69 @@ mod tests {
         assert_eq!(shown_until(true, Ok(false), false).1, None, "the drawings never reached the screen");
         assert_eq!(shown_until(true, Err("lost"), false).1, None, "the drawings never reached the screen");
         assert_eq!(shown_until(true, Ok(true), true).1, None, "the window showed the drawings cleared");
+        let (started, hidden) = shown_until_hiding(true, Ok(true), false, true);
+        let until = hidden.expect("the window showed drawings before it hid");
+        assert!(until - started < TICK, "a hidden window counted as showing drawings: {:?}", until - started);
+    }
+
+    struct Hiding {
+        link: OverlayLink,
+        pumps: usize,
+        hid: Option<Instant>,
+        back: bool,
+        while_hidden: Option<(bool, Option<Instant>)>,
+    }
+
+    impl Surface for Hiding {
+        fn size(&self) -> (usize, usize) {
+            (64, 36)
+        }
+
+        fn visible(&self) -> bool {
+            self.hid.is_none() || self.back
+        }
+
+        fn pump(&mut self) -> Result<bool, &'static str> {
+            self.pumps += 1;
+            if self.back {
+                return Err("gone");
+            }
+            match self.hid {
+                None if self.pumps == 2 => self.hid = Some(Instant::now()),
+                Some(hid) if hid.elapsed() > HIDE_GRACE + TICK => {
+                    self.while_hidden = Some((self.link.shows_annotations(), self.link.shown_until()));
+                    self.back = true;
+                    return Ok(true);
+                }
+                _ => {}
+            }
+            Ok(false)
+        }
+
+        fn present(&mut self, _: &Sheet, _: Rect) -> Result<bool, &'static str> {
+            Ok(self.visible())
+        }
+    }
+
+    #[test]
+    fn hidden_windows_hand_the_drawings_back_to_the_capturer() {
+        use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
+
+        let overlay = Arc::new(OverlayState::new());
+        let mut fill = CommandBody::empty(CommandKind::Fill);
+        fill.from = Some(CommandPoint { x: 0.25, y: 0.25 });
+        fill.to = Some(CommandPoint { x: 0.75, y: 0.75 });
+        overlay.apply_command(&fill);
+        let link = OverlayLink::new(PictureSize { width: 64, height: 36 });
+        let (_running, stop) = mpsc::channel();
+        let mut surface = Hiding { link: link.clone(), pumps: 0, hid: None, back: false, while_hidden: None };
+        let mut shown = None;
+        assert!(show(&mut surface, &mut Sheet::new(overlay), &link, &stop, &mut shown).is_err());
+        let hid = surface.hid.expect("the window hid");
+        let (showing, until) = surface.while_hidden.expect("the window came back");
+        assert!(!showing, "the capturer left the drawings out while the window was hidden");
+        assert!(until.is_some_and(|until| until < hid), "frames from before the window hid can hold the drawings");
+        assert!(link.shows_annotations(), "the window shows the drawings again once it is back");
     }
 
     #[test]
@@ -378,5 +495,10 @@ mod tests {
         let a = Rect { x: 10, y: 20, width: 5, height: 5 };
         let b = Rect { x: 0, y: 22, width: 4, height: 10 };
         assert_eq!(union(a, b), Rect { x: 0, y: 20, width: 15, height: 12 });
+        assert_eq!(intersection(a, b), None);
+        assert_eq!(
+            intersection(a, Rect { x: 12, y: 0, width: 100, height: 22 }),
+            Some(Rect { x: 12, y: 20, width: 3, height: 2 })
+        );
     }
 }

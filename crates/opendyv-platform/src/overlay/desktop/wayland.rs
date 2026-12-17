@@ -32,7 +32,8 @@ pub(super) const BACKEND: &str = "wlr-layer-shell";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
 const NAMESPACE: &str = "opendyv-annotations";
 const NO_SHM: &str = "the compositor offers no wl_compositor or wl_shm";
-const NO_LAYER_SHELL: &str = "the compositor has no wlr-layer-shell (GNOME has none) to draw above other windows";
+pub(super) const NO_LAYER_SHELL: &str =
+    "the compositor has no wlr-layer-shell (GNOME has none) to draw above other windows";
 const NO_OUTPUT: &str = "the compositor offers no output to draw on";
 const NO_ANSWER: &str = "cannot read what the Wayland compositor offers";
 const NO_COMPOSITOR: &str = "cannot reach the Wayland compositor";
@@ -181,7 +182,8 @@ pub(super) struct LayerSurface {
 }
 
 impl LayerSurface {
-    pub(super) fn open(display: &DisplayInfo) -> Result<Self, &'static str> {
+    /// Opens the surface over `display`, or `None` when the compositor has no wlr-layer-shell.
+    pub(super) fn open(display: &DisplayInfo) -> Result<Option<Self>, &'static str> {
         let conn = match crate::display::inherited_wayland_connection() {
             Some(conn) => conn,
             None => Connection::connect_to_env().map_err(|_| NO_COMPOSITOR)?,
@@ -189,7 +191,7 @@ impl LayerSurface {
         Self::open_on(conn, display, Instant::now() + SETUP_TIMEOUT)
     }
 
-    fn open_on(conn: Connection, display: &DisplayInfo, deadline: Instant) -> Result<Self, &'static str> {
+    fn open_on(conn: Connection, display: &DisplayInfo, deadline: Instant) -> Result<Option<Self>, &'static str> {
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();
         conn.display().get_registry(&qh, ());
@@ -201,7 +203,7 @@ impl LayerSurface {
             return Err(NO_SHM);
         };
         let Some(shell) = state.shell.clone() else {
-            return Err(NO_LAYER_SHELL);
+            return Ok(None);
         };
         let matching = state
             .outputs
@@ -249,7 +251,7 @@ impl LayerSurface {
             return Err(CLOSED);
         }
         opened.configure()?;
-        Ok(opened)
+        Ok(Some(opened))
     }
 
     fn flush(&mut self) -> Result<bool, &'static str> {
@@ -306,10 +308,11 @@ fn roundtrip(
     Ok(())
 }
 
-fn dispatch(
+/// Reads and handles the events that arrive by `deadline`, and fails once it passes with none.
+pub(super) fn dispatch<S: 'static>(
     conn: &Connection,
-    queue: &mut EventQueue<State>,
-    state: &mut State,
+    queue: &mut EventQueue<S>,
+    state: &mut S,
     deadline: Instant,
 ) -> Result<(), &'static str> {
     queue.dispatch_pending(state).map_err(|_| LOST)?;
@@ -322,6 +325,19 @@ fn dispatch(
         poll_fd_io_cancellable(guard.connection_fd().as_raw_fd(), libc::POLLIN, deadline, None)
             .map_err(|e| if e.kind() == io::ErrorKind::TimedOut { SLOW } else { LOST })?;
         read(guard)?;
+    }
+    queue.dispatch_pending(state).map_err(|_| LOST)?;
+    Ok(())
+}
+
+/// Handles the events already sent, without waiting for more.
+pub(super) fn dispatch_ready<S: 'static>(queue: &mut EventQueue<S>, state: &mut S) -> Result<(), &'static str> {
+    queue.dispatch_pending(state).map_err(|_| LOST)?;
+    if let Some(guard) = queue.prepare_read() {
+        let fd = guard.connection_fd().as_raw_fd();
+        if poll_fd_io_cancellable(fd, libc::POLLIN, Instant::now() + Duration::from_millis(1), None).is_ok() {
+            read(guard)?;
+        }
     }
     queue.dispatch_pending(state).map_err(|_| LOST)?;
     Ok(())
@@ -341,14 +357,7 @@ impl Surface for LayerSurface {
     }
 
     fn pump(&mut self) -> Result<bool, &'static str> {
-        self.queue.dispatch_pending(&mut self.state).map_err(|_| LOST)?;
-        if let Some(guard) = self.queue.prepare_read() {
-            let fd = guard.connection_fd().as_raw_fd();
-            if poll_fd_io_cancellable(fd, libc::POLLIN, Instant::now() + Duration::from_millis(1), None).is_ok() {
-                read(guard)?;
-            }
-        }
-        self.queue.dispatch_pending(&mut self.state).map_err(|_| LOST)?;
+        dispatch_ready(&mut self.queue, &mut self.state)?;
         if self.state.closed {
             return Err(CLOSED);
         }
@@ -503,8 +512,8 @@ mod tests {
             is_primary: true,
         };
         let conn = Connection::from_socket(client).unwrap();
-        let error = LayerSurface::open_on(conn, &display, Instant::now() + SETUP_TIMEOUT).err().unwrap();
-        assert_eq!(error, NO_LAYER_SHELL);
+        let opened = LayerSurface::open_on(conn, &display, Instant::now() + SETUP_TIMEOUT).unwrap();
+        assert!(opened.is_none(), "opened a layer surface without wlr-layer-shell");
         compositor.join().unwrap();
     }
 

@@ -106,9 +106,10 @@ pub enum NoXwaylandOutput {
     Query(String),
 }
 
-impl std::fmt::Display for NoXwaylandOutput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+impl NoXwaylandOutput {
+    /// The reason as a fixed string, which never quotes the environment or a server's error text.
+    pub(crate) fn fixed(&self) -> &'static str {
+        match self {
             Self::NotXwayland => "the X server on $DISPLAY is not XWayland",
             Self::Unrelated => "the XWayland on $DISPLAY does not belong to this Wayland compositor",
             Self::InheritedConnection => "the inherited Wayland connection cannot be tied to the XWayland on $DISPLAY",
@@ -118,7 +119,16 @@ impl std::fmt::Display for NoXwaylandOutput {
             Self::Missing => "XWayland has no output named like the shared output",
             Self::Ambiguous => "XWayland or the compositor names its outputs ambiguously",
             Self::Mismatch => "XWayland's outputs do not line up with the compositor's",
+            Self::Query(_) => "cannot read XWayland's outputs",
+        }
+    }
+}
+
+impl std::fmt::Display for NoXwaylandOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
             Self::Query(reason) => reason,
+            reason => reason.fixed(),
         })
     }
 }
@@ -838,6 +848,41 @@ pub fn primary_display() -> Result<DisplayInfo, PlatformError> {
 /// same monitor, for drawing only. Input and capture stay on Wayland.
 #[cfg(target_os = "linux")]
 pub fn xwayland_output(bound: &DisplayInfo) -> Result<XwaylandOutput, NoXwaylandOutput> {
+    xwayland_session()?;
+    let deadline = std::time::Instant::now() + DISCOVERY_TIMEOUT;
+    let (conn, screen_num, _) =
+        x11::connect_x11_with_deadline(deadline).map_err(|err| NoXwaylandOutput::Query(err.to_string()))?;
+    xwayland_output_on(bound, &conn, screen_num, deadline)
+}
+
+/// `xwayland_output` on an X connection the caller keeps, so that what it draws there goes to the
+/// XWayland server this checked.
+#[cfg(target_os = "linux")]
+pub(crate) fn xwayland_output_on(
+    bound: &DisplayInfo,
+    conn: &x11rb::rust_connection::RustConnection<x11::DeadlineStream>,
+    screen_num: usize,
+    deadline: std::time::Instant,
+) -> Result<XwaylandOutput, NoXwaylandOutput> {
+    xwayland_session()?;
+    conn.stream().set_deadline(deadline);
+    let (outputs, compositor) =
+        wayland::list_compositor_outputs(deadline).map_err(|err| NoXwaylandOutput::Query(err.to_string()))?;
+    let x11 = x11::query_xwayland_layout(conn, screen_num)?;
+    if !x11.xwayland {
+        return Err(NoXwaylandOutput::NotXwayland);
+    }
+    if !same_display_server(compositor, conn.stream().server_pid()) {
+        return Err(NoXwaylandOutput::Unrelated);
+    }
+    let again = wayland::list_compositor_outputs(deadline).map_err(|err| NoXwaylandOutput::Query(err.to_string()))?;
+    let outputs = unchanged_outputs((outputs, compositor), again)?;
+    match_xwayland_output(bound, outputs, &x11)
+}
+
+/// Whether this process may look for XWayland beside its Wayland session at all.
+#[cfg(target_os = "linux")]
+pub(crate) fn xwayland_session() -> Result<(), NoXwaylandOutput> {
     if crate::detect_display_server() != DisplayServer::Wayland {
         return Err(NoXwaylandOutput::Query("the session is not on Wayland".into()));
     }
@@ -847,19 +892,15 @@ pub fn xwayland_output(bound: &DisplayInfo) -> Result<XwaylandOutput, NoXwayland
     if has_nonempty_env("WAYLAND_SOCKET") || wayland::has_inherited_connection() {
         return Err(NoXwaylandOutput::InheritedConnection);
     }
-    let deadline = std::time::Instant::now() + DISCOVERY_TIMEOUT;
-    let (outputs, compositor) =
-        wayland::list_compositor_outputs(deadline).map_err(|err| NoXwaylandOutput::Query(err.to_string()))?;
-    let (x11, server) = x11::list_xwayland_layout(deadline)?;
-    if !x11.xwayland {
-        return Err(NoXwaylandOutput::NotXwayland);
-    }
-    if !same_display_server(compositor, server) {
-        return Err(NoXwaylandOutput::Unrelated);
-    }
-    let again = wayland::list_compositor_outputs(deadline).map_err(|err| NoXwaylandOutput::Query(err.to_string()))?;
-    let outputs = unchanged_outputs((outputs, compositor), again)?;
-    match_xwayland_output(bound, outputs, &x11)
+    Ok(())
+}
+
+/// A connection to the compositor `$WAYLAND_DISPLAY` names, never an inherited one.
+#[cfg(target_os = "linux")]
+pub(crate) fn connect_wayland_display(
+    deadline: std::time::Instant,
+) -> Result<wayland_client::Connection, PlatformError> {
+    wayland::connect_wayland_display_with_deadline(deadline)
 }
 
 /// The compositor's outputs, read again after XWayland's, must be the ones read before them.
@@ -1469,6 +1510,11 @@ pub(crate) mod x11 {
             self.deadline.set(deadline);
         }
 
+        /// The process at the other end of a local socket, when it runs as this user.
+        pub(crate) fn server_pid(&self) -> Option<libc::pid_t> {
+            super::socket_peer(self.inner.as_fd())
+        }
+
         fn check_active(&self) -> io::Result<()> {
             if self.cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "operation cancelled"));
@@ -1858,16 +1904,10 @@ pub(crate) mod x11 {
         Ok(assemble_x11_discovery(randr_monitors, root_fallback, screen_num, scale_factor))
     }
 
-    pub(super) fn list_xwayland_layout(
-        deadline: Instant,
-    ) -> Result<(XwaylandLayout, Option<libc::pid_t>), NoXwaylandOutput> {
-        let (conn, screen_num, _) =
-            connect_x11_with_deadline(deadline).map_err(|err| NoXwaylandOutput::Query(err.to_string()))?;
-        let server = super::socket_peer(conn.stream().inner.as_fd());
-        Ok((query_xwayland_layout(&conn, screen_num)?, server))
-    }
-
-    fn query_xwayland_layout<C: Connection>(conn: &C, screen_num: usize) -> Result<XwaylandLayout, NoXwaylandOutput> {
+    pub(super) fn query_xwayland_layout<C: Connection>(
+        conn: &C,
+        screen_num: usize,
+    ) -> Result<XwaylandLayout, NoXwaylandOutput> {
         fn failed(what: &str, err: impl std::fmt::Display) -> NoXwaylandOutput {
             NoXwaylandOutput::Query(format!("X11 {what} failed: {err}"))
         }
@@ -2214,7 +2254,7 @@ mod wayland {
         Ok(())
     }
 
-    fn connect_wayland_display_with_deadline(deadline: Instant) -> Result<Connection, PlatformError> {
+    pub(super) fn connect_wayland_display_with_deadline(deadline: Instant) -> Result<Connection, PlatformError> {
         let display_name =
             std::env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty()).unwrap_or_else(|| "wayland-0".into());
         let display_path = PathBuf::from(&display_name);
