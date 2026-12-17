@@ -1102,6 +1102,29 @@ starts with them too. Each edit applies to the session at once: the next
 frame masks the zone behind a keyframe, and the session refuses input
 inside it. Zones set by launch flags show a lock and can't be changed.
 
+**Draw on screen** draws a zone over your desktop instead of the canvas,
+for the display a session captures or, before you connect, the one it
+would capture. It dims the display, and on X11 the pointer becomes a
+crosshair. Drag over the area you want, and press Esc or right-click to
+cancel. The zone takes the
+**Exclude** or **Spotlight** and **Saved** choices above it, as a canvas
+drag does. While the selector is open, the video shows the whole display
+masked and the session refuses all input, so the model can neither see
+the selector nor end it. A cancelled or failed selection adds nothing.
+
+**Outline zones on screen** draws a thin border around each zone that
+applies to that display, for you only: red inside an exclusion, green
+outside a spotlight, and yellow around the display while the curtain is
+up. It follows your edits and reveals, and clicks pass through it. The
+video never shows the border: each line lies where the video is masked,
+and opendyv masks each line's area itself from before the line appears
+until a moment after it goes.
+
+Both tools need a desktop where opendyv can keep its window out of the
+video: X11 with a compositing manager, or a Wayland compositor with
+`wlr-layer-shell` such as Sway or Hyprland. On GNOME and KDE Plasma under
+Wayland, and in `--ghost` sessions, the editor hides them and says why.
+
 **Take snapshot** shows a still picture of the display a session captures
 under the zones. On Wayland, your desktop asks you to share a screen
 first. If a session then captures another display, the launcher drops

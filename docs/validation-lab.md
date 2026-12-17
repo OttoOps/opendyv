@@ -197,9 +197,13 @@ The runner then checks the session in this order.
    must report one monitor, 6144x3456 at 0,0, in physical coordinates and
    as authoritative geometry. Mutter scales Xwayland clients natively, so
    X11 sees the logical size at the next whole scale, 2.
+   The child must also refuse the on-screen mask tools of
+   [ADR-0016](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0016-on-screen-mask-tools.md)
+   with a reason that names GNOME.
 4. With `DISPLAY` set, the same child must open the overlay with the
    `xwayland` backend of
-   [ADR-0009](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0009-gnome-xwayland-overlay.md).
+   [ADR-0009](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0009-gnome-xwayland-overlay.md),
+   and must still refuse the mask tools.
 5. With both `WAYLAND_DISPLAY` and Xwayland's `DISPLAY` set, as for a client
    in a real GNOME session, display discovery must report one display at
    0,0, 3072x1728, in logical coordinates at scale 1.25, and must match it to
@@ -712,6 +716,22 @@ The runner also tests the launcher and the individual platform backends.
    session's Wayland-with-`$DISPLAY` fallback check, it verifies that broken
    Wayland capture fails with an actionable error instead of falling back to
    rootless XWayland.
+
+   Then a child, `probe-screen-tools`, streams the display through
+   `H264ScreenCapturer` with a privacy policy of its own and opens the
+   on-screen mask tools over the lab window. The runner presses Esc on the
+   first selector and drags from (360, 180) to (920, 468) on the second,
+   with `xdotool` on X11 and the wlroots virtual pointer and keyboard on
+   Wayland, after the reference capture shows each selector's tint. Every
+   frame the child streams while a selector is open must be masked whole,
+   starting with an IDR. Esc must leave the policy as it was, and the drag
+   must draw the zone 0.28125, 0.25, 0.4375 x 0.4, the same rect a canvas
+   drag of that area draws. With that zone added, the next frame is an IDR
+   that masks it. The child then opens the zone border, and the reference
+   capture must show the border just inside each edge while no streamed
+   frame carries a pixel of it. Last, the child removes the zone under the
+   open border. The border must leave the reference capture, and no streamed
+   frame may show it on its way out.
 7. Inject input and read each log line with
    `opendyv_lab::record::Record::parse_line`. A line that does not parse fails
    the run. First, the baseline session injector (`xdotool` on X11, wlroots
