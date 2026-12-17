@@ -27,9 +27,11 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_man
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 use xkbcommon::xkb;
 
+const KEY_ESC: u32 = 1;
 const KEY_A: u32 = 30;
 const KEY_LEFTSHIFT: u32 = 42;
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 const XKB_V1: u32 = 1;
 const WHEEL_STEP: f64 = 15.0;
 
@@ -217,6 +219,11 @@ impl VirtualInput {
         self.button_evdev(BTN_LEFT, false)
     }
 
+    pub fn click_right(&mut self) -> Result<()> {
+        self.button_evdev(BTN_RIGHT, true)?;
+        self.button_evdev(BTN_RIGHT, false)
+    }
+
     fn scroll_discrete(&mut self, dx_120: i32, dy_120: i32) -> Result<()> {
         let emit_axis = |this: &mut Self, axis: Axis, ticks: i32| -> Result<()> {
             if ticks == 0 {
@@ -245,6 +252,12 @@ impl VirtualInput {
     pub fn tap_a(&mut self) -> Result<()> {
         self.key_evdev(KEY_A, true)?;
         self.key_evdev(KEY_A, false)?;
+        Ok(())
+    }
+
+    pub fn tap_escape(&mut self) -> Result<()> {
+        self.key_evdev(KEY_ESC, true)?;
+        self.key_evdev(KEY_ESC, false)?;
         Ok(())
     }
 

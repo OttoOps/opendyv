@@ -1522,6 +1522,10 @@ pub(crate) mod x11 {
             self.deadline.set(deadline);
         }
 
+        pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
+            self.inner.as_fd().as_raw_fd()
+        }
+
         /// The process at the other end of a local socket, when it runs as this user.
         pub(crate) fn server_pid(&self) -> Option<libc::pid_t> {
             super::socket_peer(self.inner.as_fd())

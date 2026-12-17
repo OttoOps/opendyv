@@ -12,6 +12,7 @@ mod perfuncted;
 pub mod privacy;
 #[cfg(target_os = "linux")]
 mod wayland_portal;
+pub mod window_picker;
 pub mod window_tracking;
 #[cfg(any(target_os = "linux", test))]
 mod ydotool;
@@ -57,6 +58,11 @@ pub use privacy::{
     PolicyRefusal, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState,
     PrivacyProfile, RegionKind, RegionMask, Reveal, RevealFor, RevealTarget, RuleMode, RuleScope, SensitiveAppPreset,
     Shield, SourceFault, Unavailable, WindowIdentity, WindowScope, paint_region_preview, staleness_limit,
+};
+pub use window_picker::{
+    FallbackAppEntry, FallbackAppSource, PickError, PickOptions, PickOutcome, PickedWindow, PickerCancellation,
+    PickerFallback, PortalWindowLensFallback, collect_picker_fallback, discover_fallback_apps,
+    discover_fallback_apps_from, pick_window, pick_window_on_ghost,
 };
 pub use window_tracking::{
     BracketError, CaptureSpan, FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason,

@@ -84,6 +84,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     );
     start_openbox(supervisor, context)?;
     crate::windows::verify(supervisor, context, true)?;
+    crate::picker::verify_x11(supervisor, context)?;
     crate::gui::verify(supervisor, context, capture_screen, close_gui)?;
     crate::e2e::interrupt::verify(supervisor, context, DisplayServer::X11, |_, _| Ok(()))?;
 

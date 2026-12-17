@@ -55,6 +55,36 @@ impl GhostTarget {
         &self.eis
     }
 
+    /// Finds the ghost Sway compositor's IPC socket (`sway-ipc.*.sock`) beside its Wayland socket.
+    #[cfg(target_os = "linux")]
+    pub fn sway_ipc_socket(&self) -> Option<PathBuf> {
+        use std::os::unix::fs::FileTypeExt as _;
+
+        let dir = self.wayland.parent()?;
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                if name.starts_with("sway-ipc.") && name.ends_with(".sock") && entry.file_type().ok()?.is_socket() {
+                    Some(entry.path())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        entries.sort();
+        entries.into_iter().next()
+    }
+
+    /// Opens a `SwayWindowTracker` bound directly to this ghost desktop's IPC and Wayland sockets.
+    #[cfg(target_os = "linux")]
+    pub fn window_tracker(&self) -> Result<crate::SwayWindowTracker, String> {
+        let sway = self.sway_ipc_socket().ok_or_else(|| "ghost desktop has no sway IPC socket".to_owned())?;
+        Ok(crate::SwayWindowTracker::new(sway, &self.wayland, vec![self.display.clone()]))
+    }
+
     pub fn executor_config(&self, dry_run: bool) -> ExecutorConfig {
         ExecutorConfig {
             dry_run,
