@@ -58,4 +58,4 @@ yet, so a change that breaks it shows only when someone runs
 `lab/container gnome`. The automation option is undocumented and could change
 in a later GNOME release. A native run shares `/tmp` with the host for
 Xwayland's locks and sockets, which GNOME Shell removes when it exits
-cleanly.
+cleanly and the runner removes after a failed or interrupted run.

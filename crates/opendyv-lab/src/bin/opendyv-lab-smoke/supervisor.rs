@@ -216,6 +216,7 @@ pub struct Supervisor {
     tools_run: usize,
     me: i32,
     active: bool,
+    after_shutdown: Vec<Box<dyn FnOnce()>>,
 }
 
 impl Supervisor {
@@ -229,6 +230,7 @@ impl Supervisor {
             tools_run: 0,
             me: std::process::id() as i32,
             active: false,
+            after_shutdown: Vec::new(),
         })
     }
 
@@ -569,6 +571,10 @@ impl Supervisor {
         }
     }
 
+    pub fn after_shutdown(&mut self, cleanup: impl FnOnce() + 'static) {
+        self.after_shutdown.push(Box::new(cleanup));
+    }
+
     pub fn shutdown(&mut self) -> Cleanup {
         self.active = false;
         let started = Instant::now();
@@ -595,6 +601,9 @@ impl Supervisor {
             thread::sleep(POLL);
         }
         signalled.extend(&killed);
+        for cleanup in self.after_shutdown.drain(..) {
+            cleanup();
+        }
         Cleanup { stopped: signalled.len(), killed: killed.iter().map(ToString::to_string).collect(), left }
     }
 }
@@ -722,6 +731,20 @@ mod tests {
         assert!(cleanup.stopped >= 4, "{cleanup}");
         assert!(direct_children().is_empty());
         assert!(cleanup.killed.len() >= 3);
+    }
+
+    #[test]
+    fn after_shutdown_cleanups_run_once_the_children_are_gone() {
+        let _serial = TEST_PROCESSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = crate::TestDir::new();
+        let env = BTreeMap::from([("PATH".into(), std::env::var_os("PATH").unwrap_or_default())]);
+        let mut supervisor = Supervisor::new(&dir, env).unwrap();
+        let pid = supervisor.start("plain", "sleep", ["300"]).unwrap();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let record = seen.clone();
+        supervisor.after_shutdown(move || record.set(Some(Path::new(&format!("/proc/{pid}")).exists())));
+        assert!(supervisor.shutdown().left.is_empty());
+        assert_eq!(seen.get(), Some(false));
     }
 
     #[test]
