@@ -394,7 +394,8 @@ and refuses input aimed at them:
   launcher during a session. The area is visible and takes input until the
   timer runs out or its window loses focus. No flag, saved setting or
   remote message can start a reveal, and a mask set by a launch flag can't
-  be revealed.
+  be revealed. Turn on the self shield (`--mask-self`) to keep remote
+  input off the launcher's controls.
 - App and title rules, presets, and the unknown-window, notification and
   self shields need window positions. opendyv reads them on X11 and on
   Sway. Elsewhere, and in `--ghost` sessions for now, a profile that has
