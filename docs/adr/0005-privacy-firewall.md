@@ -479,6 +479,10 @@ stream on their own. The service cannot lift it.
   owns the ICCCM `WM_S<n>` selection, each child of the root is its own
   client. A window's id is its client's, which is the id
   `_NET_ACTIVE_WINDOW` and `WM_TRANSIENT_FOR` name.
+- An X11 title is `_NET_WM_NAME`, else `WM_NAME`. The tracker reads a
+  `COMPOUND_TEXT` `WM_NAME` without escape sequences as ISO 8859-1, and does
+  not decode one that switches character sets, so a title rule can miss a
+  legacy client that sets no `_NET_WM_NAME`.
 - An X11 window's bounds are its client's root rectangle grown by
   `_NET_FRAME_EXTENTS`. For a frame that holds one client they also take in
   the frame's outer rectangle, so a client cannot shrink its bounds below

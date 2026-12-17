@@ -20,17 +20,18 @@ use crate::display::DisplayInfo;
 use crate::display::x11::{DeadlineStream, SharedDeadline, connect_x11_to, query_displays};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_FRAME_DEPTH: usize = 4;
 const MAX_SEARCHED_WINDOWS: usize = 8192;
 const TEXT_WORDS: u32 = 4096;
 const LIST_WORDS: u32 = 1024;
 const ALL_DESKTOPS: u32 = u32::MAX;
+const ESCAPE: u8 = 0x1b;
 const NORMAL_STATE: u32 = 1;
 const ICONIC_STATE: u32 = 3;
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
         UTF8_STRING,
+        COMPOUND_TEXT,
         WM_STATE,
         _NET_SUPPORTED,
         _NET_SUPPORTING_WM_CHECK,
@@ -233,10 +234,7 @@ impl X11WindowReader {
         let mut pending: Vec<(usize, Vec<usize>, Window)> =
             frames.iter().enumerate().map(|(frame, &window)| (frame, Vec::new(), window)).collect();
         let mut searched = 0usize;
-        for _ in 0..MAX_FRAME_DEPTH {
-            if pending.is_empty() {
-                break;
-            }
+        while !pending.is_empty() {
             let mut trees = Vec::with_capacity(pending.len());
             for (frame, path, window) in pending.drain(..) {
                 trees.push((frame, path, xproto::query_tree(conn, window).map_err(sent("QueryTree"))?));
@@ -312,35 +310,38 @@ impl X11WindowReader {
         top_level: &Candidate,
     ) -> Result<Option<Client>, String> {
         let window = request.window;
-        let (rect, viewable, wm_state) = match request.nested {
-            None => (top_level.outer, top_level.viewable, top_level.wm_state),
-            Some(nested) => {
-                let (Some(attributes), Some(geometry), Some(origin), Some(state)) = (
-                    optional(nested.attributes, "GetWindowAttributes")?,
-                    optional(nested.geometry, "GetGeometry")?,
-                    optional(nested.origin, "TranslateCoordinates")?,
-                    optional(nested.state, "GetProperty")?,
-                ) else {
-                    return Ok(None);
-                };
-                let border = i32::from(geometry.border_width);
-                let rect = outer_rect(
-                    i32::from(origin.dst_x) - border,
-                    i32::from(origin.dst_y) - border,
-                    geometry.width,
-                    geometry.height,
-                    geometry.border_width,
-                );
-                (rect, attributes.map_state == MapState::VIEWABLE, first_u32(&state))
-            }
+        let place = match request.nested {
+            None => Some((top_level.outer, top_level.viewable, top_level.wm_state)),
+            Some(nested) => match (
+                optional(nested.attributes, "GetWindowAttributes")?,
+                optional(nested.geometry, "GetGeometry")?,
+                optional(nested.origin, "TranslateCoordinates")?,
+                optional(nested.state, "GetProperty")?,
+            ) {
+                (Some(attributes), Some(geometry), Some(origin), Some(state)) => {
+                    let border = i32::from(geometry.border_width);
+                    let rect = outer_rect(
+                        i32::from(origin.dst_x) - border,
+                        i32::from(origin.dst_y) - border,
+                        geometry.width,
+                        geometry.height,
+                        geometry.border_width,
+                    );
+                    Some((rect, attributes.map_state == MapState::VIEWABLE, first_u32(&state)))
+                }
+                _ => None,
+            },
         };
         let replies = request
             .properties
             .into_iter()
             .map(|cookie| optional(cookie, "GetProperty"))
-            .collect::<Result<Option<Vec<_>>, _>>()?;
-        let Some([class, net_name, name, pid, machine, types, state, desktop, extents, transient]) =
-            replies.and_then(|replies| <[GetPropertyReply; 10]>::try_from(replies).ok())
+            .collect::<Result<Vec<_>, _>>()?;
+        let replies = replies.into_iter().collect::<Option<Vec<_>>>();
+        let (
+            Some((rect, viewable, wm_state)),
+            Some([class, net_name, name, pid, machine, types, state, desktop, extents, transient]),
+        ) = (place, replies.and_then(|replies| <[GetPropertyReply; 10]>::try_from(replies).ok()))
         else {
             return Ok(None);
         };
@@ -353,7 +354,7 @@ impl X11WindowReader {
         let props = ClientProps {
             wm_instance,
             wm_class,
-            title: text(&net_name).or_else(|| text(&name)),
+            title: text(&net_name).or_else(|| text(&latin1_compound_text(name, atoms.COMPOUND_TEXT))),
             pid,
             executable: pid.and_then(executable_name),
             window_type: WindowType::from_ewmh_list(type_names),
@@ -629,6 +630,15 @@ fn decode(reply: &GetPropertyReply, bytes: &[u8]) -> String {
     }
 }
 
+/// ICCCM compound text that switches no character set is ISO 8859-1, which `decode` reads for
+/// `STRING`.
+fn latin1_compound_text(mut reply: GetPropertyReply, compound_text: Atom) -> GetPropertyReply {
+    if reply.type_ == compound_text && !reply.value.contains(&ESCAPE) {
+        reply.type_ = AtomEnum::STRING.into();
+    }
+    reply
+}
+
 fn text(reply: &GetPropertyReply) -> Option<String> {
     if reply.format != 8 {
         return None;
@@ -717,12 +727,16 @@ mod tests {
     }
 
     const UTF8: Atom = 0x200;
+    const COMPOUND: Atom = 0x201;
 
     #[test]
     fn text_properties_decode_by_their_type() {
         assert_eq!(text(&bytes(8, AtomEnum::STRING, b"caf\xe9")).as_deref(), Some("café"));
         assert_eq!(text(&bytes(8, UTF8, "café".as_bytes())).as_deref(), Some("café"));
         assert_eq!(text(&bytes(8, UTF8, b"title\0junk")).as_deref(), Some("title"));
+        let compound = |value: &[u8]| text(&latin1_compound_text(bytes(8, COMPOUND, value), COMPOUND));
+        assert_eq!(compound(b"caf\xe9").as_deref(), Some("café"));
+        assert_eq!(compound(b"Bank \x1b%Gcaf\xc3\xa9\x1b%@").as_deref(), Some("Bank \u{1b}%Gcafé\u{1b}%@"));
         assert_eq!(text(&bytes(8, UTF8, b"")), None);
         assert_eq!(text(&bytes(0, AtomEnum::NONE, b"")), None);
         assert_eq!(text(&words(AtomEnum::CARDINAL, &[65])), None);
@@ -951,6 +965,7 @@ mod tests {
     enum Mock {
         CloseAfterAtoms,
         FailAfterAtoms,
+        VanishThenFail,
     }
 
     fn mock_setup() -> Vec<u8> {
@@ -984,6 +999,7 @@ mod tests {
                 return;
             }
             let mut sequence = 0u16;
+            let mut answered = 0;
             loop {
                 let mut request = [0u8; 4];
                 if server.read_exact(&mut request).is_err() {
@@ -1003,7 +1019,8 @@ mod tests {
                 } else if mode == Mock::CloseAfterAtoms {
                     return;
                 } else {
-                    packet[1] = 3;
+                    answered += 1;
+                    packet[1] = if mode == Mock::VanishThenFail && answered == 2 { 11 } else { 3 };
                     packet[4..8].copy_from_slice(&ROOT.to_ne_bytes());
                     packet[10] = request[0];
                 }
@@ -1023,6 +1040,24 @@ mod tests {
         assert_eq!(reader.root, ROOT);
         let error = reader.read(&conn, &[]).unwrap_err();
         assert!(error.contains("QueryTree"), "{error}");
+        drop(conn);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_failure_after_a_vanished_window_still_fails_the_reading() {
+        let (conn, _deadline, server) = mock_server(Mock::VanishThenFail);
+        let reader = X11WindowReader::new(&conn, 0).unwrap();
+        let candidate = Candidate {
+            id: 0x800,
+            viewable: true,
+            override_redirect: false,
+            outer: WindowRect::new(0, 0, 10, 10),
+            wm_state: None,
+        };
+        let request = reader.request_client(&conn, 0, candidate.id, false).unwrap();
+        let error = reader.collect_client(request, &candidate).unwrap_err();
+        assert!(error.contains("GetProperty"), "{error}");
         drop(conn);
         server.join().unwrap();
     }

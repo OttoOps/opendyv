@@ -12,7 +12,7 @@ use crate::privacy::{
 };
 
 #[cfg(target_os = "linux")]
-mod x11;
+pub(crate) mod x11;
 
 #[cfg(target_os = "linux")]
 pub use x11::X11WindowTracker;
