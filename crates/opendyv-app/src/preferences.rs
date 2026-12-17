@@ -380,14 +380,23 @@ pub struct PrivacyDiagnostics {
     pub status: PreferencesStatus,
     pub summary: Option<PolicySummary>,
     pub window_tracking: WindowTrackingProbe,
+    pub lock_monitor_available: bool,
 }
 
 impl PrivacyDiagnostics {
     pub fn inspect() -> Self {
-        Self::inspect_at(preferences_path(), probe_window_tracking())
+        Self::inspect_at(
+            preferences_path(),
+            probe_window_tracking(),
+            opendyv_platform::privacy::lock_monitor_available(),
+        )
     }
 
-    fn inspect_at(path: Result<PathBuf, PreferencesError>, window_tracking: WindowTrackingProbe) -> Self {
+    fn inspect_at(
+        path: Result<PathBuf, PreferencesError>,
+        window_tracking: WindowTrackingProbe,
+        lock_monitor_available: bool,
+    ) -> Self {
         let path = match path {
             Ok(path) => path,
             Err(err) => {
@@ -396,6 +405,7 @@ impl PrivacyDiagnostics {
                     status: PreferencesStatus::Error(err.to_string()),
                     summary: None,
                     window_tracking,
+                    lock_monitor_available,
                 };
             }
         };
@@ -408,7 +418,7 @@ impl PrivacyDiagnostics {
             Ok((status, summary)) => (status, Some(summary)),
             Err(error) => (PreferencesStatus::Error(error), None),
         };
-        Self { path: Some(path), status, summary, window_tracking }
+        Self { path: Some(path), status, summary, window_tracking, lock_monitor_available }
     }
 
     pub fn to_json(&self) -> Value {
@@ -417,6 +427,7 @@ impl PrivacyDiagnostics {
             PreferencesStatus::Error(error) => Some(error),
             _ => None,
         };
+        value["lock_monitor"] = json!({ "available": self.lock_monitor_available });
         value["preferences"] = json!({
             "path": self.path.as_ref().map(|path| path.display().to_string()),
             "status": self.status.label(),
@@ -789,7 +800,7 @@ mod tests {
         let dir = private_dir();
         let path = dir.path().join(FILE_NAME);
 
-        let missing = PrivacyDiagnostics::inspect_at(Ok(path.clone()), unavailable.clone());
+        let missing = PrivacyDiagnostics::inspect_at(Ok(path.clone()), unavailable.clone(), true);
         assert_eq!(missing.status, PreferencesStatus::Missing);
         assert_eq!(missing.to_json()["has_app_rules"], false);
         assert_eq!(missing.to_json()["active_profile"], "Default");
@@ -797,7 +808,7 @@ mod tests {
         let mut preferences = saved();
         preferences.active_profile = PrivacyProfile::Strict;
         preferences.save(&path).unwrap();
-        let loaded = PrivacyDiagnostics::inspect_at(Ok(path.clone()), unavailable.clone());
+        let loaded = PrivacyDiagnostics::inspect_at(Ok(path.clone()), unavailable.clone(), true);
         let json = loaded.to_json();
         assert_eq!(json["preferences"]["status"], "loaded");
         assert_eq!(json["preferences"]["path"], path.display().to_string());
@@ -813,7 +824,7 @@ mod tests {
         }
 
         write(&path, r#"{"schema": 1, "profiles": {"Default": {"app_rules": [{"id": "secret-bank"}]}}}"#);
-        let broken = PrivacyDiagnostics::inspect_at(Ok(path.clone()), unavailable.clone());
+        let broken = PrivacyDiagnostics::inspect_at(Ok(path.clone()), unavailable.clone(), true);
         assert!(
             matches!(&broken.status, PreferencesStatus::Error(error) if error.contains(&path.display().to_string()))
         );
@@ -822,7 +833,7 @@ mod tests {
         let summary = broken.summary_json().to_string();
         assert!(!summary.contains("secret-bank") && !summary.contains(&path.display().to_string()), "{summary}");
 
-        let unresolved = PrivacyDiagnostics::inspect_at(Err(PreferencesError::NoConfigDir), unavailable);
+        let unresolved = PrivacyDiagnostics::inspect_at(Err(PreferencesError::NoConfigDir), unavailable, false);
         assert_eq!(unresolved.to_json()["preferences"]["path"], Value::Null);
         assert_eq!(unresolved.to_json()["preferences"]["status"], "error");
     }

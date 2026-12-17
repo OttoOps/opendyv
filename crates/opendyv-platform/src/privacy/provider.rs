@@ -92,12 +92,38 @@ impl PrivacyMaskProvider {
             || ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now)
     }
 
-    /// Refuses an enabled shield whose detector this build does not have, which needs no window read.
+    /// Starts the lock monitor if required and checks the shields before signaling.
     pub fn check_shields(&self) -> Result<(), MissingSource> {
-        match self.policy.load().policy().unsourced_shield() {
-            Some((shield, needs)) => Err(MissingSource::Shield { shield, needs }),
-            None => Ok(()),
+        let state = self.policy.load();
+        if let Some((shield, needs)) = state.policy().unsourced_shield() {
+            return Err(MissingSource::Shield { shield, needs });
         }
+        if state.policy().shields.blank_on_screen_lock {
+            self.policy.start_lock_monitor(true);
+            if self.policy.lock_state(super::sources::MIN_STALE_AFTER).is_err() {
+                return Err(MissingSource::Shield { shield: Shield::BlankOnScreenLock, needs: MaskSource::LockState });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shield_failure(&self, state: &super::PrivacyPolicyState, limit: Duration) -> Option<Unavailable> {
+        let policy = state.policy();
+        if !state.curtain_active()
+            && let Some((_, source)) = policy.unsourced_shield()
+        {
+            return Some(Unavailable { source, fault: SourceFault::Missing });
+        }
+        if policy.shields.blank_on_screen_lock {
+            self.policy.start_lock_monitor(false);
+            let fault = match self.policy.lock_state(limit) {
+                Ok(true) if !state.curtain_active() => SourceFault::Failed,
+                Ok(_) => return None,
+                Err(fault) => fault,
+            };
+            return Some(Unavailable { source: MaskSource::LockState, fault });
+        }
+        None
     }
 
     /// Resolves the current policy once, as the first frame would, against the newest window
@@ -132,7 +158,7 @@ impl PrivacyMaskProvider {
 /// A mask source the policy needs and the session lacks.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MissingSource {
-    #[error("the `{}` shield cannot run: this build has no {} yet", .shield.name(), .needs.name())]
+    #[error("the `{}` shield cannot run: {} is unavailable", .shield.name(), .needs.name())]
     Shield { shield: Shield, needs: MaskSource },
     #[error("app, title, unknown-window, notification and self rules need window positions, but {0}")]
     Windows(WindowSourceUnavailable),
@@ -237,7 +263,8 @@ impl MaskStage {
             self.serial = None;
             self.moving = false;
             let scope = provider.scope.load();
-            if !state.masks_pixels() && scope.excludes_nothing() {
+            let before_resume = state.resumed_at.is_some_and(|at| span.from < at);
+            if !state.masks_pixels() && scope.excludes_nothing() && !before_resume {
                 self.current.clear(size);
                 self.fail_closed_transition(None);
                 return Ok(FrameDecision { plan: FramePlan::Clear, epoch, keyframe: health.keyframe_epoch() < epoch });
@@ -246,12 +273,12 @@ impl MaskStage {
             let now = Instant::now();
             let policy = state.policy();
             let geometry = MaskGeometry::new(self.area, capture)?;
-            let (plan, failure) = if state.curtain_active() {
+            let (plan, failure) = if let Some(failure) = provider.shield_failure(&state, limit) {
+                self.current.cover_frame(size);
+                (FramePlan::Curtain, Some(failure))
+            } else if state.curtain_active() || before_resume {
                 self.current.cover_frame(size);
                 (FramePlan::Curtain, None)
-            } else if let Some((_, source)) = policy.unsourced_shield() {
-                self.current.cover_frame(size);
-                (FramePlan::Curtain, Some(Unavailable { source, fault: SourceFault::Missing }))
             } else {
                 let context = ResolveContext {
                     now,

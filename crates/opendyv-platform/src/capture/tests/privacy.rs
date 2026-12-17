@@ -408,6 +408,49 @@ fn curtain_blacks_out_the_stream_and_lifts_without_an_idr() {
 }
 
 #[test]
+fn screen_lock_forces_a_blank_idr_and_resume_discards_retained_pixels() {
+    let source = (640, 360);
+    let mut policy = PrivacyPolicy::default();
+    policy.shields.blank_on_screen_lock = true;
+    let provider = provider(policy);
+    let handle = provider.policy();
+    let health = provider.health();
+    let received = ReceivedAt::default();
+    let frames = vec![with_blocks(source, &blocks(source)); 6];
+    let mut capturer = receiving_capturer(source, 640, FPS, frames, &received, &Arc::default());
+    capturer.set_privacy(Arc::clone(&provider));
+    let mut decoder = Decoder::new().unwrap();
+
+    handle.publish_lock(Instant::now(), Ok(false));
+    provider.check_shields().unwrap();
+    let clear = capturer.capture_and_encode().unwrap();
+    assert!(magenta_pixels(&decode(&mut decoder, &clear)) > 0);
+    health.record_keyframe_written(clear.protect_epoch);
+
+    handle.publish_lock(Instant::now(), Ok(true));
+    assert!(health.protect_epoch() > clear.protect_epoch);
+    let locked = capturer.capture_and_encode().unwrap();
+    assert!(is_idr(&locked));
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &locked)), 0);
+    assert!(health.frame_mask().unwrap().mask.is_full());
+    health.record_keyframe_written(locked.protect_epoch);
+
+    *received.lock().unwrap() = Some(Instant::now());
+    handle.publish_lock(Instant::now(), Ok(false));
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &capturer.capture_and_encode().unwrap())), 0);
+    handle.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &capturer.capture_and_encode().unwrap())), 0);
+    *received.lock().unwrap() = None;
+    assert!(magenta_pixels(&decode(&mut decoder, &capturer.capture_and_encode().unwrap())) > 0);
+
+    handle.publish_lock(Instant::now(), Err(SourceFault::Failed));
+    let failed = capturer.capture_and_encode().unwrap();
+    assert!(is_idr(&failed));
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &failed)), 0);
+    assert_eq!(health.fail_closed(), Some(Unavailable { source: MaskSource::LockState, fault: SourceFault::Failed }));
+}
+
+#[test]
 fn failed_window_source_streams_black_idrs_until_it_recovers() {
     let source = (1280, 720);
     let blocks = blocks(source);

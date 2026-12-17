@@ -7,12 +7,14 @@ use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
 mod health;
+mod lock;
 mod masker;
 mod provider;
 mod segment;
 mod sources;
 
 pub use health::{EncodedMask, FrameMask, PrivacyHealth};
+pub use lock::lock_monitor_available;
 pub use masker::{
     CURTAIN_CAPTION, DesktopRect, ExclusionRect, LABEL_INK, MASK_FILL, MaskGeometry, MaskPlan, Masker, PixelRect,
 };
@@ -1253,6 +1255,8 @@ pub enum PolicyError {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum PolicyRefusal {
+    #[error("unlock the screen and wait for the screen lock monitor before resuming")]
+    ScreenLocked,
     #[error("locked by a command-line flag: {0}")]
     Locked(PolicyLock),
     #[error("{0} edits may only add session-scoped restrictions")]
@@ -1547,6 +1551,7 @@ pub struct PrivacyPolicyState {
     locks: BTreeSet<PolicyLock>,
     layers: Layers,
     masks_pixels: bool,
+    resumed_at: Option<Instant>,
 }
 
 impl PrivacyPolicyState {
@@ -1586,7 +1591,7 @@ impl PrivacyPolicyState {
     fn build(revision: u64, layers: Layers) -> Result<Self, PolicyError> {
         let policy = layers.effective()?;
         let masks_pixels = layers.curtain_active || policy.masks_pixels(Instant::now());
-        Ok(Self { revision, policy, locks: layers.locks(), layers, masks_pixels })
+        Ok(Self { revision, policy, locks: layers.locks(), layers, masks_pixels, resumed_at: None })
     }
 
     fn next(&self, edit: PolicyEdit, origin: PolicyOrigin) -> Result<Option<Self>, PolicyRefusal> {
@@ -1619,7 +1624,9 @@ impl PrivacyPolicyState {
             return Ok(None);
         }
         let revision = self.revision.checked_add(1).ok_or(PolicyError::RevisionExhausted)?;
-        let next = Self::build(revision, layers)?;
+        let mut next = Self::build(revision, layers)?;
+        next.resumed_at =
+            if self.curtain_active() && !next.curtain_active() { Some(Instant::now()) } else { self.resumed_at };
         if checks_cli_widening {
             next.check_cli_widening(&self.policy)?;
         }
@@ -1658,6 +1665,7 @@ struct HandleInner {
     current: ArcSwap<PrivacyPolicyState>,
     writer: Mutex<()>,
     health: PrivacyHealth,
+    lock: lock::LockMonitor,
 }
 
 impl PrivacyPolicyHandle {
@@ -1672,6 +1680,7 @@ impl PrivacyPolicyHandle {
             current: ArcSwap::from_pointee(state),
             writer: Mutex::new(()),
             health: PrivacyHealth::default(),
+            lock: lock::LockMonitor::default(),
         };
         Self { inner: Arc::new(inner) }
     }
@@ -1688,6 +1697,16 @@ impl PrivacyPolicyHandle {
     /// the current revision; a refused edit publishes nothing.
     pub fn update(&self, edit: PolicyEdit, origin: PolicyOrigin) -> Result<u64, PolicyRefusal> {
         let _writer = self.inner.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(edit, PolicyEdit::SetCurtain(false))
+            && self.load().policy().shields.blank_on_screen_lock
+            && self.lock_state(sources::MIN_STALE_AFTER) != Ok(false)
+        {
+            return Err(PolicyRefusal::ScreenLocked);
+        }
+        self.update_locked(edit, origin)
+    }
+
+    fn update_locked(&self, edit: PolicyEdit, origin: PolicyOrigin) -> Result<u64, PolicyRefusal> {
         let current = self.inner.current.load_full();
         let grows = edit.may_add_protection();
         match current.next(edit, origin)? {
@@ -1713,6 +1732,7 @@ impl Default for PrivacyPolicyHandle {
             locks: BTreeSet::new(),
             layers,
             masks_pixels: false,
+            resumed_at: None,
         };
         Self::from_state(state)
     }

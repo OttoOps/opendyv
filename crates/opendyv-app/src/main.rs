@@ -1047,6 +1047,8 @@ fn format_privacy_human(out: &mut String, privacy: &PrivacyDiagnostics) {
             presence(summary.has_regions)
         );
     }
+    let lock_monitor = if privacy.lock_monitor_available { "available" } else { "unavailable" };
+    let _ = writeln!(out, "    Lock monitor : {lock_monitor}");
     let probe = &privacy.window_tracking;
     let source = probe.source.map(|source| match source {
         WindowSource::X11 => "x11",
@@ -1866,6 +1868,7 @@ mod tests {
             path: Some(std::path::PathBuf::from("/synthetic-home/opendyv/preferences.json")),
             status,
             summary,
+            lock_monitor_available: false,
             window_tracking: opendyv_platform::WindowTrackingProbe {
                 capability: WindowTrackingCapability::Unavailable { reason: "not built".into() },
                 source: None,
@@ -1945,7 +1948,10 @@ mod tests {
                 sample_audio(),
                 linux.clone(),
             );
-            let report = DoctorReport::new(diag, auth(), sample_privacy(status.clone()));
+            let mut diagnostics = sample_privacy(status.clone());
+            let available = matches!(status, PreferencesStatus::Loaded);
+            diagnostics.lock_monitor_available = available;
+            let report = DoctorReport::new(diag, auth(), diagnostics);
             let json = report.to_json();
             let keys: Vec<_> = json.as_object().unwrap().keys().map(String::as_str).collect();
             assert_eq!(keys, ["auth", "ghost", "platform", "privacy", "readiness"]);
@@ -1960,6 +1966,9 @@ mod tests {
                 serde_json::json!({"capability": "unavailable", "reason": "not built"})
             );
             let human = format_doctor_report_human(&report);
+            assert_eq!(privacy["lock_monitor"], serde_json::json!({"available": available}));
+            let label = if available { "available" } else { "unavailable" };
+            assert!(human.contains(&format!("Lock monitor : {label}")), "{human}");
             assert!(human.contains("Tracking     : unavailable (not built)"), "{human}");
             match &status {
                 PreferencesStatus::Error(error) => {
