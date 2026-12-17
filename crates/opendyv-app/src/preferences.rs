@@ -8,9 +8,9 @@ use std::sync::{Arc, OnceLock};
 
 use directories::ProjectDirs;
 use opendyv_platform::{
-    AppRule, PolicyEdit, PolicyOrigin, PolicyRefusal, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState,
-    PrivacyProfile, RegionMask, RuleScope, WindowTracker, WindowTrackingProbe, probe_window_tracking,
-    session_window_tracker,
+    AppRule, DisplayInfo, PendingWindow, PolicyEdit, PolicyOrigin, PolicyRefusal, PrivacyMaskProvider, PrivacyPolicy,
+    PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionMask, RuleMode, RuleScope, WindowTracker,
+    WindowTrackingProbe, probe_window_tracking, session_window_tracker,
 };
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -119,13 +119,17 @@ pub struct CliPrivacy {
 
 #[derive(Debug)]
 pub struct LauncherPolicy {
-    pub handle: PrivacyPolicyHandle,
+    pub provider: Arc<PrivacyMaskProvider>,
+    pub display: DisplayInfo,
+    pub fps: u32,
     pub window_source: Option<opendyv_platform::WindowSource>,
 }
 
+pub type LauncherSlot = Arc<OnceLock<Arc<LauncherPolicy>>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct PrivacyOptions {
-    pub launcher_policy: Option<Arc<OnceLock<LauncherPolicy>>>,
+    pub launcher_policy: Option<LauncherSlot>,
     pub cli: CliPrivacy,
     pub preferences: Option<Preferences>,
     pub audit_window_titles: bool,
@@ -254,6 +258,7 @@ impl Preferences {
 pub enum ProfileEdit {
     Switch(PrivacyProfile),
     Policy(PolicyEdit),
+    Pending(Arc<LauncherPolicy>, Box<PendingWindow>, RuleMode),
     Session(PolicyEdit),
     Import { name: PrivacyProfile, json: String },
     Create { name: PrivacyProfile, template: PrivacyProfile },
@@ -264,6 +269,8 @@ pub enum ProfileEdit {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileEditError {
+    #[error("The window is no longer pending.")]
+    StaleWindow,
     #[error("Another launcher is saving preferences. Try again.")]
     Busy,
     #[error("Preferences changed on disk. Reopen Preferences or reconnect to reload them.")]
@@ -304,6 +311,7 @@ impl Preferences {
         let mut next = self.clone();
         let mut live = None;
         let mut remember = false;
+        let mut pending = None;
         match edit {
             ProfileEdit::Import { name, json } => {
                 let imported = Self::parse(path, json.as_bytes()).map_err(|_| ProfileEditError::InvalidImport)?;
@@ -316,6 +324,10 @@ impl Preferences {
             ProfileEdit::Session(edit) => {
                 handle.update(edit, PolicyOrigin::Session)?;
                 return Ok(());
+            }
+            ProfileEdit::Pending(session, window, mode) => {
+                pending = Some((session, window, mode));
+                remember = true;
             }
             ProfileEdit::Policy(edit) => {
                 live = Some(edit);
@@ -355,8 +367,17 @@ impl Preferences {
         if let Err(err @ (ProfileEditError::Busy | ProfileEditError::Changed)) = guard {
             return Err(err);
         }
-        if let Some(edit) = live {
+        let update_live = pending.is_some() || live.is_some();
+        if let Some((session, window, mode)) = pending {
+            if !Arc::ptr_eq(&session.provider.policy().load(), &handle.load())
+                || !session.provider.decide_pending(&session.display, session.fps, &window, Some(mode))?
+            {
+                return Err(ProfileEditError::StaleWindow);
+            }
+        } else if let Some(edit) = live {
             handle.update(edit, PolicyOrigin::Profile)?;
+        }
+        if update_live {
             if remember {
                 next.remember(&handle.load());
             }

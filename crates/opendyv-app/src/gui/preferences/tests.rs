@@ -652,3 +652,247 @@ async fn a_launch_spotlight_locks_only_enabling_an_overlapping_saved_spotlight()
     assert!(!app.runner.load().persistent_policy().regions[0].enabled);
     assert!(app.runner.load().policy().regions[1].enabled);
 }
+
+mod pending {
+    use super::*;
+    use opendyv_platform::{
+        PrivacyMaskProvider, WindowId, WindowInfo, WindowQuery, WindowSnapshotPublisher, WindowTrackingCapability,
+    };
+    use std::time::Instant;
+
+    struct Chip {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        ctx: egui::Context,
+        panel: Panel,
+        cli: CliPrivacy,
+        session: Arc<LauncherPolicy>,
+        windows: WindowSnapshotPublisher,
+    }
+
+    fn window(pid: u32) -> WindowInfo {
+        WindowInfo {
+            id: WindowId(42),
+            pid: Some(pid),
+            app_id: Some("org.example.Notebook".into()),
+            title: Some("Private notebook".into()),
+            is_visible: true,
+            ..Default::default()
+        }
+    }
+
+    impl Chip {
+        async fn new() -> Self {
+            let Launcher { _dir, ctx, mut editor, cli, runner } = Launcher::new(CliPrivacy::default()).await;
+            editor.apply(&cli, ProfileEdit::Policy(PolicyEdit::SetShield(Shield::MaskUnknownWindows, true))).unwrap();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let windows = WindowSnapshotPublisher::new();
+            let session = Arc::new(LauncherPolicy {
+                provider: Arc::new(PrivacyMaskProvider::new(runner).with_windows(windows.clone())),
+                window_source: None,
+                fps: 1,
+                display: DisplayInfo {
+                    id: 1,
+                    name: "Test".into(),
+                    x: 0,
+                    y: 0,
+                    width: 320,
+                    height: 200,
+                    scale_factor: 1.,
+                    is_primary: true,
+                },
+            });
+            let path = editor.path.clone();
+            let panel = Panel {
+                live: Some(Arc::new(OnceLock::from(session.clone()))),
+                editor: Some(Ok(editor)),
+                ..Default::default()
+            };
+            let chip = Self { _dir, path, ctx, panel, cli, session, windows };
+            chip.show(vec![window(1)]);
+            chip
+        }
+
+        fn show(&self, windows: Vec<WindowInfo>) {
+            self.windows.publish_query(WindowQuery {
+                windows,
+                capability: WindowTrackingCapability::Full,
+                taken_at: Instant::now(),
+                popups_known: true,
+                focus_known: true,
+                shown_workspaces: vec![],
+            });
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(500., 320.))),
+                events,
+                ..Default::default()
+            };
+            let mut out = self.ctx.run_ui(input, |ui| self.panel.badge(ui, &self.cli, true));
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .filter_map(|shape| {
+                    let egui::Shape::Text(t) = shape.shape else { return None };
+                    Some((t.galley.text().to_string(), t.visual_bounding_rect().center()))
+                })
+                .collect()
+        }
+
+        fn position(&mut self, label: &str) -> Pos2 {
+            self.frame(vec![]);
+            let labels = self.frame(vec![]);
+            labels.iter().find(|(s, _)| s == label).unwrap_or_else(|| panic!("missing {label} in {labels:?}")).1
+        }
+
+        fn pointer(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]);
+        }
+
+        fn click(&mut self, label: &str) {
+            let pos = self.position(label);
+            self.pointer(pos, true);
+            self.pointer(pos, false);
+        }
+
+        fn disk(&self) -> PrivacyPolicy {
+            let saved = Preferences::load(&self.path).unwrap().unwrap();
+            saved.profile(&saved.active_profile).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn badge_counts_enabled_rules_and_regions_without_names_and_resets_on_disconnect() {
+        let mut chip = Chip::new().await;
+        let handle = chip.session.provider.policy();
+        for (id, mode, enabled) in
+            [("Secret", RuleMode::Deny, true), ("Unused", RuleMode::Deny, false), ("Trusted", RuleMode::Allow, true)]
+        {
+            let rule = AppRule {
+                id: id.into(),
+                label: "Sensitive".into(),
+                mode,
+                enabled,
+                scope: RuleScope::Session,
+                matcher: AppMatch { title_glob: Some("*Bank*".into()), ..Default::default() },
+            };
+            handle.update(PolicyEdit::AddAppRule(rule), PolicyOrigin::Session).unwrap();
+        }
+        for (id, kind, enabled) in [
+            ("one", RegionKind::Exclude, true),
+            ("two", RegionKind::Exclude, false),
+            ("three", RegionKind::Spotlight, true),
+        ] {
+            let region = RegionMask { id: id.into(), enabled, ..zone(kind, RuleScope::Session) };
+            handle.update(PolicyEdit::AddRegion(region), PolicyOrigin::Session).unwrap();
+        }
+        chip.position("Privacy: denylist · Apps 1 deny / 1 allow · Zones 1 · Spotlights 1");
+        chip.session.provider.policy().update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+        chip.position("Privacy: CURTAIN ON · denylist · Apps 1 deny / 1 allow · Zones 1 · Spotlights 1");
+        chip.position("1 pending");
+        assert!(chip.frame(vec![]).iter().all(|(s, _)| {
+            !["Notebook", "notebook", "Bank", "Corner", "Secret", "Sensitive", "Trusted"]
+                .iter()
+                .any(|name| s.contains(name))
+        }));
+        chip.panel.bind(None);
+        assert!(chip.frame(vec![]).iter().all(|(s, _)| !s.contains("CURTAIN") && !s.contains("pending")));
+    }
+
+    #[tokio::test]
+    async fn reveal_once_only_accepts_this_instance_in_this_session() {
+        let mut chip = Chip::new().await;
+        let before = chip.disk();
+        chip.click("1 pending");
+        chip.click("Reveal once (this session)");
+        let provider = &chip.session.provider;
+        assert!(provider.pending_windows(&chip.session.display, 1).is_empty());
+        assert_eq!(chip.disk(), before);
+        chip.show(vec![window(1), WindowInfo { id: WindowId(43), z_index: 1, ..window(1) }]);
+        assert_eq!(provider.pending_windows(&chip.session.display, 1)[0].id(), WindowId(43));
+        let next = PrivacyMaskProvider::new(provider.policy().clone()).with_windows(chip.windows.clone());
+        assert_eq!(next.pending_windows(&chip.session.display, 1).len(), 2);
+        chip.show(vec![]);
+        chip.show(vec![window(1)]);
+        chip.position("1 pending");
+    }
+
+    #[tokio::test]
+    async fn always_choices_apply_to_the_live_profile_and_retry_disk_failure() {
+        for (label, mode) in [("Always allow", RuleMode::Allow), ("Always block", RuleMode::Deny)] {
+            let mut chip = Chip::new().await;
+            let before = chip.disk();
+            let lock = chip.path.with_file_name("preferences.lock");
+            std::fs::remove_file(&lock).unwrap();
+            std::fs::create_dir(&lock).unwrap();
+            chip.click("1 pending");
+            chip.click(label);
+            let state = chip.session.provider.policy().load();
+            let rule = &state.persistent_policy().app_rules[0];
+            assert_eq!(rule.mode, mode);
+            assert_eq!(rule.matcher.app_id, window(1).app_id);
+            assert_eq!(rule.matcher.title_glob, None);
+            assert!(chip.session.provider.pending_windows(&chip.session.display, 1).is_empty());
+            assert!(chip.session.provider.window_scope().known_windows.is_empty());
+            assert_eq!(chip.disk(), before);
+            std::fs::remove_dir(lock).unwrap();
+            chip.click("Retry save");
+            assert_eq!(&chip.disk(), state.persistent_policy());
+        }
+    }
+
+    #[tokio::test]
+    async fn locked_allowlist_permits_only_blocking() {
+        let mut chip = Chip::new().await;
+        chip.session
+            .provider
+            .policy()
+            .update(PolicyEdit::SetAppPolicyMode(AppPolicyMode::Allowlist), PolicyOrigin::Cli)
+            .unwrap();
+        let before = chip.disk();
+        chip.click("1 pending");
+        chip.position(LOCK);
+        chip.click("Always allow");
+        chip.click("Reveal once (this session)");
+        assert_eq!(chip.disk(), before);
+        assert!(chip.session.provider.window_scope().known_windows.is_empty());
+        chip.click("Always block");
+        assert_eq!(chip.disk().app_rules[0].mode, RuleMode::Deny);
+    }
+
+    #[tokio::test]
+    async fn stale_save_cannot_erase_a_previous_retry() {
+        let mut chip = Chip::new().await;
+        let lock = chip.path.with_file_name("preferences.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let editor = chip.panel.editor.as_mut().unwrap().as_mut().unwrap();
+        editor.apply(&chip.cli, ProfileEdit::Policy(PolicyEdit::SetShield(Shield::MaskSelf, true))).unwrap();
+        let stale = chip.session.provider.pending_windows(&chip.session.display, 1).pop().unwrap();
+        chip.show(vec![]);
+        std::fs::remove_dir(lock).unwrap();
+        let editor = chip.panel.editor.as_mut().unwrap().as_mut().unwrap();
+        editor.apply(&chip.cli, ProfileEdit::Pending(chip.session.clone(), Box::new(stale), RuleMode::Allow)).unwrap();
+        chip.click("Retry save");
+        assert!(chip.disk().shields.mask_self);
+        assert!(chip.disk().app_rules.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_replacement_between_press_and_release_cannot_receive_a_choice() {
+        let mut chip = Chip::new().await;
+        let before = chip.disk();
+        chip.click("1 pending");
+        let pos = chip.position("Always allow");
+        chip.pointer(pos, true);
+        chip.show(vec![window(2)]);
+        chip.pointer(pos, false);
+        assert_eq!(chip.disk(), before);
+        chip.position("1 pending");
+    }
+}

@@ -964,19 +964,24 @@ impl SessionPrivacy {
             PrivacyError::Flag { .. } => anyhow!("{UNUSABLE_FLAGS}: {error}. {FLAGS_ONLY_RESTRICT}"),
             PrivacyError::Preferences(_) | PrivacyError::Profile(_) => anyhow!(UNUSABLE_PREFERENCES),
         })?;
+        let mut provider = PrivacyMaskProvider::new(policy);
+        if tracker.is_ok() {
+            provider = provider.with_windows(publisher.clone());
+        }
+        let provider = Arc::new(provider);
         if let Some(slot) = &options.launcher_policy {
             let window_source = tracker
                 .as_ref()
                 .ok()
                 .filter(|tracker| tracker.capability() == opendyv_platform::WindowTrackingCapability::Full)
                 .and_then(|tracker| tracker.source());
-            let _ = slot.set(crate::preferences::LauncherPolicy { handle: policy.clone(), window_source });
+            let _ = slot.set(Arc::new(crate::preferences::LauncherPolicy {
+                provider: provider.clone(),
+                display: display.clone(),
+                fps,
+                window_source,
+            }));
         }
-        let mut provider = PrivacyMaskProvider::new(policy);
-        if tracker.is_ok() {
-            provider = provider.with_windows(publisher.clone());
-        }
-        let provider = Arc::new(provider);
         let check = Arc::clone(&provider);
         if let Err(missing) = tokio::task::spawn_blocking(move || check.check_shields()).await? {
             bail!("{}", refusal(missing, None));
@@ -3692,14 +3697,31 @@ fn is_privacy_command(text: &str) -> bool {
     matches!(text.trim(), "/curtain" | "/privacy")
 }
 
+pub(crate) struct PrivacyCounts {
+    pub deny: usize,
+    pub allow: usize,
+    pub exclude: usize,
+    pub spotlight: usize,
+}
+
+pub(crate) fn privacy_counts(policy: &opendyv_platform::PrivacyPolicy) -> PrivacyCounts {
+    let rules = |mode: RuleMode| policy.app_rules.iter().filter(|rule| rule.enabled && rule.mode == mode).count();
+    let regions =
+        |kind: RegionKind| policy.regions.iter().filter(|region| region.enabled && region.kind == kind).count();
+    PrivacyCounts {
+        deny: rules(RuleMode::Deny),
+        allow: rules(RuleMode::Allow),
+        exclude: regions(RegionKind::Exclude),
+        spotlight: regions(RegionKind::Spotlight),
+    }
+}
+
 /// What `/privacy` prints: the profile, the curtain, and what the policy protects, by kind and
 /// count. It names no app rule, title pattern or region, so a shared terminal log reveals none.
 fn privacy_summary(state: &PrivacyPolicyState) -> Vec<String> {
     let policy = state.policy();
     let names = |names: Vec<&str>| if names.is_empty() { "none".to_owned() } else { names.join(", ") };
-    let rules = |mode: RuleMode| policy.app_rules.iter().filter(|rule| rule.enabled && rule.mode == mode).count();
-    let regions =
-        |kind: RegionKind| policy.regions.iter().filter(|region| region.enabled && region.kind == kind).count();
+    let counts = privacy_counts(policy);
     let mode = match policy.app_policy_mode {
         AppPolicyMode::Denylist => "denylist",
         AppPolicyMode::Allowlist => "allowlist",
@@ -3710,10 +3732,10 @@ fn privacy_summary(state: &PrivacyPolicyState) -> Vec<String> {
             "profile {}, curtain {}, {mode}, {} deny and {} allow app rules, {} masked regions, {} spotlights",
             state.active_profile(),
             if state.curtain_active() { "up" } else { "down" },
-            rules(RuleMode::Deny),
-            rules(RuleMode::Allow),
-            regions(RegionKind::Exclude),
-            regions(RegionKind::Spotlight),
+            counts.deny,
+            counts.allow,
+            counts.exclude,
+            counts.spotlight,
         ),
         format!("presets: {}", names(policy.presets.iter().map(|preset| preset.name()).collect())),
         format!(
@@ -5538,7 +5560,7 @@ pub(crate) async fn confirm_procedure() -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    mod consent;
+    pub(crate) mod consent;
     #[cfg(target_os = "linux")]
     mod ghost;
     mod inbound_audio;

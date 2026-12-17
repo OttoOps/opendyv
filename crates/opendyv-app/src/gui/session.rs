@@ -167,6 +167,11 @@ impl Session {
         }
     }
 
+    pub fn privacy_badge(&mut self, ui: &mut egui::Ui) {
+        let interactive = self.view.connected && !self.stopping();
+        self.preferences.badge(ui, &self.options.privacy.cli, interactive);
+    }
+
     pub fn show_preferences(&mut self, ctx: &egui::Context) {
         if self.preferences.open {
             self.preferences.show(ctx, &self.options.privacy.cli);
@@ -251,6 +256,7 @@ impl Session {
         if let Some(worker) = self.worker.take() {
             self.preferences.bind(None);
             self.view.connected = false;
+            self.view.privacy = None;
             match worker.thread.join() {
                 Ok(Ok(draft)) => self.draft = draft,
                 Ok(Err(err)) => {
@@ -426,6 +432,24 @@ mod tests {
         assert!(!view.log.iter().any(|line| line.contains("resumed")));
         view.apply(SessionEvent::Privacy { paused: None, curtain: false });
         assert_eq!(view.privacy, None);
+    }
+
+    #[tokio::test]
+    async fn refused_commands_reach_the_launcher_log_with_redaction() {
+        let (updates, rx) = watch::channel(View::default());
+        let publisher = Publisher { updates, ctx: egui::Context::default() };
+        let hooks = publisher.hooks(Arc::default(), mpsc::channel(1).1, &Confirmations::default());
+        crate::runner::tests::consent::send_refusals(hooks.observe).await;
+        let view = rx.borrow();
+        for code in ["denied_hotkey", "confirmation_denied", "confirmation_unavailable", "denied_app"] {
+            assert!(
+                view.log.iter().any(|line| line.starts_with("Privacy: refused ") && line.contains(code)),
+                "{:?}",
+                view.log
+            );
+        }
+        assert!(view.log.iter().any(|line| line.contains("Inbox <redacted>")), "{:?}", view.log);
+        assert!(view.log.iter().all(|line| !line.contains("synthetic") && !line.contains('\n')));
     }
 
     #[test]

@@ -9,8 +9,11 @@ use opendyv_platform::{
     Hotkey, InputGate, PolicyEdit, PolicyLock, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, Shield,
 };
 
-use crate::preferences::{CliPrivacy, LauncherPolicy, Preferences, ProfileEdit, ProfileEditError, preferences_path};
+use crate::preferences::{
+    CliPrivacy, LauncherPolicy, LauncherSlot, Preferences, ProfileEdit, ProfileEditError, preferences_path,
+};
 
+mod badge;
 mod rules;
 
 const LOCK: &str = "🔒 Locked by launch flag";
@@ -19,12 +22,14 @@ const QUICK: [&str; 4] = ["ctrl+q", "alt+f4", "super+l", "ctrl+alt+del"];
 #[derive(Default)]
 pub(super) struct Panel {
     pub open: bool,
-    live: Option<Arc<OnceLock<LauncherPolicy>>>,
+    badge: badge::Badge,
+    live: Option<LauncherSlot>,
     editor: Option<Result<Editor>>,
 }
 
 impl Panel {
-    pub fn bind(&mut self, live: Option<Arc<OnceLock<LauncherPolicy>>>) {
+    pub fn bind(&mut self, live: Option<LauncherSlot>) {
+        self.badge = badge::Badge::default();
         self.live = live;
         self.editor = None;
     }
@@ -47,7 +52,7 @@ impl Panel {
                             ctx.request_repaint_after(Duration::from_millis(100));
                             return;
                         };
-                        Some(handle)
+                        Some(handle.as_ref())
                     }
                     None => None,
                 };
@@ -61,6 +66,12 @@ impl Panel {
                     }
                 }
             });
+        if self.live.is_none() {
+            self.badge.saved = self.editor.as_ref().and_then(|editor| {
+                let editor = editor.as_ref().ok()?;
+                badge::saved_summary(editor.unsaved_from.as_ref().unwrap_or(&editor.saved))
+            });
+        }
         if !self.open
             && !(self.live.is_some() && matches!(&self.editor, Some(Ok(editor)) if editor.unsaved_from.is_some()))
         {
@@ -109,7 +120,7 @@ impl Editor {
         let handle = match live {
             None => saved.policy_handle(cli)?,
             Some(session) => {
-                let handle = &session.handle;
+                let handle = session.provider.policy();
                 let state = handle.load();
                 let active = cli.profile.as_ref().unwrap_or(&saved.active_profile);
                 ensure!(
@@ -135,6 +146,7 @@ impl Editor {
         let session_only = matches!(edit, ProfileEdit::Session(_));
         let before = self.saved.clone();
         match self.saved.edit_profiles(&self.path, cli, &self.handle, self.unsaved_from.as_ref(), edit) {
+            Err(ProfileEditError::StaleWindow) => {}
             Ok(()) if session_only => {}
             Ok(()) => self.unsaved_from = None,
             Err(ProfileEditError::Save(_)) if !before.same_document(&self.saved) => {
