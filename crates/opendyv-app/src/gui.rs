@@ -4,6 +4,7 @@ mod mask_editor;
 mod preferences;
 mod procedures;
 mod session;
+mod update_banner;
 
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ use opendyv_protocol::{CommandPoint, MAX_EVENT_BYTES};
 
 use crate::runner::{RunOptions, ScreenOverlay};
 use session::Session;
+use update_banner::UpdateBanner;
 
 const MAX_PREVIEW_LABEL_BYTES: usize = 1024;
 const PROMPT_ID: &str = "launcher_prompt";
@@ -123,6 +125,7 @@ struct OpenDyvGui {
     drawables: Vec<OverlayDrawable>,
     last_paint: Option<(u64, PaintCounts)>,
     curtain_hotkey: CurtainHotkey,
+    update: UpdateBanner,
 }
 
 impl OpenDyvGui {
@@ -130,6 +133,7 @@ impl OpenDyvGui {
         icon: egui::TextureHandle,
         curtain_hotkey: CurtainHotkey,
         mut options: RunOptions,
+        update: UpdateBanner,
         ctx: &egui::Context,
     ) -> Self {
         let initial = options.initial_prompt.take();
@@ -160,6 +164,7 @@ impl OpenDyvGui {
             drawables: Vec::new(),
             last_paint: None,
             curtain_hotkey,
+            update,
         };
         if let Some(prompt) = initial {
             app.prompt = prompt;
@@ -588,6 +593,7 @@ impl eframe::App for OpenDyvGui {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.curtain_shortcut(ctx);
+        self.update.poll();
         #[cfg(target_os = "linux")]
         if self.fork.open || self.fork.running() {
             self.fork.poll(ctx);
@@ -602,6 +608,7 @@ impl eframe::App for OpenDyvGui {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.session.stop();
         self.procedures.stop();
+        self.update.stop();
         #[cfg(target_os = "linux")]
         self.fork.stop();
     }
@@ -625,6 +632,7 @@ impl eframe::App for OpenDyvGui {
                     self.procedures.show(ui, !self.session.dry_run && !self.session.ghost());
                     return;
                 }
+                self.update.show(ui, self.session.active());
                 self.controls(ui);
                 ui.add_space(6.0);
                 self.preview(ui);
@@ -648,7 +656,8 @@ pub fn launch_gui(curtain_hotkey: CurtainHotkey, session_options: RunOptions) ->
         Box::new(move |cc| {
             let filtering = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
             let texture = cc.egui_ctx.load_texture("opendyv", image, filtering);
-            Ok(Box::new(OpenDyvGui::new(texture, curtain_hotkey, session_options, &cc.egui_ctx)))
+            let update = UpdateBanner::follow(&cc.egui_ctx);
+            Ok(Box::new(OpenDyvGui::new(texture, curtain_hotkey, session_options, update, &cc.egui_ctx)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("failed to start GUI: {e}"))
@@ -672,7 +681,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let icon = ctx.load_texture("icon", egui::ColorImage::filled([1, 1], Color32::WHITE), Default::default());
-        let app = OpenDyvGui::new(icon, args.curtain_hotkey, args.into(), &ctx);
+        let app = OpenDyvGui::new(icon, args.curtain_hotkey, args.into(), UpdateBanner::default(), &ctx);
         (ctx, app)
     }
 

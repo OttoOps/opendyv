@@ -406,9 +406,6 @@ async fn install_update(
             "message":message});
         return Ok((data, None));
     }
-    if update::packaged()? {
-        bail!(update::STORE);
-    }
     let (installed, latest, outcome) = update::install_latest(async {
         let _ = interrupted.await;
     })
