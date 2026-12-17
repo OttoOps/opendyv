@@ -463,6 +463,9 @@ async fn main() -> Result<ExitCode> {
             };
             let exec = DesktopCommandExecutor::new(config, Arc::new(OverlayState::new()))?;
             let result = exec.execute("local-exec", &parsed).await;
+            if let Some(line) = runner::refusal_line(&parsed.kind, &result, &exec.block_detail()) {
+                eprintln!("{line}");
+            }
             if let Err(err) = exec.release_all().await {
                 tracing::warn!("Failed to release held inputs after exec: {err}");
             }
