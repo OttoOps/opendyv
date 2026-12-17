@@ -38,6 +38,7 @@ impl Panel {
                     .unwrap_or_else(|| "Privacy: preferences unavailable".into())
             });
             ui.small(text.as_str());
+            self.retry_disconnected(ui);
             return;
         };
         ui.ctx().request_repaint_after(Duration::from_millis(200));
@@ -119,6 +120,34 @@ impl Panel {
             });
         if let Some((window, mode)) = action {
             self.badge.error = self.decide(cli, session, window, mode).is_err();
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn retry_disconnected(&mut self, ui: &mut egui::Ui) {
+        let count = self.drafts.len();
+        let Some(draft) = self.drafts.last_mut() else { return };
+        let mut done = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(ui.visuals().error_fg_color, format!("Unsaved preferences ({count})"));
+            if ui.small_button("Retry save").clicked() {
+                match draft.saved.retry_save(&draft.path, &draft.baseline) {
+                    Ok(()) => {
+                        self.badge.saved = saved_summary(&draft.saved);
+                        done = true;
+                    }
+                    Err(error) => draft.error = Some(edit_error(&error.into())),
+                }
+            }
+            if ui.small_button("Discard unsaved changes").clicked() {
+                done = true;
+            }
+            if let Some(error) = &draft.error {
+                ui.small(error);
+            }
+        });
+        if done {
+            self.drafts.pop();
             ui.ctx().request_repaint();
         }
     }

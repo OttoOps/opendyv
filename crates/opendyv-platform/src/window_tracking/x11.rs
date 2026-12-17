@@ -1,14 +1,15 @@
+use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::cookie::Cookie;
 use x11rb::errors::{ConnectionError, ReplyError};
-use x11rb::protocol::ErrorKind;
 use x11rb::protocol::xproto::{
     self, Atom, AtomEnum, GetGeometryReply, GetPropertyReply, GetWindowAttributesReply, MapState,
     TranslateCoordinatesReply, Window, WindowClass,
 };
+use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::TryParse;
 
@@ -441,6 +442,7 @@ struct Session {
     screen_num: usize,
     reader: X11WindowReader,
     warned_randr: bool,
+    lifetimes: BTreeMap<WindowId, u64>,
 }
 
 impl Session {
@@ -451,7 +453,45 @@ impl Session {
         if let Some(reason) = fallback.filter(|_| !std::mem::replace(&mut self.warned_randr, true)) {
             reason.warn();
         }
-        self.reader.read(&self.conn, &displays.displays)
+        let mut query = self.reader.read(&self.conn, &displays.displays)?;
+        self.forget_destroyed()?;
+        let changes = xproto::ChangeWindowAttributesAux::new().event_mask(xproto::EventMask::STRUCTURE_NOTIFY);
+        let mut subscriptions = Vec::new();
+        for window in &query.windows {
+            if !self.lifetimes.contains_key(&window.id) {
+                let cookie = xproto::change_window_attributes(&self.conn, window.id.0 as Window, &changes)
+                    .map_err(sent("ChangeWindowAttributes"))?;
+                subscriptions.push((window.id, cookie));
+            }
+        }
+        let reread = !subscriptions.is_empty();
+        for (id, cookie) in subscriptions {
+            match cookie.check() {
+                Ok(()) => {
+                    self.lifetimes.insert(id, super::WindowSnapshot::next_instance());
+                }
+                Err(ReplyError::X11Error(error)) if error.error_kind == ErrorKind::Window => {}
+                Err(error) => return Err(failed("ChangeWindowAttributes")(error)),
+            }
+        }
+        if reread {
+            query = self.reader.read(&self.conn, &displays.displays)?;
+            self.forget_destroyed()?;
+        }
+        for window in &mut query.windows {
+            window.lifetime =
+                Some(self.lifetimes.get(&window.id).copied().unwrap_or_else(super::WindowSnapshot::next_instance));
+        }
+        Ok(query)
+    }
+
+    fn forget_destroyed(&mut self) -> Result<(), String> {
+        while let Some(event) = self.conn.poll_for_event().map_err(sent("PollForEvent"))? {
+            if let Event::DestroyNotify(event) = event {
+                self.lifetimes.remove(&WindowId(u64::from(event.window)));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -466,7 +506,7 @@ impl X11WindowTracker {
         let (conn, screen_num, deadline) =
             connect_x11_to(self.display.as_deref(), deadline).map_err(|error| error.to_string())?;
         let reader = X11WindowReader::new(&conn, screen_num)?;
-        Ok(Session { conn, deadline, screen_num, reader, warned_randr: false })
+        Ok(Session { conn, deadline, screen_num, reader, warned_randr: false, lifetimes: BTreeMap::new() })
     }
 }
 
@@ -1011,6 +1051,7 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq)]
     enum Mock {
+        DestroyClient,
         CloseAfterAtoms,
         FailAfterAtoms,
         VanishThenFail,
@@ -1063,6 +1104,13 @@ mod tests {
                 sequence = sequence.wrapping_add(1);
                 let mut packet = [0u8; 32];
                 packet[2..4].copy_from_slice(&sequence.to_ne_bytes());
+                if mode == Mock::DestroyClient && sequence == 1 {
+                    let mut event = packet;
+                    event[0] = xproto::DESTROY_NOTIFY_EVENT;
+                    event[4..8].copy_from_slice(&0x800u32.to_ne_bytes());
+                    event[8..12].copy_from_slice(&0x800u32.to_ne_bytes());
+                    server.write_all(&event).unwrap();
+                }
                 if request[0] == xproto::INTERN_ATOM_REQUEST && mode == Mock::FailTwoAtoms && interned < 2 {
                     interned += 1;
                     packet[1] = 11;
@@ -1085,6 +1133,18 @@ mod tests {
         });
         let (conn, deadline) = connect_x11_unix_stream(client, 0, Instant::now() + Duration::from_secs(2)).unwrap();
         (conn, deadline, handle)
+    }
+
+    #[test]
+    fn destroy_notify_ends_the_client_lifetime_even_if_the_xid_is_reused() {
+        let (conn, deadline, server) = mock_server(Mock::DestroyClient);
+        let reader = X11WindowReader::new(&conn, 0).unwrap();
+        let lifetimes = BTreeMap::from([(WindowId(0x800), 1), (WindowId(0x801), 2)]);
+        let mut session = Session { conn, deadline, screen_num: 0, reader, warned_randr: false, lifetimes };
+        session.forget_destroyed().unwrap();
+        assert_eq!(session.lifetimes, BTreeMap::from([(WindowId(0x801), 2)]));
+        drop(session);
+        server.join().unwrap();
     }
 
     #[test]
@@ -1133,7 +1193,8 @@ mod tests {
     fn a_lost_connection_publishes_a_failed_snapshot_and_reconnects() {
         let (conn, deadline, server) = mock_server(Mock::CloseAfterAtoms);
         let reader = X11WindowReader::new(&conn, 0).unwrap();
-        let session = Session { conn, deadline, screen_num: 0, reader, warned_randr: false };
+        let session =
+            Session { conn, deadline, screen_num: 0, reader, warned_randr: false, lifetimes: BTreeMap::new() };
         let tracker = X11WindowTracker { display: Some("unix/:4999".into()), session: Mutex::new(Some(session)) };
         let publisher = WindowSnapshotPublisher::new();
 

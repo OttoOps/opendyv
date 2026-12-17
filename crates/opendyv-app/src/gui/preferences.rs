@@ -23,15 +23,27 @@ const QUICK: [&str; 4] = ["ctrl+q", "alt+f4", "super+l", "ctrl+alt+del"];
 pub(super) struct Panel {
     pub open: bool,
     badge: badge::Badge,
+    drafts: Vec<SaveDraft>,
     live: Option<LauncherSlot>,
     editor: Option<Result<Editor>>,
+}
+
+struct SaveDraft {
+    path: PathBuf,
+    saved: Preferences,
+    baseline: Preferences,
+    error: Option<String>,
 }
 
 impl Panel {
     pub fn bind(&mut self, live: Option<LauncherSlot>) {
         self.badge = badge::Badge::default();
         self.live = live;
-        self.editor = None;
+        if let Some(Ok(editor)) = self.editor.take()
+            && let Some(baseline) = editor.unsaved_from
+        {
+            self.drafts.push(SaveDraft { path: editor.path, saved: editor.saved, baseline, error: None });
+        }
     }
 
     pub fn show(&mut self, ctx: &egui::Context, cli: &CliPrivacy) {

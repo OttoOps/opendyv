@@ -348,6 +348,7 @@ fn executable_name(pid: u32) -> Option<String> {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct WindowInfo {
     pub id: WindowId,
+    pub lifetime: Option<u64>,
     pub app_id: Option<String>,
     pub wm_class: Option<String>,
     pub wm_instance: Option<String>,
@@ -607,13 +608,20 @@ impl WindowSnapshot {
         self.instances[&id].1
     }
 
-    fn follow(&mut self, previous: &Self) {
+    fn next_instance() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn follow(&mut self, previous: &Self) {
         for (&id, (index, instance)) in &mut self.instances {
             let window = &self.windows[*index];
             *instance = match previous.window(id) {
                 Some(old)
-                    if old.pid == window.pid
+                    if old.lifetime == window.lifetime
+                        && (window.lifetime.is_some()
+                            || (old.title == window.title && old.bounds == window.bounds))
+                        && old.pid == window.pid
                         && old.app_id == window.app_id
                         && old.wm_class == window.wm_class
                         && old.wm_instance == window.wm_instance
@@ -622,7 +630,7 @@ impl WindowSnapshot {
                 {
                     previous.instance(id)
                 }
-                _ => NEXT.fetch_add(1, Ordering::Relaxed),
+                _ => Self::next_instance(),
             };
         }
     }
@@ -1827,6 +1835,26 @@ mod tests {
         let policy = policy_with(vec![disabled], shields);
         let masked = resolve_with(&policy, &snapshot(vec![editor]), &KnownWindows::default(), &BTreeSet::new());
         assert_eq!(masked.pending(), [WindowId(1)]);
+    }
+
+    #[test]
+    fn window_lifetimes_outlast_moves_but_not_recycled_ids() {
+        let windows = WindowSnapshotPublisher::new();
+        let editor = app(1, 0, WindowRect::new(10, 10, 80, 80), "org.example.Editor");
+        let publish = |lifetime, x, title: &str| {
+            windows
+                .publish_query(query(vec![WindowInfo {
+                    lifetime,
+                    title: Some(title.into()),
+                    bounds: WindowRect::new(x, 10, 80, 80),
+                    ..editor.clone()
+                }]))
+                .instance(editor.id)
+        };
+        let first = publish(Some(1), 10, "First");
+        assert_eq!(publish(Some(1), 20, "Renamed"), first);
+        assert_ne!(publish(Some(2), 20, "Renamed"), first);
+        assert_ne!(publish(None, 10, "First"), publish(None, 20, "Replacement"));
     }
 
     #[test]

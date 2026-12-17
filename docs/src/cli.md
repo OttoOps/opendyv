@@ -449,9 +449,10 @@ opendyv run --deny-app org.example.Vault --mask-region 0.75,0,0.25,0.1:Clock "Ti
   On Linux, opendyv checks AT-SPI2 focus in the active window's process.
   If the window or focused field is unknown, including on platforms without
   AT-SPI2, keyboard commands fail with `mask_source_unavailable`.
-- `--mask-unknown-windows`: hide windows you haven't accepted, and refuse
-  input to them. There's no way to accept a window yet, so this hides every
-  window that no allow rule covers.
+- `--mask-unknown-windows` hides windows that no allow rule covers and
+  refuses input to them. This flag locks the shield. To accept windows
+  during a session, turn on the shield in [Preferences](#opendyv-gui)
+  instead of setting the flag.
 - `--redact-secret-patterns` turns on [local secret scanning](security.md)
   for visible text on Linux. Strict and Coding already turn it on.
 - `--secret-patterns-file FILE` turns on scanning and adds patterns for
@@ -890,6 +891,22 @@ or **Deny** when a **Local privacy check** or **Skydive request** appears.
 Clicking outside the dialog or waiting 60 seconds denies the request.
 The dialog closes without approval if you close the launcher, disconnect
 or Skydive cancels the request. In DRY RUN the launcher simulates approval.
+
+The privacy badge counts enabled app rules, zones and spotlights in the
+saved profile while disconnected and in the live policy during a session.
+It also shows when the curtain is on. In **Preferences**, open **Automatic
+Shields** to mask unknown windows. Select the pending count to review them.
+
+- **Reveal once (this session)** accepts one window until it closes or
+  the session ends.
+- **Always allow** and **Always block** save a rule for the app. These
+  choices need an app identifier. A deny rule still takes precedence.
+- A command-line allowlist or `--mask-unknown-windows` disables both reveal
+  options. You can still block an app.
+
+If saving fails, the change applies to the current session. Choose **Retry
+save** in the launcher to write it to disk. You can retry after disconnecting
+while the launcher stays open. A new session starts from the file on disk.
 
 The annotation preview places pixel coordinates on the picture the session
 last sent, which `--max-width` can make smaller than the desktop. Before the
