@@ -64,13 +64,19 @@ impl View {
                 self.screen = Some((state, line.clone()));
                 line
             }
-            SessionEvent::Privacy { paused: Some(reason) } => {
+            SessionEvent::Privacy { paused: Some(reason), .. } => {
                 let line = format!("Privacy paused: {reason}, sending a curtain");
                 self.privacy = Some(line.clone());
                 line
             }
-            SessionEvent::Privacy { paused: None } => {
-                self.privacy = None;
+            SessionEvent::Privacy { paused: None, curtain: true } => {
+                self.privacy = Some(crate::runner::CURTAIN_RESUME.into());
+                format!("Mask sources recovered. {}", crate::runner::CURTAIN_RESUME)
+            }
+            SessionEvent::Privacy { paused: None, curtain: false } => {
+                if self.privacy.take().is_none() {
+                    return;
+                }
                 "Privacy masks resumed".into()
             }
             SessionEvent::PrivacyAudit { kind, action, label, .. } => {
@@ -362,13 +368,26 @@ mod tests {
     fn a_privacy_pause_stays_in_the_launcher_until_it_recovers() {
         let mut view = View::default();
         let missing = Unavailable { source: MaskSource::Windows, fault: SourceFault::Stale };
-        view.apply(SessionEvent::Privacy { paused: Some(missing) });
+        view.apply(SessionEvent::Privacy { paused: Some(missing), curtain: false });
         view.apply(SessionEvent::Status("reading the screen".into()));
         let paused = format!("Privacy paused: {missing}, sending a curtain");
         assert_eq!(view.privacy.as_deref(), Some(paused.as_str()));
-        view.apply(SessionEvent::Privacy { paused: None });
+        view.apply(SessionEvent::Privacy { paused: None, curtain: false });
         assert_eq!(view.privacy, None);
         assert_eq!(view.log, [paused, "Privacy masks resumed".into()]);
+    }
+
+    #[test]
+    fn monitor_recovery_keeps_resume_instructions_until_the_curtain_is_lowered() {
+        let mut view = View::default();
+        let missing = Unavailable { source: MaskSource::LockState, fault: SourceFault::Stale };
+        view.apply(SessionEvent::Privacy { paused: Some(missing), curtain: true });
+        view.apply(SessionEvent::Privacy { paused: None, curtain: true });
+        view.apply(SessionEvent::Status("waiting".into()));
+        assert!(view.privacy.as_deref().unwrap().contains("/curtain"));
+        assert!(!view.log.iter().any(|line| line.contains("resumed")));
+        view.apply(SessionEvent::Privacy { paused: None, curtain: false });
+        assert_eq!(view.privacy, None);
     }
 
     #[test]

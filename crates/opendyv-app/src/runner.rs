@@ -138,6 +138,7 @@ pub enum SessionEvent {
     },
     Privacy {
         paused: Option<Unavailable>,
+        curtain: bool,
     },
     /// A command the privacy gate refused or asked about, for the local audit log. The label is
     /// the rule's own label or a generic default, and the title is set only with
@@ -393,6 +394,8 @@ struct EventLoopConfig {
     confirm_observer: Option<mpsc::UnboundedSender<String>>,
 }
 
+pub(crate) const CURTAIN_RESUME: &str = "Curtain up. Enter /curtain locally after unlocking to resume.";
+
 impl EventLoopConfig {
     fn emit(&self, event: SessionEvent) {
         let Some(observe) = &self.observe else { return };
@@ -446,13 +449,13 @@ impl EventLoopConfig {
     }
 
     fn privacy_paused(&self, paused: Option<Unavailable>) {
+        let curtain = self.privacy.as_ref().is_some_and(|p| p.load().curtain_active());
         match paused {
-            Some(reason) => {
-                self.print_line(format_args!("[privacy] {reason}; sending curtain frames until it recovers"))
-            }
-            None => self.print_line(format_args!("[privacy] mask sources recovered; sending masked frames again")),
+            Some(reason) => self.print_line(format_args!("[privacy] {reason}. Sending curtain frames.")),
+            None if curtain => self.print_line(format_args!("[privacy] Mask sources recovered. {CURTAIN_RESUME}")),
+            None => self.print_line(format_args!("[privacy] Mask sources recovered. Sending masked frames again.")),
         }
-        self.emit(SessionEvent::Privacy { paused });
+        self.emit(SessionEvent::Privacy { paused, curtain });
     }
 
     /// Records a command the privacy gate refused or asked about, on this machine only.
@@ -483,7 +486,15 @@ impl EventLoopConfig {
                 "Curtain up: the video is blank, the microphone is muted and input is refused until /curtain",
             ),
             Ok(_) if on => self.local_note("Curtain up: the video is blank and input is refused until /curtain"),
-            Ok(_) => self.local_note("Curtain down: the video shows the screen again"),
+            Ok(_) => {
+                let paused = policy.health().fail_closed();
+                self.emit(SessionEvent::Privacy { paused, curtain: policy.load().curtain_active() });
+                if paused.is_some() {
+                    self.local_note("Curtain down. Video stays blank while a privacy source is unavailable.");
+                } else {
+                    self.local_note("Curtain down: the video shows the screen again");
+                }
+            }
             Err(refusal) => self.local_note(&format!("Cannot change the curtain: {refusal}")),
         }
     }
@@ -1547,7 +1558,8 @@ impl SessionAudio {
 
     fn handle_activity(&mut self, session: &impl SessionTransport, activity: AudioActivity) {
         match activity {
-            AudioActivity::Frame(_) if self.muted_by_curtain() => {}
+            AudioActivity::Frame(frame)
+                if self.privacy.as_ref().is_some_and(|p| !p.admits_microphone(frame.captured_at)) => {}
             AudioActivity::Frame(frame) => self.start_write(session, frame),
             AudioActivity::Summary => {
                 let stats = self.capture.as_ref().and_then(AudioCaptureHandle::diagnostics);
@@ -1564,10 +1576,6 @@ impl SessionAudio {
             }
             AudioActivity::Idle => {}
         }
-    }
-
-    fn muted_by_curtain(&self) -> bool {
-        self.privacy.as_ref().is_some_and(PrivacyPolicyHandle::mic_muted_by_curtain)
     }
 
     fn start_write(&mut self, session: &impl SessionTransport, frame: EncodedAudioFrame) {
@@ -5387,6 +5395,8 @@ async fn run_on_desktop(
 
     let summary = opts.audio_summary.then(PlaybackResult::default);
     let clear_epoch_atomic = session.audio_clear_epoch_atomic();
+    let capture_config =
+        opendyv_platform::AudioCaptureConfig { privacy: loop_config.privacy.clone(), ..Default::default() };
     let mut audio = start_session_audio_with(
         !opts.no_audio && negotiated_audio.send,
         !opts.no_audio && negotiated_audio.recv,
@@ -5394,7 +5404,7 @@ async fn run_on_desktop(
         session.audio_clear_watcher(),
         summary.clone(),
         move |cancel| {
-            AudioCaptureStream::start_default_cancellable(cancel).map(|(stream, rx)| {
+            AudioCaptureStream::start_cancellable(capture_config, cancel).map(|(stream, rx)| {
                 let format = stream.format().clone();
                 (stream, rx, format)
             })

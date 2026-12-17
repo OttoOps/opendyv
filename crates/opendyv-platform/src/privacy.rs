@@ -1552,6 +1552,7 @@ pub struct PrivacyPolicyState {
     layers: Layers,
     masks_pixels: bool,
     resumed_at: Option<Instant>,
+    mic_resumed_at: Option<Instant>,
 }
 
 impl PrivacyPolicyState {
@@ -1575,6 +1576,10 @@ impl PrivacyPolicyState {
         self.layers.curtain_active
     }
 
+    fn curtain_mutes_mic(&self) -> bool {
+        self.curtain_active() && self.policy.shields.mute_mic_on_curtain
+    }
+
     pub fn locks(&self) -> &BTreeSet<PolicyLock> {
         &self.locks
     }
@@ -1591,7 +1596,15 @@ impl PrivacyPolicyState {
     fn build(revision: u64, layers: Layers) -> Result<Self, PolicyError> {
         let policy = layers.effective()?;
         let masks_pixels = layers.curtain_active || policy.masks_pixels(Instant::now());
-        Ok(Self { revision, policy, locks: layers.locks(), layers, masks_pixels, resumed_at: None })
+        Ok(Self {
+            revision,
+            policy,
+            locks: layers.locks(),
+            layers,
+            masks_pixels,
+            resumed_at: None,
+            mic_resumed_at: None,
+        })
     }
 
     fn next(&self, edit: PolicyEdit, origin: PolicyOrigin) -> Result<Option<Self>, PolicyRefusal> {
@@ -1627,6 +1640,11 @@ impl PrivacyPolicyState {
         let mut next = Self::build(revision, layers)?;
         next.resumed_at =
             if self.curtain_active() && !next.curtain_active() { Some(Instant::now()) } else { self.resumed_at };
+        next.mic_resumed_at = if self.curtain_mutes_mic() && !next.curtain_mutes_mic() {
+            Some(Instant::now())
+        } else {
+            self.mic_resumed_at
+        };
         if checks_cli_widening {
             next.check_cli_widening(&self.policy)?;
         }
@@ -1733,6 +1751,7 @@ impl Default for PrivacyPolicyHandle {
             layers,
             masks_pixels: false,
             resumed_at: None,
+            mic_resumed_at: None,
         };
         Self::from_state(state)
     }

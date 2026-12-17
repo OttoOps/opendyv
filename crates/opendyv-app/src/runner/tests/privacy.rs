@@ -246,7 +246,7 @@ async fn fail_closed_frames_report_their_source_and_recovery() {
     .unwrap();
     let paused: Vec<_> = std::iter::from_fn(|| observed.try_recv().ok())
         .filter_map(|event| match event {
-            SessionEvent::Privacy { paused } => Some(paused),
+            SessionEvent::Privacy { paused, .. } => Some(paused),
             _ => None,
         })
         .collect();
@@ -477,7 +477,7 @@ async fn confirmation_flags_on_a_tracker_that_cannot_see_focus_stop_at_startup()
 #[tokio::test]
 async fn the_curtain_mutes_the_microphone_only_when_its_shield_is_on() {
     let mut pipeline = opendyv_platform::AudioCapturePipeline::new(48_000, 1).unwrap();
-    let frames = pipeline.push_interleaved_f32(&[0.0; 1920]).unwrap();
+
     let (_events, rx) = mpsc::channel(1);
     let (session, _closed) = FakeSession::new(rx);
     for shield in [true, false] {
@@ -487,8 +487,9 @@ async fn the_curtain_mutes_the_microphone_only_when_its_shield_is_on() {
         let (_mic, mic_rx) = mpsc::channel(1);
         let mut audio = SessionAudio::from_ready(None, mic_rx, None);
         audio.privacy = Some(handle.clone());
-        let sends = |audio: &mut SessionAudio| {
-            audio.handle_activity(&session, AudioActivity::Frame(frames[0].clone()));
+        let mut sends = |audio: &mut SessionAudio| {
+            let frame = pipeline.push_interleaved_f32(&[0.0; 960]).unwrap().pop().unwrap();
+            audio.handle_activity(&session, AudioActivity::Frame(frame));
             audio.pending_write.take().is_some()
         };
         assert!(sends(&mut audio));
@@ -499,6 +500,46 @@ async fn the_curtain_mutes_the_microphone_only_when_its_shield_is_on() {
         handle.update(PolicyEdit::SetShield(Shield::BlankOnScreenLock, true), PolicyOrigin::Session).unwrap();
         assert_eq!(sends(&mut audio), !shield, "a missing lock monitor fails closed without video");
     }
+}
+
+#[tokio::test]
+async fn a_stalled_write_cannot_replay_muted_microphone_audio_on_resume() {
+    let (session, _closed) = FakeSession::new(mpsc::channel(1).1);
+    for mute in [true, false] {
+        let policy = PrivacyPolicyHandle::default();
+        policy.update(PolicyEdit::SetShield(Shield::MuteMicOnCurtain, mute), PolicyOrigin::Session).unwrap();
+        let (mic, rx) = mpsc::channel(2);
+        let mut audio = SessionAudio::from_ready(None, rx, None);
+        audio.privacy = Some(policy.clone());
+        audio.capture_open = true;
+        let (finish, stalled) = tokio::sync::oneshot::channel();
+        audio.pending_write = Some(Box::pin(async move {
+            stalled.await.unwrap();
+            Ok(())
+        }));
+        policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+        mic.try_send(EncodedAudioFrame::new("queued".into())).unwrap();
+        policy.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
+        mic.try_send(EncodedAudioFrame::new("fresh".into())).unwrap();
+        finish.send(()).unwrap();
+        for expected in [!mute, true] {
+            let activity = audio.next_activity().await;
+            audio.handle_activity(&session, activity);
+            assert_eq!(audio.pending_write.take().is_some(), expected);
+        }
+    }
+}
+
+#[test]
+fn monitor_recovery_reports_the_latched_curtain_until_local_resume() {
+    let (mut config, mut observed) = observed_config();
+    let policy = PrivacyPolicyHandle::default();
+    policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+    config.privacy = Some(policy);
+    config.privacy_paused(None);
+    assert!(matches!(observed.try_recv(), Ok(SessionEvent::Privacy { paused: None, curtain: true })));
+    config.privacy_command("/curtain");
+    assert!(matches!(observed.try_recv(), Ok(SessionEvent::Privacy { paused: None, curtain: false })));
 }
 
 #[tokio::test]
