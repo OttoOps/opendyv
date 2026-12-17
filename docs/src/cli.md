@@ -58,8 +58,9 @@ for the latest stable release and saves it for the next command. The
 process also saves how the binary was installed, so that the notice can
 name the package manager. Only one check runs at a time, and it gives up
 after 10 seconds. After a failed check, opendyv waits an hour before it
-tries again. `opendyv mcp` and every session that shows the screen notice
-below start the same check, so you get notices without a terminal.
+tries again. `opendyv mcp`, [the launcher](#updates-in-the-launcher) and
+every session that shows the screen notice below start the same check, so
+you get notices without a terminal.
 
 On Linux, a session on your own desktop that opens the
 [annotation window](platforms.md#annotations-on-the-desktop) shows the
@@ -68,7 +69,8 @@ notice there too, as a small card in the top-right corner of the screen:
 or to dismiss this notice." under it. `opendyv run` and each
 `opendyv mcp` task show it, and under an [App Lens](#app-lens) it stays
 in the screen's corner. Ghost desktops, `--app-lens portal`,
-`--no-desktop-overlay` and `opendyv gui` don't. The window takes no
+`--no-desktop-overlay` and `opendyv gui` don't. The launcher shows
+[its own banner](#updates-in-the-launcher) instead. The window takes no
 input, so clicks on the card reach the window beneath it. Like the
 drawings, the card is part of the screen the session shares, so Skydive
 can see it. opendyv never paints it into the video when the window is not
@@ -88,7 +90,8 @@ opendyv keeps these files in its config directory, next to
   the binary that checked. opendyv ignores it after you change
   `OPENDYV_RELEASES_URL`.
 - `update-dismissed.json` holds the release whose notice you hid with
-  `opendyv update --dismiss` or the MCP `opendyv_update_dismiss` tool. A
+  `opendyv update --dismiss`, the MCP `opendyv_update_dismiss` tool or the
+  launcher's **Dismiss**. A
   newer release shows the notice again. After an update, opendyv records
   the release it installed here, unless you already dismissed a newer one,
   so sessions still running the old binary stop showing the notice.
@@ -1180,6 +1183,37 @@ existing result or **Dry run** to list the steps.
 **Preview live run** requires live mode
 outside a ghost desktop and asks you to **Allow live control once**.
 Choose **STOP (Esc)** or press Esc with the window focused to cancel.
+
+#### Updates in the launcher
+
+When a newer stable release is out, a banner above the launcher's header
+names it and the installed version, with **Update** and **Dismiss**. The
+banner reads the same saved answer as the [update notice](#update-notices),
+and the launcher starts the same background check when it opens. While it
+runs, the launcher reads the saved answer and the dismissal again every 2
+seconds, so a dismissal from a terminal, an MCP client or another launcher
+clears the banner within 2 seconds. The launcher's sessions never show the
+screen card, so you see one notice at a time.
+
+- **Dismiss** hides the notice for that release everywhere, as
+  `opendyv update --dismiss` does, until a newer release is out.
+- **Update** does what `opendyv update` does, and the window stays
+  responsive while it runs. On a standalone installation, opendyv
+  downloads and verifies the release and replaces the binary. The banner
+  then tells you to restart opendyv and shows the result of the
+  provenance check. A managed installation gets its package manager's
+  instructions and keeps its binary.
+- When the saved answer already names the package manager, the banner
+  shows its instructions in place of **Update** and looks nothing up.
+- **Cancel**, or closing the launcher, stops the update where Ctrl+C
+  stops `opendyv update`. The binary is then either the old one or the new
+  one, and the launcher waits for the update to stop before it exits.
+- **Update** is off during a session, because the session's remote input
+  can click the launcher. Disconnect to update.
+
+The banner is off whenever the update notice is: with
+`OPENDYV_NO_UPDATE_CHECK` or `CI` set, and in Microsoft Store packages. See
+[ADR-0015](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0015-update-from-the-launcher.md).
 
 ### `opendyv exec <COMMAND>`
 
