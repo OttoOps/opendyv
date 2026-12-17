@@ -1504,6 +1504,9 @@ impl DesktopCommandExecutor {
             if let Some(perfuncted) = &self.perfuncted { perfuncted.cancel().await } else { Ok(()) };
         let worker_result = self.release_worker_held(false).await;
         self.signal_keys.released();
+        if let Some(gate) = &self.gate {
+            gate.sent();
+        }
         #[cfg(target_os = "linux")]
         perfuncted_result?;
         worker_result
