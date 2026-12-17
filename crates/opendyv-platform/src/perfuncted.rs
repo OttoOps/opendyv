@@ -121,6 +121,7 @@ pub(crate) struct Perfuncted {
     modern: OnceCell<bool>,
     selected_output: std::sync::OnceLock<Output>,
     script: Mutex<Option<Script>>,
+    turn: Mutex<()>,
     x11_pointer: X11PointerDispatch,
     x11_release: X11ButtonRelease,
     x11_state: Arc<std::sync::Mutex<X11WorkerState>>,
@@ -184,6 +185,7 @@ impl Perfuncted {
             modern: OnceCell::new(),
             selected_output: std::sync::OnceLock::new(),
             script: Mutex::new(None),
+            turn: Mutex::new(()),
             x11_pointer: Arc::new(|display, selected, request, deadline, cancelled| {
                 crate::capture::x11_dispatch_pointer(
                     &display,
@@ -355,9 +357,24 @@ impl Perfuncted {
         if let (Err(error), Some(script)) = (&result, script)
             && let Err(cleanup) = script.close().await
         {
+            if matches!(error, PlatformError::Blocked(_)) {
+                tracing::warn!("Failed to close pf after a privacy refusal: {cleanup}");
+                return result;
+            }
             return Err(input_error(format!("{error}; {cleanup}")));
         }
         result
+    }
+
+    /// Waits until the commands sent before this one have finished, so this one reads held input
+    /// only after they changed it. A cancel while it waits cancels it.
+    pub(crate) async fn turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, PlatformError> {
+        let start_epoch = self.cancel_epoch();
+        let turn = self.turn.lock().await;
+        if self.cancel_epoch() != start_epoch {
+            return Err(input_error("pf command cancelled"));
+        }
+        Ok(turn)
     }
 
     /// The names of the keys the session holds down.
@@ -1602,6 +1619,7 @@ mod tests {
             modern: OnceCell::new(),
             selected_output: std::sync::OnceLock::new(),
             script: Mutex::new(None),
+            turn: Mutex::new(()),
             x11_pointer: Arc::new(move |display, selected, request, _, cancelled| {
                 assert_eq!(display, ":fake");
                 if cancelled.load(Ordering::Acquire) {
@@ -1668,6 +1686,20 @@ mod tests {
             force_backend: Some(InputBackendKind::LinuxPerfuncted),
             privacy: Some(privacy),
         }
+    }
+
+    #[tokio::test]
+    async fn a_command_waits_for_the_one_before_it_and_a_cancel_meanwhile_stops_it() {
+        let pf = FakePf::new("turn");
+        let backend = &pf.another_backend();
+        let first = backend.turn().await.unwrap();
+        let (waiting, ()) = tokio::join!(async { backend.turn().await.map(drop) }, async move {
+            tokio::task::yield_now().await;
+            backend.cancel().await.unwrap();
+            drop(first);
+        });
+        assert!(waiting.is_err());
+        assert!(backend.turn().await.is_ok());
     }
 
     #[tokio::test]
