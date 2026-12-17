@@ -82,11 +82,14 @@ impl PrivacyMaskProvider {
         self.scope.store(Arc::new(scope));
     }
 
-    /// Whether the policy needs window snapshots at `now`, so a tracker has to keep publishing.
+    /// Whether the policy needs window snapshots at `now`, for masking or for an input
+    /// confirmation gate, so a tracker has to keep publishing.
     pub fn needs_windows(&self, now: Instant) -> bool {
         let state = self.policy.load();
         let scope = self.scope.load();
-        ProtectedSet::needs_window_tracking(state.policy(), &scope.excluded_workspaces, &scope.excluded_displays, now)
+        let policy = state.policy();
+        policy.input_gates.needs_windows()
+            || ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now)
     }
 
     /// Refuses an enabled shield whose detector this build does not have, which needs no window read.

@@ -17,11 +17,14 @@ use crate::display::{DisplayCoordinateSpace, DisplayInfo, PictureSize};
 use crate::overlay::{OverlayError, OverlayOutcome, OverlayState, point_summary};
 use crate::{DisplayServer, PlatformError, detect_display_server};
 
+mod consent;
 mod gate;
 mod signal_keys;
 #[cfg(target_os = "linux")]
 mod x11_pointer;
 
+use consent::Consent;
+pub use consent::{ConfirmationRequest, InputApproval, InputOutcome};
 pub(crate) use gate::Approval;
 #[cfg(target_os = "linux")]
 pub(crate) use gate::GrabCheck;
@@ -719,6 +722,7 @@ enum WorkerRequest {
         teardown_epoch: u64,
         cancellation: Option<tokio::sync::watch::Receiver<bool>>,
         cmd: Box<CommandBody>,
+        consent: Consent,
         reply: oneshot::Sender<Result<Option<String>, PlatformError>>,
     },
     ReleaseAll {
@@ -909,6 +913,7 @@ impl WorkerState {
     fn execute(
         &mut self,
         cmd: &CommandBody,
+        consent: &Consent,
         request_dropped: &dyn Fn() -> bool,
         teardown: &dyn Fn() -> bool,
         discover: &DiscoverDisplays,
@@ -947,12 +952,12 @@ impl WorkerState {
                 pointer: Pointer::Deferred,
                 held: Held::of(&self.held, &*driver),
             };
-            let check = GrabCheck::new(Arc::clone(gate), cmd.clone(), input);
+            let check = GrabCheck::new(Arc::clone(gate), cmd.clone(), input, consent.clone());
             let layout = driver.keys_follow_layout();
             let during = self.signal_keys.before(cmd, &self.held.keys(driver), layout)?;
             let result = x11_pointer::send(route, &self.display, cmd, &check, &guard, &mut self.held);
             self.signal_keys.after(&self.held.keys(driver), layout, during);
-            return self.settle(result);
+            return self.settle(result, consent);
         }
         let approval = match &self.gate {
             Some(gate) => {
@@ -961,7 +966,7 @@ impl WorkerState {
                     pointer: Pointer::of(&*driver),
                     held: Held::of(&self.held, &*driver),
                 };
-                Approval::grant_for(gate, cmd, input, window_rules).map(Some)
+                Approval::grant_for(gate, cmd, input, window_rules, consent).map(Some)
             }
             None => Ok(None),
         };
@@ -975,12 +980,20 @@ impl WorkerState {
             }
             Err(err) => Err(err),
         };
-        self.settle(result)
+        self.settle(result, consent)
     }
 
-    /// Releases held input after a privacy refusal.
-    fn settle(&mut self, result: Result<Option<String>, PlatformError>) -> Result<Option<String>, PlatformError> {
-        if matches!(result, Err(PlatformError::Blocked(_)))
+    /// Records the app a command reached once it ran, and releases held input after a privacy
+    /// refusal or a request for confirmation.
+    fn settle(
+        &mut self,
+        result: Result<Option<String>, PlatformError>,
+        consent: &Consent,
+    ) -> Result<Option<String>, PlatformError> {
+        if let (Ok(_), Some(gate)) = (&result, &self.gate) {
+            gate.commit(consent);
+        }
+        if result.as_ref().is_err_and(PlatformError::is_privacy_stop)
             && let Some(driver) = self.driver.as_deref_mut()
         {
             if let Err(release) = release_all_on_driver(driver, &mut self.held, ReleasePassKind::Standard) {
@@ -1060,12 +1073,12 @@ fn run_input_worker(
             }
         };
         match req {
-            WorkerRequest::Execute { teardown_epoch: epoch, cancellation, cmd, reply } => {
+            WorkerRequest::Execute { teardown_epoch: epoch, cancellation, cmd, consent, reply } => {
                 let teardown = || {
                     signals.teardown_epoch.load(Ordering::Acquire) != epoch
                         || is_command_cancelled(cancellation.as_ref())
                 };
-                let res = state.execute(&cmd, &|| reply.is_closed(), &teardown, &signals.discover);
+                let res = state.execute(&cmd, &consent, &|| reply.is_closed(), &teardown, &signals.discover);
                 let _ = reply.send(res);
             }
             WorkerRequest::ReleaseAll { reply } => {
@@ -1125,8 +1138,19 @@ fn command_kind_label(kind: &CommandKind) -> &'static str {
 }
 
 fn log_refusal(cmd: &CommandBody, result: &Result<Option<String>, PlatformError>) -> bool {
-    let Err(PlatformError::Blocked(reason)) = result else { return false };
-    info!(command_kind = command_kind_label(&cmd.kind), code = reason.code(), "Refused input command");
+    match result {
+        Err(PlatformError::Blocked(reason)) => {
+            info!(command_kind = command_kind_label(&cmd.kind), code = reason.code(), "Refused input command");
+        }
+        Err(PlatformError::ConfirmationRequired(request)) => {
+            info!(
+                command_kind = command_kind_label(&cmd.kind),
+                gate = request.gate().name(),
+                "Input command needs local confirmation"
+            );
+        }
+        _ => return false,
+    }
     true
 }
 
@@ -1417,6 +1441,8 @@ impl DesktopCommandExecutor {
         self.execute_cancellable(command_id, cmd, None).await
     }
 
+    /// Runs `cmd` like [`Self::execute_confirmable`] with no approvals. A command a confirmation
+    /// gate holds back is refused with `confirmation_unavailable`, since this caller cannot ask.
     pub async fn execute_cancellable(
         &self,
         command_id: &str,
@@ -1424,44 +1450,31 @@ impl DesktopCommandExecutor {
         cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> CommandExecutionResult {
         let started = Instant::now();
-        let res = self.execute_inner(cmd, cancellation).await;
-        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match self.execute_confirmable(command_id, cmd, cancellation, &[]).await {
+            InputOutcome::Done(result) => result,
+            InputOutcome::Confirm(_) => {
+                let refused = Err(PlatformError::Blocked(BlockReason::ConfirmationUnavailable));
+                command_result(command_id, refused, started)
+            }
+        }
+    }
 
-        match res {
-            Ok(output) => CommandExecutionResult {
-                command_id: command_id.to_string(),
-                ok: true,
-                error: None,
-                output,
-                timing: Some(CommandTiming {
-                    command_id: command_id.to_string(),
-                    input_video_capture_ntp_ms: None,
-                    capture_to_ready_ms: None,
-                    ready_to_start_ms: 0,
-                    execution_ms: elapsed_ms,
-                }),
-            },
-            Err(err) => CommandExecutionResult {
-                command_id: command_id.to_string(),
-                ok: false,
-                error: Some(err.to_string()),
-                output: match err {
-                    PlatformError::Overlay(
-                        OverlayError::UnsupportedKind
-                        | OverlayError::UnsupportedTool
-                        | OverlayError::UnsupportedGesture,
-                    ) => Some("unsupported_drawing".into()),
-                    PlatformError::Overlay(_) => Some("malformed_drawing".into()),
-                    _ => None,
-                },
-                timing: Some(CommandTiming {
-                    command_id: command_id.to_string(),
-                    input_video_capture_ntp_ms: None,
-                    capture_to_ready_ms: None,
-                    ready_to_start_ms: 0,
-                    execution_ms: elapsed_ms,
-                }),
-            },
+    /// Runs `cmd`, or returns a request for the local user's confirmation when a confirmation
+    /// gate in the policy holds it back. Held input is released before the request returns. Run
+    /// the command again with the request's approval to send it; `approvals` for other command
+    /// IDs are ignored.
+    pub async fn execute_confirmable(
+        &self,
+        command_id: &str,
+        cmd: &CommandBody,
+        cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
+        approvals: &[InputApproval],
+    ) -> InputOutcome {
+        let started = Instant::now();
+        let consent = Consent::new(command_id, approvals);
+        match self.execute_inner(cmd, cancellation, &consent).await {
+            Err(PlatformError::ConfirmationRequired(request)) => InputOutcome::Confirm(request.for_command(command_id)),
+            res => InputOutcome::Done(command_result(command_id, res, started)),
         }
     }
 
@@ -1495,6 +1508,7 @@ impl DesktopCommandExecutor {
         &self,
         cmd: &CommandBody,
         cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
+        consent: &Consent,
     ) -> Result<Option<String>, PlatformError> {
         debug!("Executing Skydive command ({:?}): {}", self.backend, command_kind_label(&cmd.kind));
         if is_command_cancelled(cancellation) {
@@ -1618,7 +1632,7 @@ impl DesktopCommandExecutor {
             None => None,
         };
         let approval = match &self.gate {
-            Some(gate) => match Approval::grant(gate, cmd, self.gate_input().await) {
+            Some(gate) => match Approval::grant(gate, cmd, self.gate_input().await, consent) {
                 Ok(approval) => Some(approval),
                 Err(err) => return self.refused(cmd, Err(err)).await,
             },
@@ -1627,6 +1641,7 @@ impl DesktopCommandExecutor {
 
         if self.config.dry_run || self.backend == InputBackendKind::DryRun {
             info!("[dry-run] would execute {}", command_kind_label(&cmd.kind));
+            self.commit(consent);
             return Ok(Some("dry-run".into()));
         }
 
@@ -1647,6 +1662,9 @@ impl DesktopCommandExecutor {
                 .execute_guarded(&self.config.display, cmd, cancellation, &still_guarded, approval.as_ref())
                 .await;
             self.signal_keys.after(&perfuncted_keys(perfuncted).await, true, during);
+            if result.is_ok() {
+                self.commit(consent);
+            }
             return self.refused(cmd, result).await;
         }
         drop(approval);
@@ -1661,6 +1679,7 @@ impl DesktopCommandExecutor {
             teardown_epoch,
             cancellation: cancellation.cloned(),
             cmd: Box::new(cmd.clone()),
+            consent: consent.clone(),
             reply: reply_tx,
         })?;
         tokio::select! {
@@ -1676,6 +1695,38 @@ impl DesktopCommandExecutor {
         }
         let _ = self.release_worker_held(false).await;
         Err(PlatformError::Input("input command cancelled".into()))
+    }
+}
+
+fn command_result(
+    command_id: &str,
+    res: Result<Option<String>, PlatformError>,
+    started: Instant,
+) -> CommandExecutionResult {
+    let timing = Some(CommandTiming {
+        command_id: command_id.to_string(),
+        input_video_capture_ntp_ms: None,
+        capture_to_ready_ms: None,
+        ready_to_start_ms: 0,
+        execution_ms: started.elapsed().as_millis() as u64,
+    });
+    match res {
+        Ok(output) => {
+            CommandExecutionResult { command_id: command_id.to_string(), ok: true, error: None, output, timing }
+        }
+        Err(err) => CommandExecutionResult {
+            command_id: command_id.to_string(),
+            ok: false,
+            error: Some(err.to_string()),
+            output: match err {
+                PlatformError::Overlay(
+                    OverlayError::UnsupportedKind | OverlayError::UnsupportedTool | OverlayError::UnsupportedGesture,
+                ) => Some("unsupported_drawing".into()),
+                PlatformError::Overlay(_) => Some("malformed_drawing".into()),
+                _ => None,
+            },
+            timing,
+        },
     }
 }
 
@@ -1696,6 +1747,12 @@ async fn perfuncted_keys(perfuncted: &crate::perfuncted::Perfuncted) -> Vec<Key>
 }
 
 impl DesktopCommandExecutor {
+    fn commit(&self, consent: &Consent) {
+        if let Some(gate) = &self.gate {
+            gate.commit(consent);
+        }
+    }
+
     /// Logs a privacy refusal by its code alone and releases what the executor holds.
     async fn refused(
         &self,

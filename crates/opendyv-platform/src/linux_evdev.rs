@@ -94,7 +94,6 @@ pub(crate) const KEY_RIGHT: u32 = 106;
 pub(crate) const KEY_END: u32 = 107;
 pub(crate) const KEY_DOWN: u32 = 108;
 pub(crate) const KEY_PAGEDOWN: u32 = 109;
-#[cfg(not(target_os = "macos"))]
 pub(crate) const KEY_INSERT: u32 = 110;
 pub(crate) const KEY_DELETE: u32 = 111;
 pub(crate) const KEY_LEFTMETA: u32 = 125;

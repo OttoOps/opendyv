@@ -452,6 +452,11 @@ impl InputGateConfig {
         }
     }
 
+    /// Whether a confirmation gate has to know which window input reaches.
+    pub(crate) fn needs_windows(&self) -> bool {
+        self.confirm_on_app_switch || self.confirm_on_terminal_type
+    }
+
     pub fn denies(&self, pressed: &Hotkey) -> bool {
         self.denies_chord(&pressed.chord())
     }
@@ -486,6 +491,22 @@ impl Chord {
                 let (shift, key) = chord_key(key);
                 Self { modifiers: modifiers | shift, key: Some(key) }
             }
+        }
+    }
+
+    /// Whether the chord presses Enter, with any modifiers.
+    pub(crate) fn enters(&self) -> bool {
+        self.key == Some(ChordKey::Evdev(crate::linux_evdev::KEY_ENTER))
+    }
+
+    /// Whether the chord is a paste shortcut in a terminal or another app: Ctrl or Super with V,
+    /// with or without Shift, or Shift+Insert.
+    pub(crate) fn pastes(&self) -> bool {
+        use crate::linux_evdev::{KEY_INSERT, KEY_V};
+        match self.key {
+            Some(ChordKey::Evdev(KEY_V)) => self.modifiers & (CTRL | SUPER) != 0,
+            Some(ChordKey::Evdev(KEY_INSERT)) => self.modifiers & SHIFT != 0,
+            _ => false,
         }
     }
 }

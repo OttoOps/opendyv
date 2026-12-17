@@ -35,7 +35,8 @@ pub use display::{
 };
 pub use ghost::{GhostDesktop, GhostFrame, GhostInput, GhostPreview, GhostTarget, WriterPause};
 pub use input::{
-    BlockReason, DesktopCommandExecutor, ExecutorConfig, InputBackendKind, InputPrivacy, detect_input_backend,
+    BlockReason, ConfirmationRequest, DesktopCommandExecutor, ExecutorConfig, InputApproval, InputBackendKind,
+    InputOutcome, InputPrivacy, detect_input_backend,
 };
 pub use linux_probe::{
     GhostReadiness, LinuxAudioProbe, LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe,
@@ -258,6 +259,8 @@ pub enum PlatformError {
     Input(String),
     #[error("{0}")]
     Blocked(input::BlockReason),
+    #[error("{}", input::BlockReason::ConfirmationUnavailable)]
+    ConfirmationRequired(Box<input::ConfirmationRequest>),
     #[error(transparent)]
     Overlay(#[from] OverlayError),
     #[error("audio device error: {0}")]
@@ -266,6 +269,13 @@ pub enum PlatformError {
     AudioUnavailable(String),
     #[error("no display found")]
     NoDisplay,
+}
+
+impl PlatformError {
+    /// Whether the privacy gate stopped the command, which releases held input.
+    pub(crate) fn is_privacy_stop(&self) -> bool {
+        matches!(self, Self::Blocked(_) | Self::ConfirmationRequired(_))
+    }
 }
 
 #[cfg(test)]
