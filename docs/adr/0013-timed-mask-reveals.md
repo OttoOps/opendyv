@@ -1,4 +1,4 @@
-# 0012. Judge timed mask reveals when they are read
+# 0013. Judge timed mask reveals when they are read
 
 Date: 2026-12-17
 
