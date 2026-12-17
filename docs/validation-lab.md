@@ -129,8 +129,7 @@ It records GNOME coverage apart from the X11 and Sway sessions
 ([ADR-0010](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0010-gnome-lab-portal-and-ci.md)).
 
 - The same `code` output gates it, so it runs whenever `lab-smoke` runs.
-  When it does not run, it shows as skipped on the pull request rather than
-  passing.
+  When it does not run, the pull request shows it as skipped.
 - It builds `opendyv-lab-gnome:local` from `lab/Containerfile.gnome` on the
   runner and runs `lab/container gnome`. The image is not published.
   `Swatinem/rust-cache` keeps the build output under
@@ -224,8 +223,8 @@ The runner then checks the session in this order.
 8. The runner calls `org.gnome.Shell.Screenshot` and requires a 3840x2160
    PNG in which every pixel is the target's fill. It saves the capture in the
    work directory as `capture-gnome-baseline.png`. Every later screen check
-   reads a fresh `Shell.Screenshot`, which comes from GNOME's compositor and
-   not from the client's encoder.
+   reads a fresh `Shell.Screenshot`, which GNOME's compositor renders without
+   going through the client's encoder.
 9. `opendyv doctor --json` must report Wayland, logical coordinates, one
    primary 3072x1728 display, `linux_wayland_portal` input, ready capture and
    input, and an available `xwayland` screen overlay.
@@ -265,8 +264,8 @@ The runner then checks the session in this order.
     screenshot for three seconds, each one pixel-identical to the baseline.
     A run that passed the desktop check here would mean the check cannot
     tell a desktop overlay from the video fallback.
-12. Every session the portal backend opened must have closed by the time
-    both clients have exited.
+12. Every session the portal backend opened must have closed, with Mutter
+    confirming each stop, by the time both clients have exited.
 13. It lists the devices that every process of the session holds open, and
     fails if any is under `/dev/input`, `/dev/uinput` or a `/dev/dri/card*`
     KMS node.
@@ -1032,7 +1031,7 @@ commands above set synthetic credentials only for those processes.
   launcher, select Dry run and choose Connect. Verify Connected,
   send a prompt asking for a box around the editor and check the command
   result and drawing in Annotations. Choose Clear and verify it disappears.
-  This checks the launcher preview only: record it apart from the local
+  This checks the launcher preview only, so record it apart from the local
   screen above.
 - [ ] Press Esc with the launcher focused. Wait for Disconnected, reconnect
   and click STOP (Esc). While disconnected, uncheck Dry run and verify
