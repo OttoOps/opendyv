@@ -385,6 +385,7 @@ pub(crate) struct EisClient {
     abs_pointer_ambiguous: bool,
     abs_pointer_unmatched: bool,
     setup_complete: bool,
+    first_keyboard_deadline: Option<Instant>,
     layout_invalidated: bool,
     transport_failed: bool,
     invalidated_holds: InvalidatedHolds,
@@ -434,6 +435,7 @@ impl EisClient {
             abs_pointer_ambiguous: false,
             abs_pointer_unmatched: false,
             setup_complete: false,
+            first_keyboard_deadline: None,
             layout_invalidated: false,
             transport_failed: false,
             invalidated_holds: InvalidatedHolds::default(),
@@ -556,26 +558,35 @@ impl EisClient {
         self.sync_roundtrip(deadline)?;
         self.check_connected()?;
 
-        let bound_any = self.seats.values().any(|s| s.bound);
-        if bound_any {
-            // Roundtrip 2: receive devices, interfaces, regions, keymaps, and `device.done`
-            // (which triggers `device.ready()` on EIS device v3+).
+        // A compositor may acknowledge sync before it finishes advertising the first seat.
+        while !self.seats.values().any(|seat| seat.bound) {
+            poll_fd_events(self.context.as_raw_fd(), libc::POLLIN, deadline)?;
+            self.drain_incoming_nonblocking(&|| false)?;
+            self.check_connected()?;
+        }
+
+        // Roundtrip 2: receive devices, interfaces, regions, keymaps, and `device.done`
+        // (which triggers `device.ready()` on EIS device v3+).
+        self.sync_roundtrip(deadline)?;
+        self.check_connected()?;
+
+        // A sync reply can precede asynchronous device creation after seat.bind.
+        // Wait for the first complete device, using the original setup deadline.
+        while !self.devices.values().any(|device| device.done) {
+            poll_fd_events(self.context.as_raw_fd(), libc::POLLIN, deadline)?;
+            self.drain_incoming_nonblocking(&|| false)?;
+            self.check_connected()?;
+        }
+
+        // Roundtrip 3: allow EIS device v3 servers to send `resumed` after `device.ready()`.
+        if self.devices.values().any(|d| d.state == DeviceState::Paused) {
             self.sync_roundtrip(deadline)?;
             self.check_connected()?;
+        }
 
-            // A sync reply can precede asynchronous device creation after seat.bind.
-            // Wait for the first complete device, using the original setup deadline.
-            while !self.devices.values().any(|device| device.done) {
-                poll_fd_events(self.context.as_raw_fd(), libc::POLLIN, deadline)?;
-                self.drain_incoming_nonblocking(&|| false)?;
-                self.check_connected()?;
-            }
-
-            // Roundtrip 3: allow EIS device v3 servers to send `resumed` after `device.ready()`.
-            if self.devices.values().any(|d| d.state == DeviceState::Paused) {
-                self.sync_roundtrip(deadline)?;
-                self.check_connected()?;
-            }
+        // Do not delay pointer-only commands while a separate keyboard is starting up.
+        if self.seats.values().any(|seat| seat.bound && seat.capabilities.contains_key("ei_keyboard")) {
+            self.first_keyboard_deadline = Some(deadline);
         }
 
         // Pin the absolute pointer device uniquely matching the selected display geometry before
@@ -979,6 +990,7 @@ impl EisClient {
             .filter(|(dev, data)| {
                 dev.is_alive()
                     && data.device_type == Some(ei::device::DeviceType::Virtual)
+                    && data.done
                     && data.state == DeviceState::Resumed
             })
             .map(|(dev, _)| dev.clone())
@@ -988,6 +1000,10 @@ impl EisClient {
             let seq = self.next_sequence();
             device.start_emulating(self.last_serial, seq);
             if let Some(data) = self.devices.get_mut(&device) {
+                if data.interface::<ei::Keyboard>().is_some() {
+                    // Never wait for a later pause, revocation or hotplug to reverse itself.
+                    self.first_keyboard_deadline = None;
+                }
                 data.state = DeviceState::Emulating;
             }
         }
@@ -1000,6 +1016,21 @@ impl EisClient {
         self.check_connected()?;
         self.start_resumed_devices()?;
         self.flush_pending(guard)
+    }
+
+    fn wait_for_first_keyboard(&mut self, guard: &dyn InputGuard) -> Result<(), PlatformError> {
+        while let Some(deadline) = self.first_keyboard_deadline {
+            if Instant::now() >= deadline {
+                self.first_keyboard_deadline = None;
+                break;
+            }
+            let ready =
+                poll_fd_events_cancellable(self.context.as_raw_fd(), libc::POLLIN, deadline, &|| guard.is_cancelled())
+                    .map_err(|err| PlatformError::Input(format!("EIS keyboard startup wait failed: {err}")))?;
+            (|| !ready || guard.is_cancelled()).check_cancelled()?;
+            self.prepare_for_input(guard)?;
+        }
+        Ok(())
     }
 
     fn active_device_with<T: ReisInterface>(&self) -> Option<(ei::Device, T, Vec<DeviceRegion>)> {
@@ -1464,6 +1495,9 @@ impl InputDriver for EisClient {
             return Ok(());
         }
 
+        if direction != Direction::Release {
+            self.wait_for_first_keyboard(guard)?;
+        }
         let (device, keyboard, _) = self
             .active_device_with::<ei::Keyboard>()
             .ok_or_else(|| PlatformError::Input("no active EIS keyboard device available".into()))?;
@@ -2268,6 +2302,14 @@ xkb_symbols "test" {
         join: Option<JoinHandle<()>>,
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum StartupDelay {
+        None,
+        Seat,
+        Bind,
+        NoKeyboardResume,
+    }
+
     impl MockEisServer {
         fn spawn(with_text_iface: bool, with_keymap: bool, regions: Vec<(u32, u32, u32, u32)>) -> (UnixStream, Self) {
             let keymap = if with_keymap { MockKeymap::Valid } else { MockKeymap::None };
@@ -2280,14 +2322,14 @@ xkb_symbols "test" {
             keymap_mode: MockKeymap,
             pointer_regions: Vec<Option<(u32, u32, u32, u32)>>,
         ) -> (UnixStream, Self) {
-            Self::spawn_with_bind_delay(with_text_iface, keymap_mode, pointer_regions, false)
+            Self::spawn_with_delay(with_text_iface, keymap_mode, pointer_regions, StartupDelay::None)
         }
 
-        fn spawn_with_bind_delay(
+        fn spawn_with_delay(
             with_text_iface: bool,
             keymap_mode: MockKeymap,
             pointer_regions: Vec<Option<(u32, u32, u32, u32)>>,
-            delay_devices: bool,
+            delay: StartupDelay,
         ) -> (UnixStream, Self) {
             let (client_stream, server_stream) = UnixStream::pair().unwrap();
             let events = Arc::new(Mutex::new(Vec::new()));
@@ -2337,7 +2379,8 @@ xkb_symbols "test" {
                 if with_text_iface {
                     seat_caps |= DeviceCapability::Text;
                 }
-                let seat = converter.handle().add_seat(Some("test-seat"), seat_caps);
+                let mut seat =
+                    (delay != StartupDelay::Seat).then(|| converter.handle().add_seat(Some("test-seat"), seat_caps));
                 let _ = context.flush();
 
                 let mut deferred_bind = None;
@@ -2389,7 +2432,7 @@ xkb_symbols "test" {
                                 }
                             }
                             ServerAction::AddAndPauseSecondaryButtonPointer => {
-                                let dev = seat.add_device(
+                                let dev = seat.as_ref().unwrap().add_device(
                                     Some("virtual-rel-pointer"),
                                     eis::device::DeviceType::Virtual,
                                     DeviceCapability::Pointer | DeviceCapability::Button,
@@ -2416,7 +2459,7 @@ xkb_symbols "test" {
                                 }
                             }
                             ServerAction::ReplaceAbsPointer((ox, oy, w, h)) => {
-                                let dev = seat.add_device(
+                                let dev = seat.as_ref().unwrap().add_device(
                                     Some("virtual-pointer-hotplug"),
                                     eis::device::DeviceType::Virtual,
                                     DeviceCapability::PointerAbsolute | DeviceCapability::Button,
@@ -2454,13 +2497,21 @@ xkb_symbols "test" {
                         if let PendingRequestResult::Request(req) = res {
                             // Model a compositor that acknowledges sync before its backend
                             // has finished provisioning the devices requested by seat.bind.
-                            if delay_devices && matches!(req, eis::Request::Seat(_, eis::seat::Request::Bind { .. })) {
+                            if delay == StartupDelay::Bind
+                                && matches!(req, eis::Request::Seat(_, eis::seat::Request::Bind { .. }))
+                            {
                                 deferred_bind = Some(req);
                                 continue;
                             }
                             let sync =
                                 matches!(req, eis::Request::Connection(_, eis::connection::Request::Sync { .. }));
                             let _ = converter.handle_request(req);
+                            if sync && seat.is_none() {
+                                context.flush().unwrap();
+                                thread::sleep(Duration::from_millis(30));
+                                seat = Some(converter.handle().add_seat(Some("test-seat"), seat_caps));
+                                let _ = context.flush();
+                            }
                             if sync && let Some(bind) = deferred_bind.take() {
                                 thread::sleep(Duration::from_millis(30));
                                 converter.handle_request(bind).unwrap();
@@ -2526,6 +2577,13 @@ xkb_symbols "test" {
                                 }
                                 EisRequest::Ready(ready) => {
                                     events_clone.lock().unwrap().push(RecordedEisEvent::DeviceReady);
+                                    if delay == StartupDelay::NoKeyboardResume
+                                        && keyboard_device
+                                            .as_ref()
+                                            .is_some_and(|kbd| kbd.device() == ready.device.device())
+                                    {
+                                        continue;
+                                    }
                                     ready.device.resumed();
                                     let _ = context.flush();
                                 }
@@ -3436,7 +3494,58 @@ xkb_symbols "test" {
 
     #[tokio::test]
     async fn portal_eis_waits_for_delayed_keyboard_before_alt_tab() {
-        let (stream, server) = MockEisServer::spawn_with_bind_delay(false, MockKeymap::None, vec![], true);
+        assert_delayed_alt_tab(StartupDelay::Bind).await;
+    }
+
+    #[tokio::test]
+    async fn portal_eis_waits_for_seat_after_first_sync() {
+        assert_delayed_alt_tab(StartupDelay::Seat).await;
+    }
+
+    fn pointer_with_pending_keyboard() -> (EisClient, MockEisServer) {
+        let (stream, server) = MockEisServer::spawn_with_delay(
+            false,
+            MockKeymap::None,
+            vec![Some((0, 0, 1920, 1080))],
+            StartupDelay::NoKeyboardResume,
+        );
+        let client = EisClient::from_stream(stream, wayland_display(), Duration::from_secs(2)).unwrap();
+        assert!(client.active_device_with::<ei::Pointer>().is_some());
+        assert!(client.active_device_with::<ei::Keyboard>().is_none());
+        (client, server)
+    }
+
+    #[test]
+    fn portal_eis_waits_for_first_keyboard_resume_with_active_pointer() {
+        let (mut client, server) = pointer_with_pending_keyboard();
+        let actions = server.actions_tx.clone();
+        let resume = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            actions.send(ServerAction::ResumeAll).unwrap();
+        });
+        let result = client.key(Key::Tab, Direction::Click);
+        resume.join().unwrap();
+        result.unwrap();
+        drop(client);
+        assert_eq!(
+            input_events(server.finish()),
+            vec![RecordedEisEvent::Key(KEY_TAB, true), RecordedEisEvent::Key(KEY_TAB, false),]
+        );
+    }
+
+    #[test]
+    fn portal_eis_unavailable_keyboard_does_not_block_pointer_or_emit_keys() {
+        let (mut client, server) = pointer_with_pending_keyboard();
+        let stop = Instant::now() + Duration::from_millis(30);
+        let err = client.key_cancellable(Key::Tab, Direction::Click, &|| Instant::now() >= stop).unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        drop(client);
+        assert!(input_events(server.finish()).is_empty());
+    }
+
+    async fn assert_delayed_alt_tab(delay: StartupDelay) {
+        let regions = vec![];
+        let (stream, server) = MockEisServer::spawn_with_delay(false, MockKeymap::None, regions, delay);
         let exec = eis_executor(stream, wayland_display());
         let result = exec.execute("switch", &parse_dsl_line("hotkey alt+tab").unwrap()).await;
         assert!(result.ok, "{:?}", result.error);
