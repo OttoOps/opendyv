@@ -53,6 +53,7 @@ rtc = { version = "0.21", default-features = false }
 webrtc = "0.21"
 xcap = "0.4"
 openh264 = "0.9"
+png = "0.18"
 enigo = { version = "0.6", default-features = false, features = ["xdo"] }
 cpal = "0.18"
 opus-pure = "0.2"

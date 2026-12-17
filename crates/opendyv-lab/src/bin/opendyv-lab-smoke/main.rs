@@ -5,6 +5,8 @@ mod e2e;
 #[cfg(target_os = "linux")]
 mod expect;
 #[cfg(target_os = "linux")]
+mod gnome;
+#[cfg(target_os = "linux")]
 mod gui;
 #[cfg(target_os = "linux")]
 mod input_verify;
@@ -93,7 +95,7 @@ mod linux {
 
     use crate::capture::{Comparison, Frame, compare, compare_cells_tolerant};
     use crate::supervisor::{self, Interrupted, Supervisor, pause};
-    use crate::{wayland, x11};
+    use crate::{gnome, wayland, x11};
 
     pub const WIDTH: u32 = 1280;
     pub const HEIGHT: u32 = 720;
@@ -104,7 +106,7 @@ mod linux {
     #[derive(Debug, Parser)]
     #[command(
         name = "opendyv-lab-smoke",
-        about = "Start an isolated X11, headless Wayland, ghost or fork session, check the GUI, capture and input"
+        about = "Start an isolated X11, headless Wayland, GNOME, ghost or fork session, check the GUI, capture and input"
     )]
     struct Args {
         #[arg(value_enum)]
@@ -160,6 +162,7 @@ mod linux {
     enum Session {
         X11,
         Wayland,
+        Gnome,
         Ghost,
         Fork,
         #[value(name = "probe-displays", hide = true)]
@@ -176,6 +179,8 @@ mod linux {
         WindowFixture,
         #[value(name = "sway-window-fixture", hide = true)]
         SwayWindowFixture,
+        #[value(name = "probe-overlay", hide = true)]
+        ProbeOverlay,
     }
 
     impl Session {
@@ -183,6 +188,7 @@ mod linux {
             match self {
                 Session::X11 => "x11",
                 Session::Wayland => "wayland",
+                Session::Gnome => "gnome",
                 Session::Ghost => "ghost",
                 Session::Fork => "fork",
                 Session::ProbeDisplays => "probe-displays",
@@ -192,6 +198,7 @@ mod linux {
                 Session::ProbeWindows => "probe-windows",
                 Session::WindowFixture => "window-fixture",
                 Session::SwayWindowFixture => "sway-window-fixture",
+                Session::ProbeOverlay => "probe-overlay",
             }
         }
 
@@ -199,13 +206,15 @@ mod linux {
             match self {
                 Session::X11 => x11::TOOLS,
                 Session::Wayland | Session::Ghost | Session::Fork => wayland::TOOLS,
+                Session::Gnome => gnome::TOOLS,
                 Session::ProbeDisplays
                 | Session::ProbeCapture
                 | Session::ProbeInput
                 | Session::ProbeDiagnostics
                 | Session::ProbeWindows
                 | Session::WindowFixture
-                | Session::SwayWindowFixture => &[],
+                | Session::SwayWindowFixture
+                | Session::ProbeOverlay => &[],
             }
         }
     }
@@ -1008,6 +1017,9 @@ mod linux {
         if args.session == Session::SwayWindowFixture {
             return crate::sway_windows::run_fixture(args.fixture_out.as_deref());
         }
+        if args.session == Session::ProbeOverlay {
+            return gnome::run_probe_overlay();
+        }
         if args.session == Session::ProbeInput {
             let Some(socket) = args.control_socket.as_deref() else {
                 eprintln!("probe-input requires --control-socket");
@@ -1082,6 +1094,7 @@ mod linux {
             match args.session {
                 Session::X11 => x11::run(supervisor, &context),
                 Session::Wayland => wayland::run(supervisor, &context),
+                Session::Gnome => gnome::run(supervisor, &context),
                 Session::Ghost => crate::e2e::ghost::run(supervisor, &context),
                 Session::Fork => crate::e2e::fork::run(supervisor, &context),
                 Session::ProbeDisplays
@@ -1090,7 +1103,8 @@ mod linux {
                 | Session::ProbeDiagnostics
                 | Session::ProbeWindows
                 | Session::WindowFixture
-                | Session::SwayWindowFixture => unreachable!("handled before supervisor setup"),
+                | Session::SwayWindowFixture
+                | Session::ProbeOverlay => unreachable!("handled before supervisor setup"),
             }
         });
         let cleanup = supervisor.as_mut().map(Supervisor::shutdown).unwrap_or_default();
@@ -1147,7 +1161,8 @@ mod linux {
         let missing: Vec<&str> =
             args.session.tools().iter().copied().filter(|tool| find_in_path(&path, tool).is_none()).collect();
         if !missing.is_empty() {
-            bail!("missing tools: {}; install them with lab/install-deps.sh", missing.join(", "));
+            let deps = if args.session == Session::Gnome { "lab/install-deps.sh gnome" } else { "lab/install-deps.sh" };
+            bail!("missing tools: {}; install them with {deps}", missing.join(", "));
         }
         let lab_bin = match &args.lab_bin {
             Some(path) => path.clone(),
