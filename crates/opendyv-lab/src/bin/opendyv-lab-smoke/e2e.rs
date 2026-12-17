@@ -769,8 +769,8 @@ pub fn verify_live(
             ensure!(!output.contains(token), "live session exposed the synthetic access token");
             if scenario == Scenario::Live {
                 ensure!(
-                    output.contains("Showing annotations on the shared display")
-                        && output.contains("The desktop overlay window shows the annotations"),
+                    output.contains("Opened a window over the shared display for annotations")
+                        && output.contains("The desktop overlay window drew the annotations"),
                     "the live session did not hand its annotations to the desktop overlay window"
                 );
             }

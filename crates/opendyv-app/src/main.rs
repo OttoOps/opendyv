@@ -218,7 +218,7 @@ struct SessionFlags {
     /// Disable screen capture/video stream without changing audio
     #[arg(long)]
     no_video: bool,
-    #[arg(long, help = "Keep annotations off the local screen; the video and the launcher preview still show them")]
+    #[arg(long, help = "Keep annotations off the local screen; any video and the launcher preview still show them")]
     no_desktop_overlay: bool,
     #[arg(long, help = "Show one local inbound audio summary when the session ends")]
     audio_summary: bool,
@@ -297,6 +297,7 @@ impl SessionFlags {
             dry_run: self.dry_run,
             no_video: self.no_video,
             desktop_overlay: !self.no_desktop_overlay,
+            launcher: false,
             no_audio,
             audio_summary: self.audio_summary,
             outbound_audio_summary: self.outbound_audio_summary,

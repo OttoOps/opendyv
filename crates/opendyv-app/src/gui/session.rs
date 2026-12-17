@@ -10,7 +10,7 @@ use opendyv_protocol::{ClientEvent, MAX_EVENT_BYTES};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::procedure::{Procedure, SessionTrace};
-use crate::runner::{RunOptions, SessionEvent, SessionHooks, ShutdownReason, StdinLine, run_with_hooks};
+use crate::runner::{RunOptions, ScreenOverlay, SessionEvent, SessionHooks, ShutdownReason, StdinLine, run_with_hooks};
 
 const LOG_CAPACITY: usize = 100;
 
@@ -23,6 +23,7 @@ pub(super) struct View {
     pub safety: String,
     pub log: VecDeque<String>,
     pub error: Option<String>,
+    pub screen: Option<(ScreenOverlay, String)>,
     stopping: bool,
     finished: bool,
 }
@@ -55,6 +56,10 @@ impl View {
                 format!("Safety: {}", self.safety)
             }
             SessionEvent::SessionClosed { reason, .. } => format!("Closed {reason:?}"),
+            SessionEvent::ScreenOverlay { state, line } => {
+                self.screen = Some((state, line.clone()));
+                line
+            }
             SessionEvent::Action { .. }
             | SessionEvent::CommandResult { .. }
             | SessionEvent::TaskFinished { .. }
@@ -106,6 +111,7 @@ pub(super) struct Session {
 
 impl Session {
     pub fn new(options: RunOptions) -> Self {
+        let options = RunOptions { launcher: true, ..options };
         Self {
             record: options.record_procedure,
             draft: None,
@@ -311,6 +317,23 @@ mod tests {
     }
 
     #[test]
+    fn overlay_states_reach_the_launcher_as_the_session_logged_them() {
+        let state = ScreenOverlay::Unavailable(
+            "the compositor has no wlr-layer-shell (GNOME has none) to draw above other windows",
+        );
+        let line = state.line(true, true);
+        let mut view = View::default();
+        view.apply(SessionEvent::ScreenOverlay { state, line: line.clone() });
+        assert_eq!(view.log, std::slice::from_ref(&line));
+        assert_eq!(view.screen, Some((state, line)));
+
+        let crate::Commands::Gui(args) = crate::Cli::try_parse_from(["opendyv", "gui"]).unwrap().command else {
+            unreachable!()
+        };
+        assert!(Session::new(args.into()).options.launcher, "launcher sessions must name the preview");
+    }
+
+    #[test]
     fn picture_events_set_the_preview_picture_without_logging() {
         let mut view = View::default();
         view.apply(SessionEvent::Picture { width: 1280, height: 720 });
@@ -439,13 +462,18 @@ mod tests {
         assert!(session.view.log.iter().any(|line| line.contains("Confirmation simulated")));
         for message in [
             "move -> ok=true",
-            "ink -> ok=true (overlay updated)",
+            "ink -> ok=true (annotations changed)",
             "ink -> ok=true (non-drawing gesture)",
             "ink -> ok=false (malformed drawing)",
         ] {
             assert!(session.view.log.iter().any(|line| line.contains(message)));
         }
-        assert!(session.view.log.iter().all(|line| !line.contains("Here")));
+        assert!(session.view.log.iter().all(|line| !line.contains("Here") && !line.contains("overlay updated")));
+        let (state, screen) = session.view.screen.clone().expect("the session reported the screen overlay");
+        assert_eq!(session.view.log.iter().filter(|line| **line == screen).count(), 1);
+        assert!(
+            matches!(state, ScreenOverlay::Active(_)) || screen.ends_with("; only the launcher preview shows them")
+        );
         assert!(
             matches!(session.overlay.snapshot().as_slice(), [opendyv_platform::OverlayDrawable::Label {text, ..}] if text == "Here")
         );

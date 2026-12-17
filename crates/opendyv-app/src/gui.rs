@@ -15,7 +15,7 @@ use opendyv_platform::{
 };
 use opendyv_protocol::{CommandPoint, MAX_EVENT_BYTES};
 
-use crate::runner::RunOptions;
+use crate::runner::{RunOptions, ScreenOverlay};
 use session::Session;
 
 const MAX_PREVIEW_LABEL_BYTES: usize = 1024;
@@ -154,6 +154,12 @@ impl OpenDyvGui {
         self.update_video(ui.ctx(), frame);
         ui.horizontal(|ui| {
             ui.strong(if self.session.preview().is_some() { "Ghost preview (watch only)" } else { "Annotations" });
+            if self.session.active()
+                && let Some((state, line)) = &self.session.view.screen
+                && let Some(label) = screen_label(*state)
+            {
+                ui.small(label).on_hover_text(line);
+            }
             if ui.add_enabled(self.ready(), egui::Button::new("Clear").small()).clicked() {
                 self.error =
                     self.session.submit(ui.ctx(), Some("/clear"), resolve_credentials()).err().map(|e| e.to_string());
@@ -302,6 +308,16 @@ impl OpenDyvGui {
             }
         });
     }
+}
+
+fn screen_label(state: ScreenOverlay) -> Option<String> {
+    Some(match state {
+        ScreenOverlay::Active(backend) => format!("Screen window: {backend}"),
+        ScreenOverlay::Off => "Screen window: off".into(),
+        ScreenOverlay::Unavailable(_) => "Screen window: unavailable".into(),
+        ScreenOverlay::Lost(_) => "Screen window: closed".into(),
+        ScreenOverlay::Ghost => return None,
+    })
 }
 
 fn color(value: &str) -> egui::Color32 {
@@ -1215,6 +1231,15 @@ mod tests {
         let shapes = render(&state);
         let [Shape::Text(label)] = shapes.as_slice() else { panic!("expected a label") };
         assert_eq!(label.galley.text(), "abc".repeat(MAX_PREVIEW_LABEL_BYTES / 3));
+    }
+
+    #[test]
+    fn the_launcher_names_the_screen_window_state_but_not_for_ghosts() {
+        assert_eq!(screen_label(ScreenOverlay::Active("x11")).as_deref(), Some("Screen window: x11"));
+        assert_eq!(screen_label(ScreenOverlay::Off).as_deref(), Some("Screen window: off"));
+        assert_eq!(screen_label(ScreenOverlay::Unavailable("any")).as_deref(), Some("Screen window: unavailable"));
+        assert_eq!(screen_label(ScreenOverlay::Lost("any")).as_deref(), Some("Screen window: closed"));
+        assert_eq!(screen_label(ScreenOverlay::Ghost), None);
     }
 
     #[test]

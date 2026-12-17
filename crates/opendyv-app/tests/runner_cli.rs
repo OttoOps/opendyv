@@ -8,6 +8,9 @@ use tokio::io::AsyncWriteExt;
 #[cfg(target_os = "linux")]
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+#[cfg(target_os = "linux")]
+mod support;
+
 const WAIT: Duration = Duration::from_secs(10);
 
 fn ready(id: &str, cmd: CommandBody) -> CommandUpdate {
@@ -332,6 +335,64 @@ fn headless_audio_command(server: &MockServer, runtime: &tempfile::TempDir) -> t
     .stderr(Stdio::piped())
     .kill_on_drop(true);
     cmd
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cli_run_reports_the_screen_overlay_once_and_ink_never_claims_the_screen() {
+    const GNOME: &[&str] = &["wl_compositor", "wl_shm", "wl_output", "xdg_wm_base"];
+    let no_layer_shell = "the compositor has no wlr-layer-shell (GNOME has none) to draw above other windows";
+    let ink = |points: serde_json::Value| {
+        serde_json::from_value::<CommandBody>(serde_json::json!({"type":"computer.ink","tool":"pen","points":points}))
+            .unwrap()
+    };
+
+    for opted_out in [false, true] {
+        let peer = MockPeer::new();
+        let server =
+            MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+        let runtime = empty_runtime_dir();
+        let compositor = support::FakeCompositor::start(&runtime.path().join("wayland-fake"), GNOME);
+        let mut command = headless_audio_command(&server, &runtime);
+        command.arg("--no-audio").env("XDG_SESSION_TYPE", "wayland").env("WAYLAND_DISPLAY", "wayland-fake");
+        if opted_out {
+            command.arg("--no-desktop-overlay");
+        }
+        let child = command.stdin(Stdio::null()).spawn().unwrap();
+        peer.wait_until(WAIT, |o| o.received.iter().any(|e| matches!(e, ClientEvent::TelemetryReport(_))))
+            .await
+            .unwrap();
+        peer.act(vec![PeerAction::commands(
+            1,
+            vec![
+                ready("ink-1", ink(serde_json::json!([[10, 20], [30, 40]]))),
+                ready("ink-2", ink(serde_json::json!([[50, 60], [70, 80]]))),
+                ready("ink-3", ink(serde_json::json!([[90, 100], [110, 120]]))),
+                ready("stop", CommandBody::empty(CommandKind::Stop)),
+            ],
+        )])
+        .await
+        .unwrap();
+
+        let output = tokio::time::timeout(WAIT, child.wait_with_output())
+            .await
+            .expect("opendyv run did not exit on Stop")
+            .unwrap();
+        assert!(output.status.success(), "opendyv run exited with {:?}", output.status);
+        let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let why = if opted_out { "--no-desktop-overlay" } else { no_layer_shell };
+        let line = format!("Annotations stay off your screen ({why}); no video or preview shows them");
+        assert_eq!(stderr.matches(&line).count(), 1, "{stderr}");
+        assert_eq!(stderr.matches("Annotations stay off your screen").count(), 1, "{stderr}");
+        assert!(!stderr.contains("Opened a window over the shared display"), "{stderr}");
+        assert_eq!(stdout.matches("ink -> ok=true (annotations changed)").count(), 3, "{stdout}");
+        assert!(!stdout.contains("overlay updated") && !stderr.contains("overlay updated"), "{stdout}{stderr}");
+        let opened = compositor.binds().iter().any(|interface| interface == "wl_compositor");
+        assert_eq!(opened, !opted_out, "{:?}", compositor.binds());
+
+        peer.shutdown().await;
+        server.shutdown().await;
+    }
 }
 
 #[tokio::test]
