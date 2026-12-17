@@ -636,6 +636,23 @@ pub(crate) fn inherited_wayland_connection() -> Option<wayland_client::Connectio
     wayland::inherited_connection()
 }
 
+/// The interfaces the Wayland compositor advertises, read by one registry roundtrip that binds none
+/// of them, so nothing on screen changes.
+#[cfg(target_os = "linux")]
+pub(crate) fn advertised_wayland_interfaces(
+    deadline: std::time::Instant,
+) -> Result<std::collections::BTreeSet<String>, PlatformError> {
+    wayland::advertised_interfaces(deadline)
+}
+
+#[cfg(all(target_os = "linux", test))]
+pub(crate) fn advertised_wayland_interfaces_on(
+    conn: wayland_client::Connection,
+    deadline: std::time::Instant,
+) -> Result<std::collections::BTreeSet<String>, PlatformError> {
+    wayland::advertised_interfaces_on(conn, deadline)
+}
+
 /// Discovers active displays along with coordinate space and layout authority metadata.
 pub fn list_displays_detailed() -> Result<DisplayDiscovery, PlatformError> {
     #[cfg(target_os = "linux")]
@@ -1670,11 +1687,13 @@ mod wayland {
         pub(super) live_outputs: BTreeMap<u32, u32>,
         pub(super) xdg_manager_global: Option<(u32, u32)>,
         pub(super) outputs: BTreeMap<u32, RawWaylandOutput>,
+        globals: BTreeMap<u32, String>,
         completed_sync: Option<u64>,
     }
 
     impl WaylandState {
         pub(super) fn remove_global(&mut self, name: u32) {
+            self.globals.remove(&name);
             self.live_outputs.remove(&name);
             self.outputs.remove(&name);
             if self.xdg_manager_global.is_some_and(|(id, _)| id == name) {
@@ -1710,6 +1729,7 @@ mod wayland {
                     if version == 0 {
                         return;
                     }
+                    state.globals.insert(name, interface.clone());
                     if interface == WlOutput::interface().name {
                         state.live_outputs.insert(name, version.min(4));
                     } else if interface == ZxdgOutputManagerV1::interface().name {
@@ -1994,10 +2014,10 @@ mod wayland {
         Ok(WaylandOutputs { raw: active_raw, has_unbound_live_outputs })
     }
 
-    pub(super) fn list_wayland_displays(deadline: Instant) -> Result<(WaylandOutputs, bool), PlatformError> {
-        // Match wayland-client's precedence: WAYLAND_SOCKET (or an already-adopted inherited
-        // session) takes precedence over WAYLAND_DISPLAY, serialized under one mutex so concurrent
-        // callers never double-adopt the raw FD and repeated probes reuse one wl_registry.
+    /// Match wayland-client's precedence: WAYLAND_SOCKET (or an already-adopted inherited
+    /// session) takes precedence over WAYLAND_DISPLAY, serialized under one mutex so concurrent
+    /// callers never double-adopt the raw FD and repeated probes reuse one wl_registry.
+    fn inherited_session() -> Result<std::sync::MutexGuard<'static, Option<InheritedWaylandSession>>, PlatformError> {
         let mut guard = INHERITED_WAYLAND_SESSION
             .lock()
             .map_err(|_| PlatformError::Capture("inherited Wayland session lock poisoned".into()))?;
@@ -2014,6 +2034,42 @@ mod wayland {
                 next_sync_seq: 0,
             });
         }
+        Ok(guard)
+    }
+
+    /// The interfaces the compositor advertises, read without binding any of them.
+    pub(super) fn advertised_interfaces(deadline: Instant) -> Result<BTreeSet<String>, PlatformError> {
+        let mut guard = inherited_session()?;
+        if let Some(session) = guard.as_mut() {
+            session.next_sync_seq += 1;
+            let seq = session.next_sync_seq;
+            roundtrip_with_deadline(
+                &session.conn,
+                &mut session.queue,
+                &mut session.state,
+                seq,
+                deadline,
+                "registry read",
+            )?;
+            return Ok(session.state.globals.values().cloned().collect());
+        }
+        drop(guard);
+        advertised_interfaces_on(connect_wayland_display_with_deadline(deadline)?, deadline)
+    }
+
+    pub(super) fn advertised_interfaces_on(
+        conn: Connection,
+        deadline: Instant,
+    ) -> Result<BTreeSet<String>, PlatformError> {
+        let mut queue = conn.new_event_queue::<WaylandState>();
+        let _registry = conn.display().get_registry(&queue.handle(), ());
+        let mut state = WaylandState::default();
+        roundtrip_with_deadline(&conn, &mut queue, &mut state, 1, deadline, "registry read")?;
+        Ok(state.globals.into_values().collect())
+    }
+
+    pub(super) fn list_wayland_displays(deadline: Instant) -> Result<(WaylandOutputs, bool), PlatformError> {
+        let mut guard = inherited_session()?;
         if let Some(session) = guard.as_mut() {
             let discovery = probe_registry_with_deadline(
                 &session.conn,

@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use super::OverlayState;
 #[cfg(target_os = "linux")]
 use super::raster::{Rect, Sheet};
@@ -21,6 +23,47 @@ const TICK: Duration = Duration::from_millis(33);
 const HIDE_GRACE: Duration = Duration::from_millis(250);
 const START_TIMEOUT: Duration = Duration::from_secs(3);
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
+#[cfg(not(target_os = "linux"))]
+const NOT_LINUX: &str = "desktop annotations are only drawn on Linux so far";
+#[cfg(target_os = "linux")]
+const NO_DESKTOP: &str = "no X11 or Wayland desktop to draw on";
+
+/// Whether `DesktopOverlay::start` can show annotations on this desktop, or `Unknown` when the
+/// display server did not answer well enough to tell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AnnotationCapability {
+    Available { backend: String },
+    Unavailable { reason: String },
+    Unknown { reason: String },
+}
+
+/// Asks the display server what `DesktopOverlay::start` needs, without opening, mapping or
+/// drawing a window.
+pub fn probe_desktop_annotations() -> AnnotationCapability {
+    probe(Instant::now() + PROBE_TIMEOUT)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe(_: Instant) -> AnnotationCapability {
+    AnnotationCapability::Unavailable { reason: NOT_LINUX.into() }
+}
+
+#[cfg(target_os = "linux")]
+fn probe(deadline: Instant) -> AnnotationCapability {
+    match crate::detect_display_server() {
+        crate::DisplayServer::X11 => x11::capability(deadline),
+        crate::DisplayServer::Wayland => wayland::capability(crate::display::advertised_wayland_interfaces(deadline)),
+        _ => AnnotationCapability::Unavailable { reason: NO_DESKTOP.into() },
+    }
+}
+
+/// Failures keep only a fixed reason: connection errors can quote `$DISPLAY` or other environment text.
+#[cfg(target_os = "linux")]
+fn unknown(reason: &str) -> AnnotationCapability {
+    AnnotationCapability::Unknown { reason: reason.into() }
+}
 
 /// What a capturer needs to know about the desktop overlay window.
 #[derive(Clone)]
@@ -136,7 +179,7 @@ type Ready = mpsc::SyncSender<Result<&'static str, String>>;
 
 #[cfg(not(target_os = "linux"))]
 fn run(_: &DisplayInfo, _: Arc<OverlayState>, _: &OverlayLink, _: &mpsc::Receiver<()>, ready: &Ready) {
-    let _ = ready.send(Err("desktop annotations are only drawn on Linux so far".into()));
+    let _ = ready.send(Err(NOT_LINUX.into()));
 }
 
 #[cfg(target_os = "linux")]
@@ -151,9 +194,9 @@ trait Surface {
 #[cfg(target_os = "linux")]
 fn open(display: &DisplayInfo) -> Result<(Box<dyn Surface>, &'static str), String> {
     match crate::detect_display_server() {
-        crate::DisplayServer::X11 => Ok((Box::new(x11::X11Surface::open(display)?), "x11")),
-        crate::DisplayServer::Wayland => Ok((Box::new(wayland::LayerSurface::open(display)?), "wlr-layer-shell")),
-        _ => Err("no X11 or Wayland desktop to draw on".into()),
+        crate::DisplayServer::X11 => Ok((Box::new(x11::X11Surface::open(display)?), x11::BACKEND)),
+        crate::DisplayServer::Wayland => Ok((Box::new(wayland::LayerSurface::open(display)?), wayland::BACKEND)),
+        _ => Err(NO_DESKTOP.into()),
     }
 }
 
