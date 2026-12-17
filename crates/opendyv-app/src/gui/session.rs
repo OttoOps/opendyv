@@ -21,6 +21,7 @@ pub(super) struct View {
     pub connected: bool,
     pub status: String,
     pub safety: String,
+    pub privacy: Option<String>,
     pub log: VecDeque<String>,
     pub error: Option<String>,
     pub screen: Option<(ScreenOverlay, String)>,
@@ -59,6 +60,15 @@ impl View {
             SessionEvent::ScreenOverlay { state, line } => {
                 self.screen = Some((state, line.clone()));
                 line
+            }
+            SessionEvent::Privacy { paused: Some(reason) } => {
+                let line = format!("Privacy paused: {reason}, sending a curtain");
+                self.privacy = Some(line.clone());
+                line
+            }
+            SessionEvent::Privacy { paused: None } => {
+                self.privacy = None;
+                "Privacy masks resumed".into()
             }
             SessionEvent::Action { .. }
             | SessionEvent::CommandResult { .. }
@@ -289,6 +299,7 @@ mod tests {
     use clap::Parser;
     use opendyv_auth::AuthSource;
     use opendyv_lab::mock::{MockConfig, MockPeer, MockServer, PeerAction};
+    use opendyv_platform::{MaskSource, SourceFault, Unavailable};
     use opendyv_protocol::{CommandUpdate, SafetyOutcome, ServerEvent};
     use serde_json::json;
     use tokio::time::timeout;
@@ -339,6 +350,19 @@ mod tests {
         view.apply(SessionEvent::Picture { width: 1280, height: 720 });
         assert_eq!(view.picture, Some(egui::vec2(1280.0, 720.0)));
         assert!(view.log.is_empty());
+    }
+
+    #[test]
+    fn a_privacy_pause_stays_in_the_launcher_until_it_recovers() {
+        let mut view = View::default();
+        let missing = Unavailable { source: MaskSource::Windows, fault: SourceFault::Stale };
+        view.apply(SessionEvent::Privacy { paused: Some(missing) });
+        view.apply(SessionEvent::Status("reading the screen".into()));
+        let paused = format!("Privacy paused: {missing}, sending a curtain");
+        assert_eq!(view.privacy.as_deref(), Some(paused.as_str()));
+        view.apply(SessionEvent::Privacy { paused: None });
+        assert_eq!(view.privacy, None);
+        assert_eq!(view.log, [paused, "Privacy masks resumed".into()]);
     }
 
     #[test]

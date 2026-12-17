@@ -24,8 +24,10 @@ use opendyv_auth::{
 use opendyv_platform::{
     AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot, DesktopCommandExecutor,
     DesktopOverlay, DisplayDiscovery, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, GhostDesktop,
-    GhostPreview, GhostTarget, H264ScreenCapturer, InputBackendKind, OverlayLink, OverlayState, PictureSize,
-    PlatformError, detect_display_server, detect_input_backend, list_displays_detailed,
+    GhostPreview, GhostTarget, H264ScreenCapturer, InputBackendKind, MissingSource, OverlayLink, OverlayState,
+    PictureSize, PlatformError, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicyHandle, Unavailable,
+    WindowSnapshotPublisher, WindowSourceUnavailable, WindowTracker, detect_display_server, detect_input_backend,
+    list_displays_detailed, session_window_tracker,
 };
 use opendyv_protocol::{
     ClientEvent, CloseReason, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming,
@@ -37,6 +39,8 @@ use opendyv_transceiver::{
 };
 pub use shutdown::ShutdownReason;
 use shutdown::{Interrupts, SessionEnd};
+
+use crate::preferences::PrivacyOptions;
 
 const MAX_PENDING_EVENTS: usize = 64;
 const MAX_PENDING_EVENT_BYTES: usize = 512 * 1024;
@@ -76,6 +80,7 @@ pub struct RunOptions {
     pub desktop_overlay: bool,
     /// The session runs in the launcher, whose preview shows the annotations too.
     pub launcher: bool,
+    pub privacy: PrivacyOptions,
     pub no_audio: bool,
     pub audio_summary: bool,
     pub outbound_audio_summary: bool,
@@ -127,6 +132,9 @@ pub enum SessionEvent {
     ScreenOverlay {
         state: ScreenOverlay,
         line: String,
+    },
+    Privacy {
+        paused: Option<Unavailable>,
     },
     Log(String),
     Error(String),
@@ -360,6 +368,7 @@ struct EventLoopConfig {
     startup_timing: Option<StartupTiming>,
     redactor: TokenRedactor,
     end: SessionEnd,
+    privacy: Option<PrivacyPolicyHandle>,
     #[cfg(test)]
     confirm_observer: Option<mpsc::UnboundedSender<String>>,
 }
@@ -397,7 +406,8 @@ impl EventLoopConfig {
             | SessionEvent::Action { .. }
             | SessionEvent::Ended { .. }
             | SessionEvent::TaskFinished { .. }
-            | SessionEvent::ScreenOverlay { .. } => event,
+            | SessionEvent::ScreenOverlay { .. }
+            | SessionEvent::Privacy { .. } => event,
         };
         observe(event);
     }
@@ -406,6 +416,16 @@ impl EventLoopConfig {
         if !self.quiet_stdout {
             println!("{line}");
         }
+    }
+
+    fn privacy_paused(&self, paused: Option<Unavailable>) {
+        match paused {
+            Some(reason) => {
+                self.print_line(format_args!("[privacy] {reason}; sending curtain frames until it recovers"))
+            }
+            None => self.print_line(format_args!("[privacy] mask sources recovered; sending masked frames again")),
+        }
+        self.emit(SessionEvent::Privacy { paused });
     }
 
     fn prompt(&self, text: fmt::Arguments<'_>) {
@@ -636,10 +656,12 @@ struct SessionCapture {
 }
 
 impl SessionCapture {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         target: ExecutorConfig,
         preview: GhostPreview,
         overlay: (Arc<OverlayState>, Option<OverlayLink>),
+        privacy: Arc<PrivacyMaskProvider>,
         max_width: u32,
         fps: u32,
         cancel: &AtomicBool,
@@ -649,14 +671,26 @@ impl SessionCapture {
             Some(ghost) => ghost.open_capture(max_width, fps, preview)?,
             None => H264ScreenCapturer::open_display_cancellable(&display, max_width, fps, Some(cancel))?,
         };
+        Self::start(video, display, target.ghost.is_some(), overlay, privacy, cancel)
+    }
+
+    fn start(
+        video: H264ScreenCapturer,
+        display: DisplayInfo,
+        ghost: bool,
+        overlay: (Arc<OverlayState>, Option<OverlayLink>),
+        privacy: Arc<PrivacyMaskProvider>,
+        cancel: &AtomicBool,
+    ) -> Result<Self, PlatformError> {
         let mut capture = Self { video, display };
+        capture.video.set_privacy(privacy);
         let (overlay, desktop) = overlay;
         capture.video.set_annotations(overlay);
         if let Some(link) = desktop {
             capture.video.set_desktop_overlay(link);
         }
         let frame = capture.frame(cancel)?;
-        if target.ghost.is_some() && (frame.width, frame.height) != (capture.display.width, capture.display.height) {
+        if ghost && (frame.width, frame.height) != (capture.display.width, capture.display.height) {
             info!(
                 "Scaling ghost desktop {}x{} to {}x{} for H.264 video",
                 capture.display.width, capture.display.height, frame.width, frame.height
@@ -712,21 +746,32 @@ impl CaptureHandle {
                 if flag.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                let mut capture =
-                    open(&flag).context("cannot start screen capture, check permissions or use --no-video")?;
+                let mut capture = match open(&flag) {
+                    Err(_) if flag.load(Ordering::Acquire) => return Ok(()),
+                    opened => opened.context("cannot start screen capture, check permissions or use --no-video")?,
+                };
                 let mut result = Ok(());
                 if ready_tx.send(()).is_ok() && wake_rx.recv().is_ok() {
+                    let mut held = None;
+                    let mut sent_fail_closed = None;
                     while !flag.load(Ordering::Acquire) {
                         let tick = Instant::now();
-                        let frame = capture.frame(&flag);
+                        let frame = held.take().map_or_else(|| capture.frame(&flag), Ok);
                         if flag.load(Ordering::Acquire) {
                             break;
                         }
                         match frame {
-                            Ok(frame) => match frame_tx.try_send(frame) {
-                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                                Err(mpsc::error::TrySendError::Closed(_)) => break,
-                            },
+                            Ok(frame) => {
+                                let fail_closed = frame.fail_closed;
+                                match frame_tx.try_send(frame) {
+                                    Ok(()) => sent_fail_closed = fail_closed,
+                                    Err(mpsc::error::TrySendError::Full(frame)) if fail_closed != sent_fail_closed => {
+                                        held = Some(frame);
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                }
+                            }
                             Err(err) => {
                                 result = Err(anyhow!("screen capture stopped: {err}"));
                                 break;
@@ -785,6 +830,112 @@ impl Drop for CaptureHandle {
     }
 }
 
+const MIN_WINDOW_REFRESH: Duration = Duration::from_millis(5);
+const UNUSABLE_PREFERENCES: &str = "The privacy preferences cannot be used, so the session did not start. `opendyv \
+                                    doctor` reports why in `privacy.preferences.error`";
+const GHOST_WINDOWS: &str = "--ghost sessions do not track windows yet";
+
+struct SessionPrivacy {
+    provider: Arc<PrivacyMaskProvider>,
+    _windows: Option<WindowRefresh>,
+}
+
+impl SessionPrivacy {
+    async fn bind(
+        options: &PrivacyOptions,
+        tracker: Result<Box<dyn WindowTracker>, String>,
+        display: &DisplayInfo,
+        fps: u32,
+    ) -> Result<Self> {
+        let publisher = WindowSnapshotPublisher::new();
+        let policy = options.policy_handle().map_err(|_| anyhow!(UNUSABLE_PREFERENCES))?;
+        let mut provider = PrivacyMaskProvider::new(policy);
+        if tracker.is_ok() {
+            provider = provider.with_windows(publisher.clone());
+        }
+        let provider = Arc::new(provider);
+        if let Err(missing) = provider.check_shields() {
+            bail!("{}", refusal(missing, None));
+        }
+        let tracker = match tracker {
+            Ok(tracker) if provider.needs_windows(Instant::now()) => {
+                let publisher = publisher.clone();
+                Ok(tokio::task::spawn_blocking(move || {
+                    publisher.refresh(tracker.as_ref());
+                    tracker
+                })
+                .await?)
+            }
+            other => other,
+        };
+        if let Err(missing) = provider.check_sources(display, fps) {
+            bail!("{}", refusal(missing, tracker.as_ref().err()));
+        }
+        let windows = match tracker {
+            Ok(tracker) => {
+                Some(WindowRefresh::spawn(tracker, publisher, Arc::clone(&provider), window_refresh_period(fps))?)
+            }
+            Err(_) => None,
+        };
+        Ok(Self { provider, _windows: windows })
+    }
+}
+
+fn window_refresh_period(fps: u32) -> Duration {
+    (Duration::from_secs(1) / fps.max(1) / 2).max(MIN_WINDOW_REFRESH)
+}
+
+fn refusal(missing: MissingSource, no_tracker: Option<&String>) -> String {
+    let (missing, fix) = match (missing, no_tracker) {
+        (MissingSource::Windows(WindowSourceUnavailable::Missing), Some(reason)) => {
+            (MissingSource::Windows(WindowSourceUnavailable::Failed(reason.clone())), "remove those rules and presets")
+        }
+        (missing @ MissingSource::Windows(_), _) => (missing, "remove those rules and presets"),
+        (missing @ MissingSource::Shield { .. }, _) => (missing, "turn that shield off"),
+    };
+    format!(
+        "The privacy policy cannot be enforced here, so the session did not start: {missing}. To share the screen, \
+         {fix} in the active privacy profile or choose the Default profile; region masks and spotlights need no \
+         extra source"
+    )
+}
+
+struct WindowRefresh {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WindowRefresh {
+    fn spawn(
+        tracker: Box<dyn WindowTracker>,
+        publisher: WindowSnapshotPublisher,
+        provider: Arc<PrivacyMaskProvider>,
+        period: Duration,
+    ) -> Result<Self> {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let thread = thread::Builder::new()
+            .name("opendyv-windows".into())
+            .spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(period) {
+                    if provider.needs_windows(Instant::now()) {
+                        publisher.refresh(tracker.as_ref());
+                    }
+                }
+            })
+            .context("failed to spawn the window tracking worker")?;
+        Ok(Self { stop: Some(stop), thread: Some(thread) })
+    }
+}
+
+impl Drop for WindowRefresh {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            join_thread_on_drop(thread);
+        }
+    }
+}
+
 async fn connect_with_capture<S, C: ScreenCapturer, F: Future<Output = ()>>(
     no_video: bool,
     interval: Duration,
@@ -825,7 +976,6 @@ async fn connect_with_capture<S, C: ScreenCapturer, F: Future<Output = ()>>(
     result.map(|_| None)
 }
 
-#[cfg(unix)]
 fn join_thread_on_drop(handle: JoinHandle<()>) {
     match tokio::runtime::Handle::try_current() {
         Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -3500,19 +3650,63 @@ struct SessionVideo<'a> {
     pending_write: Option<Pin<Box<dyn Future<Output = Result<()>> + Send>>>,
     open: bool,
     prefer_audio: bool,
-    sending: Option<PictureSize>,
+    sending: Option<Sending>,
     picture: Option<PictureSize>,
     shown: &'a (dyn Fn(PictureSize) + Sync),
+    privacy: Option<VideoPrivacy<'a>>,
+}
+
+struct Sending {
+    picture: PictureSize,
+    keyframe_epoch: Option<u64>,
+}
+
+struct VideoPrivacy<'a> {
+    health: &'a PrivacyHealth,
+    paused: Option<Unavailable>,
+    report: &'a (dyn Fn(Option<Unavailable>) + Sync),
+}
+
+impl VideoPrivacy<'_> {
+    fn admits(&mut self, frame: &EncodedVideoFrame) -> bool {
+        if frame.fail_closed != self.paused {
+            self.paused = frame.fail_closed;
+            (self.report)(frame.fail_closed);
+        }
+        let epoch = self.health.protect_epoch();
+        if frame.protect_epoch < epoch {
+            debug!(frame_epoch = frame.protect_epoch, epoch, "Dropping a video frame encoded before protection grew");
+            return false;
+        }
+        true
+    }
 }
 
 impl<'a> SessionVideo<'a> {
     fn new(frames: &'a mut mpsc::Receiver<EncodedVideoFrame>, shown: &'a (dyn Fn(PictureSize) + Sync)) -> Self {
-        Self { frames, pending_write: None, open: true, prefer_audio: false, sending: None, picture: None, shown }
+        Self {
+            frames,
+            pending_write: None,
+            open: true,
+            prefer_audio: false,
+            sending: None,
+            picture: None,
+            shown,
+            privacy: None,
+        }
+    }
+
+    fn with_privacy(mut self, health: &'a PrivacyHealth, report: &'a (dyn Fn(Option<Unavailable>) + Sync)) -> Self {
+        self.privacy = Some(VideoPrivacy { health, paused: None, report });
+        self
     }
 
     fn start_write(&mut self, session: &impl SessionTransport, frame: EncodedVideoFrame) {
         debug_assert!(self.pending_write.is_none());
-        self.sending = Some(PictureSize { width: frame.width, height: frame.height });
+        self.sending = Some(Sending {
+            picture: PictureSize { width: frame.width, height: frame.height },
+            keyframe_epoch: frame.is_keyframe.then_some(frame.protect_epoch),
+        });
         self.pending_write = Some(Box::pin(session.push_video_frame(frame)));
     }
 
@@ -3520,18 +3714,23 @@ impl<'a> SessionVideo<'a> {
         if let Some(write) = &mut self.pending_write {
             let result = write.await;
             self.pending_write = None;
-            if let Some(picture) = self.sending.take().filter(|_| result.is_ok())
-                && self.picture.replace(picture) != Some(picture)
-            {
-                (self.shown)(picture);
+            if let Some(sent) = self.sending.take().filter(|_| result.is_ok()) {
+                if let (Some(epoch), Some(privacy)) = (sent.keyframe_epoch, &self.privacy) {
+                    privacy.health.record_keyframe_written(epoch);
+                }
+                if self.picture.replace(sent.picture) != Some(sent.picture) {
+                    (self.shown)(sent.picture);
+                }
             }
             VideoActivity::Written(result)
         } else {
-            match self.frames.recv().await {
-                Some(frame) => VideoActivity::Frame(frame),
-                None => {
+            loop {
+                let Some(frame) = self.frames.recv().await else {
                     self.open = false;
-                    VideoActivity::Closed
+                    return VideoActivity::Closed;
+                };
+                if self.privacy.as_mut().is_none_or(|privacy| privacy.admits(&frame)) {
+                    return VideoActivity::Frame(frame);
                 }
             }
         }
@@ -3970,7 +4169,11 @@ where
         executor.set_picture_size(picture);
         config.emit(SessionEvent::Picture { width: picture.width, height: picture.height });
     };
+    let paused = |paused: Option<Unavailable>| config.privacy_paused(paused);
     let mut video = SessionVideo::new(frame_rx, &shown);
+    if let Some(policy) = &config.privacy {
+        video = video.with_privacy(policy.health(), &paused);
+    }
     let mut busy = BusySession {
         session,
         config: &config,
@@ -4684,30 +4887,38 @@ async fn run_on_desktop(
     end: &SessionEnd,
 ) -> Result<()> {
     let on_desktop = ghost.is_none();
-    let (config, preview) = match ghost {
+    let (config, preview, launcher) = match ghost {
         Some((desktop, ghost)) => {
-            let target = match desktop {
-                Some(desktop) => {
-                    for (i, argv) in ghost.launch.iter().enumerate() {
-                        tokio::select! {
-                            biased;
-                            _ = &mut shutdown => return Ok(()),
-                            _ = tokio::task::yield_now() => {}
-                        }
-                        desktop.launch(argv).map_err(|err| anyhow!("--launch #{} failed: {err}", i + 1))?;
-                    }
-                    desktop.target().clone()
-                }
+            let target = match &desktop {
+                Some(desktop) => desktop.target().clone(),
                 None => ghost.attached.context("missing attached ghost desktop")?,
             };
-            (target.executor_config(opts.dry_run), ghost.preview)
+            (target.executor_config(opts.dry_run), ghost.preview, desktop.map(|desktop| (desktop, ghost.launch)))
         }
         None => {
             let force_backend = (!opts.dry_run).then(|| detect_input_backend(detect_display_server()));
             let display = session_display(force_backend, opts.no_video, list_displays_detailed())?;
-            (ExecutorConfig { dry_run: opts.dry_run, display, ghost: None, force_backend }, GhostPreview::default())
+            let config = ExecutorConfig { dry_run: opts.dry_run, display, ghost: None, force_backend };
+            (config, GhostPreview::default(), None)
         }
     };
+    let fps = opts.fps.max(1);
+    let tracker = if on_desktop { session_window_tracker() } else { Err(GHOST_WINDOWS.into()) };
+    let privacy = tokio::select! {
+        biased;
+        _ = &mut shutdown => return Ok(()),
+        privacy = SessionPrivacy::bind(&opts.privacy, tracker, &config.display, fps) => privacy?,
+    };
+    if let Some((desktop, launch)) = launcher {
+        for (i, argv) in launch.iter().enumerate() {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => return Ok(()),
+                _ = tokio::task::yield_now() => {}
+            }
+            desktop.launch(argv).map_err(|err| anyhow!("--launch #{} failed: {err}", i + 1))?;
+        }
+    }
     let primary = &config.display;
     let overlay = hooks.as_ref().map(|hooks| hooks.overlay.clone()).unwrap_or_default();
     let executor = DesktopCommandExecutor::new(config.clone(), Arc::clone(&overlay))?;
@@ -4754,13 +4965,13 @@ async fn run_on_desktop(
     };
 
     let (frame_tx, mut frame_rx) = mpsc::channel(4);
-    let fps = opts.fps.max(1);
     let annotations = (Arc::clone(&overlay), desktop_overlay.as_ref().map(DesktopOverlay::link));
+    let provider = Arc::clone(&privacy.provider);
     let startup = connect_with_capture(
         opts.no_video,
         Duration::from_secs_f64(1.0 / f64::from(fps)),
         frame_tx,
-        move |cancel| SessionCapture::open(config, preview, annotations, opts.max_width, fps, cancel),
+        move |cancel| SessionCapture::open(config, preview, annotations, provider, opts.max_width, fps, cancel),
         async |shutdown| {
             SkydiveSession::connect_cancellable(creds, cfg, shutdown)
                 .await
@@ -4785,6 +4996,7 @@ async fn run_on_desktop(
         redactor: TokenRedactor(Some(creds.clone())),
         quiet_stdout: hooks.as_ref().is_some_and(|hooks| hooks.quiet_stdout),
         end: end.clone(),
+        privacy: Some(privacy.provider.policy().clone()),
         ..Default::default()
     };
     loop_config
@@ -4921,6 +5133,7 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     mod ghost;
     mod inbound_audio;
+    mod privacy;
     mod recording;
     mod screen_overlay;
 
@@ -5425,6 +5638,7 @@ pub(crate) mod tests {
             captured_at: Instant::now(),
             duration: Duration::from_millis(250),
             protect_epoch: 0,
+            fail_closed: None,
         }
     }
 
@@ -7382,6 +7596,7 @@ pub(crate) mod tests {
             captured_at: Instant::now(),
             duration: Duration::from_millis(33),
             protect_epoch: 0,
+            fail_closed: None,
         }
     }
 
@@ -12797,6 +13012,7 @@ pub(crate) mod tests {
                     is_keyframe: true,
                     captured_at: Instant::now(),
                     protect_epoch: 0,
+                    fail_closed: None,
                 };
                 if frame_tx.send(frame).await.is_err() {
                     break;

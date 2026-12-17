@@ -111,6 +111,22 @@ pub struct CliPrivacy {
     pub restrictions: Vec<PolicyEdit>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PrivacyOptions {
+    pub cli: CliPrivacy,
+    pub preferences: Option<Preferences>,
+}
+
+impl PrivacyOptions {
+    pub fn policy_handle(&self) -> anyhow::Result<PrivacyPolicyHandle> {
+        let preferences = match &self.preferences {
+            Some(preferences) => preferences.clone(),
+            None => Preferences::load(&preferences_path()?)?.unwrap_or_default(),
+        };
+        Ok(preferences.policy_handle(&self.cli)?)
+    }
+}
+
 impl Preferences {
     pub fn load(path: &Path) -> Result<Option<Self>, PreferencesError> {
         read_private(path)?.map(|bytes| Self::parse(path, &bytes)).transpose()

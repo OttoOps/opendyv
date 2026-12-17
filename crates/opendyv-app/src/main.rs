@@ -298,6 +298,7 @@ impl SessionFlags {
             no_video: self.no_video,
             desktop_overlay: !self.no_desktop_overlay,
             launcher: false,
+            privacy: Default::default(),
             no_audio,
             audio_summary: self.audio_summary,
             outbound_audio_summary: self.outbound_audio_summary,

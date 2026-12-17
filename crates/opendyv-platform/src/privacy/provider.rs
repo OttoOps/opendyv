@@ -413,6 +413,10 @@ impl MaskStage {
         Some(set)
     }
 
+    pub(crate) fn fail_closed(&self) -> Option<Unavailable> {
+        self.fail_closed
+    }
+
     fn fail_closed_transition(&mut self, next: Option<Unavailable>) {
         if next == self.fail_closed {
             return;
