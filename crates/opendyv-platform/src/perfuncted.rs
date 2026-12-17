@@ -564,9 +564,8 @@ impl Perfuncted {
             if !wayland {
                 return Err(input_error("Perfuncted cannot guarantee release of X11 holds after disconnect"));
             }
-            guarded()?;
-            return Self::hold(display, cmd, held.as_mut().expect("native Wayland script initialized"), script_cancel)
-                .await;
+            let script = held.as_mut().expect("native Wayland script initialized");
+            return Self::hold(display, cmd, script, script_cancel, &guarded).await;
         }
         if let Some(script) = held {
             script.command(Record::Info, script_cancel).await?;
@@ -647,6 +646,7 @@ impl Perfuncted {
         cmd: &CommandBody,
         script: &mut Script,
         cancellation: script::Cancellation<'_>,
+        guarded: &(dyn Fn() -> Result<(), PlatformError> + Sync),
     ) -> Result<(), PlatformError> {
         let name = cmd.key.as_deref().unwrap_or_default();
         if cmd.button.is_some() || mouse_button(Some(name.trim())).is_ok() {
@@ -658,6 +658,7 @@ impl Perfuncted {
             return Err(input_error("key is already held by the Perfuncted session"));
         }
         cancellation.session.check_display(display, cancellation).await?;
+        guarded()?;
         script.command(Record::Down(key), cancellation).await
     }
 
@@ -2201,6 +2202,17 @@ esac
             assert_eq!(pf.pf_input(), expected);
             pf.backend.cancel().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn wayland_holds_stay_unsent_once_the_terminal_signal_keys_came_back_on() {
+        let (pf, _socket) = FakePf::wayland("guarded-hold");
+        let selected = monitor(1, "test", 0, 800, 600);
+        pf.run(&selected, r#"{"type":"hold","key":"ctrl"}"#).await.unwrap();
+        let hold = serde_json::from_str(r#"{"type":"hold","key":"c"}"#).unwrap();
+        let err = pf.backend.execute_guarded(&selected, &hold, None, &|| false).await.unwrap_err();
+        assert!(err.to_string().contains("came back on"), "{err}");
+        assert!(!pf.pf_input().iter().any(|line| line.contains("{c down}")), "{:?}", pf.pf_input());
     }
 
     #[tokio::test]

@@ -246,6 +246,12 @@ pub(crate) trait InputDriver {
     /// Returns true if `key` maps to a native press/release key on this backend, or false if the
     /// backend requires an atomic `Direction::Click` (e.g. Windows unmapped `Key::Unicode` or
     /// shifted evdev/EIS keys).
+    /// Whether a key reaches the desktop as the character it names in the desktop's keyboard layout,
+    /// rather than as the key in its place on a US-QWERTY keyboard.
+    fn keys_follow_layout(&self) -> bool {
+        true
+    }
+
     fn supports_split_key_click(&self, _key: Key) -> bool {
         true
     }
@@ -847,9 +853,9 @@ impl WorkerState {
         }
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
         recheck_held_keys(driver, &mut self.held, &self.signal_keys);
-        let during = self.signal_keys.before(cmd, &self.held.keys(driver))?;
+        let during = self.signal_keys.before(cmd, &self.held.keys(driver), driver.keys_follow_layout())?;
         let result = execute_on_driver(driver, &self.display, self.coord_mode, &mut self.held, cmd, &guard);
-        self.signal_keys.after(&self.held.keys(driver), during);
+        self.signal_keys.after(&self.held.keys(driver), driver.keys_follow_layout(), during);
         result
     }
 
@@ -870,7 +876,7 @@ impl WorkerState {
         let invalidated = driver.take_invalidated_holds();
         self.held.apply_invalidation(invalidated);
         let result = release_all_on_driver(driver, &mut self.held, pass_kind);
-        self.signal_keys.after(&self.held.keys(driver), None);
+        self.signal_keys.after(&self.held.keys(driver), driver.keys_follow_layout(), None);
         result
     }
 }
@@ -879,7 +885,7 @@ impl WorkerState {
 /// and lets the terminal's signal keys come back once no held key repeats one.
 fn recheck_held_keys(driver: &mut dyn InputDriver, held: &mut HeldState, signal_keys: &SignalKeys) {
     held.apply_invalidation(driver.take_invalidated_holds());
-    signal_keys.after(&held.keys(driver), None);
+    signal_keys.after(&held.keys(driver), driver.keys_follow_layout(), None);
 }
 
 fn run_input_worker(
@@ -1407,10 +1413,10 @@ impl DesktopCommandExecutor {
 
         #[cfg(target_os = "linux")]
         if let Some(perfuncted) = &self.perfuncted {
-            let during = self.signal_keys.before(cmd, &perfuncted_keys(perfuncted).await)?;
+            let during = self.signal_keys.before(cmd, &perfuncted_keys(perfuncted).await, true)?;
             let still_guarded = || during.as_ref().is_none_or(signal_keys::Suspension::holds);
             let result = perfuncted.execute_guarded(&self.config.display, cmd, cancellation, &still_guarded).await;
-            self.signal_keys.after(&perfuncted_keys(perfuncted).await, during);
+            self.signal_keys.after(&perfuncted_keys(perfuncted).await, true, during);
             return result;
         }
 
