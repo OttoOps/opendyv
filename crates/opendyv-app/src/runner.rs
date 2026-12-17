@@ -465,6 +465,11 @@ impl EventLoopConfig {
         self.emit(SessionEvent::Privacy { paused, curtain });
     }
 
+    /// Whether the curtain was lowered after `at`, so a batch received before then was cut off.
+    fn curtain_lowered_since(&self, at: Instant) -> bool {
+        self.privacy.as_ref().and_then(|policy| policy.load().resumed_at()).is_some_and(|resumed| resumed > at)
+    }
+
     /// Records a command the privacy gate refused or asked about, on this machine only.
     fn privacy_audit(&self, seq: u64, kind: &CommandKind, action: PrivacyAction, detail: BlockDetail) {
         let title = detail.title.filter(|_| self.audit_window_titles);
@@ -939,6 +944,7 @@ const FLAGS_ONLY_RESTRICT: &str = "Privacy flags only add restrictions to the ac
 pub(crate) struct SessionPrivacy {
     provider: Arc<PrivacyMaskProvider>,
     _windows: Option<WindowRefresh>,
+    _curtain: Option<crate::preferences::CurtainBinding>,
 }
 
 impl SessionPrivacy {
@@ -954,9 +960,12 @@ impl SessionPrivacy {
             PrivacyError::Flag { .. } => anyhow!("{UNUSABLE_FLAGS}: {error}. {FLAGS_ONLY_RESTRICT}"),
             PrivacyError::Preferences(_) | PrivacyError::Profile(_) => anyhow!(UNUSABLE_PREFERENCES),
         })?;
-        if let Some(curtain) = &options.launcher_curtain {
-            curtain.bind(&policy).map_err(|refusal| anyhow!("Cannot raise the privacy curtain: {refusal}"))?;
-        }
+        let curtain = options
+            .launcher_curtain
+            .as_ref()
+            .map(|curtain| curtain.bind(&policy))
+            .transpose()
+            .map_err(|refusal| anyhow!("Cannot raise the privacy curtain: {refusal}"))?;
         let mut provider = PrivacyMaskProvider::new(policy);
         if tracker.is_ok() {
             provider = provider.with_windows(publisher.clone());
@@ -1001,7 +1010,7 @@ impl SessionPrivacy {
             }
             Err(_) => None,
         };
-        Ok(Self { provider, _windows: windows })
+        Ok(Self { provider, _windows: windows, _curtain: curtain })
     }
 
     /// The input gate's view of this policy, which shares the capture's mask provider.
@@ -4819,7 +4828,18 @@ where
                     }
                     config.action(command_seq, cmd);
                     let start_at = Instant::now();
-                    let mut res = if matches!(cmd.kind, CommandKind::Stop | CommandKind::Hangup) {
+                    let mut res = if !bypasses_batch_suppression(&cmd.kind)
+                        && cmd.kind != CommandKind::TaskFinish
+                        && config.curtain_lowered_since(received_at)
+                    {
+                        batch_failed = true;
+                        let refused = refused_result(&u.id, BlockReason::CurtainActive);
+                        if let Some(code) = refused.error.as_deref().and_then(privacy_block_code) {
+                            let action = PrivacyAction::Refused(code.to_owned());
+                            config.privacy_audit(command_seq, &cmd.kind, action, BlockDetail::default());
+                        }
+                        refused
+                    } else if matches!(cmd.kind, CommandKind::Stop | CommandKind::Hangup) {
                         busy.audio.signal_stop();
                         terminal_executed = true;
                         executor.execute_cancellable(&u.id, cmd, None).await

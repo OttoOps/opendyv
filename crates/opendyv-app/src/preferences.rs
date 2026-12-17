@@ -127,69 +127,82 @@ pub struct LauncherPolicy {
 
 pub type LauncherSlot = Arc<OnceLock<Arc<LauncherPolicy>>>;
 
-/// The launcher's curtain. Before a session binds its policy it holds the launcher's choice, which
-/// the session starts with; once bound it moves that session's curtain as `/curtain` does.
+/// The launcher's curtain. With no session bound it holds the launcher's choice, which each
+/// session starts with; while sessions are bound it moves all of their curtains as `/curtain`
+/// does in one, so a fork's branches go behind it with the launcher's own session.
 #[derive(Debug, Default)]
 pub struct LauncherCurtain(Mutex<CurtainState>);
 
-#[derive(Debug)]
-enum CurtainState {
-    Pending(bool),
-    Bound(PrivacyPolicyHandle),
+#[derive(Debug, Default)]
+struct CurtainState {
+    up: bool,
+    next: u64,
+    bound: Vec<(u64, PrivacyPolicyHandle)>,
 }
 
-impl Default for CurtainState {
-    fn default() -> Self {
-        Self::Pending(false)
+impl CurtainState {
+    fn is_up(&self) -> bool {
+        if self.bound.is_empty() {
+            self.up
+        } else {
+            self.bound.iter().any(|(_, policy)| policy.load().curtain_active())
+        }
     }
 }
 
 impl LauncherCurtain {
     pub fn is_up(&self) -> bool {
-        match &*self.state() {
-            CurtainState::Pending(up) => *up,
-            CurtainState::Bound(policy) => policy.load().curtain_active(),
-        }
+        self.state().is_up()
     }
 
     pub fn is_locked(&self) -> bool {
-        match &*self.state() {
-            CurtainState::Pending(_) => false,
-            CurtainState::Bound(policy) => {
-                let state = policy.load();
-                state.curtain_active() && state.is_locked(&PolicyLock::Curtain)
-            }
-        }
+        self.state().bound.iter().any(|(_, policy)| {
+            let state = policy.load();
+            state.curtain_active() && state.is_locked(&PolicyLock::Curtain)
+        })
     }
 
     pub fn set(&self, up: bool) -> Vec<crate::runner::SessionEvent> {
-        match &mut *self.state() {
-            CurtainState::Pending(pending) => {
-                *pending = up;
-                Vec::new()
-            }
-            CurtainState::Bound(policy) => crate::runner::set_curtain(policy, up),
-        }
+        let mut state = self.state();
+        state.up = up;
+        state.bound.iter().flat_map(|(_, policy)| crate::runner::set_curtain(policy, up)).collect()
     }
 
-    pub(crate) fn bind(&self, policy: &PrivacyPolicyHandle) -> Result<(), PolicyRefusal> {
+    /// Puts a starting session's policy behind the curtain when it is up, and on the switch until
+    /// the returned binding drops.
+    pub(crate) fn bind(self: &Arc<Self>, policy: &PrivacyPolicyHandle) -> Result<CurtainBinding, PolicyRefusal> {
         let mut state = self.state();
-        if matches!(*state, CurtainState::Pending(true)) {
+        if state.is_up() {
             policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session)?;
         }
-        *state = CurtainState::Bound(policy.clone());
-        Ok(())
-    }
-
-    pub fn unbind(&self) {
-        let mut state = self.state();
-        if let CurtainState::Bound(policy) = &*state {
-            *state = CurtainState::Pending(policy.load().curtain_active());
-        }
+        state.next += 1;
+        let id = state.next;
+        state.bound.push((id, policy.clone()));
+        Ok(CurtainBinding { curtain: Arc::clone(self), id })
     }
 
     fn state(&self) -> MutexGuard<'_, CurtainState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A session's place on the launcher's curtain. When the last one drops, the switch keeps the
+/// curtain where that session left it.
+#[derive(Debug)]
+pub(crate) struct CurtainBinding {
+    curtain: Arc<LauncherCurtain>,
+    id: u64,
+}
+
+impl Drop for CurtainBinding {
+    fn drop(&mut self) {
+        let mut state = self.curtain.state();
+        if let Some(index) = state.bound.iter().position(|(id, _)| *id == self.id) {
+            let (_, policy) = state.bound.remove(index);
+            if state.bound.is_empty() {
+                state.up = policy.load().curtain_active();
+            }
+        }
     }
 }
 
@@ -797,10 +810,10 @@ mod tests {
 
     #[test]
     fn the_launcher_curtain_arms_before_a_session_and_follows_the_bound_one() {
-        let curtain = LauncherCurtain::default();
+        let curtain = Arc::new(LauncherCurtain::default());
         assert!(curtain.set(true).is_empty() && curtain.is_up());
         let policy = PrivacyPolicyHandle::default();
-        curtain.bind(&policy).unwrap();
+        let session = curtain.bind(&policy).unwrap();
         assert!(policy.load().curtain_active() && !curtain.is_locked());
         let lowered = curtain.set(false);
         assert!(!policy.load().curtain_active());
@@ -819,12 +832,32 @@ mod tests {
         );
         assert!(policy.load().curtain_active());
 
-        curtain.unbind();
+        drop(session);
         assert!(curtain.is_up() && !curtain.is_locked(), "the next session starts behind the curtain, unlocked");
         let next = PrivacyPolicyHandle::default();
         curtain.set(false);
-        curtain.bind(&next).unwrap();
+        let _next = curtain.bind(&next).unwrap();
         assert!(!next.load().curtain_active());
+    }
+
+    #[test]
+    fn the_launcher_curtain_moves_every_bound_session_and_covers_one_that_starts_behind_it() {
+        let curtain = Arc::new(LauncherCurtain::default());
+        let (first, second, late) =
+            (PrivacyPolicyHandle::default(), PrivacyPolicyHandle::default(), PrivacyPolicyHandle::default());
+        let first_binding = curtain.bind(&first).unwrap();
+        let second_binding = curtain.bind(&second).unwrap();
+        curtain.set(true);
+        assert!(first.load().curtain_active() && second.load().curtain_active());
+        let late_binding = curtain.bind(&late).unwrap();
+        assert!(late.load().curtain_active(), "a session that starts while the curtain is up starts behind it");
+        drop(first_binding);
+        curtain.set(false);
+        assert!(first.load().curtain_active(), "an ended session is off the switch");
+        assert!(!second.load().curtain_active() && !late.load().curtain_active());
+        curtain.set(true);
+        drop((second_binding, late_binding));
+        assert!(curtain.is_up(), "the last session leaves the switch where its curtain stood");
     }
 
     fn rule(id: &str, mode: RuleMode, scope: RuleScope) -> AppRule {
