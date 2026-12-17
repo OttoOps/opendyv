@@ -13,6 +13,8 @@ use super::{
 use crate::PlatformError;
 use crate::display::DisplayInfo;
 use crate::privacy::{Chord, FrameMask, PrivacyMaskProvider, PrivacyPolicy, Segment, Unavailable, WindowScope};
+#[cfg(target_os = "linux")]
+use crate::window_tracking::WindowQuery;
 use crate::window_tracking::{
     ProtectedRect, ProtectedSet, ProtectionReason, ResolveContext, WindowInfo, WindowRect, WindowSnapshot,
 };
@@ -86,6 +88,7 @@ pub struct InputPrivacy {
     pub max_snapshot_age: Duration,
 }
 
+#[derive(Clone)]
 pub(super) enum Pointer {
     At((i32, i32)),
     Unknown,
@@ -98,6 +101,7 @@ impl Pointer {
     }
 }
 
+#[derive(Clone)]
 pub(super) enum Held {
     Known { keys: Vec<Key>, uncertain: bool },
     Deferred,
@@ -124,7 +128,8 @@ impl Held {
 
 /// What the gate knows about the backend: how the driver resolves points, where the pointer is,
 /// and what it holds. `Deferred` parts are checked again on the input worker, which owns the
-/// driver and its held input.
+/// driver and its held input, or under the X11 server grab, which reads the pointer itself.
+#[derive(Clone)]
 pub(crate) struct GateInput {
     pub(super) coord_mode: CoordMode,
     pub(super) pointer: Pointer,
@@ -140,19 +145,74 @@ pub(crate) struct PrivacyGate {
 /// command again, with the pointer and held input it was allowed with, against the state and
 /// clock of that moment.
 pub(crate) struct Approval<'a> {
-    gate: &'a PrivacyGate,
+    gate: &'a Arc<PrivacyGate>,
     cmd: &'a CommandBody,
     input: GateInput,
 }
 
 impl<'a> Approval<'a> {
-    pub(super) fn grant(gate: &'a PrivacyGate, cmd: &'a CommandBody, input: GateInput) -> Result<Self, PlatformError> {
+    pub(super) fn grant(
+        gate: &'a Arc<PrivacyGate>,
+        cmd: &'a CommandBody,
+        input: GateInput,
+    ) -> Result<Self, PlatformError> {
         gate.check(cmd, &input)?;
         Ok(Self { gate, cmd, input })
     }
 
     pub(crate) fn confirm(&self) -> Result<(), PlatformError> {
         self.gate.check(self.cmd, &self.input)
+    }
+
+    /// Whether text goes to the driver one grapheme per call, so the focused window is checked
+    /// before each one.
+    pub(crate) fn per_grapheme(&self) -> bool {
+        self.gate.window_rules_active()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn grab_check(&self) -> GrabCheck {
+        GrabCheck { gate: Arc::clone(self.gate), cmd: self.cmd.clone(), input: self.input.clone() }
+    }
+}
+
+/// The check for input that is sent under an X11 server grab: it runs inside the grab, on the
+/// windows and the pointer read there, so nothing can change between the check and the input.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(crate) struct GrabCheck {
+    gate: Arc<PrivacyGate>,
+    cmd: CommandBody,
+    input: GateInput,
+}
+
+#[cfg(target_os = "linux")]
+impl GrabCheck {
+    pub(super) fn new(gate: Arc<PrivacyGate>, cmd: CommandBody, input: GateInput) -> Self {
+        Self { gate, cmd, input }
+    }
+
+    pub(crate) fn reads_windows(&self) -> bool {
+        self.gate.window_rules_active()
+    }
+
+    /// Checks the command with the pointer read under the grab and, when the grab read them, the
+    /// windows. Without them it checks against the tracker's latest snapshot.
+    pub(crate) fn check(
+        &self,
+        windows: Option<&Result<WindowQuery, String>>,
+        pointer: Option<(i32, i32)>,
+    ) -> Result<(), PlatformError> {
+        let input = GateInput { pointer: pointer.map_or(Pointer::Unknown, Pointer::At), ..self.input.clone() };
+        let read = windows.map(|windows| {
+            let snapshot = match windows {
+                Ok(query) => WindowSnapshot::new(0, query.clone())
+                    .unwrap_or_else(|error| WindowSnapshot::failed(0, query.taken_at, error.to_string())),
+                Err(reason) => WindowSnapshot::failed(0, Instant::now(), reason.as_str()),
+            };
+            Arc::new(snapshot)
+        });
+        self.gate.check_with(&self.cmd, &input, read.as_ref())
     }
 }
 
@@ -183,15 +243,30 @@ impl PrivacyGate {
         Self { privacy, display }
     }
 
-    /// Checks one command against the current policy. When the state it reads changes before the
-    /// check finishes, it checks again, so the verdict holds for the state current at its return.
+    /// Whether the policy needs window data, as app, title and window shield rules do.
+    pub(super) fn window_rules_active(&self) -> bool {
+        self.privacy.provider.needs_windows(Instant::now())
+    }
+
     fn check(&self, cmd: &CommandBody, input: &GateInput) -> Result<(), PlatformError> {
+        self.check_with(cmd, input, None)
+    }
+
+    /// Checks one command against the current policy, with the windows `read` for it or else the
+    /// tracker's latest snapshot. When the state it reads changes before the check finishes, it
+    /// checks again, so the verdict holds for the state current at its return.
+    fn check_with(
+        &self,
+        cmd: &CommandBody,
+        input: &GateInput,
+        read: Option<&Arc<WindowSnapshot>>,
+    ) -> Result<(), PlatformError> {
         if cmd.kind == CommandKind::Release {
             return Ok(());
         }
         for _ in 0..STABLE_PASSES {
             let before = self.stamp();
-            let verdict = self.evaluate(cmd, input);
+            let verdict = self.evaluate(cmd, input, read);
             if self.stamp().same(&before) {
                 return verdict;
             }
@@ -212,7 +287,12 @@ impl PrivacyGate {
         }
     }
 
-    fn evaluate(&self, cmd: &CommandBody, input: &GateInput) -> Result<(), PlatformError> {
+    fn evaluate(
+        &self,
+        cmd: &CommandBody,
+        input: &GateInput,
+        read: Option<&Arc<WindowSnapshot>>,
+    ) -> Result<(), PlatformError> {
         if let Held::Known { uncertain: true, .. } = input.held {
             return blocked(BlockReason::ReleaseUncertain);
         }
@@ -233,7 +313,10 @@ impl PrivacyGate {
         let now = Instant::now();
         let tracking =
             ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now);
-        let snapshot = provider.windows().map(|windows| windows.load());
+        let snapshot = match read {
+            Some(read) => Some(Arc::clone(read)),
+            None => provider.windows().map(|windows| windows.load()),
+        };
         let context = ResolveContext {
             now,
             pixels_at: now,
@@ -475,25 +558,31 @@ fn desktop_delta(raw: (f64, f64), resolved: (i32, i32), mode: CoordMode) -> Resu
     Ok((convert(raw.0)?, convert(raw.1)?))
 }
 
-fn offset(from: (i32, i32), (dx, dy): (i32, i32)) -> Result<(i32, i32), PlatformError> {
+pub(super) fn offset(from: (i32, i32), (dx, dy): (i32, i32)) -> Result<(i32, i32), PlatformError> {
     let overflow = || PlatformError::Input(format!("relative offset ({dx}, {dy}) from cursor {from:?} overflows i32"));
     Ok((from.0.checked_add(dx).ok_or_else(overflow)?, from.1.checked_add(dy).ok_or_else(overflow)?))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use enigo::{Direction, Key};
+    use enigo::{Button, Direction, Key};
     use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandPoint, parse_dsl_line};
 
     use super::super::tests::{DriverEvent, MockDriver, MockDriverState, test_display};
+    #[cfg(target_os = "linux")]
+    use super::super::x11_pointer::X11PointerRoute;
     use super::super::{
         CoordMode, DesktopCommandExecutor, DriverFactory, ExecutorConfig, InputBackendKind, InputDriver,
     };
     use super::InputPrivacy;
+    #[cfg(target_os = "linux")]
+    use crate::capture::{X11DispatchError, X11InputSnapshot, X11VerifiedPointerAction};
+    #[cfg(target_os = "linux")]
+    use crate::display::{DisplayCoordinateSpace, DisplayDiscovery};
     use crate::overlay::OverlayState;
     use crate::privacy::{
         AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DesktopRect, EncodedMask, FrameMask, Hotkey,
@@ -526,6 +615,20 @@ mod tests {
         }
 
         fn with(policy: PrivacyPolicy, dry_run: bool) -> Self {
+            Self::build(policy, dry_run, |config, overlay, factory| {
+                DesktopCommandExecutor::new_with_driver_factory(config, overlay, factory, CoordMode::X11I16)
+            })
+        }
+
+        fn build(
+            policy: PrivacyPolicy,
+            dry_run: bool,
+            executor: impl FnOnce(
+                ExecutorConfig,
+                Arc<OverlayState>,
+                DriverFactory,
+            ) -> Result<DesktopCommandExecutor, crate::PlatformError>,
+        ) -> Self {
             let windows = WindowSnapshotPublisher::new();
             let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap();
             let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(windows.clone()));
@@ -544,10 +647,19 @@ mod tests {
                 force_backend: Some(InputBackendKind::Enigo),
                 privacy: Some(privacy),
             };
-            let overlay = Arc::new(OverlayState::new());
-            let exec =
-                DesktopCommandExecutor::new_with_driver_factory(config, overlay, factory, CoordMode::X11I16).unwrap();
+            let exec = executor(config, Arc::new(OverlayState::new()), factory).unwrap();
             Self { exec, driver, provider, windows, driver_built }
+        }
+
+        /// Fires `then` once, right after the driver's `after`-th event since the call.
+        fn after_event(&self, after: usize, then: impl Fn() + Send + Sync + 'static) {
+            let seen = AtomicUsize::new(0);
+            let hook = move || {
+                if seen.fetch_add(1, Ordering::SeqCst) + 1 == after {
+                    then();
+                }
+            };
+            self.driver.lock().unwrap().on_event = Some(Arc::new(hook));
         }
 
         async fn run(&self, cmd: &CommandBody) -> CommandExecutionResult {
@@ -756,7 +868,7 @@ mod tests {
         assert!(gated.take_events().is_empty());
         let typed = gated.line("type notes").await;
         assert!(typed.ok, "{typed:?}");
-        assert_eq!(gated.take_events(), [DriverEvent::Text("notes".into())]);
+        assert_eq!(gated.take_events(), ["n", "o", "t", "e", "s"].map(|text| DriverEvent::Text(text.into())));
     }
 
     #[tokio::test]
@@ -1026,5 +1138,186 @@ mod tests {
         assert!(gated.line("release").await.ok);
         gated.driver.lock().unwrap().uncertain_hold = false;
         assert!(gated.line("type a").await.ok);
+    }
+
+    #[tokio::test]
+    async fn text_goes_one_grapheme_per_call_only_while_a_window_rule_is_active() {
+        let gated = Gated::new(deny_vault());
+        gated.show(vec![focused(editor()), vault()]);
+        let typed = gated.run(&command("type x", |cmd| cmd.text = Some("ne\u{301}e!".into()))).await;
+        assert!(typed.ok, "{typed:?}");
+        assert_eq!(gated.take_events(), ["n", "e\u{301}", "e", "!"].map(|text| DriverEvent::Text(text.into())));
+        let regions = Gated::new(band());
+        assert!(regions.line("type notes for today").await.ok);
+        assert_eq!(regions.take_events(), ["notes fo", "r today"].map(|text| DriverEvent::Text(text.into())));
+    }
+
+    #[tokio::test]
+    async fn a_focus_change_mid_command_stops_it_before_the_next_event_and_releases_held_input() {
+        let gated = Gated::new(deny_vault());
+        let windows = gated.windows.clone();
+        let steal_focus = move || {
+            windows.publish_query(query(vec![editor(), focused(vault())]));
+        };
+        let shift_up = DriverEvent::Key { key: Key::Shift, direction: Direction::Release };
+
+        gated.show(vec![focused(editor()), vault()]);
+        gated.hold_shift().await;
+        gated.take_events();
+        gated.after_event(1, steal_focus.clone());
+        refused(&gated.line("type notes").await, "denied_app");
+        assert_eq!(gated.take_events(), [DriverEvent::Text("n".into()), shift_up.clone()]);
+
+        gated.show(vec![focused(editor()), vault()]);
+        gated.hold_shift().await;
+        gated.take_events();
+        gated.after_event(1, steal_focus);
+        refused(&gated.line("hotkey ctrl+c").await, "denied_app");
+        assert_eq!(
+            gated.take_events(),
+            [
+                DriverEvent::Key { key: Key::Control, direction: Direction::Press },
+                DriverEvent::Key { key: Key::Control, direction: Direction::Release },
+                shift_up.clone(),
+            ]
+        );
+
+        gated.show(vec![focused(editor()), vault()]);
+        gated.hold_shift().await;
+        gated.take_events();
+        let windows = gated.windows.clone();
+        gated.after_event(2, move || {
+            let moved = window(1, VAULT, VAULT_TITLE, (350, 150, 200, 200));
+            windows.publish_query(query(vec![focused(editor()), moved]));
+        });
+        refused(&gated.run(&drag(Some((200.0, 150.0)), (300.0, 150.0))).await, "denied_app");
+        assert_eq!(
+            gated.take_events(),
+            [
+                DriverEvent::Move { x: 300, y: 200, coord: enigo::Coordinate::Abs },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+                shift_up,
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct Grab {
+        windows: Vec<WindowInfo>,
+        pointer: Option<(i32, i32)>,
+        sent: Vec<X11VerifiedPointerAction>,
+    }
+
+    /// A session whose X11 pointer input goes through a stand-in for the server grab, which
+    /// reads `Grab::windows` and `Grab::pointer` and records each action it would send.
+    #[cfg(target_os = "linux")]
+    fn grabbing(policy: PrivacyPolicy) -> (Gated, Arc<Mutex<Grab>>) {
+        let grab = Arc::new(Mutex::new(Grab::default()));
+        let shared = Arc::clone(&grab);
+        let route: X11PointerRoute = Box::new(move |selected, _, validate| {
+            let mut grab = shared.lock().unwrap();
+            let right = u32::try_from(selected.x).unwrap() + selected.width;
+            let bottom = u32::try_from(selected.y).unwrap() + selected.height;
+            let snapshot = X11InputSnapshot {
+                layout: DisplayDiscovery::with_authority(
+                    vec![selected.clone()],
+                    DisplayCoordinateSpace::Physical,
+                    true,
+                ),
+                crtc: Some((selected.x, selected.y, selected.width, selected.height)),
+                active_outputs: vec![selected.id],
+                root_size: Some((right, bottom)),
+                windows: Some(Ok(query(grab.windows.clone()))),
+            };
+            let action = validate(&snapshot, grab.pointer)
+                .map_err(|error| X11DispatchError { error, unreleased_button: None })?;
+            grab.sent.push(action);
+            Ok(())
+        });
+        let gated = Gated::build(policy, false, move |config, overlay, factory| {
+            DesktopCommandExecutor::new_with_x11_route(config, overlay, factory, CoordMode::X11I16, route)
+        });
+        (gated, grab)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn x11_pointer_input_under_a_window_rule_goes_through_the_grab_and_never_the_driver() {
+        let (gated, grab) = grabbing(deny_vault());
+        gated.show(vec![focused(editor()), vault()]);
+        {
+            let mut grab = grab.lock().unwrap();
+            grab.windows = vec![focused(editor()), vault()];
+            grab.pointer = Some((300, 200));
+        }
+        gated.point_at(1200, 200);
+        let commands = [
+            parse_dsl_line("click 200,150").unwrap(),
+            command("click", |cmd| cmd.action = Some("double".into())),
+            parse_dsl_line("move 400,300").unwrap(),
+            relative(50.0, 0.0),
+            drag(Some((200.0, 150.0)), (300.0, 250.0)),
+            drag(None, (250.0, 150.0)),
+            parse_dsl_line("scroll -120,40").unwrap(),
+        ];
+        for cmd in &commands {
+            let result = gated.run(cmd).await;
+            assert!(result.ok, "{cmd:?}: {result:?}");
+        }
+        let held = gated.line("hold left").await;
+        assert!(!held.ok && !held.error.as_deref().unwrap().starts_with("blocked_by_privacy_policy"), "{held:?}");
+        let bounds = (100, 50, 2019, 1129);
+        assert_eq!(
+            grab.lock().unwrap().sent,
+            [
+                X11VerifiedPointerAction::Click { position: Some((300, 200)), bounds, button: 1, repeat: 1 },
+                X11VerifiedPointerAction::Click { position: None, bounds, button: 1, repeat: 2 },
+                X11VerifiedPointerAction::Move { x: 500, y: 350, verify_destination: false },
+                X11VerifiedPointerAction::Move { x: 350, y: 200, verify_destination: true },
+                X11VerifiedPointerAction::Drag { from_x: 300, from_y: 200, to_x: 400, to_y: 300, button: 1 },
+                X11VerifiedPointerAction::Drag { from_x: 300, from_y: 200, to_x: 350, to_y: 200, button: 1 },
+                X11VerifiedPointerAction::Scroll { bounds, dy: -1, dx: 1 },
+            ]
+        );
+        let driver = gated.driver.lock().unwrap();
+        assert!(driver.events.is_empty(), "{:?}", driver.events);
+        assert_eq!(driver.location_reads, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_grab_refuses_by_the_windows_and_pointer_it_reads_and_releases_held_input() {
+        let (gated, grab) = grabbing(deny_vault());
+        gated.show(vec![focused(editor())]);
+        {
+            let mut grab = grab.lock().unwrap();
+            grab.windows = vec![focused(editor()), vault()];
+            grab.pointer = Some((1200, 200));
+        }
+        gated.point_at(300, 200);
+        gated.hold_shift().await;
+        gated.take_events();
+        let reads = gated.driver.lock().unwrap().location_reads;
+        refused(&gated.line("click 1100,150").await, "denied_app");
+        assert_eq!(gated.take_events(), SHIFT_HELD[1..]);
+        for cmd in [
+            parse_dsl_line("click").unwrap(),
+            parse_dsl_line("scroll -120,0").unwrap(),
+            relative(-900.0, 0.0),
+            drag(Some((200.0, 150.0)), (1100.0, 150.0)),
+            drag(None, (200.0, 150.0)),
+        ] {
+            refused(&gated.run(&cmd).await, "denied_app");
+        }
+        assert!(grab.lock().unwrap().sent.is_empty());
+        assert!(gated.take_events().is_empty());
+        assert_eq!(gated.driver.lock().unwrap().location_reads, reads);
+
+        let (regions, grab) = grabbing(band());
+        assert!(regions.line("click 100,100").await.ok);
+        assert!(!regions.take_events().is_empty());
+        assert!(grab.lock().unwrap().sent.is_empty());
     }
 }

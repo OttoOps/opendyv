@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, Notify, OnceCell};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::capture::{X11DispatchError, X11InputSnapshot, X11VerifiedPointerAction};
-use crate::input::{Approval, CommandCancellation, DiscoverDisplays, wait_for_command_cancellation};
+use crate::input::{Approval, CommandCancellation, DiscoverDisplays, GrabCheck, wait_for_command_cancellation};
 use crate::{DisplayInfo, DisplayServer, PlatformError};
 
 mod script;
@@ -63,7 +63,14 @@ impl X11PointerRequest {
 }
 
 type X11PointerDispatch = Arc<
-    dyn Fn(String, DisplayInfo, X11PointerRequest, Instant, Arc<AtomicBool>) -> Result<(), X11DispatchError>
+    dyn Fn(
+            String,
+            DisplayInfo,
+            X11PointerRequest,
+            Instant,
+            Arc<AtomicBool>,
+            Option<GrabCheck>,
+        ) -> Result<(), X11DispatchError>
         + Send
         + Sync,
 >;
@@ -186,14 +193,15 @@ impl Perfuncted {
             selected_output: std::sync::OnceLock::new(),
             script: Mutex::new(None),
             turn: Mutex::new(()),
-            x11_pointer: Arc::new(|display, selected, request, deadline, cancelled| {
+            x11_pointer: Arc::new(|display, selected, request, deadline, cancelled, check| {
                 crate::capture::x11_dispatch_pointer(
                     &display,
                     selected.id,
                     request.needs_pointer(),
+                    check.as_ref().is_some_and(GrabCheck::reads_windows),
                     deadline,
                     cancelled,
-                    |snapshot, pointer| validate_x11_pointer_dispatch(snapshot, pointer, &selected, request),
+                    |snapshot, pointer| verify_x11_pointer(snapshot, pointer, &selected, request, check.as_ref()),
                 )
             }),
             x11_release: Arc::new(|display, button| crate::capture::release_x11_button(&display, button)),
@@ -378,6 +386,11 @@ impl Perfuncted {
     }
 
     /// The names of the keys the session holds down.
+    /// Whether pointer input goes through the X11 grab, which reads the pointer itself.
+    pub(crate) fn reads_x11_pointer(&self) -> bool {
+        matches!(self.target, Target::X11(_))
+    }
+
     pub(crate) async fn held_keys(&self) -> Vec<String> {
         self.script.lock().await.as_ref().map(|script| script.held.clone()).unwrap_or_default()
     }
@@ -612,7 +625,8 @@ impl Perfuncted {
         {
             if let Some(request) = plan_x11_pointer(display, cmd, modern)? {
                 script_cancel.approval.map_or(Ok(()), Approval::confirm)?;
-                self.dispatch_x11_pointer(display, request, cancellation, start_epoch).await?;
+                let check = script_cancel.approval.map(Approval::grab_check);
+                self.dispatch_x11_pointer(display, request, check, cancellation, start_epoch).await?;
             }
             return Ok(());
         }
@@ -627,7 +641,8 @@ impl Perfuncted {
             self.check_display(display, script_cancel).await?;
             self.run(call, false, cancellation, start_epoch).await?;
         } else {
-            let invocations = plan(display, cmd, modern)?;
+            let per_grapheme = script_cancel.approval.is_some_and(Approval::per_grapheme);
+            let invocations = plan(display, cmd, modern, if per_grapheme { 1 } else { TEXT_CHUNK_GRAPHEMES })?;
             if held.as_ref().is_some_and(|script| !script.held.is_empty()) && cmd.kind == CommandKind::Text {
                 script::validate_text(cmd.text.as_deref().unwrap_or_default())?;
             }
@@ -723,6 +738,7 @@ impl Perfuncted {
         &self,
         selected: &DisplayInfo,
         request: X11PointerRequest,
+        check: Option<GrabCheck>,
         cancellation: CommandCancellation<'_>,
         start_epoch: u64,
     ) -> Result<(), PlatformError> {
@@ -765,7 +781,7 @@ impl Perfuncted {
         let worker_pending_button = Arc::clone(&self.pending_x11_button);
         let mut query = tokio::task::spawn_blocking(move || {
             let _guard = X11WorkerGuard { state: worker_state, finished, done };
-            let outcome = dispatch(display, selected, request, deadline, worker_cancelled);
+            let outcome = dispatch(display, selected, request, deadline, worker_cancelled, check);
             if let Err(X11DispatchError { unreleased_button: Some(button), .. }) = &outcome {
                 *worker_pending_button.lock().unwrap_or_else(|e| e.into_inner()) = Some(*button);
             }
@@ -789,6 +805,7 @@ impl Perfuncted {
                 return match outcome {
                     Ok(()) => Ok(()),
                     Err(X11DispatchError { error: PlatformError::Input(msg), .. }) => Err(PlatformError::Input(msg)),
+                    Err(X11DispatchError { error: blocked @ PlatformError::Blocked(_), .. }) => Err(blocked),
                     Err(X11DispatchError { error, .. }) => {
                         Err(input_error(format!("could not verify the selected X11 output: {error}")))
                     }
@@ -908,7 +925,7 @@ fn scoped_output(reply: &[u8], selected: &DisplayInfo, backend: &str) -> Result<
     Ok(output)
 }
 
-fn live_x11_output(
+pub(crate) fn live_x11_output(
     snapshot: &X11InputSnapshot,
     selected: &DisplayInfo,
     single_output: bool,
@@ -990,6 +1007,19 @@ pub(crate) fn validate_x11_pointer_dispatch(
             Ok(X11VerifiedPointerAction::Scroll { bounds: (left, top, right, bottom), dy, dx })
         }
     }
+}
+
+/// Runs the privacy check against the windows and pointer read under the grab, then validates
+/// the layout read there.
+fn verify_x11_pointer(
+    snapshot: &X11InputSnapshot,
+    pointer: Option<(i32, i32)>,
+    selected: &DisplayInfo,
+    request: X11PointerRequest,
+    check: Option<&GrabCheck>,
+) -> Result<X11VerifiedPointerAction, PlatformError> {
+    check.map_or(Ok(()), |check| check.check(snapshot.windows.as_ref(), pointer))?;
+    validate_x11_pointer_dispatch(snapshot, pointer, selected, request)
 }
 
 async fn exchange(child: &mut Child, text: Option<&str>) -> Result<Vec<u8>, PlatformError> {
@@ -1233,7 +1263,12 @@ fn literal(text: &str) -> Invocation {
     call
 }
 
-fn plan(display: &DisplayInfo, cmd: &CommandBody, modern: bool) -> Result<Vec<Invocation>, PlatformError> {
+fn plan(
+    display: &DisplayInfo,
+    cmd: &CommandBody,
+    modern: bool,
+    text_graphemes: usize,
+) -> Result<Vec<Invocation>, PlatformError> {
     let invocation = match &cmd.kind {
         CommandKind::Move => {
             let (x, y) = coordinates(cmd)?;
@@ -1307,7 +1342,7 @@ fn plan(display: &DisplayInfo, cmd: &CommandBody, modern: bool) -> Result<Vec<In
             }
             let mut calls = Vec::new();
             let mut start = 0;
-            for (end, _) in text.grapheme_indices(true).step_by(TEXT_CHUNK_GRAPHEMES).skip(1) {
+            for (end, _) in text.grapheme_indices(true).step_by(text_graphemes.max(1)).skip(1) {
                 calls.push(literal(&text[start..end]));
                 start = end;
             }
@@ -1351,8 +1386,11 @@ fn plan(display: &DisplayInfo, cmd: &CommandBody, modern: bool) -> Result<Vec<In
 mod tests {
     use super::*;
     use crate::privacy::{
-        Hotkey, InputGateConfig, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyMaskProvider, PrivacyPolicy,
-        PrivacyPolicyHandle, PrivacyProfile, RegionKind, RegionMask, RuleScope,
+        AppMatch, AppRule, Hotkey, InputGateConfig, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyMaskProvider,
+        PrivacyPolicy, PrivacyPolicyHandle, PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope,
+    };
+    use crate::window_tracking::{
+        WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshotPublisher, WindowTrackingCapability,
     };
     use crate::{
         DesktopCommandExecutor, DisplayDiscovery, ExecutorConfig, InputBackendKind, InputPrivacy, OverlayState,
@@ -1442,12 +1480,12 @@ mod tests {
     #[test]
     fn click_count_and_atomic_drag_are_explicit() {
         let mut cmd = CommandBody::empty(CommandKind::Click);
-        assert!(plan(&display(), &cmd, false).is_err());
+        assert!(plan(&display(), &cmd, false, TEXT_CHUNK_GRAPHEMES).is_err());
         cmd.x = Some(0.25);
         cmd.y = Some(0.5);
         cmd.action = Some("triple".into());
         cmd.button = Some("right".into());
-        let clicks = plan(&display(), &cmd, false).unwrap();
+        let clicks = plan(&display(), &cmd, false, TEXT_CHUNK_GRAPHEMES).unwrap();
         assert_eq!(clicks.len(), 3);
         for click in clicks {
             assert_eq!(click.args, ["click", "--button", "3", "--repeat", "1", "--x", "300", "--y", "350"]);
@@ -1456,11 +1494,11 @@ mod tests {
         cmd.from = Some(CommandPoint { x: 0.25, y: 0.5 });
         cmd.to = Some(CommandPoint { x: 0.5, y: 0.5 });
         assert_eq!(
-            plan(&display(), &cmd, false).unwrap()[0].args,
+            plan(&display(), &cmd, false, TEXT_CHUNK_GRAPHEMES).unwrap()[0].args,
             ["drag", "--x1", "300", "--y1", "350", "--x2", "500", "--y2", "350"]
         );
         cmd.button = Some("right".into());
-        assert!(plan(&display(), &cmd, false).is_err());
+        assert!(plan(&display(), &cmd, false, TEXT_CHUNK_GRAPHEMES).is_err());
     }
 
     #[test]
@@ -1468,17 +1506,20 @@ mod tests {
         let mut cmd = CommandBody::empty(CommandKind::Text);
         let text = "--help {ctrl+q}\nHi";
         cmd.text = Some(text.into());
-        let invocations = plan(&display(), &cmd, false).unwrap();
+        let invocations = plan(&display(), &cmd, false, TEXT_CHUNK_GRAPHEMES).unwrap();
         assert!(invocations.iter().all(|call| call.args == ["type", "--stdin"]));
         assert_eq!(invocations.iter().map(|call| call.stdin.as_deref().unwrap()).collect::<String>(), text);
         cmd.text = Some("a".repeat(MAX_TEXT_BYTES + 1));
-        assert!(plan(&display(), &cmd, false).is_err());
+        assert!(plan(&display(), &cmd, false, TEXT_CHUNK_GRAPHEMES).is_err());
 
         cmd = CommandBody::empty(CommandKind::Hotkey);
         cmd.name = Some("Cmd+Shift+A".into());
-        assert_eq!(plan(&display(), &cmd, false).unwrap()[0].args, ["key", "--", "{ctrl+shift+a}"]);
+        assert_eq!(
+            plan(&display(), &cmd, false, TEXT_CHUNK_GRAPHEMES).unwrap()[0].args,
+            ["key", "--", "{ctrl+shift+a}"]
+        );
         cmd.name = Some("ctrl+{a}".into());
-        assert!(plan(&display(), &cmd, false).is_err());
+        assert!(plan(&display(), &cmd, false, TEXT_CHUNK_GRAPHEMES).is_err());
     }
 
     #[test]
@@ -1497,13 +1538,13 @@ mod tests {
         let mut cmd = CommandBody::empty(CommandKind::Scroll);
         cmd.dx = Some(-3.0);
         cmd.dy = Some(2.0);
-        let invocations = plan(&display(), &cmd, false).unwrap();
+        let invocations = plan(&display(), &cmd, false, TEXT_CHUNK_GRAPHEMES).unwrap();
         assert_eq!(invocations[0].args, ["scroll", "down", "--clicks", "2"]);
         assert_eq!(invocations[1].args, ["scroll", "left", "--clicks", "3"]);
         cmd.dx = Some(-121.0);
-        assert!(plan(&display(), &cmd, false).is_err());
+        assert!(plan(&display(), &cmd, false, TEXT_CHUNK_GRAPHEMES).is_err());
         for kind in [CommandKind::Hold, CommandKind::Release] {
-            assert!(plan(&display(), &CommandBody::empty(kind), false).is_err());
+            assert!(plan(&display(), &CommandBody::empty(kind), false, TEXT_CHUNK_GRAPHEMES).is_err());
         }
     }
 
@@ -1538,7 +1579,7 @@ mod tests {
             .max()
             .unwrap_or(1080)
             .max(1080);
-        X11InputSnapshot { layout, crtc, active_outputs, root_size: Some((root_w, root_h)) }
+        X11InputSnapshot { layout, crtc, active_outputs, root_size: Some((root_w, root_h)), windows: None }
     }
 
     fn dual_head() -> X11InputSnapshot {
@@ -1620,7 +1661,7 @@ mod tests {
             selected_output: std::sync::OnceLock::new(),
             script: Mutex::new(None),
             turn: Mutex::new(()),
-            x11_pointer: Arc::new(move |display, selected, request, _, cancelled| {
+            x11_pointer: Arc::new(move |display, selected, request, _, cancelled, check| {
                 assert_eq!(display, ":fake");
                 if cancelled.load(Ordering::Acquire) {
                     return Err(X11DispatchError {
@@ -1630,7 +1671,7 @@ mod tests {
                 }
                 let snap = live.lock().unwrap().clone();
                 let pointer = if request.needs_pointer() { *live_cursor.lock().unwrap() } else { None };
-                let verified = validate_x11_pointer_dispatch(&snap, pointer, &selected, request)
+                let verified = verify_x11_pointer(&snap, pointer, &selected, request, check.as_ref())
                     .map_err(|error| X11DispatchError { error, unreleased_button: None })?;
                 if cancelled.load(Ordering::Acquire) {
                     return Err(X11DispatchError {
@@ -1741,12 +1782,13 @@ mod tests {
         };
         let provider = provider(policy);
         let exec = DesktopCommandExecutor::with_perfuncted(gated_config(&provider, selected), pf.another_backend());
+        *pf.cursor.lock().unwrap() = Some((1400, 10));
         let refusals = [
             (r#"{"type":"click","x":900,"y":20}"#, "masked_region"),
             (r#"{"type":"drag","from":{"x":10,"y":10},"to":{"x":900,"y":30}}"#, "masked_region"),
-            (r#"{"type":"click"}"#, "pointer_unknown"),
-            (r#"{"type":"scroll","dy":1}"#, "pointer_unknown"),
-            (r#"{"type":"move","x":5,"y":5,"relative":true}"#, "pointer_unknown"),
+            (r#"{"type":"click"}"#, "masked_region"),
+            (r#"{"type":"scroll","dy":1}"#, "masked_region"),
+            (r#"{"type":"move","x":5,"y":5,"relative":true}"#, "masked_region"),
             (r#"{"type":"hotkey","name":"ctrl+q"}"#, "denied_hotkey"),
         ];
         for (json, code) in refusals {
@@ -1764,6 +1806,56 @@ mod tests {
         }
         assert_eq!(pf.x11_actions().len(), 1);
         assert!(pf.pf_input().is_empty(), "{:?}", pf.pf_input());
+    }
+
+    #[tokio::test]
+    async fn x11_pointer_input_is_checked_against_the_windows_read_under_the_grab() {
+        let pf = FakePf::new("grab-windows");
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let window = |id: u64, app: &str, (x, y, width, height), is_focused| WindowInfo {
+            id: WindowId(id),
+            app_id: Some(app.into()),
+            bounds: WindowRect::new(x, y, width, height),
+            z_index: id as u32,
+            is_visible: true,
+            is_focused,
+            ..WindowInfo::default()
+        };
+        let query = |windows| WindowQuery {
+            taken_at: Instant::now(),
+            capability: WindowTrackingCapability::Full,
+            windows,
+            shown_workspaces: Vec::new(),
+            focus_known: true,
+            popups_known: true,
+        };
+        let vault = window(1, "org.example.Vault", (1300, 0, 400, 300), false);
+        let editor = window(2, "org.example.Editor", (800, 0, 400, 700), true);
+        let deny = AppRule {
+            id: "vault".into(),
+            label: "Vault".into(),
+            mode: RuleMode::Deny,
+            matcher: AppMatch { app_id: Some("org.example.Vault".into()), ..AppMatch::default() },
+            scope: RuleScope::Persistent,
+        };
+        let windows = WindowSnapshotPublisher::new();
+        let handle = PrivacyPolicyHandle::new(
+            PrivacyProfile::Default,
+            PrivacyPolicy { app_rules: vec![deny], ..PrivacyPolicy::default() },
+        )
+        .unwrap();
+        let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(windows.clone()));
+        windows.publish_query(query(vec![editor.clone()]));
+        pf.layout.lock().unwrap().windows = Some(Ok(query(vec![editor, vault])));
+        *pf.cursor.lock().unwrap() = Some((1400, 10));
+        let exec = DesktopCommandExecutor::with_perfuncted(gated_config(&provider, selected), pf.another_backend());
+        for json in [r#"{"type":"click","x":600,"y":20}"#, r#"{"type":"move","x":-500,"y":0,"relative":true}"#] {
+            let result = gated(&exec, json).await;
+            assert_eq!(result.error.as_deref(), Some("blocked_by_privacy_policy:denied_app"), "{json}");
+        }
+        assert!(pf.x11_actions().is_empty(), "{:?}", pf.x11_actions());
+        assert!(gated(&exec, r#"{"type":"click","x":100,"y":20}"#).await.ok);
+        assert_eq!(pf.x11_actions().len(), 1);
     }
 
     const POINTER_GESTURES: [&str; 4] = [
@@ -1860,7 +1952,7 @@ mod tests {
         let saw_cancelled = Arc::new(AtomicBool::new(false));
         let saw_cancelled_worker = Arc::clone(&saw_cancelled);
         let recorded = Arc::clone(&pf.pointer_actions);
-        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, cancelled| {
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, cancelled, _| {
             let _ = stalled.lock().unwrap().recv_timeout(X11_LAYOUT_TIMEOUT * 5);
             if cancelled.load(Ordering::Acquire) {
                 saw_cancelled_worker.store(true, Ordering::SeqCst);
@@ -1892,7 +1984,7 @@ mod tests {
         let entered_tx = std::sync::Mutex::new(Some(entered_tx));
         let release_rx = std::sync::Mutex::new(release_rx);
         let recorded = Arc::clone(&pf.pointer_actions);
-        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, cancelled| {
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, cancelled, _| {
             if let Some(tx) = entered_tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
@@ -1986,7 +2078,7 @@ mod tests {
         let selected = monitor(11, "HDMI-1", 800, 1024, 768);
         let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dispatch_calls_worker = Arc::clone(&dispatch_calls);
-        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, _| {
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, _, _| {
             let n = dispatch_calls_worker.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
                 return Err(X11DispatchError {
@@ -2039,7 +2131,7 @@ mod tests {
         let entered_tx = std::sync::Mutex::new(Some(entered_tx));
         let worker_done = Arc::new(AtomicBool::new(false));
         let worker_done_cb = Arc::clone(&worker_done);
-        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, cancelled| {
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, cancelled, _| {
             if let Some(tx) = entered_tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
@@ -2134,7 +2226,7 @@ mod tests {
 
         let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dispatch_calls_cb = Arc::clone(&dispatch_calls);
-        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, _| {
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, _, _| {
             dispatch_calls_cb.fetch_add(1, Ordering::SeqCst);
             Ok(())
         });
@@ -2186,7 +2278,7 @@ mod tests {
         let selected = monitor(11, "HDMI-1", 800, 1024, 768);
         let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dispatch_calls_cb = Arc::clone(&dispatch_calls);
-        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, _| {
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, _, _| {
             dispatch_calls_cb.fetch_add(1, Ordering::SeqCst);
             Ok(())
         });
@@ -2295,7 +2387,7 @@ esac
         assert_eq!(std::fs::read_to_string(pf.dir.join("text")).unwrap(), prefix);
         pf.backend.execute(&selected, &text, None).await.unwrap();
         assert_eq!(std::fs::read_to_string(pf.dir.join("text")).unwrap(), format!("{prefix}{prefix}{rest}"));
-        let calls = plan(&selected, &text, true).unwrap();
+        let calls = plan(&selected, &text, true, TEXT_CHUNK_GRAPHEMES).unwrap();
         assert_eq!(calls[1].stdin.as_deref(), Some("1234567👩🏽‍💻"));
         pf.backend.cancel().await.unwrap();
     }
@@ -2457,7 +2549,7 @@ esac
 
         let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dispatch_calls_cb = Arc::clone(&dispatch_calls);
-        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, _| {
+        pf.backend.x11_pointer = Arc::new(move |_, _, _, _, _, _| {
             dispatch_calls_cb.fetch_add(1, Ordering::SeqCst);
             Ok(())
         });

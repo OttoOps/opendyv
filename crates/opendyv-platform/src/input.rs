@@ -19,11 +19,17 @@ use crate::{DisplayServer, PlatformError, detect_display_server};
 
 mod gate;
 mod signal_keys;
+#[cfg(target_os = "linux")]
+mod x11_pointer;
 
 pub(crate) use gate::Approval;
+#[cfg(target_os = "linux")]
+pub(crate) use gate::GrabCheck;
 pub use gate::{BlockReason, InputPrivacy};
 use gate::{GateInput, Held, Pointer, PrivacyGate};
 use signal_keys::{SignalKeys, TtySignals};
+#[cfg(target_os = "linux")]
+use x11_pointer::X11PointerRoute;
 
 /// Standard pixels per discrete X11 mouse wheel detent (`WHEEL_DELTA` = 120 px).
 const PIXELS_PER_SCROLL_TICK: f64 = 120.0;
@@ -75,6 +81,11 @@ pub(crate) trait InputGuard {
 
     fn check_privacy(&self) -> Result<(), PlatformError> {
         Ok(())
+    }
+
+    /// How many graphemes of text one driver call may carry.
+    fn text_graphemes(&self) -> usize {
+        TEXT_CHUNK_GRAPHEMES
     }
 
     fn before_dispatch(&self) -> Result<(), PlatformError> {
@@ -498,6 +509,10 @@ impl InputGuard for SessionInput<'_> {
         self.approval.map_or(Ok(()), Approval::confirm)
     }
 
+    fn text_graphemes(&self) -> usize {
+        if self.approval.is_some_and(Approval::per_grapheme) { 1 } else { TEXT_CHUNK_GRAPHEMES }
+    }
+
     fn before_restore_hold(&self) -> Result<(), PlatformError> {
         // Dropping one request leaves earlier holds active until session cleanup.
         Self { request_dropped: &|| false, ..*self }.before_dispatch()
@@ -506,6 +521,14 @@ impl InputGuard for SessionInput<'_> {
 
 pub(crate) type DriverFactory =
     Box<dyn FnOnce(Arc<AtomicBool>) -> Result<(Box<dyn InputDriver>, CoordMode), PlatformError> + Send + 'static>;
+
+/// How the input worker sends X11 pointer input under a server grab while window rules are
+/// active.
+#[derive(Default)]
+struct GrabRoute {
+    #[cfg(target_os = "linux")]
+    x11: Option<X11PointerRoute>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeldInput {
@@ -710,6 +733,7 @@ struct InputWorker {
 }
 
 impl InputWorker {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         backend: InputBackendKind,
         display: DisplayInfo,
@@ -718,6 +742,7 @@ impl InputWorker {
         discover: DiscoverDisplays,
         signal_keys: SignalKeys,
         gate: Option<Arc<PrivacyGate>>,
+        grab: GrabRoute,
     ) -> Result<Self, PlatformError> {
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
         let teardown_epoch = Arc::new(AtomicU64::new(0));
@@ -732,7 +757,7 @@ impl InputWorker {
         };
         let handle = thread::Builder::new()
             .name("opendyv-input".into())
-            .spawn(move || run_input_worker(backend, display, driver_factory, coord_mode, gate, rx, signals))
+            .spawn(move || run_input_worker(backend, display, driver_factory, coord_mode, gate, grab, rx, signals))
             .map_err(|e| PlatformError::Input(format!("failed to spawn input worker thread: {e}")))?;
 
         Ok(Self {
@@ -817,9 +842,12 @@ struct WorkerState {
     held: HeldState,
     signal_keys: SignalKeys,
     gate: Option<Arc<PrivacyGate>>,
+    #[cfg(target_os = "linux")]
+    x11_pointer: Option<X11PointerRoute>,
 }
 
 impl WorkerState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         backend: InputBackendKind,
         display: DisplayInfo,
@@ -828,6 +856,7 @@ impl WorkerState {
         shutdown_flag: Arc<AtomicBool>,
         signal_keys: SignalKeys,
         gate: Option<Arc<PrivacyGate>>,
+        grab: GrabRoute,
     ) -> Self {
         let (driver, coord_mode, init_error) = match driver_factory(shutdown_flag) {
             Ok((driver, coord_mode)) => (Some(driver), coord_mode, None),
@@ -837,7 +866,20 @@ impl WorkerState {
             }
         };
 
-        Self { backend, display, coord_mode, driver, init_error, held: HeldState::default(), signal_keys, gate }
+        #[cfg(not(target_os = "linux"))]
+        let GrabRoute {} = grab;
+        Self {
+            backend,
+            display,
+            coord_mode,
+            driver,
+            init_error,
+            held: HeldState::default(),
+            signal_keys,
+            gate,
+            #[cfg(target_os = "linux")]
+            x11_pointer: grab.x11,
+        }
     }
 
     fn driver_mut(&mut self) -> Result<&mut dyn InputDriver, PlatformError> {
@@ -882,6 +924,24 @@ impl WorkerState {
         }
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
         recheck_held_keys(driver, &mut self.held, &self.signal_keys);
+        #[cfg(target_os = "linux")]
+        if let (Some(gate), Some(route)) = (&self.gate, &mut self.x11_pointer)
+            && self.coord_mode == CoordMode::X11I16
+            && x11_pointer::routes(cmd)
+            && gate.window_rules_active()
+        {
+            let input = GateInput {
+                coord_mode: self.coord_mode,
+                pointer: Pointer::Deferred,
+                held: Held::of(&self.held, &*driver),
+            };
+            let check = GrabCheck::new(Arc::clone(gate), cmd.clone(), input);
+            let layout = driver.keys_follow_layout();
+            let during = self.signal_keys.before(cmd, &self.held.keys(driver), layout)?;
+            let result = x11_pointer::send(route, &self.display, cmd, &check, &guard, &mut self.held);
+            self.signal_keys.after(&self.held.keys(driver), layout, during);
+            return self.settle(result);
+        }
         let approval = match &self.gate {
             Some(gate) => {
                 let input = GateInput {
@@ -903,7 +963,14 @@ impl WorkerState {
             }
             Err(err) => Err(err),
         };
-        if matches!(result, Err(PlatformError::Blocked(_))) {
+        self.settle(result)
+    }
+
+    /// Releases held input after a privacy refusal.
+    fn settle(&mut self, result: Result<Option<String>, PlatformError>) -> Result<Option<String>, PlatformError> {
+        if matches!(result, Err(PlatformError::Blocked(_)))
+            && let Some(driver) = self.driver.as_deref_mut()
+        {
             if let Err(release) = release_all_on_driver(driver, &mut self.held, ReleasePassKind::Standard) {
                 warn!("Failed to release held input after a privacy refusal: {release}");
             }
@@ -941,12 +1008,14 @@ fn recheck_held_keys(driver: &mut dyn InputDriver, held: &mut HeldState, signal_
     signal_keys.after(&held.keys(driver), driver.keys_follow_layout(), None);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_input_worker(
     backend: InputBackendKind,
     display: DisplayInfo,
     driver_factory: DriverFactory,
     coord_mode: CoordMode,
     gate: Option<Arc<PrivacyGate>>,
+    grab: GrabRoute,
     rx: mpsc::Receiver<WorkerRequest>,
     signals: WorkerSignals,
 ) {
@@ -958,6 +1027,7 @@ fn run_input_worker(
         signals.shutdown_flag,
         signals.signal_keys,
         gate,
+        grab,
     );
     signals.driver_initialized.store(true, Ordering::SeqCst);
 
@@ -1120,6 +1190,7 @@ impl DesktopCommandExecutor {
                     CoordMode::WaylandLogical,
                     discover,
                     None,
+                    GrabRoute::default(),
                 );
             }
         }
@@ -1136,7 +1207,14 @@ impl DesktopCommandExecutor {
         #[cfg(not(target_os = "linux"))]
         let discover = Arc::new(crate::list_displays_detailed);
         let tty = injects_into_this_desktop(&config, backend).then(TtySignals::controlling).flatten();
-        Self::new_with_resolved_backend(config, server, backend, overlay, factory, coord_mode, discover, tty)
+        let grab = GrabRoute {
+            #[cfg(target_os = "linux")]
+            x11: (backend == InputBackendKind::Enigo && server == DisplayServer::X11)
+                .then(|| std::env::var("DISPLAY").ok().filter(|display| !display.is_empty()))
+                .flatten()
+                .map(x11_pointer::xtest_route),
+        };
+        Self::new_with_resolved_backend(config, server, backend, overlay, factory, coord_mode, discover, tty, grab)
     }
 
     #[cfg(test)]
@@ -1157,6 +1235,30 @@ impl DesktopCommandExecutor {
         coord_mode: CoordMode,
         tty: Option<Arc<TtySignals>>,
     ) -> Result<Self, PlatformError> {
+        Self::new_with_test_routes(config, overlay, driver_factory, coord_mode, tty, GrabRoute::default())
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn new_with_x11_route(
+        config: ExecutorConfig,
+        overlay: Arc<OverlayState>,
+        driver_factory: DriverFactory,
+        coord_mode: CoordMode,
+        route: X11PointerRoute,
+    ) -> Result<Self, PlatformError> {
+        let grab = GrabRoute { x11: Some(route) };
+        Self::new_with_test_routes(config, overlay, driver_factory, coord_mode, None, grab)
+    }
+
+    #[cfg(test)]
+    fn new_with_test_routes(
+        config: ExecutorConfig,
+        overlay: Arc<OverlayState>,
+        driver_factory: DriverFactory,
+        coord_mode: CoordMode,
+        tty: Option<Arc<TtySignals>>,
+        grab: GrabRoute,
+    ) -> Result<Self, PlatformError> {
         let server = detect_display_server();
         let backend = if config.dry_run {
             InputBackendKind::DryRun
@@ -1167,7 +1269,17 @@ impl DesktopCommandExecutor {
         let discover = Arc::new(move || {
             Ok(crate::DisplayDiscovery::with_authority(vec![display.clone()], coord_mode.layout().1, true))
         });
-        Self::new_with_resolved_backend(config, server, backend, overlay, driver_factory, coord_mode, discover, tty)
+        Self::new_with_resolved_backend(
+            config,
+            server,
+            backend,
+            overlay,
+            driver_factory,
+            coord_mode,
+            discover,
+            tty,
+            grab,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1180,6 +1292,7 @@ impl DesktopCommandExecutor {
         coord_mode: CoordMode,
         discover: DiscoverDisplays,
         tty: Option<Arc<TtySignals>>,
+        grab: GrabRoute,
     ) -> Result<Self, PlatformError> {
         #[cfg(target_os = "linux")]
         let perfuncted = (backend == InputBackendKind::LinuxPerfuncted)
@@ -1210,6 +1323,7 @@ impl DesktopCommandExecutor {
                 discover,
                 SignalKeys::new(tty.clone()),
                 gate.clone(),
+                grab,
             )?)
         };
 
@@ -1591,7 +1705,7 @@ impl DesktopCommandExecutor {
             let (keys, uncertain) = perfuncted.held_input().await;
             return GateInput {
                 coord_mode: self.coord_mode,
-                pointer: Pointer::Unknown,
+                pointer: if perfuncted.reads_x11_pointer() { Pointer::Deferred } else { Pointer::Unknown },
                 held: Held::Known { keys, uncertain },
             };
         }
@@ -1804,13 +1918,15 @@ fn emit_scroll_chunked(
 
 fn emit_text_chunked(driver: &mut dyn InputDriver, text: &str, guard: &dyn InputGuard) -> Result<(), PlatformError> {
     driver.validate_text_cancellable(text, guard)?;
-    let boundaries = text.grapheme_indices(true).step_by(TEXT_CHUNK_GRAPHEMES).skip(1);
-    let mut start = 0;
-    for (end, _) in boundaries {
-        driver.text_cancellable(&text[start..end], guard)?;
-        start = end;
+    let mut rest = text;
+    loop {
+        let end = rest.grapheme_indices(true).nth(guard.text_graphemes().max(1)).map_or(rest.len(), |(end, _)| end);
+        driver.text_cancellable(&rest[..end], guard)?;
+        rest = &rest[end..];
+        if rest.is_empty() {
+            return Ok(());
+        }
     }
-    driver.text_cancellable(&text[start..], guard)
 }
 
 fn checked_move_target_for_driver(
@@ -2280,6 +2396,7 @@ mod tests {
         disconnect_after: Option<(usize, Arc<Mutex<DisplayDiscovery>>)>,
         pub(super) cursor: (i32, i32),
         pub(super) no_location: bool,
+        pub(super) location_reads: usize,
         pub(super) uncertain_hold: bool,
         pub(super) on_event: Option<Arc<dyn Fn() + Send + Sync>>,
         track_cursor_on_abs: bool,
@@ -2346,7 +2463,8 @@ mod tests {
         }
 
         fn location(&self) -> Result<(i32, i32), PlatformError> {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            st.location_reads += 1;
             (!st.no_location)
                 .then_some(st.cursor)
                 .ok_or_else(|| PlatformError::Input("cursor location readback is unavailable".into()))
@@ -2515,6 +2633,7 @@ mod tests {
             initial_mode,
             Arc::new(move || Ok(live.lock().unwrap().clone())),
             None,
+            GrabRoute::default(),
         )
         .unwrap();
         (exec, state)
@@ -3467,6 +3586,7 @@ mod tests {
                 Ok(DisplayDiscovery::with_authority(vec![test_display()], DisplayCoordinateSpace::Physical, true))
             }),
             None,
+            GrabRoute::default(),
         )
         .unwrap();
         assert!(exec.execute("hold", &parse_dsl_line("hold shift").unwrap()).await.ok);

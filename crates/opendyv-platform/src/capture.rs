@@ -1019,6 +1019,8 @@ mod linux {
     };
     use crate::display::{DISCOVERY_TIMEOUT, DisplayDiscovery, DisplayInfo, has_nonempty_env};
     use crate::perfuncted::X11_LAYOUT_TIMEOUT;
+    use crate::window_tracking::WindowQuery;
+    use crate::window_tracking::x11::X11WindowReader;
     use crate::{DisplayServer, PlatformError};
 
     const SCROLL_TICKS_PER_GRAB: usize = 16;
@@ -1269,6 +1271,8 @@ mod linux {
         pub(crate) crtc: Option<(i32, i32, u32, u32)>,
         pub(crate) active_outputs: Vec<u32>,
         pub(crate) root_size: Option<(u32, u32)>,
+        /// The window stack read under the same grab, when the dispatch asked for it.
+        pub(crate) windows: Option<Result<WindowQuery, String>>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1748,6 +1752,7 @@ mod linux {
         display: &str,
         output: u32,
         query_pointer: bool,
+        read_windows: bool,
         deadline: Instant,
         cancelled: Arc<AtomicBool>,
         validate: F,
@@ -1770,6 +1775,7 @@ mod linux {
             screen_num,
             output,
             query_pointer,
+            read_windows,
             &cancelled,
             deadline,
             validate,
@@ -1796,11 +1802,13 @@ mod linux {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn x11_dispatch_pointer_on_connection<F>(
         conn: &RustConnection<DeadlineStream>,
         screen_num: usize,
         output: u32,
         query_pointer: bool,
+        read_windows: bool,
         cancelled: &AtomicBool,
         deadline: Instant,
         mut validate: F,
@@ -1826,6 +1834,8 @@ mod linux {
             ));
         }
         subscribe_topology_events(conn, root, EventMask::PROPERTY_CHANGE).map_err(|e| (e, None))?;
+        let reader = read_windows.then(|| X11WindowReader::new(conn, screen_num));
+        let reads = X11Reads { output, pointer: query_pointer, windows: reader.as_ref() };
         let mut scroll_offset = 0;
         let mut previous_ts = None;
         loop {
@@ -1833,7 +1843,7 @@ mod linux {
                 return Err((PlatformError::Input("pf command cancelled".into()), None));
             }
             let (grab, expected_ts, verified) =
-                verify_pointer_under_grab(conn, screen_num, root, output, query_pointer, previous_ts, &mut validate)
+                verify_pointer_under_grab(conn, screen_num, root, &reads, previous_ts, &mut validate)
                     .map_err(|e| (e, None))?;
             if cancelled.load(Ordering::Acquire) {
                 let _ = grab.release();
@@ -1883,15 +1893,22 @@ mod linux {
         }
     }
 
-    fn verify_pointer_under_grab<F>(
-        conn: &RustConnection<DeadlineStream>,
+    /// What a grab reads besides the output layout: the selected output, the pointer, and the
+    /// window stack through a reader made on the same connection.
+    struct X11Reads<'a> {
+        output: u32,
+        pointer: bool,
+        windows: Option<&'a Result<X11WindowReader, String>>,
+    }
+
+    fn verify_pointer_under_grab<'c, F>(
+        conn: &'c RustConnection<DeadlineStream>,
         screen_num: usize,
         root: Window,
-        output: u32,
-        query_pointer: bool,
+        reads: &X11Reads<'_>,
         previous_ts: Option<RandrTimestamps>,
         validate: F,
-    ) -> Result<(X11ServerGrab<'_>, RandrTimestamps, X11VerifiedPointerAction), PlatformError>
+    ) -> Result<(X11ServerGrab<'c>, RandrTimestamps, X11VerifiedPointerAction), PlatformError>
     where
         F: FnOnce(&X11InputSnapshot, Option<(i32, i32)>) -> Result<X11VerifiedPointerAction, PlatformError>,
     {
@@ -1927,11 +1944,11 @@ mod linux {
             }
             if info.crtc != 0 {
                 active_outputs.push(id);
-                selected_connected |= id == output && info.connection == randr::Connection::CONNECTED;
+                selected_connected |= id == reads.output && info.connection == randr::Connection::CONNECTED;
             }
         }
-        let crtc = if selected_connected && layout.displays.iter().any(|display| display.id == output) {
-            query_output_crtc_rect(conn, output, resources.config_timestamp)?
+        let crtc = if selected_connected && layout.displays.iter().any(|display| display.id == reads.output) {
+            query_output_crtc_rect(conn, reads.output, resources.config_timestamp)?
         } else {
             None
         };
@@ -1943,7 +1960,7 @@ mod linux {
             let _ = grab.release();
             return Err(PlatformError::Capture("X11 RandR configuration changed during the input check".into()));
         }
-        let pointer = if query_pointer {
+        let pointer = if reads.pointer {
             let reply = xproto::query_pointer(conn, root)
                 .map_err(|e| PlatformError::Input(format!("X11 QueryPointer send failed: {e}")))?
                 .reply()
@@ -1957,11 +1974,16 @@ mod linux {
             None
         };
 
+        let windows = reads.windows.map(|reader| match reader {
+            Ok(reader) => reader.read(conn, &layout.displays),
+            Err(reason) => Err(reason.clone()),
+        });
         let snapshot = X11InputSnapshot {
             layout,
             crtc,
             active_outputs,
             root_size: Some((u32::from(root_geom.width), u32::from(root_geom.height))),
+            windows,
         };
         let verified = match validate(&snapshot, pointer) {
             Ok(action) => action,
@@ -4339,6 +4361,7 @@ mod tests {
                 0,
                 output_id,
                 query_pointer,
+                false,
                 cancelled,
                 deadline,
                 |snap, ptr| validate(snap, ptr, &shared_deadline),
@@ -4415,6 +4438,7 @@ mod tests {
                 0,
                 selected.id,
                 request.needs_pointer(),
+                false,
                 &AtomicBool::new(false),
                 start + request.dispatch_timeout(),
                 |snap, ptr| validate_x11_pointer_dispatch(snap, ptr, &selected, request),
@@ -4484,6 +4508,7 @@ mod tests {
                 x11_dispatch_pointer(
                     &display,
                     selected.id,
+                    false,
                     false,
                     Instant::now() + Duration::from_secs(2),
                     flag,
@@ -5081,6 +5106,7 @@ mod tests {
                 &display,
                 dp1.id,
                 true,
+                false,
                 Instant::now() + Duration::from_secs(2),
                 Arc::new(AtomicBool::new(false)),
                 |snap, ptr| validate_x11_pointer_dispatch(snap, ptr, &dp1, X11PointerRequest::Scroll { dy: 0, dx: -2 }),
@@ -5095,6 +5121,7 @@ mod tests {
             x11_dispatch_pointer(
                 &display,
                 dp1.id,
+                false,
                 false,
                 Instant::now() + Duration::from_secs(2),
                 Arc::new(AtomicBool::new(false)),
@@ -5145,6 +5172,7 @@ mod tests {
                 &display,
                 dp1.id,
                 true,
+                false,
                 deadline,
                 Arc::new(AtomicBool::new(false)),
                 |snap, ptr| {
@@ -5194,6 +5222,7 @@ mod tests {
             let err = x11_dispatch_pointer(
                 &display,
                 hdmi.id,
+                false,
                 false,
                 Instant::now() + Duration::from_secs(2),
                 Arc::new(AtomicBool::new(false)),
@@ -5245,6 +5274,7 @@ mod tests {
             let err = x11_dispatch_pointer(
                 &display,
                 hdmi.id,
+                false,
                 false,
                 Instant::now() + Duration::from_secs(2),
                 Arc::new(AtomicBool::new(false)),
@@ -5365,6 +5395,7 @@ mod tests {
                 &display,
                 hdmi.id,
                 false,
+                false,
                 Instant::now() + Duration::from_secs(2),
                 Arc::new(AtomicBool::new(false)),
                 |snap, ptr| {
@@ -5383,6 +5414,7 @@ mod tests {
             let err2 = x11_dispatch_pointer(
                 &display,
                 hdmi.id,
+                false,
                 false,
                 Instant::now() + Duration::from_secs(2),
                 Arc::new(AtomicBool::new(false)),
@@ -5513,6 +5545,7 @@ mod tests {
                 &display,
                 selected.id,
                 false,
+                false,
                 Instant::now() + Duration::from_secs(2),
                 Arc::new(AtomicBool::new(false)),
                 |snap, ptr| {
@@ -5548,6 +5581,7 @@ mod tests {
             let err = x11_dispatch_pointer(
                 &display,
                 selected.id,
+                false,
                 false,
                 Instant::now() + Duration::from_secs(2),
                 Arc::new(AtomicBool::new(false)),
@@ -5602,6 +5636,7 @@ mod tests {
                 &display,
                 selected.id,
                 false,
+                false,
                 Instant::now() + Duration::from_secs(2),
                 Arc::new(AtomicBool::new(false)),
                 |snap, ptr| {
@@ -5622,6 +5657,7 @@ mod tests {
             let err = x11_dispatch_pointer(
                 &display,
                 selected.id,
+                false,
                 false,
                 Instant::now() + Duration::from_secs(2),
                 Arc::new(AtomicBool::new(false)),
