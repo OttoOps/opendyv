@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use directories::ProjectDirs;
 use opendyv_platform::{
@@ -116,8 +117,9 @@ pub struct CliPrivacy {
     pub restrictions: Vec<PolicyEdit>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct PrivacyOptions {
+    pub launcher_policy: Option<Arc<OnceLock<PrivacyPolicyHandle>>>,
     pub cli: CliPrivacy,
     pub preferences: Option<Preferences>,
     pub audit_window_titles: bool,
@@ -143,7 +145,11 @@ impl PrivacyOptions {
             Some(preferences) => preferences.clone(),
             None => Preferences::load(&preferences_path()?)?.unwrap_or_default(),
         };
-        preferences.policy_handle(&self.cli)
+        let handle = preferences.policy_handle(&self.cli)?;
+        if let Some(slot) = &self.launcher_policy {
+            let _ = slot.set(handle.clone());
+        }
+        Ok(handle)
     }
 
     /// The window tracker for a session on the user's own desktop. Tests stand in a desktop that
@@ -243,8 +249,10 @@ impl Preferences {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code, reason = "the preferences UI (#188) manages profiles"))]
 pub enum ProfileEdit {
+    Switch(PrivacyProfile),
+    Policy(PolicyEdit),
+    Import { name: PrivacyProfile, json: String },
     Create { name: PrivacyProfile, template: PrivacyProfile },
     Duplicate { name: PrivacyProfile, source: PrivacyProfile },
     Rename { source: PrivacyProfile, name: PrivacyProfile },
@@ -253,6 +261,14 @@ pub enum ProfileEdit {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileEditError {
+    #[error("Another launcher is saving preferences. Try again.")]
+    Busy,
+    #[error("Preferences changed on disk. Reopen Preferences or reconnect to reload them.")]
+    Changed,
+    #[error("Import a valid preferences document containing exactly one active, saved profile.")]
+    InvalidImport,
+    #[error(transparent)]
+    Refused(#[from] PolicyRefusal),
     #[error("that privacy profile already exists")]
     Duplicate,
     #[error("unknown privacy profile")]
@@ -267,11 +283,41 @@ pub enum ProfileEditError {
     Save(#[from] PreferencesError),
 }
 
-#[cfg_attr(not(test), allow(dead_code, reason = "the preferences UI (#188) saves edits"))]
 impl Preferences {
-    pub fn edit_profiles(&mut self, path: &Path, cli: &CliPrivacy, edit: ProfileEdit) -> Result<(), ProfileEditError> {
+    pub fn export_profile(&self, name: &PrivacyProfile) -> Result<String, ProfileEditError> {
+        let policy = self.profile(name).ok_or(ProfileEditError::Unknown)?;
+        let single = Self { active_profile: name.clone(), profiles: BTreeMap::from([(name.clone(), policy)]) };
+        Ok(serde_json::to_string_pretty(&single.document()).expect("a validated profile serializes"))
+    }
+
+    pub fn edit_profiles(
+        &mut self,
+        path: &Path,
+        cli: &CliPrivacy,
+        handle: &PrivacyPolicyHandle,
+        baseline: Option<&Self>,
+        edit: ProfileEdit,
+    ) -> Result<(), ProfileEditError> {
         let mut next = self.clone();
+        let mut live = None;
+        let mut remember = false;
         match edit {
+            ProfileEdit::Import { name, json } => {
+                let imported = Self::parse(path, json.as_bytes()).map_err(|_| ProfileEditError::InvalidImport)?;
+                if imported.profiles.len() != 1 {
+                    return Err(ProfileEditError::InvalidImport);
+                }
+                let policy = imported.profiles.get(&imported.active_profile).ok_or(ProfileEditError::InvalidImport)?;
+                next.insert_profile(name, policy.clone())?;
+            }
+            ProfileEdit::Policy(edit) => {
+                live = Some(edit);
+                remember = true;
+            }
+            ProfileEdit::Switch(name) => {
+                next.active_profile = self.resolve(&name).ok_or(ProfileEditError::Unknown)?;
+                live = Some(next.switch_edit()?);
+            }
             ProfileEdit::Create { name, template } => {
                 next.insert_profile(name, template.template().ok_or(ProfileEditError::InvalidTemplate)?)?;
             }
@@ -282,6 +328,9 @@ impl Preferences {
                 let policy = next.remove_profile(&source, cli)?;
                 if source == self.active_profile {
                     next.active_profile = name.clone();
+                    if cli.profile.is_none() {
+                        live = Some(PolicyEdit::RenameProfile(name.clone()));
+                    }
                 }
                 next.insert_profile(name, policy)?;
             }
@@ -289,13 +338,57 @@ impl Preferences {
                 next.remove_profile(&source, cli)?;
                 if source == self.active_profile {
                     next.active_profile = PrivacyProfile::Default;
+                    if cli.profile.is_none() {
+                        live = Some(next.switch_edit()?);
+                    }
                 }
             }
         }
-        next.persist(path)?;
-        *self = next;
-        sync_parent(path)?;
+        let guard = self.lock_for_edit(path, baseline.unwrap_or(self));
+        if let Err(err @ (ProfileEditError::Busy | ProfileEditError::Changed)) = guard {
+            return Err(err);
+        }
+        if let Some(edit) = live {
+            handle.update(edit, PolicyOrigin::Profile)?;
+            if remember {
+                next.remember(&handle.load());
+            }
+            *self = next;
+            let _guard = guard?;
+            self.save(path)?;
+        } else {
+            let _guard = guard?;
+            next.persist(path)?;
+            *self = next;
+            sync_parent(path)?;
+        }
         Ok(())
+    }
+
+    fn lock_for_edit(&self, path: &Path, baseline: &Self) -> Result<fs::File, ProfileEditError> {
+        let guard = lock_preferences(path)?;
+        let disk = Self::load(path)?.unwrap_or_default();
+        if !disk.same_document(baseline) && !disk.same_document(self) {
+            return Err(ProfileEditError::Changed);
+        }
+        Ok(guard)
+    }
+
+    pub fn same_document(&self, other: &Self) -> bool {
+        self == other
+            && self.active_profile.name() == other.active_profile.name()
+            && self.profiles.keys().map(PrivacyProfile::name).eq(other.profiles.keys().map(PrivacyProfile::name))
+    }
+
+    pub fn retry_save(&self, path: &Path, baseline: &Self) -> Result<(), ProfileEditError> {
+        let _guard = self.lock_for_edit(path, baseline)?;
+        self.save(path)?;
+        Ok(())
+    }
+
+    fn switch_edit(&self) -> Result<PolicyEdit, ProfileEditError> {
+        let policy = self.profile(&self.active_profile).ok_or(ProfileEditError::Unknown)?;
+        Ok(PolicyEdit::SwitchProfile(self.active_profile.clone(), Box::new(policy)))
     }
 
     fn insert_profile(&mut self, name: PrivacyProfile, policy: PrivacyPolicy) -> Result<(), ProfileEditError> {
@@ -325,16 +418,21 @@ impl Preferences {
         sync_parent(path)
     }
 
-    fn persist(&self, path: &Path) -> Result<(), PreferencesError> {
-        let write_error = |source| PreferencesError::Write { path: path.to_owned(), source };
-        let directory = parent(path);
-        create_private_dir(directory)?;
+    fn document(&self) -> Document {
         let mut profiles = self.profiles.clone();
         for policy in profiles.values_mut() {
             policy.app_rules.retain(|rule| rule.scope == RuleScope::Persistent);
             policy.regions.retain(|region| region.scope == RuleScope::Persistent);
         }
-        let document = Document { schema: SCHEMA, active_profile: self.active_name(path)?, profiles };
+        Document { schema: SCHEMA, active_profile: self.active_profile.clone(), profiles }
+    }
+
+    fn persist(&self, path: &Path) -> Result<(), PreferencesError> {
+        let write_error = |source| PreferencesError::Write { path: path.to_owned(), source };
+        let directory = parent(path);
+        create_private_dir(directory)?;
+        let mut document = self.document();
+        document.active_profile = self.active_name(path)?;
         let mut bytes = serde_json::to_vec_pretty(&document).map_err(io::Error::other).map_err(write_error)?;
         bytes.push(b'\n');
         let mut builder = tempfile::Builder::new();
@@ -346,6 +444,33 @@ impl Preferences {
         temp.as_file().sync_all().map_err(write_error)?;
         temp.persist(path).map_err(|err| write_error(err.error))?;
         Ok(())
+    }
+}
+
+fn lock_preferences(path: &Path) -> Result<fs::File, ProfileEditError> {
+    create_private_dir(parent(path))?;
+    let lock_path = path.with_file_name("preferences.lock");
+    let write_error = |source| PreferencesError::Write { path: lock_path.clone(), source };
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&lock_path).map_err(write_error)?;
+    #[cfg(unix)]
+    {
+        let metadata = file.metadata().map_err(write_error)?;
+        check_private(&lock_path, &metadata)?;
+        if !metadata.is_file() {
+            return Err(insecure(&lock_path, "it is not a regular file").into());
+        }
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(ProfileEditError::Busy),
+        Err(fs::TryLockError::Error(source)) => Err(write_error(source).into()),
     }
 }
 
@@ -690,10 +815,11 @@ mod tests {
         let path = dir.path().join(FILE_NAME);
         let mut prefs = saved();
         let cli = CliPrivacy::default();
+        prefs.save(&path).unwrap();
         let fresh = named("Work_1");
         let draft = named("Work 2");
         let edit = |prefs: &mut Preferences, change| {
-            prefs.edit_profiles(&path, &cli, change).unwrap();
+            prefs.edit_profiles(&path, &cli, &prefs.policy_handle(&cli).unwrap(), None, change).unwrap();
             let loaded = Preferences::load(&path).unwrap().unwrap();
             assert_eq!(*prefs, loaded);
             *prefs = loaded;
@@ -729,14 +855,20 @@ mod tests {
         let before = fs::read(&path).unwrap();
         let original = prefs.clone();
         let cli = CliPrivacy { profile: Some(named("DEMO")), ..Default::default() };
+        let handle = prefs.policy_handle(&cli).unwrap();
         for source in PrivacyProfile::BUILT_INS {
-            assert!(matches!(prefs.edit_profiles(&path, &cli, Delete(source.clone())), Err(ProfileEditError::BuiltIn)));
+            assert!(matches!(
+                prefs.edit_profiles(&path, &cli, &handle, None, Delete(source.clone())),
+                Err(ProfileEditError::BuiltIn)
+            ));
             let rename = Rename { source, name: named("Another") };
-            assert!(matches!(prefs.edit_profiles(&path, &cli, rename), Err(ProfileEditError::BuiltIn)));
+            assert!(matches!(prefs.edit_profiles(&path, &cli, &handle, None, rename), Err(ProfileEditError::BuiltIn)));
         }
         for edit in [Delete(name.clone()), Rename { source: name.clone(), name: named("Other") }] {
-            assert!(matches!(prefs.edit_profiles(&path, &cli, edit), Err(ProfileEditError::Locked)));
+            assert!(matches!(prefs.edit_profiles(&path, &cli, &handle, None, edit), Err(ProfileEditError::Locked)));
         }
+        let cli = CliPrivacy::default();
+        let handle = prefs.policy_handle(&cli).unwrap();
         for edit in [
             Create { name: named("demo"), template: PrivacyProfile::Default },
             Duplicate { name: PrivacyProfile::Coding, source: name.clone() },
@@ -744,11 +876,33 @@ mod tests {
             Delete(named("absent")),
             Duplicate { name: named("New"), source: named("absent") },
         ] {
-            assert!(prefs.edit_profiles(&path, &CliPrivacy::default(), edit).is_err());
+            assert!(prefs.edit_profiles(&path, &cli, &handle, None, edit).is_err());
         }
-        assert!(prefs.edit_profiles(&path.join("invalid"), &CliPrivacy::default(), Delete(name)).is_err());
+        assert!(prefs.edit_profiles(&path.join("invalid"), &cli, &handle, None, Delete(name)).is_err());
         assert_eq!(original, prefs);
         assert_eq!(before, fs::read(&path).unwrap());
+    }
+
+    #[test]
+    fn concurrent_launchers_cannot_replace_a_newer_profile() {
+        let dir = private_dir();
+        let path = dir.path().join(FILE_NAME);
+        let cli = CliPrivacy::default();
+        let mut first = saved();
+        first.profiles.insert(named("Demo"), PrivacyPolicy::default());
+        first.save(&path).unwrap();
+        let mut second = Preferences::load(&path).unwrap().unwrap();
+        let handle = second.policy_handle(&cli).unwrap();
+        let edit = || ProfileEdit::Switch(PrivacyProfile::Strict);
+        let guard = lock_preferences(&path).unwrap();
+        assert!(matches!(second.edit_profiles(&path, &cli, &handle, None, edit()), Err(ProfileEditError::Busy)));
+        drop(guard);
+        let rename = ProfileEdit::Rename { source: named("Demo"), name: named("DEMO") };
+        first.edit_profiles(&path, &cli, &first.policy_handle(&cli).unwrap(), None, rename).unwrap();
+        assert!(matches!(second.edit_profiles(&path, &cli, &handle, None, edit()), Err(ProfileEditError::Changed)));
+        let disk = Preferences::load(&path).unwrap().unwrap();
+        assert!(disk.same_document(&first));
+        assert_eq!(handle.load().active_profile(), PrivacyProfile::Default);
     }
 
     #[test]
@@ -779,6 +933,10 @@ mod tests {
         strict.app_rules.push(rule("chat", RuleMode::Deny, RuleScope::Session));
         let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
         strict.regions.push(RegionMask { scope: RuleScope::TemporaryUntil(later), ..region("z2") });
+        let json = preferences.export_profile(&PrivacyProfile::Strict).unwrap();
+        let export = Preferences::parse(&path, json.as_bytes()).unwrap();
+        assert_eq!(export.profiles.len(), 1);
+        assert_eq!(export.profile(&PrivacyProfile::Strict), saved().profile(&PrivacyProfile::Strict));
         preferences.save(&path).unwrap();
         assert_eq!(Preferences::load(&path).unwrap(), Some(saved()));
     }

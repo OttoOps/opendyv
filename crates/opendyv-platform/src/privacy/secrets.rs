@@ -11,15 +11,15 @@ use super::PolicyError;
 const MAX_PATTERNS: usize = 16;
 const MAX_BYTES: usize = 512;
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Pattern {
+pub enum SecretPattern {
     Literal(String),
     Regex(String),
 }
 
 struct Compiled {
-    pattern: Pattern,
+    pattern: SecretPattern,
     #[cfg(any(target_os = "linux", test))]
     regex: Regex,
 }
@@ -48,6 +48,10 @@ impl PartialEq for SecretPatterns {
 impl Eq for SecretPatterns {}
 
 impl SecretPatterns {
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = &SecretPattern> {
+        self.0.iter().map(|entry| &entry.pattern)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -66,34 +70,42 @@ impl SecretPatterns {
 
 impl<'de> Deserialize<'de> for SecretPatterns {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let patterns = Vec::<Pattern>::deserialize(deserializer)
+        let patterns = Vec::<SecretPattern>::deserialize(deserializer)
             .map_err(|_| D::Error::custom("expected a list of literal or regex secret patterns"))?;
+        Self::try_from(patterns).map_err(D::Error::custom)
+    }
+}
+
+impl TryFrom<Vec<SecretPattern>> for SecretPatterns {
+    type Error = String;
+
+    fn try_from(patterns: Vec<SecretPattern>) -> Result<Self, Self::Error> {
         if patterns.len() > MAX_PATTERNS {
-            return Err(D::Error::custom(PolicyError::TooManySecretPatterns));
+            return Err(PolicyError::TooManySecretPatterns.to_string());
         }
         let mut compiled = Self::default();
         for pattern in patterns {
-            let (Pattern::Regex(raw) | Pattern::Literal(raw)) = &pattern;
+            let (SecretPattern::Regex(raw) | SecretPattern::Literal(raw)) = &pattern;
             if raw.is_empty() || raw.len() > MAX_BYTES {
-                return Err(D::Error::custom("secret patterns must be 1 to 512 bytes each"));
+                return Err("secret patterns must be 1 to 512 bytes each".to_owned());
             }
             let source = match &pattern {
-                Pattern::Literal(value) => regex::escape(value),
-                Pattern::Regex(value) => value.clone(),
+                SecretPattern::Literal(value) => regex::escape(value),
+                SecretPattern::Regex(value) => value.clone(),
             };
             let regex = RegexBuilder::new(&source)
                 .nest_limit(32)
                 .size_limit(128 * 1024)
                 .dfa_size_limit(256 * 1024)
                 .build()
-                .map_err(|_| D::Error::custom("invalid or too complex secret pattern"))?;
+                .map_err(|_| "invalid or too complex secret pattern".to_owned())?;
             let hir = regex_syntax::ParserBuilder::new()
                 .nest_limit(32)
                 .build()
                 .parse(&source)
-                .map_err(|_| D::Error::custom("invalid secret pattern"))?;
+                .map_err(|_| "invalid secret pattern".to_owned())?;
             if hir.properties().minimum_len().is_none_or(|len| len == 0) {
-                return Err(D::Error::custom("secret patterns must not match empty text"));
+                return Err("secret patterns must not match empty text".to_owned());
             }
             #[cfg(not(any(target_os = "linux", test)))]
             drop(regex);
