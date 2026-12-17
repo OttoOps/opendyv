@@ -122,9 +122,14 @@ fn doctor_json_emits_single_json_object_on_stdout_when_wayland_falls_back() {
     assert!(parsed["readiness"]["capture"]["status"].is_string(), "missing capture readiness: {parsed}");
     assert!(parsed["readiness"]["input"]["status"].is_string(), "missing input readiness: {parsed}");
     assert!(parsed["readiness"]["audio"]["status"].is_string(), "missing audio readiness: {parsed}");
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(parsed["platform"]["desktop_annotations"]["status"], "unavailable", "{parsed}");
 
     #[cfg(target_os = "linux")]
     {
+        let annotations = &parsed["platform"]["desktop_annotations"];
+        assert_eq!(annotations["status"], "unknown", "an unreachable compositor cannot rule the window out: {parsed}");
+        assert!(annotations["reason"].as_str().is_some_and(|reason| reason.contains("Wayland")), "{annotations}");
         assert_eq!(parsed["platform"]["display_server"], serde_json::json!("wayland"));
         assert_eq!(parsed["platform"]["linux"]["session"]["xdg_session_type"], serde_json::json!("wayland"));
         assert_eq!(parsed["platform"]["linux"]["session"]["wayland_display_set"], serde_json::json!(true));
@@ -373,6 +378,29 @@ fn doctor_probes_simulated_linux_wayland_x11_and_headless_states_offline() {
     assert_eq!(x11_parsed["platform"]["linux"]["x11"]["xtest_available"], serde_json::json!(false));
     assert_eq!(x11_parsed["readiness"]["capture"]["status"], serde_json::json!("unavailable"));
     assert_eq!(x11_parsed["readiness"]["input"]["status"], serde_json::json!("unavailable"));
+    assert_eq!(
+        x11_parsed["platform"]["desktop_annotations"],
+        serde_json::json!({"status": "unknown", "reason": "cannot reach the X server"})
+    );
+    let malformed_display = |args: &[&str]| {
+        let output = isolated_doctor_cmd(temp.path())
+            .args(args)
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("DISPLAY", "synthetic-private-display")
+            .env("OPENDYV_ACCESS_TOKEN", &valid_jwt)
+            .output()
+            .expect("doctor with a malformed DISPLAY");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let malformed_json: serde_json::Value = serde_json::from_str(&malformed_display(&["doctor", "--json"])).unwrap();
+    assert_eq!(
+        malformed_json["platform"]["desktop_annotations"],
+        serde_json::json!({"status": "unknown", "reason": "cannot reach the X server"})
+    );
+    let malformed_human = malformed_display(&["doctor"]);
+    let overlay = malformed_human.lines().find(|line| line.contains("Screen overlay")).expect("no Screen overlay line");
+    assert!(overlay.ends_with(": unknown (cannot reach the X server)"), "doctor repeated $DISPLAY: {overlay}");
 
     let x11_human_out = isolated_doctor_cmd(temp.path())
         .args(["doctor"])
@@ -400,6 +428,10 @@ fn doctor_probes_simulated_linux_wayland_x11_and_headless_states_offline() {
     assert_eq!(headless_parsed["readiness"]["capture"]["status"], serde_json::json!("unavailable"));
     assert_eq!(headless_parsed["readiness"]["input"]["status"], serde_json::json!("unavailable"));
     assert_eq!(headless_parsed["readiness"]["auth"]["status"], serde_json::json!("ready"));
+    assert_eq!(
+        headless_parsed["platform"]["desktop_annotations"],
+        serde_json::json!({"status": "unavailable", "reason": "no X11 or Wayland desktop to draw on"})
+    );
 
     let headless_human_out = isolated_doctor_cmd(temp.path())
         .args(["doctor"])
@@ -410,6 +442,155 @@ fn doctor_probes_simulated_linux_wayland_x11_and_headless_states_offline() {
     let headless_human = String::from_utf8(headless_human_out.stdout).unwrap();
     assert!(headless_human.contains("Overall      : UNAVAILABLE"), "{headless_human}");
     assert!(headless_human.contains("opendyv run --no-video --dry-run"), "{headless_human}");
+}
+
+/// A compositor that advertises `globals`, answers registry and sync requests, and records the
+/// interface of every global a client binds.
+#[cfg(target_os = "linux")]
+struct FakeCompositor {
+    binds: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    accepting: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl FakeCompositor {
+    fn start(socket: &Path, globals: &'static [&'static str]) -> Self {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        let listener = UnixListener::bind(socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let binds = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (recorded, stopped) = (Arc::clone(&binds), Arc::clone(&stop));
+        let accepting = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let recorded = Arc::clone(&recorded);
+                        std::thread::spawn(move || Self::serve(stream, globals, &recorded));
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+        });
+        Self { binds, stop, accepting: Some(accepting) }
+    }
+
+    fn serve(mut stream: std::os::unix::net::UnixStream, globals: &[&str], binds: &std::sync::Mutex<Vec<String>>) {
+        use std::io::{Read, Write};
+
+        let word = |bytes: &[u8], at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+        let message = |object: u32, opcode: u32, args: &[u8]| {
+            let mut bytes = object.to_ne_bytes().to_vec();
+            bytes.extend_from_slice(&(((8 + args.len()) as u32) << 16 | opcode).to_ne_bytes());
+            bytes.extend_from_slice(args);
+            bytes
+        };
+        let mut registries = Vec::new();
+        let mut header = [0; 8];
+        while stream.read_exact(&mut header).is_ok() {
+            let (object, opcode) = (word(&header, 0), word(&header, 4) & 0xffff);
+            let mut body = vec![0; (word(&header, 4) >> 16) as usize - 8];
+            if stream.read_exact(&mut body).is_err() {
+                return;
+            }
+            let replies = match (object, opcode) {
+                (1, 1) => {
+                    registries.push(word(&body, 0));
+                    let announce = |(name, interface): (u32, &&str)| {
+                        let mut args = name.to_ne_bytes().to_vec();
+                        args.extend_from_slice(&(interface.len() as u32 + 1).to_ne_bytes());
+                        args.extend_from_slice(interface.as_bytes());
+                        args.resize(args.len() + (interface.len() + 1).div_ceil(4) * 4 - interface.len(), 0);
+                        args.extend_from_slice(&1u32.to_ne_bytes());
+                        message(word(&body, 0), 0, &args)
+                    };
+                    (1..).zip(globals).flat_map(announce).collect()
+                }
+                (1, 0) => [message(word(&body, 0), 0, &0u32.to_ne_bytes()), message(1, 1, &body[..4])].concat(),
+                (registry, 0) if registries.contains(&registry) => {
+                    let length = word(&body, 4) as usize;
+                    binds.lock().unwrap().push(String::from_utf8_lossy(&body[8..8 + length - 1]).into_owned());
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            };
+            if stream.write_all(&replies).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn binds(&self) -> Vec<String> {
+        self.binds.lock().unwrap().clone()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for FakeCompositor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(accepting) = self.accepting.take() {
+            let _ = accepting.join();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn doctor_on_compositor(
+    temp: &TempDirGuard,
+    globals: &'static [&'static str],
+) -> (serde_json::Value, String, Vec<String>) {
+    let compositor = FakeCompositor::start(&temp.path().join("wayland-fake"), globals);
+    let run = |args: &[&str]| {
+        let output = isolated_doctor_cmd(temp.path())
+            .args(args)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("WAYLAND_DISPLAY", "wayland-fake")
+            .env("OPENDYV_ACCESS_TOKEN", "test-synthetic-token")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "doctor failed: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let json = serde_json::from_str(&run(&["doctor", "--json"])).unwrap();
+    let human = run(&["doctor"]);
+    (json, human, compositor.binds())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_reports_the_screen_overlay_from_compositor_globals_without_opening_a_window() {
+    const GNOME: &[&str] = &["wl_compositor", "wl_shm", "wl_output", "xdg_wm_base"];
+    const SWAY: &[&str] = &["wl_compositor", "wl_shm", "wl_output", "xdg_wm_base", "zwlr_layer_shell_v1"];
+    let reason = "the compositor has no wlr-layer-shell (GNOME has none) to draw above other windows";
+
+    let temp = TempDirGuard::new("opendyv-doctor-gnome");
+    let (gnome, human, binds) = doctor_on_compositor(&temp, GNOME);
+    assert_eq!(gnome["platform"]["display_server"], "wayland");
+    assert_eq!(
+        gnome["platform"]["desktop_annotations"],
+        serde_json::json!({"status": "unavailable", "reason": reason})
+    );
+    assert!(human.contains(&format!("Screen overlay : unavailable ({reason})")), "{human}");
+    assert!(
+        !binds.iter().any(|interface| ["wl_compositor", "wl_shm", "xdg_wm_base"].contains(&interface.as_str())),
+        "doctor bound a global it could open a window with: {binds:?}"
+    );
+
+    let temp = TempDirGuard::new("opendyv-doctor-sway");
+    let (sway, human, binds) = doctor_on_compositor(&temp, SWAY);
+    assert_eq!(
+        sway["platform"]["desktop_annotations"],
+        serde_json::json!({"status": "available", "backend": "wlr-layer-shell"})
+    );
+    assert!(human.contains("Screen overlay : available (wlr-layer-shell)"), "{human}");
+    assert!(!binds.iter().any(|interface| interface != "wl_output"), "doctor bound more than outputs: {binds:?}");
+    assert_eq!(gnome["readiness"], sway["readiness"], "the screen overlay changed readiness");
 }
 
 #[test]

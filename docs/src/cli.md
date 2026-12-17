@@ -139,6 +139,21 @@ those preferences yet, and the `privacy` fields never change `readiness`.
   notification shield is unavailable. The human report prints one
   `Limit` line for each.
 
+`platform.desktop_annotations` says whether a session can draw Skydive's
+annotations on your screen, as
+[Annotations on the desktop](platforms.md#annotations-on-the-desktop)
+describes. The human report shows it as `Screen overlay`.
+
+- `status`: `available`, `unavailable` or `unknown`.
+- `backend`, when available: `x11` or `wlr-layer-shell`.
+- `reason`, otherwise: why the desktop has no overlay, such as a GNOME
+  Wayland compositor without `wlr-layer-shell` or an X11 desktop without a
+  compositing manager, or why the display server could not say.
+
+The check only reads what the display server offers. It never opens, maps or
+draws a window. The shared video and the launcher preview show the drawings
+whatever it reports, so it never changes `readiness`.
+
 ### `opendyv auth [status | login]`
 
 - `opendyv auth` / `opendyv auth status`: report whether credentials resolve,

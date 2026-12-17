@@ -94,6 +94,16 @@ one of the backends in
 
 `--dry-run` works without any of them.
 
+## Drawings show in the video but not on your screen
+
+Run `opendyv doctor` and read `Screen overlay`. When it says `unavailable`,
+your desktop cannot show the transparent window that puts drawings on your
+screen, and the reason names what is missing. GNOME Wayland has no
+`wlr-layer-shell`, and an X11 desktop needs a compositing manager. Skydive's
+drawings still reach the shared video, and `opendyv gui` shows them in its
+preview. `unknown` means the display server did not answer the check. See
+[Annotations on the desktop](platforms.md#annotations-on-the-desktop).
+
 ## Wayland input errors
 
 | Error contains | What to do |
