@@ -1486,6 +1486,11 @@ impl DesktopCommandExecutor {
         let mapped = picture.and_then(|picture| picture_command(cmd, &self.config.display, picture));
         let cmd = mapped.as_ref().unwrap_or(cmd);
 
+        #[cfg(target_os = "linux")]
+        let _turn = match &self.perfuncted {
+            Some(perfuncted) => Some(perfuncted.turn().await?),
+            None => None,
+        };
         let approval = match &self.gate {
             Some(gate) => match Approval::grant(gate, cmd, self.gate_input().await) {
                 Ok(approval) => Some(approval),
