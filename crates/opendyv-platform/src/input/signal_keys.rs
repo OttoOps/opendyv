@@ -7,17 +7,23 @@ use enigo::Key;
 use opendyv_protocol::{CommandBody, CommandKind};
 use tracing::{debug, warn};
 
-use super::{parse_hotkey_sequence, parse_key};
+use super::{PlatformError, is_modifier_key, parse_hotkey_sequence, parse_key};
 
 /// How long the terminal keeps its signal keys off after an injected chord ends, so a terminal
 /// emulator that turns the chord into a control character late still finds them off.
 #[cfg_attr(not(unix), allow(dead_code))]
 const SETTLE: Duration = Duration::from_secs(1);
 
+/// The signal keys of a terminal with the default `stty` settings.
+#[cfg(not(target_vendor = "apple"))]
+const DEFAULT_SIGNAL_CHARS: [u8; 3] = [0x03, 0x1c, 0x1a];
+#[cfg(target_vendor = "apple")]
+const DEFAULT_SIGNAL_CHARS: [u8; 4] = [0x03, 0x1c, 0x1a, 0x19];
+
 /// The terminal whose signal keys reach this process.
 pub(crate) trait Tty: Send {
-    /// The control characters the terminal turns into signals for this process. Empty when it
-    /// turns none into signals, or when this process is not its foreground job.
+    /// The characters the terminal turns into signals for this process. Empty when it turns none
+    /// into signals, or when this process is not its foreground job.
     fn signal_chars(&mut self) -> io::Result<Vec<u8>>;
     fn set_signals(&mut self, enabled: bool) -> io::Result<()>;
 }
@@ -61,39 +67,38 @@ impl TtySignals {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Turns the signal keys off when any of `bytes` is one of them.
-    pub(crate) fn suspend_for(self: &Arc<Self>, bytes: &[u8]) -> Option<Suspension> {
-        if bytes.is_empty() {
-            return None;
+    /// Turns the signal keys off when the terminal could read one of them in `typed`. Fails when
+    /// it could and they can't be turned off.
+    fn suspend_for(self: &Arc<Self>, typed: &Typed) -> io::Result<Option<Suspension>> {
+        if typed.is_empty() {
+            return Ok(None);
         }
         let mut state = self.state();
         let signals = match &state.suspended {
             Some(signals) => signals.clone(),
             None => match state.tty.signal_chars() {
                 Ok(signals) => signals,
+                Err(err) if DEFAULT_SIGNAL_CHARS.iter().any(|&byte| typed.includes(byte)) => return Err(err),
                 Err(err) => {
                     debug!("Cannot read this terminal's signal keys: {err}");
-                    return None;
+                    return Ok(None);
                 }
             },
         };
-        if !bytes.iter().any(|byte| signals.contains(byte)) {
-            return None;
+        if !signals.iter().any(|&byte| typed.includes(byte)) {
+            return Ok(None);
         }
         if state.suspended.is_none() {
-            if let Err(err) = state.tty.set_signals(false) {
-                warn!("Cannot keep an injected chord from signalling this terminal: {err}");
-                return None;
-            }
-            debug!("Turned this terminal's signal keys off for an injected chord");
+            state.tty.set_signals(false)?;
+            debug!("Turned this terminal's signal keys off for injected input");
             state.suspended = Some(signals);
         }
         state.holders += 1;
         state.generation += 1;
-        Some(Suspension(Arc::clone(self)))
+        Ok(Some(Suspension(Arc::clone(self))))
     }
 
-    /// Turns the signal keys back on now, unless a chord still holds them off.
+    /// Turns the signal keys back on now, unless injected input still holds them off.
     pub(crate) fn resume_if_idle(&self) {
         self.resume(None);
     }
@@ -131,24 +136,18 @@ impl Drop for Suspension {
             }
         });
         if let Err(err) = timer {
-            warn!("Cannot wait for an injected chord to settle: {err}");
+            warn!("Cannot wait for injected input to settle: {err}");
             signals.resume(Some(generation));
         }
     }
 }
 
-/// Keeps the executor's injected chords from reaching this process as signals through its own
-/// terminal.
+/// Keeps injected input from reaching this process as signals through its own terminal. Callers
+/// pass the keys their backend holds down, as it tracks them.
 #[derive(Default)]
 pub(crate) struct SignalKeys {
     tty: Option<Arc<TtySignals>>,
-    held: Mutex<Held>,
-}
-
-#[derive(Default)]
-struct Held {
-    keys: Vec<Key>,
-    suspension: Option<Suspension>,
+    held: Mutex<Option<Suspension>>,
 }
 
 impl SignalKeys {
@@ -156,39 +155,43 @@ impl SignalKeys {
         Self { tty, held: Mutex::default() }
     }
 
-    fn held(&self) -> MutexGuard<'_, Held> {
+    fn held(&self) -> MutexGuard<'_, Option<Suspension>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn before(&self, cmd: &CommandBody) -> Option<Suspension> {
-        let tty = self.tty.as_ref()?;
-        let held = self.held().keys.clone();
-        tty.suspend_for(&chord_bytes(cmd, &held))
+    /// Turns the terminal's signal keys off when `cmd`, run with `held` keys down, could type one
+    /// of them. Fails, before anything is injected, when it could and they can't be turned off.
+    pub(crate) fn before(&self, cmd: &CommandBody, held: &[Key]) -> Result<Option<Suspension>, PlatformError> {
+        let Some(tty) = &self.tty else { return Ok(None) };
+        tty.suspend_for(&Typed::by(cmd, held)).map_err(|err| {
+            PlatformError::Input(format!(
+                "refused input that could type a signal key into opendyv's own terminal, since its signal keys \
+                 can't be turned off: {err}"
+            ))
+        })
     }
 
-    pub(crate) fn after(&self, cmd: &CommandBody, ok: bool, during: Option<Suspension>) {
+    /// Keeps the signal keys off while the keys still `held` after a command repeat one of them,
+    /// and lets the command's own suspension settle.
+    pub(crate) fn after(&self, held: &[Key], during: Option<Suspension>) {
         let Some(tty) = &self.tty else { return };
-        let mut held = self.held();
-        match cmd.kind {
-            CommandKind::Hold if ok => held.keys.extend(command_key(cmd)),
-            CommandKind::Release if ok => held.keys.clear(),
-            _ => {}
+        let repeating = Typed::repeating(held);
+        let mut kept = self.held();
+        if repeating.is_empty() {
+            *kept = None;
+        } else if kept.is_none() {
+            *kept = tty.suspend_for(&repeating).unwrap_or_else(|err| {
+                warn!("Cannot keep held keys from signalling this terminal: {err}");
+                None
+            });
         }
-        let bytes = control_bytes(&held.keys);
-        if bytes.is_empty() {
-            held.suspension = None;
-        } else if held.suspension.is_none() {
-            held.suspension = tty.suspend_for(&bytes);
-        }
-        drop(held);
+        drop(kept);
         drop(during);
     }
 
-    /// Forgets held keys once the executor has released them.
+    /// Lets the held keys' suspension settle once the backend has released them.
     pub(crate) fn released(&self) {
-        let mut held = self.held();
-        held.keys.clear();
-        held.suspension = None;
+        *self.held() = None;
     }
 
     pub(crate) fn shut_down(&self) {
@@ -199,42 +202,95 @@ impl SignalKeys {
     }
 }
 
-fn command_key(cmd: &CommandBody) -> Option<Key> {
-    cmd.key.as_deref().or(cmd.character.as_deref()).and_then(|name| parse_key(name).ok())
+/// What a terminal could read from injected input: `bytes`, and any printable byte when
+/// `printable`.
+#[derive(Debug, Default)]
+struct Typed {
+    bytes: Vec<u8>,
+    printable: bool,
 }
 
-/// The control characters a terminal could receive while `cmd` runs with `held` keys down.
-fn chord_bytes(cmd: &CommandBody, held: &[Key]) -> Vec<u8> {
-    let mut keys = held.to_vec();
-    let mut bytes = Vec::new();
-    match cmd.kind {
-        CommandKind::Hotkey => {
-            let sequence = cmd.name.as_deref().or(cmd.key.as_deref());
-            keys.extend(sequence.and_then(|sequence| parse_hotkey_sequence(sequence).ok()).unwrap_or_default());
+impl Typed {
+    fn by(cmd: &CommandBody, held: &[Key]) -> Self {
+        let mut typed = Self::default();
+        match cmd.kind {
+            CommandKind::Press => {
+                if let Some(key) = command_key(cmd) {
+                    typed.key(key, held);
+                }
+            }
+            CommandKind::Hold => {
+                let mut keys = held.to_vec();
+                keys.extend(command_key(cmd));
+                typed = Self::repeating(&keys);
+            }
+            CommandKind::Hotkey => {
+                let sequence = cmd.name.as_deref().or(cmd.key.as_deref());
+                let parts = sequence.and_then(|sequence| parse_hotkey_sequence(sequence).ok()).unwrap_or_default();
+                if let Some((&last, modifiers)) = parts.split_last() {
+                    typed.key(last, &[held, modifiers].concat());
+                }
+            }
+            CommandKind::Text => {
+                for ch in cmd.text.as_deref().unwrap_or_default().chars() {
+                    typed.key(Key::Unicode(ch), held);
+                }
+            }
+            _ => {}
         }
-        CommandKind::Press | CommandKind::Hold => keys.extend(command_key(cmd)),
-        CommandKind::Text => {
-            let text = cmd.text.as_deref().unwrap_or_default();
-            bytes.extend(text.chars().filter(char::is_ascii_control).map(|ch| ch as u8));
-            if holds_control(&keys) {
-                keys.extend(text.chars().map(Key::Unicode));
+        typed
+    }
+
+    /// What `held` keys type as they repeat.
+    fn repeating(held: &[Key]) -> Self {
+        let mut typed = Self::default();
+        for &key in held {
+            typed.key(key, held);
+        }
+        typed
+    }
+
+    /// Follows xterm: Alt sends Escape first, Control sends the control character, and keys without
+    /// a character send an escape sequence.
+    fn key(&mut self, key: Key, held: &[Key]) {
+        if is_modifier_key(key) {
+            return;
+        }
+        if held.iter().any(|&down| matches!(down, Key::Alt | Key::Option)) {
+            self.bytes.push(0x1b);
+        }
+        if held.iter().any(|&down| matches!(down, Key::Control | Key::LControl | Key::RControl)) {
+            self.bytes.extend(control_byte(key));
+        }
+        match key {
+            Key::Unicode('\r' | '\n') | Key::Return => self.bytes.extend(b"\r\n"),
+            Key::Unicode(ch) if ch.is_ascii_control() => self.bytes.push(ch as u8),
+            Key::Unicode(_) | Key::Space => self.printable = true,
+            Key::Tab => self.bytes.push(b'\t'),
+            Key::Backspace => self.bytes.extend([0x7f, 0x08]),
+            Key::Escape => self.bytes.push(0x1b),
+            Key::Delete => {
+                self.bytes.extend([0x1b, 0x7f]);
+                self.printable = true;
+            }
+            _ => {
+                self.bytes.push(0x1b);
+                self.printable = true;
             }
         }
-        _ => {}
     }
-    bytes.extend(control_bytes(&keys));
-    bytes
+
+    fn includes(&self, byte: u8) -> bool {
+        self.bytes.contains(&byte) || (self.printable && !byte.is_ascii_control())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty() && !self.printable
+    }
 }
 
-fn holds_control(keys: &[Key]) -> bool {
-    keys.iter().any(|key| matches!(key, Key::Control | Key::LControl | Key::RControl))
-}
-
-fn control_bytes(keys: &[Key]) -> Vec<u8> {
-    if !holds_control(keys) {
-        return Vec::new();
-    }
-    keys.iter().copied().filter_map(control_byte).collect()
+fn command_key(cmd: &CommandBody) -> Option<Key> {
+    cmd.key.as_deref().or(cmd.character.as_deref()).and_then(|name| parse_key(name).ok())
 }
 
 /// The byte a terminal emulator sends for Control and `key`, following xterm for digits.
@@ -372,17 +428,27 @@ pub(crate) mod fake {
         pub(crate) signals: Vec<u8>,
         pub(crate) changes: Arc<Mutex<Vec<(bool, usize)>>>,
         pub(crate) marker: Box<dyn Fn() -> usize + Send>,
+        pub(crate) unreadable: bool,
         pub(crate) fail: bool,
     }
 
     impl FakeTty {
         pub(crate) fn new(changes: &Arc<Mutex<Vec<(bool, usize)>>>) -> Self {
-            Self { signals: vec![0x03, 0x1c, 0x1a], changes: Arc::clone(changes), marker: Box::new(|| 0), fail: false }
+            Self {
+                signals: vec![0x03, 0x1c, 0x1a],
+                changes: Arc::clone(changes),
+                marker: Box::new(|| 0),
+                unreadable: false,
+                fail: false,
+            }
         }
     }
 
     impl Tty for FakeTty {
         fn signal_chars(&mut self) -> io::Result<Vec<u8>> {
+            if self.unreadable {
+                return Err(io::Error::other("hung up"));
+            }
             Ok(self.signals.clone())
         }
 
@@ -422,8 +488,21 @@ mod tests {
         }
     }
 
-    fn bytes(line: &str, held: &[Key]) -> Vec<u8> {
-        chord_bytes(&parse_dsl_line(line).unwrap(), held)
+    fn typed(line: &str, held: &[Key]) -> Typed {
+        Typed::by(&parse_dsl_line(line).unwrap(), held)
+    }
+
+    fn signalled(line: &str, held: &[Key], signals: &[u8]) -> Vec<u8> {
+        let typed = typed(line, held);
+        signals.iter().copied().filter(|&byte| typed.includes(byte)).collect()
+    }
+
+    fn default_signals(line: &str, held: &[Key]) -> Vec<u8> {
+        signalled(line, held, &[0x03, 0x1c, 0x1a])
+    }
+
+    fn ctrl_c() -> Typed {
+        Typed { bytes: vec![0x03], printable: false }
     }
 
     #[test]
@@ -438,31 +517,53 @@ mod tests {
     }
 
     #[test]
-    fn only_chords_with_control_down_reach_the_terminal_as_control_characters() {
-        assert_eq!(bytes("hotkey ctrl+c", &[]), [0x03]);
-        assert_eq!(bytes("hotkey ctrl+shift+z", &[]), [0x1a]);
-        assert!(bytes("hotkey shift+c", &[]).is_empty());
-        assert!(bytes("hotkey alt+c", &[]).is_empty());
-        assert!(bytes("press c", &[]).is_empty());
-        assert_eq!(bytes("press c", &[Key::Control]), [0x03]);
-        assert_eq!(bytes("hold ctrl", &[Key::Unicode('c')]), [0x03]);
-        assert!(bytes("hold ctrl", &[]).is_empty());
-        assert!(bytes("type c", &[]).is_empty());
-        assert_eq!(bytes("type ac", &[Key::LControl]), [0x01, 0x03]);
-        assert!(bytes("click 10,10", &[Key::Control]).is_empty());
+    fn only_chords_with_control_down_type_the_default_signal_keys() {
+        assert_eq!(default_signals("hotkey ctrl+c", &[]), [0x03]);
+        assert_eq!(default_signals("hotkey ctrl+shift+z", &[]), [0x1a]);
+        assert!(default_signals("hotkey shift+c", &[]).is_empty());
+        assert!(default_signals("hotkey alt+c", &[]).is_empty());
+        assert!(default_signals("press c", &[]).is_empty());
+        assert_eq!(default_signals("press c", &[Key::Control]), [0x03]);
+        assert_eq!(default_signals("hold ctrl", &[Key::Unicode('c')]), [0x03]);
+        assert!(default_signals("hold ctrl", &[]).is_empty());
+        assert!(default_signals("type c", &[]).is_empty());
+        assert_eq!(default_signals("type zc", &[Key::LControl]), [0x03, 0x1a]);
+        assert!(default_signals("click 10,10", &[Key::Control]).is_empty());
+        assert!(typed("move 10,10", &[Key::Control, Key::Unicode('c')]).is_empty());
         if cfg!(not(target_os = "macos")) {
-            assert_eq!(bytes("hotkey cmd+c", &[]), [0x03]);
+            assert_eq!(default_signals("hotkey cmd+c", &[]), [0x03]);
         }
         let mut raw = CommandBody::empty(CommandKind::Text);
         raw.text = Some("a\u{3}b".into());
-        assert_eq!(chord_bytes(&raw, &[]), [0x03]);
+        assert!(Typed::by(&raw, &[]).includes(0x03));
+    }
+
+    #[test]
+    fn remapped_signal_keys_are_matched_against_everything_a_command_can_type() {
+        let remapped = [b'x', 0x1b, b'\r', 0x08];
+        assert_eq!(signalled("type fox", &[], &remapped), [b'x']);
+        assert_eq!(signalled("press escape", &[], &remapped), [0x1b]);
+        assert_eq!(signalled("hotkey alt+f", &[], &remapped), [b'x', 0x1b]);
+        assert_eq!(signalled("press enter", &[], &remapped), [b'\r']);
+        assert_eq!(signalled("press up", &[], &remapped), [b'x', 0x1b]);
+        assert_eq!(signalled("press backspace", &[], &remapped), [0x08]);
+        assert_eq!(signalled("hotkey ctrl+h", &[], &remapped), [b'x', 0x08]);
+        assert!(signalled("hold shift", &[], &remapped).is_empty());
+        assert!(signalled("scroll 0,120", &[], &remapped).is_empty());
+    }
+
+    #[test]
+    fn held_keys_type_only_what_a_held_non_modifier_repeats() {
+        assert!(Typed::repeating(&[Key::Control, Key::Shift]).is_empty());
+        assert!(Typed::repeating(&[Key::Control, Key::Unicode('c')]).includes(0x03));
+        assert!(!Typed::repeating(&[Key::Unicode('c')]).includes(0x03));
     }
 
     #[test]
     fn a_signal_chord_turns_the_signal_keys_off_until_it_settles() {
         let changes = Arc::default();
         let tty = signals(FakeTty::new(&changes));
-        let suspension = tty.suspend_for(&[0x03]).expect("Ctrl+C is the terminal's interrupt key");
+        let suspension = tty.suspend_for(&ctrl_c()).unwrap().expect("Ctrl+C is the terminal's interrupt key");
         assert_eq!(*changes.lock().unwrap(), [(false, 0)]);
         drop(suspension);
         assert_eq!(changes.lock().unwrap().len(), 1, "the signal keys stay off while the chord settles");
@@ -470,25 +571,37 @@ mod tests {
     }
 
     #[test]
-    fn other_chords_leave_the_terminal_alone() {
+    fn other_input_leaves_the_terminal_alone() {
         let changes = Arc::default();
         let tty = signals(FakeTty::new(&changes));
-        assert!(tty.suspend_for(&[0x01, 0x16]).is_none());
-        assert!(tty.suspend_for(&[]).is_none());
+        assert!(tty.suspend_for(&Typed { bytes: vec![0x01, 0x16], printable: true }).unwrap().is_none());
+        assert!(tty.suspend_for(&Typed::default()).unwrap().is_none());
         let background = signals(FakeTty { signals: Vec::new(), ..FakeTty::new(&changes) });
-        assert!(background.suspend_for(&[0x03]).is_none());
-        let failing = signals(FakeTty { fail: true, ..FakeTty::new(&changes) });
-        assert!(failing.suspend_for(&[0x03]).is_none());
+        assert!(background.suspend_for(&ctrl_c()).unwrap().is_none());
         thread::sleep(TEST_SETTLE * 2);
         assert!(changes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_signal_chord_fails_when_the_signal_keys_cannot_be_turned_off() {
+        let changes = Arc::default();
+        let failing = signals(FakeTty { fail: true, ..FakeTty::new(&changes) });
+        assert!(failing.suspend_for(&ctrl_c()).is_err());
+        assert!(failing.suspend_for(&Typed { bytes: vec![0x01], printable: true }).unwrap().is_none());
+        let unreadable = signals(FakeTty { unreadable: true, ..FakeTty::new(&changes) });
+        assert!(unreadable.suspend_for(&ctrl_c()).is_err(), "Ctrl+C is a signal key unless the terminal says not");
+        assert!(unreadable.suspend_for(&Typed { bytes: vec![0x01], printable: true }).unwrap().is_none());
+        let keys = SignalKeys::new(Some(failing));
+        assert!(keys.before(&parse_dsl_line("hotkey ctrl+c").unwrap(), &[]).is_err());
+        assert!(keys.before(&parse_dsl_line("hotkey ctrl+a").unwrap(), &[]).unwrap().is_none());
     }
 
     #[test]
     fn overlapping_chords_turn_the_signal_keys_on_once_after_the_last_settles() {
         let changes = Arc::default();
         let tty = signals(FakeTty::new(&changes));
-        let first = tty.suspend_for(&[0x03]).unwrap();
-        let second = tty.suspend_for(&[0x1a]).unwrap();
+        let first = tty.suspend_for(&ctrl_c()).unwrap().unwrap();
+        let second = tty.suspend_for(&Typed { bytes: vec![0x1a], printable: false }).unwrap().unwrap();
         drop(first);
         thread::sleep(TEST_SETTLE * 3);
         tty.resume_if_idle();
@@ -503,13 +616,12 @@ mod tests {
     fn shutting_down_turns_the_signal_keys_on_without_waiting() {
         let changes = Arc::default();
         let keys = SignalKeys::new(Some(TtySignals::new(Box::new(FakeTty::new(&changes)), Duration::from_secs(60))));
-        let hold = parse_dsl_line("hold ctrl").unwrap();
-        let during = keys.before(&hold);
-        keys.after(&hold, true, during);
-        let press = parse_dsl_line("hold c").unwrap();
-        let during = keys.before(&press);
+        let during = keys.before(&parse_dsl_line("hold ctrl").unwrap(), &[]).unwrap();
+        assert!(during.is_none());
+        keys.after(&[Key::Control], during);
+        let during = keys.before(&parse_dsl_line("hold c").unwrap(), &[Key::Control]).unwrap();
         assert!(during.is_some());
-        keys.after(&press, true, during);
+        keys.after(&[Key::Control, Key::Unicode('c')], during);
         assert_eq!(*changes.lock().unwrap(), [(false, 0)]);
         keys.shut_down();
         assert_eq!(*changes.lock().unwrap(), [(false, 0), (true, 0)]);

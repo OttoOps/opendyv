@@ -224,22 +224,29 @@ cancel that prompt, `opendyv` does not fall back to `ydotool`. A direct
 A peer's Ctrl+C can land in the terminal that runs `opendyv`, for example
 after its click focuses that terminal. The terminal would turn the chord
 into SIGINT and stop the session the same way your own Ctrl+C does. To
-prevent that, `opendyv` turns its controlling terminal's signal keys off
-just before it injects a chord that terminal would turn into a signal and
-back on one second after the chord's keys come up. With the default `stty`
-settings those chords are Ctrl+C, Ctrl+\\ and Ctrl+Z, plus Ctrl+Y on
-macOS. If the chord lands in the terminal, the terminal shows `^C` and the
-session goes on. A chord that lands in another application works as before,
-so copy still copies.
+prevent that, `opendyv` compares what each key or text command could type
+with its controlling terminal's signal keys, as `stty` sets them. When one
+could match, it turns the signal keys off just before it injects the input
+and back on one second after the keys come up. With the default `stty`
+settings those keys are Ctrl+C, Ctrl+\\ and Ctrl+Z, plus Ctrl+Y on macOS.
+If the chord lands in the terminal, the terminal shows `^C` and the session
+goes on. A chord that lands in another application works as before, so copy
+still copies.
 
 - A Ctrl+C you type in that second shows `^C` and doesn't stop `opendyv`.
   Press it again after the second passes. `/quit` works throughout, and
   `opendyv` drops the control character from your next line.
+- The signal keys stay on while the input backend starts, including while a
+  desktop consent prompt waits for you. They stay off while the peer holds
+  keys that repeat a signal key, until it releases them.
+- If `opendyv` can't turn the signal keys off, it doesn't inject that input
+  and tells the peer the command failed.
 - `opendyv` changes only the terminal's `ISIG` flag, and only while it is
   the terminal's foreground job. It turns the flag back on when the session
   shuts down and when the process exits. If `opendyv` is killed while the
   flag is off and your shell doesn't restore it, run `stty isig`.
-- Ghost desktops and `--dry-run` leave the terminal alone, since their input
+- A paste can't be checked, since `opendyv` doesn't read the clipboard.
+  Ghost desktops and `--dry-run` leave the terminal alone, since their input
   can't reach it. Windows consoles aren't covered yet.
 
 ## Dry-run guarantees

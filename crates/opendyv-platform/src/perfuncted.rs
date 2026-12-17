@@ -344,6 +344,11 @@ impl Perfuncted {
         result
     }
 
+    /// The names of the keys the session holds down.
+    pub(crate) async fn held_keys(&self) -> Vec<String> {
+        self.script.lock().await.as_ref().map(|script| script.held.clone()).unwrap_or_default()
+    }
+
     fn cancel_epoch(&self) -> u64 {
         self.x11_state.lock().unwrap_or_else(|e| e.into_inner()).cancel_epoch
     }
