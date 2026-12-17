@@ -210,6 +210,48 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  lab-smoke-gnome:
+    name: lab smoke GNOME (ubuntu-latest)
+    needs: [changes]
+    if: "!cancelled() && needs.changes.outputs.code == 'true'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build the GNOME lab image
+        run: |
+          image_id=$(lab/container build gnome)
+          {
+            echo "OPENDYV_LAB_GNOME_IMAGE_ID=$image_id"
+            echo "OPENDYV_LAB_CACHE=$GITHUB_WORKSPACE/lab-cache"
+            echo "OPENDYV_LAB_CARGO_HOME=${RUNNER_TEMP:?}/lab-cargo"
+          } >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('lab/Containerfile.gnome', 'lab/install-deps.sh', '.cargo-lane/golden-setup.sh') }}
+          save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+          workspaces: . -> lab-cache/target-gnome
+
+      - name: Run GNOME lab smoke
+        run: lab/container gnome
+
+      - name: Upload GNOME lab smoke logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: opendyv-lab-smoke-gnome-logs
+          path: lab-cache/runs/opendyv-lab-smoke-gnome-*
+          if-no-files-found: ignore
+          retention-days: 7
+
   check:
     name: check
     needs: [changes, platform, lab-smoke]
