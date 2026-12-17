@@ -90,6 +90,15 @@ impl fmt::Display for BlockReason {
     }
 }
 
+/// What the gate saw when it last refused a command for a window or a region, for the local
+/// audit log. It never goes on the wire: `label` is the rule's own label or a generic default,
+/// and `title` is the window's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockDetail {
+    pub label: Option<String>,
+    pub title: Option<String>,
+}
+
 /// The privacy state a session's input gate enforces: the capture's mask provider, so masking and
 /// input share one policy, how old a window snapshot may be, and how long after input the desktop
 /// may still be moving focus. A command reads windows only from a snapshot taken at least
@@ -165,6 +174,7 @@ pub(crate) struct PrivacyGate {
     display: DisplayInfo,
     reached: Mutex<Option<AppKey>>,
     sent: Mutex<Option<Instant>>,
+    noted: Mutex<BlockDetail>,
 }
 
 /// A command the gate allowed. Before each driver call the backend confirms it, which checks the
@@ -310,7 +320,18 @@ impl Stamp {
 
 impl PrivacyGate {
     pub(super) fn new(privacy: InputPrivacy, display: DisplayInfo) -> Self {
-        Self { privacy, display, reached: Mutex::new(None), sent: Mutex::new(None) }
+        Self {
+            privacy,
+            display,
+            reached: Mutex::new(None),
+            sent: Mutex::new(None),
+            noted: Mutex::new(BlockDetail::default()),
+        }
+    }
+
+    /// What the last check that refused for a window or a region saw. Every check starts afresh.
+    pub(super) fn block_detail(&self) -> BlockDetail {
+        std::mem::take(&mut *self.noted.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Records that a command's input ended now, so the next command waits for windows read
@@ -408,6 +429,7 @@ impl PrivacyGate {
         consent: &Consent,
         moment: Moment,
     ) -> Result<(), PlatformError> {
+        *self.noted.lock().unwrap_or_else(|e| e.into_inner()) = BlockDetail::default();
         if let Held::Known { uncertain: true, .. } = input.held {
             return blocked(BlockReason::ReleaseUncertain);
         }
@@ -447,14 +469,18 @@ impl PrivacyGate {
         };
         let set = ProtectedSet::resolve(policy, snapshot.as_deref(), &context)
             .map_err(|_| PlatformError::Blocked(BlockReason::WindowTrackingUnavailable))?;
-        let view = View { set, snapshot: snapshot.clone().filter(|_| tracking), frame };
-        if is_keyboard(cmd) {
-            view.check_focus()?;
-            self.check_chords(cmd, policy, input)?;
+        let view = View { set, snapshot: snapshot.clone().filter(|_| tracking), frame, noted: RefCell::default() };
+        let checked = if is_keyboard(cmd) {
+            view.check_focus().and_then(|()| self.check_chords(cmd, policy, input))
         } else if view.is_spatial() {
-            for (from, to) in self.spans(cmd, input)? {
-                view.check_path(path(from, to))?;
-            }
+            self.spans(cmd, input)
+                .and_then(|spans| spans.into_iter().try_for_each(|(from, to)| view.check_path(path(from, to))))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = checked {
+            *self.noted.lock().unwrap_or_else(|e| e.into_inner()) = view.noted.take();
+            return Err(error);
         }
         let asking = Asking {
             revision: state.revision(),
@@ -680,6 +706,7 @@ struct View {
     set: ProtectedSet,
     snapshot: Option<Arc<WindowSnapshot>>,
     frame: Option<Arc<FrameMask>>,
+    noted: RefCell<BlockDetail>,
 }
 
 impl View {
@@ -700,13 +727,21 @@ impl View {
     }
 
     fn check_window(&self, window: &WindowInfo) -> Result<(), PlatformError> {
-        if self.set.pending().contains(&window.id) {
-            return blocked(BlockReason::UnknownWindow);
-        }
-        match self.set.window(window.id) {
-            Some(protection) => blocked(BlockReason::of(protection.reason)),
-            None => Ok(()),
-        }
+        let protection = self.set.window(window.id);
+        let reason = if self.set.pending().contains(&window.id) {
+            BlockReason::UnknownWindow
+        } else {
+            match protection {
+                Some(protection) => BlockReason::of(protection.reason),
+                None => return Ok(()),
+            }
+        };
+        self.note(protection.map(|protection| protection.label.clone()), Some(window));
+        blocked(reason)
+    }
+
+    fn note(&self, label: Option<String>, window: Option<&WindowInfo>) {
+        *self.noted.borrow_mut() = BlockDetail { label, title: window.and_then(|window| window.title.clone()) };
     }
 
     fn check_path(&self, path: Segment) -> Result<(), PlatformError> {
@@ -717,6 +752,8 @@ impl View {
             .filter_map(|rect| path.clip(bounds(rect.rect)).map(|(enter, _)| (enter, rect)))
             .min_by(|a, b| a.0.total_cmp(&b.0));
         if let Some((_, rect)) = first {
+            let window = rect.window.and_then(|id| self.snapshot.as_ref()?.window(id));
+            self.note(Some(rect.protection.label.clone()), window);
             return blocked(self.reason(rect));
         }
         let spotlights = self.set.spotlights();
@@ -835,7 +872,7 @@ mod tests {
         ConfirmationRequest, CoordMode, DesktopCommandExecutor, DriverFactory, ExecutorConfig, InputApproval,
         InputBackendKind, InputDriver, InputOutcome,
     };
-    use super::{Approval, BlockReason, Consent, GateInput, Held, InputPrivacy, Pointer, PrivacyGate};
+    use super::{Approval, BlockDetail, BlockReason, Consent, GateInput, Held, InputPrivacy, Pointer, PrivacyGate};
     use crate::PlatformError;
     #[cfg(target_os = "linux")]
     use crate::capture::{X11DispatchError, X11InputSnapshot, X11VerifiedPointerAction};
@@ -2105,5 +2142,29 @@ mod tests {
         assert!(grab.lock().unwrap().sent.is_empty());
         assert!(ran(gated.outcome("paste", &paste, &[request.approve()]).await).ok);
         assert_eq!(grab.lock().unwrap().sent.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_leaves_what_it_saw_for_the_local_audit_and_not_the_result() {
+        let gated = Gated::new(deny_vault());
+        gated.show(vec![focused(editor()), vault()]);
+        let result = gated.line("click 1100,150").await;
+        refused(&result, "denied_app");
+        let wire = format!("{result:?}");
+        assert!(!wire.contains(VAULT_TITLE) && !wire.contains("Rule"), "{wire}");
+        let seen = BlockDetail { label: Some("Rule vault".into()), title: Some(VAULT_TITLE.into()) };
+        assert_eq!(gated.exec.block_detail(), seen);
+        assert_eq!(gated.exec.block_detail(), BlockDetail::default(), "reading it clears it");
+        refused(&gated.line("click 1100,150").await, "denied_app");
+        assert!(gated.line("click 200,150").await.ok);
+        assert_eq!(gated.exec.block_detail(), BlockDetail::default(), "a command that runs clears it");
+
+        let gated = Gated::new(band());
+        gated.show(vec![focused(editor())]);
+        refused(&gated.line("click 900,300").await, "masked_region");
+        assert_eq!(gated.exec.block_detail(), BlockDetail { label: Some("Payroll band".into()), title: None });
+        gated.curtain(true);
+        refused(&gated.line("click 100,100").await, "curtain_active");
+        assert_eq!(gated.exec.block_detail(), BlockDetail::default());
     }
 }

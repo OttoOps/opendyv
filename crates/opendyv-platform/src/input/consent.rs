@@ -22,14 +22,24 @@ pub(crate) enum AppKey {
     Window(WindowId),
 }
 
-/// A window that input reaches, as an approval binds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A window that input reaches, as an approval binds it. The title is kept for the local audit
+/// log only and binds nothing, so a window that retitles itself keeps its approval.
+#[derive(Debug, Clone)]
 pub(crate) struct Target {
     window: WindowId,
     pub(super) app: AppKey,
     label: Option<String>,
     pub(super) terminal: bool,
+    title: Option<String>,
 }
+
+impl PartialEq for Target {
+    fn eq(&self, other: &Self) -> bool {
+        (self.window, &self.app, &self.label, self.terminal) == (other.window, &other.app, &other.label, other.terminal)
+    }
+}
+
+impl Eq for Target {}
 
 impl Target {
     pub(super) fn of(window: &WindowInfo) -> Self {
@@ -41,7 +51,13 @@ impl Target {
             (false, Some(pid)) => AppKey::Process(pid),
             (false, None) => AppKey::Window(window.id),
         };
-        Self { window: window.id, app, label, terminal: SensitiveAppPreset::Terminals.matches(&window.identity()) }
+        Self {
+            window: window.id,
+            app,
+            label,
+            terminal: SensitiveAppPreset::Terminals.matches(&window.identity()),
+            title: window.title.clone(),
+        }
     }
 }
 
@@ -86,6 +102,11 @@ impl ConfirmationRequest {
     /// The target app's name, for a prompt shown on this machine. It never goes on the wire.
     pub fn app(&self) -> Option<&str> {
         self.target.label.as_deref()
+    }
+
+    /// The target window's title, for the local audit log. It never goes on the wire.
+    pub fn title(&self) -> Option<&str> {
+        self.target.title.as_deref()
     }
 
     pub fn approve(self) -> InputApproval {
