@@ -512,17 +512,18 @@ stream on their own. The service cannot lift it.
   and the Wayland display must belong to the same process, so a stale or
   foreign `$SWAYSOCK` fails the reading. A reading is `GET_WORKSPACES` then
   `GET_TREE` on one connection under a two-second deadline. When the two
-  disagree on which workspace each output shows, or a visible window sits
-  on a workspace no output shows, the tracker reads again, and after three
-  tries the reading fails.
+  disagree on which workspace each output shows, or a visible window that
+  is not sticky sits on a workspace no output shows, the tracker reads
+  again, and after three tries the reading fails.
 - A Sway window is a container with a `shell`. Its id is the container
   id, its title the container name, and its class, instance, window type
   and transient owner come from `window_properties` for an XWayland
   window. Its bounds are `rect` grown upward by its title bar, which sway
   leaves out of `rect`: `deco_rect.height`, times the number of siblings
   when the parent is stacked. A hidden tab of a shown tabbed or stacked
-  parent counts as shown, with bounds equal to the title band, unless a
-  fullscreen window hides the titles. Fullscreen windows stack above
+  parent counts as shown, with bounds equal to its own title, which sits
+  at `deco_rect` from the parent's corner, unless a fullscreen window
+  hides the titles. Fullscreen windows stack above
   floating ones, which stack above tiled ones; hidden windows come last.
 - Sway focus is the view the tree marks `focused`, which follows one
   seat. A layer-shell surface that takes the keyboard does not show in the tree,

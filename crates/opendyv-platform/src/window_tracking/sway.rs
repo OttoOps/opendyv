@@ -316,6 +316,8 @@ struct Node {
     window_properties: Option<WindowProperties>,
     #[serde(default)]
     visible: Option<bool>,
+    #[serde(default)]
+    sticky: bool,
 }
 
 impl Node {
@@ -372,6 +374,7 @@ struct View {
     x11_window: Option<u64>,
     x11_transient_for: Option<u64>,
     layer: Layer,
+    sticky: bool,
 }
 
 /// One consistent sway reading: windows from top to bottom, and the workspaces on screen with the
@@ -388,6 +391,7 @@ struct Reading {
 struct Place<'a> {
     workspace: Option<&'a Node>,
     floating: bool,
+    sticky: bool,
     fullscreen: bool,
     titles_hidden: bool,
 }
@@ -396,6 +400,7 @@ struct Place<'a> {
 struct Parent<'a> {
     node: &'a Node,
     siblings: usize,
+    origin: (i64, i64),
 }
 
 struct Walk {
@@ -408,8 +413,13 @@ impl Reading {
         let mut with_visible = BTreeSet::new();
         mark_visible(tree, &mut with_visible);
         let mut walk = Walk { with_visible, views: Vec::new() };
-        let place =
-            Place { workspace: None, floating: false, fullscreen: false, titles_hidden: has_fullscreen(tree, 2) };
+        let place = Place {
+            workspace: None,
+            floating: false,
+            sticky: false,
+            fullscreen: false,
+            titles_hidden: has_fullscreen(tree, 2),
+        };
         walk.visit(tree, None, place);
         let mut views = walk.views;
         views.sort_by_key(|view| view.layer);
@@ -444,7 +454,9 @@ impl Reading {
         }
         let shown: BTreeSet<&str> = shown_workspaces.iter().map(|workspace| workspace.name.as_str()).collect();
         if let Some(view) = views.iter().find(|view| {
-            view.layer != Layer::Hidden && !view.window.workspace.as_deref().is_some_and(|name| shown.contains(name))
+            view.layer != Layer::Hidden
+                && !view.sticky
+                && !view.window.workspace.as_deref().is_some_and(|name| shown.contains(name))
         }) {
             return Err(format!("window {} is visible on a workspace that is not shown", view.window.id));
         }
@@ -499,37 +511,42 @@ impl Walk {
                 place.workspace = Some(node);
                 place.titles_hidden |= has_fullscreen(node, 1);
             }
-            NodeKind::FloatingCon => place.floating = true,
+            NodeKind::FloatingCon => {
+                place.floating = true;
+                place.sticky |= node.sticky;
+            }
             NodeKind::Root | NodeKind::Output | NodeKind::Con => {}
         }
         place.fullscreen |= node.is_container() && node.fullscreen_mode != 0;
         if node.is_view() {
             self.views.push(self.view(node, parent, place));
         }
+        let origin = (node.rect.x, node.rect.y.saturating_sub(title_band(node, parent)));
         let mut tiled: Vec<&Node> = node.nodes.iter().collect();
         tiled.sort_by_key(|child| self.with_visible.contains(&child.id));
         for child in tiled {
-            self.visit(child, Some(Parent { node, siblings: node.nodes.len() }), place);
+            self.visit(child, Some(Parent { node, siblings: node.nodes.len(), origin }), place);
         }
         for child in node.floating_nodes.iter().rev() {
-            self.visit(child, Some(Parent { node, siblings: node.floating_nodes.len() }), place);
+            self.visit(child, Some(Parent { node, siblings: node.floating_nodes.len(), origin }), place);
         }
     }
 
-    /// A container's `rect` leaves out its title bar, and in a stacked parent the title bars of
-    /// every sibling. A hidden tab still shows its title in its parent's tab bar, so it counts as
-    /// shown there.
+    /// A hidden tab still shows its title in its parent's tab bar, at `deco_rect` from the parent's
+    /// corner, so it counts as shown there.
     fn view(&self, node: &Node, parent: Option<Parent<'_>>, place: Place<'_>) -> View {
-        let stacked = parent.is_some_and(|parent| parent.node.has_layout("stacked"));
-        let titles = if stacked { parent.map_or(1, |parent| parent.siblings) } else { 1 };
-        let band = node.deco_rect.height.max(0).saturating_mul(i64::try_from(titles).unwrap_or(i64::MAX));
         let area = node.rect;
-        let top = area.y.saturating_sub(band);
+        let top = area.y.saturating_sub(title_band(node, parent));
         let whole = WindowRect::from_edges(area.x, top, area.x + area.width, area.y + area.height);
-        let title_bar = WindowRect::from_edges(area.x, top, area.x + area.width, area.y);
+        let deco = node.deco_rect;
+        let title_bar = parent.map_or_else(WindowRect::default, |parent| {
+            let (x, y) = (parent.origin.0.saturating_add(deco.x), parent.origin.1.saturating_add(deco.y));
+            WindowRect::from_edges(x, y, x.saturating_add(deco.width), y.saturating_add(deco.height))
+        });
         let visible = node.visible == Some(true);
         let tabbed = parent.is_some_and(|parent| {
-            (parent.node.has_layout("tabbed") || stacked) && self.with_visible.contains(&parent.node.id)
+            (parent.node.has_layout("tabbed") || parent.node.has_layout("stacked"))
+                && self.with_visible.contains(&parent.node.id)
         });
         let titled = !visible && tabbed && !place.titles_hidden && !title_bar.is_empty();
         let layer = match (visible || titled, place.fullscreen, place.floating) {
@@ -567,8 +584,20 @@ impl Walk {
             x11_window: node.window.filter(|&id| id != 0),
             x11_transient_for: properties.and_then(|properties| properties.transient_for).filter(|&id| id != 0),
             layer,
+            sticky: place.sticky,
         }
     }
+}
+
+/// How far sway moved a container's `rect` down past its title bar: in a stacked parent, past the
+/// title bar of every sibling. Other nodes keep their whole box in `rect`.
+fn title_band(node: &Node, parent: Option<Parent<'_>>) -> i64 {
+    if !node.is_container() {
+        return 0;
+    }
+    let stacked = parent.is_some_and(|parent| parent.node.has_layout("stacked"));
+    let titles = if stacked { parent.map_or(1, |parent| parent.siblings) } else { 1 };
+    node.deco_rect.height.max(0).saturating_mul(i64::try_from(titles).unwrap_or(i64::MAX))
 }
 
 fn rect(rect: IpcRect) -> WindowRect {
@@ -717,7 +746,7 @@ mod tests {
         assert_eq!(chat.bounds, WindowRect::new(640, 0, 640, 720));
         assert!(chat.is_focused && chat.is_visible);
         let vault = window(&query, 12);
-        assert_eq!(vault.bounds, WindowRect::new(640, 0, 640, 20), "a hidden tab shows only in the tab bar");
+        assert_eq!(vault.bounds, WindowRect::new(640, 0, 320, 20), "a hidden tab shows only its own tab");
         assert!(vault.is_visible && !vault.is_focused);
 
         let term = window(&query, 20);
@@ -739,11 +768,12 @@ mod tests {
         assert_eq!(snapshot.focused().unwrap().map(|window| window.id), Some(WindowId(13)));
         assert_eq!(snapshot.window_at(200, 160).unwrap().map(|window| window.id), Some(WindowId(21)));
         assert_eq!(snapshot.window_at(700, 10).unwrap().map(|window| window.id), Some(WindowId(12)));
+        assert_eq!(snapshot.window_at(1000, 10).unwrap().map(|window| window.id), Some(WindowId(13)));
         assert_eq!(snapshot.window_at(700, 300).unwrap().map(|window| window.id), Some(WindowId(13)));
     }
 
     #[test]
-    fn a_stacked_parent_puts_every_sibling_title_above_the_shown_window() {
+    fn a_stacked_parent_puts_each_sibling_title_above_the_shown_window() {
         let children = (0..3)
             .map(|index| {
                 view(10 + index, "org.example.app", (0, 60, 1280, 660), (0, 20 * index as i64, 1280, 20), index == 2)
@@ -755,10 +785,13 @@ mod tests {
         let query = reading(&tree, &shown(&[("1", "HEADLESS-1", true)])).unwrap().assemble(&[]);
         assert_eq!(ids(&query), [10, 11, 12]);
         assert_eq!(window(&query, 12).bounds, WindowRect::new(0, 0, 1280, 720));
-        for id in [10, 11] {
-            assert_eq!(window(&query, id).bounds, WindowRect::new(0, 0, 1280, 60));
+        for (id, top) in [(10, 0), (11, 20)] {
+            assert_eq!(window(&query, id).bounds, WindowRect::new(0, top, 1280, 20));
             assert!(window(&query, id).is_visible);
         }
+        let snapshot = WindowSnapshot::new(1, query.clone()).unwrap();
+        let at = |y| snapshot.window_at(500, y).unwrap().map(|window| window.id.0);
+        assert_eq!([at(5), at(25), at(45), at(300)], [Some(10), Some(11), Some(12), Some(12)]);
         assert_eq!(window(&query, 12).display, None, "no display matches without a display list");
     }
 
@@ -779,13 +812,22 @@ mod tests {
 
     #[test]
     fn a_reading_whose_workspaces_disagree_with_the_tree_is_refused() {
-        let (tree, _) = desktop();
+        let (tree, workspaces) = desktop();
         let moved = shown(&[("1", "HEADLESS-1", false), ("2", "HEADLESS-1", true)]);
         assert!(reading(&tree, &moved).unwrap_err().contains("not shown"));
         let missing = shown(&[("1", "HEADLESS-1", true), ("9", "HEADLESS-1", true)]);
         assert!(reading(&tree, &missing).unwrap_err().contains("\"9\""));
         let twice = shown(&[("1", "HEADLESS-1", true), ("2", "HEADLESS-1", true)]);
         assert!(reading(&tree, &twice).unwrap_err().contains("two workspaces"));
+        let mut pinned = tree.clone();
+        pinned["nodes"][1]["nodes"][1]["floating_nodes"] =
+            json!([view(31, "org.example.video", (900, 500, 320, 180), (0, 0, 0, 0), true)]);
+        assert!(reading(&pinned, &workspaces).unwrap_err().contains("not shown"));
+        pinned["nodes"][1]["nodes"][1]["floating_nodes"][0]["type"] = json!("floating_con");
+        pinned["nodes"][1]["nodes"][1]["floating_nodes"][0]["sticky"] = json!(true);
+        let query = reading(&pinned, &workspaces).unwrap().assemble(&[]);
+        let video = window(&query, 31);
+        assert!(video.is_visible, "sway shows a sticky window on every workspace of its output");
         let mut odd = tree.clone();
         odd["nodes"][1]["type"] = json!("dockarea");
         assert!(serde_json::from_value::<Node>(odd).is_err(), "an unknown node type fails the reading");
