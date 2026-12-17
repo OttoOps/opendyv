@@ -85,8 +85,12 @@ pub(crate) enum Installed {
 
 /// Installs the latest stable release over a standalone binary without printing, as
 /// `opendyv update` does, or names the package manager of a managed one. The running process
-/// keeps running its old image until it restarts.
+/// keeps running its old image until it restarts. A Microsoft Store package gets the Store's
+/// instruction as its error.
 pub(crate) async fn install_latest(interrupted: impl Future<Output = ()>) -> Result<(Version, Version, Installed)> {
+    if packaged()? {
+        anyhow::bail!(STORE);
+    }
     tokio::pin!(interrupted);
     let installed = installed();
     let releases = release::Releases::from_env()?;
