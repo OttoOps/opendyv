@@ -339,26 +339,71 @@ are no older than the pixels:
 - X11: the tracker reads the window tree on the capture connection, inside
   the same `GrabServer` as the `GetImage` or XShm read.
   `X11CaptureBackend::capture_rgba` takes no grab today; #183 and #184 add
-  it. The grab lasts one image read plus the property queries.
+  it. The grab lasts one image read plus the property queries. Until then,
+  X11 frames use the bracket below.
 - wlroots screencopy, which ghost desktops use: the compositor copies
   pixels between the capture request and the `ready` event, so a snapshot
   before the request and one after `ready` bracket them.
 - Portal PipeWire, Windows and macOS: buffers arrive on their own
-  schedule. The masker uses every snapshot from
-  `max(2 frame intervals, 250 ms)` before the buffer arrived, or before
-  its capture timestamp when the backend reports one, through the first
-  snapshot taken after it arrived.
+  schedule, so the pixels date from the moment the buffer arrived, or its
+  capture timestamp when the backend reports one. The portal PipeWire
+  backend stamps a buffer when it dequeues it, before decoding it.
 
-Outside X11, a protected window counts as still when every snapshot in
-its frame's set agrees on its bounds, and the masker masks it at those
-bounds. While any protected window is not still, the masker masks the
-whole frame, so the input gate refuses all input too. A new protected
-window is masked from the first frame whose set includes it.
+`WindowSnapshotPublisher` keeps every snapshot published over the last
+five seconds, up to 512 of them, and records the newest `taken_at` it
+dropped. Five seconds covers a bracket at the largest staleness limit of
+two seconds: it starts one limit before the pixels and its wait ends one
+limit after them.
+
+The capturer gives the masker the pixels' capture span: the instant a
+retained buffer arrived (`frame_received_at`), or, for a backend that
+reads pixels during `capture_rgba`, from the moment the call began to the
+moment it returned. With the staleness limit `L`, the frame's bracket is
+every snapshot taken from `L` before the span began through the first
+snapshot taken at or after the span ended, no later than `L` after it:
+
+- When no such closing snapshot is in the history yet, the masker waits
+  for one, up to `L` past the span's end. A publish wakes it, and the
+  capture's cancel flag stops the wait and fails the capture, which
+  encodes nothing. A wait that times out fails closed as `Stale`.
+- The newest snapshot taken at or before the span began must be no older
+  than `L` at that instant, or the frame fails closed as `Stale`.
+- When the publisher has dropped a snapshot taken since the bracket's
+  start, the bracket is incomplete and the frame fails closed as `Stale`.
+- The masker waits only when the policy needs window tracking.
+
+The masker resolves every snapshot in the bracket and masks the union of
+what they protect. A new protected window is masked from the first frame
+whose bracket includes it, and a window that vanished stays masked while
+earlier snapshots in the bracket still show it. A failed or identity-only
+snapshot anywhere in the bracket fails the frame closed. A protected
+window counts as still when every snapshot in the bracket that shows it
+agrees on its bounds. While any protected window is not still, the masker
+masks the whole frame, which is growth (an epoch increase and an IDR), so
+the input gate refuses all input too. Once the window settles, the mask
+shrinks back to its bounds, which reveals and needs no IDR.
+
+Snapshot age is judged against the pixels, not the encode time: every
+snapshot in a bracket is no older than `L` when the pixels were captured.
+Rule scopes are still judged at encode time, so a temporary rule that
+lapsed after the pixels were captured is applied as it stands when the
+frame is encoded. After any wait for a closing snapshot, the masker loads
+the policy, the protection epoch and the clock again before it resolves
+the bracket, so a rule that lapsed during the wait no longer applies.
+
+A PipeWire stream with a static screen hands back the same buffer, with
+the same arrival instant, frame after frame. The masker keeps the bracket
+of the last capture span, and a frame with the same span reuses it, so a
+static screen keeps its mask after the publisher has dropped those
+snapshots. The pixels have not changed since the bracket was taken; the
+policy and the window scope still apply as they stand.
 
 What remains is a window that moves away and back, or appears and
-disappears, between two consecutive snapshots. The frame can catch it
-where no snapshot saw it. The tracker reads at least once per frame, so
-that takes a change shorter than one frame interval. X11 has no such gap.
+disappears, between two consecutive snapshots in a bracket. The frame can
+catch it where no snapshot saw it. The tracker reads at least once per
+frame, so that takes a change shorter than one frame interval, unless the
+tracker falls behind, which the limits above bound to `L` on each side of
+the pixels. X11 has no such gap once the tracker reads inside the grab.
 
 #### Fail-closed frames
 
@@ -372,8 +417,10 @@ A mask source is anything the active policy needs for the current frame:
 - the lens target, with a lens.
 
 Each source reports when it was taken and whether its last query failed.
-A source older than `max(2 frame intervals, 250 ms)` is stale. Staleness
-bounds how far a source may lag the pixels, and no further. A password
+A source older than `max(2 frame intervals, 250 ms)` is stale. For window
+snapshots that age is measured at the moment the pixels were captured,
+and the bracket above adds the rule on the other side of the pixels.
+Staleness bounds how far a source may lag the pixels, and no further. A password
 field or a secret that appears between two reads of its detector shows
 until the next read reports it, which is within that limit.
 
@@ -426,7 +473,9 @@ stream on their own. The service cannot lift it.
   send path wrote, and the last `FrameMask`.
 - `ProtectedSet::resolve(policy, snapshot, context)` is a pure function
   in `opendyv-platform`. The context carries the current time, the
-  display whose region masks apply, the snapshot age limit, the
+  moment the masked pixels were captured, against which it judges the
+  snapshot's age, the display whose region masks apply, the snapshot age
+  limit, the
   known-window set the unknown-window shield checks, and the workspaces
   and displays the session excludes. It returns the protected rectangles
   in desktop coordinates, each with a reason code and a label, the
@@ -435,6 +484,9 @@ stream on their own. The service cannot lift it.
   When the policy needs a source it lacks, it returns `Unavailable`
   instead. The masker and the input gate both call it, so they cannot
   disagree about what is protected. #187 adds the lens.
+  `ProtectedSet::resolve_bracket` resolves each snapshot of a capture
+  bracket with it and returns their union, and names the protected
+  windows that moved, which protect every point.
 - Region masks need no snapshot. An exclusion becomes a rectangle without
   a window, with the `MaskedRegion` reason, widened to every pixel its
   edges touch. A spotlight box narrows to the pixels wholly inside it, and
@@ -544,7 +596,8 @@ stream on their own. The service cannot lift it.
   `WindowScope`, which holds the known windows and the excluded workspaces
   and displays the context needs.
 - `FrameMask` describes the last encoded frame: the policy revision, the
-  protection epoch, the snapshot serial, the encoded rectangles and their
+  protection epoch, the newest snapshot serial in the frame's bracket, the
+  encoded rectangles and their
   desktop footprint, which is every desktop point whose encoded pixel the
   frame masked. Every encoded frame has one, empty when nothing is masked.
   The masker stores a new one only when a field changes, so an unchanged

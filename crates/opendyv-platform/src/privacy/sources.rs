@@ -92,7 +92,7 @@ impl From<&WindowSourceUnavailable> for Unavailable {
             | WindowSourceUnavailable::FocusUnknown
             | WindowSourceUnavailable::NotificationsUntracked => SourceFault::Missing,
             WindowSourceUnavailable::Failed(_) => SourceFault::Failed,
-            WindowSourceUnavailable::Stale { .. } => SourceFault::Stale,
+            WindowSourceUnavailable::Stale { .. } | WindowSourceUnavailable::Pruned => SourceFault::Stale,
         };
         Self { source: MaskSource::Windows, fault }
     }
@@ -240,6 +240,7 @@ mod tests {
                 WindowSourceUnavailable::Stale { age: Duration::from_secs(1), limit: MIN_STALE_AFTER },
                 SourceFault::Stale,
             ),
+            (WindowSourceUnavailable::Pruned, SourceFault::Stale),
         ];
         for (unavailable, fault) in cases {
             assert_eq!(Unavailable::from(&unavailable), Unavailable { source: MaskSource::Windows, fault });

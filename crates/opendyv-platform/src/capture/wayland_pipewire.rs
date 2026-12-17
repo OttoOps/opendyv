@@ -729,12 +729,13 @@ impl SharedPipeWireState {
         }
     }
 
-    pub(super) fn on_frame(&mut self, frame: DecodedRgbaFrame) {
+    /// Keeps `frame`, decoded from a buffer PipeWire delivered at `arrived`.
+    pub(super) fn on_frame(&mut self, frame: DecodedRgbaFrame, arrived: Instant) {
         if self.phase != PipeWireStreamPhase::Streaming {
             return;
         }
         self.latest_frame = Some(Arc::new(frame));
-        self.latest_at = Some(Instant::now());
+        self.latest_at = Some(arrived);
         self.frame_seq = self.frame_seq.saturating_add(1);
     }
 
@@ -1950,6 +1951,7 @@ fn run_pipewire_worker(
                 let Some(mut buf) = latest else {
                     return;
                 };
+                let arrived = Instant::now();
                 let Some(pix_fmt) = data.format else {
                     return;
                 };
@@ -2042,7 +2044,7 @@ fn run_pipewire_worker(
                     Ok(decoded) => {
                         let (lock, cvar) = &*shared_proc;
                         if let Ok(mut guard) = lock.lock() {
-                            guard.on_frame(decoded);
+                            guard.on_frame(decoded, arrived);
                         }
                         cvar.notify_all();
                     }
@@ -2925,10 +2927,10 @@ mod tests {
         assert_eq!(state.phase, PipeWireStreamPhase::Paused);
 
         assert!(!state.on_stream_state(StreamStateEvent::Streaming, None));
-        state.on_frame(DecodedRgbaFrame { width: 2, height: 1, rgba: vec![1; 8] });
+        state.on_frame(DecodedRgbaFrame { width: 2, height: 1, rgba: vec![1; 8] }, Instant::now());
         assert_eq!(state.phase, PipeWireStreamPhase::Streaming);
         assert_eq!(state.frame_seq, 1);
-        state.on_frame(DecodedRgbaFrame { width: 2, height: 1, rgba: vec![2; 8] });
+        state.on_frame(DecodedRgbaFrame { width: 2, height: 1, rgba: vec![2; 8] }, Instant::now());
         assert_eq!(state.frame_seq, 2);
         assert_eq!(state.latest_frame.as_ref().unwrap().rgba, vec![2; 8]);
 
@@ -2948,7 +2950,7 @@ mod tests {
         // Portal closed / fatal error is terminal and clears cached frame.
         let mut state2 = SharedPipeWireState::new();
         state2.on_stream_state(StreamStateEvent::Streaming, None);
-        state2.on_frame(DecodedRgbaFrame { width: 1, height: 1, rgba: vec![9; 4] });
+        state2.on_frame(DecodedRgbaFrame { width: 1, height: 1, rgba: vec![9; 4] }, Instant::now());
         assert!(state2.on_fatal_error("portal closed".into()));
         assert!(matches!(state2.phase, PipeWireStreamPhase::Failed(_)));
         assert!(state2.latest_frame.is_none());
@@ -2956,11 +2958,11 @@ mod tests {
         // Stop is terminal and rejects later frames.
         let mut state3 = SharedPipeWireState::new();
         state3.on_stream_state(StreamStateEvent::Streaming, None);
-        state3.on_frame(DecodedRgbaFrame { width: 1, height: 1, rgba: vec![9; 4] });
+        state3.on_frame(DecodedRgbaFrame { width: 1, height: 1, rgba: vec![9; 4] }, Instant::now());
         state3.on_stop();
         assert_eq!(state3.phase, PipeWireStreamPhase::Stopped);
         assert!(state3.latest_frame.is_none());
-        state3.on_frame(DecodedRgbaFrame { width: 1, height: 1, rgba: vec![8; 4] });
+        state3.on_frame(DecodedRgbaFrame { width: 1, height: 1, rgba: vec![8; 4] }, Instant::now());
         assert_eq!(state3.phase, PipeWireStreamPhase::Stopped);
         assert!(state3.latest_frame.is_none());
     }
@@ -3069,25 +3071,28 @@ mod tests {
         let backend = test_backend();
         let read = || backend.wait_for_frame(Duration::from_millis(10), None, || Ok(()));
         let (lock, _) = &*backend.shared;
+        let arrived = Instant::now() - Duration::from_millis(40);
         {
             let mut state = lock.lock().unwrap();
             state.on_stream_state(StreamStateEvent::Streaming, None);
-            state.on_frame(solid_frame(1));
+            state.on_frame(solid_frame(1), arrived);
         }
         let (first, frame) = read().unwrap();
+        assert_eq!(backend.frame_received_at(), Some(arrived), "the buffer's arrival, not its decode");
         let (same, cached) = read().unwrap();
         assert_eq!(first, same);
         assert!(Arc::ptr_eq(&frame, &cached));
+        assert_eq!(backend.frame_received_at(), Some(arrived), "a reused buffer keeps its arrival");
         {
             let mut state = lock.lock().unwrap();
             state.on_stream_state(StreamStateEvent::Paused, None);
-            state.on_frame(solid_frame(2));
+            state.on_frame(solid_frame(2), Instant::now());
             assert_eq!(state.phase, PipeWireStreamPhase::Paused);
             state.on_stream_state(StreamStateEvent::Streaming, None);
         }
         assert!(read().unwrap_err().to_string().contains("timed out"));
         assert_eq!(backend.source_frames_received(), Some(1));
-        lock.lock().unwrap().on_frame(solid_frame(3));
+        lock.lock().unwrap().on_frame(solid_frame(3), Instant::now());
         let (resumed, fresh) = read().unwrap();
         assert_ne!(first, resumed);
         assert_eq!(*fresh, solid_frame(3));
@@ -3101,7 +3106,7 @@ mod tests {
         {
             let mut state = lock.lock().unwrap();
             state.on_stream_state(StreamStateEvent::Streaming, None);
-            state.on_frame(solid_frame(1));
+            state.on_frame(solid_frame(1), Instant::now());
         }
         let mut checks = 0;
         let (_, frame) = backend
@@ -3111,7 +3116,7 @@ mod tests {
                     let mut state = lock.lock().unwrap();
                     state.on_stream_state(StreamStateEvent::Paused, None);
                     state.on_stream_state(StreamStateEvent::Streaming, None);
-                    state.on_frame(solid_frame(2));
+                    state.on_frame(solid_frame(2), Instant::now());
                 }
                 Ok(())
             })
@@ -3127,7 +3132,7 @@ mod tests {
         let mut data = StreamFormatState { format: Some(SpaPixelFormat::Bgrx), width: 32, height: 32 };
         let read = || backend.wait_for_frame(Duration::ZERO, None, || Ok(()));
         shared.0.lock().unwrap().on_stream_state(StreamStateEvent::Streaming, None);
-        shared.0.lock().unwrap().on_frame(solid_frame(1));
+        shared.0.lock().unwrap().on_frame(solid_frame(1), Instant::now());
         let (before, _) = read().unwrap();
 
         let bytes = serialize_pod_object(&Object {
@@ -3147,7 +3152,7 @@ mod tests {
         data.set_format(shared, Pod::from_bytes(&bytes)).unwrap();
         assert_eq!((data.format, data.width, data.height), (Some(SpaPixelFormat::Rgba), 32, 32));
         assert!(read().unwrap_err().to_string().contains("timed out"));
-        shared.0.lock().unwrap().on_frame(solid_frame(2));
+        shared.0.lock().unwrap().on_frame(solid_frame(2), Instant::now());
         let (after, frame) = read().unwrap();
         assert_ne!(before, after);
         assert_eq!(*frame, solid_frame(2));
@@ -3201,7 +3206,7 @@ mod tests {
 
         // Active stream with frame present passes synchronous portal poll.
         shared.0.lock().unwrap().on_stream_state(StreamStateEvent::Streaming, None);
-        shared.0.lock().unwrap().on_frame(DecodedRgbaFrame { width: 2, height: 1, rgba: vec![7; 8] });
+        shared.0.lock().unwrap().on_frame(DecodedRgbaFrame { width: 2, height: 1, rgba: vec![7; 8] }, Instant::now());
         backend.check_not_terminated().unwrap();
 
         // Simulate `Session::Closed` sitting unread in the D-Bus socket while SharedPipeWireState

@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::mem;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 
@@ -13,7 +14,19 @@ use super::{
 use crate::PlatformError;
 use crate::capture::CaptureGeometry;
 use crate::display::DisplayInfo;
-use crate::window_tracking::{KnownWindows, ProtectedSet, ResolveContext, WindowSnapshotPublisher};
+use crate::window_tracking::{
+    BracketError, CaptureSpan, KnownWindows, ProtectedSet, ResolveContext, WindowSnapshot, WindowSourceUnavailable,
+};
+
+const MOVING_CAPTION: &str = "[PROTECTED WINDOW MOVING]";
+
+type Bracket = Arc<[Arc<WindowSnapshot>]>;
+
+struct CachedBracket {
+    span: CaptureSpan,
+    limit: Duration,
+    snapshots: Bracket,
+}
 
 /// The session's side of window resolution: the windows the user has accepted, which the
 /// unknown-window shield shows, and the workspaces and displays the session excludes.
@@ -35,7 +48,7 @@ impl WindowScope {
 /// them applies from the next captured frame.
 pub struct PrivacyMaskProvider {
     policy: PrivacyPolicyHandle,
-    windows: Option<WindowSnapshotPublisher>,
+    windows: Option<crate::window_tracking::WindowSnapshotPublisher>,
     scope: ArcSwap<WindowScope>,
 }
 
@@ -44,7 +57,7 @@ impl PrivacyMaskProvider {
         Self { policy, windows: None, scope: ArcSwap::from_pointee(WindowScope::default()) }
     }
 
-    pub fn with_windows(mut self, windows: WindowSnapshotPublisher) -> Self {
+    pub fn with_windows(mut self, windows: crate::window_tracking::WindowSnapshotPublisher) -> Self {
         self.windows = Some(windows);
         self
     }
@@ -109,6 +122,8 @@ pub(crate) struct MaskStage {
     last_epoch: Option<u64>,
     fail_closed: Option<Unavailable>,
     fail_caption: String,
+    moving: bool,
+    bracket: Option<CachedBracket>,
     curtain: Vec<u8>,
     published: Option<Arc<FrameMask>>,
 }
@@ -130,6 +145,8 @@ impl MaskStage {
             current: EncodedMask::default(),
             previous: None,
             last_epoch: None,
+            moving: false,
+            bracket: None,
             curtain: Vec::new(),
             published: None,
         }
@@ -140,16 +157,20 @@ impl MaskStage {
         display: &DisplayInfo,
         capture: CaptureGeometry,
         fps: u32,
+        span: CaptureSpan,
+        cancel: Option<&AtomicBool>,
     ) -> Result<FrameDecision, PlatformError> {
         let size = (capture.encoded_width, capture.encoded_height);
         self.area = DesktopRect::from(display);
         let provider = Arc::clone(&self.provider);
         let health = provider.health();
+        let limit = staleness_limit(fps);
         loop {
             let epoch = health.protect_epoch();
             let state = provider.policy().load();
             self.revision = state.revision();
             self.serial = None;
+            self.moving = false;
             let scope = provider.scope.load();
             if !state.masks_pixels() && scope.excludes_nothing() {
                 self.current.clear(size);
@@ -167,26 +188,43 @@ impl MaskStage {
                 self.current.cover_frame(size);
                 (FramePlan::Curtain, Some(Unavailable { source, fault: SourceFault::Missing }))
             } else {
-                let snapshot = provider.windows.as_ref().map(WindowSnapshotPublisher::load);
                 let context = ResolveContext {
                     now,
+                    pixels_at: span.from,
                     display,
-                    max_snapshot_age: staleness_limit(fps),
+                    max_snapshot_age: limit,
                     known_windows: &scope.known_windows,
                     excluded_workspaces: &scope.excluded_workspaces,
                     excluded_displays: &scope.excluded_displays,
                 };
-                match ProtectedSet::resolve(policy, snapshot.as_deref(), &context) {
+                let tracking = ProtectedSet::needs_window_tracking(
+                    policy,
+                    &scope.excluded_workspaces,
+                    &scope.excluded_displays,
+                    now,
+                );
+                let resolved = if tracking {
+                    let waited = !self.keeps_bracket(span, limit);
+                    match self.window_bracket(span, limit, cancel)? {
+                        Ok(_) if waited => continue,
+                        Ok(bracket) => {
+                            self.serial = bracket.iter().map(|snapshot| snapshot.serial()).max();
+                            ProtectedSet::resolve_bracket(policy, &bracket, &context)
+                        }
+                        Err(unavailable) => Err(unavailable),
+                    }
+                } else {
+                    ProtectedSet::resolve(policy, None, &context)
+                };
+                match resolved {
+                    Ok(set) if !set.moving().is_empty() => {
+                        self.current.cover_frame(size);
+                        self.moving = true;
+                        self.set = set;
+                        (FramePlan::Curtain, None)
+                    }
                     Ok(set) => {
                         self.current.cover(&geometry, &set)?;
-                        if ProtectedSet::needs_window_tracking(
-                            policy,
-                            &scope.excluded_workspaces,
-                            &scope.excluded_displays,
-                            now,
-                        ) {
-                            self.serial = snapshot.as_ref().map(|snapshot| snapshot.serial());
-                        }
                         self.set = set;
                         (if self.current.is_empty() { FramePlan::Clear } else { FramePlan::Mask }, None)
                     }
@@ -233,6 +271,7 @@ impl MaskStage {
         self.curtain.resize(width as usize * height as usize * 4, 0);
         let (caption, style) = match self.fail_closed {
             Some(_) => (self.fail_caption.as_str(), MaskStyle::OpaqueLabeled),
+            None if self.moving => (MOVING_CAPTION, self.style),
             None => (CURTAIN_CAPTION, self.style),
         };
         let plan = MaskPlan { style, curtain: Some(caption), exclusions: &[], spotlights: &[] };
@@ -259,6 +298,36 @@ impl MaskStage {
             });
             self.provider.health().publish_frame_mask(Arc::clone(&mask));
             self.published = Some(mask);
+        }
+    }
+
+    /// The window snapshots that bracket this frame's pixels. A source that hands back a buffer it
+    /// already delivered reports the same span, and gets the same bracket, so a static screen keeps
+    /// its mask after the publisher has dropped those snapshots.
+    fn keeps_bracket(&self, span: CaptureSpan, limit: Duration) -> bool {
+        self.bracket.as_ref().is_some_and(|cached| (cached.span, cached.limit) == (span, limit))
+    }
+
+    fn window_bracket(
+        &mut self,
+        span: CaptureSpan,
+        limit: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Result<Bracket, WindowSourceUnavailable>, PlatformError> {
+        if let Some(cached) = self.bracket.as_ref().filter(|_| self.keeps_bracket(span, limit)) {
+            return Ok(Ok(Arc::clone(&cached.snapshots)));
+        }
+        let Some(windows) = &self.provider.windows else {
+            return Ok(Err(WindowSourceUnavailable::Missing));
+        };
+        match windows.bracket(span, limit, cancel) {
+            Ok(snapshots) => {
+                let snapshots: Bracket = snapshots.into();
+                self.bracket = Some(CachedBracket { span, limit, snapshots: Arc::clone(&snapshots) });
+                Ok(Ok(snapshots))
+            }
+            Err(BracketError::Unavailable(unavailable)) => Ok(Err(unavailable)),
+            Err(BracketError::Cancelled) => Err(PlatformError::Capture(BracketError::Cancelled.to_string())),
         }
     }
 

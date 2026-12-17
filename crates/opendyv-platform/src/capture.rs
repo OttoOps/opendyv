@@ -14,6 +14,7 @@ use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize};
 use crate::overlay::{Annotations, OverlayLink, OverlayState};
 use crate::privacy::{FrameDecision, FramePlan, MaskStage, PrivacyMaskProvider};
+use crate::window_tracking::CaptureSpan;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod screencopy;
@@ -417,15 +418,17 @@ impl H264ScreenCapturer {
     ) -> Result<EncodedVideoFrame, PlatformError> {
         let captured_at = Instant::now();
         let showed_before = self.desktop.as_ref().is_some_and(OverlayLink::shows_annotations);
-        let (mut frame, received) = {
+        let (mut frame, received, returned) = {
             let backend = self
                 .backend
                 .as_mut()
                 .ok_or_else(|| PlatformError::Capture("screen capture has been stopped".into()))?;
             let frame = backend.capture_rgba(cancel)?;
+            let returned = Instant::now();
             self.backend_name = backend.backend_name();
-            (frame, backend.frame_received_at())
+            (frame, backend.frame_received_at(), returned)
         };
+        let span = received.map_or(CaptureSpan { from: captured_at, until: returned }, CaptureSpan::at);
 
         validate_rgba_frame(frame.width, frame.height, &frame.rgba)?;
         let src_w = u32::try_from(frame.width)
@@ -476,7 +479,7 @@ impl H264ScreenCapturer {
 
         let geometry = self.geometry();
         let decision = match self.privacy.as_mut() {
-            Some(stage) => stage.prepare(&self.display, geometry, self.fps)?,
+            Some(stage) => stage.prepare(&self.display, geometry, self.fps, span, cancel)?,
             None => FrameDecision::UNMASKED,
         };
         if decision.keyframe {
@@ -2478,14 +2481,22 @@ mod tests {
 
     mod privacy;
 
+    type ReceivedAt = Arc<std::sync::Mutex<Option<Instant>>>;
+
     struct MockBackend {
         frames: VecDeque<Result<CapturedFrame, PlatformError>>,
         stopped: Arc<AtomicBool>,
+        received: ReceivedAt,
     }
 
     impl MockBackend {
         fn new(frames: Vec<Result<CapturedFrame, PlatformError>>, stopped: Arc<AtomicBool>) -> Self {
-            Self { frames: frames.into(), stopped }
+            Self { frames: frames.into(), stopped, received: ReceivedAt::default() }
+        }
+
+        fn receiving(mut self, received: &ReceivedAt) -> Self {
+            self.received = Arc::clone(received);
+            self
         }
     }
 
@@ -2500,6 +2511,10 @@ mod tests {
 
         fn stop(&mut self) {
             self.stopped.store(true, Ordering::SeqCst);
+        }
+
+        fn frame_received_at(&self) -> Option<Instant> {
+            *self.received.lock().unwrap()
         }
     }
 

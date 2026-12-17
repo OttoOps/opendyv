@@ -1,7 +1,8 @@
 use super::*;
 use crate::privacy::{
-    AppMatch, AppRule, MaskSource, MaskStyle, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyPolicy,
+    AppMatch, AppPolicyMode, AppRule, MaskSource, MaskStyle, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyPolicy,
     PrivacyPolicyHandle, PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope, SourceFault, Unavailable,
+    staleness_limit,
 };
 use crate::window_tracking::{
     WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshotPublisher, WindowTrackingCapability,
@@ -56,19 +57,30 @@ fn display((width, height): (usize, usize)) -> DisplayInfo {
 }
 
 fn capturer(source: (usize, usize), max_width: usize, frames: Vec<Vec<u8>>) -> H264ScreenCapturer {
+    receiving_capturer(source, max_width, FPS, frames, &ReceivedAt::default())
+}
+
+fn receiving_capturer(
+    source: (usize, usize),
+    max_width: usize,
+    fps: u32,
+    frames: Vec<Vec<u8>>,
+    received: &ReceivedAt,
+) -> H264ScreenCapturer {
     let frames = frames
         .into_iter()
         .map(|rgba| Ok(CapturedFrame { width: source.0, height: source.1, rgba, updated_display: None, generation: 0 }))
         .collect();
+    let backend = MockBackend::new(frames, Arc::new(AtomicBool::new(false))).receiving(received);
     H264ScreenCapturer::from_opened(
         OpenedBackend {
-            backend: Box::new(MockBackend::new(frames, Arc::new(AtomicBool::new(false)))),
+            backend: Box::new(backend),
             display: display(source),
             coordinate_space: DisplayCoordinateSpace::Physical,
             initial_source_size: (source.0 as u32, source.1 as u32),
         },
         max_width as u32,
-        FPS,
+        fps,
     )
     .unwrap()
 }
@@ -133,12 +145,42 @@ fn is_idr(frame: &EncodedVideoFrame) -> bool {
     frame.is_keyframe && inspect_annex_b_frame(&frame.annex_b).has_idr
 }
 
-#[derive(Default)]
-struct Windows(WindowSnapshotPublisher);
+/// A window tracker on a clock of its own: each frame's pixels arrive a second after the last
+/// frame's, and the tracker reads the windows just before and just after they arrive.
+struct Windows {
+    publisher: WindowSnapshotPublisher,
+    received: ReceivedAt,
+    clock: Instant,
+    frames: std::cell::Cell<u32>,
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self {
+            publisher: WindowSnapshotPublisher::default(),
+            received: ReceivedAt::default(),
+            clock: Instant::now(),
+            frames: std::cell::Cell::new(0),
+        }
+    }
+}
 
 impl Windows {
+    const READ_GAP: Duration = Duration::from_millis(10);
+
+    /// The instant the next frame's pixels arrive.
+    fn arrive(&self) -> Instant {
+        self.frames.set(self.frames.get() + 1);
+        let at = self.clock + Duration::from_secs(u64::from(self.frames.get()));
+        *self.received.lock().unwrap() = Some(at);
+        at
+    }
+
+    /// The next frame shows `blocks` as windows that stay put. Returns the later reading's serial.
     fn show(&self, blocks: &[Block]) -> u64 {
-        self.publish(Instant::now(), blocks)
+        let at = self.arrive();
+        self.publish(at - Self::READ_GAP, blocks);
+        self.publish(at + Self::READ_GAP, blocks)
     }
 
     fn publish(&self, taken_at: Instant, blocks: &[Block]) -> u64 {
@@ -162,16 +204,32 @@ impl Windows {
             popups_known: true,
             shown_workspaces: Vec::new(),
         };
-        self.0.publish_query(query).serial()
+        self.publisher.publish_query(query).serial()
     }
 
+    /// Every tracker reading around the next frame fails.
     fn fail(&self) {
-        self.0.publish_failure(Instant::now(), "query failed");
+        let at = self.arrive();
+        for taken_at in [at - Self::READ_GAP, at + Self::READ_GAP] {
+            self.publisher.publish_failure(taken_at, "query failed");
+        }
     }
 
     fn provider(&self, policy: PrivacyPolicy) -> Arc<PrivacyMaskProvider> {
         let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap();
-        Arc::new(PrivacyMaskProvider::new(handle).with_windows(self.0.clone()))
+        Arc::new(PrivacyMaskProvider::new(handle).with_windows(self.publisher.clone()))
+    }
+
+    fn masked(
+        &self,
+        source: (usize, usize),
+        max_width: usize,
+        frames: Vec<Vec<u8>>,
+        provider: &Arc<PrivacyMaskProvider>,
+    ) -> H264ScreenCapturer {
+        let mut capturer = receiving_capturer(source, max_width, FPS, frames, &self.received);
+        capturer.set_privacy(Arc::clone(provider));
+        capturer
     }
 }
 
@@ -354,7 +412,7 @@ fn failed_window_source_streams_black_idrs_until_it_recovers() {
     windows.fail();
     let provider = windows.provider(deny_vault());
     let health = provider.health();
-    let mut capturer = masked(source, 1280, vec![with_blocks(source, &blocks); 4], &provider);
+    let mut capturer = windows.masked(source, 1280, vec![with_blocks(source, &blocks); 4], &provider);
     let mut decoder = Decoder::new().unwrap();
 
     let failed = capturer.capture_and_encode().unwrap();
@@ -387,11 +445,12 @@ fn a_new_mask_stage_clears_the_failure_an_earlier_one_left() {
     let windows = Windows::default();
     windows.fail();
     let provider = windows.provider(deny_vault());
-    masked(source, 640, vec![with_blocks(source, &blocks)], &provider).capture_and_encode().unwrap();
+    windows.masked(source, 640, vec![with_blocks(source, &blocks)], &provider).capture_and_encode().unwrap();
     assert!(provider.health().fail_closed().is_some());
 
     windows.show(&blocks);
-    let frame = masked(source, 640, vec![with_blocks(source, &blocks)], &provider).capture_and_encode().unwrap();
+    let frame =
+        windows.masked(source, 640, vec![with_blocks(source, &blocks)], &provider).capture_and_encode().unwrap();
     assert_eq!(magenta_pixels(&decode(&mut Decoder::new().unwrap(), &frame)), 0);
     assert_eq!(provider.health().fail_closed(), None);
 }
@@ -410,9 +469,11 @@ fn missing_or_stale_window_sources_fail_closed() {
     );
 
     let windows = Windows::default();
-    windows.publish(Instant::now() - Duration::from_secs(2), &[]);
+    let at = windows.arrive();
+    windows.publish(at - Duration::from_secs(2), &[]);
+    windows.publish(at + Windows::READ_GAP, &[]);
     let stale = windows.provider(deny_vault());
-    let mut capturer = masked(source, 640, vec![with_blocks(source, &blocks)], &stale);
+    let mut capturer = windows.masked(source, 640, vec![with_blocks(source, &blocks)], &stale);
     let rgb = decode(&mut Decoder::new().unwrap(), &capturer.capture_and_encode().unwrap());
     assert_eq!(magenta_pixels(&rgb), 0);
     assert_eq!(
@@ -429,7 +490,7 @@ fn a_window_starting_to_match_raises_the_epoch_from_the_masker() {
     windows.show(&[]);
     let provider = windows.provider(deny_vault());
     let health = provider.health();
-    let mut capturer = masked(source, 1280, vec![with_blocks(source, &blocks); 3], &provider);
+    let mut capturer = windows.masked(source, 1280, vec![with_blocks(source, &blocks); 3], &provider);
     let mut decoder = Decoder::new().unwrap();
 
     let open = capturer.capture_and_encode().unwrap();
@@ -461,7 +522,7 @@ fn moving_a_protected_window_forces_no_idr_and_a_new_window_does() {
     let health = provider.health();
     let frames =
         vec![with_blocks(source, &[first]), with_blocks(source, &[moved]), with_blocks(source, &[moved, second])];
-    let mut capturer = masked(source, 1280, frames, &provider);
+    let mut capturer = windows.masked(source, 1280, frames, &provider);
     let mut decoder = Decoder::new().unwrap();
 
     let open = capturer.capture_and_encode().unwrap();
@@ -544,4 +605,160 @@ fn frame_mask_follows_the_last_encoded_frame() {
     let restyled = health.frame_mask().unwrap();
     assert_eq!(Ok(restyled.revision), revision);
     assert!(restyled.mask.is_empty() && !Arc::ptr_eq(&cleared, &restyled));
+}
+
+#[test]
+fn a_window_that_moved_after_its_pixels_were_captured_masks_the_whole_frame() {
+    let source = (1280, 720);
+    let [old, new, ..] = blocks(source);
+    let windows = Windows::default();
+    let provider = windows.provider(deny_vault());
+    let health = provider.health();
+    let mut capturer =
+        windows.masked(source, 1280, vec![with_blocks(source, &[old]), with_blocks(source, &[new])], &provider);
+    let mut decoder = Decoder::new().unwrap();
+
+    let at = windows.arrive();
+    windows.publish(at - Windows::READ_GAP, &[old]);
+    let latest = windows.publish(at + Windows::READ_GAP, &[new]);
+    let moving = capturer.capture_and_encode().unwrap();
+    assert!(is_idr(&moving));
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &moving)), 0, "the window's old position must not show");
+    let mask = health.frame_mask().unwrap();
+    assert!(mask.mask.is_full() && mask.snapshot_serial == Some(latest));
+    assert_eq!(health.fail_closed(), None, "a moving window masks the frame without failing closed");
+    health.record_keyframe_written(moving.protect_epoch);
+
+    windows.show(&[new]);
+    let settled = capturer.capture_and_encode().unwrap();
+    assert!(!settled.is_keyframe, "the mask shrinks back to the window, which reveals");
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &settled)), 0);
+    let mask = health.frame_mask().unwrap();
+    assert!(!mask.mask.is_full() && mask.masks_point(new.0 as f64 + 8.0, new.1 as f64 + 8.0));
+    assert!(!mask.masks_point(old.0 as f64 + 8.0, old.1 as f64 + 8.0));
+}
+
+#[test]
+fn no_window_snapshot_after_the_pixels_fails_closed_as_stale() {
+    let source = (640, 360);
+    let blocks = blocks(source);
+    let windows = Windows::default();
+    let provider = windows.provider(deny_vault());
+    let mut capturer = windows.masked(source, 640, vec![with_blocks(source, &blocks)], &provider);
+    let received = Instant::now();
+    *windows.received.lock().unwrap() = Some(received);
+    windows.publish(received - Windows::READ_GAP, &blocks);
+
+    let frame = capturer.capture_and_encode().unwrap();
+    assert!(received.elapsed() >= staleness_limit(FPS), "the masker waits one staleness limit for a reading");
+    let rgb = decode(&mut Decoder::new().unwrap(), &frame);
+    assert_eq!(magenta_pixels(&rgb), 0);
+    assert!(dark_share(&rgb, 640, (0, 0, 640, 360)) > 0.9);
+    assert_eq!(
+        provider.health().fail_closed(),
+        Some(Unavailable { source: MaskSource::Windows, fault: SourceFault::Stale })
+    );
+}
+
+#[test]
+fn a_reused_static_buffer_keeps_its_mask_after_the_history_drops_its_readings() {
+    let source = (640, 360);
+    let blocks = blocks(source);
+    let windows = Windows::default();
+    let provider = windows.provider(deny_vault());
+    let health = provider.health();
+    let mut capturer = windows.masked(source, 640, vec![with_blocks(source, &blocks); 3], &provider);
+    let mut decoder = Decoder::new().unwrap();
+
+    let at = windows.arrive();
+    windows.publish(at - Windows::READ_GAP, &blocks);
+    let serial = windows.publish(at + Windows::READ_GAP, &blocks);
+    let first = capturer.capture_and_encode().unwrap();
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &first)), 0);
+    health.record_keyframe_written(first.protect_epoch);
+
+    for offset in 1..=600 {
+        windows.publish(at + Duration::from_secs(1) + Duration::from_micros(offset), &blocks);
+    }
+    for index in 1..3 {
+        let reused = capturer.capture_and_encode().unwrap();
+        assert!(!reused.is_keyframe, "reuse {index}");
+        assert_eq!(magenta_pixels(&decode(&mut decoder, &reused)), 0, "reuse {index}");
+        assert_eq!(health.fail_closed(), None, "reuse {index}");
+        let mask = health.frame_mask().unwrap();
+        assert!(!mask.mask.is_full() && mask.snapshot_serial == Some(serial), "reuse {index}");
+    }
+
+    windows.masked(source, 640, vec![with_blocks(source, &blocks)], &provider).capture_and_encode().unwrap();
+    assert_eq!(
+        health.fail_closed(),
+        Some(Unavailable { source: MaskSource::Windows, fault: SourceFault::Stale }),
+        "without the kept bracket the dropped readings fail closed"
+    );
+}
+
+#[test]
+fn an_allow_rule_that_lapses_while_the_masker_waits_for_a_snapshot_no_longer_shows_its_window() {
+    let source = (640, 360);
+    let blocks = blocks(source);
+    let windows = Windows::default();
+    let received = Instant::now();
+    let provider =
+        windows.provider(PrivacyPolicy { app_policy_mode: AppPolicyMode::Allowlist, ..PrivacyPolicy::default() });
+    let allow = AppRule {
+        id: "vault".into(),
+        label: "Vault".into(),
+        mode: RuleMode::Allow,
+        matcher: AppMatch { app_id: Some("org.example.Vault".into()), ..AppMatch::default() },
+        scope: RuleScope::TemporaryUntil(received + Duration::from_millis(100)),
+    };
+    provider.policy().update(PolicyEdit::AddAppRule(allow), PolicyOrigin::Session).unwrap();
+    let mut capturer = receiving_capturer(source, 640, 1, vec![with_blocks(source, &blocks)], &windows.received);
+    capturer.set_privacy(Arc::clone(&provider));
+    *windows.received.lock().unwrap() = Some(received);
+    windows.publish(received - Windows::READ_GAP, &blocks);
+
+    let tracker = {
+        let publisher = windows.publisher.clone();
+        let blocks = blocks.to_vec();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            let windows = Windows { publisher, ..Windows::default() };
+            windows.publish(received + Windows::READ_GAP, &blocks)
+        })
+    };
+    let frame = capturer.capture_and_encode().unwrap();
+    let serial = tracker.join().unwrap();
+    assert_eq!(magenta_pixels(&decode(&mut Decoder::new().unwrap(), &frame)), 0, "the rule lapsed before the encode");
+    assert_eq!(provider.health().fail_closed(), None, "the closing reading arrived within the limit");
+    assert_eq!(provider.health().frame_mask().unwrap().snapshot_serial, Some(serial));
+}
+
+#[test]
+fn a_cancel_while_waiting_for_a_window_snapshot_returns_promptly() {
+    let source = (640, 360);
+    let blocks = blocks(source);
+    let windows = Windows::default();
+    let provider = windows.provider(deny_vault());
+    let mut capturer = receiving_capturer(source, 640, 1, vec![with_blocks(source, &blocks)], &windows.received);
+    capturer.set_privacy(Arc::clone(&provider));
+    let received = Instant::now();
+    *windows.received.lock().unwrap() = Some(received);
+    windows.publish(received - Windows::READ_GAP, &blocks);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let canceller = {
+        let cancel = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel.store(true, Ordering::Release);
+        })
+    };
+    let result = capturer.capture_and_encode_cancellable(Some(&cancel));
+    canceller.join().unwrap();
+    assert!(matches!(result, Err(PlatformError::Capture(_))), "{result:?}");
+    assert!(received.elapsed() < staleness_limit(1) / 2, "the wait stops at the cancel");
+    assert_eq!(capturer.frame_index, 0);
+    assert!(provider.health().frame_mask().is_none());
+    assert_eq!(provider.health().fail_closed(), None);
 }
