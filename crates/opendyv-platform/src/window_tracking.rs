@@ -11,6 +11,12 @@ use crate::privacy::{
     AppDecision, AppPolicyMode, DesktopRect, PrivacyPolicy, RegionKind, RuleMode, SensitiveAppPreset, WindowIdentity,
 };
 
+#[cfg(target_os = "linux")]
+mod x11;
+
+#[cfg(target_os = "linux")]
+pub use x11::X11WindowTracker;
+
 const HIDDEN_WINDOW_LABEL: &str = "Hidden window";
 const NEW_WINDOW_LABEL: &str = "New window";
 const NOTIFICATION_LABEL: &str = "Notification";
@@ -105,6 +111,22 @@ impl WindowRect {
                 _ => Some(candidate),
             })
             .map(|(id, _)| id)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn union(&self, other: &WindowRect) -> WindowRect {
+        if self.is_empty() {
+            return *other;
+        }
+        if other.is_empty() {
+            return *self;
+        }
+        Self::from_edges(
+            self.left().min(other.left()),
+            self.top().min(other.top()),
+            self.right().max(other.right()),
+            self.bottom().max(other.bottom()),
+        )
     }
 
     fn left(&self) -> i64 {

@@ -1514,7 +1514,7 @@ pub(crate) mod x11 {
         }
     }
 
-    pub(super) enum RandrFallback {
+    pub(crate) enum RandrFallback {
         MissingExtension,
         GetMonitors(x11rb::x11_utils::X11Error),
     }
@@ -1530,7 +1530,7 @@ pub(crate) mod x11 {
     }
 
     impl RandrFallback {
-        pub(super) fn warn(&self) {
+        pub(crate) fn warn(&self) {
             match self {
                 Self::MissingExtension => {
                     tracing::warn!("X11 server does not advertise the RANDR extension; using root screen fallback")
@@ -1554,7 +1554,7 @@ pub(crate) mod x11 {
         result
     }
 
-    fn query_displays<C: Connection>(
+    pub(crate) fn query_displays<C: Connection>(
         conn: &C,
         screen_num: usize,
         fallback: &mut Option<RandrFallback>,
