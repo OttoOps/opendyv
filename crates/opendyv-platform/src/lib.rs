@@ -52,10 +52,10 @@ pub use overlay::{
 pub use privacy::{
     AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, DesktopRect, EncodedMask,
     ExclusionRect, FrameMask, Hotkey, InputGate, InputGateConfig, MaskGeometry, MaskPlan, MaskSource, MaskStyle,
-    Masker, MissingSource, NormalizedRect, PixelRect, PolicyEdit, PolicyError, PolicyLock, PolicyOrigin, PolicyRefusal,
-    PrivacyHealth, PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile,
-    RegionKind, RegionMask, RuleMode, RuleScope, SensitiveAppPreset, Shield, SourceFault, Unavailable, WindowIdentity,
-    WindowScope, staleness_limit,
+    Masker, MissingSource, NormalizedRect, PendingWindow, PixelRect, PolicyEdit, PolicyError, PolicyLock, PolicyOrigin,
+    PolicyRefusal, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState,
+    PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope, SensitiveAppPreset, Shield, SourceFault, Unavailable,
+    WindowIdentity, WindowScope, staleness_limit,
 };
 pub use window_tracking::{
     BracketError, CaptureSpan, FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason,

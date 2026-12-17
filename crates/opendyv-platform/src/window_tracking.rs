@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -507,6 +507,7 @@ pub enum BracketError {
 /// `Unavailable`, and it never lists windows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowSnapshot {
+    instances: BTreeMap<WindowId, (usize, u64)>,
     serial: u64,
     taken_at: Instant,
     capability: WindowTrackingCapability,
@@ -528,9 +529,11 @@ impl WindowSnapshot {
         if let Some(pair) = windows.windows(2).find(|pair| stacked && pair[0].z_index == pair[1].z_index) {
             return Err(SnapshotError::DuplicateStacking(pair[0].z_index));
         }
-        let mut ids = BTreeSet::new();
-        if let Some(window) = windows.iter().find(|window| !ids.insert(window.id)) {
-            return Err(SnapshotError::DuplicateWindow(window.id));
+        let mut instances = BTreeMap::new();
+        for (index, window) in windows.iter().enumerate() {
+            if instances.insert(window.id, (index, 0)).is_some() {
+                return Err(SnapshotError::DuplicateWindow(window.id));
+            }
         }
         let mut focused = windows.iter().filter(|window| window.is_focused).map(|window| window.id);
         let focus = focused.next();
@@ -541,6 +544,7 @@ impl WindowSnapshot {
             return Err(SnapshotError::FocusWithoutTracking);
         }
         Ok(Self {
+            instances,
             serial,
             taken_at: query.taken_at,
             capability: query.capability,
@@ -554,6 +558,7 @@ impl WindowSnapshot {
 
     pub fn failed(serial: u64, taken_at: Instant, reason: impl Into<String>) -> Self {
         Self {
+            instances: BTreeMap::new(),
             serial,
             taken_at,
             capability: WindowTrackingCapability::Unavailable { reason: reason.into() },
@@ -595,7 +600,31 @@ impl WindowSnapshot {
     }
 
     pub fn window(&self, id: WindowId) -> Option<&WindowInfo> {
-        self.windows.iter().find(|window| window.id == id)
+        self.instances.get(&id).map(|&(index, _)| &self.windows[index])
+    }
+
+    pub(crate) fn instance(&self, id: WindowId) -> u64 {
+        self.instances[&id].1
+    }
+
+    fn follow(&mut self, previous: &Self) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        for (&id, (index, instance)) in &mut self.instances {
+            let window = &self.windows[*index];
+            *instance = match previous.window(id) {
+                Some(old)
+                    if old.pid == window.pid
+                        && old.app_id == window.app_id
+                        && old.wm_class == window.wm_class
+                        && old.wm_instance == window.wm_instance
+                        && old.executable == window.executable
+                        && old.bundle_id == window.bundle_id =>
+                {
+                    previous.instance(id)
+                }
+                _ => NEXT.fetch_add(1, Ordering::Relaxed),
+            };
+        }
     }
 
     /// The window with keyboard focus, `Ok(None)` when none has it, or an error when the tracker
@@ -619,8 +648,15 @@ impl WindowSnapshot {
     }
 
     fn shows_the_same_windows(&self, other: &Self) -> bool {
-        (&self.capability, &self.windows, self.focused, self.focus_known, self.popups_known, &self.shown_workspaces)
-            == (
+        self.instances == other.instances
+            && (
+                &self.capability,
+                &self.windows,
+                self.focused,
+                self.focus_known,
+                self.popups_known,
+                &self.shown_workspaces,
+            ) == (
                 &other.capability,
                 &other.windows,
                 other.focused,
@@ -815,6 +851,11 @@ impl WindowSnapshotPublisher {
         Ok(history.bracket(span, (start, end), limit)?)
     }
 
+    pub(crate) fn with_current<T>(&self, apply: impl FnOnce(&WindowSnapshot) -> T) -> T {
+        let _guard = self.history();
+        apply(&self.inner.current.load())
+    }
+
     fn history(&self) -> MutexGuard<'_, History> {
         self.inner.history.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -822,7 +863,9 @@ impl WindowSnapshotPublisher {
     fn publish_with(&self, build: impl FnOnce(u64) -> WindowSnapshot) -> Arc<WindowSnapshot> {
         let mut history = self.history();
         history.serial += 1;
-        let snapshot = Arc::new(build(history.serial));
+        let mut snapshot = build(history.serial);
+        snapshot.follow(&self.inner.current.load());
+        let snapshot = Arc::new(snapshot);
         history.push(Arc::clone(&snapshot));
         self.inner.current.store(Arc::clone(&snapshot));
         drop(history);
@@ -852,6 +895,7 @@ pub struct KnownWindows {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KnownWindow {
+    revealed: Option<(u64, AppPolicyMode)>,
     pid: Option<u32>,
     app_id: Option<String>,
     wm_class: Option<String>,
@@ -861,6 +905,7 @@ struct KnownWindow {
 impl KnownWindow {
     fn of(window: &WindowInfo) -> Self {
         Self {
+            revealed: None,
             pid: window.pid,
             app_id: window.app_id.clone(),
             wm_class: window.wm_class.clone(),
@@ -887,6 +932,24 @@ impl KnownWindows {
 
     pub fn acknowledge(&mut self, window: &WindowInfo) {
         self.windows.insert(window.id, KnownWindow::of(window));
+    }
+
+    pub(crate) fn reveal(&mut self, snapshot: &WindowSnapshot, window: &WindowInfo, mode: AppPolicyMode) {
+        self.forget_missing(snapshot);
+        let mut known = KnownWindow::of(window);
+        known.revealed = Some((snapshot.instance(window.id), mode));
+        self.windows.insert(window.id, known);
+    }
+
+    fn revealed(&self, snapshot: &WindowSnapshot, window: &WindowInfo, mode: AppPolicyMode) -> bool {
+        self.windows.get(&window.id).and_then(|known| known.revealed) == Some((snapshot.instance(window.id), mode))
+    }
+
+    fn known_in(&self, snapshot: &WindowSnapshot, window: &WindowInfo, mode: AppPolicyMode) -> bool {
+        self.windows.get(&window.id).is_some_and(|known| match known.revealed {
+            Some(_) => self.revealed(snapshot, window, mode),
+            None => known.matches(window),
+        })
     }
 
     pub fn knows(&self, window: &WindowInfo) -> bool {
@@ -1178,7 +1241,7 @@ impl<'a> Resolver<'a> {
             })
             .collect();
         let owners = (0..windows.len()).map(|index| Self::closure(index, &direct_owners)).collect();
-        let own = windows.iter().map(|window| Self::own_protection(policy, context, window)).collect();
+        let own = windows.iter().map(|window| Self::own_protection(policy, context, snapshot, window)).collect();
         Self { policy, snapshot, context, own, owners, owner_known }
     }
 
@@ -1196,7 +1259,12 @@ impl<'a> Resolver<'a> {
         closure
     }
 
-    fn own_protection(policy: &PrivacyPolicy, context: &ResolveContext<'_>, window: &WindowInfo) -> Option<Protection> {
+    fn own_protection(
+        policy: &PrivacyPolicy,
+        context: &ResolveContext<'_>,
+        snapshot: &WindowSnapshot,
+        window: &WindowInfo,
+    ) -> Option<Protection> {
         let shields = &policy.shields;
         if window.is_self && shields.mask_self {
             return Some(Protection::new(ProtectionReason::SelfWindow, SELF_LABEL));
@@ -1217,8 +1285,10 @@ impl<'a> Resolver<'a> {
         if window.is_notification && shields.mask_notifications {
             return Some(Protection::new(ProtectionReason::Notification, NOTIFICATION_LABEL));
         }
-        (decision == AppDecision::NotAllowlisted)
-            .then(|| Protection::new(ProtectionReason::NotAllowlisted, HIDDEN_WINDOW_LABEL))
+        (decision == AppDecision::NotAllowlisted
+            && !(shields.mask_unknown_windows
+                && context.known_windows.revealed(snapshot, window, policy.app_policy_mode)))
+        .then(|| Protection::new(ProtectionReason::NotAllowlisted, HIDDEN_WINDOW_LABEL))
     }
 
     fn on_excluded_display(context: &ResolveContext<'_>, window: &WindowInfo) -> bool {
@@ -1237,7 +1307,7 @@ impl<'a> Resolver<'a> {
             .enumerate()
             .map(|(index, window)| {
                 self.policy.shields.mask_unknown_windows
-                    && !self.context.known_windows.knows(window)
+                    && !self.context.known_windows.known_in(self.snapshot, window, self.policy.app_policy_mode)
                     && !self.allow_rule_covers(index)
             })
             .collect();
@@ -1757,6 +1827,54 @@ mod tests {
         let policy = policy_with(vec![disabled], shields);
         let masked = resolve_with(&policy, &snapshot(vec![editor]), &KnownWindows::default(), &BTreeSet::new());
         assert_eq!(masked.pending(), [WindowId(1)]);
+    }
+
+    #[test]
+    fn pending_choices_recheck_the_live_window_and_leave_closed_or_stale_targets_masked() {
+        use crate::{PrivacyMaskProvider, PrivacyPolicyHandle, PrivacyProfile};
+        let display = display(1, 0);
+        let windows = WindowSnapshotPublisher::new();
+        let shields = AutoShieldConfig { mask_unknown_windows: true, ..Default::default() };
+        let policy = PrivacyPolicy { shields, app_policy_mode: AppPolicyMode::Allowlist, ..Default::default() };
+        let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap();
+        let provider = PrivacyMaskProvider::new(handle.clone()).with_windows(windows.clone());
+        let editor = app(1, 0, WindowRect::new(10, 10, 80, 80), "org.example.Editor");
+        let publish = || windows.publish_query(query(vec![editor.clone()]));
+        let masked = || {
+            resolve_with(
+                handle.load().policy(),
+                &windows.load(),
+                &provider.window_scope().known_windows,
+                &BTreeSet::new(),
+            )
+            .protects(20, 20)
+        };
+        publish();
+        let old = provider.pending_windows(&display, 1).pop().unwrap();
+        let decide = |choice| provider.decide_pending(&display, 1, &old, choice).unwrap();
+        assert!(masked());
+        windows.publish_query(WindowQuery {
+            taken_at: Instant::now() - Duration::from_secs(5),
+            ..query(vec![editor.clone()])
+        });
+        assert!(!decide(None));
+        windows.publish_query(query(vec![]));
+        assert!(!decide(Some(RuleMode::Allow)));
+        publish();
+        assert!(!decide(Some(RuleMode::Deny)));
+        assert!(handle.load().policy().app_rules.is_empty());
+        assert!(masked());
+        let new = provider.pending_windows(&display, 1).pop().unwrap();
+        publish();
+        assert!(provider.decide_pending(&display, 1, &new, None).unwrap());
+        assert!(!masked());
+        windows.publish_failure(Instant::now(), "tracker stopped");
+        publish();
+        assert!(masked());
+        let next = provider.pending_windows(&display, 1).pop().unwrap();
+        assert!(provider.decide_pending(&display, 1, &next, Some(RuleMode::Deny)).unwrap());
+        assert!(masked());
+        assert!(provider.pending_windows(&display, 1).is_empty());
     }
 
     #[test]

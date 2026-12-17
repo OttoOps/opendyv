@@ -10,6 +10,7 @@ pub(crate) mod a11y;
 mod health;
 mod lock;
 mod masker;
+mod pending;
 mod provider;
 mod secrets;
 mod segment;
@@ -21,6 +22,7 @@ pub use lock::lock_monitor_available;
 pub use masker::{
     CURTAIN_CAPTION, DesktopRect, ExclusionRect, LABEL_INK, MASK_FILL, MaskGeometry, MaskPlan, Masker, PixelRect,
 };
+pub use pending::PendingWindow;
 pub(crate) use provider::{FrameDecision, FramePlan, MaskStage};
 pub use provider::{MissingSource, PrivacyMaskProvider, WindowScope};
 pub use secrets::{SecretPattern, SecretPatterns};

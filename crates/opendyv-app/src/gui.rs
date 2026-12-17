@@ -232,6 +232,7 @@ impl OpenDyvGui {
                 }
             });
         });
+        self.session.privacy_badge(ui);
         ui.horizontal(|ui| {
             ui.add_enabled(self.session.can_change_mode(), egui::Checkbox::new(&mut self.session.dry_run, "Dry run"))
                 .on_hover_text("Disables desktop input. Video and audio use the launch flags.");

@@ -560,3 +560,26 @@ async fn exec_prints_the_refusal_with_its_rule_label_and_no_title() {
     assert!(ran.ok, "{ran:?}");
     assert_eq!(refusal_line(&click.kind, &ran, &desk.exec.block_detail()), None);
 }
+
+pub(crate) async fn send_refusals(observe: Observer) {
+    for (command, code, approve) in [
+        ("hotkey ctrl+q", "denied_hotkey", None),
+        ("type x", "confirmation_denied", Some(false)),
+        ("type x", "confirmation_unavailable", None),
+        ("click 800,200", "denied_app", None),
+    ] {
+        let mut policy = deny_mail();
+        policy.input_gates = gates(false, false, true);
+        policy.input_gates.denied_hotkeys.insert("ctrl+q".to_owned().try_into().unwrap());
+        policy.app_rules[0].label = "Inbox synthetic-token\n".into();
+        let desk = Desk::guarding(policy);
+        desk.show(desktop(TERMINAL));
+        let config = EventLoopConfig {
+            observe: Some(observe.clone()),
+            redactor: TokenRedactor::new(Some("synthetic-token".into())),
+            audit_window_titles: true,
+            ..desk.answering(approve)
+        };
+        refused(&desk.run(config, &[command]).await[0], code);
+    }
+}
