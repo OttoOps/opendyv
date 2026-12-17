@@ -2794,6 +2794,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn signal_keys_come_back_once_the_keys_still_held_repeat_no_signal_key() {
+        let (exec, _, changes) = guarding_terminal();
+        run_ok(&exec, "hold ctrl").await;
+        run_ok(&exec, "hold c").await;
+        run_ok(&exec, "press ctrl").await;
+        assert_eq!(tty_changes_after(&changes, 2), [(false, 1), (true, 4)], "C alone repeats a plain c");
+        exec.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_key_pressed_after_its_hold_no_longer_counts_as_held() {
         let (exec, _, changes) = guarding_terminal();
         run_ok(&exec, "hold c").await;

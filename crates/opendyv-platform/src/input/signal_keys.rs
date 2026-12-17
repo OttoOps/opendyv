@@ -196,13 +196,16 @@ impl SignalKeys {
         let Some(tty) = &self.tty else { return };
         let repeating = Typed::repeating(held);
         let mut kept = self.held();
-        if repeating.is_empty() {
-            *kept = None;
-        } else if kept.is_none() {
-            *kept = tty.suspend_for(&repeating).unwrap_or_else(|err| {
-                warn!("Cannot keep held keys from signalling this terminal: {err}");
-                None
-            });
+        let repeats_signal = tty.state().signals_in(&repeating);
+        match repeats_signal {
+            Ok(None) => *kept = None,
+            Ok(Some(_)) if kept.is_some() => {}
+            _ => {
+                *kept = tty.suspend_for(&repeating).unwrap_or_else(|err| {
+                    warn!("Cannot keep held keys from signalling this terminal: {err}");
+                    None
+                });
+            }
         }
         drop(kept);
         drop(during);
@@ -255,8 +258,10 @@ impl Typed {
             CommandKind::Hotkey => {
                 let sequence = cmd.name.as_deref().or(cmd.key.as_deref());
                 let parts = sequence.and_then(|sequence| parse_hotkey_sequence(sequence).ok()).unwrap_or_default();
-                if let Some((&last, modifiers)) = parts.split_last() {
-                    typed.key(last, &[held, modifiers].concat());
+                let mut down = held.to_vec();
+                for part in parts {
+                    typed.key(part, &down);
+                    down.push(part);
                 }
             }
             CommandKind::Text => {
@@ -564,6 +569,7 @@ mod tests {
     fn only_chords_with_control_down_type_the_default_signal_keys() {
         assert_eq!(default_signals("hotkey ctrl+c", &[]), [0x03]);
         assert_eq!(default_signals("hotkey ctrl+shift+z", &[]), [0x1a]);
+        assert_eq!(default_signals("hotkey ctrl+c+a", &[]), [0x03], "C goes down with Control before A");
         assert!(default_signals("hotkey shift+c", &[]).is_empty());
         assert!(default_signals("hotkey alt+c", &[]).is_empty());
         assert!(default_signals("press c", &[]).is_empty());
