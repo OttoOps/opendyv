@@ -475,7 +475,7 @@ fn overlapping_exclusions_hide_their_union() {
 }
 
 #[test]
-fn curtain_blacks_out_the_stream_and_lifts_without_an_idr() {
+fn curtain_blacks_out_the_stream_and_lifts_with_a_fresh_idr() {
     let source = (1280, 720);
     let blocks = blocks(source);
     let provider = provider(PrivacyPolicy::default());
@@ -500,10 +500,11 @@ fn curtain_blacks_out_the_stream_and_lifts_without_an_idr() {
 
     provider.policy().update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
     let lifted = capturer.capture_and_encode().unwrap();
-    assert!(!lifted.is_keyframe, "revealing needs no IDR");
+    assert!(is_idr(&lifted), "lowering the curtain resumes on a fresh IDR");
     assert_eq!(lifted.protect_epoch, curtain.protect_epoch);
-    assert!(magenta_pixels(&decode(&mut decoder, &lifted)) > 0);
+    assert!(magenta_pixels(&decode(&mut Decoder::new().unwrap(), &lifted)) > 0);
     assert!(health.frame_mask().unwrap().mask.is_empty());
+    assert!(!capturer.capture_and_encode().unwrap().is_keyframe);
 }
 
 #[test]

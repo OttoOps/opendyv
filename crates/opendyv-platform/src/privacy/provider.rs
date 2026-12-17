@@ -401,6 +401,7 @@ pub(crate) struct MaskStage {
     accessibility: AccessibilityHistory,
     curtain: Vec<u8>,
     published: Option<Arc<FrameMask>>,
+    resumed: Option<Instant>,
 }
 
 impl MaskStage {
@@ -427,6 +428,7 @@ impl MaskStage {
             accessibility: AccessibilityHistory::default(),
             curtain: Vec::new(),
             published: None,
+            resumed: None,
         }
     }
 
@@ -492,10 +494,14 @@ impl MaskStage {
             self.lens_paused = false;
             let scope = provider.scope.load();
             let before_resume = state.resumed_at.is_some_and(|at| span.from < at);
+            let resumed = state.resumed_at.filter(|_| !state.curtain_active() && !before_resume);
+            let lifted = resumed.is_some() && resumed != self.resumed;
             if !state.masks_pixels() && scope.excludes_nothing() && !before_resume && matches!(lens, LensFrame::Off) {
                 self.current.clear(size);
                 self.fail_closed_transition(None);
-                return Ok(FrameDecision { plan: FramePlan::Clear, epoch, keyframe: health.keyframe_epoch() < epoch });
+                self.resumed = resumed;
+                let keyframe = lifted || health.keyframe_epoch() < epoch;
+                return Ok(FrameDecision { plan: FramePlan::Clear, epoch, keyframe });
             }
 
             let now = Instant::now();
@@ -605,7 +611,8 @@ impl MaskStage {
             self.fail_closed_transition(failure);
             self.geometry = Some(geometry);
             self.style = state.policy().mask_style;
-            return Ok(FrameDecision { plan, epoch, keyframe: growth || health.keyframe_epoch() < epoch });
+            self.resumed = resumed;
+            return Ok(FrameDecision { plan, epoch, keyframe: lifted || growth || health.keyframe_epoch() < epoch });
         }
     }
 
