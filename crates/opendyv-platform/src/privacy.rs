@@ -6,6 +6,7 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod a11y;
 mod health;
 mod lock;
 mod masker;
@@ -13,6 +14,7 @@ mod provider;
 mod segment;
 mod sources;
 
+pub use a11y::{ProbeError, at_spi_available, is_focused_node_password};
 pub use health::{EncodedMask, FrameMask, PrivacyHealth};
 pub use lock::lock_monitor_available;
 pub use masker::{

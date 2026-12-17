@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 
+use super::a11y::{self, ProbeError, Query, Reading};
 use super::{
     CURTAIN_CAPTION, DesktopRect, EncodedMask, ExclusionRect, FrameMask, MaskGeometry, MaskPlan, MaskSource, MaskStyle,
     Masker, PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, Shield, SourceFault, Unavailable, staleness_limit,
@@ -50,11 +51,17 @@ pub struct PrivacyMaskProvider {
     policy: PrivacyPolicyHandle,
     windows: Option<crate::window_tracking::WindowSnapshotPublisher>,
     scope: ArcSwap<WindowScope>,
+    passwords: a11y::Probe,
 }
 
 impl PrivacyMaskProvider {
     pub fn new(policy: PrivacyPolicyHandle) -> Self {
-        Self { policy, windows: None, scope: ArcSwap::from_pointee(WindowScope::default()) }
+        Self {
+            policy,
+            passwords: a11y::Probe::default(),
+            windows: None,
+            scope: ArcSwap::from_pointee(WindowScope::default()),
+        }
     }
 
     pub fn with_windows(mut self, windows: crate::window_tracking::WindowSnapshotPublisher) -> Self {
@@ -89,6 +96,8 @@ impl PrivacyMaskProvider {
         let scope = self.scope.load();
         let policy = state.policy();
         policy.input_gates.needs_windows()
+            || policy.input_gates.confirm_on_password_field
+            || (policy.shields.mask_password_fields && a11y::needs_origins())
             || ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now)
     }
 
@@ -97,6 +106,9 @@ impl PrivacyMaskProvider {
         let state = self.policy.load();
         if let Some((shield, needs)) = state.policy().unsourced_shield() {
             return Err(MissingSource::Shield { shield, needs });
+        }
+        if state.policy().shields.mask_password_fields && !self.passwords.available() {
+            return Err(MissingSource::passwords());
         }
         if state.policy().shields.blank_on_screen_lock {
             self.policy.start_lock_monitor(true);
@@ -126,6 +138,24 @@ impl PrivacyMaskProvider {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_password_reading(&self, reading: Result<Reading, ProbeError>) {
+        *self.passwords.fixture.lock().unwrap() = Some(reading);
+    }
+
+    pub(crate) fn read_passwords(&self, query: Query) -> Result<Reading, ProbeError> {
+        self.passwords.read(query)
+    }
+
+    fn password_rects(&self, policy: &PrivacyPolicy, context: &ResolveContext<'_>) -> Result<Reading, ProbeError> {
+        let snapshot = self.windows.as_ref().map(|windows| windows.load());
+        let now = Instant::now();
+        let current = ResolveContext { now, pixels_at: now, ..*context };
+        let set = ProtectedSet::resolve(policy, snapshot.as_deref(), &current).map_err(|_| ProbeError)?;
+        let query = Query::windows(true, false, &set, snapshot.as_deref(), context.max_snapshot_age)?;
+        self.read_passwords(query)
+    }
+
     /// Resolves the current policy once, as the first frame would, against the newest window
     /// snapshot, so a session whose policy needs a source it lacks stops before it starts. A
     /// confirmation gate that has to know which window input reaches needs a usable snapshot too.
@@ -146,6 +176,9 @@ impl PrivacyMaskProvider {
             excluded_displays: &scope.excluded_displays,
         };
         ProtectedSet::resolve(policy, snapshot.as_deref(), &context).map_err(MissingSource::Windows)?;
+        if policy.shields.mask_password_fields {
+            self.password_rects(policy, &context).map_err(|_| MissingSource::passwords())?;
+        }
         if policy.input_gates.needs_windows() {
             let snapshot = snapshot.ok_or(MissingSource::ConfirmWindows(WindowSourceUnavailable::Missing))?;
             snapshot.check_fresh(now, context.max_snapshot_age).map_err(MissingSource::ConfirmWindows)?;
@@ -167,6 +200,12 @@ pub enum MissingSource {
          reaches, but {0}"
     )]
     ConfirmWindows(WindowSourceUnavailable),
+}
+
+impl MissingSource {
+    fn passwords() -> Self {
+        Self::Shield { shield: Shield::MaskPasswordFields, needs: MaskSource::PasswordFields }
+    }
 }
 
 impl fmt::Debug for PrivacyMaskProvider {
@@ -214,6 +253,8 @@ pub(crate) struct MaskStage {
     fail_caption: String,
     moving: bool,
     bracket: Option<CachedBracket>,
+    password_span: Option<CaptureSpan>,
+    passwords: Vec<crate::WindowRect>,
     curtain: Vec<u8>,
     published: Option<Arc<FrameMask>>,
 }
@@ -237,6 +278,8 @@ impl MaskStage {
             last_epoch: None,
             moving: false,
             bracket: None,
+            password_span: None,
+            passwords: Vec::new(),
             curtain: Vec::new(),
             published: None,
         }
@@ -319,6 +362,14 @@ impl MaskStage {
                 } else {
                     ProtectedSet::resolve(policy, None, &context)
                 };
+                let resolved = resolved.map_err(|e| Unavailable::from(&e)).and_then(|mut set| {
+                    if policy.shields.mask_password_fields && set.moving().is_empty() {
+                        let reading = provider.password_rects(policy, &context)?;
+                        self.retain_passwords(span, reading)?;
+                        set.add_passwords(&self.passwords);
+                    }
+                    Ok::<_, Unavailable>(set)
+                });
                 match resolved {
                     Ok(set) if !set.moving().is_empty() => {
                         self.current.cover_frame(size);
@@ -333,7 +384,7 @@ impl MaskStage {
                     }
                     Err(unavailable) => {
                         self.current.cover_frame(size);
-                        (FramePlan::Curtain, Some(Unavailable::from(&unavailable)))
+                        (FramePlan::Curtain, Some(unavailable))
                     }
                 }
             };
@@ -354,6 +405,23 @@ impl MaskStage {
             self.style = state.policy().mask_style;
             return Ok(FrameDecision { plan, epoch, keyframe: growth || health.keyframe_epoch() < epoch });
         }
+    }
+
+    fn retain_passwords(&mut self, span: CaptureSpan, reading: Reading) -> Result<(), ProbeError> {
+        if self.password_span != Some(span) {
+            self.password_span = Some(span);
+            self.passwords = reading.rects;
+            return Ok(());
+        }
+        for rect in reading.rects {
+            if !self.passwords.contains(&rect) {
+                if self.passwords.len() >= a11y::MAX_NODES {
+                    return Err(ProbeError);
+                }
+                self.passwords.push(rect);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn paint(&mut self, rgba: &mut [u8]) -> Result<(), PlatformError> {

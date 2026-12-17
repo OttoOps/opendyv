@@ -17,6 +17,7 @@ use super::{
 use crate::PlatformError;
 use crate::display::DisplayInfo;
 use crate::lens::{Lens, LensSlot, LensTarget};
+use crate::privacy::a11y::{Query, Reading};
 use crate::privacy::{
     Chord, FrameMask, InputGate, PrivacyMaskProvider, PrivacyPolicy, Segment, Unavailable, WindowScope,
 };
@@ -424,9 +425,10 @@ impl PrivacyGate {
         if cmd.kind == CommandKind::Release {
             return Ok(());
         }
+        let mut passwords = None;
         for _ in 0..STABLE_PASSES {
             let before = self.stamp();
-            let verdict = self.evaluate(cmd, input, read, consent, moment);
+            let verdict = self.evaluate(cmd, input, read, consent, moment, &mut passwords);
             if self.stamp().same(&before) {
                 return verdict;
             }
@@ -455,6 +457,7 @@ impl PrivacyGate {
         read: Option<&Arc<WindowSnapshot>>,
         consent: &Consent,
         moment: Moment,
+        passwords: &mut Option<(Query, Instant, Reading)>,
     ) -> Result<(), PlatformError> {
         *self.noted.lock().unwrap_or_else(|e| e.into_inner()) = BlockDetail::default();
         if let Held::Known { uncertain: true, .. } = input.held {
@@ -504,8 +507,25 @@ impl PrivacyGate {
             excluded_workspaces: &scope.excluded_workspaces,
             excluded_displays: &scope.excluded_displays,
         };
-        let set = ProtectedSet::resolve(policy, snapshot.as_deref(), &context)
+        let mut set = ProtectedSet::resolve(policy, snapshot.as_deref(), &context)
             .map_err(|_| PlatformError::Blocked(BlockReason::WindowTrackingUnavailable))?;
+        let focus = policy.input_gates.confirm_on_password_field && is_keyboard(cmd);
+        let masks = policy.shields.mask_password_fields;
+        let mut password = None;
+        if focus || masks {
+            let unavailable = |_| PlatformError::Blocked(BlockReason::MaskSourceUnavailable);
+            let query = Query::windows(masks, focus, &set, snapshot.as_deref(), context.max_snapshot_age)
+                .map_err(unavailable)?;
+            if passwords.as_ref().is_none_or(|(last, at, _)| last != &query || at.elapsed() > context.max_snapshot_age)
+            {
+                let reading = provider.read_passwords(query.clone()).map_err(unavailable)?;
+                *passwords = Some((query, now, reading));
+            }
+            if let Some((_, _, reading)) = passwords {
+                set.add_passwords(&reading.rects);
+                password = Some(&*reading);
+            }
+        }
         let view = View {
             set,
             snapshot: snapshot.clone().filter(|_| tracking),
@@ -536,6 +556,7 @@ impl PrivacyGate {
             moment,
             held: &input.held,
             used: RefCell::new(consent.unused()),
+            password,
         };
         self.check_confirmations(cmd, policy, input, snapshot.as_ref(), now, &asking)
     }
@@ -559,7 +580,7 @@ impl PrivacyGate {
     }
 
     /// Step 6 of ADR-0005's input gate: the gates that need the user at this machine to confirm a
-    /// command. A password field gate has no source yet (#185), so it refuses keyboard input.
+    /// command.
     fn check_confirmations(
         &self,
         cmd: &CommandBody,
@@ -571,7 +592,11 @@ impl PrivacyGate {
     ) -> Result<(), PlatformError> {
         let gates = &policy.input_gates;
         if gates.confirm_on_password_field && is_keyboard(cmd) {
-            return blocked(BlockReason::MaskSourceUnavailable);
+            let unavailable = || PlatformError::Blocked(BlockReason::MaskSourceUnavailable);
+            if asking.password.ok_or_else(unavailable)?.is_focused_node_password().map_err(|_| unavailable())? {
+                let window = snapshot.and_then(|s| s.focused().ok().flatten()).ok_or_else(unavailable)?;
+                asking.ask(InputGate::ConfirmOnPasswordField, &Target::of(window))?;
+            }
         }
         let all_used = || match asking.moment {
             Moment::Point => Ok(()),
@@ -731,6 +756,7 @@ struct Asking<'a> {
     moment: Moment,
     held: &'a Held,
     used: RefCell<Vec<bool>>,
+    password: Option<&'a Reading>,
 }
 
 impl Asking<'_> {
@@ -2095,8 +2121,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn password_confirmation_binds_the_window_and_rechecks_focus() {
+        use crate::privacy::{ProbeError, a11y::Reading};
+        let gated = Gated::new(gates(|gates| gates.confirm_on_password_field = true));
+        gated.show(vec![focused(WindowInfo { pid: Some(7), ..editor() })]);
+        let cmd = line("press enter");
+        let focus = |focused| gated.provider.set_password_reading(Ok(Reading { focused, ..Reading::default() }));
+        focus(Some(true));
+        let request = asked(gated.outcome("prompt", &cmd, &[]).await);
+        assert_eq!(request.gate(), InputGate::ConfirmOnPasswordField);
+        assert_eq!(request.window(), WindowId(2));
+        assert!(gated.take_events().is_empty());
+        assert!(ran(gated.outcome("prompt", &cmd, &[request.approve()]).await).ok);
+        assert!(!gated.take_events().is_empty());
+        let approval = asked(gated.outcome("moved", &cmd, &[]).await).approve();
+        focus(Some(false));
+        refused(&ran(gated.outcome("moved", &cmd, &[approval]).await), "confirmation_unavailable");
+        assert!(ran(gated.outcome("ordinary", &cmd, &[]).await).ok);
+        focus(None);
+        refused(&ran(gated.outcome("unknown", &cmd, &[]).await), "mask_source_unavailable");
+        gated.provider.set_password_reading(Err(ProbeError));
+        refused(&ran(gated.outcome("offline", &cmd, &[]).await), "mask_source_unavailable");
+    }
+
+    #[tokio::test]
     async fn confirmation_gates_without_their_source_fail_closed() {
         let gated = Gated::new(gates(|gates| gates.confirm_on_password_field = true));
+        gated.show(vec![focused(editor())]);
         for text in ["type hunter2", "press enter", "hotkey ctrl+v", "hold a"] {
             refused(&ran(gated.outcome("password", &line(text), &[]).await), "mask_source_unavailable");
         }

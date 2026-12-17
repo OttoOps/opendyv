@@ -392,9 +392,17 @@ and refuses input aimed at them:
   If a monitor fails, wait for it to recover before resuming.
   Without a working monitor, including on Windows and macOS, a session
   with this shield enabled stops before it connects.
-- The password-field and secret-pattern shields have no detector yet.
-  A profile that turns one on, including Strict and Coding, stops the
-  session before it connects.
+- On Linux, `mask_password_fields` covers visible password fields reported
+  by AT-SPI2, with eight desktop pixels of padding on each side. It reads
+  roles and geometry without reading field values. A field can appear
+  between scans, and an application can omit or mislabel a field. For
+  sensitive applications, deny the whole window.
+- The detector skips processes that own protected windows and covers their
+  other visible windows too. On Wayland it needs window positions from Sway.
+  If several windows share a process, the mask covers each possible position.
+  Without a working detector the session stops before connecting.
+- The secret-pattern shield still has no detector. Profiles that turn it
+  on, including Strict and Coding, stop before connecting.
 - When a source the profile needs fails during a session, the video shows
   a curtain that names the failure until the source recovers.
 - Before any input reaches the desktop, `--dry-run` included, the client
@@ -404,7 +412,7 @@ and refuses input aimed at them:
   [reason code](https://github.com/OttoOps/opendyv/blob/main/docs/protocol.md#privacy-refusals),
   which names no window title, app, rule label or region.
 - The confirmation flags ask you on this machine before input switches
-  apps or reaches a terminal. The service can't answer them.
+  apps or reaches a terminal or password field. The service can't answer them.
 - `/curtain` blanks the video and refuses all input until you enter it
   again. With the `mute_mic_on_curtain` shield on, it mutes the microphone
   too.

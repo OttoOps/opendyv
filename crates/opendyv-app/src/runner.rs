@@ -983,7 +983,9 @@ impl SessionPrivacy {
             }
             other => other,
         };
-        if let Err(missing) = provider.check_sources(display, fps) {
+        let check = Arc::clone(&provider);
+        let bound_display = display.clone();
+        if let Err(missing) = tokio::task::spawn_blocking(move || check.check_sources(&bound_display, fps)).await? {
             bail!("{}", refusal(missing, tracker.as_ref().err()));
         }
         let windows = match tracker {

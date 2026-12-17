@@ -295,6 +295,8 @@ struct Node {
     #[serde(default)]
     deco_rect: IpcRect,
     #[serde(default)]
+    window_rect: IpcRect,
+    #[serde(default)]
     layout: Option<String>,
     #[serde(default)]
     focused: bool,
@@ -569,6 +571,10 @@ impl Walk {
             executable: pid.and_then(executable_name),
             title: node.name.clone().or_else(|| properties.and_then(|properties| properties.title.clone())),
             pid,
+            client_origin: Some((
+                rect(area).x.saturating_add(rect(node.window_rect).x),
+                rect(area).y.saturating_add(rect(node.window_rect).y),
+            )),
             bounds: if titled { title_bar } else { whole },
             workspace: place.workspace.and_then(|workspace| workspace.name.clone()),
             window_type,
@@ -680,6 +686,7 @@ mod tests {
     fn desktop() -> (Value, Value) {
         let mut editor = view(10, "org.example.editor", (0, 20, 640, 700), (0, 0, 640, 20), true);
         editor["pid"] = json!(std::process::id());
+        editor["window_rect"] = rect_json((2, 0, 636, 698));
         let vault = view(12, "org.example.vault", (640, 20, 640, 700), (0, 0, 320, 20), false);
         let mut chat = view(13, "org.example.chat", (640, 20, 640, 700), (320, 0, 320, 20), true);
         chat["focused"] = json!(true);
@@ -735,6 +742,7 @@ mod tests {
 
         let editor = window(&query, 10);
         assert_eq!(editor.bounds, WindowRect::new(0, 0, 640, 720));
+        assert_eq!(editor.client_origin, Some((2, 20)));
         assert_eq!(editor.app_id.as_deref(), Some("org.example.editor"));
         assert_eq!(editor.title.as_deref(), Some("org.example.editor title"));
         assert_eq!(editor.pid, Some(std::process::id()));

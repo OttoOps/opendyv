@@ -121,6 +121,10 @@ through the [privacy firewall](security.md#privacy-firewall). The
   `privacy.has_regions`: the active profile, whether it has any app rules
   or presets, and whether it has region masks. They name no rules or
   windows, and are `null` on an error.
+- `privacy.at_spi.available` reports whether Linux accessibility is enabled
+  and opendyv can reach the AT-SPI2 registry. This check reads no field
+  contents and does not affect readiness. Individual applications may
+  omit fields from their accessibility trees.
 - `privacy.lock_monitor.available` reports whether the client can read
   and watch screen lock changes. The human report calls this `Lock monitor`.
   Neither report exposes the current lock state or counts the monitor
@@ -439,8 +443,9 @@ opendyv run --deny-app org.example.Vault --mask-region 0.75,0,0.25,0.1:Clock "Ti
 - `--confirm-on-terminal-type`: ask before text, Enter or a paste reaches a
   terminal.
 - `--confirm-on-password-field`: ask before typing into a password field.
-  opendyv can't detect password fields yet, so this refuses every keyboard
-  command with `mask_source_unavailable`.
+  On Linux, opendyv checks AT-SPI2 focus in the active window's process.
+  If the window or focused field is unknown, including on platforms without
+  AT-SPI2, keyboard commands fail with `mask_source_unavailable`.
 - `--mask-unknown-windows`: hide windows you haven't accepted, and refuse
   input to them. There's no way to accept a window yet, so this hides every
   window that no allow rule covers.
