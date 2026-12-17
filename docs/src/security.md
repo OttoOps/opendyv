@@ -219,6 +219,29 @@ cancel that prompt, `opendyv` does not fall back to `ydotool`. A direct
 `$LIBEI_SOCKET` connection, `ydotool`, and Perfuncted show no such prompt. See
 [Platform support](platforms.md#wayland-input-backends).
 
+## Signal keys in opendyv's terminal
+
+A peer's Ctrl+C can land in the terminal that runs `opendyv`, for example
+after its click focuses that terminal. The terminal would turn the chord
+into SIGINT and stop the session the same way your own Ctrl+C does. To
+prevent that, `opendyv` turns its controlling terminal's signal keys off
+just before it injects a chord that terminal would turn into a signal and
+back on one second after the chord's keys come up. With the default `stty`
+settings those chords are Ctrl+C, Ctrl+\\ and Ctrl+Z, plus Ctrl+Y on
+macOS. If the chord lands in the terminal, the terminal shows `^C` and the
+session goes on. A chord that lands in another application works as before,
+so copy still copies.
+
+- A Ctrl+C you type in that second shows `^C` and doesn't stop `opendyv`.
+  Press it again after the second passes. `/quit` works throughout, and
+  `opendyv` drops the control character from your next line.
+- `opendyv` changes only the terminal's `ISIG` flag, and only while it is
+  the terminal's foreground job. It turns the flag back on when the session
+  shuts down and when the process exits. If `opendyv` is killed while the
+  flag is off and your shell doesn't restore it, run `stty isig`.
+- Ghost desktops and `--dry-run` leave the terminal alone, since their input
+  can't reach it. Windows consoles aren't covered yet.
+
 ## Dry-run guarantees
 
 Passing `--dry-run` to `opendyv run`, `gui`, `mcp` or `exec` processes commands

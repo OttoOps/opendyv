@@ -17,6 +17,10 @@ use crate::display::{DisplayCoordinateSpace, DisplayInfo, PictureSize};
 use crate::overlay::{OverlayError, OverlayOutcome, OverlayState, point_summary};
 use crate::{DisplayServer, PlatformError, detect_display_server};
 
+mod signal_keys;
+
+use signal_keys::{SignalKeys, TtySignals};
+
 /// Standard pixels per discrete X11 mouse wheel detent (`WHEEL_DELTA` = 120 px).
 const PIXELS_PER_SCROLL_TICK: f64 = 120.0;
 /// Upper bound on wheel ticks emitted by a single scroll command.
@@ -942,6 +946,7 @@ pub struct DesktopCommandExecutor {
     perfuncted: Option<crate::perfuncted::Perfuncted>,
     overlay: Arc<OverlayState>,
     picture: Mutex<Option<PictureSize>>,
+    signal_keys: SignalKeys,
 }
 
 impl DesktopCommandExecutor {
@@ -995,7 +1000,23 @@ impl DesktopCommandExecutor {
         let discover = linux_input_discovery(DisplayWarnings::discover);
         #[cfg(not(target_os = "linux"))]
         let discover = Arc::new(crate::list_displays_detailed);
-        Self::new_with_resolved_backend(config, server, backend, overlay, factory, coord_mode, discover)
+        let mut executor =
+            Self::new_with_resolved_backend(config, server, backend, overlay, factory, coord_mode, discover)?;
+        if executor.injects_into_this_desktop() {
+            executor.signal_keys = SignalKeys::new(TtySignals::controlling());
+        }
+        Ok(executor)
+    }
+
+    fn injects_into_this_desktop(&self) -> bool {
+        !self.config.dry_run
+            && matches!(
+                self.backend,
+                InputBackendKind::Enigo
+                    | InputBackendKind::LinuxWaylandPortal
+                    | InputBackendKind::LinuxYdotool
+                    | InputBackendKind::LinuxPerfuncted
+            )
     }
 
     #[cfg(test)]
@@ -1058,6 +1079,7 @@ impl DesktopCommandExecutor {
             perfuncted,
             overlay,
             picture: Mutex::new(None),
+            signal_keys: SignalKeys::default(),
         })
     }
 
@@ -1079,6 +1101,7 @@ impl DesktopCommandExecutor {
             warn!("Failed to cancel Perfuncted input cleanly: {err}");
         }
         let _ = self.release_worker_held(false).await;
+        self.signal_keys.released();
     }
 
     async fn release_worker_held(&self, for_shutdown: bool) -> Result<(), PlatformError> {
@@ -1163,6 +1186,7 @@ impl DesktopCommandExecutor {
         let perfuncted_result =
             if let Some(perfuncted) = &self.perfuncted { perfuncted.cancel().await } else { Ok(()) };
         let worker_result = self.release_worker_held(false).await;
+        self.signal_keys.released();
         #[cfg(target_os = "linux")]
         perfuncted_result?;
         worker_result
@@ -1175,6 +1199,7 @@ impl DesktopCommandExecutor {
         let perfuncted_result =
             if let Some(perfuncted) = &self.perfuncted { perfuncted.cancel().await } else { Ok(()) };
         let worker_result = self.release_worker_held(true).await;
+        self.signal_keys.shut_down();
         #[cfg(target_os = "linux")]
         perfuncted_result?;
         worker_result
@@ -1315,6 +1340,17 @@ impl DesktopCommandExecutor {
         let mapped = picture.and_then(|picture| picture_command(cmd, &self.config.display, picture));
         let cmd = mapped.as_ref().unwrap_or(cmd);
 
+        let during = self.signal_keys.before(cmd);
+        let result = self.dispatch_input(cmd, cancellation).await;
+        self.signal_keys.after(cmd, result.is_ok(), during);
+        result
+    }
+
+    async fn dispatch_input(
+        &self,
+        cmd: &CommandBody,
+        cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Option<String>, PlatformError> {
         #[cfg(target_os = "linux")]
         if let Some(perfuncted) = &self.perfuncted {
             return perfuncted.execute(&self.config.display, cmd, cancellation).await;
@@ -1342,6 +1378,7 @@ impl DesktopCommandExecutor {
             }
         }
         let _ = self.release_worker_held(false).await;
+        self.signal_keys.released();
         Err(PlatformError::Input("input command cancelled".into()))
     }
 }
@@ -1351,6 +1388,7 @@ impl Drop for DesktopCommandExecutor {
         if let Some(worker) = self.worker.take() {
             worker.shutdown();
         }
+        self.signal_keys.shut_down();
     }
 }
 
@@ -2576,6 +2614,66 @@ mod tests {
         assert_eq!(scroll_pixels_to_ticks(Some(-1_000_000.0)).unwrap(), -MAX_SCROLL_TICKS);
         assert!(scroll_pixels_to_ticks(Some(f64::NAN)).is_err());
         assert!(scroll_pixels_to_ticks(Some(f64::INFINITY)).is_err());
+    }
+
+    type TtyChanges = Arc<Mutex<Vec<(bool, usize)>>>;
+
+    fn guarding_terminal(exec: &mut DesktopCommandExecutor, state: &Arc<Mutex<MockDriverState>>) -> TtyChanges {
+        let changes = TtyChanges::default();
+        let driver = Arc::clone(state);
+        let tty = signal_keys::fake::FakeTty {
+            marker: Box::new(move || driver.lock().unwrap().events.len()),
+            ..signal_keys::fake::FakeTty::new(&changes)
+        };
+        exec.signal_keys = SignalKeys::new(Some(TtySignals::new(Box::new(tty), Duration::from_millis(50))));
+        changes
+    }
+
+    fn tty_changes_after(changes: &TtyChanges, count: usize) -> Vec<(bool, usize)> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while changes.lock().unwrap().len() < count && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        changes.lock().unwrap().clone()
+    }
+
+    async fn run_ok(exec: &DesktopCommandExecutor, line: &str) {
+        let res = exec.execute(line, &parse_dsl_line(line).unwrap()).await;
+        assert!(res.ok, "{line} failed: {:?}", res.error);
+    }
+
+    #[tokio::test]
+    async fn an_injected_ctrl_c_reaches_the_desktop_with_this_terminal_signal_keys_off() {
+        let (mut exec, state, _) = mock_executor(false);
+        let changes = guarding_terminal(&mut exec, &state);
+        run_ok(&exec, "hotkey ctrl+c").await;
+        assert_eq!(state.lock().unwrap().events.len(), 4);
+        assert_eq!(*changes.lock().unwrap(), [(false, 0)], "signal keys go off before Control goes down");
+        assert_eq!(tty_changes_after(&changes, 2), [(false, 0), (true, 4)]);
+        run_ok(&exec, "hotkey ctrl+a").await;
+        run_ok(&exec, "press c").await;
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(changes.lock().unwrap().len(), 2, "chords that send no signal key leave the terminal alone");
+    }
+
+    #[tokio::test]
+    async fn a_held_ctrl_c_keeps_this_terminal_signal_keys_off_until_released() {
+        let (mut exec, state, _) = mock_executor(false);
+        let changes = guarding_terminal(&mut exec, &state);
+        run_ok(&exec, "hold ctrl").await;
+        assert!(changes.lock().unwrap().is_empty());
+        run_ok(&exec, "press c").await;
+        assert_eq!(tty_changes_after(&changes, 2), [(false, 1), (true, 3)]);
+        run_ok(&exec, "hold c").await;
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(changes.lock().unwrap()[2..], [(false, 3)], "a held chord keeps the signal keys off");
+        run_ok(&exec, "release").await;
+        assert_eq!(tty_changes_after(&changes, 4)[3], (true, 6));
+        run_ok(&exec, "hold c").await;
+        run_ok(&exec, "hold ctrl").await;
+        exec.release_all().await.unwrap();
+        assert_eq!(tty_changes_after(&changes, 6)[4..], [(false, 7), (true, 10)]);
+        exec.shutdown().await.unwrap();
     }
 
     #[tokio::test]
