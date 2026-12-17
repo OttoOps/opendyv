@@ -1731,6 +1731,7 @@ struct StdinHandle {
 #[cfg(unix)]
 mod unix_stdin {
     use std::io;
+    use std::mem::MaybeUninit;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::thread;
     use std::time::Instant;
@@ -1810,7 +1811,7 @@ mod unix_stdin {
                 }
                 if n == 0 {
                     if !discard_oversized && !pending.is_empty() {
-                        let line = decode_stdin_line(&pending);
+                        let line = decode_stdin_line(&pending, &printable_signal_keys(input_fd));
                         let _ = stdin_tx.blocking_send(StdinLine { text: line, received_at: read_at });
                     }
                     break;
@@ -1821,7 +1822,7 @@ mod unix_stdin {
                             discard_oversized = false;
                             pending.clear();
                         } else {
-                            let line = decode_stdin_line(&pending);
+                            let line = decode_stdin_line(&pending, &printable_signal_keys(input_fd));
                             pending.clear();
                             if stdin_tx.blocking_send(StdinLine { text: line, received_at: read_at }).is_err() {
                                 return;
@@ -1841,12 +1842,35 @@ mod unix_stdin {
         Ok(StdinHandle { wake_tx: Some(wake_tx), join: Some(handle) })
     }
 
-    /// Drops control characters, such as the `^C` an injected Ctrl+C leaves while the input
-    /// executor holds this terminal's signal keys off, so `/quit` still matches after one.
-    pub(super) fn decode_stdin_line(bytes: &[u8]) -> String {
+    /// Drops control characters and `signal_keys`, such as the `^C` an injected Ctrl+C leaves while
+    /// the input executor holds this terminal's signal keys off, so `/quit` still matches after one.
+    pub(super) fn decode_stdin_line(bytes: &[u8], signal_keys: &[u8]) -> String {
         let trimmed = bytes.strip_suffix(b"\r").unwrap_or(bytes);
         let text = String::from_utf8_lossy(trimmed);
-        text.chars().filter(|&ch| ch == '\t' || !ch.is_control()).collect::<String>().trim().to_string()
+        let injected = |ch: char| u8::try_from(ch).is_ok_and(|byte| signal_keys.contains(&byte));
+        text.chars()
+            .filter(|&ch| ch == '\t' || !(ch.is_control() || injected(ch)))
+            .collect::<String>()
+            .trim()
+            .to_string()
+    }
+
+    /// The printable characters `fd`'s terminal turns into signals, as `stty intr x` sets them. The
+    /// terminal never passes one typed on the keyboard to stdin, so one there was injected.
+    fn printable_signal_keys(fd: RawFd) -> Vec<u8> {
+        let mut attrs = MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr fills the struct when it succeeds, and it is read only then.
+        let attrs = unsafe {
+            if libc::tcgetattr(fd, attrs.as_mut_ptr()) != 0 {
+                return Vec::new();
+            }
+            attrs.assume_init()
+        };
+        #[cfg(not(target_vendor = "apple"))]
+        let slots = [libc::VINTR, libc::VQUIT, libc::VSUSP];
+        #[cfg(target_vendor = "apple")]
+        let slots = [libc::VINTR, libc::VQUIT, libc::VSUSP, libc::VDSUSP];
+        slots.iter().map(|&slot| attrs.c_cc[slot]).filter(u8::is_ascii_graphic).collect()
     }
 }
 
@@ -7410,9 +7434,10 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_stdin_lines_drop_control_characters_left_by_an_injected_ctrl_c() {
-        assert_eq!(unix_stdin::decode_stdin_line(b"\x03/quit\r"), "/quit");
-        assert_eq!(unix_stdin::decode_stdin_line(b"y \x1a\x1cab12"), "y ab12");
-        assert_eq!(unix_stdin::decode_stdin_line("a\tcaf\u{e9}".as_bytes()), "a\tcaf\u{e9}");
+        assert_eq!(unix_stdin::decode_stdin_line(b"\x03/quit\r", &[]), "/quit");
+        assert_eq!(unix_stdin::decode_stdin_line(b"y \x1a\x1cab12", &[]), "y ab12");
+        assert_eq!(unix_stdin::decode_stdin_line("a\tcaf\u{e9}".as_bytes(), &[]), "a\tcaf\u{e9}");
+        assert_eq!(unix_stdin::decode_stdin_line(b"x/quit", b"x"), "/quit", "after `stty intr x`");
     }
 
     #[cfg(unix)]

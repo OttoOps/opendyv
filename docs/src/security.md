@@ -235,7 +235,8 @@ still copies.
 
 - A Ctrl+C you type in that second shows `^C` and doesn't stop `opendyv`.
   Press it again after the second passes. `/quit` works throughout, and
-  `opendyv` drops the control character from your next line.
+  `opendyv` drops the control character, or a printable signal key, from your
+  next line.
 - ydotool, and the portal when the desktop gives it no keymap, send the key
   that sits in a character's place on a US-QWERTY keyboard. Your layout can
   turn that key into another character, so with these backends any Control
