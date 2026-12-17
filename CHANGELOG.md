@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0](https://github.com/OttoOps/opendyv/compare/v0.33.0...v0.34.0) - 2026-12-17
+
+### Added
+
+- *(app)* show privacy badge and pending windows
+- *(platform)* crop and mask capture to lens
+
+### Fixed
+
+- track X11 lifetimes and keep save retries
+- *(platform)* bound workspace lens to its output
+- *(platform)* check lens keys against the frame
+- *(platform)* spare overlay, tighten lens keys
+- *(platform)* close lens move and focus gaps
+
 ## [0.33.0](https://github.com/OttoOps/opendyv/compare/v0.32.0...v0.33.0) - 2026-12-17
 
 ### Added
