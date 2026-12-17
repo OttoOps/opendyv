@@ -50,6 +50,8 @@ pub use privacy::{
     RegionMask, RuleMode, RuleScope, SensitiveAppPreset, Shield, SourceFault, Unavailable, WindowIdentity, WindowScope,
     staleness_limit,
 };
+#[cfg(target_os = "linux")]
+pub use window_tracking::X11WindowTracker;
 pub use window_tracking::{
     FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason, ResolveContext,
     ShownWorkspace, SnapshotError, WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshot,
