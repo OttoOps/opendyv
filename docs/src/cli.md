@@ -121,7 +121,8 @@ through the [privacy firewall](security.md#privacy-firewall). The
   `privacy.has_regions`: the active profile, whether it has any app rules
   or presets, and whether it has region masks. They name no rules or
   windows, and are `null` on an error.
-- `privacy.at_spi.available` reports whether Linux accessibility is enabled
+- `privacy.at_spi.available` and `privacy.secret_scanning.available`
+  report whether Linux accessibility is enabled
   and opendyv can reach the AT-SPI2 registry. This check reads no field
   contents and does not affect readiness. Individual applications may
   omit fields from their accessibility trees.
@@ -451,6 +452,17 @@ opendyv run --deny-app org.example.Vault --mask-region 0.75,0,0.25,0.1:Clock "Ti
 - `--mask-unknown-windows`: hide windows you haven't accepted, and refuse
   input to them. There's no way to accept a window yet, so this hides every
   window that no allow rule covers.
+- `--redact-secret-patterns` turns on [local secret scanning](security.md)
+  for visible text on Linux. Strict and Coding already turn it on.
+- `--secret-patterns-file FILE` turns on scanning and adds patterns for
+  this session. Keep the file private. It holds up to 64 KiB of JSON,
+  for example `[{"literal":"demo.id"},{"regex":"DEMO_[0-9]+"}]`.
+  To save patterns, put the same array in the profile's `secret_patterns`
+  field in `preferences.json` and set `shields.redact_secret_patterns`
+  to `true`. The profile and session together can have up to 16 patterns
+  of 1 to 512 bytes each. Use Rust regex syntax. The client rejects
+  expressions that can match empty text, exceed the compilation limits,
+  or use lookaround or backreferences.
 - `--mask-self`: hide opendyv's own windows, and refuse input to them.
 - `--audit-window-titles`: name the window in local privacy audit lines
   when stderr goes to a file or a pipe. Only `run` and `gui` take it.

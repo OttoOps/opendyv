@@ -2,13 +2,11 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use super::{DesktopRect, NormalizedRect, PrivacyPolicy, RegionMask, Shield};
+use super::{DesktopRect, NormalizedRect, PrivacyPolicy, RegionMask};
 use crate::display::DisplayInfo;
 use crate::window_tracking::{ProtectedSet, WindowSourceUnavailable};
 
 pub(super) const MIN_STALE_AFTER: Duration = Duration::from_millis(250);
-const SHIELD_SOURCES: [(Shield, MaskSource); 1] = [(Shield::RedactSecretPatterns, MaskSource::SecretPatterns)];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MaskSource {
     Windows,
@@ -105,14 +103,16 @@ impl PrivacyPolicy {
     pub(crate) fn masks_pixels(&self, now: Instant) -> bool {
         ProtectedSet::needs_window_tracking(self, &BTreeSet::new(), &[], now)
             || self.regions.iter().any(|region| region.enabled && region.scope.is_active(now))
-            || self.shields.mask_password_fields
+            || self.accessibility_source().is_some()
             || self.shields.blank_on_screen_lock
-            || self.unsourced_shield().is_some()
     }
 
-    /// The first enabled shield whose source does not exist yet (#185 adds them).
-    pub(crate) fn unsourced_shield(&self) -> Option<(Shield, MaskSource)> {
-        SHIELD_SOURCES.iter().copied().find(|&(shield, _)| self.shields.get(shield))
+    pub(crate) fn accessibility_source(&self) -> Option<MaskSource> {
+        if self.shields.redact_secret_patterns {
+            Some(MaskSource::SecretPatterns)
+        } else {
+            self.shields.mask_password_fields.then_some(MaskSource::PasswordFields)
+        }
     }
 }
 
@@ -142,7 +142,7 @@ mod tests {
     use super::*;
     use crate::privacy::{
         AppMatch, AppRule, PolicyEdit, PolicyOrigin, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile,
-        RegionKind, RuleMode, RuleScope,
+        RegionKind, RuleMode, RuleScope, Shield,
     };
 
     fn state(policy: PrivacyPolicy) -> Arc<PrivacyPolicyState> {
@@ -160,14 +160,17 @@ mod tests {
     }
 
     #[test]
-    fn shields_without_a_source_mask_and_name_their_source() {
-        for (shield, source) in SHIELD_SOURCES {
+    fn accessibility_shields_require_masking() {
+        for (shield, source) in [
+            (Shield::MaskPasswordFields, MaskSource::PasswordFields),
+            (Shield::RedactSecretPatterns, MaskSource::SecretPatterns),
+        ] {
             let mut policy = PrivacyPolicy::default();
             policy.shields.set(shield, true);
-            assert_eq!(policy.unsourced_shield(), Some((shield, source)), "{shield:?}");
+            assert_eq!(policy.accessibility_source(), Some(source), "{shield:?}");
             assert!(state(policy).masks_pixels(), "{shield:?}");
         }
-        assert_eq!(PrivacyPolicy::default().unsourced_shield(), None);
+        assert_eq!(PrivacyPolicy::default().accessibility_source(), None);
     }
 
     #[test]

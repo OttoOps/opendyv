@@ -1083,11 +1083,11 @@ impl ProtectedSet {
         &self.protected_processes
     }
 
-    pub(crate) fn add_passwords(&mut self, rects: &[WindowRect]) {
-        self.rects.extend(rects.iter().map(|&rect| ProtectedRect {
+    pub(crate) fn add_redactions(&mut self, rects: &[crate::privacy::a11y::Redaction]) {
+        self.rects.extend(rects.iter().map(|&(rect, label)| ProtectedRect {
             rect,
             window: None,
-            protection: Protection::new(ProtectionReason::MaskedRegion, "Password"),
+            protection: Protection::new(ProtectionReason::MaskedRegion, label),
         }));
     }
 
@@ -1480,7 +1480,7 @@ mod tests {
     #[test]
     fn password_rects_use_the_maskers_redaction_label_and_cover_input() {
         let mut set = ProtectedSet::default();
-        set.add_passwords(&[WindowRect::new(-5, 3, 100, 36)]);
+        set.add_redactions(&[(WindowRect::new(-5, 3, 100, 36), "Password")]);
         assert_eq!(set.rects()[0].protection.label, "Password");
         assert!(set.protects(20, 10));
         assert!(!set.protects(95, 10));

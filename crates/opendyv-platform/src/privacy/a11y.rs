@@ -2,13 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{MaskSource, SourceFault, Unavailable};
+use super::{PrivacyPolicy, SecretPatterns};
 use crate::window_tracking::{ProtectedSet, WindowId, WindowRect, WindowSnapshot};
 
 pub(super) const MAX_NODES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("AT-SPI2 password field detection unavailable")]
+#[error("AT-SPI2 detection unavailable")]
 pub struct ProbeError;
 
 pub fn at_spi_available() -> bool {
@@ -25,6 +25,7 @@ pub(crate) struct Query {
     focus: bool,
     target: Option<(WindowId, u32)>,
     masks: bool,
+    secrets: Option<SecretPatterns>,
     blocked: BTreeSet<u32>,
     origins: Option<BTreeMap<u32, Vec<(i32, i32)>>>,
     siblings: Vec<WindowRect>,
@@ -32,14 +33,13 @@ pub(crate) struct Query {
 
 impl Query {
     pub(crate) fn windows(
-        masks: bool,
+        policy: &PrivacyPolicy,
         focus: bool,
         set: &ProtectedSet,
         snapshot: Option<&WindowSnapshot>,
         limit: Duration,
     ) -> Result<Self, ProbeError> {
-        let mut query =
-            Self { masks, focus, origins: (masks && needs_origins()).then(BTreeMap::new), ..Self::default() };
+        let mut query = Self { focus, ..Self::for_policy(policy) };
         query.block(set)?;
         if query.origins.is_some() || focus || !query.blocked.is_empty() {
             let snapshot = snapshot.ok_or(ProbeError)?;
@@ -54,13 +54,23 @@ impl Query {
         Ok(query)
     }
 
+    fn for_policy(policy: &PrivacyPolicy) -> Self {
+        Self {
+            masks: policy.shields.mask_password_fields,
+            secrets: policy.shields.redact_secret_patterns.then(|| policy.secret_patterns.clone()),
+            origins: (policy.accessibility_source().is_some() && needs_origins()).then(BTreeMap::new),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn capture(
+        policy: &PrivacyPolicy,
         current: &ProtectedSet,
         recent: &[Arc<WindowSnapshot>],
         captured: &ProtectedSet,
         bracket: &[Arc<WindowSnapshot>],
     ) -> Result<Self, ProbeError> {
-        let mut query = Self { masks: true, origins: needs_origins().then(BTreeMap::new), ..Self::default() };
+        let mut query = Self::for_policy(policy);
         query.block(current)?;
         query.block(captured)?;
         for snapshot in recent.iter().chain(bracket) {
@@ -98,9 +108,11 @@ pub(super) fn needs_origins() -> bool {
     matches!(crate::detect_display_server(), crate::DisplayServer::Wayland)
 }
 
+pub(crate) type Redaction = (WindowRect, &'static str);
+
 #[derive(Default, Clone)]
 pub(crate) struct Reading {
-    pub(crate) rects: Vec<WindowRect>,
+    pub(crate) rects: Vec<Redaction>,
     pub(crate) focused: Option<bool>,
 }
 
@@ -146,12 +158,6 @@ impl Probe {
     }
 }
 
-impl From<ProbeError> for Unavailable {
-    fn from(_: ProbeError) -> Self {
-        Self { source: MaskSource::PasswordFields, fault: SourceFault::Failed }
-    }
-}
-
 #[cfg(target_os = "linux")]
 mod linux {
     use dbus::blocking::{Connection, stdintf::org_freedesktop_dbus::Properties};
@@ -160,6 +166,9 @@ mod linux {
 
     use super::*;
 
+    use crate::privacy::secrets::Scan;
+
+    const TEXT: &str = "org.a11y.atspi.Text";
     const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
     const BUS: &str = "org.a11y.Bus";
     const REGISTRY: &str = "org.a11y.atspi.Registry";
@@ -265,11 +274,14 @@ mod linux {
             if query.capability_only {
                 return Ok(Reading::default());
             }
-            let mut reading = Reading { rects: std::mem::take(&mut query.siblings), focused: None };
+            let mut scanner = query.secrets.as_ref().map(Scan::new);
+            let label = if query.masks { "Password" } else { "Secret" };
+            let mut reading =
+                Reading { rects: query.siblings.drain(..).map(|rect| (rect, label)).collect(), focused: None };
             self.walk(roots, &query, |node, pid, state| {
                 let focused =
                     query.focus && query.target.is_none_or(|(_, target)| target == pid) && state & FOCUSED != 0;
-                if !focused && !query.masks {
+                if !focused && !query.masks && scanner.is_none() {
                     return Ok(());
                 }
                 let (role,): (u32,) = self.call(node, "GetRole")?;
@@ -279,10 +291,8 @@ mod linux {
                 {
                     return Err(ProbeError);
                 }
-                if query.masks && role == ROLE_PASSWORD_TEXT {
-                    let proxy = self.bus.with_proxy(&node.0, &node.1, timeout(self.deadline)?);
-                    let mode = u32::from(query.origins.is_some());
-                    let (bounds,): (Extents,) = proxy.method_call("org.a11y.atspi.Component", "GetExtents", (mode,))?;
+                let mode = u32::from(query.origins.is_some());
+                let mut add = |bounds, label| {
                     let origins = match &query.origins {
                         Some(map) => map.get(&pid).ok_or(ProbeError)?.as_slice(),
                         None => &[(0, 0)],
@@ -291,12 +301,57 @@ mod linux {
                         if reading.rects.len() >= MAX_NODES {
                             return Err(ProbeError);
                         }
-                        reading.rects.push(padded(bounds, origin)?);
+                        reading.rects.push((padded(bounds, origin)?, label));
                     }
+                    Ok(())
+                };
+                if role == ROLE_PASSWORD_TEXT {
+                    if query.masks {
+                        add(self.component(node, mode)?, "Password")?;
+                    }
+                } else if let Some(scanner) = &mut scanner {
+                    self.scan_text(node, mode, scanner, |bounds| add(bounds, "Secret"))?;
                 }
                 Ok(())
             })?;
             Ok(reading)
+        }
+
+        fn component(&self, node: &Node, mode: u32) -> Result<Extents, ProbeError> {
+            let proxy = self.bus.with_proxy(&node.0, &node.1, timeout(self.deadline)?);
+            let (bounds,): (Extents,) = proxy.method_call("org.a11y.atspi.Component", "GetExtents", (mode,))?;
+            Ok(bounds)
+        }
+
+        fn scan_text(
+            &self,
+            node: &Node,
+            mode: u32,
+            scanner: &mut Scan<'_>,
+            mut add: impl FnMut(Extents) -> Result<(), ProbeError>,
+        ) -> Result<(), ProbeError> {
+            let (interfaces,): (Vec<String>,) = self.call(node, "GetInterfaces")?;
+            if !interfaces.iter().any(|name| name == TEXT) {
+                return Ok(());
+            }
+            let proxy = || Ok::<_, ProbeError>(self.bus.with_proxy(&node.0, &node.1, timeout(self.deadline)?));
+            let count = proxy()?.get::<i32>(TEXT, "CharacterCount")?;
+            let ranges = scanner.ranges(count, || {
+                let (text,): (String,) = proxy()?.method_call(TEXT, "GetText", (0i32, count))?;
+                Ok(text)
+            })?;
+            for range in ranges {
+                let bounds: Result<Extents, _> =
+                    proxy()?.method_call(TEXT, "GetRangeExtents", (range.start, range.end, mode));
+                if let Ok(bounds) = bounds
+                    && padded(bounds, (0, 0)).is_ok()
+                {
+                    add(bounds)?;
+                } else {
+                    return add(self.component(node, mode)?);
+                }
+            }
+            Ok(())
         }
 
         fn walk(
@@ -321,7 +376,9 @@ mod linux {
                     }
                 };
                 if query.blocked.contains(&pid)
-                    || (!query.masks && query.target.is_some_and(|(_, target)| target != pid))
+                    || (!query.masks
+                        && query.secrets.is_none()
+                        && query.target.is_some_and(|(_, target)| target != pid))
                 {
                     continue;
                 }
@@ -428,11 +485,13 @@ mod linux {
             let bracket = [before, latest.clone()];
             let captured = ProtectedSet::resolve_bracket(&policy, &bracket, &context).unwrap();
             let current = ProtectedSet::resolve(&policy, Some(&latest), &context).unwrap();
-            Query::capture(&current, &[latest], &captured, &bracket).unwrap()
+            policy.shields.mask_password_fields = true;
+            policy.shields.redact_secret_patterns = true;
+            Query::capture(&policy, &current, &[latest], &captured, &bracket).unwrap()
         }
 
         #[test]
-        fn password_roles_on_an_isolated_accessibility_bus() {
+        fn password_and_secret_scans_on_an_isolated_accessibility_bus() {
             const CHILD: &str = "OPENDYV_TEST_PRIVATE_AT_SPI";
             if std::env::var_os(CHILD).is_none() {
                 let result = Command::new("dbus-run-session")
@@ -440,21 +499,28 @@ mod linux {
                     .arg(std::env::current_exe().unwrap())
                     .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
                     .env(CHILD, "1")
-                    .status();
+                    .output();
                 if let Err(error) = &result
                     && error.kind() == std::io::ErrorKind::NotFound
                 {
                     return;
                 }
-                assert!(result.unwrap().success());
+                let output = result.unwrap();
+                for stream in [&output.stdout, &output.stderr] {
+                    assert!(!String::from_utf8_lossy(stream).contains("Bearer example"));
+                }
+                assert!(output.status.success(), "isolated AT-SPI scan failed");
                 return;
             }
+            tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).init();
             let service = Connection::new_session().unwrap();
             for name in [BUS, REGISTRY] {
                 service.request_name(name, false, false, true).unwrap();
             }
             let enabled = Arc::new(AtomicBool::new(false));
             let calls = Arc::new(AtomicUsize::new(0));
+            let fallback = Arc::new(AtomicBool::new(false));
+            let no_range = fallback.clone();
             let active = enabled.clone();
             let reads = calls.clone();
             let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
@@ -468,7 +534,24 @@ mod linux {
                     }
                     let reply = msg.method_return();
                     let result = match msg.member().unwrap().to_string().as_str() {
+                        "Get" if path == "/app/ordinary" => {
+                            assert_eq!(msg.read2::<String, String>().unwrap(), (TEXT.into(), "CharacterCount".into()));
+                            reply.append1(Variant(16i32))
+                        }
                         "Get" => reply.append1(Variant(active.load(Ordering::Relaxed))),
+                        "GetInterfaces" => {
+                            assert_eq!(path, "/app/ordinary");
+                            reply.append1(vec![TEXT])
+                        }
+                        "GetText" => {
+                            assert_eq!(msg.read2::<i32, i32>().unwrap(), (0, 16));
+                            reply.append1("😀 Bearer example")
+                        }
+                        "GetRangeExtents" => {
+                            assert_eq!(msg.read3::<i32, i32, u32>().unwrap(), (2, 16, 1));
+                            let width = if no_range.load(Ordering::Relaxed) { 0i32 } else { 25 };
+                            reply.append3(30i32, 40i32, width).append1(10i32)
+                        }
                         "GetAddress" => reply.append1(address.clone()),
                         "GetChildren" => {
                             let paths: &[&str] = match path.as_str() {
@@ -492,7 +575,7 @@ mod linux {
                         "GetRole" => reply.append1(if path == "/app/ordinary" { 61u32 } else { 40u32 }),
                         "GetExtents" => {
                             let mode = msg.read1::<u32>().unwrap();
-                            assert_eq!(path, "/app/field");
+                            assert!(path == "/app/field" || path == "/app/ordinary");
                             reply.append1((if mode == 0 { -10i32 } else { 10 }, 20i32, 60i32, 30i32))
                         }
                         _ => panic!("unexpected metadata read"),
@@ -514,13 +597,18 @@ mod linux {
             let pid = std::process::id();
             let probe = Probe::default();
             let mut query = blocked_query(pid);
-            assert_eq!(probe.read(query.clone()).unwrap().rects, [WindowRect::new(100, 0, 100, 40)]);
+            assert_eq!(probe.read(query.clone()).unwrap().rects, [(WindowRect::new(100, 0, 100, 40), "Password")]);
             assert_eq!(calls.load(Ordering::Relaxed), 0);
             query = Query { masks: true, ..Query::default() };
             assert_eq!(is_focused_node_password(), Ok(true));
-            assert_eq!(probe.read(query.clone()).unwrap().rects, [WindowRect::new(-18, 12, 76, 46)]);
+            assert_eq!(probe.read(query.clone()).unwrap().rects, [(WindowRect::new(-18, 12, 76, 46), "Password")]);
             query.origins = Some(BTreeMap::from([(pid, vec![(100, 200)])]));
-            assert_eq!(probe.read(query.clone()).unwrap().rects, [WindowRect::new(102, 212, 76, 46)]);
+            assert_eq!(probe.read(query.clone()).unwrap().rects, [(WindowRect::new(102, 212, 76, 46), "Password")]);
+            query.masks = false;
+            query.secrets = Some(SecretPatterns::default());
+            assert_eq!(probe.read(query.clone()).unwrap().rects, [(WindowRect::new(122, 232, 41, 26), "Secret")]);
+            fallback.store(true, Ordering::Relaxed);
+            assert_eq!(probe.read(query.clone()).unwrap().rects, [(WindowRect::new(102, 212, 76, 46), "Secret")]);
             enabled.store(false, Ordering::Relaxed);
             assert!(probe.read(query).is_err());
             stop.store(true, Ordering::Relaxed);

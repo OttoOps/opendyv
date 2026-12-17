@@ -205,8 +205,26 @@ async fn a_session_without_privacy_rules_encodes_and_sends_as_before() {
     assert_eq!((policy.health().protect_epoch(), policy.health().fail_closed()), (0, None));
 }
 
+fn without_accessibility_bus() -> bool {
+    const CHILD: &str = "OPENDYV_TEST_NO_ACCESSIBILITY";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(CHILD, "1")
+        .env("DBUS_SESSION_BUS_ADDRESS", "invalid:")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
 #[tokio::test]
 async fn fail_closed_frames_report_their_source_and_recovery() {
+    if !without_accessibility_bus() {
+        return;
+    }
     let policy = PrivacyPolicyHandle::default();
     policy.update(PolicyEdit::SetShield(Shield::RedactSecretPatterns, true), PolicyOrigin::Session).unwrap();
     let mut capture = start(masking(&policy), 2);
@@ -250,12 +268,15 @@ async fn fail_closed_frames_report_their_source_and_recovery() {
             _ => None,
         })
         .collect();
-    let missing = Unavailable { source: MaskSource::SecretPatterns, fault: SourceFault::Missing };
+    let missing = Unavailable { source: MaskSource::SecretPatterns, fault: SourceFault::Failed };
     assert_eq!(paused, [Some(missing), None]);
 }
 
 #[tokio::test]
 async fn a_policy_missing_a_source_stops_before_signaling() {
+    if !without_accessibility_bus() {
+        return;
+    }
     let server = MockServer::start(MockConfig::default()).await.unwrap();
     let url = server.signaling_url();
     let argv =
@@ -368,6 +389,9 @@ async fn a_full_channel_never_drops_a_change_of_fail_closed_state() {
 
 #[tokio::test]
 async fn a_shield_without_a_detector_refuses_before_any_window_is_read() {
+    if !without_accessibility_bus() {
+        return;
+    }
     let mut policy = PrivacyPolicy { app_rules: vec![deny_vault(RuleScope::Persistent)], ..PrivacyPolicy::default() };
     policy.shields.redact_secret_patterns = true;
     let read = Arc::new(AtomicBool::new(false));
