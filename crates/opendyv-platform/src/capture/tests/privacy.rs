@@ -734,6 +734,81 @@ fn an_allow_rule_that_lapses_while_the_masker_waits_for_a_snapshot_no_longer_sho
     assert_eq!(provider.health().frame_mask().unwrap().snapshot_serial, Some(serial));
 }
 
+/// Publishes `blocks` from the tracker until two staleness limits at `fps` have passed since
+/// `received`, so a retained buffer that arrived then can be bracketed later.
+fn keep_showing(windows: &Windows, received: Instant, fps: u32, blocks: &[Block]) {
+    let settle = staleness_limit(fps) * 2 + Duration::from_millis(100);
+    while received.elapsed() < settle {
+        windows.publish(Instant::now(), blocks);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    windows.publish(Instant::now(), blocks);
+}
+
+#[test]
+fn a_static_buffer_that_caught_a_window_moving_masks_it_again_once_it_settles() {
+    let source = (640, 360);
+    let [old, new, ..] = blocks(source);
+    let fps = 8;
+    let windows = Windows::default();
+    let provider = windows.provider(deny_vault());
+    let health = provider.health();
+    let mut capturer = receiving_capturer(source, 640, fps, vec![with_blocks(source, &[new]); 3], &windows.received);
+    capturer.set_privacy(Arc::clone(&provider));
+    let mut decoder = Decoder::new().unwrap();
+    let received = Instant::now();
+    *windows.received.lock().unwrap() = Some(received);
+    windows.publish(received - Windows::READ_GAP, &[old]);
+    windows.publish(received + Windows::READ_GAP, &[new]);
+
+    let moving = capturer.capture_and_encode().unwrap();
+    assert!(is_idr(&moving));
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &moving)), 0);
+    assert!(health.frame_mask().unwrap().mask.is_full());
+    health.record_keyframe_written(moving.protect_epoch);
+
+    keep_showing(&windows, received, fps, &[new]);
+    for index in 1..3 {
+        let settled = capturer.capture_and_encode().unwrap();
+        assert!(!settled.is_keyframe, "reuse {index}: the mask shrinks back to the window, which reveals");
+        assert_eq!(magenta_pixels(&decode(&mut decoder, &settled)), 0, "reuse {index}");
+        let mask = health.frame_mask().unwrap();
+        assert!(!mask.mask.is_full(), "reuse {index}: the static screen leaves the curtain");
+        assert!(mask.masks_point(new.0 as f64 + 8.0, new.1 as f64 + 8.0), "reuse {index}");
+        assert!(!mask.masks_point(old.0 as f64 + 8.0, old.1 as f64 + 8.0), "reuse {index}");
+        assert_eq!(health.fail_closed(), None, "reuse {index}");
+    }
+}
+
+#[test]
+fn a_static_buffer_whose_snapshots_failed_recovers_once_the_tracker_reads_again() {
+    let source = (640, 360);
+    let blocks = blocks(source);
+    let fps = 8;
+    let windows = Windows::default();
+    let provider = windows.provider(deny_vault());
+    let health = provider.health();
+    let mut capturer = receiving_capturer(source, 640, fps, vec![with_blocks(source, &blocks); 2], &windows.received);
+    capturer.set_privacy(Arc::clone(&provider));
+    let mut decoder = Decoder::new().unwrap();
+    let received = Instant::now();
+    *windows.received.lock().unwrap() = Some(received);
+    for taken_at in [received - Windows::READ_GAP, received + Windows::READ_GAP] {
+        windows.publisher.publish_failure(taken_at, "query failed");
+    }
+
+    let failed = capturer.capture_and_encode().unwrap();
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &failed)), 0);
+    assert!(health.fail_closed().is_some());
+    health.record_keyframe_written(failed.protect_epoch);
+
+    keep_showing(&windows, received, fps, &blocks);
+    let recovered = capturer.capture_and_encode().unwrap();
+    assert_eq!(magenta_pixels(&decode(&mut decoder, &recovered)), 0);
+    assert_eq!(health.fail_closed(), None, "the static screen recovers without a new buffer");
+    assert!(!health.frame_mask().unwrap().mask.is_full());
+}
+
 #[test]
 fn a_cancel_while_waiting_for_a_window_snapshot_returns_promptly() {
     let source = (640, 360);

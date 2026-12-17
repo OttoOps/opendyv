@@ -479,7 +479,9 @@ impl H264ScreenCapturer {
 
         let geometry = self.geometry();
         let decision = match self.privacy.as_mut() {
-            Some(stage) => stage.prepare(&self.display, geometry, self.fps, span, cancel)?,
+            Some(stage) => {
+                stage.prepare(&self.display, geometry, self.fps, span, received.map(|_| captured_at), cancel)?
+            }
             None => FrameDecision::UNMASKED,
         };
         if decision.keyframe {

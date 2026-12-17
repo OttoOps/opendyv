@@ -9,7 +9,7 @@ use arc_swap::ArcSwap;
 
 use super::{
     CURTAIN_CAPTION, DesktopRect, EncodedMask, ExclusionRect, FrameMask, MaskGeometry, MaskPlan, MaskStyle, Masker,
-    PrivacyHealth, PrivacyPolicyHandle, SourceFault, Unavailable, staleness_limit,
+    PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, SourceFault, Unavailable, staleness_limit,
 };
 use crate::PlatformError;
 use crate::capture::CaptureGeometry;
@@ -158,6 +158,7 @@ impl MaskStage {
         capture: CaptureGeometry,
         fps: u32,
         span: CaptureSpan,
+        newest_at: Option<Instant>,
         cancel: Option<&AtomicBool>,
     ) -> Result<FrameDecision, PlatformError> {
         let size = (capture.encoded_width, capture.encoded_height);
@@ -204,14 +205,25 @@ impl MaskStage {
                     now,
                 );
                 let resolved = if tracking {
-                    let waited = !self.keeps_bracket(span, limit);
-                    match self.window_bracket(span, limit, cancel)? {
-                        Ok(_) if waited => continue,
+                    let fresh = !self.keeps_bracket(span, limit);
+                    let arrival = match self.window_bracket(span, limit, cancel)? {
+                        Ok(_) if fresh => continue,
                         Ok(bracket) => {
                             self.serial = bracket.iter().map(|snapshot| snapshot.serial()).max();
                             ProtectedSet::resolve_bracket(policy, &bracket, &context)
                         }
                         Err(unavailable) => Err(unavailable),
+                    };
+                    let later = newest_at.and_then(|at| at.checked_sub(limit)).filter(|later| *later > span.until);
+                    match later {
+                        Some(later) if !arrival.as_ref().is_ok_and(|set| set.moving().is_empty()) => {
+                            match self.settled_bracket(span, later, limit, policy, context) {
+                                Some(_) if fresh => continue,
+                                Some(set) => Ok(set),
+                                None => arrival,
+                            }
+                        }
+                        _ => arrival,
                     }
                 } else {
                     ProtectedSet::resolve(policy, None, &context)
@@ -329,6 +341,30 @@ impl MaskStage {
             Err(BracketError::Unavailable(unavailable)) => Ok(Err(unavailable)),
             Err(BracketError::Cancelled) => Err(PlatformError::Capture(BracketError::Cancelled.to_string())),
         }
+    }
+
+    /// Brackets a retained buffer at `later` in place of its arrival, and keeps that bracket for
+    /// the buffer when it shows no protected window moving. The buffer was still the newest when
+    /// the capture began, and a compositor sends a buffer within `limit` of any change to the
+    /// screen, so the pixels show the screen as it was at `later`.
+    fn settled_bracket(
+        &mut self,
+        span: CaptureSpan,
+        later: Instant,
+        limit: Duration,
+        policy: &PrivacyPolicy,
+        context: ResolveContext<'_>,
+    ) -> Option<ProtectedSet> {
+        let windows = self.provider.windows.as_ref()?;
+        let snapshots: Bracket = windows.bracket(CaptureSpan::at(later), limit, None).ok()?.into();
+        let context = ResolveContext { pixels_at: later, ..context };
+        let set = ProtectedSet::resolve_bracket(policy, &snapshots, &context).ok()?;
+        if !set.moving().is_empty() {
+            return None;
+        }
+        self.serial = snapshots.iter().map(|snapshot| snapshot.serial()).max();
+        self.bracket = Some(CachedBracket { span, limit, snapshots });
+        Some(set)
     }
 
     fn fail_closed_transition(&mut self, next: Option<Unavailable>) {
