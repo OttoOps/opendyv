@@ -148,6 +148,7 @@ pub(crate) struct Approval<'a> {
     gate: &'a Arc<PrivacyGate>,
     cmd: &'a CommandBody,
     input: GateInput,
+    window_rules: bool,
 }
 
 impl<'a> Approval<'a> {
@@ -156,18 +157,42 @@ impl<'a> Approval<'a> {
         cmd: &'a CommandBody,
         input: GateInput,
     ) -> Result<Self, PlatformError> {
-        gate.check(cmd, &input)?;
-        Ok(Self { gate, cmd, input })
+        Self::grant_for(gate, cmd, input, gate.window_rules_active())
+    }
+
+    /// Allows `cmd` for delivery chosen while window rules were, or were not, active. When they
+    /// were not and a rule turns on before an event, the event is refused, since the command was
+    /// not sent the way window rules need.
+    pub(super) fn grant_for(
+        gate: &'a Arc<PrivacyGate>,
+        cmd: &'a CommandBody,
+        input: GateInput,
+        window_rules: bool,
+    ) -> Result<Self, PlatformError> {
+        let approval = Self { gate, cmd, input, window_rules };
+        approval.confirm()?;
+        Ok(approval)
     }
 
     pub(crate) fn confirm(&self) -> Result<(), PlatformError> {
+        if !self.window_rules && self.gate.window_rules_active() {
+            return Err(PlatformError::Blocked(BlockReason::WindowTrackingUnavailable));
+        }
         self.gate.check(self.cmd, &self.input)
     }
 
-    /// Whether text goes to the driver one grapheme per call, so the focused window is checked
-    /// before each one.
-    pub(crate) fn per_grapheme(&self) -> bool {
-        self.gate.window_rules_active()
+    /// Confirms the command, then the point a button press or scroll tick lands on, read from the
+    /// pointer right before it.
+    pub(crate) fn confirm_at(&self, pointer: (i32, i32)) -> Result<(), PlatformError> {
+        self.confirm()?;
+        let input = GateInput { pointer: Pointer::At(pointer), ..self.input.clone() };
+        self.gate.check(&CommandBody::empty(CommandKind::Click), &input)
+    }
+
+    /// Whether window rules were active when the command was allowed. Text then goes to the driver
+    /// one grapheme per call, so the focused window is checked before each one.
+    pub(crate) fn window_rules(&self) -> bool {
+        self.window_rules
     }
 
     #[cfg(target_os = "linux")]
@@ -190,10 +215,6 @@ pub(crate) struct GrabCheck {
 impl GrabCheck {
     pub(super) fn new(gate: Arc<PrivacyGate>, cmd: CommandBody, input: GateInput) -> Self {
         Self { gate, cmd, input }
-    }
-
-    pub(crate) fn reads_windows(&self) -> bool {
-        self.gate.window_rules_active()
     }
 
     /// Checks the command with the pointer read under the grab and, when the grab read them, the
@@ -569,7 +590,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use enigo::{Button, Direction, Key};
+    use enigo::{Axis, Button, Direction, Key};
     use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandPoint, parse_dsl_line};
 
     use super::super::tests::{DriverEvent, MockDriver, MockDriverState, test_display};
@@ -633,6 +654,7 @@ mod tests {
             let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap();
             let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(windows.clone()));
             let driver = Arc::new(Mutex::new(MockDriverState::default()));
+            driver.lock().unwrap().track_cursor_on_abs = true;
             let driver_built = Arc::new(AtomicBool::new(false));
             let (state, built) = (Arc::clone(&driver), Arc::clone(&driver_built));
             let factory: DriverFactory = Box::new(move |_| {
@@ -1202,6 +1224,50 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_pointer_moved_mid_command_is_checked_before_the_next_click_or_scroll_tick() {
+        let gated = Gated::new(deny_vault());
+        gated.show(vec![focused(editor()), vault()]);
+        let onto_vault = |after| gated.driver.lock().unwrap().cursor_after = Some((after, (1200, 200)));
+
+        gated.point_at(300, 200);
+        onto_vault(2);
+        refused(&gated.run(&command("click", |cmd| cmd.action = Some("double".into()))).await, "denied_app");
+        assert_eq!(
+            gated.take_events(),
+            [
+                DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+            ]
+        );
+
+        gated.point_at(300, 200);
+        onto_vault(1);
+        refused(&gated.line("scroll -360,0").await, "denied_app");
+        assert_eq!(gated.take_events(), [DriverEvent::Scroll { length: -1, axis: Axis::Vertical }]);
+    }
+
+    #[tokio::test]
+    async fn a_window_rule_turned_on_mid_command_stops_input_sent_without_one() {
+        let sends = [
+            ("type notes for today", DriverEvent::Text("notes fo".into())),
+            ("click 200,150", DriverEvent::Move { x: 300, y: 200, coord: enigo::Coordinate::Abs }),
+        ];
+        for (line, first) in sends {
+            let gated = Gated::new(band());
+            gated.show(vec![focused(editor()), vault()]);
+            let provider = Arc::clone(&gated.provider);
+            gated.after_event(1, move || {
+                let by_app = AppMatch { app_id: Some(VAULT.into()), ..AppMatch::default() };
+                let deny = AppRule { scope: RuleScope::Session, ..rule("vault", RuleMode::Deny, by_app) };
+                let edit = PolicyEdit::AddAppRule(deny);
+                provider.policy().update(edit, PolicyOrigin::Session).unwrap();
+            });
+            refused(&gated.line(line).await, "window_tracking_unavailable");
+            assert_eq!(gated.take_events(), [first]);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[derive(Default)]
     struct Grab {
@@ -1305,6 +1371,7 @@ mod tests {
         for cmd in [
             parse_dsl_line("click").unwrap(),
             parse_dsl_line("scroll -120,0").unwrap(),
+            command("scroll -120,0", |cmd| cmd.dy = Some(0.0)),
             relative(-900.0, 0.0),
             drag(Some((200.0, 150.0)), (1100.0, 150.0)),
             drag(None, (200.0, 150.0)),

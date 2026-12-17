@@ -198,7 +198,7 @@ impl Perfuncted {
                     &display,
                     selected.id,
                     request.needs_pointer(),
-                    check.as_ref().is_some_and(GrabCheck::reads_windows),
+                    check.is_some(),
                     deadline,
                     cancelled,
                     |snapshot, pointer| verify_x11_pointer(snapshot, pointer, &selected, request, check.as_ref()),
@@ -641,8 +641,14 @@ impl Perfuncted {
             self.check_display(display, script_cancel).await?;
             self.run(call, false, cancellation, start_epoch).await?;
         } else {
-            let per_grapheme = script_cancel.approval.is_some_and(Approval::per_grapheme);
-            let invocations = plan(display, cmd, modern, if per_grapheme { 1 } else { TEXT_CHUNK_GRAPHEMES })?;
+            let window_rules = script_cancel.approval.is_some_and(Approval::window_rules);
+            if wayland && window_rules && cmd.kind == CommandKind::Drag {
+                return Err(input_error(
+                    "Perfuncted Wayland drags are unavailable while a window rule is active, since pf sends the \
+                     whole drag in one call that cannot be checked between its events",
+                ));
+            }
+            let invocations = plan(display, cmd, modern, if window_rules { 1 } else { TEXT_CHUNK_GRAPHEMES })?;
             if held.as_ref().is_some_and(|script| !script.held.is_empty()) && cmd.kind == CommandKind::Text {
                 script::validate_text(cmd.text.as_deref().unwrap_or_default())?;
             }
@@ -1812,39 +1818,9 @@ mod tests {
     async fn x11_pointer_input_is_checked_against_the_windows_read_under_the_grab() {
         let pf = FakePf::new("grab-windows");
         let selected = monitor(11, "HDMI-1", 800, 1024, 768);
-        let window = |id: u64, app: &str, (x, y, width, height), is_focused| WindowInfo {
-            id: WindowId(id),
-            app_id: Some(app.into()),
-            bounds: WindowRect::new(x, y, width, height),
-            z_index: id as u32,
-            is_visible: true,
-            is_focused,
-            ..WindowInfo::default()
-        };
-        let query = |windows| WindowQuery {
-            taken_at: Instant::now(),
-            capability: WindowTrackingCapability::Full,
-            windows,
-            shown_workspaces: Vec::new(),
-            focus_known: true,
-            popups_known: true,
-        };
         let vault = window(1, "org.example.Vault", (1300, 0, 400, 300), false);
         let editor = window(2, "org.example.Editor", (800, 0, 400, 700), true);
-        let deny = AppRule {
-            id: "vault".into(),
-            label: "Vault".into(),
-            mode: RuleMode::Deny,
-            matcher: AppMatch { app_id: Some("org.example.Vault".into()), ..AppMatch::default() },
-            scope: RuleScope::Persistent,
-        };
-        let windows = WindowSnapshotPublisher::new();
-        let handle = PrivacyPolicyHandle::new(
-            PrivacyProfile::Default,
-            PrivacyPolicy { app_rules: vec![deny], ..PrivacyPolicy::default() },
-        )
-        .unwrap();
-        let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(windows.clone()));
+        let (provider, windows) = denying_vault();
         windows.publish_query(query(vec![editor.clone()]));
         pf.layout.lock().unwrap().windows = Some(Ok(query(vec![editor, vault])));
         *pf.cursor.lock().unwrap() = Some((1400, 10));
@@ -1856,6 +1832,63 @@ mod tests {
         assert!(pf.x11_actions().is_empty(), "{:?}", pf.x11_actions());
         assert!(gated(&exec, r#"{"type":"click","x":100,"y":20}"#).await.ok);
         assert_eq!(pf.x11_actions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wayland_drags_are_refused_while_a_window_rule_is_active() {
+        let (pf, _socket) = FakePf::wayland("gated-drag");
+        let selected = monitor(1, "test", 0, 800, 600);
+        let (provider, windows) = denying_vault();
+        windows.publish_query(query(vec![window(2, "org.example.Editor", (0, 0, 800, 600), true)]));
+        let mut backend = pf.another_backend();
+        let socket = pf.dir.join("wayland");
+        backend.target = Target::Wayland(socket.clone(), socket_identity(&socket).unwrap());
+        let exec = DesktopCommandExecutor::with_perfuncted(gated_config(&provider, selected), backend);
+        let dragged = gated(&exec, r#"{"type":"drag","from":{"x":10,"y":10},"to":{"x":100,"y":10}}"#).await;
+        assert!(
+            dragged.error.as_deref().is_some_and(|error| error.contains("Perfuncted Wayland drags")),
+            "{dragged:?}"
+        );
+        assert!(gated(&exec, r#"{"type":"click","x":10,"y":10}"#).await.ok);
+        assert!(pf.pf_input().iter().all(|line| !line.starts_with("drag")), "{:?}", pf.pf_input());
+    }
+
+    fn window(id: u64, app: &str, (x, y, width, height): (i32, i32, u32, u32), is_focused: bool) -> WindowInfo {
+        WindowInfo {
+            id: WindowId(id),
+            app_id: Some(app.into()),
+            bounds: WindowRect::new(x, y, width, height),
+            z_index: id as u32,
+            is_visible: true,
+            is_focused,
+            ..WindowInfo::default()
+        }
+    }
+
+    fn query(windows: Vec<WindowInfo>) -> WindowQuery {
+        WindowQuery {
+            taken_at: Instant::now(),
+            capability: WindowTrackingCapability::Full,
+            windows,
+            shown_workspaces: Vec::new(),
+            focus_known: true,
+            popups_known: true,
+        }
+    }
+
+    /// A provider that denies the vault app, with the publisher it reads windows from.
+    fn denying_vault() -> (Arc<PrivacyMaskProvider>, WindowSnapshotPublisher) {
+        let deny = AppRule {
+            id: "vault".into(),
+            label: "Vault".into(),
+            mode: RuleMode::Deny,
+            matcher: AppMatch { app_id: Some("org.example.Vault".into()), ..AppMatch::default() },
+            scope: RuleScope::Persistent,
+        };
+        let windows = WindowSnapshotPublisher::new();
+        let policy = PrivacyPolicy { app_rules: vec![deny], ..PrivacyPolicy::default() };
+        let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap();
+        (Arc::new(PrivacyMaskProvider::new(handle).with_windows(windows.clone())), windows)
     }
 
     const POINTER_GESTURES: [&str; 4] = [

@@ -64,7 +64,7 @@ pub(super) fn send(
             "X11 mouse button holds are unavailable while a window rule is active; use a drag".into(),
         ));
     }
-    let Some(timeout) = timeout(cmd)? else { return Ok(None) };
+    let timeout = timeout(cmd)?;
     let mut validate = |snapshot: &X11InputSnapshot, pointer: Option<(i32, i32)>| {
         guard.check_cancelled()?;
         check.check(snapshot.windows.as_ref(), pointer)?;
@@ -82,12 +82,12 @@ pub(super) fn send(
     }
 }
 
-fn timeout(cmd: &CommandBody) -> Result<Option<Duration>, PlatformError> {
+fn timeout(cmd: &CommandBody) -> Result<Duration, PlatformError> {
     if cmd.kind != CommandKind::Scroll {
-        return Ok(Some(X11_LAYOUT_TIMEOUT));
+        return Ok(X11_LAYOUT_TIMEOUT);
     }
     let (dy, dx) = (scroll_pixels_to_ticks(cmd.dy)?, scroll_pixels_to_ticks(cmd.dx)?);
-    Ok((dy != 0 || dx != 0).then(|| X11PointerRequest::Scroll { dy, dx }.dispatch_timeout()))
+    Ok(X11PointerRequest::Scroll { dy, dx }.dispatch_timeout())
 }
 
 /// The XTest action for `cmd`, at the points the enigo driver would reach, with `pointer` read
@@ -149,12 +149,11 @@ fn action(
             X11VerifiedPointerAction::Drag { from_x, from_y, to_x, to_y, button: button()? }
         }
         CommandKind::Scroll => {
-            on_display(current()?)?;
-            X11VerifiedPointerAction::Scroll {
-                bounds,
-                dy: scroll_pixels_to_ticks(cmd.dy)?,
-                dx: scroll_pixels_to_ticks(cmd.dx)?,
+            let (dy, dx) = (scroll_pixels_to_ticks(cmd.dy)?, scroll_pixels_to_ticks(cmd.dx)?);
+            if dy != 0 || dx != 0 {
+                on_display(current()?)?;
             }
+            X11VerifiedPointerAction::Scroll { bounds, dy, dx }
         }
         _ => return Err(PlatformError::Input("not an X11 pointer command".into())),
     })
