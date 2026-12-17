@@ -4570,7 +4570,8 @@ fn start_desktop_overlay(
     overlay: &Arc<OverlayState>,
     observe: Option<&Observer>,
 ) -> Option<DesktopOverlay> {
-    match DesktopOverlay::start(display, Arc::clone(overlay)) {
+    let lost = |reason| warn!("Desktop overlay window closed: {reason}. Annotations are drawn into the video again");
+    match DesktopOverlay::start(display, Arc::clone(overlay), lost) {
         Ok(window) => {
             info!(backend = window.backend(), "Showing annotations on the shared display");
             Some(window)

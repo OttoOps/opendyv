@@ -598,9 +598,9 @@ fn wayland_globals() -> Result<Vec<String>> {
 pub fn run_probe_overlay() -> ExitCode {
     let probe = wayland_globals().and_then(|globals| {
         let primary = list_displays_detailed()?.primary_display()?;
-        let (backend, refusal) = match DesktopOverlay::start(&primary, Arc::new(OverlayState::new())) {
+        let (backend, refusal) = match DesktopOverlay::start(&primary, Arc::new(OverlayState::new()), |_| {}) {
             Ok(overlay) => (Some(overlay.backend().to_owned()), None),
-            Err(reason) => (None, Some(reason)),
+            Err(reason) => (None, Some(reason.to_owned())),
         };
         Ok(OverlayProbe { globals, backend, refusal })
     });

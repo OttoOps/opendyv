@@ -35,6 +35,13 @@ const NO_SHM: &str = "the compositor offers no wl_compositor or wl_shm";
 const NO_LAYER_SHELL: &str = "the compositor has no wlr-layer-shell (GNOME has none) to draw above other windows";
 const NO_OUTPUT: &str = "the compositor offers no output to draw on";
 const NO_ANSWER: &str = "cannot read what the Wayland compositor offers";
+const NO_COMPOSITOR: &str = "cannot reach the Wayland compositor";
+const LOST: &str = "lost the connection to the Wayland compositor";
+const SLOW: &str = "the compositor did not answer in time";
+const NO_MATCH: &str = "no Wayland output matches the shared display";
+const CLOSED: &str = "the compositor closed the overlay surface";
+const TOO_LARGE: &str = "the output is too large";
+const NO_BUFFER: &str = "cannot allocate the overlay's drawing buffer";
 
 /// Reads the verdict from the globals the compositor advertises, so no surface is ever created.
 pub(super) fn capability(interfaces: Result<BTreeSet<String>, PlatformError>) -> AnnotationCapability {
@@ -50,10 +57,6 @@ pub(super) fn capability(interfaces: Result<BTreeSet<String>, PlatformError>) ->
         return AnnotationCapability::Available { backend: BACKEND.into() };
     };
     AnnotationCapability::Unavailable { reason: reason.into() }
-}
-
-fn failed(what: &str, err: impl std::fmt::Display) -> String {
-    format!("Wayland {what}: {err}")
 }
 
 struct Output {
@@ -178,15 +181,15 @@ pub(super) struct LayerSurface {
 }
 
 impl LayerSurface {
-    pub(super) fn open(display: &DisplayInfo) -> Result<Self, String> {
+    pub(super) fn open(display: &DisplayInfo) -> Result<Self, &'static str> {
         let conn = match crate::display::inherited_wayland_connection() {
             Some(conn) => conn,
-            None => Connection::connect_to_env().map_err(|e| failed("connection", e))?,
+            None => Connection::connect_to_env().map_err(|_| NO_COMPOSITOR)?,
         };
         Self::open_on(conn, display, Instant::now() + SETUP_TIMEOUT)
     }
 
-    fn open_on(conn: Connection, display: &DisplayInfo, deadline: Instant) -> Result<Self, String> {
+    fn open_on(conn: Connection, display: &DisplayInfo, deadline: Instant) -> Result<Self, &'static str> {
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();
         conn.display().get_registry(&qh, ());
@@ -195,10 +198,10 @@ impl LayerSurface {
             roundtrip(&conn, &mut queue, &mut state, deadline)?;
         }
         let (Some(compositor), Some(_)) = (state.compositor.clone(), &state.shm) else {
-            return Err(NO_SHM.into());
+            return Err(NO_SHM);
         };
         let Some(shell) = state.shell.clone() else {
-            return Err(NO_LAYER_SHELL.into());
+            return Err(NO_LAYER_SHELL);
         };
         let matching = state
             .outputs
@@ -208,8 +211,8 @@ impl LayerSurface {
         let output = match matching {
             Some(index) => &state.outputs[index],
             None if state.outputs.len() == 1 => &state.outputs[0],
-            None if state.outputs.is_empty() => return Err(NO_OUTPUT.into()),
-            None => return Err(format!("no Wayland output is named {}", display.name)),
+            None if state.outputs.is_empty() => return Err(NO_OUTPUT),
+            None => return Err(NO_MATCH),
         };
         let surface = compositor.create_surface(&qh, ());
         let region = compositor.create_region(&qh, ());
@@ -243,22 +246,22 @@ impl LayerSurface {
             dispatch(&opened.conn, &mut opened.queue, &mut opened.state, deadline)?;
         }
         if opened.state.closed {
-            return Err("the compositor closed the overlay surface".into());
+            return Err(CLOSED);
         }
         opened.configure()?;
         Ok(opened)
     }
 
-    fn flush(&mut self) -> Result<bool, String> {
+    fn flush(&mut self) -> Result<bool, &'static str> {
         self.unsent = match self.conn.flush() {
             Ok(()) => false,
             Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => true,
-            Err(err) => return Err(failed("connection", err)),
+            Err(_) => return Err(LOST),
         };
         Ok(!self.unsent)
     }
 
-    fn configure(&mut self) -> Result<bool, String> {
+    fn configure(&mut self) -> Result<bool, &'static str> {
         let Some((serial, width, height)) = self.state.configure.take() else { return Ok(false) };
         self.layer.ack_configure(serial);
         let width = if width == 0 { self.fallback.0 } else { width };
@@ -270,12 +273,12 @@ impl LayerSurface {
         for buffer in self.buffers.drain(..) {
             buffer.destroy();
         }
-        let frame = size.0.checked_mul(size.1).and_then(|n| n.checked_mul(4)).ok_or("the output is too large")?;
-        let total = i32::try_from(frame * 2).map_err(|_| "the output is too large")?;
-        let storage = tempfile::tempfile().map_err(|e| failed("buffer", e))?;
-        storage.set_len(total as u64).map_err(|e| failed("buffer", e))?;
+        let frame = size.0.checked_mul(size.1).and_then(|n| n.checked_mul(4)).ok_or(TOO_LARGE)?;
+        let total = i32::try_from(frame * 2).map_err(|_| TOO_LARGE)?;
+        let storage = tempfile::tempfile().map_err(|_| NO_BUFFER)?;
+        storage.set_len(total as u64).map_err(|_| NO_BUFFER)?;
         let qh = self.queue.handle();
-        let shm = self.state.shm.as_ref().ok_or("the compositor offers no wl_shm")?;
+        let shm = self.state.shm.as_ref().ok_or(NO_SHM)?;
         let pool = shm.create_pool(storage.as_fd(), total, &qh, ());
         let (w, h, stride) = (size.0 as i32, size.1 as i32, size.0 as i32 * 4);
         self.buffers = (0..2)
@@ -294,7 +297,7 @@ fn roundtrip(
     queue: &mut EventQueue<State>,
     state: &mut State,
     deadline: Instant,
-) -> Result<(), String> {
+) -> Result<(), &'static str> {
     state.synced = false;
     conn.display().sync(&queue.handle(), ());
     while !state.synced {
@@ -308,32 +311,27 @@ fn dispatch(
     queue: &mut EventQueue<State>,
     state: &mut State,
     deadline: Instant,
-) -> Result<(), String> {
-    queue.dispatch_pending(state).map_err(|e| failed("dispatch", e))?;
+) -> Result<(), &'static str> {
+    queue.dispatch_pending(state).map_err(|_| LOST)?;
     match conn.flush() {
         Ok(()) => {}
         Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
-        Err(err) => return Err(failed("connection", err)),
+        Err(_) => return Err(LOST),
     }
     if let Some(guard) = queue.prepare_read() {
-        poll_fd_io_cancellable(guard.connection_fd().as_raw_fd(), libc::POLLIN, deadline, None).map_err(|e| {
-            if e.kind() == io::ErrorKind::TimedOut {
-                "the compositor did not answer in time".into()
-            } else {
-                failed("connection", e)
-            }
-        })?;
+        poll_fd_io_cancellable(guard.connection_fd().as_raw_fd(), libc::POLLIN, deadline, None)
+            .map_err(|e| if e.kind() == io::ErrorKind::TimedOut { SLOW } else { LOST })?;
         read(guard)?;
     }
-    queue.dispatch_pending(state).map_err(|e| failed("dispatch", e))?;
+    queue.dispatch_pending(state).map_err(|_| LOST)?;
     Ok(())
 }
 
-fn read(guard: ReadEventsGuard) -> Result<(), String> {
+fn read(guard: ReadEventsGuard) -> Result<(), &'static str> {
     match guard.read() {
         Ok(_) => Ok(()),
         Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
-        Err(err) => Err(failed("connection", err)),
+        Err(_) => Err(LOST),
     }
 }
 
@@ -342,17 +340,17 @@ impl Surface for LayerSurface {
         self.size
     }
 
-    fn pump(&mut self) -> Result<bool, String> {
-        self.queue.dispatch_pending(&mut self.state).map_err(|e| failed("dispatch", e))?;
+    fn pump(&mut self) -> Result<bool, &'static str> {
+        self.queue.dispatch_pending(&mut self.state).map_err(|_| LOST)?;
         if let Some(guard) = self.queue.prepare_read() {
             let fd = guard.connection_fd().as_raw_fd();
             if poll_fd_io_cancellable(fd, libc::POLLIN, Instant::now() + Duration::from_millis(1), None).is_ok() {
                 read(guard)?;
             }
         }
-        self.queue.dispatch_pending(&mut self.state).map_err(|e| failed("dispatch", e))?;
+        self.queue.dispatch_pending(&mut self.state).map_err(|_| LOST)?;
         if self.state.closed {
-            return Err("the compositor closed the overlay surface".into());
+            return Err(CLOSED);
         }
         if self.unsent {
             self.flush()?;
@@ -360,14 +358,14 @@ impl Surface for LayerSurface {
         self.configure()
     }
 
-    fn present(&mut self, sheet: &Sheet, _: Rect) -> Result<bool, String> {
+    fn present(&mut self, sheet: &Sheet, _: Rect) -> Result<bool, &'static str> {
         let Some(index) = (0..2).find(|&i| !self.state.busy[i]) else { return Ok(false) };
         let Some(storage) = &self.storage else { return Ok(false) };
         if sheet.width() != self.size.0 {
             return Ok(false);
         }
         let bytes: Vec<u8> = sheet.rgba().as_chunks::<4>().0.iter().flat_map(|&[r, g, b, a]| [b, g, r, a]).collect();
-        storage.write_all_at(&bytes, (index * bytes.len()) as u64).map_err(|e| failed("buffer", e))?;
+        storage.write_all_at(&bytes, (index * bytes.len()) as u64).map_err(|_| NO_BUFFER)?;
         self.surface.attach(Some(&self.buffers[index]), 0, 0);
         if self.surface.version() >= 4 {
             self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
@@ -506,7 +504,7 @@ mod tests {
         };
         let conn = Connection::from_socket(client).unwrap();
         let error = LayerSurface::open_on(conn, &display, Instant::now() + SETUP_TIMEOUT).err().unwrap();
-        assert!(error.contains("no wlr-layer-shell"), "{error}");
+        assert_eq!(error, NO_LAYER_SHELL);
         compositor.join().unwrap();
     }
 
@@ -526,7 +524,7 @@ mod tests {
         let conn = Connection::from_socket(client).unwrap();
         let started = Instant::now();
         let error = LayerSurface::open_on(conn, &display, started + Duration::from_millis(100)).err().unwrap();
-        assert!(error.contains("did not answer in time"), "{error}");
+        assert_eq!(error, SLOW);
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

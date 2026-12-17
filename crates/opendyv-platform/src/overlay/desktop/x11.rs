@@ -23,10 +23,11 @@ const NO_COMPOSITOR: &str =
 const NO_ARGB: &str = "the X server offers no 32-bit ARGB visual for a see-through window";
 const NO_SERVER: &str = "cannot reach the X server";
 const NO_ANSWER: &str = "the X server did not answer the overlay checks";
-
-fn failed(what: &str, err: impl std::fmt::Display) -> String {
-    format!("X11 {what}: {err}")
-}
+const NO_SCREEN: &str = "the X server has no such screen";
+const TOO_LARGE: &str = "the display does not fit X11 window coordinates";
+const REFUSED: &str = "the X server refused an overlay window request";
+const LOST: &str = "lost the connection to the X server";
+const STOPPED: &str = "the X11 compositing manager stopped";
 
 pub(super) fn capability(deadline: Instant) -> AnnotationCapability {
     match crate::display::x11::connect_x11_with_deadline(deadline) {
@@ -44,26 +45,26 @@ fn capability_on(conn: &impl Connection, screen_num: usize) -> AnnotationCapabil
     }
 }
 
-fn missing(conn: &impl Connection, screen_num: usize) -> Result<Option<&'static str>, String> {
+fn missing(conn: &impl Connection, screen_num: usize) -> Result<Option<&'static str>, &'static str> {
     if !has_input_shapes(conn)? {
         return Ok(Some(NO_INPUT_SHAPES));
     }
     let setup = conn.setup();
-    let screen = setup.roots.get(screen_num).ok_or("the X server has no such screen")?;
+    let screen = setup.roots.get(screen_num).ok_or(NO_SCREEN)?;
     if compositing_manager(conn, screen_num, false)?.1.is_none() {
         return Ok(Some(NO_COMPOSITOR));
     }
     Ok(argb_visual(setup, screen).is_none().then_some(NO_ARGB))
 }
 
-fn has_input_shapes(conn: &impl RequestConnection) -> Result<bool, String> {
-    if conn.extension_information(shape::X11_EXTENSION_NAME).map_err(|e| failed("extension query", e))?.is_none() {
+fn has_input_shapes(conn: &impl RequestConnection) -> Result<bool, &'static str> {
+    if conn.extension_information(shape::X11_EXTENSION_NAME).map_err(|_| NO_ANSWER)?.is_none() {
         return Ok(false);
     }
-    match conn.shape_query_version().map_err(|e| failed("SHAPE query", e))?.reply() {
+    match conn.shape_query_version().map_err(|_| NO_ANSWER)?.reply() {
         Ok(version) => Ok((version.major_version, version.minor_version) >= (1, 1)),
         Err(ReplyError::X11Error(_)) => Ok(false),
-        Err(err) => Err(failed("SHAPE query", err)),
+        Err(_) => Err(NO_ANSWER),
     }
 }
 
@@ -81,41 +82,41 @@ pub(super) struct X11Surface {
 }
 
 impl X11Surface {
-    pub(super) fn open(display: &DisplayInfo) -> Result<Self, String> {
+    pub(super) fn open(display: &DisplayInfo) -> Result<Self, &'static str> {
         Self::open_on(None, display)
     }
 
-    pub(super) fn open_on(name: Option<&str>, display: &DisplayInfo) -> Result<Self, String> {
-        let (conn, screen_num) = RustConnection::connect(name).map_err(|e| failed("connection", e))?;
+    pub(super) fn open_on(name: Option<&str>, display: &DisplayInfo) -> Result<Self, &'static str> {
+        let (conn, screen_num) = RustConnection::connect(name).map_err(|_| NO_SERVER)?;
         if !has_input_shapes(&conn)? {
-            return Err(NO_INPUT_SHAPES.into());
+            return Err(NO_INPUT_SHAPES);
         }
         let setup = conn.setup();
-        let screen = setup.roots.get(screen_num).ok_or("the X server has no such screen")?.clone();
+        let screen = setup.roots.get(screen_num).ok_or(NO_SCREEN)?.clone();
         let (Ok(width), Ok(height), Ok(x), Ok(y)) = (
             u16::try_from(display.width),
             u16::try_from(display.height),
             i16::try_from(display.x),
             i16::try_from(display.y),
         ) else {
-            return Err("the display does not fit X11 window coordinates".into());
+            return Err(TOO_LARGE);
         };
         let (compositing, manager) = compositing_manager(&conn, screen_num, true)?;
         let manager = manager.ok_or(NO_COMPOSITOR)?;
         let visual = argb_visual(setup, &screen).ok_or(NO_ARGB)?;
-        let colormap = conn.generate_id().map_err(|e| failed("id", e))?;
-        conn.create_colormap(ColormapAlloc::NONE, colormap, screen.root, visual).map_err(|e| failed("colormap", e))?;
+        let colormap = conn.generate_id().map_err(|_| REFUSED)?;
+        conn.create_colormap(ColormapAlloc::NONE, colormap, screen.root, visual).map_err(|_| REFUSED)?;
         let aux = CreateWindowAux::new()
             .override_redirect(1)
             .background_pixel(0)
             .border_pixel(0)
             .event_mask(EventMask::EXPOSURE)
             .colormap(colormap);
-        let window = conn.generate_id().map_err(|e| failed("id", e))?;
+        let window = conn.generate_id().map_err(|_| REFUSED)?;
         conn.create_window(32, window, screen.root, x, y, width, height, 0, WindowClass::INPUT_OUTPUT, visual, &aux)
-            .map_err(|e| failed("window", e))?;
+            .map_err(|_| REFUSED)?;
         let surface = Self {
-            gc: conn.generate_id().map_err(|e| failed("id", e))?,
+            gc: conn.generate_id().map_err(|_| REFUSED)?,
             window,
             colormap,
             manager,
@@ -126,7 +127,7 @@ impl X11Surface {
             msb_pixels: setup.image_byte_order == ImageOrder::MSB_FIRST,
             conn,
         };
-        surface.prepare().map_err(|e| failed("setup", e))?;
+        surface.prepare().map_err(|_| REFUSED)?;
         Ok(surface)
     }
 
@@ -235,22 +236,21 @@ impl X11Surface {
 /// Without a compositing manager a 32-bit window is shown opaque, and its transparent pixels
 /// would black out the screen, so the window exists only while one window owns `_NET_WM_CM_S<n>`.
 /// Unless `create`, a selection whose atom was never interned has no owner.
-fn compositing_manager(conn: &impl Connection, screen_num: usize, create: bool) -> Result<(u32, Option<u32>), String> {
+fn compositing_manager(
+    conn: &impl Connection,
+    screen_num: usize,
+    create: bool,
+) -> Result<(u32, Option<u32>), &'static str> {
     let atom = conn
         .intern_atom(!create, format!("_NET_WM_CM_S{screen_num}").as_bytes())
-        .map_err(|e| failed("atom", e))?
+        .map_err(|_| NO_ANSWER)?
         .reply()
-        .map_err(|e| failed("atom", e))?
+        .map_err(|_| NO_ANSWER)?
         .atom;
     if atom == x11rb::NONE {
         return Ok((atom, None));
     }
-    let owner = conn
-        .get_selection_owner(atom)
-        .map_err(|e| failed("selection", e))?
-        .reply()
-        .map_err(|e| failed("selection", e))?
-        .owner;
+    let owner = conn.get_selection_owner(atom).map_err(|_| NO_ANSWER)?.reply().map_err(|_| NO_ANSWER)?.owner;
     Ok((atom, (owner != x11rb::NONE).then_some(owner)))
 }
 
@@ -266,39 +266,37 @@ impl Surface for X11Surface {
         (usize::from(self.size.0), usize::from(self.size.1))
     }
 
-    fn pump(&mut self) -> Result<bool, String> {
+    fn pump(&mut self) -> Result<bool, &'static str> {
         let (mut repaint, mut restacked) = (false, false);
-        while let Some(event) = self.conn.poll_for_event().map_err(|e| failed("connection", e))? {
+        while let Some(event) = self.conn.poll_for_event().map_err(|_| LOST)? {
             match event {
                 Event::Expose(_) => repaint = true,
-                Event::DestroyNotify(gone) if gone.window == self.manager => {
-                    return Err("the X11 compositing manager stopped".into());
-                }
+                Event::DestroyNotify(gone) if gone.window == self.manager => return Err(STOPPED),
                 Event::MapNotify(mapped) => restacked |= mapped.window != self.window && !mapped.override_redirect,
                 Event::ConfigureNotify(moved) => restacked |= moved.window != self.window && !moved.override_redirect,
                 Event::CirculateNotify(_) | Event::UnmapNotify(_) => restacked = true,
-                Event::Error(error) => return Err(format!("X11 request failed: {error:?}")),
+                Event::Error(_) => return Err(REFUSED),
                 _ => {}
             }
         }
-        let owner = self.conn.get_selection_owner(self.compositing).map_err(|e| failed("selection", e))?;
-        if owner.reply().map_err(|e| failed("selection", e))?.owner != self.manager {
-            return Err("the X11 compositing manager stopped compositing".into());
+        let owner = self.conn.get_selection_owner(self.compositing).map_err(|_| LOST)?;
+        if owner.reply().map_err(|_| LOST)?.owner != self.manager {
+            return Err(STOPPED);
         }
         if restacked {
-            self.raise().and_then(|()| Ok(self.conn.flush()?)).map_err(|e| failed("stacking", e))?;
+            self.raise().and_then(|()| Ok(self.conn.flush()?)).map_err(|_| REFUSED)?;
         }
         Ok(repaint)
     }
 
-    fn present(&mut self, sheet: &Sheet, dirty: Rect) -> Result<bool, String> {
+    fn present(&mut self, sheet: &Sheet, dirty: Rect) -> Result<bool, &'static str> {
         let shown = || -> Result<(), Box<dyn std::error::Error>> {
             self.put_pixels(sheet, dirty)?;
             self.raise()?;
             self.conn.flush()?;
             Ok(())
         };
-        shown().map_err(|e| failed("drawing", e))?;
+        shown().map_err(|_| REFUSED)?;
         Ok(true)
     }
 }

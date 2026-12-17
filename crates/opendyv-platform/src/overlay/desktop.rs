@@ -28,6 +28,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const NOT_LINUX: &str = "desktop annotations are only drawn on Linux so far";
 #[cfg(target_os = "linux")]
 const NO_DESKTOP: &str = "no X11 or Wayland desktop to draw on";
+const NO_THREAD: &str = "cannot start the overlay thread";
+const NO_ANSWER: &str = "the display server did not answer in time";
 
 /// Whether `DesktopOverlay::start` can show annotations on this desktop, or `Unknown` when the
 /// display server did not answer well enough to tell.
@@ -129,8 +131,15 @@ pub struct DesktopOverlay {
 }
 
 impl DesktopOverlay {
-    /// Opens the window over `display`, or says why this desktop cannot show one.
-    pub fn start(display: &DisplayInfo, overlay: Arc<OverlayState>) -> Result<Self, String> {
+    /// Opens the window over `display`, or says why this desktop cannot show one. Once open, the
+    /// window calls `lost` if it closes before the overlay is dropped, by when the capturer draws
+    /// the annotations into the video again. Every reason is a fixed string, because display server
+    /// errors can quote `$DISPLAY` or other environment text.
+    pub fn start(
+        display: &DisplayInfo,
+        overlay: Arc<OverlayState>,
+        lost: impl FnOnce(&'static str) + Send + 'static,
+    ) -> Result<Self, &'static str> {
         let link = OverlayLink::new(PictureSize { width: display.width, height: display.height });
         let (stop, stopped) = mpsc::channel();
         let (ready_tx, ready) = mpsc::sync_channel(1);
@@ -140,18 +149,21 @@ impl DesktopOverlay {
         thread::Builder::new()
             .name("opendyv-overlay".into())
             .spawn(move || {
-                run(&display, overlay, &shared, &stopped, &ready_tx);
+                let closed = run(&display, overlay, &shared, &stopped, &ready_tx);
                 shared.show(false);
+                if let Some(reason) = closed {
+                    lost(reason);
+                }
                 let _ = done.send(());
             })
-            .map_err(|err| format!("cannot start the overlay thread: {err}"))?;
+            .map_err(|_| NO_THREAD)?;
         let started = ready.recv_timeout(START_TIMEOUT);
         let backend = match started {
             Ok(Ok(backend)) => backend,
             Ok(Err(reason)) => return Err(reason),
             Err(_) => {
                 let _ = stop.send(());
-                return Err("the display server did not answer in time".into());
+                return Err(NO_ANSWER);
             }
         };
         Ok(Self { link, backend, stop, finished })
@@ -175,31 +187,39 @@ impl Drop for DesktopOverlay {
     }
 }
 
-type Ready = mpsc::SyncSender<Result<&'static str, String>>;
+type Ready = mpsc::SyncSender<Result<&'static str, &'static str>>;
 
 #[cfg(not(target_os = "linux"))]
-fn run(_: &DisplayInfo, _: Arc<OverlayState>, _: &OverlayLink, _: &mpsc::Receiver<()>, ready: &Ready) {
-    let _ = ready.send(Err(NOT_LINUX.into()));
+fn run(
+    _: &DisplayInfo,
+    _: Arc<OverlayState>,
+    _: &OverlayLink,
+    _: &mpsc::Receiver<()>,
+    ready: &Ready,
+) -> Option<&'static str> {
+    let _ = ready.send(Err(NOT_LINUX));
+    None
 }
 
 #[cfg(target_os = "linux")]
 trait Surface {
     fn size(&self) -> (usize, usize);
     /// Handles pending events; returns `true` when the window must be drawn again in full.
-    fn pump(&mut self) -> Result<bool, String>;
+    fn pump(&mut self) -> Result<bool, &'static str>;
     /// Shows `sheet`, whose `dirty` area changed; returns `false` to be asked again later.
-    fn present(&mut self, sheet: &Sheet, dirty: Rect) -> Result<bool, String>;
+    fn present(&mut self, sheet: &Sheet, dirty: Rect) -> Result<bool, &'static str>;
 }
 
 #[cfg(target_os = "linux")]
-fn open(display: &DisplayInfo) -> Result<(Box<dyn Surface>, &'static str), String> {
+fn open(display: &DisplayInfo) -> Result<(Box<dyn Surface>, &'static str), &'static str> {
     match crate::detect_display_server() {
         crate::DisplayServer::X11 => Ok((Box::new(x11::X11Surface::open(display)?), x11::BACKEND)),
         crate::DisplayServer::Wayland => Ok((Box::new(wayland::LayerSurface::open(display)?), wayland::BACKEND)),
-        _ => Err(NO_DESKTOP.into()),
+        _ => Err(NO_DESKTOP),
     }
 }
 
+/// Shows the window until `stop`, and returns why it closed when that came first.
 #[cfg(target_os = "linux")]
 fn run(
     display: &DisplayInfo,
@@ -207,27 +227,26 @@ fn run(
     link: &OverlayLink,
     stop: &mpsc::Receiver<()>,
     ready: &Ready,
-) {
+) -> Option<&'static str> {
     let (mut surface, backend) = match open(display) {
         Ok(opened) => opened,
         Err(reason) => {
             let _ = ready.send(Err(reason));
-            return;
+            return None;
         }
     };
     if ready.send(Ok(backend)).is_err() {
-        return;
+        return None;
     }
     let mut sheet = Sheet::new(overlay);
     let mut shown = None;
-    if let Err(reason) = show(surface.as_mut(), &mut sheet, link, stop, &mut shown) {
-        drop(surface);
-        if let Some(until) = shown {
-            link.closed(until);
-        }
-        thread::sleep(HIDE_GRACE);
-        tracing::warn!(backend, "Desktop overlay window closed: {reason}. Annotations are drawn into the video again");
+    let reason = show(surface.as_mut(), &mut sheet, link, stop, &mut shown).err()?;
+    drop(surface);
+    if let Some(until) = shown {
+        link.closed(until);
     }
+    thread::sleep(HIDE_GRACE);
+    Some(reason)
 }
 
 /// Keeps the window in step with the annotations until `stop`. `shown` follows the last moment
@@ -241,7 +260,7 @@ fn show(
     link: &OverlayLink,
     stop: &mpsc::Receiver<()>,
     shown: &mut Option<Instant>,
-) -> Result<(), String> {
+) -> Result<(), &'static str> {
     let mut pending: Option<Rect> = None;
     let mut held = false;
     loop {
@@ -297,7 +316,7 @@ mod tests {
 
     struct Flaky {
         pumps: usize,
-        presents: Result<bool, String>,
+        presents: Result<bool, &'static str>,
         clears: Option<Arc<OverlayState>>,
     }
 
@@ -306,7 +325,7 @@ mod tests {
             (64, 36)
         }
 
-        fn pump(&mut self) -> Result<bool, String> {
+        fn pump(&mut self) -> Result<bool, &'static str> {
             self.pumps += 1;
             if self.pumps == 2
                 && let Some(overlay) = &self.clears
@@ -315,15 +334,15 @@ mod tests {
                     opendyv_protocol::CommandKind::ClearAnnotations,
                 ));
             }
-            if self.pumps == 3 { Err("gone".into()) } else { Ok(false) }
+            if self.pumps == 3 { Err("gone") } else { Ok(false) }
         }
 
-        fn present(&mut self, _: &Sheet, _: Rect) -> Result<bool, String> {
-            self.presents.clone()
+        fn present(&mut self, _: &Sheet, _: Rect) -> Result<bool, &'static str> {
+            self.presents
         }
     }
 
-    fn shown_until(drawings: bool, presents: Result<bool, String>, cleared: bool) -> (Instant, Option<Instant>) {
+    fn shown_until(drawings: bool, presents: Result<bool, &'static str>, cleared: bool) -> (Instant, Option<Instant>) {
         use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle};
 
         let overlay = Arc::new(OverlayState::new());
@@ -350,7 +369,7 @@ mod tests {
         assert!(until - started >= TICK, "not the last time the window was seen: {:?}", until - started);
         assert_eq!(shown_until(false, Ok(true), false).1, None, "an empty window covered nothing");
         assert_eq!(shown_until(true, Ok(false), false).1, None, "the drawings never reached the screen");
-        assert_eq!(shown_until(true, Err("lost".into()), false).1, None, "the drawings never reached the screen");
+        assert_eq!(shown_until(true, Err("lost"), false).1, None, "the drawings never reached the screen");
         assert_eq!(shown_until(true, Ok(true), true).1, None, "the window showed the drawings cleared");
     }
 
