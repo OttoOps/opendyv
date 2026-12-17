@@ -1769,6 +1769,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_command_reads_windows_taken_after_a_late_release_before_it() {
+        let gated = Gated::new(gates(|gates| gates.confirm_on_terminal_type = true));
+        let typing = line("type ls");
+        gated.show(vec![editor(), focused(terminal(3))]);
+        assert!(gated.line("hold left").await.ok);
+        let (released, reached_release) = oneshot::channel();
+        let (resume, paused) = mpsc::channel();
+        {
+            let mut driver = gated.driver.lock().unwrap();
+            driver.fail_on_button = Some((Button::Left, Direction::Release, "release failed".into()));
+            driver.pause_release = Some((released, paused));
+        }
+        let publisher = gated.windows.clone();
+        let before_focus_moves = tokio::spawn(async move {
+            reached_release.await.unwrap();
+            publisher.publish_query(query(vec![focused(editor()), terminal(3)]));
+            resume.send(()).unwrap();
+        });
+        assert_eq!(asked(gated.outcome("first", &typing, &[]).await).window(), WindowId(3));
+        before_focus_moves.await.unwrap();
+        gated.take_events();
+
+        let publisher = gated.windows.clone();
+        let focus_follows = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            publisher.publish_query(query(vec![editor(), focused(terminal(3))]));
+        });
+        let next = asked(gated.exec.execute_confirmable("next", &typing, None, &[]).await);
+        focus_follows.await.unwrap();
+        assert_eq!(next.window(), WindowId(3));
+        assert!(gated.take_events().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_hotkey_is_checked_at_every_key_it_presses() {
         let gated = Gated::new(PrivacyPolicy {
             input_gates: InputGateConfig {
