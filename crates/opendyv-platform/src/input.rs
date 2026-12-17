@@ -26,6 +26,9 @@ const PIXELS_PER_SCROLL_TICK: f64 = 120.0;
 /// Upper bound on wheel ticks emitted by a single scroll command.
 const MAX_SCROLL_TICKS: i32 = 100;
 const TEXT_CHUNK_GRAPHEMES: usize = 8;
+/// How often an idle input worker checks whether the backend let go of keys that keep this
+/// terminal's signal keys off.
+const HELD_KEYS_RECHECK: Duration = Duration::from_millis(250);
 /// Maximum scroll ticks emitted per driver call so large scrolls stay interruptible on cancel.
 const SCROLL_CHUNK_TICKS: i32 = 4;
 /// Maximum cleanup attempts per held input before retiring it from retry tracking.
@@ -843,12 +846,17 @@ impl WorkerState {
             return Err(self.driver_mut().err().unwrap());
         }
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
-        let invalidated = driver.take_invalidated_holds();
-        self.held.apply_invalidation(invalidated);
+        recheck_held_keys(driver, &mut self.held, &self.signal_keys);
         let during = self.signal_keys.before(cmd, &self.held.keys(driver))?;
         let result = execute_on_driver(driver, &self.display, self.coord_mode, &mut self.held, cmd, &guard);
         self.signal_keys.after(&self.held.keys(driver), during);
         result
+    }
+
+    fn recheck_held_keys(&mut self) {
+        if let Some(driver) = self.driver.as_deref_mut() {
+            recheck_held_keys(driver, &mut self.held, &self.signal_keys);
+        }
     }
 
     fn release_all(&mut self, pass_kind: ReleasePassKind) -> Result<(), PlatformError> {
@@ -867,6 +875,13 @@ impl WorkerState {
     }
 }
 
+/// Forgets holds the backend let go of on its own, such as when the compositor pauses its device,
+/// and lets the terminal's signal keys come back once no held key repeats one.
+fn recheck_held_keys(driver: &mut dyn InputDriver, held: &mut HeldState, signal_keys: &SignalKeys) {
+    held.apply_invalidation(driver.take_invalidated_holds());
+    signal_keys.after(&held.keys(driver), None);
+}
+
 fn run_input_worker(
     backend: InputBackendKind,
     display: DisplayInfo,
@@ -879,7 +894,22 @@ fn run_input_worker(
         WorkerState::new(backend, display, driver_factory, coord_mode, signals.shutdown_flag, signals.signal_keys);
     signals.driver_initialized.store(true, Ordering::SeqCst);
 
-    while let Ok(req) = rx.recv() {
+    loop {
+        let req = if state.signal_keys.holds() {
+            match rx.recv_timeout(HELD_KEYS_RECHECK) {
+                Ok(req) => req,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    state.recheck_held_keys();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(req) => req,
+                Err(_) => break,
+            }
+        };
         match req {
             WorkerRequest::Execute { teardown_epoch: epoch, cancellation, cmd, reply } => {
                 let teardown = || {
@@ -2115,6 +2145,7 @@ mod tests {
         text_chunk_delay: Option<Duration>,
         key_press_delay: Option<Duration>,
         pause_key_release: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
+        invalidated: InvalidatedHolds,
     }
 
     impl MockDriverState {
@@ -2147,6 +2178,10 @@ mod tests {
     }
 
     impl InputDriver for MockDriver {
+        fn take_invalidated_holds(&mut self) -> InvalidatedHolds {
+            std::mem::take(&mut self.state.lock().unwrap().invalidated)
+        }
+
         fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> Result<(), PlatformError> {
             self.record_thread();
             let mut st = self.state.lock().unwrap();
@@ -2744,6 +2779,17 @@ mod tests {
         run_ok(&exec, "hold ctrl").await;
         exec.release_all().await.unwrap();
         assert_eq!(tty_changes_after(&changes, 6)[4..], [(false, 7), (true, 10)]);
+        exec.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signal_keys_come_back_when_the_backend_lets_go_of_a_held_chord_while_idle() {
+        let (exec, state, changes) = guarding_terminal();
+        run_ok(&exec, "hold ctrl").await;
+        run_ok(&exec, "hold c").await;
+        assert_eq!(*changes.lock().unwrap(), [(false, 1)]);
+        state.lock().unwrap().invalidated = InvalidatedHolds { all: true, ..InvalidatedHolds::default() };
+        assert_eq!(tty_changes_after(&changes, 2), [(false, 1), (true, 2)], "no command needed to notice");
         exec.shutdown().await.unwrap();
     }
 
