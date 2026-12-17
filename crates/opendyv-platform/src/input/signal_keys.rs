@@ -227,8 +227,8 @@ impl SignalKeys {
 }
 
 /// The bytes xterm, rxvt and the Linux console send in escape sequences for keys without a
-/// character.
-const ESCAPE_SEQUENCES: &[u8] = b"\x1b\x7f[O0123456789;~$^@ABCDEFHPQRSabcd";
+/// character and for modified keys, as in `ESC [ Z` for Shift+Tab or `CSI 27 ; 5 ; 99 ~`.
+const ESCAPE_SEQUENCES: &[u8] = b"\x1b\x7f[O0123456789;~$^@ABCDEFHPQRSZabcdu";
 
 /// What a terminal could read from injected input: `bytes`, and any printable byte when
 /// `printable`.
@@ -289,6 +289,16 @@ impl Typed {
         }
         if held.iter().any(|&down| matches!(down, Key::Control | Key::LControl | Key::RControl)) {
             self.bytes.extend(control_byte(key));
+        }
+        let modifiers = held.iter().filter(|&&down| is_modifier_key(down) && down != Key::CapsLock);
+        let modified = match key {
+            Key::Unicode(_) => {
+                modifiers.filter(|&&down| !matches!(down, Key::Shift | Key::LShift | Key::RShift)).count() > 0
+            }
+            _ => modifiers.count() > 0,
+        };
+        if modified {
+            self.bytes.extend(ESCAPE_SEQUENCES);
         }
         match key {
             Key::Unicode('\r' | '\n') | Key::Return => self.bytes.extend(b"\r\n"),
@@ -585,12 +595,16 @@ mod tests {
         assert_eq!(signalled("press enter", &[], &remapped), [b'\r']);
         assert_eq!(signalled("press up", &[], &remapped), [0x1b]);
         assert_eq!(signalled("press backspace", &[], &remapped), [0x08]);
-        assert_eq!(signalled("hotkey ctrl+h", &[], &remapped), [0x08]);
+        assert_eq!(signalled("hotkey ctrl+h", &[], &remapped), [0x1b, 0x08]);
         assert!(signalled("hotkey shift+a", &[], &remapped).is_empty());
         assert_eq!(signalled("hotkey shift+1", &[], &remapped), [b'x'], "the layout decides what Shift+1 types");
         assert!(signalled("hold shift", &[], &remapped).is_empty());
         assert!(signalled("scroll 0,120", &[], &remapped).is_empty());
         assert_eq!(signalled("press ü", &[], &[0xc3, 0xbc]), [0xc3, 0xbc]);
+        assert_eq!(signalled("hotkey shift+tab", &[], b"Z"), [b'Z'], "xterm sends ESC [ Z for Shift+Tab");
+        assert!(signalled("press tab", &[], b"Z").is_empty());
+        assert!(signalled("hotkey shift+a", &[], b"u").is_empty());
+        assert_eq!(signalled("hotkey ctrl+shift+a", &[], b"u"), [b'u'], "modified keys may arrive as CSI u");
     }
 
     #[test]
