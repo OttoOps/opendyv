@@ -89,7 +89,8 @@ impl From<&WindowSourceUnavailable> for Unavailable {
         let fault = match unavailable {
             WindowSourceUnavailable::Missing
             | WindowSourceUnavailable::IdentityOnly
-            | WindowSourceUnavailable::FocusUnknown => SourceFault::Missing,
+            | WindowSourceUnavailable::FocusUnknown
+            | WindowSourceUnavailable::NotificationsUntracked => SourceFault::Missing,
             WindowSourceUnavailable::Failed(_) => SourceFault::Failed,
             WindowSourceUnavailable::Stale { .. } => SourceFault::Stale,
         };

@@ -154,7 +154,14 @@ impl Windows {
             })
             .collect();
         let capability = WindowTrackingCapability::Full;
-        let query = WindowQuery { taken_at, capability, windows, focus_known: true, shown_workspaces: Vec::new() };
+        let query = WindowQuery {
+            taken_at,
+            capability,
+            windows,
+            focus_known: true,
+            popups_known: true,
+            shown_workspaces: Vec::new(),
+        };
         self.0.publish_query(query).serial()
     }
 
