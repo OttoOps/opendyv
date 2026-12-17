@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::fmt;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -7,7 +9,7 @@ use enigo::{Button, Coordinate, Key};
 use opendyv_protocol::{CommandBody, CommandKind};
 use serde::Serialize;
 
-use super::consent::{AppKey, ConfirmationRequest, Consent, Moment, Target};
+use super::consent::{self, AppKey, ConfirmationRequest, Consent, Moment, Target};
 use super::{
     CoordMode, HeldInput, HeldState, InputDriver, parse_hotkey_sequence, parse_key, parse_mouse_button,
     resolve_move_target, resolve_point_checked,
@@ -414,7 +416,7 @@ impl PrivacyGate {
                 view.check_path(path(from, to))?;
             }
         }
-        let asking = Asking { revision: state.revision(), consent, moment };
+        let asking = Asking { revision: state.revision(), consent, moment, used: RefCell::new(consent.unused()) };
         self.check_confirmations(cmd, policy, input, snapshot.as_ref(), now, &asking)
     }
 
@@ -457,21 +459,17 @@ impl PrivacyGate {
         let Some(targets) = self.targets(cmd, input, snapshot, now)? else { return Ok(()) };
         if gates.confirm_on_app_switch {
             let previous = self.reached.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            for target in &targets {
-                let known = previous.as_ref().is_none_or(|app| *app == target.app)
-                    || asking.consent.has_reached(&target.app, asking.revision);
-                if known {
-                    asking.consent.reach(&target.app, None);
-                } else {
-                    asking.ask(InputGate::ConfirmOnAppSwitch, target)?;
-                    asking.consent.reach(&target.app, Some(asking.revision));
-                }
+            for target in targets.iter().filter(|target| previous.as_ref().is_some_and(|app| *app != target.app)) {
+                asking.ask(InputGate::ConfirmOnAppSwitch, target)?;
             }
         }
         if gates.confirm_on_terminal_type && types_into_terminal(cmd, input.held.keys())? {
             for target in targets.iter().filter(|target| target.terminal) {
                 asking.ask(InputGate::ConfirmOnTerminalType, target)?;
             }
+        }
+        if asking.moment == Moment::Start {
+            consent::all_used(&asking.used.borrow())?;
         }
         if let Some(last) = targets.last() {
             asking.consent.arrive(last.app.clone());
@@ -603,16 +601,19 @@ enum End {
     By((i32, i32)),
 }
 
-/// The revision a check reads and how it asks for a confirmation the command lacks.
+/// The revision a check reads, how it asks for a confirmation the command lacks, and which of
+/// the command's approvals it has used.
 struct Asking<'a> {
     revision: u64,
     consent: &'a Consent,
     moment: Moment,
+    used: RefCell<Vec<bool>>,
 }
 
 impl Asking<'_> {
     fn ask(&self, gate: InputGate, target: &Target) -> Result<(), PlatformError> {
-        self.consent.ask(ConfirmationRequest::new(gate, self.revision, target.clone()), self.moment)
+        let request = ConfirmationRequest::new(gate, self.revision, target.clone());
+        self.consent.ask(request, self.moment, &mut self.used.borrow_mut())
     }
 }
 
@@ -1549,18 +1550,62 @@ mod tests {
         asked(gated.outcome("third", &typing, &[]).await);
 
         gated.show(vec![terminal(3), focused(terminal(4))]);
-        let moved = asked(gated.outcome("first", &typing, std::slice::from_ref(&approval)).await);
+        let stale = ran(gated.outcome("first", &typing, std::slice::from_ref(&approval)).await);
+        refused(&stale, "confirmation_unavailable");
+        let moved = asked(gated.outcome("first", &typing, &[]).await);
         assert_eq!(moved.window(), WindowId(4));
 
         let approval = moved.approve();
         gated.curtain(true);
         gated.curtain(false);
-        let renewed = asked(gated.outcome("first", &typing, std::slice::from_ref(&approval)).await);
+        let stale = ran(gated.outcome("first", &typing, std::slice::from_ref(&approval)).await);
+        refused(&stale, "confirmation_unavailable");
+        let renewed = asked(gated.outcome("first", &typing, &[]).await);
         assert_eq!((renewed.window(), renewed.revision()), (WindowId(4), gated.revision()));
         assert_ne!(renewed.revision(), moved.revision());
         assert!(gated.take_events().is_empty());
         let refused_here = gated.exec.execute_cancellable("plain", &typing, None).await;
         refused(&refused_here, "confirmation_unavailable");
+    }
+
+    #[tokio::test]
+    async fn an_approval_lapses_when_the_command_no_longer_reaches_what_was_approved() {
+        let gated = Gated::new(gates(|gates| gates.confirm_on_terminal_type = true));
+        gated.show(vec![editor(), focused(terminal(3))]);
+        let typing = line("type ls");
+        let approval = asked(gated.outcome("typing", &typing, &[]).await).approve();
+        gated.show(vec![focused(editor()), terminal(3)]);
+        refused(&ran(gated.outcome("typing", &typing, &[approval]).await), "confirmation_unavailable");
+        assert!(gated.take_events().is_empty());
+
+        gated.show(vec![editor(), focused(terminal(3))]);
+        assert!(gated.line("hold ctrl").await.ok);
+        gated.take_events();
+        let paste = line("press v");
+        let approval = asked(gated.outcome("paste", &paste, &[]).await).approve();
+        assert_eq!(gated.take_events(), [DriverEvent::Key { key: Key::Control, direction: Direction::Release }]);
+        refused(&ran(gated.outcome("paste", &paste, &[approval]).await), "confirmation_unavailable");
+        assert!(gated.take_events().is_empty());
+
+        let gated = Gated::new(gates(|gates| gates.confirm_on_app_switch = true));
+        gated.show(vec![focused(editor()), vault()]);
+        assert!(ran(gated.outcome("start", &line("type a"), &[]).await).ok);
+        let sibling = window(6, VAULT, VAULT_TITLE, (1100, 450, 300, 200));
+        gated.show(vec![editor(), focused(vault()), sibling.clone()]);
+        let typing = line("type cd");
+        let approval = asked(gated.outcome("switch", &typing, &[]).await).approve();
+        gated.show(vec![editor(), vault(), focused(sibling.clone())]);
+        let elsewhere = ran(gated.outcome("switch", &typing, std::slice::from_ref(&approval)).await);
+        refused(&elsewhere, "confirmation_unavailable");
+        gated.show(vec![editor(), focused(vault()), sibling.clone()]);
+        gated.take_events();
+        let windows = gated.windows.clone();
+        gated.after_event(1, move || {
+            windows.publish_query(query(vec![editor(), vault(), focused(sibling.clone())]));
+        });
+        let midway = ran(gated.outcome("switch", &typing, &[approval]).await);
+        refused(&midway, "confirmation_unavailable");
+        assert_eq!(gated.take_events(), [DriverEvent::Text("c".into())]);
     }
 
     #[tokio::test]
