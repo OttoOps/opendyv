@@ -382,6 +382,31 @@ about twice the memory. The manual baseline used less memory because it
 ran one unconfined ghost at a time, and it took about twice the wall time
 of three branches because it ran its sessions one after another.
 
+## X11 window tracking
+
+The X11 session checks `X11WindowTracker` twice, once before openbox
+starts and once after it manages the screen. Each time a fixture process
+maps two normal windows that carry a `WM_CLASS`, a title and
+`_NET_WM_PID`, then two override-redirect popups: a menu with the same
+process ID, and a tooltip that names the front window in
+`WM_TRANSIENT_FOR`. A `probe-windows` subprocess reads the windows through
+the tracker and resolves a policy that denies the front window.
+
+- Without a window manager, the reading lists the four windows from the
+  top of the stack down, each at the geometry the fixture asked for and
+  with no workspace, and the tracker reports focus as unknown.
+- Under openbox, the bounds of each normal window match its client area
+  as `xwininfo` reports it, grown by the `_NET_FRAME_EXTENTS` that `xprop`
+  reads. The front window has focus, both windows are on the shown
+  workspace, and the popups are above them in the stacking order.
+- Both times, the identity, process ID and executable match the fixture.
+  The menu inherits the front window's protection through the shared
+  process ID, and the tooltip inherits it through `WM_TRANSIENT_FOR`.
+- Under openbox, the runner activates the back window with `wmctrl` and
+  checks that it takes focus and moves above the front window, then
+  minimizes it with `xdotool` and checks that the reading still lists it
+  with `is_visible` false and `is_minimized` true.
+
 ## GUI, capture and input checks
 
 The runner also tests the launcher and the individual platform backends.
