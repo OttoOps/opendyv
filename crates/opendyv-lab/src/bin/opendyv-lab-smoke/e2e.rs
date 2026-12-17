@@ -29,6 +29,7 @@ use crate::{Context, H264_CELL_TOLERANCE, HEIGHT, WIDTH};
 
 pub mod fork;
 pub mod ghost;
+pub mod interrupt;
 pub mod mcp;
 pub mod procedure;
 

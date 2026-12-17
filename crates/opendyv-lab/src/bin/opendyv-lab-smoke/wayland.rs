@@ -124,6 +124,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let (runtime, mut input, _portal_relay) = start(supervisor, context)?;
     crate::sway_windows::verify(supervisor, context)?;
     crate::gui::verify(supervisor, context, capture_screen, close_gui)?;
+    verify_interrupts(supervisor, context, &runtime, &input)?;
     let (mut log, barrier_sock) = start_target(supervisor, context, false)?;
     let capture = supervisor.dir().join("capture-wayland.ppm");
     let comparison =
@@ -222,6 +223,30 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     (context.gap)(
         "Wayland EIS is bridged in-lab via $LIBEI_SOCKET to wlroots virtual input and ydotool uses a scoped CLI stub over a real SOCK_DGRAM socket; kernel /dev/uinput delivery and interactive GNOME/KDE portal consent dialogs are not exercised",
     );
+    Ok(())
+}
+
+fn verify_interrupts(
+    supervisor: &mut Supervisor,
+    context: &Context,
+    runtime: &Path,
+    input: &InputWorker,
+) -> Result<()> {
+    let socket = "opendyv-lab-eis-interrupt.sock";
+    let bridge = input.start_bridge(runtime.join(socket))?;
+    supervisor.set_env("LIBEI_SOCKET", socket);
+    let baseline = supervisor.wait_for(context.timeout, "initial PipeWire video snapshot", video_nodes)?;
+    let mut sessions = 0;
+    crate::e2e::interrupt::verify(supervisor, context, DisplayServer::Wayland, |sup, until| {
+        let remaining = || until.saturating_duration_since(Instant::now());
+        let (_, traces) = bridge.sync_snapshot(sup, remaining())?;
+        sup.wait_for(remaining(), "the CLI's PipeWire video nodes to disappear", |sup, end| {
+            Ok(video_nodes(sup, end)?.filter(|nodes| nodes.is_subset(&baseline)))
+        })?;
+        sessions += 1;
+        verify_eis_lifecycle_traces(&traces, sessions)
+    })?;
+    supervisor.remove_env("LIBEI_SOCKET");
     Ok(())
 }
 
