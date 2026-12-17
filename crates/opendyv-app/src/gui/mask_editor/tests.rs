@@ -1,10 +1,12 @@
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
+use std::time::Instant;
 
 use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Shape};
 use opendyv_platform::{
-    DesktopCommandExecutor, DisplayInfo, ExecutorConfig, FOCUS_SETTLE, H264ScreenCapturer, InputPrivacy, OverlayState,
-    PolicyOrigin, PrivacyPolicyHandle, Shield, staleness_limit,
+    AnnotationCapability, DesktopCommandExecutor, DisplayInfo, ExecutorConfig, FOCUS_SETTLE, H264ScreenCapturer,
+    InputPrivacy, OverlayState, PolicyOrigin, PrivacyPolicyHandle, Selection, Shield, screen_selection,
+    staleness_limit,
 };
 
 use super::*;
@@ -50,7 +52,8 @@ impl Harness {
         Preferences::default().save(&path).unwrap();
         let masks = Arc::<LauncherMasks>::default();
         let panel = Panel::loaded(path.clone(), &cli, None, Arc::clone(&masks));
-        let editor = MaskEditor { open: true, ..MaskEditor::default() };
+        let mut editor = MaskEditor { open: true, ..MaskEditor::default() };
+        editor.screen.probe = screen::Probe::Known(None, Err("no desktop in tests".into()), Instant::now());
         let launcher = Launcher { display: Some(vec2(320.0, 200.0)), ..Launcher::default() };
         Self { _dir: dir, path, ctx: egui::Context::default(), panel, cli, editor, launcher, masks, session: None }
     }
@@ -74,6 +77,26 @@ impl Harness {
         self.panel = Panel::loaded(self.path.clone(), &self.cli, Some(slot), Arc::clone(&self.masks));
         self.session = Some(session);
         self.launcher.sharing = true;
+        self.editor.screen.probe =
+            screen::Probe::Known(Some(display()), Err("no desktop in tests".into()), Instant::now());
+    }
+
+    /// Lets the on-screen tools run, or refuses them for `reason`, on the display a session
+    /// captures.
+    fn screen_tools(&mut self, reason: Option<&str>) {
+        let key = self.session.as_ref().map(|_| display());
+        let capability = match reason {
+            None => AnnotationCapability::Available { backend: "x11".into() },
+            Some(reason) => AnnotationCapability::Unavailable { reason: reason.into() },
+        };
+        self.editor.screen.probe = screen::Probe::Known(key, Ok((display(), capability)), Instant::now());
+    }
+
+    /// Ends an on-screen selection as the selector would, and lets the editor take it.
+    fn select_on_screen(&mut self, selection: Selection) {
+        self.editor.screen.selected = Some(selection);
+        self.frame(vec![]);
+        self.frame(vec![]);
     }
 
     fn runner(&self) -> PrivacyPolicyHandle {
@@ -636,4 +659,116 @@ async fn the_model_view_shows_nothing_under_the_launcher_curtain() {
     assert_eq!(harness.pictures().len(), 1, "the launcher still shows its own snapshot");
     harness.editor.model_view = true;
     assert!(harness.pictures().is_empty(), "a session started now would send only the curtain");
+}
+
+/// The display is 320 x 200, so screen pixels 80..240 x 50..100 are canvas fractions .25..75 x .25..5.
+fn on_screen() -> NormalizedRect {
+    screen_selection((240.0, 100.0), (80.0, 50.0), (320.0, 200.0), 1.0).expect("a drag past the threshold")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_screen_drag_adds_the_zone_a_canvas_drag_would_and_masks_the_next_frame() {
+    let mut canvas = Harness::during(CliPrivacy::default()).await;
+    let (from, to) = (canvas.at(0.25, 0.25), canvas.at(0.75, 0.5));
+    canvas.drag(from, to, false);
+    let [drawn] = canvas.regions().try_into().unwrap();
+
+    let mut harness = Harness::during(CliPrivacy::default()).await;
+    harness.screen_tools(None);
+    assert!(harness.find("Draw on screen").is_some());
+    let runner = harness.runner();
+    let provider = harness.session.as_ref().unwrap().input(FPS).provider;
+    let mut capture =
+        H264ScreenCapturer::from_rgba_frames(display(), vec![vec![200; 320 * 200 * 4]; 3], 320, FPS).unwrap();
+    capture.set_privacy(Arc::clone(&provider));
+    assert!(capture.capture_and_encode().unwrap().is_keyframe);
+    assert!(!capture.capture_and_encode().unwrap().is_keyframe);
+    let (revision, epoch) = (runner.load().revision(), runner.health().protect_epoch());
+
+    harness.select_on_screen(Selection::Drawn(on_screen()));
+    let state = runner.load();
+    let [zone] = state.policy().regions.as_slice() else { panic!("{:?}", state.policy().regions) };
+    assert_eq!(zone.rect, NormalizedRect::new(0.25, 0.25, 0.5, 0.25).unwrap());
+    assert!(rect_near(&drawn.rect, zone.rect.into()), "{drawn:?} != {zone:?}");
+    assert_eq!(RegionMask { rect: drawn.rect, ..zone.clone() }, drawn, "the same zone a canvas drag adds");
+    assert_eq!(state.revision(), revision + 1);
+    assert!(runner.health().protect_epoch() > epoch);
+    assert_eq!(harness.masks.regions(), std::slice::from_ref(zone));
+
+    let frame = capture.capture_and_encode().unwrap();
+    assert!(frame.is_keyframe, "the first frame after the selection is an IDR");
+    let mask = runner.health().frame_mask().expect("the frame went through the masker");
+    assert!(mask.masks_point(160.0, 75.0) && !mask.masks_point(160.0, 150.0));
+    let config = ExecutorConfig {
+        display: display(),
+        dry_run: true,
+        ghost: None,
+        force_backend: None,
+        privacy: Some(InputPrivacy { provider, max_snapshot_age: staleness_limit(FPS), settle: FOCUS_SETTLE }),
+    };
+    let executor = DesktopCommandExecutor::new(config, Arc::new(OverlayState::new())).unwrap();
+    let click = |x: u32, y: u32| serde_json::json!({ "type": "click", "x": x, "y": y });
+    let inside = executor.execute("inside", &serde_json::from_value(click(160, 75)).unwrap()).await;
+    assert_eq!(inside.error.as_deref(), Some("blocked_by_privacy_policy:masked_region"), "{inside:?}");
+    let outside = executor.execute("outside", &serde_json::from_value(click(160, 150)).unwrap()).await;
+    assert!(outside.ok, "{outside:?}");
+
+    harness.press("Undo");
+    assert!(runner.load().policy().regions.is_empty(), "a screen drag undoes like a canvas drag");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_screen_drag_follows_the_kind_and_keep_the_toolbar_sets() {
+    let mut harness = Harness::before(CliPrivacy::default());
+    harness.screen_tools(None);
+    harness.press("Spotlight");
+    harness.press("Saved");
+    harness.select_on_screen(Selection::Drawn(on_screen()));
+    let [zone] = harness.regions().try_into().unwrap();
+    assert_eq!((zone.kind, zone.scope, zone.display), (RegionKind::Spotlight, RuleScope::Persistent, None));
+    let saved = Preferences::load(&harness.path).unwrap().unwrap();
+    assert!(saved.profile(&PrivacyProfile::Default).unwrap().regions.iter().any(|region| region.id == zone.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_or_failed_screen_drag_adds_nothing() {
+    let mut harness = Harness::before(CliPrivacy::default());
+    harness.screen_tools(None);
+    let revision = harness.state().revision();
+    harness.select_on_screen(Selection::Cancelled);
+    assert!(harness.regions().is_empty() && harness.editor.screen.error.is_none());
+    harness.select_on_screen(Selection::Failed("lost the connection to the X server"));
+    assert!(harness.regions().is_empty());
+    assert_eq!(harness.state().revision(), revision);
+    assert!(harness.find("Cannot draw on screen: lost the connection to the X server").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsupported_desktops_and_ghost_sessions_hide_the_screen_tools_and_say_why() {
+    let reason = "KDE Plasma is not a wlroots compositor, so opendyv does not draw mask tools on its screen";
+    let mut harness = Harness::before(CliPrivacy::default());
+    harness.screen_tools(Some(reason));
+    assert!(harness.find("Draw on screen").is_none() && harness.find("Outline zones on screen").is_none());
+    assert!(harness.find(&format!("Drawing on screen is off: {reason}")).is_some());
+    harness.screen_tools(None);
+    assert!(harness.find("Draw on screen").is_some() && harness.find("Outline zones on screen").is_some());
+    harness.launcher.ghost = true;
+    assert!(harness.find("Draw on screen").is_none() && harness.find("Outline zones on screen").is_none());
+    assert!(harness.find(&format!("Drawing on screen is off: {}", screen::GHOST)).is_some());
+    harness.editor.screen.outline = true;
+    harness.editor.keep_border(&harness.ctx, &mut harness.panel, &harness.cli, harness.launcher);
+    assert!(!harness.editor.screen.has_border(), "a ghost session opens no outline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tools_stay_up_while_the_display_is_read_again() {
+    let mut harness = Harness::before(CliPrivacy::default());
+    let available = AnnotationCapability::Available { backend: "x11".into() };
+    let (_keep, unanswered) = mpsc::channel();
+    harness.editor.screen.probe = screen::Probe::Checking(None, unanswered, Some(Ok((display(), available))));
+    assert!(harness.find("Draw on screen").is_some(), "the last answer holds until the new one comes");
+    let (_keep, unanswered) = mpsc::channel();
+    harness.editor.screen.probe = screen::Probe::Checking(None, unanswered, None);
+    assert!(harness.find("Draw on screen").is_none());
+    assert!(harness.find("Checking whether this desktop can draw on screen…").is_some(), "a first check says so");
 }

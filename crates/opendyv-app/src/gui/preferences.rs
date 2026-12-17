@@ -121,6 +121,10 @@ impl Policy<'_> {
         self.editor.handle.load()
     }
 
+    pub fn handle(&self) -> &PrivacyPolicyHandle {
+        &self.editor.handle
+    }
+
     /// The ids of the zones every saved profile holds.
     pub fn saved_region_ids(&self) -> Vec<String> {
         self.editor.saved.profiles.values().flat_map(|policy| policy.regions.iter().map(|r| r.id.clone())).collect()

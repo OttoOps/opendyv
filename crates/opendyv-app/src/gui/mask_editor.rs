@@ -12,6 +12,8 @@ use opendyv_platform::{
 };
 
 use super::preferences::{Access, Panel, Policy, Reveals};
+
+mod screen;
 use crate::preferences::{CliPrivacy, ProfileEdit};
 
 const MIN_DRAG: f32 = 8.0;
@@ -134,6 +136,7 @@ pub(super) struct MaskEditor {
     saved_ids: Vec<String>,
     snapshot: Snapshot,
     error: Option<String>,
+    screen: screen::ScreenTools,
 }
 
 impl MaskEditor {
@@ -162,6 +165,20 @@ impl MaskEditor {
         self.open = false;
         self.drag = None;
         self.snapshot = Snapshot::None;
+        self.screen.cancel();
+    }
+
+    /// Keeps the on-screen zone outline open while it is on, whether or not the editor is.
+    pub fn keep_border(&mut self, ctx: &egui::Context, panel: &mut Panel, cli: &CliPrivacy, launcher: Launcher) {
+        if !self.screen.wants_border() {
+            return;
+        }
+        self.screen.check(ctx, panel.session_display(), launcher.dry_run);
+        let handle = match panel.policy(cli) {
+            Access::Ready(policy) => Some(policy.handle().clone()),
+            Access::Waiting | Access::Failed => None,
+        };
+        self.screen.keep_border(handle.as_ref(), launcher.ghost);
     }
 
     /// Draws the editor and returns where it drew the display, when it could.
@@ -202,7 +219,10 @@ impl MaskEditor {
         self.undo.retain(|(profile, step)| *profile == active && current(&state, step));
         self.saved_ids = policy.saved_region_ids();
         let reveals = policy.reveals();
+        self.screen.check(ui.ctx(), session.clone(), launcher.dry_run);
         let mut step = self.toolbar(ui, &state, display.as_deref(), launcher, session);
+        let on_screen = self.screen.ui(ui, policy.handle(), self.kind(), launcher.ghost);
+        step = step.or_else(|| on_screen.map(|rect| self.new_zone(rect, &state)));
         let undo = self.drag.is_none()
             && ui.memory(|memory| memory.focused().is_none())
             && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
@@ -373,6 +393,23 @@ impl MaskEditor {
         }
     }
 
+    fn kind(&self) -> RegionKind {
+        if self.spotlight { RegionKind::Spotlight } else { RegionKind::Exclude }
+    }
+
+    /// Adds a zone over `rect` of the kind and keep the toolbar sets, as a drag on the canvas or on
+    /// the screen draws it.
+    fn new_zone(&self, rect: NormalizedRect, state: &PrivacyPolicyState) -> Step {
+        let mut region = new_region(free_id(state, &self.saved_ids), rect);
+        region.kind = self.kind();
+        if self.save {
+            region.scope = RuleScope::Persistent;
+        }
+        let undo = MaskEdit::on(&region, PolicyEdit::RemoveRegion(region.id.clone()));
+        let add = MaskEdit::on(&region, PolicyEdit::AddRegion(region.clone()));
+        vec![(add, Some(undo))]
+    }
+
     fn tool_color(&self) -> Color32 {
         if self.spotlight { SPOTLIGHT } else { EXCLUDE }
     }
@@ -432,14 +469,7 @@ impl MaskEditor {
                 if size.x < MIN_DRAG || size.y < MIN_DRAG {
                     return None;
                 }
-                let mut region = new_region(free_id(state, &self.saved_ids), rect);
-                region.kind = if self.spotlight { RegionKind::Spotlight } else { RegionKind::Exclude };
-                if self.save {
-                    region.scope = RuleScope::Persistent;
-                }
-                let undo = MaskEdit::on(&region, PolicyEdit::RemoveRegion(region.id.clone()));
-                let add = MaskEdit::on(&region, PolicyEdit::AddRegion(region.clone()));
-                Some(vec![(add, Some(undo))])
+                Some(self.new_zone(rect, state))
             }
             Gesture::Edit(region, _) if region.rect == rect => None,
             Gesture::Edit(region, _) => Some(update(&region, RegionMask { rect, ..region.clone() })),

@@ -10,7 +10,8 @@ use directories::ProjectDirs;
 use opendyv_platform::{
     AppRule, DisplayInfo, PendingWindow, PolicyEdit, PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyMaskProvider,
     PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionMask, RevealFor, RevealTarget,
-    RuleMode, RuleScope, WindowTracker, WindowTrackingProbe, probe_window_tracking, session_window_tracker,
+    RuleMode, RuleScope, ScreenGuards, WindowTracker, WindowTrackingProbe, probe_window_tracking,
+    session_window_tracker,
 };
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -214,7 +215,7 @@ impl Drop for CurtainBinding {
 /// branches included, begins with them, and the launcher keeps the ones a session leaves, as it
 /// keeps the curtain.
 #[derive(Debug, Default)]
-pub struct LauncherMasks(Mutex<Vec<RegionMask>>);
+pub struct LauncherMasks(Mutex<Vec<RegionMask>>, ScreenGuards);
 
 impl LauncherMasks {
     pub fn regions(&self) -> Vec<RegionMask> {
@@ -223,6 +224,7 @@ impl LauncherMasks {
 
     /// Adds the zones to a starting session's policy, before it masks a frame.
     pub(crate) fn apply(&self, policy: &PrivacyPolicyHandle) -> Result<(), PolicyRefusal> {
+        policy.share_guards(&self.1);
         for region in self.regions() {
             policy.update(PolicyEdit::AddRegion(region), PolicyOrigin::Session)?;
         }

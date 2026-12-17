@@ -203,16 +203,17 @@ impl Session {
     }
 
     pub fn show_masks(&mut self, ctx: &egui::Context) {
+        let launcher = super::mask_editor::Launcher {
+            sharing: self.active() && !self.options.no_video && !self.ghost(),
+            ghost: self.ghost(),
+            dry_run: self.options.dry_run || self.dry_run,
+            curtain: self.curtain.is_up(),
+            display: self.view.target.map(|(size, _)| size),
+        };
         if self.masks.open {
-            let launcher = super::mask_editor::Launcher {
-                sharing: self.active() && !self.options.no_video && !self.ghost(),
-                ghost: self.ghost(),
-                dry_run: self.options.dry_run || self.dry_run,
-                curtain: self.curtain.is_up(),
-                display: self.view.target.map(|(size, _)| size),
-            };
             self.masks.show(ctx, &mut self.preferences, &self.options.privacy.cli, launcher);
         }
+        self.masks.keep_border(ctx, &mut self.preferences, &self.options.privacy.cli, launcher);
     }
 
     #[cfg(target_os = "linux")]
