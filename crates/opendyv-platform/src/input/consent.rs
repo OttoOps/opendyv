@@ -88,7 +88,7 @@ impl ConfirmationRequest {
     }
 
     pub fn approve(self) -> InputApproval {
-        InputApproval { request: self, spent: AtomicBool::new(false) }
+        InputApproval { request: self, taken: AtomicBool::new(false) }
     }
 
     fn copy(&self) -> Self {
@@ -106,11 +106,36 @@ impl ConfirmationRequest {
 }
 
 /// The user's approval of one [`ConfirmationRequest`]. It covers its command's retries until a
-/// run goes ahead with it, and no run after that.
+/// run goes ahead with it, and no run after that. One run at a time holds it.
 #[derive(Debug)]
 pub struct InputApproval {
     request: ConfirmationRequest,
-    spent: AtomicBool,
+    taken: AtomicBool,
+}
+
+/// The approvals one run took. They stay taken, so no other run can use them, unless the run
+/// hands them back by asking for another confirmation before any input went out.
+pub(super) struct Claim<'a>(Vec<&'a InputApproval>);
+
+impl<'a> Claim<'a> {
+    pub(super) fn take(command_id: &str, approvals: &'a [InputApproval]) -> Self {
+        let free = |approval: &&InputApproval| {
+            approval.request.command_id == command_id
+                && approval.taken.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        };
+        Self(approvals.iter().filter(free).collect())
+    }
+
+    pub(super) fn consent(&self) -> Consent {
+        let approvals = self.0.iter().map(|approval| approval.request.copy()).collect();
+        Consent { approvals, last: Arc::default() }
+    }
+
+    pub(super) fn hand_back(self) {
+        for approval in self.0 {
+            approval.taken.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// What running a command came to: a result, or a request for the user's confirmation before
@@ -141,13 +166,6 @@ pub(crate) struct Consent {
 }
 
 impl Consent {
-    pub(super) fn new(command_id: &str, approvals: &[InputApproval]) -> Self {
-        let live = approvals
-            .iter()
-            .filter(|approval| approval.request.command_id == command_id && !approval.spent.load(Ordering::Acquire));
-        Self { approvals: live.map(|approval| approval.request.copy()).collect(), last: Arc::default() }
-    }
-
     pub(super) fn arrive(&self, app: AppKey) {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
     }
@@ -185,13 +203,6 @@ impl Consent {
     }
 }
 
-/// Marks `command_id`'s approvals spent once a run went ahead with them.
-pub(super) fn spend(command_id: &str, approvals: &[InputApproval]) {
-    for approval in approvals.iter().filter(|approval| approval.request.command_id == command_id) {
-        approval.spent.store(true, Ordering::Release);
-    }
-}
-
 /// Refuses a whole-command check that left an approval unused: the command no longer reaches
 /// the target, or no longer needs the gate, that the user approved, so it is not the command
 /// they approved. A check of one point may leave some unused.
@@ -200,5 +211,26 @@ pub(super) fn all_used(used: &[bool]) -> Result<(), PlatformError> {
         Ok(())
     } else {
         Err(PlatformError::Blocked(BlockReason::ConfirmationUnavailable))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_run_at_a_time_takes_an_approval_and_only_a_new_ask_hands_it_back() {
+        let target = Target::of(&WindowInfo { app_id: Some("org.gnome.Terminal".into()), ..WindowInfo::default() });
+        let request = ConfirmationRequest::new(InputGate::ConfirmOnTerminalType, 1, target).for_command("c");
+        let approvals = [request.approve()];
+        let first = Claim::take("c", &approvals);
+        assert_eq!(first.consent().approvals.len(), 1);
+        assert!(Claim::take("c", &approvals).0.is_empty());
+        first.hand_back();
+        assert!(Claim::take("other", &approvals).0.is_empty());
+        let retry = Claim::take("c", &approvals);
+        assert_eq!(retry.0.len(), 1);
+        drop(retry);
+        assert!(Claim::take("c", &approvals).0.is_empty());
     }
 }

@@ -1472,19 +1472,19 @@ impl DesktopCommandExecutor {
         approvals: &[InputApproval],
     ) -> InputOutcome {
         let started = Instant::now();
-        let consent = Consent::new(command_id, approvals);
-        let res = match self.execute_inner(cmd, cancellation, &consent).await {
-            Err(PlatformError::ConfirmationRequired(request)) => match self.release_all().await {
-                Ok(()) => return InputOutcome::Confirm(request.for_command(command_id)),
-                Err(error) => {
-                    warn!("Failed to release held input before asking for confirmation: {error}");
-                    Err(PlatformError::Blocked(BlockReason::ReleaseUncertain))
+        let claim = consent::Claim::take(command_id, approvals);
+        let res = match self.execute_inner(cmd, cancellation, &claim.consent()).await {
+            Err(PlatformError::ConfirmationRequired(request)) => {
+                claim.hand_back();
+                match self.release_all().await {
+                    Ok(()) => return InputOutcome::Confirm(request.for_command(command_id)),
+                    Err(error) => {
+                        warn!("Failed to release held input before asking for confirmation: {error}");
+                        Err(PlatformError::Blocked(BlockReason::ReleaseUncertain))
+                    }
                 }
-            },
-            res => {
-                consent::spend(command_id, approvals);
-                res
             }
+            res => res,
         };
         InputOutcome::Done(command_result(command_id, res, started))
     }
