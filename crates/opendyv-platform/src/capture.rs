@@ -12,9 +12,11 @@ use std::sync::Arc;
 
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize};
-use crate::lens::{Lens, LensSlot, LensTransform};
+use crate::lens::{Lens, LensError, LensPause, LensSlot, LensStep, LensTransform};
 use crate::overlay::{Annotations, OverlayLink, OverlayState};
-use crate::privacy::{DesktopRect, FrameDecision, FramePlan, LensFrame, MaskStage, PrivacyMaskProvider, Unavailable};
+use crate::privacy::{
+    DesktopRect, FrameDecision, FramePlan, LensFrame, MaskStage, PrivacyMaskProvider, Unavailable, staleness_limit,
+};
 use crate::window_tracking::{CaptureSpan, WindowRect};
 
 #[cfg(target_os = "linux")]
@@ -246,7 +248,7 @@ impl LensCrop {
 /// What one frame shows: the display, a lens and its crop, or a lens that shows nothing.
 enum LensView<'a> {
     Off,
-    Paused,
+    Paused(Option<LensPause>),
     Shown(&'a Lens, LensTransform, LensCrop),
 }
 
@@ -291,6 +293,7 @@ pub struct H264ScreenCapturer {
     closed_window_until: Option<Instant>,
     privacy: Option<MaskStage>,
     lens: Option<Arc<LensSlot>>,
+    encoded_lens: Option<u64>,
 }
 
 impl H264ScreenCapturer {
@@ -385,6 +388,7 @@ impl H264ScreenCapturer {
             closed_window_until: None,
             privacy: None,
             lens: None,
+            encoded_lens: None,
         })
     }
 
@@ -440,7 +444,11 @@ impl H264ScreenCapturer {
     /// lens rectangle cropped from the source, encoded at the lens's encoded size, with every
     /// window the lens does not show masked. A paused lens, or one whose window snapshot is
     /// missing, stale or without positions, streams curtain frames and never the whole display.
-    /// A lens needs [`Self::set_privacy`]: without a mask stage, capture fails while one is set.
+    /// Before each capture the lens follows its target in the window tracker's latest snapshot:
+    /// it reshapes when the target moves or resizes, pauses when the target hides, closes or
+    /// leaves the display, and shows it again once it is back, each change with a new revision
+    /// and an IDR frame. A lens needs [`Self::set_privacy`]: without a mask stage, capture fails
+    /// while one is set.
     pub fn set_lens(&mut self, lens: Arc<LensSlot>) {
         self.lens = Some(lens);
     }
@@ -448,11 +456,59 @@ impl H264ScreenCapturer {
     /// The encoded size for a lens on desktop `rect`: [`compute_encoded_dimensions`] on its crop of
     /// the latest source frame, which [`LensSlot::show`] and [`LensSlot::reshape`] take.
     pub fn lens_frame_size(&self, rect: WindowRect) -> Result<PictureSize, PlatformError> {
-        let crop = LensCrop::new(rect, &self.display, (self.source_width, self.source_height))
+        self.lens_size(rect, (self.source_width, self.source_height))
+    }
+
+    fn lens_size(&self, rect: WindowRect, source: (u32, u32)) -> Result<PictureSize, PlatformError> {
+        let crop = LensCrop::new(rect, &self.display, source)
             .ok_or_else(|| PlatformError::Capture(format!("App Lens rectangle {rect:?} holds no source pixel")))?;
         let (width, height) =
             compute_encoded_dimensions(crop.width as u32, crop.height as u32, self.max_width, self.fps)?;
         Ok(PictureSize { width: width as u32, height: height as u32 })
+    }
+
+    /// Moves the lens to where the window tracker's latest snapshot shows its target on the
+    /// display, for `source`-sized frames, or pauses it when the target cannot be shown. A lens
+    /// another caller changes meanwhile keeps that change.
+    fn follow_lens(&self, source: (u32, u32)) {
+        let (Some(slot), Some(stage)) = (&self.lens, &self.privacy) else { return };
+        let (Some(lens), Some(windows)) = (slot.load(), stage.windows()) else { return };
+        let display = WindowRect::from(&self.display);
+        let wanted = match lens.follow(&windows.load(), display, Instant::now(), staleness_limit(self.fps)) {
+            LensStep::Keep => return,
+            LensStep::Pause(reason) => Err(reason),
+            LensStep::Show(rect) => self.lens_size(rect, source).map(|encoded| (rect, encoded)).map_err(|err| {
+                tracing::warn!("App Lens target {rect:?} cannot be streamed ({err}); pausing the lens");
+                LensPause::OffDisplay
+            }),
+        };
+        let seen = Some(lens.revision());
+        let changed = match wanted {
+            Ok((rect, encoded)) if lens.transform().is_some_and(|t| (t.rect(), t.encoded()) == (rect, encoded)) => {
+                return;
+            }
+            Ok((rect, encoded)) => slot.reshape_from(seen, rect, encoded),
+            Err(reason) if lens.pause_reason() == Some(reason) => return,
+            Err(reason) => slot.pause_from(seen, reason),
+        };
+        match changed {
+            Ok(next) => match next.transform() {
+                Some(transform) => tracing::info!(
+                    "App Lens follows its target to {:?}, encoded {}x{} (revision {})",
+                    transform.rect(),
+                    transform.encoded().width,
+                    transform.encoded().height,
+                    next.revision()
+                ),
+                None => tracing::info!(
+                    "App Lens paused: {} (revision {})",
+                    next.pause_reason().map_or("no reason", LensPause::caption),
+                    next.revision()
+                ),
+            },
+            Err(LensError::Superseded) => {}
+            Err(err) => tracing::warn!("App Lens could not follow its target: {err}"),
+        }
     }
 
     /// The crop a shown lens takes from a `source`-sized frame, or `None` when the lens rectangle
@@ -568,6 +624,7 @@ impl H264ScreenCapturer {
         &mut self,
         cancel: Option<&AtomicBool>,
     ) -> Result<EncodedVideoFrame, PlatformError> {
+        self.follow_lens((self.source_width, self.source_height));
         if let Some(stage) = &mut self.privacy {
             stage.before_capture(&self.display, self.fps);
         }
@@ -606,12 +663,12 @@ impl H264ScreenCapturer {
                 .and_then(|&transform| self.lens_crop(&transform, (src_w, src_h)).map(|crop| (transform, crop)))
             {
                 Some((transform, crop)) => LensView::Shown(lens, transform, crop),
-                None => LensView::Paused,
+                None => LensView::Paused(lens.pause_reason()),
             },
         };
         let (new_target_w, new_target_h) = match &view {
             LensView::Off => compute_encoded_dimensions(src_w, src_h, self.max_width, self.fps)?,
-            LensView::Paused => (self.target_width, self.target_height),
+            LensView::Paused(_) => (self.target_width, self.target_height),
             LensView::Shown(_, transform, _) => {
                 let encoded = transform.encoded();
                 (encoded.width as usize, encoded.height as usize)
@@ -642,6 +699,10 @@ impl H264ScreenCapturer {
         } else if self.encoded_generation.is_some_and(|previous| previous != frame.generation) {
             self.request_keyframe();
         }
+        let lens_revision = lens.as_deref().map(Lens::revision);
+        if self.frame_index > 0 && lens_revision != self.encoded_lens {
+            self.request_keyframe();
+        }
 
         let desktop = self.desktop.as_ref().is_some_and(|link| {
             link.set_picture(PictureSize { width: self.target_width as u32, height: self.target_height as u32 });
@@ -660,7 +721,7 @@ impl H264ScreenCapturer {
         let target = (self.target_width, self.target_height);
         let (area, geometry, lens_frame) = match &view {
             LensView::Off => (DesktopRect::from(&self.display), self.geometry(), LensFrame::Off),
-            LensView::Paused => (DesktopRect::from(&self.display), self.geometry(), LensFrame::Paused),
+            LensView::Paused(reason) => (DesktopRect::from(&self.display), self.geometry(), LensFrame::Paused(*reason)),
             LensView::Shown(lens, transform, crop) => {
                 (crop.area, crop.geometry(target), LensFrame::Shown(lens, transform.rect()))
             }
@@ -742,6 +803,7 @@ impl H264ScreenCapturer {
             stage.commit(decision.epoch);
         }
         self.encoded_generation = Some(frame.generation);
+        self.encoded_lens = lens_revision;
         self.frame_index += 1;
         self.frames_since_reinit += 1;
 

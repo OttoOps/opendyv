@@ -929,6 +929,14 @@ App Lens (#187):
   closed, or on a workspace no longer shown, the lens pauses: a labeled
   curtain frame as an IDR, held input released, and every input command
   refused with `lens_paused`. A paused lens never widens to the display.
+- The capture loop drives these changes. Before each capture it reads the
+  tracker's latest snapshot and moves the lens to the hull of the target's
+  shown windows, or of the outputs that show its workspace, clipped to
+  the bound display. The frame it then encodes carries the new revision,
+  so keys refused for a stale revision pass again one frame later. A
+  snapshot without fresh positions leaves the lens as it is, and that
+  frame fails closed as any lens frame does. The executor's `follow_lens`
+  watches the lens and releases held input whenever it pauses.
 
 ### Preferences, profiles and precedence
 

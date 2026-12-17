@@ -2430,7 +2430,7 @@ mod tests {
     mod lens {
         use super::*;
         use crate::display::PictureSize;
-        use crate::lens::{LensScope, LensSlot, LensTarget};
+        use crate::lens::{LensPause, LensScope, LensSlot, LensTarget};
         use crate::window_tracking::ShownWorkspace;
 
         const EDITOR_ID: LensTarget = LensTarget::Window(WindowId(2));
@@ -2602,6 +2602,8 @@ mod tests {
             let mut capturer = H264ScreenCapturer::from_rgba_frames(display, vec![rgba], 1920, 4).unwrap();
             capturer.set_privacy(Arc::clone(&gated.provider));
             capturer.set_lens(Arc::clone(&slot));
+            let encoded = capturer.lens_frame_size(editor().bounds).unwrap();
+            assert_eq!(encoded, frame(500, 400), "the lens follows the editor at the capture's own scale");
             let done = AtomicBool::new(false);
             let frame = std::thread::scope(|scope| {
                 scope.spawn(|| {
@@ -2616,12 +2618,12 @@ mod tests {
             })
             .unwrap();
 
-            assert_eq!((frame.width, frame.height), (1000, 800));
+            assert_eq!((frame.width, frame.height), (500, 400));
             let mut decoder = Decoder::new().unwrap();
             let yuv = decoder.decode(&frame.annex_b).unwrap().expect("a decodable frame");
-            let mut rgb = vec![0; 1000 * 800 * 3];
+            let mut rgb = vec![0; 500 * 400 * 3];
             yuv.write_rgb8(&mut rgb);
-            let pixel = |x: usize, y: usize| &rgb[(y * 1000 + x) * 3..(y * 1000 + x) * 3 + 3];
+            let pixel = |x: usize, y: usize| &rgb[(y * 500 + x) * 3..(y * 500 + x) * 3 + 3];
             let magenta = rgb
                 .as_chunks::<3>()
                 .0
@@ -2629,19 +2631,19 @@ mod tests {
                 .filter(|[r, g, b]| r.saturating_sub(*g) > 48 && b.saturating_sub(*g) > 48)
                 .count();
             assert_eq!(magenta, 0, "the foreign window never reaches the video");
-            for (x, y) in [(310, 210), (500, 300), (690, 390)] {
+            for (x, y) in [(155, 105), (250, 150), (345, 195)] {
                 assert!(pixel(x, y).iter().all(|&channel| channel < 48), "lens pixel ({x}, {y}) is masked");
             }
-            for (x, y) in [(100, 600), (900, 100), (50, 50)] {
+            for (x, y) in [(50, 300), (450, 50), (25, 25)] {
                 assert!(pixel(x, y).iter().all(|&channel| channel > 96), "lens pixel ({x}, {y}) shows the editor");
             }
             let mask = gated.provider.health().frame_mask().unwrap();
             assert!(mask.masks_point(350.0, 250.0));
 
             gated.hold_shift().await;
-            refused(&gated.line("click 400,300").await, "outside_geofence");
+            refused(&gated.line("click 200,150").await, "outside_geofence");
             assert_eq!(gated.take_events(), SHIFT_HELD, "the click on the masked overlap reaches no driver");
-            assert!(gated.line("click 100,600").await.ok);
+            assert!(gated.line("click 50,300").await.ok);
             assert_eq!(moves(&gated.take_events()), [(200, 400)]);
         }
 
@@ -2854,7 +2856,7 @@ mod tests {
             let (gated, slot) = lensed(false);
             gated.point_at(300, 300);
             gated.hold_shift().await;
-            slot.pause().unwrap();
+            slot.pause(LensPause::Hidden).unwrap();
             for line in
                 ["click 200,100", "click", "move 0.5,0.5", "scroll -120,40", "type a", "press enter", "hold left"]
             {
@@ -2868,6 +2870,100 @@ mod tests {
             slot.reshape(editor().bounds, frame(1000, 800)).unwrap();
             assert!(gated.line("click 200,100").await.ok);
             assert_eq!(moves(&gated.take_events()), [(250, 150)]);
+        }
+
+        #[tokio::test]
+        async fn following_the_lens_releases_held_input_when_it_pauses_and_refuses_input_until_it_resumes() {
+            let (gated, slot) = lensed(false);
+            let following = async {
+                gated.exec.follow_lens().await;
+                unreachable!("the lens outlives the session");
+            };
+            let session = async {
+                tokio::task::yield_now().await;
+                gated.point_at(300, 300);
+                assert!(gated.line("hold left").await.ok);
+                gated.hold_shift().await;
+                let held = gated.take_events();
+                assert!(pressed(&held), "{held:?}");
+
+                slot.reshape(WindowRect::new(160, 100, 500, 400), frame(1000, 800)).unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(
+                    !gated.take_events().iter().any(|event| matches!(event, DriverEvent::Key { .. })),
+                    "a reshape keeps held input down"
+                );
+
+                slot.pause(LensPause::Closed).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut released = Vec::new();
+                while Instant::now() < deadline && !released.contains(&SHIFT_HELD[1]) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    released.extend(gated.take_events());
+                }
+                assert!(released.contains(&SHIFT_HELD[1]), "the pause releases the held key: {released:?}");
+                assert!(
+                    released
+                        .iter()
+                        .any(|event| matches!(event, DriverEvent::Button { direction: Direction::Release, .. })),
+                    "and the held button: {released:?}"
+                );
+                for line in ["click 200,100", "type a", "hold shift"] {
+                    refused(&gated.line(line).await, "lens_paused");
+                }
+                assert_eq!(gated.take_events(), []);
+
+                slot.reshape(editor().bounds, frame(1000, 800)).unwrap();
+                encode_unmasked(&gated, &slot);
+                assert!(gated.line("click 200,100").await.ok);
+                assert_eq!(moves(&gated.take_events()), [(250, 150)]);
+            };
+            tokio::select! {
+                () = following => {}
+                () = session => {}
+            }
+        }
+
+        #[tokio::test]
+        async fn following_the_lens_releases_held_input_for_a_pause_it_only_hears_of_after_a_resume() {
+            let (gated, slot) = lensed(false);
+            gated.hold_shift().await;
+            assert_eq!(gated.take_events(), SHIFT_HELD[..1]);
+            slot.pause(LensPause::Hidden).unwrap();
+            slot.reshape(editor().bounds, frame(1000, 800)).unwrap();
+            let following = async {
+                gated.exec.follow_lens().await;
+                unreachable!("the lens outlives the session");
+            };
+            let released = async {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut events = Vec::new();
+                while Instant::now() < deadline && !events.contains(&SHIFT_HELD[1]) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    events.extend(gated.take_events());
+                }
+                assert_eq!(events, SHIFT_HELD[1..], "the skipped pause still releases the held key");
+            };
+            tokio::select! {
+                () = following => {}
+                () = released => {}
+            }
+        }
+
+        #[tokio::test]
+        async fn following_without_a_privacy_gate_returns_at_once() {
+            let exec = DesktopCommandExecutor::new(
+                ExecutorConfig {
+                    dry_run: true,
+                    display: test_display(),
+                    force_backend: None,
+                    ghost: None,
+                    privacy: None,
+                },
+                Arc::new(crate::overlay::OverlayState::new()),
+            )
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), exec.follow_lens()).await.unwrap();
         }
 
         #[tokio::test]
@@ -2889,7 +2985,7 @@ mod tests {
                     drop(slot.reshape(WindowRect::new(160, 100, 500, 400), PictureSize { width: 1000, height: 800 }))
                 },
                 |slot: &LensSlot| slot.clear(),
-                |slot: &LensSlot| drop(slot.pause()),
+                |slot: &LensSlot| drop(slot.pause(LensPause::Hidden)),
             ] {
                 let (gated, slot) = lensed(false);
                 let changing = Arc::clone(&slot);
