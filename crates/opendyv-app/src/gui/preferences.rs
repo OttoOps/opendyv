@@ -132,8 +132,10 @@ impl Editor {
     }
 
     fn apply(&mut self, cli: &CliPrivacy, edit: ProfileEdit) -> Result<()> {
+        let session_only = matches!(edit, ProfileEdit::Session(_));
         let before = self.saved.clone();
         match self.saved.edit_profiles(&self.path, cli, &self.handle, self.unsaved_from.as_ref(), edit) {
+            Ok(()) if session_only => {}
             Ok(()) => self.unsaved_from = None,
             Err(ProfileEditError::Save(_)) if !before.same_document(&self.saved) => {
                 self.unsaved_from.get_or_insert(before);

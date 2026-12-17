@@ -570,3 +570,26 @@ async fn promoting_a_session_override_replaces_only_its_saved_zone() {
     app.click("Enabled");
     assert_eq!(app.runner.load().policy(), promoted.policy());
 }
+
+#[tokio::test]
+async fn session_edits_keep_the_retry_for_an_unsaved_profile_change() {
+    let mut app = Launcher::new(CliPrivacy::default()).await;
+    let region = zone(RegionKind::Exclude, RuleScope::Session);
+    app.runner.update(PolicyEdit::AddRegion(region), PolicyOrigin::Session).unwrap();
+    app.click("Desktop Regions");
+    let before = app.disk();
+    let lock = app.editor.path.with_file_name("preferences.lock");
+    std::fs::create_dir(&lock).unwrap();
+    app.press("Solid black");
+    assert_eq!(app.runner.load().policy().mask_style, MaskStyle::SolidBlack);
+    std::fs::remove_dir(lock).unwrap();
+    app.press("Enabled");
+    assert!(!app.runner.load().policy().regions[0].enabled);
+    assert_eq!(app.editor.unsaved_from.as_ref(), Some(&before));
+    assert_eq!(app.disk(), before);
+    app.click("Retry save");
+    assert!(app.editor.unsaved_from.is_none());
+    let saved = app.disk().profile(&PrivacyProfile::Default).unwrap();
+    assert_eq!(saved.mask_style, MaskStyle::SolidBlack);
+    assert!(saved.regions.is_empty());
+}
