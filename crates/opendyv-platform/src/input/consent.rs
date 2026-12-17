@@ -115,65 +115,65 @@ pub(super) enum Moment {
     Midway,
 }
 
-#[derive(Debug, Clone)]
-struct Reach {
-    app: AppKey,
-    approved_at: Option<u64>,
-}
-
-#[derive(Debug, Default)]
-struct Reached {
-    apps: Vec<Reach>,
-    last: Option<AppKey>,
-}
-
-/// The approvals one command runs with, and the apps its checks let it reach. Clones share them,
-/// so the checks on the executor, on the input worker and under the X11 grab add up.
+/// The approvals one command runs with, and the app its last passing check reached. Clones
+/// share them, so the checks on the executor, on the input worker and under the X11 grab add up.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Consent {
     approvals: Arc<[ConfirmationRequest]>,
-    reached: Arc<Mutex<Reached>>,
+    last: Arc<Mutex<Option<AppKey>>>,
 }
 
 impl Consent {
     pub(super) fn new(command_id: &str, approvals: &[InputApproval]) -> Self {
         let approvals = approvals.iter().filter(|approval| approval.0.command_id == command_id);
-        Self { approvals: approvals.map(|approval| approval.0.clone()).collect(), reached: Arc::default() }
-    }
-
-    fn reached(&self) -> std::sync::MutexGuard<'_, Reached> {
-        self.reached.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Whether `app` is one this command already reached, by a check that needed no approval or
-    /// by one approved at `revision`.
-    pub(super) fn has_reached(&self, app: &AppKey, revision: u64) -> bool {
-        self.reached().apps.iter().any(|reach| reach.app == *app && reach.approved_at.is_none_or(|at| at == revision))
-    }
-
-    pub(super) fn reach(&self, app: &AppKey, approved_at: Option<u64>) {
-        let mut reached = self.reached();
-        reached.apps.push(Reach { app: app.clone(), approved_at });
+        Self { approvals: approvals.map(|approval| approval.0.clone()).collect(), last: Arc::default() }
     }
 
     pub(super) fn arrive(&self, app: AppKey) {
-        self.reached().last = Some(app);
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
     }
 
     /// The app the command's last passing check reached.
     pub(super) fn last(&self) -> Option<AppKey> {
-        self.reached().last.clone()
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Passes when an approval covers `request`. Otherwise asks for one at the start of the
-    /// command and refuses between its events.
-    pub(super) fn ask(&self, request: ConfirmationRequest, moment: Moment) -> Result<(), PlatformError> {
-        if self.approvals.iter().any(|approval| approval.asks_the_same(&request)) {
+    /// A record of which approvals one check uses, all unused.
+    pub(super) fn unused(&self) -> Vec<bool> {
+        vec![false; self.approvals.len()]
+    }
+
+    /// Passes when an approval covers `request`, and marks it used. Otherwise asks for one at the
+    /// start of the command and refuses between its events. It also refuses when an approval
+    /// this check has not used yet is outstanding: each check asks in the same order, so an
+    /// earlier approval goes unused only when the command no longer reaches what was approved.
+    pub(super) fn ask(
+        &self,
+        request: ConfirmationRequest,
+        moment: Moment,
+        used: &mut [bool],
+    ) -> Result<(), PlatformError> {
+        if let Some(index) = self.approvals.iter().position(|approval| approval.asks_the_same(&request)) {
+            used[index] = true;
             return Ok(());
         }
         match moment {
-            Moment::Start => Err(PlatformError::ConfirmationRequired(Box::new(request))),
-            Moment::Midway => Err(PlatformError::Blocked(BlockReason::ConfirmationUnavailable)),
+            Moment::Start if used.iter().all(|&used| used) => {
+                Err(PlatformError::ConfirmationRequired(Box::new(request)))
+            }
+            _ => Err(PlatformError::Blocked(BlockReason::ConfirmationUnavailable)),
         }
+    }
+}
+
+/// Refuses a check before the command's first input that left an approval unused: the command
+/// no longer reaches the target, or no longer needs the gate, that the user approved, so it is
+/// not the command they approved. Checks between events look at one point and may leave some
+/// unused.
+pub(super) fn all_used(used: &[bool]) -> Result<(), PlatformError> {
+    if used.iter().all(|&used| used) {
+        Ok(())
+    } else {
+        Err(PlatformError::Blocked(BlockReason::ConfirmationUnavailable))
     }
 }

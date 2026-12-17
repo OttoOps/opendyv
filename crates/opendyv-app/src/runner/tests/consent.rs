@@ -57,14 +57,7 @@ impl Desk {
     }
 
     fn show(&self, windows: Vec<WindowInfo>) {
-        self.windows.publish_query(WindowQuery {
-            taken_at: Instant::now(),
-            capability: WindowTrackingCapability::Full,
-            windows,
-            focus_known: true,
-            popups_known: true,
-            shown_workspaces: Vec::new(),
-        });
+        show(&self.windows, windows);
     }
 
     fn answering(&self, approve: Option<bool>) -> EventLoopConfig {
@@ -157,6 +150,17 @@ impl CommandRunner for Desk {
         self.releases.fetch_add(1, Ordering::SeqCst);
         self.exec.release_all().await
     }
+}
+
+fn show(publisher: &WindowSnapshotPublisher, windows: Vec<WindowInfo>) {
+    publisher.publish_query(WindowQuery {
+        taken_at: Instant::now(),
+        capability: WindowTrackingCapability::Full,
+        windows,
+        focus_known: true,
+        popups_known: true,
+        shown_workspaces: Vec::new(),
+    });
 }
 
 fn window(id: u64, app: &str, (x, y, width, height): (i32, i32, u32, u32)) -> WindowInfo {
@@ -256,6 +260,22 @@ async fn a_declined_prompt_refuses_the_command_and_skips_the_rest() {
     assert_eq!(results[1].error.as_deref(), Some("skipped after earlier command failure"));
     assert_eq!(desk.asked(), ids(&[("c0", TERMINAL_ASK)]));
     assert_eq!(desk.approvals(), [0]);
+}
+
+#[tokio::test]
+async fn focus_that_moves_while_the_person_answers_voids_the_approval() {
+    let desk = Desk::new(gates(false, false, true));
+    desk.show(desktop(TERMINAL));
+    let mut config = desk.answering(Some(true));
+    let (answer, windows) = (config.confirm.take().unwrap(), desk.windows.clone());
+    config.confirm = Some(Arc::new(move |request| {
+        show(&windows, desktop(EDITOR));
+        answer(request)
+    }));
+    let results = desk.run(config, &["type rm -rf build"]).await;
+    refused(&results[0], "confirmation_unavailable");
+    assert_eq!(desk.asked(), ids(&[("c0", TERMINAL_ASK)]));
+    assert_eq!(desk.approvals(), [0, 1]);
 }
 
 #[tokio::test]

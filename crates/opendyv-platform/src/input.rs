@@ -1461,8 +1461,9 @@ impl DesktopCommandExecutor {
 
     /// Runs `cmd`, or returns a request for the local user's confirmation when a confirmation
     /// gate in the policy holds it back. Held input is released before the request returns. Run
-    /// the command again with the request's approval to send it; `approvals` for other command
-    /// IDs are ignored.
+    /// the command again with the request's approval to send it, and keep an approval only for
+    /// that command's retries. `approvals` for other command IDs are ignored, and one the retry
+    /// no longer needs refuses it.
     pub async fn execute_confirmable(
         &self,
         command_id: &str,
@@ -1472,10 +1473,17 @@ impl DesktopCommandExecutor {
     ) -> InputOutcome {
         let started = Instant::now();
         let consent = Consent::new(command_id, approvals);
-        match self.execute_inner(cmd, cancellation, &consent).await {
-            Err(PlatformError::ConfirmationRequired(request)) => InputOutcome::Confirm(request.for_command(command_id)),
-            res => InputOutcome::Done(command_result(command_id, res, started)),
-        }
+        let res = match self.execute_inner(cmd, cancellation, &consent).await {
+            Err(PlatformError::ConfirmationRequired(request)) => match self.release_all().await {
+                Ok(()) => return InputOutcome::Confirm(request.for_command(command_id)),
+                Err(error) => {
+                    warn!("Failed to release held input before asking for confirmation: {error}");
+                    Err(PlatformError::Blocked(BlockReason::ReleaseUncertain))
+                }
+            },
+            res => res,
+        };
+        InputOutcome::Done(command_result(command_id, res, started))
     }
 
     /// Cancels any in-flight or queued input work and deterministically releases every key and
