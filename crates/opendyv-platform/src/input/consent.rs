@@ -1,6 +1,7 @@
 //! Local confirmation for input that the policy's confirmation gates mark as risky. The gate asks
 //! the runner instead of calling a driver, and an approval covers one command, once: that
 //! command's ID, the policy revision, the target window and the gate that asked.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use opendyv_protocol::CommandExecutionResult;
@@ -44,9 +45,10 @@ impl Target {
 }
 
 /// A command the policy wants the user at this machine to confirm before it reaches its target.
-/// Held input was released before the request was made. Only [`ConfirmationRequest::approve`]
-/// makes an approval, and it covers this command, revision, target window and gate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Held input was released before the request was made. Only [`ConfirmationRequest::approve`],
+/// which takes the request, makes an approval, and it covers this command, revision, target
+/// window and gate.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ConfirmationRequest {
     command_id: String,
     gate: InputGate,
@@ -85,8 +87,17 @@ impl ConfirmationRequest {
         self.target.label.as_deref()
     }
 
-    pub fn approve(&self) -> InputApproval {
-        InputApproval(self.clone())
+    pub fn approve(self) -> InputApproval {
+        InputApproval { request: self, spent: AtomicBool::new(false) }
+    }
+
+    fn copy(&self) -> Self {
+        Self {
+            command_id: self.command_id.clone(),
+            gate: self.gate,
+            revision: self.revision,
+            target: self.target.clone(),
+        }
     }
 
     fn asks_the_same(&self, other: &Self) -> bool {
@@ -94,9 +105,13 @@ impl ConfirmationRequest {
     }
 }
 
-/// The user's approval of one [`ConfirmationRequest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InputApproval(ConfirmationRequest);
+/// The user's approval of one [`ConfirmationRequest`]. It covers its command's retries until a
+/// run goes ahead with it, and no run after that.
+#[derive(Debug)]
+pub struct InputApproval {
+    request: ConfirmationRequest,
+    spent: AtomicBool,
+}
 
 /// What running a command came to: a result, or a request for the user's confirmation before
 /// the command may run.
@@ -108,11 +123,13 @@ pub enum InputOutcome {
 
 /// When the gate checks a command: before any of its input goes out, when a missing approval
 /// is asked for, or between its events, when it refuses the rest of the command, since asking
-/// then would send its first events twice.
+/// then would send its first events twice. A check between events looks at the whole command
+/// (`Midway`) or at the one point a press or scroll tick lands on (`Point`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Moment {
     Start,
     Midway,
+    Point,
 }
 
 /// The approvals one command runs with, and the app its last passing check reached. Clones
@@ -125,8 +142,10 @@ pub(crate) struct Consent {
 
 impl Consent {
     pub(super) fn new(command_id: &str, approvals: &[InputApproval]) -> Self {
-        let approvals = approvals.iter().filter(|approval| approval.0.command_id == command_id);
-        Self { approvals: approvals.map(|approval| approval.0.clone()).collect(), last: Arc::default() }
+        let live = approvals
+            .iter()
+            .filter(|approval| approval.request.command_id == command_id && !approval.spent.load(Ordering::Acquire));
+        Self { approvals: live.map(|approval| approval.request.copy()).collect(), last: Arc::default() }
     }
 
     pub(super) fn arrive(&self, app: AppKey) {
@@ -166,10 +185,16 @@ impl Consent {
     }
 }
 
-/// Refuses a check before the command's first input that left an approval unused: the command
-/// no longer reaches the target, or no longer needs the gate, that the user approved, so it is
-/// not the command they approved. Checks between events look at one point and may leave some
-/// unused.
+/// Marks `command_id`'s approvals spent once a run went ahead with them.
+pub(super) fn spend(command_id: &str, approvals: &[InputApproval]) {
+    for approval in approvals.iter().filter(|approval| approval.request.command_id == command_id) {
+        approval.spent.store(true, Ordering::Release);
+    }
+}
+
+/// Refuses a whole-command check that left an approval unused: the command no longer reaches
+/// the target, or no longer needs the gate, that the user approved, so it is not the command
+/// they approved. A check of one point may leave some unused.
 pub(super) fn all_used(used: &[bool]) -> Result<(), PlatformError> {
     if used.iter().all(|&used| used) {
         Ok(())
