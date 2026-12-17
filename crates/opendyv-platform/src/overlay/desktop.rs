@@ -339,7 +339,7 @@ fn show(
             && surface.present(sheet, dirty)?
         {
             pending = None;
-            held = sheet.drawn();
+            held = sheet.has_drawings();
             if !held {
                 *shown = None;
             }
@@ -436,9 +436,18 @@ mod tests {
         cleared: bool,
         hides: bool,
     ) -> (Instant, Option<Instant>) {
+        shown_until_with(Arc::new(OverlayState::new()), drawings, presents, cleared, hides)
+    }
+
+    fn shown_until_with(
+        overlay: Arc<OverlayState>,
+        drawings: bool,
+        presents: Result<bool, &'static str>,
+        cleared: bool,
+        hides: bool,
+    ) -> (Instant, Option<Instant>) {
         use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle};
 
-        let overlay = Arc::new(OverlayState::new());
         if drawings {
             let mut fill = CommandBody::empty(CommandKind::Fill);
             fill.from = Some(CommandPoint { x: 0.25, y: 0.25 });
@@ -467,6 +476,18 @@ mod tests {
         let (started, hidden) = shown_until_hiding(true, Ok(true), false, true);
         let until = hidden.expect("the window showed drawings before it hid");
         assert!(until - started < TICK, "a hidden window counted as showing drawings: {:?}", until - started);
+    }
+
+    #[test]
+    fn a_notice_alone_is_never_handed_back_to_the_capturer() {
+        let noticed = || {
+            let overlay = Arc::new(OverlayState::new());
+            overlay.set_notice(Some(crate::overlay::OverlayNotice { title: "title".into(), detail: "detail".into() }));
+            overlay
+        };
+        assert_eq!(shown_until_with(noticed(), false, Ok(true), false, false).1, None);
+        assert_eq!(shown_until_with(noticed(), true, Ok(true), true, false).1, None);
+        assert!(shown_until_with(noticed(), true, Ok(true), false, false).1.is_some());
     }
 
     struct Hiding {

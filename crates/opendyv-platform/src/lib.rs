@@ -46,8 +46,8 @@ pub use linux_probe::{
     PortalScreenCastProbe, ReadinessCheck, ReadinessStatus, evaluate_platform_readiness, probe_ghost_readiness,
 };
 pub use overlay::{
-    AnnotationCapability, DesktopOverlay, OverlayDrawable, OverlayError, OverlayLink, OverlayOutcome, OverlayState,
-    probe_desktop_annotations,
+    AnnotationCapability, DesktopOverlay, OverlayDrawable, OverlayError, OverlayLink, OverlayNotice, OverlayOutcome,
+    OverlayState, probe_desktop_annotations,
 };
 pub use privacy::{
     ActiveReveal, AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, DesktopRect, EncodedMask,
