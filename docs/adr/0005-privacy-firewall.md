@@ -506,6 +506,38 @@ stream on their own. The service cannot lift it.
   it asked for, so no error is left in a caller's event queue. The X11
   tracker never sets `is_opaque`, because it cannot vouch that nothing
   shows through a window.
+- The Sway tracker is `SwayWindowTracker`. `from_env` uses the user's
+  `$SWAYSOCK`, and `new` takes a ghost's own IPC and Wayland sockets and
+  its display list. Each connection checks `SO_PEERCRED`: the IPC socket
+  and the Wayland display must belong to the same process, so a stale or
+  foreign `$SWAYSOCK` fails the reading. A reading is `GET_WORKSPACES` then
+  `GET_TREE` on one connection under a two-second deadline. When the two
+  disagree on which workspace each output shows, or a visible window sits
+  on a workspace no output shows, the tracker reads again, and after three
+  tries the reading fails.
+- A Sway window is a container with a `shell`. Its id is the container
+  id, its title the container name, and its class, instance, window type
+  and transient owner come from `window_properties` for an XWayland
+  window. Its bounds are `rect` grown upward by its title bar, which sway
+  leaves out of `rect`: `deco_rect.height`, times the number of siblings
+  when the parent is stacked. A hidden tab of a shown tabbed or stacked
+  parent counts as shown, with bounds equal to the title band, unless a
+  fullscreen window hides the titles. Fullscreen windows stack above
+  floating ones, which stack above tiled ones; hidden windows come last.
+- Sway focus is the view the tree marks `focused`, which follows one
+  seat. A layer-shell surface that takes the keyboard does not show in the tree,
+  so focus can name a window that has lost the keyboard to a launcher or
+  a lock screen. The display of a window on the user's session comes from
+  the display discovery the capturer uses, read again whenever sway's
+  output layout changes.
+- `WindowQuery::popups_known` says whether the tracker lists popups and
+  notifications. X11 does; Sway does not. When it is false, a shown
+  protected window protects the whole area of every shown workspace it
+  overlaps, or the context's display when it overlaps none, with reason
+  `unowned_popup`. A window protected only because it is opendyv's own
+  keeps its own bounds, because opendyv opens no popups. The notification
+  shield refuses such a reading with `NotificationsUntracked`, so a
+  session that has it on fails closed.
 - `PrivacyMaskProvider` is what `H264ScreenCapturer` masks with: the
   handle, the tracker's `WindowSnapshotPublisher`, and the session's
   `WindowScope`, which holds the known windows and the excluded workspaces
@@ -631,7 +663,13 @@ The check and the delivery are atomic only where the platform allows it:
 `WindowTrackingCapability` has three values. `Full` gives geometry,
 identity, stacking and focus. `IdentityOnly` gives identity and focus
 without geometry. `Unavailable { reason }` gives nothing.
-`opendyv doctor --json` reports it without prompting.
+`opendyv doctor --json` reports it without prompting, with the window
+`source` that produced it and the `limits` that source carries.
+`probe_window_tracking` picks the source from the session alone: an X11
+session reads the X server, a Wayland session with `$SWAYSOCK` reads sway
+IPC, and any other session is `Unavailable` with a fixed reason. The probe
+takes one bounded reading, so a source that fails reports `Unavailable`
+with the error.
 
 | Session | Window source | Capability | Pixel timing | Input check |
 | --- | --- | --- | --- | --- |
@@ -668,14 +706,20 @@ to it.
   whether or not it has focus, so a protected window that is visible on
   the output protects the whole output. `mask_notifications` is
   `Unavailable` and refuses to start; a region mask over the notification
-  corner is the alternative. Reads have a bounded timeout.
+  corner is the alternative. Reads have a bounded timeout. The doctor
+  lists both limits. A tab that holds a split container shows sway's
+  summary of it, such as `H[app app]`, in the tab bar. The tracker lists
+  only windows, so that tab title is not masked.
 - Ghost desktop: the tracker uses the ghost's own `sway-ipc.*.sock`, never
   the host's `$SWAYSOCK`. ADR-0004 keeps that socket away from confined
   branch applications; opendyv itself uses it. A ghost desktop has no
   physical pointer, and opendyv knows where its own pointer is, so the
   whole output is protected only while a protected window has focus or
   lies under the pointer. Otherwise the ghost keeps per-window masks. The
-  other Sway gaps apply.
+  other Sway gaps apply. #184 adds the constructor that takes the ghost's
+  sockets; #191 wires it into ghost sessions and adds the focus and
+  pointer relaxation. Until then a ghost tracker covers the whole output
+  as the user's session does.
 - GNOME, KDE and other Wayland compositors without a geometry IPC withhold
   global window positions from unprivileged clients. GNOME Shell's
   introspection interface and KWin scripting are not used. App, title,
@@ -683,7 +727,8 @@ to it.
   refuse to start before signaling, and the error names the alternatives:
   region masks and spotlight, the curtain, the portal window lens, or
   `--ghost`. X11 queries through XWayland never stand in for native
-  windows.
+  windows: a Wayland session without `$SWAYSOCK` is `Unavailable` even
+  when `DISPLAY` is set, and the probe gives the same answer every time.
 - `IdentityOnly` sessions refuse masking rules the same way. Keyboard focus
   rules may use the identity.
 - Windows: `EnumWindows` z-order, `DwmGetWindowAttribute` with
