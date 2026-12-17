@@ -975,8 +975,8 @@ App Lens (#187):
   have a window in it, and a workspace must be shown or hold a window. An
   app without `FIELD=` takes the first identity field, in `--deny-app`
   order, that one of its windows carries, since a lens holds one
-  `AppMatch`. A session without full window tracking, a ghost session
-  (whose tracker is not wired yet), and a session with `--no-video` stop
+  `AppMatch`. A session without full window tracking, a ghost session,
+  whose tracker is not wired yet, and a session with `--no-video` stop
   before signaling. The tracker then reads the windows on every refresh
   period while the lens lasts, whatever the policy needs.
 - The capture gets the executor's own slot, so the gate enforces the lens
