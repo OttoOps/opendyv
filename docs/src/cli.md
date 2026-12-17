@@ -262,7 +262,8 @@ session ends the run.
 
 While a session is active and no confirmation is waiting, `opendyv` reads stdin
 line by line. On Linux and macOS it drops control characters other than Tab
-from each line:
+from each line, along with any printable character the terminal's `stty`
+settings make a signal key:
 
 - `/clear`: clear active overlay annotations.
 - `/audio-clear`: flush `opendyv`'s queued assistant audio playback buffer
