@@ -95,6 +95,12 @@ pub(crate) trait InputGuard {
         self.check_cancelled()
     }
 
+    /// Checks before a button press or scroll tick, which lands where the pointer is: at `at`,
+    /// when the driver can read it.
+    fn before_pointer_event(&self, _at: Option<(i32, i32)>) -> Result<(), PlatformError> {
+        self.before_dispatch()
+    }
+
     fn before_restore_hold(&self) -> Result<(), PlatformError> {
         self.before_dispatch()
     }
@@ -240,7 +246,7 @@ pub(crate) trait InputDriver {
         direction: Direction,
         guard: &dyn InputGuard,
     ) -> Result<(), PlatformError> {
-        guard.before_dispatch()?;
+        guard.before_pointer_event(self.location().ok())?;
         self.button(button, direction)
     }
 
@@ -509,8 +515,16 @@ impl InputGuard for SessionInput<'_> {
         self.approval.map_or(Ok(()), Approval::confirm)
     }
 
+    fn before_pointer_event(&self, at: Option<(i32, i32)>) -> Result<(), PlatformError> {
+        self.before_dispatch()?;
+        match (self.approval, at) {
+            (Some(approval), Some(at)) => approval.confirm_at(at),
+            _ => Ok(()),
+        }
+    }
+
     fn text_graphemes(&self) -> usize {
-        if self.approval.is_some_and(Approval::per_grapheme) { 1 } else { TEXT_CHUNK_GRAPHEMES }
+        if self.approval.is_some_and(Approval::window_rules) { 1 } else { TEXT_CHUNK_GRAPHEMES }
     }
 
     fn before_restore_hold(&self) -> Result<(), PlatformError> {
@@ -924,11 +938,12 @@ impl WorkerState {
         }
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
         recheck_held_keys(driver, &mut self.held, &self.signal_keys);
+        let window_rules = self.gate.as_ref().is_some_and(|gate| gate.window_rules_active());
         #[cfg(target_os = "linux")]
         if let (Some(gate), Some(route)) = (&self.gate, &mut self.x11_pointer)
             && self.coord_mode == CoordMode::X11I16
             && x11_pointer::routes(cmd)
-            && gate.window_rules_active()
+            && window_rules
         {
             let input = GateInput {
                 coord_mode: self.coord_mode,
@@ -949,7 +964,7 @@ impl WorkerState {
                     pointer: Pointer::of(&*driver),
                     held: Held::of(&self.held, &*driver),
                 };
-                Approval::grant(gate, cmd, input).map(Some)
+                Approval::grant_for(gate, cmd, input, window_rules).map(Some)
             }
             None => Ok(None),
         };
@@ -1894,7 +1909,7 @@ fn scroll_by_tick(
     guard: &dyn InputGuard,
 ) -> Result<(), PlatformError> {
     for _ in 0..length.unsigned_abs() {
-        guard.before_dispatch()?;
+        guard.before_pointer_event(driver.location().ok())?;
         driver.scroll(length.signum(), axis)?;
     }
     Ok(())
@@ -2399,7 +2414,8 @@ mod tests {
         pub(super) location_reads: usize,
         pub(super) uncertain_hold: bool,
         pub(super) on_event: Option<Arc<dyn Fn() + Send + Sync>>,
-        track_cursor_on_abs: bool,
+        pub(super) cursor_after: Option<(usize, (i32, i32))>,
+        pub(super) track_cursor_on_abs: bool,
         unmapped_unicode_keys: Vec<char>,
         thread_ids: Vec<ThreadId>,
         in_tokio_runtime: Vec<bool>,
@@ -2417,6 +2433,11 @@ mod tests {
             self.events.push(event);
             if let Some(on_event) = &self.on_event {
                 on_event();
+            }
+            if let Some((count, cursor)) = self.cursor_after
+                && self.events.len() == count
+            {
+                self.cursor = cursor;
             }
             if let Some((count, live)) = &self.disconnect_after
                 && self.events.len() == *count
