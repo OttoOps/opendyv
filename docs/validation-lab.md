@@ -223,8 +223,14 @@ to `run` and `mcp` so WebRTC uses only host candidates.
    display and ready capture, input and authentication. The runner checks
    `auth.source` for `env_var`. On X11 it expects physical coordinates,
    XTEST and `enigo`. On Wayland it expects logical coordinates, a reachable
-   EIS socket and `linux_wayland_portal`. The video checks below exercise
-   the capture backend.
+   EIS socket and `linux_wayland_portal`. `privacy.window_tracking` must be
+   `full`, from `x11` with no limits on X11 and from `sway` with its two
+   limits on Wayland. On Wayland the runner then runs `doctor` twice
+   without `SWAYSOCK`, which must both report `unavailable` with the same
+   reason, naming `--ghost` among the alternatives, and once with
+   `SWAYSOCK` pointing at a socket another process serves, which must be
+   refused as another compositor's. The video checks below exercise the
+   capture backend.
 2. **`opendyv probe`** requests `tbo/primary` and then `wham/usage`. Two
    HTTP 200 responses must produce the synthetic model and plan and exit
    zero. The mock then returns 401, 403 and 429 on each endpoint in turn
@@ -406,6 +412,36 @@ the tracker and resolves a policy that denies the front window.
   checks that it takes focus and moves above the front window, then
   minimizes it with `xdotool` and checks that the reading still lists it
   with `is_visible` false and `is_minimized` true.
+
+## Sway window tracking
+
+The Wayland session checks `SwayWindowTracker` through the session's own
+`SWAYSOCK`. A fixture process opens two Wayland windows with the app IDs
+`opendyv-tracker-back` and `opendyv-tracker-front`, each filled with one
+color. Sway's `for_window` rules make both floating and move them to fixed
+positions, the back one with a 4-pixel border and the front one with a
+title bar over a 3-pixel border, in border colors that differ between
+the focused window and the others. A `probe-windows` subprocess reads the
+windows through the tracker and resolves a policy that denies the front
+app.
+
+- Each window starts where sway moved it, and a `grim` capture shows its
+  border color on every edge of its bounds, its fill in the middle and
+  neither just outside them. Measured in from the edges, the back
+  window's bounds hold its 4-pixel border, and the front window's hold
+  its border and its whole title bar.
+- The app ID, title, process ID and executable match the fixture. Both
+  windows are on workspace 1, the shown workspace covers the output, and
+  each window's display is the primary display.
+- The front window has focus and is above the back window. After the
+  runner focuses the back window with `swaymsg`, it takes focus and moves
+  above the front one.
+- The front window is protected as a denied app. Because sway lists no
+  popups, the policy also masks the whole output with the reason
+  `unowned_popup`.
+- After the runner moves the front window to workspace 2, it is hidden
+  but still protected, the output is no longer covered, and only
+  workspace 1 is shown.
 
 ## GUI, capture and input checks
 

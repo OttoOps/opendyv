@@ -122,6 +122,7 @@ pub fn start_target(supervisor: &mut Supervisor, context: &Context, invert: bool
 
 pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     let (runtime, mut input, _portal_relay) = start(supervisor, context)?;
+    crate::sway_windows::verify(supervisor, context)?;
     crate::gui::verify(supervisor, context, capture_screen, close_gui)?;
     let (mut log, barrier_sock) = start_target(supervisor, context, false)?;
     let capture = supervisor.dir().join("capture-wayland.ppm");
@@ -150,6 +151,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     supervisor.set_env("LIBEI_SOCKET", eis_socket_name);
 
     crate::e2e::doctor(supervisor, context, DisplayServer::Wayland)?;
+    crate::e2e::doctor_without_sway_ipc(supervisor, context)?;
     let (doctor_conns, _) = eis_bridge.sync_snapshot(supervisor, context.timeout)?;
     ensure!(doctor_conns > 0, "doctor did not probe the lab EIS socket");
 

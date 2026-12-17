@@ -11,6 +11,8 @@ mod input_verify;
 #[cfg(target_os = "linux")]
 mod supervisor;
 #[cfg(target_os = "linux")]
+mod sway_windows;
+#[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
 mod windows;
@@ -172,6 +174,8 @@ mod linux {
         ProbeWindows,
         #[value(name = "window-fixture", hide = true)]
         WindowFixture,
+        #[value(name = "sway-window-fixture", hide = true)]
+        SwayWindowFixture,
     }
 
     impl Session {
@@ -187,6 +191,7 @@ mod linux {
                 Session::ProbeDiagnostics => "probe-diagnostics",
                 Session::ProbeWindows => "probe-windows",
                 Session::WindowFixture => "window-fixture",
+                Session::SwayWindowFixture => "sway-window-fixture",
             }
         }
 
@@ -199,7 +204,8 @@ mod linux {
                 | Session::ProbeInput
                 | Session::ProbeDiagnostics
                 | Session::ProbeWindows
-                | Session::WindowFixture => &[],
+                | Session::WindowFixture
+                | Session::SwayWindowFixture => &[],
             }
         }
     }
@@ -999,6 +1005,9 @@ mod linux {
         if args.session == Session::WindowFixture {
             return crate::windows::run_fixture(args.fixture_out.as_deref(), args.fixture_wm);
         }
+        if args.session == Session::SwayWindowFixture {
+            return crate::sway_windows::run_fixture(args.fixture_out.as_deref());
+        }
         if args.session == Session::ProbeInput {
             let Some(socket) = args.control_socket.as_deref() else {
                 eprintln!("probe-input requires --control-socket");
@@ -1080,7 +1089,8 @@ mod linux {
                 | Session::ProbeInput
                 | Session::ProbeDiagnostics
                 | Session::ProbeWindows
-                | Session::WindowFixture => unreachable!("handled before supervisor setup"),
+                | Session::WindowFixture
+                | Session::SwayWindowFixture => unreachable!("handled before supervisor setup"),
             }
         });
         let cleanup = supervisor.as_mut().map(Supervisor::shutdown).unwrap_or_default();

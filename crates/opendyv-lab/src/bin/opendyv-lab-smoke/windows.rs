@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use opendyv_platform::{
-    AppMatch, AppRule, KnownWindows, PrivacyPolicy, ProtectedSet, ResolveContext, RuleMode, RuleScope, WindowQuery,
-    WindowSnapshot, WindowTracker, X11WindowTracker, primary_display,
+    AppMatch, AppRule, KnownWindows, PrivacyPolicy, ProtectedSet, ResolveContext, RuleMode, RuleScope,
+    SwayWindowTracker, WindowQuery, WindowSnapshot, WindowTracker, X11WindowTracker, primary_display,
 };
 use serde::{Deserialize, Serialize};
 use x11rb::connection::Connection;
@@ -21,6 +21,7 @@ use crate::supervisor::{Supervisor, deadline};
 use crate::{Context, HEIGHT, WIDTH, probe_displays};
 
 const DENIED_CLASS: &str = "tracker-front";
+pub const DENIED_APP_ID: &str = "opendyv-tracker-front";
 const MENU: (i16, i16, u16, u16) = (450, 300, 120, 90);
 const BACK: (i16, i16, u16, u16) = (200, 150, 400, 300);
 const FRONT: (i16, i16, u16, u16) = (400, 250, 400, 300);
@@ -40,9 +41,11 @@ pub struct Fixture {
 pub struct WindowsProbe {
     pub capability: String,
     pub focus_known: bool,
+    pub popups_known: bool,
     pub shown_workspaces: Vec<(String, Rect)>,
     pub windows: Vec<ProbedWindow>,
     pub protected: Vec<(u64, String)>,
+    pub output_masks: Vec<(Rect, String)>,
 }
 
 pub type Rect = (i32, i32, u32, u32);
@@ -50,6 +53,7 @@ pub type Rect = (i32, i32, u32, u32);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbedWindow {
     pub id: u64,
+    pub app_id: Option<String>,
     pub wm_class: Option<String>,
     pub wm_instance: Option<String>,
     pub title: Option<String>,
@@ -69,6 +73,17 @@ pub struct ProbedWindow {
 }
 
 impl WindowsProbe {
+    pub fn app(&self, app_id: &str) -> Result<&ProbedWindow> {
+        self.windows
+            .iter()
+            .find(|window| window.app_id.as_deref() == Some(app_id))
+            .with_context(|| format!("no window has app_id {app_id:?} in the tracker's reading: {self:#?}"))
+    }
+
+    pub fn protection_of(&self, id: u64) -> Option<&str> {
+        self.protected.iter().find(|(window, _)| *window == id).map(|(_, reason)| reason.as_str())
+    }
+
     fn window(&self, id: u32) -> Result<&ProbedWindow> {
         self.windows
             .iter()
@@ -77,10 +92,10 @@ impl WindowsProbe {
     }
 
     fn protection(&self, id: u32) -> Option<&str> {
-        self.protected.iter().find(|(window, _)| *window == u64::from(id)).map(|(_, reason)| reason.as_str())
+        self.protection_of(u64::from(id))
     }
 
-    fn focused(&self) -> Vec<u64> {
+    pub fn focused(&self) -> Vec<u64> {
         self.windows.iter().filter(|window| window.is_focused).map(|window| window.id).collect()
     }
 }
@@ -102,17 +117,25 @@ pub fn run_probe_windows() -> ExitCode {
 }
 
 fn probe() -> Result<WindowsProbe> {
-    let query = X11WindowTracker::new(None).query().map_err(anyhow::Error::msg)?;
+    let query = match std::env::var_os("SWAYSOCK") {
+        Some(_) => SwayWindowTracker::from_env().map_err(anyhow::Error::msg)?.query(),
+        None => X11WindowTracker::new(None).query(),
+    }
+    .map_err(anyhow::Error::msg)?;
     let probe_query = query.clone();
     let snapshot = WindowSnapshot::new(1, query).context("the tracker's reading is not a valid snapshot")?;
-    let rule = AppRule {
-        id: "deny-tracker-front".into(),
+    let deny = |id: &str, matcher: AppMatch| AppRule {
+        id: id.into(),
         label: "Tracker front".into(),
         mode: RuleMode::Deny,
-        matcher: AppMatch { wm_class: Some(DENIED_CLASS.into()), ..AppMatch::default() },
+        matcher,
         scope: RuleScope::Session,
     };
-    let policy = PrivacyPolicy { app_rules: vec![rule], ..PrivacyPolicy::default() };
+    let rules = vec![
+        deny("deny-tracker-front-class", AppMatch { wm_class: Some(DENIED_CLASS.into()), ..AppMatch::default() }),
+        deny("deny-tracker-front-app", AppMatch { app_id: Some(DENIED_APP_ID.into()), ..AppMatch::default() }),
+    ];
+    let policy = PrivacyPolicy { app_rules: rules, ..PrivacyPolicy::default() };
     let known = KnownWindows::seeded_from(&snapshot);
     let excluded = BTreeSet::new();
     let display = primary_display().context("cannot read the primary display")?;
@@ -132,11 +155,28 @@ fn probe() -> Result<WindowsProbe> {
         .filter_map(|window| set.window(window.id).map(|protection| (window.id.0, protection.reason)))
         .map(|(id, reason)| Ok((id, serde_json::to_value(reason)?.as_str().unwrap_or_default().to_owned())))
         .collect::<Result<_>>()?;
-    describe(probe_query, protected)
+    let output_masks = set
+        .rects()
+        .iter()
+        .filter(|protected| protected.window.is_none())
+        .map(|protected| {
+            let reason = serde_json::to_value(protected.protection.reason)?;
+            Ok((bounds(protected.rect), reason.as_str().unwrap_or_default().to_owned()))
+        })
+        .collect::<Result<_>>()?;
+    describe(probe_query, protected, output_masks)
 }
 
-fn describe(query: WindowQuery, protected: Vec<(u64, String)>) -> Result<WindowsProbe> {
-    let rect = |r: opendyv_platform::WindowRect| (r.x, r.y, r.width, r.height);
+fn bounds(r: opendyv_platform::WindowRect) -> Rect {
+    (r.x, r.y, r.width, r.height)
+}
+
+fn describe(
+    query: WindowQuery,
+    protected: Vec<(u64, String)>,
+    output_masks: Vec<(Rect, String)>,
+) -> Result<WindowsProbe> {
+    let rect = bounds;
     let capability = serde_json::to_value(&query.capability)?["capability"].as_str().unwrap_or_default().to_owned();
     let windows = query
         .windows
@@ -145,6 +185,7 @@ fn describe(query: WindowQuery, protected: Vec<(u64, String)>) -> Result<Windows
             Ok(ProbedWindow {
                 id: window.id.0,
                 window_type: serde_json::to_value(window.window_type)?.as_str().unwrap_or_default().to_owned(),
+                app_id: window.app_id,
                 wm_class: window.wm_class,
                 wm_instance: window.wm_instance,
                 title: window.title,
@@ -166,6 +207,7 @@ fn describe(query: WindowQuery, protected: Vec<(u64, String)>) -> Result<Windows
     Ok(WindowsProbe {
         capability,
         focus_known: query.focus_known,
+        popups_known: query.popups_known,
         shown_workspaces: query
             .shown_workspaces
             .into_iter()
@@ -173,10 +215,11 @@ fn describe(query: WindowQuery, protected: Vec<(u64, String)>) -> Result<Windows
             .collect(),
         windows,
         protected,
+        output_masks,
     })
 }
 
-fn probe_windows(supervisor: &mut Supervisor, until: Instant) -> Result<WindowsProbe> {
+pub fn probe_windows(supervisor: &mut Supervisor, until: Instant) -> Result<WindowsProbe> {
     let exe = std::env::current_exe().context("cannot locate opendyv-lab-smoke for the window probe")?;
     let output = supervisor.run_named("probe-windows", exe, ["probe-windows"], until)?;
     serde_json::from_slice(&output.stdout).context("cannot parse the window probe JSON")
@@ -321,6 +364,10 @@ pub fn verify(supervisor: &mut Supervisor, context: &Context, managed: bool) -> 
 
 fn check_common(fixture: &Fixture, probe: &WindowsProbe, display: u32) -> Result<()> {
     ensure!(probe.capability == "full", "expected a full X11 reading, got {:?}", probe.capability);
+    ensure!(
+        probe.popups_known && probe.output_masks.is_empty(),
+        "X11 lists its popups, so no protected window covers an output: {probe:?}"
+    );
     for (id, instance, title) in
         [(fixture.back, "tracker-back", "Tracker back"), (fixture.front, DENIED_CLASS, "Tracker front")]
     {
