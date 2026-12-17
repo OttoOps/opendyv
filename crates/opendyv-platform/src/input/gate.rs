@@ -84,6 +84,7 @@ impl BlockReason {
             | ProtectionReason::ExcludedWorkspace
             | ProtectionReason::ExcludedDisplay
             | ProtectionReason::MaskedRegion => Self::MaskedRegion,
+            ProtectionReason::OutsideLens => Self::OutsideGeofence,
         }
     }
 }
@@ -815,10 +816,10 @@ impl View {
         let Some(lens) = &self.lens else { return Ok(()) };
         let fresh =
             self.snapshot.as_ref().filter(|snapshot| !snapshot.is_failed() && snapshot.age(self.now) <= self.max_age);
-        let Some(Ok(focused)) = fresh.map(|snapshot| snapshot.focused()) else {
+        let Some((snapshot, Ok(focused))) = fresh.map(|snapshot| (snapshot, snapshot.focused())) else {
             return blocked(BlockReason::WindowTrackingUnavailable);
         };
-        if focused.is_some_and(|window| lens.target().holds(window)) {
+        if focused.is_some_and(|window| lens.holds_in(window, snapshot.windows())) {
             return Ok(());
         }
         self.note(Some(LENS_LABEL.into()), focused);
@@ -890,9 +891,10 @@ impl View {
         let fresh = self.snapshot.as_ref().filter(|snapshot| snapshot.check_fresh(self.now, self.max_age).is_ok());
         let Some(snapshot) = fresh else { return blocked(BlockReason::WindowTrackingUnavailable) };
         let mut above = Vec::new();
-        for window in snapshot.windows().iter().filter(|window| window.is_shown()) {
+        let windows = snapshot.windows();
+        for (window, held) in windows.iter().zip(lens.held(windows)).filter(|(window, _)| window.is_shown()) {
             let Some(span) = path.clip(bounds(window.bounds)) else { continue };
-            if !lens.target().holds(window) && !path.covered_by(span, above.iter().copied()) {
+            if !held && !path.covered_by(span, above.iter().copied()) {
                 return outside(Some(window));
             }
             above.push(bounds(window.bounds));
@@ -2510,6 +2512,72 @@ mod tests {
 
             gated.fail_windows("tracker gone");
             refused(&gated.line("click 400,200").await, "window_tracking_unavailable");
+        }
+
+        #[tokio::test]
+        async fn a_foreign_window_over_the_lens_is_masked_in_the_video_and_takes_no_click() {
+            use openh264::decoder::Decoder;
+
+            use crate::capture::H264ScreenCapturer;
+
+            const MAGENTA: [u8; 4] = [255, 0, 255, 255];
+            let (gated, slot) = lensed(false);
+            let over = WindowInfo { z_index: 0, ..window(9, VAULT, VAULT_TITLE, (300, 200, 200, 100)) };
+            let shown = vec![over.clone(), focused(editor())];
+            gated.show(shown.clone());
+            let display = test_display();
+            let (width, height) = (display.width as usize, display.height as usize);
+            let mut rgba = Vec::with_capacity(width * height * 4);
+            for y in 0..height as i32 {
+                for x in 0..width as i32 {
+                    let on_vault = over.bounds.contains(x + display.x, y + display.y);
+                    rgba.extend_from_slice(&if on_vault { MAGENTA } else { [128, 128, 128, 255] });
+                }
+            }
+            let mut capturer = H264ScreenCapturer::from_rgba_frames(display, vec![rgba], 1920, 4).unwrap();
+            capturer.set_privacy(Arc::clone(&gated.provider));
+            capturer.set_lens(Arc::clone(&slot));
+            let done = AtomicBool::new(false);
+            let frame = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        gated.windows.publish_query(query(shown.clone()));
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                });
+                let frame = capturer.capture_and_encode();
+                done.store(true, Ordering::SeqCst);
+                frame
+            })
+            .unwrap();
+
+            assert_eq!((frame.width, frame.height), (1000, 800));
+            let mut decoder = Decoder::new().unwrap();
+            let yuv = decoder.decode(&frame.annex_b).unwrap().expect("a decodable frame");
+            let mut rgb = vec![0; 1000 * 800 * 3];
+            yuv.write_rgb8(&mut rgb);
+            let pixel = |x: usize, y: usize| &rgb[(y * 1000 + x) * 3..(y * 1000 + x) * 3 + 3];
+            let magenta = rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|[r, g, b]| r.saturating_sub(*g) > 48 && b.saturating_sub(*g) > 48)
+                .count();
+            assert_eq!(magenta, 0, "the foreign window never reaches the video");
+            for (x, y) in [(310, 210), (500, 300), (690, 390)] {
+                assert!(pixel(x, y).iter().all(|&channel| channel < 48), "lens pixel ({x}, {y}) is masked");
+            }
+            for (x, y) in [(100, 600), (900, 100), (50, 50)] {
+                assert!(pixel(x, y).iter().all(|&channel| channel > 96), "lens pixel ({x}, {y}) shows the editor");
+            }
+            let mask = gated.provider.health().frame_mask().unwrap();
+            assert!(mask.masks_point(350.0, 250.0));
+
+            gated.hold_shift().await;
+            refused(&gated.line("click 400,300").await, "outside_geofence");
+            assert_eq!(gated.take_events(), SHIFT_HELD, "the click on the masked overlap reaches no driver");
+            assert!(gated.line("click 100,600").await.ok);
+            assert_eq!(moves(&gated.take_events()), [(200, 400)]);
         }
 
         #[tokio::test]

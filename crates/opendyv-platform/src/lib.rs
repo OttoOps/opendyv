@@ -39,7 +39,7 @@ pub use input::{
     BlockDetail, BlockReason, ConfirmationRequest, DesktopCommandExecutor, ExecutorConfig, FOCUS_SETTLE, InputApproval,
     InputBackendKind, InputOutcome, InputPrivacy, detect_input_backend,
 };
-pub use lens::{Lens, LensError, LensSlot, LensTarget, LensTransform};
+pub use lens::{Lens, LensError, LensScope, LensSlot, LensTarget, LensTransform};
 pub use linux_probe::{
     GhostReadiness, LinuxAudioProbe, LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe,
     LinuxSessionProbe, LinuxUinputProbe, LinuxX11Probe, LinuxYdotoolProbe, PlatformReadiness, PortalRemoteDesktopProbe,
