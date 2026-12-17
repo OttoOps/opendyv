@@ -1700,6 +1700,19 @@ impl DesktopCommandExecutor {
         };
 
         if self.config.dry_run || self.backend == InputBackendKind::DryRun {
+            // Share syntax checks with dispatch without opening a device or consulting the layout.
+            match cmd.kind {
+                CommandKind::Press => {
+                    parse_press_command(cmd)?;
+                }
+                CommandKind::Hold => {
+                    parse_hold_command(cmd)?;
+                }
+                CommandKind::Hotkey => {
+                    parse_hotkey_command(cmd)?;
+                }
+                _ => {}
+            }
             info!("[dry-run] would execute {}", command_kind_label(&cmd.kind));
             self.commit(consent);
             return Ok(Some("dry-run".into()));
@@ -2197,26 +2210,11 @@ fn execute_on_driver(
             }
         }
         CommandKind::Press => {
-            let key_name = cmd
-                .key
-                .as_deref()
-                .or(cmd.character.as_deref())
-                .ok_or_else(|| PlatformError::Input("missing key in press command".into()))?;
-            let key = parse_key(key_name)?;
+            let key = parse_press_command(cmd)?;
             click_key(driver, held, key, guard)?;
         }
         CommandKind::Hold => {
-            let key_name = cmd.key.as_deref().or(cmd.character.as_deref());
-            let input = match (cmd.button.as_deref(), key_name) {
-                (Some(_), Some(_)) => {
-                    return Err(PlatformError::Input("hold command cannot specify both button and key".into()));
-                }
-                (Some(btn), None) => HeldInput::Button(parse_mouse_button(Some(btn))?),
-                (None, Some(key)) => HeldInput::Key(parse_key(key)?),
-                (None, None) => {
-                    return Err(PlatformError::Input("missing button or key in hold command".into()));
-                }
-            };
+            let input = parse_hold_command(cmd)?;
             let already_held = held
                 .items
                 .iter()
@@ -2232,12 +2230,7 @@ fn execute_on_driver(
             release_all_on_driver(driver, held, ReleasePassKind::Standard)?;
         }
         CommandKind::Hotkey => {
-            let seq = cmd
-                .name
-                .as_deref()
-                .or(cmd.key.as_deref())
-                .ok_or_else(|| PlatformError::Input("missing hotkey sequence".into()))?;
-            let parts = parse_hotkey_sequence(seq)?;
+            let parts = parse_hotkey_command(cmd)?;
             let (&final_key, modifiers) =
                 parts.split_last().ok_or_else(|| PlatformError::Input("empty hotkey".into()))?;
 
@@ -2429,6 +2422,38 @@ fn parse_click_count(action: Option<&str>) -> u8 {
     }
 }
 
+fn parse_press_command(cmd: &CommandBody) -> Result<Key, PlatformError> {
+    let key_name = cmd
+        .key
+        .as_deref()
+        .or(cmd.character.as_deref())
+        .ok_or_else(|| PlatformError::Input("missing key in press command".into()))?;
+    parse_key(key_name)
+}
+
+fn parse_hold_command(cmd: &CommandBody) -> Result<HeldInput, PlatformError> {
+    let key_name = cmd.key.as_deref().or(cmd.character.as_deref());
+    Ok(match (cmd.button.as_deref(), key_name) {
+        (Some(_), Some(_)) => {
+            return Err(PlatformError::Input("hold command cannot specify both button and key".into()));
+        }
+        (Some(btn), None) => HeldInput::Button(parse_mouse_button(Some(btn))?),
+        (None, Some(key)) => HeldInput::Key(parse_key(key)?),
+        (None, None) => {
+            return Err(PlatformError::Input("missing button or key in hold command".into()));
+        }
+    })
+}
+
+fn parse_hotkey_command(cmd: &CommandBody) -> Result<Vec<Key>, PlatformError> {
+    let seq = cmd
+        .name
+        .as_deref()
+        .or(cmd.key.as_deref())
+        .ok_or_else(|| PlatformError::Input("missing hotkey sequence".into()))?;
+    parse_hotkey_sequence(seq)
+}
+
 fn parse_hotkey_sequence(seq: &str) -> Result<Vec<Key>, PlatformError> {
     let trimmed = seq.trim();
     if trimmed.is_empty() {
@@ -2440,7 +2465,12 @@ fn parse_hotkey_sequence(seq: &str) -> Result<Vec<Key>, PlatformError> {
         if part.is_empty() {
             return Err(PlatformError::Input(format!("empty key in hotkey sequence: {seq}")));
         }
-        parts.push(parse_key(part)?);
+        let key = parse_key(part)?;
+        // Compare translated keys: e.g. cmd means Control off macOS and Meta on macOS.
+        if is_modifier_key(key) && parts.contains(&key) {
+            return Err(PlatformError::Input("duplicate modifier in hotkey".into()));
+        }
+        parts.push(key);
     }
     Ok(parts)
 }
@@ -3300,6 +3330,31 @@ mod tests {
         assert_eq!(state.lock().unwrap().events.len(), 1, "only the held Control reached the desktop");
         exec.shutdown().await.unwrap();
         assert!(changes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_rejects_invalid_key_names_without_initializing_input() {
+        let (exec, state, factory_called) = mock_executor(true);
+        for line in ["press not_a_key", "hold not_a_key", "hotkey ctrl+not_a_key", "hotkey alt++tab"] {
+            let result = exec.execute("invalid", &parse_dsl_line(line).unwrap()).await;
+            assert!(!result.ok, "dry-run accepted {line}");
+        }
+        assert!(!factory_called.load(Ordering::SeqCst));
+        assert!(state.lock().unwrap().events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn duplicate_hotkey_modifiers_are_rejected_before_any_key_is_sent() {
+        for dry_run in [false, true] {
+            let (exec, state, _) = mock_executor(dry_run);
+            for line in ["hotkey ctrl+control+f", "hotkey Alt+option", "hotkey shift+ctrl+SHIFT+a"] {
+                let result = exec.execute("duplicate", &parse_dsl_line(line).unwrap()).await;
+                assert!(!result.ok, "accepted {line} (dry_run={dry_run})");
+            }
+            assert!(state.lock().unwrap().events.is_empty());
+        }
+        assert_eq!(parse_hotkey_sequence("ctrl+cmd+f").is_ok(), cfg!(target_os = "macos"));
+        assert_eq!(parse_hotkey_sequence("super+cmd+f").is_err(), cfg!(target_os = "macos"));
     }
 
     #[tokio::test]
