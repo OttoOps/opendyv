@@ -1146,7 +1146,7 @@ fn send_all_with_fds(fd: RawFd, data: &[u8], fds: &[OwnedFd], stop: &AtomicBool)
     Ok(())
 }
 
-fn keep_wireplumber_off_devices(config_home: &Path) -> Result<()> {
+pub(crate) fn keep_wireplumber_off_devices(config_home: &Path) -> Result<()> {
     let config = config_home.join("wireplumber");
     for (dir, text) in [
         (

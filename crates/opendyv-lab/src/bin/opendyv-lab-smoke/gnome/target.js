@@ -35,6 +35,15 @@ app.connect('activate', () => {
             pointer: (seat & Gdk.SeatCapabilities.POINTER) !== 0,
         });
     });
+    const motion = new Gtk.EventControllerMotion();
+    motion.connect('motion', (_controller, x, y) => write({event: 'motion', x, y}));
+    area.add_controller(motion);
+    const click = new Gtk.GestureClick({button: 0});
+    for (const signal of ['pressed', 'released']) {
+        click.connect(signal, (gesture, _presses, x, y) =>
+            write({event: signal, button: gesture.get_current_button(), x, y}));
+    }
+    area.add_controller(click);
     window.set_child(area);
     window.fullscreen();
     window.present();
