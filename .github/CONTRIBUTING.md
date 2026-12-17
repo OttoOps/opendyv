@@ -239,6 +239,102 @@ code tests were needed.
 Discuss the code and its behavior respectfully. Be specific when reporting a
 problem or suggesting a change, and allow time for maintainer review.
 
+### Agent-opened pull requests
+
+GitHub blocks a pull request's submitter from choosing **Approve** or
+**Request changes** on their own pull request. Because changes under `.github/`,
+`AGENTS.md`, and CodeRabbit configuration require code-owner approval from
+`.github/CODEOWNERS`, an agent pull request opened under a maintainer's
+personal GitHub login prevents that maintainer from completing formal review.
+
+Commits on an agent-opened pull request carry the human contributor's
+configured Git author and authorized DCO `Signed-off-by` trailer, as described
+in [Contributor signoff](#contributor-signoff). The pull request on GitHub must
+be submitted by the `ottoops-agents` GitHub App. Each GitHub query reports
+that bot identity in its own format: GraphQL `viewer.login` and REST
+`pulls/<number>` `.user.login` report `ottoops-agents[bot]` (with REST
+`.user.type` as `Bot`), GraphQL `pullRequest.author` reports `login` as
+`ottoops-agents` with `__typename` as `Bot`, and `gh pr view --json author`
+reports `login` as `app/ottoops-agents` with `is_bot` as `true`.
+
+Wrong-author pull requests happen when an agent bypasses the App-routed `gh`
+path:
+
+- Calling a server-side MCP or IDE pull request tool such as
+  `pull_request_create`, directly or through a wrapper, runs outside the agent
+  shell's `gh` shim and uses whatever GitHub credential the server holds, which
+  submits under a human login when the server is authenticated as a human
+  account.
+- Running `gh` in a PTY-backed agent shell with `GH_PROMPT_DISABLED` unset and
+  no `remote.<name>.gh-resolved` Git config entry can cause a `gh` shim that
+  defers interactive remote selection to fall through to a personal `gh` login
+  when the repository is inferred from the working directory.
+- Leaving `GH_TOKEN` or `GITHUB_TOKEN` set to a personal token overrides the
+  `gh` shim.
+
+Follow this bot-only submission sequence for every agent-opened pull request:
+
+1. **Verify the bot identity on the creation path before opening.** Check that
+   `GH_TOKEN` and `GITHUB_TOKEN` do not inject a human token, then query
+   GraphQL `viewer` through the same `gh` binary, non-interactive flags, and
+   explicit repository that `gh pr create` will use:
+
+   ```sh
+   GH_PROMPT_DISABLED=1 GH_REPO=OttoOps/opendyv \
+     gh api graphql -f query='{ viewer { login } }' --jq .data.viewer.login < /dev/null
+   ```
+
+   Require the exact output `ottoops-agents[bot]`. A generic HTTP 403 from
+   `gh api user` (`Resource not accessible by integration`) proves only that
+   the endpoint refused the credential; it does not identify which bot or app
+   owns the token, and it says nothing about a separate MCP tool. A successful
+   `git push` proves only that Git had push credentials, such as SSH keys or a
+   Git credential helper; it does not identify which GitHub account will submit
+   the pull request.
+
+   Stop before creating the pull request if the `viewer` query returns anything
+   other than `ottoops-agents[bot]`, exits nonzero, or cannot be run on the
+   tool you are required to use. Report the blocker instead. Never open a test
+   pull request to check which account is active, and never fall back to a
+   human GitHub account.
+
+2. **Open the pull request through the verified `gh` path.** Do not use
+   `pull_request_create` or another server-side creation tool unless you can
+   verify that tool itself submits as `ottoops-agents[bot]`. Push the branch,
+   then open the pull request with `GH_PROMPT_DISABLED=1`, explicit
+   `--repo OttoOps/opendyv`, and `< /dev/null`:
+
+   ```sh
+   GH_PROMPT_DISABLED=1 gh pr create \
+     --repo OttoOps/opendyv \
+     --base main \
+     --head <branch> \
+     --title "<Conventional Commit title>" \
+     --body-file <body-file> < /dev/null
+   ```
+
+   Pass `GH_PROMPT_DISABLED=1`, an explicit repository (`--repo OttoOps/opendyv`
+   or `GH_REPO=OttoOps/opendyv`), and `< /dev/null` on follow-up `gh` write
+   commands in PTY-backed agent shells, such as `gh api graphql` review-thread
+   replies or `gh pr edit`, so they stay on the App token.
+
+3. **Verify the resulting pull request author immediately.** Read the created
+   pull request back through `gh`:
+
+   ```sh
+   GH_PROMPT_DISABLED=1 gh pr view <number> --repo OttoOps/opendyv \
+     --json author --jq '{login: .author.login, is_bot: .author.is_bot}' < /dev/null
+   ```
+
+   Confirm `login` is `"app/ottoops-agents"` and `is_bot` is `true`. The REST
+   endpoint `repos/OttoOps/opendyv/pulls/<number>` reports `.user.login` as
+   `"ottoops-agents[bot]"` and `.user.type` as `"Bot"`, and GraphQL
+   `pullRequest.author` reports `login` as `"ottoops-agents"` with `__typename`
+   as `"Bot"`. Because the bot submits the pull request, a human maintainer
+   remains eligible to submit **Approve** or **Request changes** on GitHub. If
+   the created pull request shows a human login, stop and report the mismatch
+   immediately.
+
 ## AI review
 
 Merging into `main` needs the `ai-review` status to pass. The `ai-review gate`
