@@ -259,7 +259,8 @@ session ends the run.
   to skip saving. In `gui` the flag fills in the path for you.
 
 While a session is active and no confirmation is waiting, `opendyv` reads stdin
-line by line:
+line by line. On Linux and macOS it drops control characters other than Tab
+from each line:
 
 - `/clear`: clear active overlay annotations.
 - `/audio-clear`: flush `opendyv`'s queued assistant audio playback buffer
