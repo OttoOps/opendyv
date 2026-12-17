@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.0](https://github.com/OttoOps/opendyv/compare/v0.34.0...v0.35.0) - 2026-12-17
+
+### Added
+
+- *(app)* add launcher curtain button and hotkey
+
+### Fixed
+
+- *(app)* extend the curtain to batches and forks
+- *(app)* never drop a keyframe on a full queue
+- *(platform)* send an IDR when the curtain lowers
+- *(platform)* release held input on curtain raise
+- *(platform)* make lens revisions process-unique
+- *(platform)* refuse lens keys before first frame
+
 ## [0.34.0](https://github.com/OttoOps/opendyv/compare/v0.33.0...v0.34.0) - 2026-12-17
 
 ### Added
