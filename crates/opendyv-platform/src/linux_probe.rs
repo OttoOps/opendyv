@@ -21,6 +21,8 @@ use crate::input::InputBackendKind;
 #[cfg(any(target_os = "linux", test))]
 const SOURCE_TYPE_MONITOR: u32 = 1;
 #[cfg(any(target_os = "linux", test))]
+const SOURCE_TYPE_WINDOW: u32 = 2;
+#[cfg(any(target_os = "linux", test))]
 const DEVICE_TYPE_KEYBOARD: u32 = 1;
 #[cfg(any(target_os = "linux", test))]
 const DEVICE_TYPE_POINTER: u32 = 2;
@@ -113,6 +115,8 @@ pub struct PortalScreenCastProbe {
     pub present: bool,
     pub version: Option<u32>,
     pub supports_monitor_source: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_window_source: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +233,36 @@ pub(crate) fn sanitize_session_type(raw: Option<&str>) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
+/// Whether `--app-lens portal` has a verified Wayland ScreenCast portal that advertises
+/// `SOURCE_TYPE_WINDOW`, matching `capture::wayland_pipewire::select_source_types`.
+///
+/// An idle D-Bus-activatable portal returns `false` because passive probes do not activate D-Bus
+/// services and therefore cannot verify `AvailableSourceTypes`.
+pub fn portal_window_lens_available(display_server: DisplayServer, portal: &LinuxPortalProbe) -> bool {
+    display_server == DisplayServer::Wayland
+        && portal.session_bus_available
+        && portal.portal_service_running
+        && portal.screencast.present
+        && portal.screencast.supports_window_source == Some(true)
+}
+
+/// Passively checks whether `--app-lens portal` has a usable Wayland ScreenCast portal on this
+/// session without activating D-Bus services or prompting.
+pub fn probe_portal_window_lens() -> bool {
+    let display_server = crate::detect_display_server();
+    if display_server != DisplayServer::Wayland {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        portal_window_lens_available(display_server, &live::probe_portal())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_screencast_properties(
     version: Option<u32>,
@@ -242,6 +276,7 @@ pub(crate) fn parse_screencast_properties(
         present: true,
         version,
         supports_monitor_source: available_source_types.map(|bits| (bits & SOURCE_TYPE_MONITOR) != 0),
+        supports_window_source: available_source_types.map(|bits| (bits & SOURCE_TYPE_WINDOW) != 0),
     }
 }
 
@@ -1051,7 +1086,7 @@ mod live {
         }
     }
 
-    fn probe_portal() -> LinuxPortalProbe {
+    pub(super) fn probe_portal() -> LinuxPortalProbe {
         let libei_socket_reachable = wayland_portal::resolve_libei_socket_path(
             std::env::var_os("LIBEI_SOCKET").as_deref(),
             std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
@@ -1418,6 +1453,7 @@ mod tests {
                     present: true,
                     version: Some(4),
                     supports_monitor_source: Some(true),
+                    supports_window_source: Some(true),
                 },
                 remote_desktop: PortalRemoteDesktopProbe {
                     present: true,
@@ -2067,7 +2103,12 @@ mod tests {
             assert!(probed.portal_service_activatable);
             assert_eq!(
                 probed.screencast,
-                PortalScreenCastProbe { present: true, version: Some(4), supports_monitor_source: Some(true) }
+                PortalScreenCastProbe {
+                    present: true,
+                    version: Some(4),
+                    supports_monitor_source: Some(true),
+                    supports_window_source: Some(false),
+                }
             );
             assert_eq!(
                 probed.remote_desktop,
@@ -2198,5 +2239,68 @@ mod tests {
         assert!(xtest);
         assert!(!mit_shm);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn portal_window_lens_requires_wayland_and_usable_screencast_portal() {
+        let running_with_window = LinuxPortalProbe {
+            session_bus_available: true,
+            portal_service_running: true,
+            portal_service_activatable: true,
+            screencast: PortalScreenCastProbe {
+                present: true,
+                version: Some(4),
+                supports_monitor_source: Some(true),
+                supports_window_source: Some(true),
+            },
+            ..LinuxPortalProbe::default()
+        };
+        assert!(portal_window_lens_available(DisplayServer::Wayland, &running_with_window));
+        assert!(!portal_window_lens_available(DisplayServer::X11, &running_with_window));
+
+        let monitor_only = LinuxPortalProbe {
+            screencast: PortalScreenCastProbe {
+                present: true,
+                version: Some(4),
+                supports_monitor_source: Some(true),
+                supports_window_source: Some(false),
+            },
+            ..running_with_window.clone()
+        };
+        assert!(!portal_window_lens_available(DisplayServer::Wayland, &monitor_only));
+
+        let unreported_sources = LinuxPortalProbe {
+            screencast: PortalScreenCastProbe {
+                present: true,
+                version: Some(4),
+                supports_monitor_source: None,
+                supports_window_source: None,
+            },
+            ..running_with_window.clone()
+        };
+        assert!(!portal_window_lens_available(DisplayServer::Wayland, &unreported_sources));
+
+        let activatable_idle = LinuxPortalProbe {
+            session_bus_available: true,
+            portal_service_running: false,
+            portal_service_activatable: true,
+            ..LinuxPortalProbe::default()
+        };
+        assert!(!portal_window_lens_available(DisplayServer::Wayland, &activatable_idle));
+
+        let no_bus = LinuxPortalProbe { session_bus_available: false, ..running_with_window.clone() };
+        assert!(!portal_window_lens_available(DisplayServer::Wayland, &no_bus));
+
+        let running_no_screencast =
+            LinuxPortalProbe { screencast: PortalScreenCastProbe::default(), ..running_with_window };
+        assert!(!portal_window_lens_available(DisplayServer::Wayland, &running_no_screencast));
+
+        let unavailable = LinuxPortalProbe {
+            session_bus_available: true,
+            portal_service_running: false,
+            portal_service_activatable: false,
+            ..LinuxPortalProbe::default()
+        };
+        assert!(!portal_window_lens_available(DisplayServer::Wayland, &unavailable));
     }
 }

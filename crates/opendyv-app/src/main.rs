@@ -4,6 +4,7 @@ mod gui;
 mod mcp;
 mod preferences;
 mod privacy_args;
+mod privacy_cli;
 pub mod procedure;
 mod runner;
 mod update;
@@ -86,6 +87,8 @@ enum Commands {
         #[command(flatten)]
         privacy: privacy_args::PrivacyArgs,
     },
+    #[command(subcommand, about = "Inspect and manage saved privacy rules and profiles")]
+    Privacy(privacy_cli::Command),
 }
 
 #[derive(Debug, clap::Args)]
@@ -435,7 +438,15 @@ async fn main() -> Result<ExitCode> {
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
     }
 
-    if !matches!(command, Commands::Update(_) | Commands::Mcp(_) | Commands::Doctor { json: true }) {
+    if !matches!(
+        command,
+        Commands::Update(_)
+            | Commands::Mcp(_)
+            | Commands::Doctor { json: true }
+            | Commands::Privacy(
+                privacy_cli::Command::Status { json: true, .. } | privacy_cli::Command::List { json: true, .. }
+            )
+    ) {
         update::cli_notice();
     }
 
@@ -507,6 +518,7 @@ async fn main() -> Result<ExitCode> {
             }
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
+        Commands::Privacy(command) => privacy_cli::run(command)?,
     }
 
     Ok(ExitCode::SUCCESS)
@@ -2146,6 +2158,7 @@ mod tests {
                     present: true,
                     version: Some(4),
                     supports_monitor_source: Some(true),
+                    supports_window_source: Some(true),
                 },
                 remote_desktop: opendyv_platform::PortalRemoteDesktopProbe {
                     present: true,

@@ -169,12 +169,12 @@ impl LensChoice {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppMatcher {
-    field: Option<AppField>,
-    value: String,
+    pub(crate) field: Option<AppField>,
+    pub(crate) value: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AppField {
+pub(crate) enum AppField {
     AppId,
     WmClass,
     Executable,
@@ -182,9 +182,9 @@ enum AppField {
 }
 
 impl AppField {
-    const ALL: [AppField; 4] = [Self::AppId, Self::WmClass, Self::Executable, Self::BundleId];
+    pub(crate) const ALL: [AppField; 4] = [Self::AppId, Self::WmClass, Self::Executable, Self::BundleId];
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::AppId => "app_id",
             Self::WmClass => "wm_class",
@@ -193,7 +193,7 @@ impl AppField {
         }
     }
 
-    fn matcher(self, value: &str) -> AppMatch {
+    pub(crate) fn matcher(self, value: &str) -> AppMatch {
         let value = Some(value.to_owned());
         match self {
             Self::AppId => AppMatch { app_id: value, ..AppMatch::default() },
@@ -331,7 +331,7 @@ pub fn flag_of(edit: &PolicyEdit) -> String {
 }
 
 #[derive(Clone)]
-struct ParseProfile;
+pub(crate) struct ParseProfile;
 
 impl clap::builder::TypedValueParser for ParseProfile {
     type Value = PrivacyProfile;
@@ -339,12 +339,12 @@ impl clap::builder::TypedValueParser for ParseProfile {
     fn parse_ref(
         &self,
         cmd: &clap::Command,
-        _: Option<&clap::Arg>,
+        arg: Option<&clap::Arg>,
         value: &std::ffi::OsStr,
     ) -> Result<Self::Value, clap::Error> {
+        let flag = arg.and_then(|arg| arg.get_long()).unwrap_or("privacy-profile");
         let invalid = |why: &str| {
-            clap::Error::raw(clap::error::ErrorKind::ValueValidation, format!("invalid --privacy-profile: {why}"))
-                .with_cmd(cmd)
+            clap::Error::raw(clap::error::ErrorKind::ValueValidation, format!("invalid --{flag}: {why}")).with_cmd(cmd)
         };
         let raw = value.to_str().ok_or_else(|| invalid("expected an ASCII name"))?;
         PrivacyProfile::try_from(raw.to_owned()).map_err(invalid)
@@ -372,7 +372,7 @@ fn parse_secret_patterns(path: &str) -> Result<SecretPatterns, &'static str> {
     serde_json::from_slice(&bytes).map_err(|_| "expected a JSON array of up to 16 literal or regex patterns, each 1 to 512 bytes, with valid bounded expressions")
 }
 
-fn parse_app(raw: &str) -> Result<AppMatcher, String> {
+pub(crate) fn parse_app(raw: &str) -> Result<AppMatcher, String> {
     let (field, value) = match raw.split_once('=') {
         Some((name, value)) => {
             let field = AppField::ALL.into_iter().find(|field| field.name() == name.trim()).ok_or_else(|| {
@@ -416,7 +416,7 @@ fn parse_workspace_lens(raw: &str) -> Result<LensRequest, String> {
     Ok(LensRequest::Workspace(name.to_owned()))
 }
 
-fn parse_title(raw: &str) -> Result<String, String> {
+pub(crate) fn parse_title(raw: &str) -> Result<String, String> {
     if raw.trim().is_empty() { Err("expected a title pattern".into()) } else { Ok(raw.to_owned()) }
 }
 

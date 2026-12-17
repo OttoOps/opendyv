@@ -350,14 +350,17 @@ before anything is sent to it:
   control characters into spaces. Text-mode output applies that `ESC [` and
   control-character cleanup, without credential redaction, to display names;
   platform fields carry no credential redaction promise.
-- The privacy section of `opendyv doctor` names the preferences file, the
-  active profile and any error loading the file. The local `/privacy`
-  command also prints the [profile name](cli.md#privacy-profiles), so
-  leave sensitive details out of it. A load error can quote text
-  from the file, including rule and region IDs. The summary fields report
-  whether app rules and region masks exist without naming them or any
-  window. The MCP `opendyv_doctor` tool leaves out the file, its status and
-  error, and the profile.
+- The privacy section of `opendyv doctor` and `opendyv privacy status` name the
+  preferences file, the active profile and any error loading the file. The local
+  `/privacy` command also prints the [profile name](cli.md#privacy-profiles), so
+  leave sensitive details out of it. A load error can quote text from the file,
+  including rule and region IDs. Their summary fields and counts report rule and
+  region presence without naming them, any window, or custom secret patterns.
+  `opendyv privacy list` stays local and sanitizes tracked window titles and
+  identities to strip terminal escape sequences, control characters and Unicode
+  bidirectional overrides, and never prints custom secret patterns. The MCP
+  `opendyv_doctor` tool leaves out the file, its status and error, and the
+  profile.
 - Other output carries no redaction promise, including `opendyv auth status`,
   `opendyv auth login`, URL validation errors from command-line flags or
   environment variables such as `OPENDYV_BACKEND_URL`, and other logs at

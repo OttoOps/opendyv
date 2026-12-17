@@ -43,7 +43,8 @@ pub use lens::{Lens, LensError, LensPause, LensScope, LensSlot, LensStep, LensTa
 pub use linux_probe::{
     GhostReadiness, LinuxAudioProbe, LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe,
     LinuxSessionProbe, LinuxUinputProbe, LinuxX11Probe, LinuxYdotoolProbe, PlatformReadiness, PortalRemoteDesktopProbe,
-    PortalScreenCastProbe, ReadinessCheck, ReadinessStatus, evaluate_platform_readiness, probe_ghost_readiness,
+    PortalScreenCastProbe, ReadinessCheck, ReadinessStatus, evaluate_platform_readiness, portal_window_lens_available,
+    probe_ghost_readiness, probe_portal_window_lens,
 };
 pub use overlay::{
     AnnotationCapability, DesktopOverlay, OverlayDrawable, OverlayError, OverlayLink, OverlayOutcome, OverlayState,
@@ -62,7 +63,7 @@ pub use window_tracking::{
     ResolveContext, ShownWorkspace, SnapshotError, WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshot,
     WindowSnapshotPublisher, WindowSource, WindowSourceUnavailable, WindowTracker, WindowTrackingCapability,
     WindowTrackingProbe, WindowType, is_auth_prompt_window, is_notification_window, is_own_process,
-    probe_window_tracking, session_window_tracker,
+    probe_window_tracking, session_window_tracker, snapshot_window_tracking,
 };
 #[cfg(target_os = "linux")]
 pub use window_tracking::{SwayWindowTracker, X11WindowTracker};

@@ -36,11 +36,11 @@ fn session_backend() -> Backend {
     backend(crate::detect_display_server(), crate::display::has_nonempty_env("SWAYSOCK"))
 }
 
-pub(super) fn probe() -> WindowTrackingProbe {
+pub(super) fn snapshot() -> (WindowTrackingProbe, Option<WindowSnapshot>) {
     match session_backend() {
-        Backend::X11 => read(WindowSource::X11, Ok(X11WindowTracker::new(None)), &[]),
-        Backend::Sway => read(WindowSource::Sway, SwayWindowTracker::from_env(), &SWAY_LIMITS),
-        Backend::Unavailable(reason) => unavailable(None, reason.into()),
+        Backend::X11 => read_snapshot(WindowSource::X11, Ok(X11WindowTracker::new(None)), &[]),
+        Backend::Sway => read_snapshot(WindowSource::Sway, SwayWindowTracker::from_env(), &SWAY_LIMITS),
+        Backend::Unavailable(reason) => (unavailable(None, reason.into()), None),
     }
 }
 
@@ -52,20 +52,32 @@ pub(super) fn tracker() -> Result<Box<dyn WindowTracker>, String> {
     }
 }
 
-fn read<T: WindowTracker>(source: WindowSource, tracker: Result<T, String>, limits: &[&str]) -> WindowTrackingProbe {
+fn read_snapshot<T: WindowTracker>(
+    source: WindowSource,
+    tracker: Result<T, String>,
+    limits: &[&str],
+) -> (WindowTrackingProbe, Option<WindowSnapshot>) {
     let reading = tracker.and_then(|tracker| {
         let query = tracker.query()?;
-        WindowSnapshot::new(0, query).map_err(|error| error.to_string())?;
-        Ok(tracker.capability())
+        let snapshot = WindowSnapshot::new(0, query).map_err(|error| error.to_string())?;
+        Ok((tracker.capability(), snapshot))
     });
     match reading {
-        Ok(capability) => WindowTrackingProbe {
-            capability,
-            source: Some(source),
-            limits: limits.iter().map(|&limit| limit.to_owned()).collect(),
-        },
-        Err(reason) => unavailable(Some(source), reason),
+        Ok((capability, snapshot)) => (
+            WindowTrackingProbe {
+                capability,
+                source: Some(source),
+                limits: limits.iter().map(|&limit| limit.to_owned()).collect(),
+            },
+            Some(snapshot),
+        ),
+        Err(reason) => (unavailable(Some(source), reason), None),
     }
+}
+
+#[cfg(test)]
+fn read<T: WindowTracker>(source: WindowSource, tracker: Result<T, String>, limits: &[&str]) -> WindowTrackingProbe {
+    read_snapshot(source, tracker, limits).0
 }
 
 fn unavailable(source: Option<WindowSource>, reason: String) -> WindowTrackingProbe {
