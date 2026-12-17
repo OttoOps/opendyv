@@ -63,7 +63,7 @@ export function init() {
     new Gio.Settings({schema_id: 'org.gnome.desktop.interface'}).set_boolean('enable-hot-corners', false);
     const seat = global.stage.context.get_backend().get_default_seat();
     pointer = seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
-    pointer.notify_absolute_motion(GLib.get_monotonic_time(), global.stage.width / 2, global.stage.height / 2);
+    pointer.notify_absolute_motion(GLib.get_monotonic_time(), global.stage.width - 1, global.stage.height - 1);
 }
 
 export function run() {

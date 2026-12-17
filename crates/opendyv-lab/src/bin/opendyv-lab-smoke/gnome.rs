@@ -22,7 +22,9 @@ use crate::capture::{Frame, parse_png};
 use crate::supervisor::{Supervisor, deadline, pause};
 use crate::{Context, DisplayProbe, probe_displays};
 
-pub const TOOLS: &[&str] = &["gnome-shell", "Xwayland", "dbus-daemon", "gjs"];
+mod live;
+
+pub const TOOLS: &[&str] = &["gnome-shell", "Xwayland", "dbus-daemon", "gjs", "pipewire", "wireplumber"];
 
 const WAYLAND_DISPLAY: &str = "opendyv-lab-display";
 const PHYSICAL: (u32, u32) = (3840, 2160);
@@ -33,6 +35,12 @@ const FILL: Rgb = Rgb::new(0x20, 0x40, 0x60);
 const LAYER_SHELL: &str = "zwlr_layer_shell_v1";
 const SHELL_SCRIPT: &str = include_str!("gnome/shell.js");
 const TARGET_SCRIPT: &str = include_str!("gnome/target.js");
+const PORTAL_SCRIPT: &str = include_str!("gnome/portal.js");
+const PORTAL_FRONTEND: &str = "/usr/libexec/xdg-desktop-portal";
+const PERMISSION_STORE: &str = "/usr/libexec/xdg-permission-store";
+const PORTAL_BACKEND: &str = "opendyvlab";
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const LAB: &str = "org.opendyv.LabShell";
 const LAB_PATH: &str = "/org/opendyv/LabShell";
 const DISPLAY_CONFIG: &str = "org.gnome.Mutter.DisplayConfig";
@@ -84,6 +92,7 @@ struct Window {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(tag = "event", rename = "size")]
 struct TargetSize {
     width: u32,
     height: u32,
@@ -127,10 +136,12 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     ensure!(claimed == RequestNameReply::PrimaryOwner, "the private bus already has an owner for {SCREENSHOT_CALLER}");
 
     let shell_pid = start_shell(supervisor, context, &bus)?;
-    let scaled = scale(supervisor, context, &bus)?;
+    let (scaled, connector) = scale(supervisor, context, &bus)?;
     check_overlay(supervisor, context)?;
     let displays = check_xwayland(supervisor, context, &scaled, shell_pid)?;
+    check_xwayland_overlay(supervisor, context)?;
     check_wayland(supervisor, context)?;
+    let portal_log = start_portal(supervisor, context, &bus, &runtime, &connector)?;
     let target_pid = start_target(supervisor, context, &bus)?;
 
     let capture = supervisor.dir().join("capture-gnome-baseline.png");
@@ -139,6 +150,13 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         "capture (Shell.Screenshot): {}x{}, every pixel shows the target fill #{:02x}{:02x}{:02x}",
         frame.width, frame.height, FILL.r, FILL.g, FILL.b
     ));
+
+    live::doctor(supervisor, context)?;
+    let target_log = supervisor.dir().join("gnome-target.jsonl");
+    let desktop = live::Desktop { bus: &bus, baseline: &frame, target_log: &target_log, target_pid };
+    live::overlay(supervisor, context, &desktop)?;
+    live::missing_backend(supervisor, context, &desktop)?;
+    live::portal_closed(supervisor, context, &portal_log)?;
 
     let devices = devices()?;
     let host: Vec<_> = devices.iter().filter(|path| touches_host(path)).collect();
@@ -151,8 +169,8 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
 
     supervisor.kill_daemon(target_pid, deadline(context.timeout)?)?;
     stop_shell(supervisor, context, shell_pid, &displays)?;
-    (context.gap)(
-        "GNOME annotation pixels, click-through, focus and video checks are not run yet; this session checks geometry, backends and a baseline compositor capture",
+    (context.say)(
+        "coverage: GNOME Shell (Mutter) at 125% with the xwayland overlay, checked on the screen and in the video",
     );
     Ok(())
 }
@@ -192,7 +210,7 @@ fn start_shell(supervisor: &mut Supervisor, context: &Context, bus: &Connection)
     Ok(pid)
 }
 
-fn scale(supervisor: &mut Supervisor, context: &Context, bus: &Connection) -> Result<Shell> {
+fn scale(supervisor: &mut Supervisor, context: &Context, bus: &Connection) -> Result<(Shell, String)> {
     let before = layout(bus)?;
     ensure!(before.physical == PHYSICAL, "unexpected virtual monitor mode: {before:?}");
     apply_scale(bus, &before)?;
@@ -212,7 +230,7 @@ fn scale(supervisor: &mut Supervisor, context: &Context, bus: &Connection) -> Re
         "scaling: DisplayConfig applied temporary scale {SCALE} to {} ({}): logical {}x{}, physical {}x{}",
         after.connector, after.mode, LOGICAL.0, LOGICAL.1, after.physical.0, after.physical.1
     ));
-    Ok(scaled)
+    Ok((scaled, after.connector))
 }
 
 fn check_overlay(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
@@ -225,11 +243,109 @@ fn check_overlay(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     (context.say)(&format!("wayland: {} globals, {LAYER_SHELL} absent", overlay.globals.len()));
     match (&overlay.backend, &overlay.refusal) {
         (None, Some(reason)) if reason.contains("no wlr-layer-shell") => {
-            (context.say)(&format!("overlay backend: none ({reason})"));
+            (context.say)(&format!("overlay backend without XWayland: none ({reason})"));
             Ok(())
         }
-        _ => bail!("expected the desktop overlay to refuse GNOME for lack of {LAYER_SHELL}, got {overlay:?}"),
+        _ => bail!("expected the desktop overlay to refuse GNOME without XWayland, got {overlay:?}"),
     }
+}
+
+fn check_xwayland_overlay(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
+    let overlay = probe_overlay(supervisor, context)?;
+    ensure!(
+        overlay.backend.as_deref() == Some("xwayland") && overlay.refusal.is_none(),
+        "expected the desktop overlay to open on XWayland, got {overlay:?}"
+    );
+    (context.say)("overlay backend: xwayland (a click-through override-redirect window on XWayland)");
+    Ok(())
+}
+
+fn start_portal(
+    supervisor: &mut Supervisor,
+    context: &Context,
+    bus: &Connection,
+    runtime: &Path,
+    connector: &str,
+) -> Result<PathBuf> {
+    for program in [PORTAL_FRONTEND, PERMISSION_STORE] {
+        ensure!(Path::new(program).is_file(), "missing {program}; install it with lab/install-deps.sh gnome");
+    }
+    let config_home = PathBuf::from(supervisor.env("XDG_CONFIG_HOME").context("no XDG_CONFIG_HOME")?);
+    crate::wayland::keep_wireplumber_off_devices(&config_home)?;
+    supervisor.start("pipewire", "pipewire", std::iter::empty::<&str>())?;
+    let socket = runtime.join("pipewire-0");
+    supervisor
+        .wait_for(context.timeout, "the PipeWire socket", |_, _| Ok(fs::metadata(&socket).is_ok().then_some(())))?;
+    supervisor.start("wireplumber", "wireplumber", std::iter::empty::<&str>())?;
+    supervisor.start("permission-store", PERMISSION_STORE, ["--replace"])?;
+
+    let script = supervisor.dir().join("gnome-portal.js");
+    fs::write(&script, PORTAL_SCRIPT)?;
+    let log = supervisor.dir().join("gnome-portal.jsonl");
+    supervisor.start(
+        "lab-portal",
+        "gjs",
+        [OsStr::new("-m"), script.as_os_str(), OsStr::new(connector), log.as_os_str()],
+    )?;
+    supervisor.wait_for(context.timeout, "the lab portal backend", |_, _| {
+        Ok(fs::read_to_string(&log).is_ok_and(|text| text.contains(r#""event":"ready""#)).then_some(()))
+    })?;
+    let portals = supervisor.dir().join("portals");
+    fs::create_dir_all(&portals)?;
+    fs::write(portals.join(format!("{PORTAL_BACKEND}.portal")), portal_file())?;
+    fs::write(portals.join("gnome-portals.conf"), portals_conf())?;
+    let dir = portals.to_str().context("the portal directory is not UTF-8")?;
+    supervisor.start_with(
+        "xdg-desktop-portal",
+        PORTAL_FRONTEND,
+        std::iter::empty::<&str>(),
+        &[("XDG_DESKTOP_PORTAL_DIR", dir)],
+        None,
+    )?;
+    let version = |iface: &str, property: &str| -> Result<Option<u32>> {
+        use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
+        match bus.with_proxy(PORTAL, PORTAL_PATH, CALL).get::<u32>(iface, property) {
+            Ok(value) => Ok(Some(value)),
+            Err(error)
+                if matches!(
+                    error.name(),
+                    Some("org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.InvalidArgs")
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error).with_context(|| format!("cannot read {iface}.{property}")),
+        }
+    };
+    let cast = supervisor.wait_for(context.timeout, "the ScreenCast portal", |_, _| {
+        version("org.freedesktop.portal.ScreenCast", "version")
+    })?;
+    let desktop = version("org.freedesktop.portal.RemoteDesktop", "version")?.context("no RemoteDesktop portal")?;
+    let devices =
+        version("org.freedesktop.portal.RemoteDesktop", "AvailableDeviceTypes")?.context("no RemoteDesktop devices")?;
+    ensure!(
+        cast >= 4 && desktop >= 2 && devices & 3 == 3,
+        "unexpected portal: ScreenCast v{cast}, RemoteDesktop v{desktop} devices {devices}"
+    );
+    (context.say)(&format!(
+        "portal: xdg-desktop-portal ScreenCast v{cast} and RemoteDesktop v{desktop} (pointer and keyboard) from a lab \
+         backend over Mutter's ScreenCast and RemoteDesktop on {connector}, PipeWire with WirePlumber, no consent dialog"
+    ));
+    Ok(log)
+}
+
+fn portal_file() -> String {
+    format!(
+        "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.{PORTAL_BACKEND}\n\
+         Interfaces=org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.RemoteDesktop;\n"
+    )
+}
+
+fn portals_conf() -> String {
+    format!(
+        "[preferred]\ndefault=none\norg.freedesktop.impl.portal.ScreenCast={PORTAL_BACKEND}\n\
+         org.freedesktop.impl.portal.RemoteDesktop={PORTAL_BACKEND}\n"
+    )
 }
 
 fn check_wayland(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
@@ -433,6 +549,7 @@ fn start_target(supervisor: &mut Supervisor, context: &Context, bus: &Connection
         let sizes = text
             .split_inclusive('\n')
             .filter_map(|line| line.strip_suffix('\n'))
+            .filter(|line| line.starts_with(r#"{"event":"size""#))
             .map(serde_json::from_str::<TargetSize>)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(sizes

@@ -40,6 +40,10 @@ case "${1:-}" in
       dbus-daemon
       gjs
       gir1.2-gtk-4.0
+      pipewire
+      pipewire-bin
+      wireplumber
+      xdg-desktop-portal
       libgl1-mesa-dri
       libegl-mesa0
     )

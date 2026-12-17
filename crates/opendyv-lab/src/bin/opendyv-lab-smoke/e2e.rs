@@ -33,14 +33,14 @@ pub mod interrupt;
 pub mod mcp;
 pub mod procedure;
 
-fn synthetic_token() -> Result<String> {
+pub(crate) fn synthetic_token() -> Result<String> {
     let exp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 3600;
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
     let payload = URL_SAFE_NO_PAD.encode(json!({"exp": exp}).to_string());
     Ok(format!("{header}.{payload}."))
 }
 
-fn cli(supervisor: &mut Supervisor, context: &Context, args: &[&str], token: &str) -> Result<ToolOutput> {
+pub(crate) fn cli(supervisor: &mut Supervisor, context: &Context, args: &[&str], token: &str) -> Result<ToolOutput> {
     let output = supervisor.try_run_named_with(
         args[0],
         context.app_bin,
@@ -165,7 +165,7 @@ pub fn doctor_without_sway_ipc(supervisor: &mut Supervisor, context: &Context) -
     Ok(())
 }
 
-fn check_requests(server: &MockServer, start: usize, expected: &[(&str, u16)]) -> Result<()> {
+pub(crate) fn check_requests(server: &MockServer, start: usize, expected: &[(&str, u16)]) -> Result<()> {
     let requests = server.requests();
     let actual: Vec<_> = requests[start..].iter().map(|r| (r.path.as_str(), r.outcome)).collect();
     ensure!(
@@ -235,7 +235,7 @@ fn ready_json(id: &Value, command: &Value) -> serde_json::Result<CommandUpdate> 
     serde_json::from_value(json!({"op":"ready", "id":id, "command":command}))
 }
 
-fn callout_updates() -> serde_json::Result<Vec<CommandUpdate>> {
+pub(crate) fn callout_updates() -> serde_json::Result<Vec<CommandUpdate>> {
     [
         ("callout", json!({"type":"ink","ink":{"tool":"text1","gesture":"stroke","points":[{"x":850,"y":660}],"text":"Click here"}})),
         (
@@ -248,18 +248,18 @@ fn callout_updates() -> serde_json::Result<Vec<CommandUpdate>> {
     .collect()
 }
 
-fn veil_updates() -> serde_json::Result<Vec<CommandUpdate>> {
+pub(crate) fn veil_updates() -> serde_json::Result<Vec<CommandUpdate>> {
     let veil = json!({"type":"fill","x":0.125,"y":0.1,"size":[0.75,0.2],"style":{"color":"#00ff0080"}});
     Ok(vec![ready_json(&json!("veil"), &veil)?])
 }
 
-fn eraser_updates() -> serde_json::Result<Vec<CommandUpdate>> {
+pub(crate) fn eraser_updates() -> serde_json::Result<Vec<CommandUpdate>> {
     let eraser =
         json!({"type":"ink","ink":{"tool":"eraser","gesture":"stroke","points":[{"x":840,"y":700},{"x":930,"y":700}]}});
     Ok(vec![ready_json(&json!("eraser"), &eraser)?])
 }
 
-fn ready(id: &str, command: CommandBody) -> CommandUpdate {
+pub(crate) fn ready(id: &str, command: CommandBody) -> CommandUpdate {
     CommandUpdate {
         op: CommandUpdateOp::Ready,
         id: id.into(),
@@ -276,7 +276,7 @@ fn drawing_updates() -> serde_json::Result<Vec<CommandUpdate>> {
     overlay_commands().iter().map(update).collect()
 }
 
-fn results_complete(seen: &PeerObservation, start: usize, ids: &[String]) -> Result<bool> {
+pub(crate) fn results_complete(seen: &PeerObservation, start: usize, ids: &[String]) -> Result<bool> {
     ensure!(seen.unparsed.is_empty() && seen.send_errors.is_empty(), "invalid or unsent DataChannel event");
     let mut missing: HashSet<_> = ids.iter().map(String::as_str).collect();
     ensure!(missing.len() == ids.len(), "duplicate scripted command ID");
@@ -316,9 +316,9 @@ pub async fn verify_batch(
     })
 }
 
-type FrameCheck<'a> = &'a dyn Fn(&Frame) -> Result<Result<String, String>>;
+pub(crate) type FrameCheck<'a> = &'a dyn Fn(&Frame) -> Result<Result<String, String>>;
 
-fn wait_frame(
+pub(crate) fn wait_frame(
     supervisor: &mut Supervisor,
     context: &Context,
     peer: &MockPeer,
@@ -354,7 +354,7 @@ fn wait_frame(
     Ok(())
 }
 
-fn verdict(matches: bool, report: String) -> Result<String, String> {
+pub(crate) fn verdict(matches: bool, report: String) -> Result<String, String> {
     if matches { Ok(report) } else { Err(report) }
 }
 
@@ -379,7 +379,7 @@ fn verify_drawings(supervisor: &mut Supervisor, context: &Context, peer: &MockPe
     })
 }
 
-fn count(
+pub(crate) fn count(
     frame: &Frame,
     columns: std::ops::Range<u32>,
     rows: std::ops::Range<u32>,
@@ -388,11 +388,11 @@ fn count(
     rows.flat_map(|y| columns.clone().map(move |x| (x, y))).filter(|&(x, y)| test(frame.pixel(x, y))).count()
 }
 
-fn stroke_blue(p: Rgb) -> bool {
+pub(crate) fn stroke_blue(p: Rgb) -> bool {
     p.b > 160 && p.r < 100 && p.g < 100
 }
 
-fn callout_colored(p: Rgb) -> bool {
+pub(crate) fn callout_colored(p: Rgb) -> bool {
     p.b > 150 && p.g > 100 && p.r < 140
 }
 
@@ -437,7 +437,7 @@ fn verify_desktop_callout(supervisor: &mut Supervisor, context: &Context, screen
     Ok(())
 }
 
-fn blend(base: Rgb, paint: Rgb, alpha: f64) -> Rgb {
+pub(crate) fn blend(base: Rgb, paint: Rgb, alpha: f64) -> Rgb {
     let mix = |b: u8, p: u8| (f64::from(b) * (1.0 - alpha) + f64::from(p) * alpha).round() as u8;
     Rgb::new(mix(base.r, paint.r), mix(base.g, paint.g), mix(base.b, paint.b))
 }
@@ -569,7 +569,7 @@ fn dry_run(supervisor: &mut Supervisor, context: &Context, env: &[(&str, &str)],
     })
 }
 
-fn with_mock<T>(
+pub(crate) fn with_mock<T>(
     wait: Duration,
     peer: MockPeer,
     account: Option<&str>,
@@ -596,7 +596,7 @@ fn with_mock<T>(
     outcome
 }
 
-fn expect_closed(supervisor: &mut Supervisor, peer: &MockPeer, pid: i32, until: Instant) -> Result<()> {
+pub(crate) fn expect_closed(supervisor: &mut Supervisor, peer: &MockPeer, pid: i32, until: Instant) -> Result<()> {
     supervisor.wait_for(
         until.saturating_duration_since(Instant::now()),
         "workers to exit and WebRTC to close",
@@ -613,26 +613,30 @@ fn expect_closed(supervisor: &mut Supervisor, peer: &MockPeer, pid: i32, until: 
     )
 }
 
-struct LiveSession<'a> {
+pub(crate) struct LiveSession<'a> {
     runtime: &'a Runtime,
     peer: &'a MockPeer,
     wait: Duration,
     batch: u64,
-    ids: Vec<String>,
+    pub(crate) ids: Vec<String>,
 }
 
-impl LiveSession<'_> {
-    fn send(&self, action: PeerAction) -> Result<()> {
+impl<'a> LiveSession<'a> {
+    pub(crate) fn new(runtime: &'a Runtime, peer: &'a MockPeer, wait: Duration) -> Self {
+        Self { runtime, peer, wait, batch: 0, ids: Vec::new() }
+    }
+
+    pub(crate) fn send(&self, action: PeerAction) -> Result<()> {
         self.runtime.block_on(async { timeout(self.wait, self.peer.act(vec![action])).await? })
     }
 
-    fn send_commands(&mut self, updates: Vec<CommandUpdate>) -> Result<()> {
+    pub(crate) fn send_commands(&mut self, updates: Vec<CommandUpdate>) -> Result<()> {
         self.batch += 1;
         self.ids.extend(updates.iter().map(|u| u.id.clone()));
         self.send(PeerAction::commands(self.batch, updates))
     }
 
-    fn commands(&mut self, supervisor: &mut Supervisor, updates: Vec<CommandUpdate>) -> Result<()> {
+    pub(crate) fn commands(&mut self, supervisor: &mut Supervisor, updates: Vec<CommandUpdate>) -> Result<()> {
         self.send_commands(updates)?;
         self.wait_results(supervisor)
     }
@@ -694,7 +698,7 @@ pub fn verify_live(
                 .wait_for(wait, "live DataChannel", |_, _| Ok(peer.observation().channel_opened.then_some(())))?;
             check_requests(server, 0, &[(TBO_PRIMARY_PATH, 200), (SIGNALING_PATH, 200)])?;
             verify_frame(supervisor, context, peer)?;
-            let mut session = LiveSession { runtime, peer, wait, batch: 0, ids: Vec::new() };
+            let mut session = LiveSession::new(runtime, peer, wait);
             if scenario == Scenario::Live {
                 input_verify::verify_input_commands(supervisor, log, &mut session, wait, "live", context.say)?;
                 session.commands(supervisor, drawing_updates()?)?;
