@@ -89,11 +89,33 @@ opening it.
 
 While the window is on screen, the video carries it as captured, so each
 drawing reaches Skydive once. Without a window, such as on GNOME Wayland or
-an X11 desktop with no compositing manager, the client logs why, and the
-launcher preview and the video still show the drawings.
-`--no-desktop-overlay` keeps the drawings off your screen. Windows and macOS
-draw them only in the video and the preview so far. See
+an X11 desktop with no compositing manager, the launcher preview and the
+video still show the drawings. `--no-desktop-overlay` keeps the drawings off
+your screen. Windows and macOS draw them only in the video and the preview so
+far. See
 [ADR-0007](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0007-desktop-annotation-overlay.md).
+
+Each session logs the window's state once, and while the session runs
+`opendyv gui` shows it as `Screen window` beside the annotation preview:
+
+- `Opened a window over the shared display for annotations (x11)`, or
+  `(wlr-layer-shell)`: the window opened. A screen locker or another window
+  above it can still hide the drawings.
+- `Annotations stay off your screen (<why>); <where they show>`: no window
+  opened, and `<why>` is `--no-desktop-overlay`, `ghost desktop`, or a fixed
+  reason the window could not open. When the desktop lacks what the window
+  needs, such as `wlr-layer-shell` on GNOME, that reason is the one
+  `opendyv doctor` gives for `Screen overlay`. `<where they show>` names what
+  still shows the drawings: the shared video, and in `opendyv gui` the
+  launcher preview.
+- The same line with `(the window closed: <reason>)`: the window closed
+  during the session, for example because the X11 compositing manager
+  stopped. The session logs it once, and the video carries the drawings from
+  then on.
+
+None of these lines repeats for each drawing or frame. A command result such
+as `ink -> ok=true (annotations changed)` means the session took the drawing,
+and only the lines above say whether a window draws it on your screen.
 
 ### X11 input
 
