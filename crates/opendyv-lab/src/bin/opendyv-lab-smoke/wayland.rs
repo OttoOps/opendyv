@@ -133,6 +133,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     (context.say)(&format!("capture (grim, wlr-screencopy): {comparison}"));
 
     verify_wayland_h264_capture(supervisor, context)?;
+    crate::screen_tools::verify(supervisor, context, &mut input, capture_screen)?;
 
     expect::input_round(supervisor, &mut log, &mut input, context.timeout, context.say)?;
 
@@ -1273,6 +1274,14 @@ impl Injector for InputWorker {
 
     fn shift_tap_a(&mut self, supervisor: &mut Supervisor) -> Result<()> {
         self.send(supervisor, VirtualInput::shift_tap_a)
+    }
+
+    fn left_button(&mut self, supervisor: &mut Supervisor, pressed: bool) -> Result<()> {
+        self.send(supervisor, move |input| input.left_button(pressed))
+    }
+
+    fn escape(&mut self, supervisor: &mut Supervisor) -> Result<()> {
+        self.send(supervisor, VirtualInput::tap_escape)
     }
 }
 

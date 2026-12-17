@@ -86,6 +86,8 @@ pub trait Injector {
     fn wheel_up(&mut self, supervisor: &mut Supervisor) -> Result<()>;
     fn tap_a(&mut self, supervisor: &mut Supervisor) -> Result<()>;
     fn shift_tap_a(&mut self, supervisor: &mut Supervisor) -> Result<()>;
+    fn left_button(&mut self, supervisor: &mut Supervisor, pressed: bool) -> Result<()>;
+    fn escape(&mut self, supervisor: &mut Supervisor) -> Result<()>;
 }
 
 pub fn presented(

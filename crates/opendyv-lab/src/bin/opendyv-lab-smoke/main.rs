@@ -13,6 +13,8 @@ mod input_verify;
 #[cfg(target_os = "linux")]
 mod picker;
 #[cfg(target_os = "linux")]
+mod screen_tools;
+#[cfg(target_os = "linux")]
 mod supervisor;
 #[cfg(target_os = "linux")]
 mod sway_windows;
@@ -189,6 +191,8 @@ mod linux {
         ProbeX11Grabs,
         #[value(name = "probe-overlay", hide = true)]
         ProbeOverlay,
+        #[value(name = "probe-screen-tools", hide = true)]
+        ProbeScreenTools,
     }
 
     impl Session {
@@ -210,6 +214,7 @@ mod linux {
                 Session::PickerSwayFixture => "picker-sway-fixture",
                 Session::ProbeX11Grabs => "probe-x11-grabs",
                 Session::ProbeOverlay => "probe-overlay",
+                Session::ProbeScreenTools => "probe-screen-tools",
             }
         }
 
@@ -228,7 +233,8 @@ mod linux {
                 | Session::PickerX11Fixture
                 | Session::PickerSwayFixture
                 | Session::ProbeX11Grabs
-                | Session::ProbeOverlay => &[],
+                | Session::ProbeOverlay
+                | Session::ProbeScreenTools => &[],
             }
         }
     }
@@ -1047,6 +1053,9 @@ mod linux {
         if args.session == Session::ProbeOverlay {
             return gnome::run_probe_overlay();
         }
+        if args.session == Session::ProbeScreenTools {
+            return crate::screen_tools::run_probe(args.fixture_out.as_deref());
+        }
         if args.session == Session::ProbeInput {
             let Some(socket) = args.control_socket.as_deref() else {
                 eprintln!("probe-input requires --control-socket");
@@ -1134,7 +1143,8 @@ mod linux {
                 | Session::PickerX11Fixture
                 | Session::PickerSwayFixture
                 | Session::ProbeX11Grabs
-                | Session::ProbeOverlay => unreachable!("handled before supervisor setup"),
+                | Session::ProbeOverlay
+                | Session::ProbeScreenTools => unreachable!("handled before supervisor setup"),
             }
         });
         let cleanup = supervisor.as_mut().map(Supervisor::shutdown).unwrap_or_default();

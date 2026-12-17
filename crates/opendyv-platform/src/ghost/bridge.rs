@@ -224,6 +224,10 @@ impl VirtualInput {
         self.button_evdev(BTN_RIGHT, false)
     }
 
+    pub fn left_button(&mut self, pressed: bool) -> Result<()> {
+        self.button_evdev(BTN_LEFT, pressed)
+    }
+
     fn scroll_discrete(&mut self, dx_120: i32, dy_120: i32) -> Result<()> {
         let emit_axis = |this: &mut Self, axis: Axis, ticks: i32| -> Result<()> {
             if ticks == 0 {

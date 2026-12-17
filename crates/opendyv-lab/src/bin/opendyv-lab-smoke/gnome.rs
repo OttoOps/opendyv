@@ -13,7 +13,10 @@ use dbus::blocking::Connection;
 use dbus::blocking::stdintf::org_freedesktop_dbus::RequestNameReply;
 use dbus::channel::Channel;
 use opendyv_lab::fiducial::Rgb;
-use opendyv_platform::{DesktopOverlay, DisplayCoordinateSpace, DisplayServer, OverlayState, list_displays_detailed};
+use opendyv_platform::{
+    AnnotationCapability, DesktopOverlay, DisplayCoordinateSpace, DisplayServer, OverlayState, list_displays_detailed,
+    probe_screen_mask_tools,
+};
 use serde::{Deserialize, Serialize};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::{Connection as WaylandConnection, Dispatch, QueueHandle};
@@ -116,6 +119,7 @@ struct OverlayProbe {
     globals: Vec<String>,
     backend: Option<String>,
     refusal: Option<String>,
+    mask_tools: AnnotationCapability,
 }
 
 pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
@@ -241,13 +245,21 @@ fn check_overlay(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     );
     ensure!(overlay.globals.iter().any(|global| global == "xdg_wm_base"), "GNOME offers no xdg_wm_base");
     (context.say)(&format!("wayland: {} globals, {LAYER_SHELL} absent", overlay.globals.len()));
-    match (&overlay.backend, &overlay.refusal) {
-        (None, Some(reason)) if reason.contains("no wlr-layer-shell") => {
-            (context.say)(&format!("overlay backend without XWayland: none ({reason})"));
-            Ok(())
-        }
-        _ => bail!("expected the desktop overlay to refuse GNOME without XWayland, got {overlay:?}"),
-    }
+    let (None, Some(reason)) = (&overlay.backend, &overlay.refusal) else {
+        bail!("expected the desktop overlay to refuse GNOME without XWayland, got {overlay:?}");
+    };
+    ensure!(reason.contains("no wlr-layer-shell"), "unexpected overlay refusal on GNOME: {reason}");
+    (context.say)(&format!("overlay backend without XWayland: none ({reason})"));
+    check_mask_tools(context, &overlay)
+}
+
+fn check_mask_tools(context: &Context, overlay: &OverlayProbe) -> Result<()> {
+    let AnnotationCapability::Unavailable { reason } = &overlay.mask_tools else {
+        bail!("expected GNOME to refuse the on-screen mask tools, got {:?}", overlay.mask_tools);
+    };
+    ensure!(reason.contains("GNOME"), "the mask tools refusal does not name GNOME: {reason}");
+    (context.say)(&format!("on-screen mask tools: hidden ({reason})"));
+    Ok(())
 }
 
 fn check_xwayland_overlay(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
@@ -257,7 +269,7 @@ fn check_xwayland_overlay(supervisor: &mut Supervisor, context: &Context) -> Res
         "expected the desktop overlay to open on XWayland, got {overlay:?}"
     );
     (context.say)("overlay backend: xwayland (a click-through override-redirect window on XWayland)");
-    Ok(())
+    check_mask_tools(context, &overlay)
 }
 
 fn start_portal(
@@ -719,7 +731,8 @@ pub fn run_probe_overlay() -> ExitCode {
             Ok(overlay) => (Some(overlay.backend().to_owned()), None),
             Err(reason) => (None, Some(reason.to_owned())),
         };
-        Ok(OverlayProbe { globals, backend, refusal })
+        let mask_tools = probe_screen_mask_tools(Some(&primary));
+        Ok(OverlayProbe { globals, backend, refusal, mask_tools })
     });
     match probe.and_then(|probe| Ok(serde_json::to_writer(io::stdout(), &probe)?)) {
         Ok(()) => ExitCode::SUCCESS,

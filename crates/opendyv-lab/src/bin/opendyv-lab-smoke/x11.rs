@@ -122,6 +122,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     (context.say)(&format!("capture (xwd -root): {comparison}"));
 
     verify_x11_h264_capture(supervisor, context)?;
+    crate::screen_tools::verify(supervisor, context, &mut Xdotool(context.timeout), capture_screen)?;
 
     expect::input_round(supervisor, &mut log, &mut Xdotool(context.timeout), context.timeout, context.say)?;
 
@@ -503,6 +504,14 @@ impl Injector for Xdotool {
 
     fn shift_tap_a(&mut self, supervisor: &mut Supervisor) -> Result<()> {
         self.send(supervisor, &["key", "shift+a"])
+    }
+
+    fn left_button(&mut self, supervisor: &mut Supervisor, pressed: bool) -> Result<()> {
+        self.send(supervisor, &[if pressed { "mousedown" } else { "mouseup" }, "1"])
+    }
+
+    fn escape(&mut self, supervisor: &mut Supervisor) -> Result<()> {
+        self.send(supervisor, &["key", "Escape"])
     }
 }
 
