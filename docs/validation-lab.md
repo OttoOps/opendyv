@@ -7,7 +7,8 @@ portal and an in-lab EIS server. Both test the
 [order export procedure](#order-export-procedure) and the same six
 [session scenarios](#automated-end-to-end-scenarios) without a Skydive
 account. A third desktop, [headless GNOME](#gnome-session) at 125%,
-checks the geometry, backends and compositor capture that GNOME users get.
+checks the geometry, backends, portal capture and input that GNOME users
+get, and the annotations the client draws on the screen and in the video.
 A separate [ghost isolation test](#ghost-isolation) runs two
 desktops at once, and the [fork comparison](#fork-comparison) runs three
 confined branches of one workspace beside the outer desktop. The
@@ -55,8 +56,9 @@ lab/smoke fork
 ```
 
 The GNOME session needs GNOME Shell 51, so run it natively on Ubuntu 26.10.
-The `gnome` argument installs `gnome-shell`, Xwayland, `dbus-daemon`, `gjs`
-and GTK 4 in place of the Sway and X11 packages. Ubuntu 26.10 uses
+The `gnome` argument installs `gnome-shell`, Xwayland, `dbus-daemon`, `gjs`,
+GTK 4, PipeWire, WirePlumber and `xdg-desktop-portal` in place of the Sway
+and X11 packages. Ubuntu 26.10 uses
 `dbus-broker` for its own buses, and installing `dbus-daemon` beside it
 leaves them alone.
 
@@ -75,7 +77,8 @@ binaries.
 ## Continuous integration
 
 Both the Linux platform check and lab smoke run on standard `ubuntu-latest`
-runners using the same Ubuntu 24.04 image. To run a platform command locally
+runners using the same Ubuntu 24.04 image. The GNOME lab smoke runs as its
+own job in the Ubuntu 26.10 GNOME image. To run a platform command locally
 in that environment, use e.g. `lab/container cargo test --workspace --locked`.
 
 The `publish-image` job in `.github/workflows/ci.yml` publishes
@@ -117,11 +120,25 @@ ordinary runner user.
   rather than a regular file. If any session fails, the job fails and
   uploads any kept `lab-cache/runs/opendyv-lab-smoke-*` directory as an
   artifact for debugging.
-- The GNOME session does not run in CI yet. Run `lab/container gnome`
-  when you change it.
 - The required `check` aggregate job depends on both `platform` and
   `lab-smoke`, so a failure in any session fails `check`, while
   non-code pull requests and merge groups pass when both jobs are skipped.
+
+The `lab-smoke-gnome` job appears as `lab smoke GNOME (ubuntu-latest)`.
+It records GNOME coverage apart from the X11 and Sway sessions
+([ADR-0010](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0010-gnome-lab-portal-and-ci.md)).
+
+- The same `code` output gates it, so it runs whenever `lab-smoke` runs.
+  When it does not run, it shows as skipped on the pull request rather than
+  passing.
+- It builds `opendyv-lab-gnome:local` from `lab/Containerfile.gnome` on the
+  runner and runs `lab/container gnome`. The image is not published.
+  `Swatinem/rust-cache` keeps the build output under
+  `lab-cache/target-gnome`, keyed by a hash of the image's inputs, and saves
+  it only from `main` and manual dispatches.
+- `check` does not depend on it, so a failing GNOME session does not block a
+  merge. A failure uploads any kept `lab-cache/runs/opendyv-lab-smoke-gnome-*`
+  directory as an artifact.
 
 ## What each session provides
 
@@ -130,9 +147,10 @@ ordinary runner user.
 | Display server | Xvfb on the first free display, 1280x720, depth 24 | sway (1.9 in the Ubuntu 24.04 container), headless backend, pixman renderer, output `HEADLESS-1` at 1280x720 scale 1 | GNOME Shell 51 (Mutter) with `--headless --virtual-monitor 3840x2160`, output `Meta-0` at a temporary scale of 1.25, logical 3072x1728 |
 | Window manager | openbox, with `xcompmgr` compositing | sway, with no bar, no borders and Xwayland off | GNOME Shell, with banners and hot corners off, and Xwayland on |
 | Reference capture | `xwd -root`, read as XWD | `grim -t ppm` over wlr-screencopy | `org.gnome.Shell.Screenshot`, read as PNG |
-| Client capture | MIT-SHM or `GetImage` | Portal `ScreenCast` and PipeWire | not checked yet |
-| Input | XTEST through `xdotool` and `DesktopCommandExecutor` (`enigo`) | a wlroots virtual pointer and virtual keyboard held open by the smoke runner, bridged to an in-lab EIS v3 server over `$LIBEI_SOCKET` for `DesktopCommandExecutor` (`LinuxWaylandPortal`), plus a scoped `ydotool` 1.x fallback probe over a live `AF_UNIX`/`SOCK_DGRAM` socket | a Clutter virtual pointer created inside GNOME Shell before the target starts; no input is sent yet |
-| Session services | none | private D-Bus session bus, PipeWire, WirePlumber, `xdg-desktop-portal` with `xdg-desktop-portal-wlr` | private D-Bus session and system buses with no service directories |
+| Client capture | MIT-SHM or `GetImage` | Portal `ScreenCast` and PipeWire | Portal `ScreenCast` and PipeWire, from a Mutter screen cast of `Meta-0` |
+| Input | XTEST through `xdotool` and `DesktopCommandExecutor` (`enigo`) | a wlroots virtual pointer and virtual keyboard held open by the smoke runner, bridged to an in-lab EIS v3 server over `$LIBEI_SOCKET` for `DesktopCommandExecutor` (`LinuxWaylandPortal`), plus a scoped `ydotool` 1.x fallback probe over a live `AF_UNIX`/`SOCK_DGRAM` socket | Portal `RemoteDesktop` and the EIS socket of a Mutter remote desktop session, for `DesktopCommandExecutor` (`LinuxWaylandPortal`); a Clutter virtual pointer created inside GNOME Shell before the target starts gives the seat its pointer |
+| Desktop overlay | `x11` | `wlr-layer-shell` | `xwayland` |
+| Session services | none | private D-Bus session bus, PipeWire, WirePlumber, `xdg-desktop-portal` with `xdg-desktop-portal-wlr` | private D-Bus session and system buses with no service directories, PipeWire, WirePlumber, `xdg-permission-store`, `xdg-desktop-portal` with the lab's own backend |
 
 The Wayland session uses sway because sway draws nothing above a fullscreen
 window when no bar is configured. Weston's desktop shell keeps its panel above
@@ -156,11 +174,16 @@ events.
 3840x2160 --wayland-display opendyv-lab-display --automation-script <module>`.
 The module, `gnome/shell.js` beside the runner's source, runs inside GNOME
 Shell. It turns off notification banners and hot corners, creates the virtual
-pointer and moves it to the middle of the screen, and exports
+pointer and parks it in the bottom-right corner, and exports
 `org.opendyv.LabShell` on the private session bus. That service's `Describe`
 method returns the shell version, Xwayland's `DISPLAY` and `XAUTHORITY`, the
 stage and monitor geometry, the pointer and the focused window, so the runner
 reads GNOME's own view of the session.
+
+The client draws in a 1280x720 picture of the 3840x2160 screen. Each picture
+pixel covers a 3x3 block of the screen, and the runner reads the middle pixel
+of each block. A picture position times 2.4 is the logical position on the
+3072x1728 layout, so (885, 700) is (2124, 1680).
 
 The runner then checks the session in this order.
 
@@ -168,38 +191,90 @@ The runner then checks the session in this order.
    1.25 to `Meta-0` with `ApplyMonitorsConfig` in temporary mode, and waits
    for a 3072x1728 stage on a 3840x2160 mode.
 2. A child lists the Wayland globals and starts `DesktopOverlay` on the
-   primary display. `zwlr_layer_shell_v1` must be absent and `xdg_wm_base`
-   present, and the overlay must refuse to start for lack of
-   `wlr-layer-shell`. Xwayland's `DISPLAY` is not set yet at this step, so
-   the XWayland window of
-   [ADR-0009](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0009-gnome-xwayland-overlay.md)
-   cannot stand in.
+   primary display before Xwayland's `DISPLAY` is set. `zwlr_layer_shell_v1`
+   must be absent and `xdg_wm_base` present, and with no XWayland to stand in
+   the overlay must refuse to start for lack of `wlr-layer-shell`.
 3. Xwayland must hold a display that GNOME Shell locked, and RandR on it
    must report one monitor, 6144x3456 at 0,0, in physical coordinates and
    as authoritative geometry. Mutter scales Xwayland clients natively, so
    X11 sees the logical size at the next whole scale, 2.
-4. With both `WAYLAND_DISPLAY` and Xwayland's `DISPLAY` set, as for a client
+4. With `DISPLAY` set, the same child must open the overlay with the
+   `xwayland` backend of
+   [ADR-0009](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0009-gnome-xwayland-overlay.md).
+5. With both `WAYLAND_DISPLAY` and Xwayland's `DISPLAY` set, as for a client
    in a real GNOME session, display discovery must report one display at
    0,0, 3072x1728, in logical coordinates at scale 1.25, and must match it to
    Xwayland's monitor closely enough to be authoritative for portal input.
    The run also reports whether the layout is authoritative for input in X11
    coordinates, which a fractional scale rules out today.
-5. A GTK 4 target written in GJS, `gnome/target.js`, opens fullscreen as a
+6. It starts PipeWire, WirePlumber, `xdg-permission-store`, the lab's portal
+   backend and `xdg-desktop-portal`, as
+   [ADR-0010](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0010-gnome-lab-portal-and-ci.md)
+   describes. The backend, `gnome/portal.js`, answers `ScreenCast` and
+   `RemoteDesktop` through Mutter's own screen cast and remote desktop
+   sessions on `Meta-0`, with no consent dialog. The portal must offer
+   `ScreenCast` v4 or later and `RemoteDesktop` v2 or later with pointer and
+   keyboard.
+7. A GTK 4 target written in GJS, `gnome/target.js`, opens fullscreen as a
    native Wayland client and fills itself with `#204060`. It logs each size
-   GTK gives it; the run waits for a fullscreen 3072x1728 surface at scale
-   1.25 with a pointer on its seat. GNOME Shell must report it as the focused,
-   fullscreen Wayland window at 0,0, 3072x1728.
-6. The runner calls `org.gnome.Shell.Screenshot` and requires a 3840x2160
+   GTK gives it, and each pointer motion, press and release it receives with
+   its logical position. The run waits for a fullscreen 3072x1728 surface at
+   scale 1.25 with a pointer on its seat. GNOME Shell must report it as the
+   focused, fullscreen Wayland window at 0,0, 3072x1728.
+8. The runner calls `org.gnome.Shell.Screenshot` and requires a 3840x2160
    PNG in which every pixel is the target's fill. It saves the capture in the
-   work directory as `capture-gnome-baseline.png`.
-7. It lists the devices that every process of the session holds open at
-   that moment, and fails if any is under `/dev/input`, `/dev/uinput` or a
-   `/dev/dri/card*` KMS node.
-8. It stops the target, sends GNOME Shell SIGTERM, and requires a clean exit
-   that removes its Xwayland locks and sockets.
+   work directory as `capture-gnome-baseline.png`. Every later screen check
+   reads a fresh `Shell.Screenshot`, which comes from GNOME's compositor and
+   not from the client's encoder.
+9. `opendyv doctor --json` must report Wayland, logical coordinates, one
+   primary 3072x1728 display, `linux_wayland_portal` input, ready capture and
+   input, and an available `xwayland` screen overlay.
+10. `opendyv run --no-audio` connects to the mock peer. The runner checks
+    the decoded H.264 track and the screen separately, and it requires every
+    command result to succeed.
+    - The #216 `text1` callout at (850, 660) and blue pen stroke from
+      (850, 700) to (920, 700) must reach the decoded track: all 59 pixels of
+      row 700 from x 856 to 914 blue, callout-colored pixels between
+      (850, 660) and (960, 684) and none to their left or above, and the
+      fill everywhere else. The screen must show them too: all 59 stroke
+      samples blue, at least 40 callout samples, and every screen pixel
+      outside that corner exactly the fill.
+    - A `move` to (885, 700) and a `click` must reach the target beneath the
+      stroke as one left press and release at (2124, 1680), and GNOME Shell
+      must still report the target as the focused fullscreen window. While
+      the session is live, no process may hold an input device,
+      `/dev/uinput` or a KMS node open. A second `move` parks the pointer in
+      the corner so that its cursor stays out of the video checks.
+    - An `eraser` stroke must leave no blue on or beside the stroke row, on
+      the screen and in the track, and keep the callout.
+    - `annotations.clear` must leave the track all fill and the screen
+      pixel-identical to the baseline.
+    - A green `fill` at half alpha must blend once over the target fill, on
+      the screen and in the track. A track that both the overlay window and
+      the capturer painted shows it blended twice and fails.
+    - After a second clear the screen must match the baseline again. The
+      runner then draws the callout once more and sends `stop`. The client
+      must exit zero with the peer and video closed, its log must name the
+      `xwayland` window and the capturer leaving the drawings to it, and the
+      screen must be pixel-identical to the baseline after it exits.
+11. A second `opendyv run --no-audio` starts without `DISPLAY`, so the
+    overlay has no backend. The client must log that the annotations stay
+    off the screen and that only the shared video shows them. It must
+    acknowledge both ink commands of the callout and paint them into the
+    decoded track, and the desktop check of step 10 must then fail on every
+    screenshot for three seconds, each one pixel-identical to the baseline.
+    A run that passed the desktop check here would mean the check cannot
+    tell a desktop overlay from the video fallback.
+12. Every session the portal backend opened must have closed by the time
+    both clients have exited.
+13. It lists the devices that every process of the session holds open, and
+    fails if any is under `/dev/input`, `/dev/uinput` or a `/dev/dri/card*`
+    KMS node.
+14. It stops the target, sends GNOME Shell SIGTERM, and requires a clean exit
+    that removes its Xwayland locks and sockets.
 
-The run ends with a `GAP` line, because annotation pixels, click-through,
-focus and video are not checked on GNOME yet.
+The run ends with a `coverage:` line naming GNOME Shell at 125% with the
+`xwayland` overlay.
 
 ## Order export procedure
 
@@ -283,7 +358,9 @@ contains the exact commands and expected results.
 
 ## Automated end-to-end scenarios
 
-The X11 and Wayland runs each perform these six checks. The runner
+The X11 and Wayland runs each perform these six checks. The GNOME run
+checks `doctor` and two live sessions of its own, listed under
+[GNOME session](#gnome-session). The runner
 supplies a synthetic token and fails the test if the token appears in
 `doctor` or `probe` output or in the `run` logs. It points `probe`, `run`
 and `mcp` at the mock with `--backend-url` and passes `--no-ice-servers`
@@ -769,10 +846,13 @@ service directories, so neither bus can activate a host service such as
 GVFS, Evolution or GNOME Online Accounts. `Shell.Screenshot` answers only
 callers that GNOME Shell trusts, so the runner owns
 `org.gnome.SettingsDaemon.MediaKeys` on the private bus and calls from that
-name. This avoids GNOME Shell's unsafe mode. The runner fails if any process
-of the session holds an input device, `/dev/uinput` or a KMS node open when
-it checks, after the capture. The check cannot see a device that a process
-opened and closed again before then.
+name. This avoids GNOME Shell's unsafe mode. The portal frontend finds only
+the lab's backend, through `XDG_DESKTOP_PORTAL_DIR`, and the backend shares
+only the virtual monitor and sends input only to the headless seat, through
+Mutter. The runner fails if any process of the session holds an input
+device, `/dev/uinput` or a KMS node open when it checks, once during the
+overlay session and once after both sessions. The check cannot see a device
+that a process opened and closed again in between.
 In the container GNOME Shell renders on the CPU with no device at all. A
 native run uses the host GPU's render node, which draws off screen and cannot
 change what the host displays.
@@ -815,9 +895,11 @@ handles Wayland input so a stalled compositor cannot block cleanup.
   Ctrl+C to copy while text is selected, or other custom shortcuts.
 - The container exposes no ALSA devices even with WirePlumber's defaults,
   so the lab cannot verify the effect of disabling its device monitors.
-- The GNOME session checks geometry, backends and one compositor capture.
-  It does not run the six scenarios, draw annotations, send input or test
-  portal capture on GNOME. It does not run in CI yet.
+- The GNOME session replaces `xdg-desktop-portal-gnome` with a lab backend
+  that grants every request, so it never shows or tests GNOME's consent
+  dialogs. It runs `doctor` and two live sessions, not the six scenarios,
+  and sends only a pointer move and a click. Its CI job does not block a
+  merge.
 - The GNOME session targets GNOME Shell 51 and relies on its hidden
   `--automation-script` option, which a later GNOME release could change. A
   native run needs Ubuntu 26.10 and `dbus-daemon`.
@@ -935,10 +1017,23 @@ commands above set synthetic credentials only for those processes.
   SIGINT while Shift is down. Use `kill -INT <pid>` from another terminal
   with the PID of this `opendyv run` process. Verify you get `a` after exit.
   Check that capture, audio and any sharing or control indicators stop.
+- [ ] Check annotations on the local screen. Run `opendyv run --dry-run`,
+  and on GNOME Wayland set the display to a fractional scale such as 125%
+  first. Ask the peer to circle a word in the editor and underline another.
+  Look at the screen itself and record whether the drawings appear there,
+  over the right words. Ink results, the terminal, the launcher preview and
+  the peer's description do not count as seeing them. Click on a drawn line
+  and check that the editor beneath it gets the click and keeps focus. Ask
+  the peer to clear the drawings and check that nothing is left on the
+  screen, then enter `/quit` and check again. On GNOME Wayland, `doctor`
+  must report `available` with `xwayland` before this check; if it does
+  not, record the reason and the local screen as failed.
 - [ ] Start `opendyv gui` without a prompt. Check for a disconnected
   launcher, select Dry run and choose Connect. Verify Connected,
   send a prompt asking for a box around the editor and check the command
   result and drawing in Annotations. Choose Clear and verify it disappears.
+  This checks the launcher preview only: record it apart from the local
+  screen above.
 - [ ] Press Esc with the launcher focused. Wait for Disconnected, reconnect
   and click STOP (Esc). While disconnected, uncheck Dry run and verify
   LIVE CONTROL. Reconnect, ask for one click in the editor, verify it
@@ -948,6 +1043,9 @@ commands above set synthetic credentials only for those processes.
 
 Record the date, commit, Ubuntu and desktop versions, session type, scale,
 backends and a pass, failure or blocked result for each applicable check on
-[#24](https://github.com/OttoOps/opendyv/issues/24). If a command never
-arrived, record that check as unverified. Omit tokens, account identifiers,
+[#24](https://github.com/OttoOps/opendyv/issues/24). Report annotations as
+three separate results: the local screen you looked at, the launcher
+preview, and the shared video, which you can judge only from what the peer
+says it sees, so record it as the peer's report. A pass in one never stands
+for another. If a command never arrived, record that check as unverified. Omit tokens, account identifiers,
 private paths, screenshots and raw logs.
