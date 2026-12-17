@@ -2,6 +2,7 @@
 mod accounts;
 mod apply;
 mod archive;
+pub mod check;
 mod install;
 mod release;
 mod verify;
@@ -12,8 +13,18 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+pub use check::cli_notice;
+use check::{available, dismiss};
 use install::Install;
 use semver::Version;
+
+#[cfg(windows)]
+pub(crate) use windows::has_package_identity as packaged;
+
+#[cfg(not(windows))]
+pub(crate) fn packaged() -> Result<bool> {
+    Ok(false)
+}
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -24,6 +35,14 @@ pub struct Args {
     check: bool,
     #[arg(long, value_name = "vX.Y.Z", value_parser = stable, help = "Target a specific release, including an older one")]
     version: Option<Version>,
+    #[arg(
+        long,
+        conflicts_with_all = ["check", "version"],
+        help = "Hide the update notice for the newest known release until a newer one is out"
+    )]
+    dismiss: bool,
+    #[arg(long, hide = true, conflicts_with_all = ["check", "version", "dismiss"])]
+    refresh_cache: bool,
 }
 
 fn stable(input: &str) -> Result<Version, &'static str> {
@@ -34,6 +53,20 @@ fn stable(input: &str) -> Result<Version, &'static str> {
 }
 
 pub async fn run(args: Args) -> Result<ExitCode> {
+    if args.refresh_cache {
+        check::refresh().await;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.dismiss {
+        match available() {
+            Some(update) => {
+                dismiss(&update.latest)?;
+                println!("Dismissed the notice for opendyv {}.", update.latest);
+            }
+            None => println!("No update notice to dismiss."),
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let installed = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let releases = release::Releases::from_env()?;
     let requested = args.version.is_some();

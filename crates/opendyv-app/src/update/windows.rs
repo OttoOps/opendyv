@@ -153,3 +153,15 @@ pub(super) fn replace(staged: NamedTempFile, target: &Path) -> std::io::Result<(
     }
     Ok(())
 }
+
+pub(crate) fn has_package_identity() -> Result<bool> {
+    use windows_sys::Win32::Foundation::{APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER};
+    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+
+    let mut length = 0;
+    match unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) } {
+        APPMODEL_ERROR_NO_PACKAGE => Ok(false),
+        ERROR_INSUFFICIENT_BUFFER => Ok(true),
+        error => Err(std::io::Error::from_raw_os_error(error as i32).into()),
+    }
+}

@@ -23,7 +23,11 @@ a session relay or collect a separate copy of your session.
 - **Diagnostics and updates.** Optional `--telemetry-report` sends timing
   information to the session peer. Audio summaries stay local.
   Running the portable updater contacts GitHub for release information
-  and downloads. Store packages use Microsoft Store for updates.
+  and downloads. When you run opendyv in a terminal, it also asks GitHub
+  for the latest release in the background, once a day or an hour after
+  a failed check. GitHub sees your network address and opendyv version. Set
+  `OPENDYV_NO_UPDATE_CHECK=1` to turn this off. Store packages use
+  Microsoft Store for updates.
 
 ## Your choices
 

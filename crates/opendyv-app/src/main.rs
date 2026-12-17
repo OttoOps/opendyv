@@ -392,19 +392,6 @@ enum AuthAction {
     Login,
 }
 
-#[cfg(windows)]
-fn has_package_identity() -> Result<bool> {
-    use windows_sys::Win32::Foundation::{APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER};
-    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
-
-    let mut length = 0;
-    match unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) } {
-        APPMODEL_ERROR_NO_PACKAGE => Ok(false),
-        ERROR_INSUFFICIENT_BUFFER => Ok(true),
-        error => Err(std::io::Error::from_raw_os_error(error as i32).into()),
-    }
-}
-
 fn launch_command(args: Vec<std::ffi::OsString>, packaged: bool) -> Result<Commands, clap::Error> {
     if packaged && args.len() == 1 {
         return Cli::try_parse_from(["opendyv", "gui", "--dry-run"]).map(|cli| cli.command);
@@ -412,13 +399,24 @@ fn launch_command(args: Vec<std::ffi::OsString>, packaged: bool) -> Result<Comma
     Cli::try_parse_from(args).map(|cli| cli.command)
 }
 
+fn exit_with_notice(err: clap::Error, top_level: bool) -> ! {
+    use clap::error::ErrorKind;
+
+    if top_level && matches!(err.kind(), ErrorKind::DisplayVersion | ErrorKind::DisplayHelp) {
+        let _ = err.print();
+        let _ = std::io::stdout().flush();
+        update::cli_notice();
+        std::process::exit(err.exit_code());
+    }
+    err.exit()
+}
+
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
-    #[cfg(windows)]
-    let packaged = has_package_identity()?;
-    #[cfg(not(windows))]
-    let packaged = false;
-    let command = launch_command(std::env::args_os().collect(), packaged).unwrap_or_else(|err| err.exit());
+    let packaged = update::packaged()?;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let top_level = args.iter().skip(1).all(|arg| arg.to_str().is_some_and(|arg| arg.starts_with('-')));
+    let command = launch_command(args, packaged).unwrap_or_else(|err| exit_with_notice(err, top_level));
     if let Commands::Run(SessionArgs { privacy, .. })
     | Commands::Gui(GuiArgs { args: SessionArgs { privacy, .. }, .. })
     | Commands::Mcp(McpArgs { privacy, .. })
@@ -429,6 +427,10 @@ async fn main() -> Result<ExitCode> {
     if !matches!(command, Commands::Update(_)) {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    }
+
+    if !matches!(command, Commands::Update(_) | Commands::Mcp(_) | Commands::Doctor { json: true }) {
+        update::cli_notice();
     }
 
     if let Commands::Run(SessionArgs { session, .. })
