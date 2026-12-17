@@ -295,3 +295,14 @@ fn a_portal_lens_starts_no_desktop_overlay_window() {
     assert!(!desktop_overlay_wanted(true, Some(&SessionLens::Portal)));
     assert!(!desktop_overlay_wanted(false, None));
 }
+
+#[test]
+fn a_portal_lens_opens_no_input_backend() {
+    let lens = |request| LensChoice { request, children: false };
+    let portal = lens(crate::privacy_args::LensRequest::Portal);
+    let workspace = lens(crate::privacy_args::LensRequest::Workspace("1".into()));
+    assert!(injects_nothing(false, Some(&portal)));
+    assert!(!injects_nothing(false, Some(&workspace)));
+    assert!(!injects_nothing(false, None));
+    assert!(injects_nothing(true, None));
+}

@@ -984,7 +984,8 @@ App Lens (#187):
   first frame moves it onto its target, or pauses it, before reading any
   pixel. `run_managed_session_with_audio` drives `follow_lens` beside the
   session loop until the loop ends. `--app-lens portal` opens the capture
-  with `open_portal_window_cancellable`, and the session prints that it is
+  with `open_portal_window_cancellable` and a dry-run executor, so no input
+  backend checks the display layout, and the session prints that it is
   watch-only. It starts no desktop overlay window, since nothing says where
   the window sits on the display; the annotations go into its frames.
 - The desktop overlay window covers the display, so under a shown lens the
