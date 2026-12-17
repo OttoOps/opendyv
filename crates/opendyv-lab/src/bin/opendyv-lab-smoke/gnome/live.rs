@@ -152,21 +152,22 @@ fn desktop_erased(frame: &Frame) -> Result<String, String> {
     verdict(stroke == 0 && changed == 0 && text >= 40 && off == 0, report)
 }
 
+fn veil_misses(read: impl Fn(u32, u32) -> Rgb, tolerance: u8) -> (usize, usize, Vec<(u32, u32, Rgb)>) {
+    let mut wrong =
+        veil_samples().map(|(x, y)| (x, y, read(x, y))).filter(|&(_, _, found)| !blended_once(found, tolerance));
+    let examples = wrong.by_ref().take(EXAMPLES).collect::<Vec<_>>();
+    let missed = examples.len() + wrong.count();
+    (veil_samples().count() - missed, missed, examples)
+}
+
 fn desktop_veil(frame: &Frame) -> Result<String, String> {
-    let samples: Vec<_> = veil_samples().collect();
-    let wrong: Vec<_> = samples
-        .iter()
-        .map(|&(x, y)| (x, y, sample(frame, x, y)))
-        .filter(|&(_, _, found)| !blended_once(found, SAMPLE_TOLERANCE))
-        .take(EXAMPLES)
-        .collect();
+    let (blended, missed, wrong) = veil_misses(|x, y| sample(frame, x, y), SAMPLE_TOLERANCE);
     let (off, examples) = off_fill(frame, &VEIL);
     let report = format!(
-        "{} of {} veil samples blended once {wrong:?}, {off} pixels off the fill elsewhere {examples:?}",
-        samples.len() - wrong.len(),
-        samples.len()
+        "{blended} of {} veil samples blended once {wrong:?}, {off} pixels off the fill elsewhere {examples:?}",
+        blended + missed
     );
-    verdict(wrong.is_empty() && off == 0, report)
+    verdict(missed == 0 && off == 0, report)
 }
 
 fn desktop_baseline(frame: &Frame, baseline: &Frame) -> Result<String, String> {
@@ -206,20 +207,13 @@ fn video_erased(frame: &Frame, pointer: &Area) -> Result<String, String> {
 }
 
 fn video_veil(frame: &Frame, pointer: &Area) -> Result<String, String> {
-    let samples: Vec<_> = veil_samples().collect();
-    let wrong: Vec<_> = samples
-        .iter()
-        .map(|&(x, y)| (x, y, frame.pixel(x, y)))
-        .filter(|&(_, _, found)| !blended_once(found, H264_CELL_TOLERANCE))
-        .take(EXAMPLES)
-        .collect();
+    let (blended, missed, wrong) = veil_misses(|x, y| frame.pixel(x, y), H264_CELL_TOLERANCE);
     let off = video_off(frame, &[&VEIL, pointer]);
     let report = format!(
-        "{} of {} veil pixels blended once {wrong:?}, {off} pixels off the fill elsewhere",
-        samples.len() - wrong.len(),
-        samples.len()
+        "{blended} of {} veil pixels blended once {wrong:?}, {off} pixels off the fill elsewhere",
+        blended + missed
     );
-    verdict(wrong.is_empty() && off == 0, report)
+    verdict(missed == 0 && off == 0, report)
 }
 
 fn grab(bus: &Connection, path: &Path) -> Result<Frame> {
@@ -455,6 +449,7 @@ pub fn overlay(supervisor: &mut Supervisor, context: &Context, desktop: &Desktop
             video_callout,
         )?;
         wait_desktop(supervisor, context, desktop, "the #216 callout and pen stroke on the screen", &desktop_callout)?;
+        focus_unchanged(desktop)?;
 
         let seen = target_events(desktop.target_log)?.len();
         session.execute_dsl_ok(supervisor, "move-over-callout", &format!("move {},{}", CLICK.0, CLICK.1))?;
@@ -670,5 +665,12 @@ mod tests {
         assert!(blended_once(once, SAMPLE_TOLERANCE));
         assert!(!blended_once(blend(once, Rgb::GREEN, VEIL_ALPHA), H264_CELL_TOLERANCE));
         assert!(!blended_once(FILL, H264_CELL_TOLERANCE));
+    }
+
+    #[test]
+    fn a_missing_veil_counts_every_sample_as_missed() {
+        let screen = frame(PHYSICAL.0, PHYSICAL.1, |_, _| FILL);
+        let report = desktop_veil(&screen).unwrap_err();
+        assert!(report.starts_with("0 of 138 veil samples blended once"), "{report}");
     }
 }
