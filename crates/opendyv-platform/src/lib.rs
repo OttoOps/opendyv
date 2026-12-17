@@ -27,8 +27,8 @@ pub use audio::{
     StereoResampler, probe_audio_devices,
 };
 pub use capture::{
-    AnnexBFrameInfo, CaptureGeometry, CaptureSource, CaptureTarget, EncodedVideoFrame, H264ScreenCapturer, H264SpsInfo,
-    inspect_annex_b_frame, parse_annex_b_sps,
+    AnnexBFrameInfo, CaptureGeometry, CaptureSource, CaptureTarget, DisplayStill, EncodedVideoFrame,
+    H264ScreenCapturer, H264SpsInfo, capture_still, inspect_annex_b_frame, parse_annex_b_sps,
 };
 pub use display::{
     DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize, list_displays, list_displays_detailed,
@@ -55,7 +55,7 @@ pub use privacy::{
     Masker, MissingSource, NormalizedRect, PendingWindow, PixelRect, PolicyEdit, PolicyError, PolicyLock, PolicyOrigin,
     PolicyRefusal, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState,
     PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope, SensitiveAppPreset, Shield, SourceFault, Unavailable,
-    WindowIdentity, WindowScope, staleness_limit,
+    WindowIdentity, WindowScope, paint_region_preview, staleness_limit,
 };
 pub use window_tracking::{
     BracketError, CaptureSpan, FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason,
