@@ -121,6 +121,19 @@ impl Harness {
         self.frame(vec![]);
     }
 
+    fn right_click(&mut self, pos: Pos2) {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.frame(vec![button(true)]);
+        self.frame(vec![button(false)]);
+        self.frame(vec![]);
+    }
+
     fn drag(&mut self, from: Pos2, to: Pos2, escape: bool) {
         self.frame(vec![Event::PointerMoved(from)]);
         self.frame(vec![button(from, true)]);
@@ -275,6 +288,81 @@ async fn dragging_during_a_session_masks_the_next_frame_behind_a_keyframe_and_bl
     assert_eq!(outside.error.as_deref(), Some("blocked_by_privacy_policy:outside_geofence"), "{outside:?}");
     let inside = executor.execute("inside", &serde_json::from_value(click(160, 75)).unwrap()).await;
     assert!(inside.ok, "{inside:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zone_reveals_from_the_canvas_its_list_entry_and_its_buttons() {
+    let mut harness = Harness::during(CliPrivacy::default()).await;
+    let (from, to) = (harness.at(0.25, 0.25), harness.at(0.75, 0.5));
+    harness.drag(from, to, false);
+    let runner = harness.runner();
+    let zone = runner.load().policy().regions[0].clone();
+    let before = std::fs::read(&harness.path).unwrap();
+    let executor = {
+        let provider = harness.session.as_ref().unwrap().input(FPS).provider;
+        let config = ExecutorConfig {
+            display: display(),
+            dry_run: true,
+            ghost: None,
+            force_backend: None,
+            privacy: Some(InputPrivacy { provider, max_snapshot_age: staleness_limit(FPS), settle: FOCUS_SETTLE }),
+        };
+        DesktopCommandExecutor::new(config, Arc::new(OverlayState::new())).unwrap()
+    };
+    let inside = serde_json::json!({ "type": "click", "x": 160, "y": 75 });
+
+    let canvas = harness.at(0.5, 0.4);
+    let label = harness.find("Exclude · this session").map(|rect| rect.center());
+    for open in [Some(canvas), label, None] {
+        match open {
+            Some(at) => harness.right_click(at),
+            None => {
+                harness.editor.selected = Some(zone.id.clone());
+                harness.press("Reveal");
+            }
+        }
+        assert!(harness.find("Reveal until its window loses focus").is_none(), "no tracker reports focus here");
+        harness.press("Reveal for 60 seconds");
+        assert_eq!(harness.editor.error, None);
+        assert_eq!(runner.load().policy().regions, std::slice::from_ref(&zone), "the policy keeps the zone");
+        let shown = executor.execute("shown", &serde_json::from_value(inside.clone()).unwrap()).await;
+        assert!(shown.ok, "{shown:?}");
+        harness.right_click(canvas);
+        harness.press("Mask again now");
+        let masked = executor.execute("masked", &serde_json::from_value(inside.clone()).unwrap()).await;
+        assert_eq!(masked.error.as_deref(), Some("blocked_by_privacy_policy:masked_region"), "{masked:?}");
+        harness.editor.selected = None;
+    }
+    assert_eq!(harness.regions(), std::slice::from_ref(&zone));
+    assert_eq!(std::fs::read(&harness.path).unwrap(), before, "a reveal is never saved");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_canvas_offers_no_reveal_without_a_session_for_a_launch_flag_or_for_a_spotlight() {
+    let mut before = Harness::before(CliPrivacy::default());
+    let (from, to) = (before.at(0.25, 0.25), before.at(0.75, 0.5));
+    before.drag(from, to, false);
+
+    let rect = NormalizedRect::new(0.25, 0.25, 0.5, 0.25).unwrap();
+    let flag = new_region("cli-box".into(), rect);
+    let cli = CliPrivacy { profile: None, restrictions: vec![PolicyEdit::AddRegion(flag)] };
+    let locked = Harness::during(cli).await;
+
+    let spotlight = Harness::during(CliPrivacy::default()).await;
+    let zone = RegionMask { kind: RegionKind::Spotlight, ..new_region("light".into(), rect) };
+    spotlight.runner().update(PolicyEdit::AddRegion(zone), PolicyOrigin::Session).unwrap();
+
+    for (mut harness, reason) in [
+        (before, "Start a session to reveal a mask for a while"),
+        (locked, "🔒 Locked by launch flag"),
+        (spotlight, "Only an enabled Exclude zone hides its area"),
+    ] {
+        let at = harness.at(0.5, 0.4);
+        harness.right_click(at);
+        assert!(harness.find(reason).is_some(), "{reason}");
+        assert!(harness.find("Reveal for 15 seconds").is_none(), "{reason}");
+        assert_eq!(harness.regions().len(), 1, "a right-click draws nothing");
+    }
 }
 
 async fn edits_round_trip(harness: &mut Harness, live: bool) {

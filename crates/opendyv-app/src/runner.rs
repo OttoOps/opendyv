@@ -1026,7 +1026,7 @@ impl SessionPrivacy {
         }
         let desktop_lens = options.lens.as_ref().filter(|choice| !choice.is_portal());
         let tracker = match tracker {
-            Ok(tracker) if desktop_lens.is_some() || provider.needs_windows(Instant::now()) => {
+            Ok(tracker) => {
                 let publisher = publisher.clone();
                 Ok(tokio::task::spawn_blocking(move || {
                     publisher.refresh(tracker.as_ref());
@@ -1046,9 +1046,9 @@ impl SessionPrivacy {
         let windows = match tracker {
             Ok(tracker) => Some(WindowRefresh::spawn(
                 tracker,
-                publisher,
                 Arc::clone(&provider),
-                window_refresh_period(fps),
+                display.clone(),
+                fps,
                 desktop_lens.is_some(),
             )?),
             Err(_) => None,
@@ -1133,22 +1133,23 @@ struct WindowRefresh {
 }
 
 impl WindowRefresh {
-    /// Reads the windows every `period` while the policy needs them, or always for a lens,
+    /// Reads the windows every half frame while the policy needs them, or always for a lens,
     /// which follows its target in every reading.
     fn spawn(
         tracker: Box<dyn WindowTracker>,
-        publisher: WindowSnapshotPublisher,
         provider: Arc<PrivacyMaskProvider>,
-        period: Duration,
+        display: DisplayInfo,
+        fps: u32,
         always: bool,
     ) -> Result<Self> {
+        let period = window_refresh_period(fps);
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let thread = thread::Builder::new()
             .name("opendyv-windows".into())
             .spawn(move || {
                 while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(period) {
                     if always || provider.needs_windows(Instant::now()) {
-                        publisher.refresh(tracker.as_ref());
+                        provider.track_windows(tracker.as_ref(), &display, fps);
                     }
                 }
             })

@@ -16,7 +16,10 @@ use crate::preferences::{
 };
 
 mod badge;
+mod reveal;
 mod rules;
+
+pub(super) use reveal::Reveals;
 
 pub(super) const LOCK: &str = "🔒 Locked by launch flag";
 const QUICK: [&str; 4] = ["ctrl+q", "alt+f4", "super+l", "ctrl+alt+del"];
@@ -71,7 +74,7 @@ impl Panel {
                             ctx.request_repaint_after(Duration::from_millis(100));
                             return;
                         };
-                        Some(handle.as_ref())
+                        Some(handle)
                     }
                     None => None,
                 };
@@ -123,6 +126,10 @@ impl Policy<'_> {
         self.editor.saved.profiles.values().flat_map(|policy| policy.regions.iter().map(|r| r.id.clone())).collect()
     }
 
+    pub fn reveals(&self) -> Reveals {
+        Reveals::of(self.editor.session.as_ref())
+    }
+
     pub fn save_failed(&self) -> bool {
         self.editor.unsaved_from.is_some()
     }
@@ -154,7 +161,7 @@ impl Panel {
             None => None,
         };
         let masks = &self.masks;
-        match self.editor.get_or_insert_with(|| Editor::load(preferences_path()?, cli, live.as_deref(), masks)) {
+        match self.editor.get_or_insert_with(|| Editor::load(preferences_path()?, cli, live.as_ref(), masks)) {
             Ok(editor) => Access::Ready(Policy { editor, cli }),
             Err(_) => Access::Failed,
         }
@@ -179,7 +186,7 @@ impl Panel {
         masks: Arc<LauncherMasks>,
     ) -> Self {
         let session = live.as_ref().map(|slot| Arc::clone(slot.get().expect("a bound session")));
-        let editor = Editor::load(path, cli, session.as_deref(), &masks);
+        let editor = Editor::load(path, cli, session.as_ref(), &masks);
         Self { live, editor: Some(editor), masks, ..Self::default() }
     }
 }
@@ -210,7 +217,7 @@ struct Fields {
 
 struct Editor {
     path: PathBuf,
-    live: bool,
+    session: Option<Arc<LauncherPolicy>>,
     window_source: OnceLock<Option<opendyv_platform::WindowSource>>,
     saved: Preferences,
     unsaved_from: Option<Preferences>,
@@ -223,7 +230,7 @@ impl Editor {
     fn load(
         path: PathBuf,
         cli: &CliPrivacy,
-        live: Option<&LauncherPolicy>,
+        live: Option<&Arc<LauncherPolicy>>,
         masks: &Arc<LauncherMasks>,
     ) -> Result<Self> {
         let saved = Preferences::load(&path)?.unwrap_or_default();
@@ -247,7 +254,7 @@ impl Editor {
         };
         Ok(Self {
             path,
-            live: live.is_some(),
+            session: live.cloned(),
             window_source: live.map(|session| OnceLock::from(session.window_source)).unwrap_or_default(),
             saved,
             unsaved_from: None,
@@ -268,7 +275,7 @@ impl Editor {
     }
 
     fn apply_edit(&mut self, cli: &CliPrivacy, edit: ProfileEdit) -> Result<()> {
-        let session_only = matches!(edit, ProfileEdit::Session(_));
+        let session_only = matches!(edit, ProfileEdit::Session(_) | ProfileEdit::Reveal(..));
         let before = self.saved.clone();
         match self.saved.edit_profiles(&self.path, cli, &self.handle, self.unsaved_from.as_ref(), edit) {
             Err(ProfileEditError::StaleWindow) => {}
@@ -307,6 +314,8 @@ impl Editor {
                 }
             });
         }
+        let live = self.session.is_some();
+        let reveals = Reveals::of(self.session.as_ref());
         let fields = &mut self.fields;
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("Active profile · {}", state.active_profile()));
@@ -335,12 +344,12 @@ impl Editor {
                         let probe = opendyv_platform::probe_window_tracking();
                         probe.source.filter(|_| probe.capability == opendyv_platform::WindowTrackingCapability::Full)
                     });
-                    fields.apps.ui(ui, &state, source, self.live)
+                    fields.apps.ui(ui, &state, source, live, &reveals)
                 }
-                Section::Regions => Ok(rules::regions(ui, &state)),
+                Section::Regions => Ok(rules::regions(ui, &state, &reveals)),
                 Section::Shields => {
                     let shield = shields(ui, &state);
-                    let patterns = fields.patterns.ui(ui, &state, cli, self.live)?;
+                    let patterns = fields.patterns.ui(ui, &state, cli, live)?;
                     Ok(shield.or(patterns).map(ProfileEdit::Policy))
                 }
                 Section::Gates => Ok(fields.gates(ui, &state)?.map(ProfileEdit::Policy)),

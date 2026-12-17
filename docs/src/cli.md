@@ -1049,6 +1049,30 @@ draws the zones opaque, as the video sends them, and shows nothing while
 the curtain is up. It doesn't draw masks
 from app rules, which need live window positions.
 
+During a session you can reveal one mask for a while. Right-click an
+enabled Exclude zone on the canvas or in the list under it, or choose
+**Reveal** on the selected zone. **Preferences** has the same button for
+zones in **Desktop Regions**, and for deny rules and presets in
+**Applications**.
+
+- **Reveal for 15 seconds** and **Reveal for 60 seconds** end on a timer.
+- **Reveal until its window loses focus** starts at once. Switch to a
+  window that the mask hides within 15 seconds. The mask comes back when
+  focus goes to any other window, including another window of the same app.
+  This choice needs a desktop that reports window focus, so it appears on
+  X11 and Sway and not on GNOME or KDE under Wayland. If window tracking
+  fails or falls behind, the mask comes back.
+- **Mask again now** ends a reveal early.
+
+While a mask is revealed, the model sees the area and can act on it. When
+the reveal ends, the next frame masks the area behind a keyframe and the
+session refuses input there again, even if the launcher is minimized. A
+reveal lifts only the mask you chose: another zone or rule over the same
+area stays, and so does the curtain. Raising the curtain, switching
+profiles or changing the mask ends its reveal. Reveals are never saved,
+end with the session and can't lift a mask set by a launch flag. The
+privacy badge shows how many masks are revealed.
+
 The privacy badge counts enabled app rules, zones and spotlights in the
 saved profile while disconnected and in the live policy during a session.
 It also shows when the curtain is on. In **Preferences**, open **Automatic

@@ -4,7 +4,8 @@ use clap::Parser;
 use opendyv_lab::mock::{MockConfig, MockServer};
 use opendyv_platform::{
     AppMatch, AppRule, MaskSource, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyPolicy, PrivacyProfile, RegionKind,
-    RegionMask, RuleMode, RuleScope, Shield, SourceFault, WindowQuery, WindowTrackingCapability,
+    RegionMask, RevealFor, RevealTarget, RuleMode, RuleScope, Shield, SourceFault, WindowId, WindowInfo, WindowQuery,
+    WindowRect, WindowTrackingCapability,
 };
 
 use super::*;
@@ -437,6 +438,74 @@ async fn unusable_preferences_stop_the_session_without_quoting_them() {
     assert!(options.policy_handle().unwrap_err().to_string().contains("vault"), "the cause names the rule");
     let error = SessionPrivacy::bind(&options, Err(GHOST_WINDOWS.into()), &display(), FPS).await.err().unwrap();
     assert_eq!(error.to_string(), UNUSABLE_PREFERENCES);
+}
+
+struct Vault(Arc<AtomicBool>);
+
+impl WindowTracker for Vault {
+    fn capability(&self) -> WindowTrackingCapability {
+        WindowTrackingCapability::Full
+    }
+
+    fn query(&self) -> Result<WindowQuery, String> {
+        let vault = WindowInfo {
+            id: WindowId(1),
+            app_id: Some("org.example.Vault".into()),
+            bounds: WindowRect::new(0, 0, SIZE.0, SIZE.1),
+            is_visible: true,
+            is_focused: self.0.load(Ordering::Acquire),
+            ..WindowInfo::default()
+        };
+        Ok(WindowQuery { windows: vec![vault], ..no_windows(true) })
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_needs_no_window_positions_still_learns_whether_focus_is_tracked() {
+    let options = default_profile(PrivacyPolicy {
+        regions: vec![RegionMask { scope: RuleScope::Persistent, ..left_half() }],
+        ..PrivacyPolicy::default()
+    });
+    for (tracker, tracks) in [
+        (Box::new(EmptyDesktop { popups_known: true }) as Box<dyn WindowTracker>, true),
+        (Box::new(FocusUnknown), false),
+    ] {
+        let session = SessionPrivacy::bind(&options, Ok(tracker), &display(), FPS).await.unwrap();
+        assert_eq!(session.input(FPS).provider.tracks_focus(), tracks);
+    }
+}
+
+#[tokio::test]
+async fn the_window_tracker_ends_a_focus_reveal_when_its_window_loses_focus() {
+    let options = default_profile(PrivacyPolicy {
+        app_rules: vec![deny_vault(RuleScope::Persistent)],
+        ..PrivacyPolicy::default()
+    });
+    let focused = Arc::new(AtomicBool::new(true));
+    let tracker = Box::new(Vault(Arc::clone(&focused)));
+    let session = SessionPrivacy::bind(&options, Ok(tracker), &display(), FPS).await.unwrap();
+    let provider = session.input(FPS).provider;
+    let revealed = || !provider.reveals(&display(), FPS).is_empty();
+    let revision = provider.reveal(RevealTarget::AppRule("vault".into()), RevealFor::WindowFocus).unwrap();
+    let pinned = async {
+        while provider.policy().load().revision() == revision {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), pinned).await.expect("the tracker saw the window take focus");
+    assert!(revealed());
+
+    let epoch = provider.health().protect_epoch();
+    focused.store(false, Ordering::Release);
+    let ended = async {
+        while provider.health().protect_epoch() == epoch {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), ended).await.expect("the tracker ended the reveal");
+    focused.store(true, Ordering::Release);
+    tokio::time::sleep(window_refresh_period(FPS) * 3).await;
+    assert!(!revealed(), "focus coming back reveals nothing");
 }
 
 struct Blind;

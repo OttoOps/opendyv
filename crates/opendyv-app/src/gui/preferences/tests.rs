@@ -4,7 +4,7 @@ use crate::runner::SessionPrivacy;
 use egui::{Event, FullOutput, Modifiers, Pos2};
 use opendyv_platform::{
     AppMatch, AppPolicyMode, AppRule, DisplayInfo, MaskStyle, NormalizedRect, PolicyOrigin, PrivacyPolicy, RegionKind,
-    RegionMask, RuleMode, RuleScope, SensitiveAppPreset, WindowIdentity,
+    RegionMask, RevealFor, RevealTarget, RuleMode, RuleScope, SensitiveAppPreset, WindowIdentity,
 };
 
 struct Launcher {
@@ -552,6 +552,135 @@ async fn launch_rules_presets_and_regions_cannot_be_changed_or_promoted() {
     assert_eq!(app.runner.load().policy().app_rules.len(), 1);
 }
 
+fn reveals(app: &Launcher) -> Vec<RevealTarget> {
+    let session = app.editor.session.as_ref().unwrap();
+    session.provider.reveals(&session.display, session.fps).into_iter().map(|reveal| reveal.target).collect()
+}
+
+fn shows(app: &mut Launcher, text: &str) -> bool {
+    app.frame(vec![]);
+    app.frame(vec![])
+        .shapes
+        .iter()
+        .any(|s| matches!(&s.shape, egui::Shape::Text(label) if label.galley.text().starts_with(text)))
+}
+
+#[tokio::test]
+async fn rules_presets_and_regions_reveal_for_a_while_and_save_nothing() {
+    let mut app = Launcher::new(CliPrivacy::default()).await;
+    let rule = AppRule {
+        id: "vault".into(),
+        label: "Vault".into(),
+        mode: RuleMode::Deny,
+        enabled: true,
+        matcher: AppMatch { app_id: Some("org.example.Vault".into()), ..Default::default() },
+        scope: RuleScope::Persistent,
+    };
+    for (section, edit, target) in [
+        ("Applications", PolicyEdit::AddAppRule(rule), RevealTarget::AppRule("vault".into())),
+        (
+            "Applications",
+            PolicyEdit::AddPreset(SensitiveAppPreset::PasswordManagers),
+            RevealTarget::Preset(SensitiveAppPreset::PasswordManagers),
+        ),
+        (
+            "Desktop Regions",
+            PolicyEdit::AddRegion(zone(RegionKind::Exclude, RuleScope::Persistent)),
+            RevealTarget::Region("z1".into()),
+        ),
+    ] {
+        app.editor.apply(&app.cli, ProfileEdit::Policy(edit)).unwrap();
+        let before = app.disk();
+        app.click(section);
+        app.click("Reveal");
+        assert!(!shows(&mut app, "Reveal until its window loses focus"), "no tracker reports focus here");
+        assert!(shows(&mut app, "This desktop doesn't report which window has focus"));
+        app.click("Reveal for 15 seconds");
+        assert_eq!(reveals(&app), std::slice::from_ref(&target));
+        assert!(shows(&mut app, "Revealed · 1"), "{target:?} shows what is left");
+        app.click("Reveal");
+        app.click("Mask again now");
+        assert!(reveals(&app).is_empty(), "{target:?}");
+        assert!(!shows(&mut app, "Revealed"));
+        assert_eq!(app.disk(), before);
+        if let RevealTarget::AppRule(id) = target {
+            app.editor.apply(&app.cli, ProfileEdit::Policy(PolicyEdit::RemoveAppRule(id))).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn launch_locked_masks_offer_no_reveal() {
+    let mut app = Launcher::new(CliPrivacy::default()).await;
+    let edits = [
+        PolicyEdit::AddPreset(SensitiveAppPreset::PasswordManagers),
+        PolicyEdit::AddRegion(zone(RegionKind::Exclude, RuleScope::Session)),
+    ];
+    for edit in edits {
+        app.runner.update(edit.clone(), PolicyOrigin::Cli).unwrap();
+        app.cli.restrictions.push(edit);
+    }
+    for section in ["Applications", "Desktop Regions"] {
+        app.click(section);
+        app.click("Reveal");
+        assert!(!shows(&mut app, "Reveal for"), "{section}");
+    }
+    let session = Arc::clone(app.editor.session.as_ref().unwrap());
+    let target = RevealTarget::Region("z1".into());
+    assert!(app.editor.apply(&app.cli, ProfileEdit::Reveal(session, target, RevealFor::Seconds15)).is_err());
+    assert!(reveals(&app).is_empty());
+}
+
+#[tokio::test]
+async fn a_reveal_until_focus_loss_is_offered_where_the_tracker_reports_focus() {
+    use opendyv_platform::{PrivacyMaskProvider, WindowSnapshotPublisher, WindowSource};
+    let mut app = Launcher::new(CliPrivacy::default()).await;
+    app.editor
+        .apply(&app.cli, ProfileEdit::Policy(PolicyEdit::AddRegion(zone(RegionKind::Exclude, RuleScope::Persistent))))
+        .unwrap();
+    let session = app.editor.session.take().unwrap();
+    let windows = WindowSnapshotPublisher::new();
+    let provider = PrivacyMaskProvider::new(app.runner.clone()).with_windows(windows.clone());
+    windows.publish_query(opendyv_platform::WindowQuery {
+        taken_at: std::time::Instant::now(),
+        capability: opendyv_platform::WindowTrackingCapability::Full,
+        windows: vec![],
+        focus_known: true,
+        popups_known: true,
+        shown_workspaces: vec![],
+    });
+    app.editor.session = Some(Arc::new(LauncherPolicy {
+        provider: Arc::new(provider),
+        display: session.display.clone(),
+        fps: session.fps,
+        window_source: Some(WindowSource::X11),
+    }));
+    app.click("Desktop Regions");
+    app.click("Reveal");
+    assert!(!shows(&mut app, "This desktop doesn't report"));
+    let revision = app.runner.load().revision();
+    app.click("Reveal until its window loses focus");
+    assert_eq!(app.runner.load().revision(), revision + 1);
+    assert!(app.editor.session.as_ref().unwrap().provider.needs_windows(std::time::Instant::now()));
+}
+
+#[test]
+fn a_reveal_needs_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config/preferences.json");
+    Preferences::default().save(&path).unwrap();
+    let cli = CliPrivacy::default();
+    let mut editor = Editor::load(path, &cli, None, &Arc::default()).unwrap();
+    editor
+        .apply(&cli, ProfileEdit::Policy(PolicyEdit::AddRegion(zone(RegionKind::Exclude, RuleScope::Persistent))))
+        .unwrap();
+    let runner = editor.handle.clone();
+    let mut app = Launcher { _dir: dir, ctx: egui::Context::default(), editor, cli, runner };
+    app.click("Desktop Regions");
+    app.click("Reveal");
+    assert!(!shows(&mut app, "Reveal for"));
+}
+
 #[tokio::test]
 async fn promoting_a_session_override_replaces_only_its_saved_zone() {
     let mut app = Launcher::new(CliPrivacy::default()).await;
@@ -770,7 +899,7 @@ mod pending {
     #[tokio::test]
     async fn badge_counts_enabled_rules_and_regions_without_names_and_resets_on_disconnect() {
         let mut chip = Chip::new().await;
-        let handle = chip.session.provider.policy();
+        let handle = chip.session.provider.policy().clone();
         for (id, mode, enabled) in
             [("Secret", RuleMode::Deny, true), ("Unused", RuleMode::Deny, false), ("Trusted", RuleMode::Allow, true)]
         {
@@ -796,6 +925,11 @@ mod pending {
         chip.session.provider.policy().update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
         chip.position("Privacy: CURTAIN ON · denylist · Apps 1 deny / 1 allow · Zones 1 · Spotlights 1");
         chip.position("1 pending");
+        handle.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
+        chip.session.provider.reveal(RevealTarget::Region("one".into()), RevealFor::Seconds60).unwrap();
+        chip.position("1 revealed");
+        handle.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+        assert!(chip.frame(vec![]).iter().all(|(s, _)| !s.ends_with("revealed")), "the curtain ends it");
         assert!(chip.frame(vec![]).iter().all(|(s, _)| {
             !["Notebook", "notebook", "Bank", "Corner", "Secret", "Sensitive", "Trusted"]
                 .iter()

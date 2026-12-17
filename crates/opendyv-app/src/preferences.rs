@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use directories::ProjectDirs;
 use opendyv_platform::{
     AppRule, DisplayInfo, PendingWindow, PolicyEdit, PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyMaskProvider,
-    PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionMask, RuleMode, RuleScope,
-    WindowTracker, WindowTrackingProbe, probe_window_tracking, session_window_tracker,
+    PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionMask, RevealFor, RevealTarget,
+    RuleMode, RuleScope, WindowTracker, WindowTrackingProbe, probe_window_tracking, session_window_tracker,
 };
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -381,6 +381,7 @@ pub enum ProfileEdit {
     Policy(PolicyEdit),
     Pending(Arc<LauncherPolicy>, Box<PendingWindow>, RuleMode),
     Session(PolicyEdit),
+    Reveal(Arc<LauncherPolicy>, RevealTarget, RevealFor),
     Import { name: PrivacyProfile, json: String },
     Create { name: PrivacyProfile, template: PrivacyProfile },
     Duplicate { name: PrivacyProfile, source: PrivacyProfile },
@@ -444,6 +445,10 @@ impl Preferences {
             }
             ProfileEdit::Session(edit) => {
                 handle.update(edit, PolicyOrigin::Session)?;
+                return Ok(());
+            }
+            ProfileEdit::Reveal(session, target, span) => {
+                session.provider.reveal(target, span)?;
                 return Ok(());
             }
             ProfileEdit::Pending(session, window, mode) => {

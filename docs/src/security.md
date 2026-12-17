@@ -390,6 +390,11 @@ and refuses input aimed at them:
   runs on X11 and Sway and stops the session elsewhere. `--app-lens portal`
   streams one window from the desktop portal on other Wayland desktops, and
   refuses all input there, since the portal doesn't say where the window is.
+- You can [reveal one mask for a while](cli.md#opendyv-gui) from the
+  launcher during a session. The area is visible and takes input until the
+  timer runs out or its window loses focus. No flag, saved setting or
+  remote message can start a reveal, and a mask set by a launch flag can't
+  be revealed.
 - App and title rules, presets, and the unknown-window, notification and
   self shields need window positions. opendyv reads them on X11 and on
   Sway. Elsewhere, and in `--ghost` sessions for now, a profile that has

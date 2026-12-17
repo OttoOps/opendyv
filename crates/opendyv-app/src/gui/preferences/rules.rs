@@ -3,11 +3,11 @@ use std::time::Instant;
 use anyhow::{Result, ensure};
 use eframe::egui;
 use opendyv_platform::{
-    AppMatch, AppPolicyMode, AppRule, MaskStyle, PolicyEdit, PolicyLock, PrivacyPolicyState, RegionKind, RuleMode,
-    RuleScope, SensitiveAppPreset, WindowSource,
+    AppMatch, AppPolicyMode, AppRule, MaskStyle, PolicyEdit, PolicyLock, PrivacyPolicyState, RegionKind, RevealTarget,
+    RuleMode, RuleScope, SensitiveAppPreset, WindowSource,
 };
 
-use super::{LOCK, ProfileEdit, toggle};
+use super::{LOCK, ProfileEdit, Reveals, toggle};
 
 fn scoped(scope: RuleScope, edit: PolicyEdit) -> ProfileEdit {
     match scope {
@@ -51,6 +51,7 @@ impl Applications {
         state: &PrivacyPolicyState,
         source: Option<WindowSource>,
         live: bool,
+        reveals: &Reveals,
     ) -> Result<Option<ProfileEdit>> {
         if source.is_none() {
             ui.colored_label(ui.visuals().warn_fg_color, "Global window tracking unavailable");
@@ -140,6 +141,10 @@ impl Applications {
                         if ui.add_enabled(!rule_locked, egui::Button::new("Remove")).clicked() {
                             action = Some(scoped(rule.scope, PolicyEdit::RemoveAppRule(rule.id.clone())));
                         }
+                        if rule.mode == RuleMode::Deny && rule.is_active(Instant::now()) {
+                            let reveal = reveals.button(ui, state, &RevealTarget::AppRule(rule.id.clone()));
+                            action = reveal.or(action.take());
+                        }
                     });
                 });
             }
@@ -165,6 +170,12 @@ impl Applications {
                     } else {
                         PolicyEdit::RemovePreset(preset)
                     }));
+                }
+                if policy.presets.contains(&preset) {
+                    ui.horizontal_wrapped(|ui| {
+                        let reveal = reveals.button(ui, state, &RevealTarget::Preset(preset));
+                        action = reveal.or(action.take());
+                    });
                 }
                 ui.collapsing("Matches", |ui| {
                     for (field, value) in preset.match_list() {
@@ -259,7 +270,7 @@ fn rule_form(
     }
 }
 
-pub(super) fn regions(ui: &mut egui::Ui, state: &PrivacyPolicyState) -> Option<ProfileEdit> {
+pub(super) fn regions(ui: &mut egui::Ui, state: &PrivacyPolicyState, reveals: &Reveals) -> Option<ProfileEdit> {
     let policy = state.policy();
     ui.strong("Mask appearance");
     let mut action = choice(
@@ -332,6 +343,10 @@ pub(super) fn regions(ui: &mut egui::Ui, state: &PrivacyPolicyState) -> Option<P
                 }
                 if ui.add_enabled(!locked, egui::Button::new("Delete")).clicked() {
                     action = Some(scoped(region.scope, PolicyEdit::RemoveRegion(region.id.clone())));
+                }
+                if region.kind == RegionKind::Exclude && region.enabled && active && !overridden {
+                    let reveal = reveals.button(ui, state, &RevealTarget::Region(region.id.clone()));
+                    action = reveal.or(action.take());
                 }
             });
             ui.separator();

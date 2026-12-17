@@ -66,6 +66,10 @@ impl Panel {
         let pending = session.provider.pending_windows(&session.display, session.fps);
         ui.horizontal_wrapped(|ui| {
             show(ui, &summary(state.policy()), curtain);
+            let revealed = session.provider.reveals(&session.display, session.fps).len();
+            if revealed > 0 {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("{revealed} revealed"));
+            }
             if !pending.is_empty()
                 && ui
                     .add_enabled(interactive, egui::Button::new(format!("{} pending", pending.len())).small())
