@@ -665,6 +665,9 @@ impl H264ScreenCapturer {
                 (crop.area, crop.geometry(target), LensFrame::Shown(lens, transform.rect()))
             }
         };
+        if let Some(stage) = &self.privacy {
+            stage.set_overlay_window(self.desktop.as_ref().and_then(OverlayLink::window));
+        }
         let decision = match self.privacy.as_mut() {
             Some(stage) => stage.prepare(
                 &self.display,

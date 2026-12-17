@@ -250,20 +250,28 @@ impl WindowRect {
     /// The pieces of `self` that no rectangle of `cuts` covers. Past `MAX_VISIBLE_PIECES` it gives
     /// up and returns `self` whole, which covers more than the pieces would.
     pub(crate) fn uncovered<'a>(&self, cuts: impl IntoIterator<Item = &'a WindowRect>) -> Vec<WindowRect> {
+        self.uncovered_exactly(cuts).unwrap_or_else(|| vec![*self])
+    }
+
+    /// The pieces of `self` that no rectangle of `cuts` covers, or `None` past `MAX_VISIBLE_PIECES`.
+    pub(crate) fn uncovered_exactly<'a>(
+        &self,
+        cuts: impl IntoIterator<Item = &'a WindowRect>,
+    ) -> Option<Vec<WindowRect>> {
         if self.is_empty() {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let mut pieces = vec![*self];
         for cut in cuts {
             pieces = pieces.iter().flat_map(|piece| piece.subtract(cut)).collect();
             if pieces.len() > MAX_VISIBLE_PIECES {
-                return vec![*self];
+                return None;
             }
             if pieces.is_empty() {
                 break;
             }
         }
-        pieces
+        Some(pieces)
     }
 
     fn subtract(&self, cut: &WindowRect) -> Vec<WindowRect> {

@@ -278,13 +278,14 @@ impl Lens {
     /// such a lens needs `children` on a tracker without popups. Windows the lens shows that
     /// differ across the snapshots count as moving, and so does any other window whose positions
     /// across the snapshots span part of the lens, since the pixels could have caught it between
-    /// them.
+    /// them. The session's own `overlay` window, which draws the annotations, is left out.
     pub(crate) fn cover(
         &self,
         area: WindowRect,
         snapshots: &[Arc<WindowSnapshot>],
         pixels_at: Instant,
         limit: Duration,
+        overlay: Option<WindowId>,
     ) -> Result<LensCover, WindowSourceUnavailable> {
         let mut cover = LensCover::default();
         let mut first: Option<Vec<(WindowId, WindowRect)>> = None;
@@ -306,7 +307,7 @@ impl Lens {
             let mut above = Vec::new();
             let mut shown = Vec::new();
             for (window, held) in windows.iter().zip(self.held(windows)) {
-                if !window.is_shown() {
+                if !window.is_shown() || overlay == Some(window.id) {
                     continue;
                 }
                 let mut masked = Vec::new();

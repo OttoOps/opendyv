@@ -115,6 +115,10 @@ impl Surface for XwaylandSurface {
         self.window.mapped()
     }
 
+    fn x11_window(&self) -> Option<u32> {
+        self.window.x11_window()
+    }
+
     fn pump(&mut self) -> Result<bool, &'static str> {
         let mut repaint = self.window.pump()?;
         let randr = self.window.take_outputs_changed();

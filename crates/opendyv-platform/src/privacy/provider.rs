@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::mem;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -17,7 +17,7 @@ use crate::capture::CaptureGeometry;
 use crate::display::DisplayInfo;
 use crate::lens::Lens;
 use crate::window_tracking::{
-    BracketError, CaptureSpan, KnownWindows, ProtectedSet, ResolveContext, WindowRect, WindowSnapshot,
+    BracketError, CaptureSpan, KnownWindows, ProtectedSet, ResolveContext, WindowId, WindowRect, WindowSnapshot,
     WindowSourceUnavailable,
 };
 
@@ -55,6 +55,7 @@ pub struct PrivacyMaskProvider {
     windows: Option<crate::window_tracking::WindowSnapshotPublisher>,
     scope: ArcSwap<WindowScope>,
     accessibility: a11y::Probe,
+    overlay: AtomicU64,
 }
 
 impl PrivacyMaskProvider {
@@ -64,7 +65,18 @@ impl PrivacyMaskProvider {
             accessibility: a11y::Probe::default(),
             windows: None,
             scope: ArcSwap::from_pointee(WindowScope::default()),
+            overlay: AtomicU64::new(0),
         }
+    }
+
+    /// The window the session's desktop overlay draws its annotations in, which an App Lens
+    /// leaves out of what it masks.
+    pub(crate) fn overlay_window(&self) -> Option<WindowId> {
+        Some(self.overlay.load(Ordering::Acquire)).filter(|&id| id != 0).map(WindowId)
+    }
+
+    pub(crate) fn set_overlay_window(&self, window: Option<WindowId>) {
+        self.overlay.store(window.map_or(0, |WindowId(id)| id), Ordering::Release);
     }
 
     pub fn with_windows(mut self, windows: crate::window_tracking::WindowSnapshotPublisher) -> Self {
@@ -356,9 +368,10 @@ impl LensFrame<'_> {
         mut set: ProtectedSet,
         snapshots: &[Arc<WindowSnapshot>],
         context: &ResolveContext<'_>,
+        overlay: Option<WindowId>,
     ) -> Result<ProtectedSet, WindowSourceUnavailable> {
         if let Self::Shown(lens, area) = self {
-            let cover = lens.cover(area, snapshots, context.pixels_at, context.max_snapshot_age)?;
+            let cover = lens.cover(area, snapshots, context.pixels_at, context.max_snapshot_age, overlay)?;
             set.confine(area, cover.rects, cover.visible, cover.moving);
         }
         Ok(set)
@@ -441,6 +454,11 @@ impl MaskStage {
         let _ = self.accessibility.record(sample);
     }
 
+    /// Records the window the session's desktop overlay draws in, for the lens and the gate.
+    pub(crate) fn set_overlay_window(&self, window: Option<WindowId>) {
+        self.provider.set_overlay_window(window);
+    }
+
     /// Decides how to mask a frame whose `capture` geometry spans desktop `area` of `display`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
@@ -511,7 +529,7 @@ impl MaskStage {
                         Ok(bracket) => {
                             self.serial = bracket.iter().map(|snapshot| snapshot.serial()).max();
                             ProtectedSet::resolve_bracket(policy, &bracket, &context)
-                                .and_then(|set| lens.confine(set, &bracket, &context))
+                                .and_then(|set| lens.confine(set, &bracket, &context, provider.overlay_window()))
                         }
                         Err(unavailable) => Err(unavailable),
                     };
@@ -682,7 +700,7 @@ impl MaskStage {
         let snapshots: Bracket = windows.bracket(CaptureSpan::at(later), limit, None).ok()?.into();
         let context = ResolveContext { pixels_at: later, ..context };
         let set = ProtectedSet::resolve_bracket(policy, &snapshots, &context)
-            .and_then(|set| lens.confine(set, &snapshots, &context))
+            .and_then(|set| lens.confine(set, &snapshots, &context, self.provider.overlay_window()))
             .ok()?;
         if !set.moving().is_empty() {
             return None;

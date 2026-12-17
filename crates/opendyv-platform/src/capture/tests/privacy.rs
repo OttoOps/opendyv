@@ -1220,6 +1220,35 @@ mod lens {
     }
 
     #[test]
+    fn the_sessions_annotation_overlay_over_the_lens_masks_nothing() {
+        let source = (1280, 720);
+        let editor = (200, 120, 640, 400);
+        let frames = vec![desktop(source, 1, &[(1000, 600, 40, 40)], &[(220, 140, 40, 40)]); 2];
+        let mut lensed = Lensed::new((1280, 720), source, frames);
+        let link = crate::overlay::OverlayLink::new(PictureSize { width: 1280, height: 720 });
+        lensed.capturer.set_desktop_overlay(link.clone());
+        lensed.show(LensTarget::Window(WindowId(2)), editor);
+        let overlay = WindowInfo {
+            id: WindowId(77),
+            bounds: rect((0, 0, 1280, 720)),
+            z_index: 0,
+            is_visible: true,
+            is_override_redirect: true,
+            ..WindowInfo::default()
+        };
+        let shown = [overlay, window(2, EDITOR, editor)];
+
+        let (_, rgb) = lensed.frame(&shown);
+        assert!(dark_share(&rgb, 640, (0, 0, 640, 400)) > 0.97, "an unknown window over the lens masks all of it");
+
+        link.set_window(Some(77));
+        let (_, rgb) = lensed.frame(&shown);
+        assert!(green_share(&rgb, 640, (24, 24, 56, 56)) > 0.95, "the overlay's own window hides nothing");
+        assert!(dark_share(&rgb, 640, (80, 80, 380, 380)) < 0.01);
+        assert_eq!(magenta_pixels(&rgb), 0);
+    }
+
+    #[test]
     fn an_app_lens_shows_the_apps_windows_and_its_dialogs_only_when_asked() {
         let source = (1280, 720);
         let (first, second) = ((200, 120, 400, 300), (700, 150, 300, 300));
