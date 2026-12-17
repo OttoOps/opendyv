@@ -398,6 +398,22 @@ static screen keeps its mask after the publisher has dropped those
 snapshots. The pixels have not changed since the bracket was taken; the
 policy and the window scope still apply as they stand.
 
+A retained buffer whose bracket shows a protected window moving, or
+whose bracket fails, keeps that verdict for as long as the screen stays
+static. While the masker covers the whole frame, the input gate also
+refuses the input that could change the screen. The bracket already
+trusts a buffer to arrive within `L` of the screen it shows, and a
+compositor sends a new buffer whenever the screen changes. When the
+retained buffer is still the newest at the instant `t` a capture begins,
+the screen has therefore not changed since `t - L`, and the buffer shows
+it as it was at `t - L`. When `t - L` is later than the buffer's
+arrival, the masker also brackets the pixels at `t - L`. When that
+bracket shows no protected window moving, the masker uses it and keeps
+it for the buffer. On a static screen, the masker masks a window that
+stopped moving at its bounds again two limits after it settled, and a
+tracker that failed around the buffer's arrival stops failing the frame
+once it reads again.
+
 What remains is a window that moves away and back, or appears and
 disappears, between two consecutive snapshots in a bracket. The frame can
 catch it where no snapshot saw it. The tracker reads at least once per
