@@ -1574,10 +1574,7 @@ impl SessionAudio {
     }
 
     fn muted_by_curtain(&self) -> bool {
-        self.privacy.as_ref().is_some_and(|policy| {
-            let state = policy.load();
-            state.curtain_active() && state.policy().shields.get(Shield::MuteMicOnCurtain)
-        })
+        self.privacy.as_ref().is_some_and(PrivacyPolicyHandle::mic_muted_by_curtain)
     }
 
     fn start_write(&mut self, session: &impl SessionTransport, frame: EncodedAudioFrame) {
