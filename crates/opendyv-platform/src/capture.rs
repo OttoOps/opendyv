@@ -12,9 +12,10 @@ use std::sync::Arc;
 
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize};
+use crate::lens::{Lens, LensSlot, LensTransform};
 use crate::overlay::{Annotations, OverlayLink, OverlayState};
-use crate::privacy::{FrameDecision, FramePlan, MaskStage, PrivacyMaskProvider, Unavailable};
-use crate::window_tracking::CaptureSpan;
+use crate::privacy::{DesktopRect, FrameDecision, FramePlan, LensFrame, MaskStage, PrivacyMaskProvider, Unavailable};
+use crate::window_tracking::{CaptureSpan, WindowRect};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod screencopy;
@@ -168,6 +169,87 @@ trait CaptureBackend {
     }
 }
 
+/// The source pixels an App Lens shows: a `width` by `height` block at `(x, y)` in the source
+/// frame, which may run past its edges, and the desktop `area` those pixels cover. The lens
+/// rectangle rounds inward to whole source pixels, so `area` lies inside it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LensCrop {
+    x: i64,
+    y: i64,
+    width: usize,
+    height: usize,
+    area: DesktopRect,
+}
+
+impl LensCrop {
+    /// The crop of desktop `rect` from a `source`-sized frame of `display`, or `None` when it
+    /// holds no whole source pixel.
+    fn new(rect: WindowRect, display: &DisplayInfo, (source_w, source_h): (u32, u32)) -> Option<Self> {
+        if display.width == 0 || display.height == 0 || rect.is_empty() {
+            return None;
+        }
+        let scale_x = f64::from(source_w) / f64::from(display.width);
+        let scale_y = f64::from(source_h) / f64::from(display.height);
+        let source = |at: i64, origin: i32, scale: f64| (at - i64::from(origin)) as f64 * scale;
+        let (left, right) = (i64::from(rect.x), i64::from(rect.x) + i64::from(rect.width));
+        let (top, bottom) = (i64::from(rect.y), i64::from(rect.y) + i64::from(rect.height));
+        let (x0, x1) = (source(left, display.x, scale_x).ceil(), source(right, display.x, scale_x).floor());
+        let (y0, y1) = (source(top, display.y, scale_y).ceil(), source(bottom, display.y, scale_y).floor());
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let desktop = |at: f64, origin: i32, scale: f64| f64::from(origin) + at / scale;
+        Some(Self {
+            x: x0 as i64,
+            y: y0 as i64,
+            width: (x1 - x0) as usize,
+            height: (y1 - y0) as usize,
+            area: DesktopRect::from_edges(
+                desktop(x0, display.x, scale_x),
+                desktop(y0, display.y, scale_y),
+                desktop(x1, display.x, scale_x),
+                desktop(y1, display.y, scale_y),
+            ),
+        })
+    }
+
+    /// Copies the crop out of a `width` by `height` RGBA frame. Where it runs past the frame's
+    /// edges it is black.
+    fn cut(&self, rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
+        let mut out = [0, 0, 0, 255].repeat(self.width * self.height);
+        let left = self.x.clamp(0, width as i64);
+        let right = (self.x + self.width as i64).clamp(0, width as i64);
+        if left >= right {
+            return out;
+        }
+        let (from, to) = (left as usize, right as usize);
+        let column = (left - self.x) as usize;
+        for row in 0..self.height {
+            let Some(source_row) = usize::try_from(self.y + row as i64).ok().filter(|&y| y < height) else { continue };
+            let source = (source_row * width + from) * 4..(source_row * width + to) * 4;
+            let start = (row * self.width + column) * 4;
+            out[start..start + source.len()].copy_from_slice(&rgba[source]);
+        }
+        out
+    }
+
+    fn geometry(&self, (encoded_w, encoded_h): (usize, usize)) -> CaptureGeometry {
+        CaptureGeometry {
+            source_width: self.width as u32,
+            source_height: self.height as u32,
+            encoded_width: encoded_w as u32,
+            encoded_height: encoded_h as u32,
+        }
+    }
+}
+
+/// What one frame shows: the display, a lens and its crop, or a lens that shows nothing.
+enum LensView<'a> {
+    Off,
+    Paused,
+    Shown(&'a Lens, LensTransform, LensCrop),
+}
+
 struct OpenedBackend {
     backend: Box<dyn CaptureBackend>,
     display: DisplayInfo,
@@ -208,6 +290,7 @@ pub struct H264ScreenCapturer {
     closed_window_checks: Option<Instant>,
     closed_window_until: Option<Instant>,
     privacy: Option<MaskStage>,
+    lens: Option<Arc<LensSlot>>,
 }
 
 impl H264ScreenCapturer {
@@ -301,6 +384,7 @@ impl H264ScreenCapturer {
             closed_window_checks: None,
             closed_window_until: None,
             privacy: None,
+            lens: None,
         })
     }
 
@@ -352,6 +436,42 @@ impl H264ScreenCapturer {
         self.privacy = Some(MaskStage::new(provider));
     }
 
+    /// Streams the App Lens in `lens` from now on: while it shows its target, each frame is the
+    /// lens rectangle cropped from the source, encoded at the lens's encoded size, with every
+    /// window the lens does not show masked. A paused lens, or one whose window snapshot is
+    /// missing, stale or without positions, streams curtain frames and never the whole display.
+    /// A lens needs [`Self::set_privacy`]: without a mask stage, capture fails while one is set.
+    pub fn set_lens(&mut self, lens: Arc<LensSlot>) {
+        self.lens = Some(lens);
+    }
+
+    /// The encoded size for a lens on desktop `rect`: [`compute_encoded_dimensions`] on its crop of
+    /// the latest source frame, which [`LensSlot::show`] and [`LensSlot::reshape`] take.
+    pub fn lens_frame_size(&self, rect: WindowRect) -> Result<PictureSize, PlatformError> {
+        let crop = LensCrop::new(rect, &self.display, (self.source_width, self.source_height))
+            .ok_or_else(|| PlatformError::Capture(format!("App Lens rectangle {rect:?} holds no source pixel")))?;
+        let (width, height) =
+            compute_encoded_dimensions(crop.width as u32, crop.height as u32, self.max_width, self.fps)?;
+        Ok(PictureSize { width: width as u32, height: height as u32 })
+    }
+
+    /// The crop a shown lens takes from a `source`-sized frame, or `None` when the lens rectangle
+    /// holds no source pixel or its encoded size is not one this encoder can stream.
+    fn lens_crop(&self, transform: &LensTransform, source: (u32, u32)) -> Option<LensCrop> {
+        let encoded = transform.encoded();
+        let encodable = compute_encoded_dimensions(encoded.width, encoded.height, self.max_width, self.fps).ok()
+            == Some((encoded.width as usize, encoded.height as usize));
+        if !encodable {
+            tracing::warn!(
+                "App Lens frame {}x{} is not an encodable H.264 size; streaming curtain frames",
+                encoded.width,
+                encoded.height
+            );
+            return None;
+        }
+        LensCrop::new(transform.rect(), &self.display, source)
+    }
+
     /// Returns the name of the active capture backend (e.g. `"wayland-pipewire"`, `"x11-shm"`,
     /// `"x11-getimage"`, `"xcap"`).
     pub fn backend_name(&self) -> &'static str {
@@ -384,8 +504,18 @@ impl H264ScreenCapturer {
     }
 
     /// Maps pixel coordinates from an encoded frame produced by this capturer into absolute
-    /// desktop coordinates matching `self.display()`'s native coordinate space.
+    /// desktop coordinates matching `self.display()`'s native coordinate space. While an App Lens
+    /// shows its target, the frame is the lens's and the point maps through its transform.
     pub fn resolve_encoded_point(&self, frame_x: f64, frame_y: f64) -> (i32, i32) {
+        let lens = self.lens.as_ref().and_then(|slot| slot.load());
+        if let Some(transform) = lens.as_deref().and_then(Lens::transform) {
+            let encoded = transform.encoded();
+            let x = frame_x.clamp(0.0, f64::from(encoded.width));
+            let y = frame_y.clamp(0.0, f64::from(encoded.height));
+            if let Some(point) = transform.desktop_point(x, y) {
+                return point;
+            }
+        }
         self.display.resolve_frame_point(frame_x, frame_y, self.target_width as u32, self.target_height as u32)
     }
 
@@ -461,13 +591,38 @@ impl H264ScreenCapturer {
         let src_h = u32::try_from(frame.height)
             .map_err(|_| PlatformError::Capture(format!("frame height {} exceeds u32::MAX", frame.height)))?;
 
-        if let Some(updated_display) = frame.updated_display {
+        if let Some(updated_display) = frame.updated_display.take() {
             self.display = updated_display;
         }
 
-        let (new_target_w, new_target_h) = compute_encoded_dimensions(src_w, src_h, self.max_width, self.fps)?;
+        let lens = self.lens.as_ref().and_then(|slot| slot.load());
+        if lens.is_some() && self.privacy.is_none() {
+            return Err(PlatformError::Capture("an App Lens needs a privacy mask stage".into()));
+        }
+        let view = match lens.as_deref() {
+            None => LensView::Off,
+            Some(lens) => match lens
+                .transform()
+                .and_then(|&transform| self.lens_crop(&transform, (src_w, src_h)).map(|crop| (transform, crop)))
+            {
+                Some((transform, crop)) => LensView::Shown(lens, transform, crop),
+                None => LensView::Paused,
+            },
+        };
+        let (new_target_w, new_target_h) = match &view {
+            LensView::Off => compute_encoded_dimensions(src_w, src_h, self.max_width, self.fps)?,
+            LensView::Paused => (self.target_width, self.target_height),
+            LensView::Shown(_, transform, _) => {
+                let encoded = transform.encoded();
+                (encoded.width as usize, encoded.height as usize)
+            }
+        };
         self.source_width = src_w;
         self.source_height = src_h;
+        if let LensView::Shown(_, _, crop) = &view {
+            frame.rgba = crop.cut(&frame.rgba, frame.width, frame.height);
+            (frame.width, frame.height) = (crop.width, crop.height);
+        }
 
         if (new_target_w, new_target_h) != (self.target_width, self.target_height) {
             tracing::info!(
@@ -502,11 +657,20 @@ impl H264ScreenCapturer {
             }
         }
 
-        let geometry = self.geometry();
+        let target = (self.target_width, self.target_height);
+        let (area, geometry, lens_frame) = match &view {
+            LensView::Off => (DesktopRect::from(&self.display), self.geometry(), LensFrame::Off),
+            LensView::Paused => (DesktopRect::from(&self.display), self.geometry(), LensFrame::Paused),
+            LensView::Shown(lens, transform, crop) => {
+                (crop.area, crop.geometry(target), LensFrame::Shown(lens, transform.rect()))
+            }
+        };
         let decision = match self.privacy.as_mut() {
             Some(stage) => stage.prepare(
                 &self.display,
+                area,
                 geometry,
+                lens_frame,
                 self.fps,
                 span,
                 received.filter(|_| newest).map(|_| captured_at),
@@ -597,13 +761,13 @@ impl Drop for H264ScreenCapturer {
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 struct ScriptedFrames {
     frames: std::collections::VecDeque<Vec<u8>>,
     size: (usize, usize),
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 impl CaptureBackend for ScriptedFrames {
     fn backend_name(&self) -> &'static str {
         "scripted"
@@ -620,7 +784,7 @@ impl CaptureBackend for ScriptedFrames {
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 impl H264ScreenCapturer {
     /// Encodes `frames`, RGBA images the size of `display`, one per capture.
     pub fn from_rgba_frames(

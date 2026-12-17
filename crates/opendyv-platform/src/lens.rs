@@ -3,6 +3,7 @@
 //! Lens").
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use opendyv_protocol::{CommandBody, CommandKind};
@@ -11,7 +12,9 @@ use crate::PlatformError;
 use crate::display::{DisplayInfo, PictureSize};
 use crate::input::BlockReason;
 use crate::privacy::AppMatch;
-use crate::window_tracking::{WindowId, WindowInfo, WindowRect};
+use crate::window_tracking::{
+    ProtectedRect, Protection, WindowId, WindowInfo, WindowRect, WindowSnapshot, WindowSourceUnavailable, WindowType,
+};
 
 /// Maps the encoded frame of a lens onto the desktop rectangle it shows, with the proportional
 /// mapping `DisplayInfo::resolve_frame_point` uses for a display. The rectangle is in desktop
@@ -158,7 +161,8 @@ pub enum LensTarget {
 }
 
 impl LensTarget {
-    /// Whether `window` belongs to the lens, so keyboard input may reach it.
+    /// Whether `window` is the target window, a window of the target app, or a window on the
+    /// target workspace. [`Lens::held`] decides which of those the lens shows.
     pub fn holds(&self, window: &WindowInfo) -> bool {
         match self {
             Self::Window(id) => window.id == *id,
@@ -168,18 +172,175 @@ impl LensTarget {
     }
 }
 
+/// What a lens shows: its target and, when `children` is set, the dialogs, menus and other child
+/// windows of the windows it shows. An app lens without `children` shows only the app's
+/// top-level windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LensScope {
+    pub target: LensTarget,
+    pub children: bool,
+}
+
+impl From<LensTarget> for LensScope {
+    fn from(target: LensTarget) -> Self {
+        Self { target, children: false }
+    }
+}
+
+/// What a shown lens masks in a frame: the parts of windows it does not show that lie inside it
+/// and are not under a window it shows, the boxes it shows when it shows only some windows, and
+/// the windows it shows that moved while the frame was captured.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LensCover {
+    pub(crate) rects: Vec<ProtectedRect>,
+    pub(crate) visible: Option<Vec<WindowRect>>,
+    pub(crate) moving: Vec<WindowId>,
+}
+
 /// One state of a session's lens. A paused lens has no transform, and every input command but
 /// `release` is refused with `lens_paused` until it shows its target again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lens {
-    target: LensTarget,
+    scope: LensScope,
     revision: u64,
     transform: Option<LensTransform>,
 }
 
 impl Lens {
     pub fn target(&self) -> &LensTarget {
-        &self.target
+        &self.scope.target
+    }
+
+    pub fn scope(&self) -> &LensScope {
+        &self.scope
+    }
+
+    /// Which of `windows`, a snapshot's windows from the top of the stack down, the lens shows: the
+    /// target window, the app's top-level windows, or the workspace's windows, and with
+    /// `children` every window transient for one it shows and every popup of a process it shows.
+    /// A top-level window is a normal window that is not transient for another and not
+    /// override-redirect; dialogs, utility windows, menus and every other kind are children.
+    pub fn held(&self, windows: &[WindowInfo]) -> Vec<bool> {
+        let is_child = |window: &WindowInfo| {
+            window.window_type != WindowType::Normal || window.transient_for.is_some() || window.is_popup()
+        };
+        let LensScope { target, children } = &self.scope;
+        let mut held: Vec<bool> = windows
+            .iter()
+            .map(|window| {
+                target.holds(window) && (*children || !matches!(target, LensTarget::App(_)) || !is_child(window))
+            })
+            .collect();
+        if !*children {
+            return held;
+        }
+        loop {
+            let owned: Vec<usize> = (0..windows.len())
+                .filter(|&index| !held[index] && is_child(&windows[index]))
+                .filter(|&index| {
+                    let child = &windows[index];
+                    windows.iter().zip(&held).any(|(owner, &shown)| {
+                        shown
+                            && (child.transient_for == Some(owner.id)
+                                || (child.is_popup() && child.pid.is_some() && child.pid == owner.pid))
+                    })
+                })
+                .collect();
+            if owned.is_empty() {
+                return held;
+            }
+            for index in owned {
+                held[index] = true;
+            }
+        }
+    }
+
+    /// Whether the lens shows `window`, read against the snapshot `windows` it comes from.
+    pub fn holds_in(&self, window: &WindowInfo, windows: &[WindowInfo]) -> bool {
+        windows.iter().zip(self.held(windows)).any(|(listed, held)| held && listed.id == window.id)
+    }
+
+    /// What the lens masks in pixels captured over `snapshots` inside desktop `area`. Every
+    /// snapshot must hold window positions and be no older than `limit` at `pixels_at`, or the
+    /// frame fails closed. A window the lens does not show is masked wherever no window it shows
+    /// lies above it, in any snapshot: what shows through a translucent window the lens shows is
+    /// part of that window's picture, and a window the policy protects stays masked by the
+    /// policy. A snapshot that cannot list popups, as on sway, could miss a menu or tooltip that
+    /// a window opens anywhere on its output, so each shown workspace touched by a window the lens
+    /// does not show is masked, or the whole lens when that window touches none. The same goes
+    /// for the windows a window or app lens shows unless its scope takes in their children, so
+    /// such a lens needs `children` on a tracker without popups. Windows the lens shows that
+    /// differ across the snapshots count as moving.
+    pub(crate) fn cover(
+        &self,
+        area: WindowRect,
+        snapshots: &[Arc<WindowSnapshot>],
+        pixels_at: Instant,
+        limit: Duration,
+    ) -> Result<LensCover, WindowSourceUnavailable> {
+        let mut cover = LensCover::default();
+        let mut first: Option<Vec<(WindowId, WindowRect)>> = None;
+        let hides_children = !self.scope.children && !matches!(self.target(), LensTarget::Workspace(_));
+        for snapshot in snapshots {
+            snapshot.check_fresh(pixels_at, limit)?;
+            let windows = snapshot.windows();
+            let popups_reach = |window: &WindowInfo| {
+                let outputs: Vec<WindowRect> = snapshot
+                    .shown_workspaces()
+                    .iter()
+                    .map(|workspace| workspace.bounds)
+                    .filter(|output| output.intersection_area(&window.bounds) > 0)
+                    .collect();
+                let outputs = if outputs.is_empty() { vec![area] } else { outputs };
+                outputs.iter().filter_map(|output| output.intersection(&area)).collect::<Vec<_>>()
+            };
+            let mut above = Vec::new();
+            let mut shown = Vec::new();
+            for (window, held) in windows.iter().zip(self.held(windows)) {
+                if !window.is_shown() {
+                    continue;
+                }
+                let mut masked = Vec::new();
+                if held {
+                    shown.push((window.id, window.bounds));
+                    above.push(window.bounds);
+                    if hides_children && !snapshot.popups_known() {
+                        masked = popups_reach(window);
+                    }
+                } else {
+                    masked.extend(
+                        window.bounds.intersection(&area).map(|inside| inside.uncovered(&above)).into_iter().flatten(),
+                    );
+                    if !snapshot.popups_known() {
+                        masked.extend(popups_reach(window));
+                    }
+                }
+                for rect in masked {
+                    let protected =
+                        ProtectedRect { rect, window: Some(window.id), protection: Protection::outside_lens() };
+                    if !cover.rects.contains(&protected) {
+                        cover.rects.push(protected);
+                    }
+                }
+            }
+            shown.sort_unstable_by_key(|&(id, _)| id);
+            match &first {
+                None => first = Some(shown),
+                Some(earlier) if *earlier != shown => {
+                    for (id, _) in earlier.iter().chain(&shown) {
+                        if !cover.moving.contains(id) {
+                            cover.moving.push(*id);
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        let shown = first.ok_or(WindowSourceUnavailable::Missing)?;
+        if !matches!(self.target(), LensTarget::Workspace(_)) {
+            cover.visible = Some(shown.iter().filter_map(|(_, bounds)| bounds.intersection(&area)).collect());
+        }
+        Ok(cover)
     }
 
     pub fn revision(&self) -> u64 {
@@ -210,27 +371,33 @@ impl LensSlot {
         self.current.load_full()
     }
 
-    /// Points the lens at `target`, showing desktop `rect` as an `encoded` frame. It replaces any
+    /// Points the lens at `scope`, showing desktop `rect` as an `encoded` frame. It replaces any
     /// lens the session had.
-    pub fn show(&self, target: LensTarget, rect: WindowRect, encoded: PictureSize) -> Result<Arc<Lens>, LensError> {
+    pub fn show(
+        &self,
+        scope: impl Into<LensScope>,
+        rect: WindowRect,
+        encoded: PictureSize,
+    ) -> Result<Arc<Lens>, LensError> {
+        let scope = scope.into();
         self.swap(|revision, _| {
-            Ok(Lens { target, revision, transform: Some(LensTransform::new(revision, rect, encoded)?) })
+            Ok(Lens { scope, revision, transform: Some(LensTransform::new(revision, rect, encoded)?) })
         })
     }
 
     /// Moves or resizes the lens on its target. A paused lens shows its target again.
     pub fn reshape(&self, rect: WindowRect, encoded: PictureSize) -> Result<Arc<Lens>, LensError> {
         self.swap(|revision, current| {
-            let target = current.ok_or(LensError::NoLens)?.target.clone();
-            Ok(Lens { target, revision, transform: Some(LensTransform::new(revision, rect, encoded)?) })
+            let scope = current.ok_or(LensError::NoLens)?.scope.clone();
+            Ok(Lens { scope, revision, transform: Some(LensTransform::new(revision, rect, encoded)?) })
         })
     }
 
     /// Pauses the lens. It never widens to the display while paused.
     pub fn pause(&self) -> Result<Arc<Lens>, LensError> {
         self.swap(|revision, current| {
-            let target = current.ok_or(LensError::NoLens)?.target.clone();
-            Ok(Lens { target, revision, transform: None })
+            let scope = current.ok_or(LensError::NoLens)?.scope.clone();
+            Ok(Lens { scope, revision, transform: None })
         })
     }
 
@@ -430,6 +597,53 @@ mod tests {
         assert!(by_workspace.holds(&window(9, Some("2"))));
         assert!(!by_workspace.holds(&window(9, Some("3"))));
         assert!(!by_workspace.holds(&window(9, None)));
+    }
+
+    #[test]
+    fn a_lens_shows_child_windows_only_when_its_scope_asks_for_them() {
+        let window = |id: u64, app: Option<&str>, pid: u32| WindowInfo {
+            id: WindowId(id),
+            app_id: app.map(str::to_owned),
+            pid: Some(pid),
+            ..WindowInfo::default()
+        };
+        let mail = Some("org.example.Mail");
+        let windows = [
+            window(1, mail, 10),
+            WindowInfo { transient_for: Some(WindowId(1)), ..window(2, mail, 10) },
+            WindowInfo { is_override_redirect: true, ..window(3, None, 10) },
+            WindowInfo { transient_for: Some(WindowId(2)), ..window(4, Some("org.example.Files"), 20) },
+            window(5, Some("org.example.Vault"), 30),
+            WindowInfo { is_override_redirect: true, ..window(6, Some("org.example.Vault"), 30) },
+            window(7, mail, 11),
+            WindowInfo { window_type: WindowType::Dialog, ..window(8, mail, 10) },
+        ];
+        let app = LensTarget::App(AppMatch { app_id: mail.map(str::to_owned), ..AppMatch::default() });
+        let (rect, frame) = (WindowRect::new(0, 0, 100, 100), PictureSize { width: 100, height: 100 });
+        let slot = LensSlot::default();
+        let held = |scope: LensScope| slot.show(scope, rect, frame).unwrap().held(&windows);
+        let with_children = |target: LensTarget| LensScope { target, children: true };
+
+        assert_eq!(held(app.clone().into()), [true, false, false, false, false, false, true, false]);
+        assert_eq!(held(with_children(app)), [true, true, true, true, false, false, true, true]);
+        assert_eq!(
+            held(LensTarget::Window(WindowId(1)).into()),
+            [true, false, false, false, false, false, false, false]
+        );
+        assert_eq!(
+            held(with_children(LensTarget::Window(WindowId(1)))),
+            [true, true, true, true, false, false, false, false]
+        );
+        assert_eq!(
+            held(LensTarget::Window(WindowId(2)).into()),
+            [false, true, false, false, false, false, false, false],
+            "a window lens shows its target even when it is a dialog"
+        );
+
+        let scope = with_children(LensTarget::Window(WindowId(1)));
+        slot.show(scope.clone(), rect, frame).unwrap();
+        slot.pause().unwrap();
+        assert_eq!(slot.reshape(rect, frame).unwrap().scope(), &scope, "the scope outlives a pause");
     }
 
     #[test]

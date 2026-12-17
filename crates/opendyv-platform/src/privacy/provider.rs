@@ -15,11 +15,14 @@ use super::{
 use crate::PlatformError;
 use crate::capture::CaptureGeometry;
 use crate::display::DisplayInfo;
+use crate::lens::Lens;
 use crate::window_tracking::{
-    BracketError, CaptureSpan, KnownWindows, ProtectedSet, ResolveContext, WindowSnapshot, WindowSourceUnavailable,
+    BracketError, CaptureSpan, KnownWindows, ProtectedSet, ResolveContext, WindowRect, WindowSnapshot,
+    WindowSourceUnavailable,
 };
 
 const MOVING_CAPTION: &str = "[PROTECTED WINDOW MOVING]";
+const LENS_PAUSED_CAPTION: &str = "[APP LENS PAUSED]";
 
 type Bracket = Arc<[Arc<WindowSnapshot>]>;
 
@@ -336,6 +339,32 @@ impl AccessibilityHistory {
     }
 }
 
+/// The App Lens a frame is captured for. `Shown` carries the lens and the desktop rectangle the
+/// frame was cropped to; `Paused` is a lens that shows nothing, such as one whose crop cannot be
+/// encoded.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LensFrame<'a> {
+    Off,
+    Paused,
+    Shown(&'a Lens, WindowRect),
+}
+
+impl LensFrame<'_> {
+    /// Adds what a shown lens masks over `snapshots` to `set`.
+    fn confine(
+        self,
+        mut set: ProtectedSet,
+        snapshots: &[Arc<WindowSnapshot>],
+        context: &ResolveContext<'_>,
+    ) -> Result<ProtectedSet, WindowSourceUnavailable> {
+        if let Self::Shown(lens, area) = self {
+            let cover = lens.cover(area, snapshots, context.pixels_at, context.max_snapshot_age)?;
+            set.confine(area, cover.rects, cover.visible, cover.moving);
+        }
+        Ok(set)
+    }
+}
+
 /// The capturer's per-frame masking state. `prepare` runs before resampling, `paint` or
 /// `curtain_frame` builds the encoder input, and `commit` runs once the frame is encoded.
 pub(crate) struct MaskStage {
@@ -353,6 +382,7 @@ pub(crate) struct MaskStage {
     fail_closed: Option<Unavailable>,
     fail_caption: String,
     moving: bool,
+    lens_paused: bool,
     bracket: Option<CachedBracket>,
     accessibility: AccessibilityHistory,
     curtain: Vec<u8>,
@@ -377,6 +407,7 @@ impl MaskStage {
             previous: None,
             last_epoch: None,
             moving: false,
+            lens_paused: false,
             bracket: None,
             accessibility: AccessibilityHistory::default(),
             curtain: Vec::new(),
@@ -410,17 +441,21 @@ impl MaskStage {
         let _ = self.accessibility.record(sample);
     }
 
+    /// Decides how to mask a frame whose `capture` geometry spans desktop `area` of `display`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         &mut self,
         display: &DisplayInfo,
+        area: DesktopRect,
         capture: CaptureGeometry,
+        lens: LensFrame<'_>,
         fps: u32,
         span: CaptureSpan,
         newest_at: Option<Instant>,
         cancel: Option<&AtomicBool>,
     ) -> Result<FrameDecision, PlatformError> {
         let size = (capture.encoded_width, capture.encoded_height);
-        self.area = DesktopRect::from(display);
+        self.area = area;
         let provider = Arc::clone(&self.provider);
         let health = provider.health();
         let limit = staleness_limit(fps);
@@ -430,9 +465,10 @@ impl MaskStage {
             self.revision = state.revision();
             self.serial = None;
             self.moving = false;
+            self.lens_paused = false;
             let scope = provider.scope.load();
             let before_resume = state.resumed_at.is_some_and(|at| span.from < at);
-            if !state.masks_pixels() && scope.excludes_nothing() && !before_resume {
+            if !state.masks_pixels() && scope.excludes_nothing() && !before_resume && matches!(lens, LensFrame::Off) {
                 self.current.clear(size);
                 self.fail_closed_transition(None);
                 return Ok(FrameDecision { plan: FramePlan::Clear, epoch, keyframe: health.keyframe_epoch() < epoch });
@@ -447,6 +483,10 @@ impl MaskStage {
             } else if state.curtain_active() || before_resume {
                 self.current.cover_frame(size);
                 (FramePlan::Curtain, None)
+            } else if let LensFrame::Paused = lens {
+                self.current.cover_frame(size);
+                self.lens_paused = true;
+                (FramePlan::Curtain, None)
             } else {
                 let context = ResolveContext {
                     now,
@@ -457,12 +497,13 @@ impl MaskStage {
                     excluded_workspaces: &scope.excluded_workspaces,
                     excluded_displays: &scope.excluded_displays,
                 };
-                let tracking = ProtectedSet::needs_window_tracking(
-                    policy,
-                    &scope.excluded_workspaces,
-                    &scope.excluded_displays,
-                    now,
-                );
+                let tracking = matches!(lens, LensFrame::Shown(..))
+                    || ProtectedSet::needs_window_tracking(
+                        policy,
+                        &scope.excluded_workspaces,
+                        &scope.excluded_displays,
+                        now,
+                    );
                 let resolved = if tracking {
                     let fresh = !self.keeps_bracket(span, limit);
                     let arrival = match self.window_bracket(span, limit, cancel)? {
@@ -470,13 +511,14 @@ impl MaskStage {
                         Ok(bracket) => {
                             self.serial = bracket.iter().map(|snapshot| snapshot.serial()).max();
                             ProtectedSet::resolve_bracket(policy, &bracket, &context)
+                                .and_then(|set| lens.confine(set, &bracket, &context))
                         }
                         Err(unavailable) => Err(unavailable),
                     };
                     let later = newest_at.and_then(|at| at.checked_sub(limit)).filter(|later| *later > span.until);
                     match later {
                         Some(later) if !arrival.as_ref().is_ok_and(|set| set.moving().is_empty()) => {
-                            match self.settled_bracket(span, later, limit, policy, context) {
+                            match self.settled_bracket(span, later, limit, policy, lens, context) {
                                 Some(_) if fresh => continue,
                                 Some(set) => Ok(set),
                                 None => arrival,
@@ -563,6 +605,7 @@ impl MaskStage {
         let (caption, style) = match self.fail_closed {
             Some(_) => (self.fail_caption.as_str(), MaskStyle::OpaqueLabeled),
             None if self.moving => (MOVING_CAPTION, self.style),
+            None if self.lens_paused => (LENS_PAUSED_CAPTION, self.style),
             None => (CURTAIN_CAPTION, self.style),
         };
         let plan = MaskPlan { style, curtain: Some(caption), exclusions: &[], spotlights: &[] };
@@ -632,12 +675,15 @@ impl MaskStage {
         later: Instant,
         limit: Duration,
         policy: &PrivacyPolicy,
+        lens: LensFrame<'_>,
         context: ResolveContext<'_>,
     ) -> Option<ProtectedSet> {
         let windows = self.provider.windows.as_ref()?;
         let snapshots: Bracket = windows.bracket(CaptureSpan::at(later), limit, None).ok()?.into();
         let context = ResolveContext { pixels_at: later, ..context };
-        let set = ProtectedSet::resolve_bracket(policy, &snapshots, &context).ok()?;
+        let set = ProtectedSet::resolve_bracket(policy, &snapshots, &context)
+            .and_then(|set| lens.confine(set, &snapshots, &context))
+            .ok()?;
         if !set.moving().is_empty() {
             return None;
         }

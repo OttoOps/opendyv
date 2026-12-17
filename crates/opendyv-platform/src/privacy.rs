@@ -23,7 +23,7 @@ pub use masker::{
     CURTAIN_CAPTION, DesktopRect, ExclusionRect, LABEL_INK, MASK_FILL, MaskGeometry, MaskPlan, Masker, PixelRect,
 };
 pub use pending::PendingWindow;
-pub(crate) use provider::{FrameDecision, FramePlan, MaskStage};
+pub(crate) use provider::{FrameDecision, FramePlan, LensFrame, MaskStage};
 pub use provider::{MissingSource, PrivacyMaskProvider, WindowScope};
 pub use secrets::{SecretPattern, SecretPatterns};
 pub(crate) use segment::Segment;

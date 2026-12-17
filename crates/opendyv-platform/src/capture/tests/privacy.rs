@@ -198,6 +198,17 @@ impl Windows {
                 ..WindowInfo::default()
             })
             .collect();
+        self.publish_windows(taken_at, windows)
+    }
+
+    /// The next frame shows `windows`, which stay put.
+    fn show_windows(&self, windows: &[WindowInfo]) {
+        let at = self.arrive();
+        self.publish_windows(at - Self::READ_GAP, windows.to_vec());
+        self.publish_windows(at + Self::READ_GAP, windows.to_vec());
+    }
+
+    fn publish_windows(&self, taken_at: Instant, windows: Vec<WindowInfo>) -> u64 {
         let capability = WindowTrackingCapability::Full;
         let query = WindowQuery {
             taken_at,
@@ -207,6 +218,10 @@ impl Windows {
             popups_known: true,
             shown_workspaces: Vec::new(),
         };
+        self.publish_query(query)
+    }
+
+    fn publish_query(&self, query: WindowQuery) -> u64 {
         self.publisher.publish_query(query).serial()
     }
 
@@ -1026,4 +1041,350 @@ fn a_cancel_while_waiting_for_a_window_snapshot_returns_promptly() {
     assert_eq!(capturer.frame_index, 0);
     assert!(provider.health().frame_mask().is_none());
     assert_eq!(provider.health().fail_closed(), None);
+}
+
+mod lens {
+    use super::*;
+    use crate::display::PictureSize;
+    use crate::lens::{LensScope, LensSlot, LensTarget};
+
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const EDITOR: &str = "org.example.Editor";
+    const VAULT: &str = "org.example.Vault";
+
+    type Rect = (i32, i32, u32, u32);
+
+    fn window(id: u64, app: &str, (x, y, width, height): Rect) -> WindowInfo {
+        WindowInfo {
+            id: WindowId(id),
+            app_id: Some(app.into()),
+            bounds: WindowRect::new(x, y, width, height),
+            z_index: id as u32,
+            is_visible: true,
+            ..WindowInfo::default()
+        }
+    }
+
+    fn rect((x, y, width, height): Rect) -> WindowRect {
+        WindowRect::new(x, y, width, height)
+    }
+
+    /// A frame of a `source`-pixel display whose desktop points are `scale` source pixels wide,
+    /// magenta wherever `magenta` holds a desktop point and green where `green` does.
+    fn desktop(source: (usize, usize), scale: usize, magenta: &[Rect], green: &[Rect]) -> Vec<u8> {
+        let inside = |rects: &[Rect], x: usize, y: usize| {
+            let (x, y) = ((x / scale) as i32, (y / scale) as i32);
+            rects.iter().any(|&r| rect(r).contains(x, y))
+        };
+        let mut rgba = paint_frame(source, |x, y| inside(magenta, x, y));
+        for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if inside(green, index % source.0, index / source.0) {
+                *pixel = GREEN;
+            }
+        }
+        rgba
+    }
+
+    struct Lensed {
+        windows: Windows,
+        provider: Arc<PrivacyMaskProvider>,
+        slot: Arc<LensSlot>,
+        capturer: H264ScreenCapturer,
+        decoder: Decoder,
+    }
+
+    impl Lensed {
+        /// A lensed capturer of a display `logical` desktop units wide whose frames are `source`.
+        fn new(logical: (u32, u32), source: (usize, usize), frames: Vec<Vec<u8>>) -> Self {
+            let windows = Windows::default();
+            let provider = windows.provider(PrivacyPolicy::default());
+            let display = DisplayInfo { width: logical.0, height: logical.1, ..display(source) };
+            Self::with(windows, provider, display, source, frames)
+        }
+
+        fn with(
+            windows: Windows,
+            provider: Arc<PrivacyMaskProvider>,
+            display: DisplayInfo,
+            source: (usize, usize),
+            frames: Vec<Vec<u8>>,
+        ) -> Self {
+            let frames = frames
+                .into_iter()
+                .map(|rgba| {
+                    Ok(CapturedFrame { width: source.0, height: source.1, rgba, updated_display: None, generation: 0 })
+                })
+                .collect();
+            let backend = MockBackend::new(frames, Arc::default()).receiving(&windows.received, &windows.newest);
+            let opened = OpenedBackend {
+                backend: Box::new(backend),
+                display,
+                coordinate_space: DisplayCoordinateSpace::Physical,
+                initial_source_size: (source.0 as u32, source.1 as u32),
+            };
+            let mut capturer = H264ScreenCapturer::from_opened(opened, source.0 as u32, FPS).unwrap();
+            capturer.set_privacy(Arc::clone(&provider));
+            let slot = Arc::new(LensSlot::default());
+            capturer.set_lens(Arc::clone(&slot));
+            Self { windows, provider, slot, capturer, decoder: Decoder::new().unwrap() }
+        }
+
+        fn show(&self, scope: impl Into<LensScope>, on: Rect) {
+            let size = self.capturer.lens_frame_size(rect(on)).unwrap();
+            self.slot.show(scope, rect(on), size).unwrap();
+        }
+
+        fn frame(&mut self, windows: &[WindowInfo]) -> (EncodedVideoFrame, Vec<u8>) {
+            self.windows.show_windows(windows);
+            let frame = self.capturer.capture_and_encode().unwrap();
+            let rgb = decode(&mut self.decoder, &frame);
+            (frame, rgb)
+        }
+    }
+
+    fn green_share(rgb: &[u8], width: usize, (x0, y0, x1, y1): Block) -> f64 {
+        let green = (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (y * width + x) * 3))
+            .filter(|&index| rgb[index + 1] > 200 && rgb[index] < 60 && rgb[index + 2] < 60)
+            .count();
+        green as f64 / ((x1 - x0) * (y1 - y0)) as f64
+    }
+
+    #[test]
+    fn a_window_lens_crops_to_its_window_and_masks_a_foreign_window_over_it() {
+        let editor = (200, 120, 640, 400);
+        let vault = (600, 300, 300, 150);
+        let marker = (220, 140, 40, 40);
+        for (scale, logical, source) in [(1, (1280, 720), (1280, 720)), (2, (640, 360), (1280, 720))] {
+            let down = |(x, y, w, h): Rect| (x / scale as i32, y / scale as i32, w / scale as u32, h / scale as u32);
+            let frames = vec![desktop(source, scale, &[down(vault), (1000, 600, 40, 40)], &[down(marker)]); 2];
+            let mut lensed = Lensed::new(logical, source, frames);
+            let below = window(3, "org.example.Browser", (0, 0, logical.0, logical.1));
+            let shown = [window(1, VAULT, down(vault)), window(2, EDITOR, down(editor)), below];
+            lensed.show(LensTarget::Window(WindowId(2)), down(editor));
+
+            let (frame, rgb) = lensed.frame(&shown);
+            assert_eq!((frame.width, frame.height), (640, 400), "scale {scale}: the lens's encoded size");
+            assert_eq!(magenta_pixels(&rgb), 0, "scale {scale}: the foreign window and the desktop stay hidden");
+            assert!(dark_share(&rgb, 640, (404, 184, 636, 326)) > 0.95, "scale {scale}: the overlap is masked");
+            assert!(green_share(&rgb, 640, (24, 24, 56, 56)) > 0.95, "scale {scale}: the crop starts at the window");
+            assert!(
+                dark_share(&rgb, 640, (80, 80, 380, 380)) < 0.01,
+                "scale {scale}: the window shows over the browser below it, as trackers report windows"
+            );
+            assert_eq!(lensed.provider.health().fail_closed(), None);
+
+            let mask = lensed.provider.health().frame_mask().unwrap();
+            let at = |x: i32, y: i32| mask.masks_point(f64::from(x) / scale as f64, f64::from(y) / scale as f64);
+            assert!(at(700, 400), "scale {scale}: the gate reads the overlap as masked");
+            assert!(!at(300, 300), "scale {scale}: and the lensed window as shown");
+
+            lensed.slot.clear();
+            let (frame, rgb) = lensed.frame(&shown);
+            assert_eq!((frame.width, frame.height), (1280, 720), "scale {scale}: no lens streams the display");
+            assert!(magenta_pixels(&rgb) > 0, "scale {scale}");
+        }
+    }
+
+    #[test]
+    fn an_app_lens_shows_the_apps_windows_and_its_dialogs_only_when_asked() {
+        let source = (1280, 720);
+        let (first, second) = ((200, 120, 400, 300), (700, 150, 300, 300));
+        let dialog = (300, 200, 200, 100);
+        let frames = vec![desktop(source, 1, &[dialog, (600, 120, 100, 400)], &[]); 2];
+        let mut lensed = Lensed::new((1280, 720), source, frames);
+        let shown = [
+            WindowInfo { transient_for: Some(WindowId(2)), ..window(1, EDITOR, dialog) },
+            window(2, EDITOR, first),
+            window(3, EDITOR, second),
+        ];
+        let app = LensTarget::App(AppMatch { app_id: Some(EDITOR.into()), ..AppMatch::default() });
+        let across = (200, 120, 800, 330);
+        lensed.show(app.clone(), across);
+        let (frame, rgb) = lensed.frame(&shown);
+        assert_eq!((frame.width, frame.height), (800, 330));
+        assert_eq!(magenta_pixels(&rgb), 0, "the dialog and the desktop between the windows stay hidden");
+        assert!(dark_share(&rgb, 800, (104, 84, 296, 176)) > 0.95, "the dialog is masked");
+        assert!(dark_share(&rgb, 800, (404, 4, 496, 326)) > 0.95, "the desktop between the windows is masked");
+        assert!(dark_share(&rgb, 800, (20, 200, 380, 290)) < 0.01, "the first window shows");
+        assert!(dark_share(&rgb, 800, (520, 40, 780, 320)) < 0.01, "the second window shows");
+
+        lensed.show(LensScope { target: app, children: true }, across);
+        let (_, rgb) = lensed.frame(&shown);
+        assert!(dark_share(&rgb, 800, (104, 84, 296, 176)) < 0.01, "an opted-in dialog shows");
+        assert!(dark_share(&rgb, 800, (404, 4, 496, 326)) > 0.95, "the desktop between the windows stays hidden");
+    }
+
+    #[test]
+    fn a_workspace_lens_shows_the_desktop_and_masks_windows_from_elsewhere() {
+        let source = (1280, 720);
+        let sticky = (500, 200, 200, 150);
+        let frames = vec![desktop(source, 1, &[sticky], &[(20, 20, 40, 40)]); 1];
+        let mut lensed = Lensed::new((1280, 720), source, frames);
+        let on = |id, workspace: &str, bounds| WindowInfo {
+            workspace: Some(workspace.into()),
+            ..window(id, EDITOR, bounds)
+        };
+        let shown = [on(1, "9", sticky), on(2, "2", (100, 100, 300, 300))];
+        lensed.show(LensTarget::Workspace("2".into()), (0, 0, 1280, 720));
+        let (_, rgb) = lensed.frame(&shown);
+        assert_eq!(magenta_pixels(&rgb), 0);
+        assert!(green_share(&rgb, 1280, (24, 24, 56, 56)) > 0.95, "bare desktop on the workspace shows");
+        assert!(dark_share(&rgb, 1280, (504, 204, 696, 346)) > 0.95);
+    }
+
+    #[test]
+    fn a_lens_fails_closed_without_fresh_window_positions_and_never_shows_the_display() {
+        let source = (1280, 720);
+        let editor = (200, 120, 640, 400);
+        let frames = vec![desktop(source, 1, &[(300, 200, 100, 100), (1000, 600, 40, 40)], &[]); 4];
+        let mut lensed = Lensed::new((1280, 720), source, frames);
+        lensed.show(LensTarget::Window(WindowId(2)), editor);
+        let all_dark = |rgb: &[u8], (width, height): (usize, usize)| dark_share(rgb, width, (0, 0, width, height));
+
+        lensed.windows.fail();
+        let frame = lensed.capturer.capture_and_encode().unwrap();
+        let rgb = decode(&mut lensed.decoder, &frame);
+        assert_eq!((frame.width, frame.height), (640, 400));
+        assert!(all_dark(&rgb, (640, 400)) > 0.97, "a failed tracker curtains the lens");
+        assert!(frame.fail_closed.is_some());
+        assert!(is_idr(&frame));
+
+        let received = Instant::now();
+        *lensed.windows.received.lock().unwrap() = Some(received);
+        lensed.windows.publish_windows(received - Windows::READ_GAP, vec![window(2, EDITOR, editor)]);
+        let frame = lensed.capturer.capture_and_encode().unwrap();
+        let rgb = decode(&mut lensed.decoder, &frame);
+        assert!(all_dark(&rgb, (640, 400)) > 0.97, "no snapshot after the pixels curtains the lens");
+        assert_eq!(frame.fail_closed, Some(Unavailable { source: MaskSource::Windows, fault: SourceFault::Stale }));
+
+        let identity_only = [window(2, EDITOR, editor)];
+        let at = lensed.windows.arrive();
+        for taken_at in [at - Windows::READ_GAP, at + Windows::READ_GAP] {
+            let query = WindowQuery {
+                taken_at,
+                capability: WindowTrackingCapability::IdentityOnly,
+                windows: identity_only.to_vec(),
+                focus_known: true,
+                popups_known: true,
+                shown_workspaces: Vec::new(),
+            };
+            lensed.windows.publisher.publish_query(query);
+        }
+        let frame = lensed.capturer.capture_and_encode().unwrap();
+        let rgb = decode(&mut lensed.decoder, &frame);
+        assert!(all_dark(&rgb, (640, 400)) > 0.97, "a snapshot without positions curtains the lens");
+        assert!(frame.fail_closed.is_some());
+
+        lensed.slot.pause().unwrap();
+        let (frame, rgb) = lensed.frame(&[window(2, EDITOR, editor)]);
+        assert_eq!((frame.width, frame.height), (640, 400), "a paused lens keeps its size");
+        assert!(all_dark(&rgb, (640, 400)) > 0.9, "and never widens to the display");
+        assert_eq!(magenta_pixels(&rgb), 0);
+    }
+
+    #[test]
+    fn a_lens_without_a_mask_stage_or_with_an_unencodable_size_shows_nothing() {
+        let source = (1280, 720);
+        let frames = vec![desktop(source, 1, &[(0, 0, 1280, 720)], &[]); 2];
+        let mut lensed = Lensed::new((1280, 720), source, frames);
+        lensed
+            .slot
+            .show(LensTarget::Window(WindowId(2)), rect((0, 0, 641, 401)), PictureSize { width: 641, height: 401 })
+            .unwrap();
+        let (frame, rgb) = lensed.frame(&[window(2, EDITOR, (0, 0, 641, 401))]);
+        assert_eq!((frame.width, frame.height), (1280, 720), "an odd lens size keeps the encoder as it was");
+        assert_eq!(magenta_pixels(&rgb), 0);
+
+        let mut bare = capturer(source, 1280, vec![desktop(source, 1, &[], &[])]);
+        bare.set_lens(Arc::clone(&lensed.slot));
+        assert!(matches!(bare.capture_and_encode(), Err(PlatformError::Capture(_))));
+    }
+
+    #[test]
+    fn a_lens_running_past_the_display_edge_is_black_beyond_it() {
+        let source = (1280, 720);
+        let frames = vec![desktop(source, 1, &[], &[(1200, 600, 80, 120)]); 1];
+        let mut lensed = Lensed::new((1280, 720), source, frames);
+        let edge = (1200, 600, 160, 160);
+        lensed.show(LensTarget::Window(WindowId(2)), edge);
+        let (frame, rgb) = lensed.frame(&[window(2, EDITOR, edge)]);
+        assert_eq!((frame.width, frame.height), (160, 160));
+        assert!(green_share(&rgb, 160, (4, 4, 76, 116)) > 0.95);
+        assert!(dark_share(&rgb, 160, (84, 4, 156, 156)) > 0.95);
+    }
+}
+
+mod lens_without_popups {
+    use super::*;
+    use crate::lens::{LensScope, LensSlot, LensTarget};
+    use crate::window_tracking::ShownWorkspace;
+
+    fn window(id: u64, app: &str, (x, y, width, height): (i32, i32, u32, u32)) -> WindowInfo {
+        WindowInfo {
+            id: WindowId(id),
+            app_id: Some(app.into()),
+            bounds: WindowRect::new(x, y, width, height),
+            z_index: id as u32,
+            is_visible: true,
+            ..WindowInfo::default()
+        }
+    }
+
+    #[test]
+    fn a_lens_on_a_tracker_without_popups_masks_each_output_another_window_shows_on() {
+        let source = (1280, 720);
+        let left = WindowRect::new(0, 0, 640, 720);
+        let workspaces = vec![
+            ShownWorkspace { name: "1".into(), bounds: left },
+            ShownWorkspace { name: "2".into(), bounds: WindowRect::new(640, 0, 640, 720) },
+        ];
+        let windows = Windows::default();
+        let provider = windows.provider(PrivacyPolicy::default());
+        let frames = vec![with_blocks(source, &[(100, 100, 200, 200)]); 3];
+        let mut capturer = windows.masked(source, 1280, frames, &provider);
+        let slot = Arc::new(LensSlot::default());
+        capturer.set_lens(Arc::clone(&slot));
+        let lens = (80, 80, 480, 480);
+        let rect = WindowRect::new(lens.0, lens.1, lens.2, lens.3);
+        let size = capturer.lens_frame_size(rect).unwrap();
+        let target = LensTarget::Window(WindowId(2));
+        slot.show(target.clone(), rect, size).unwrap();
+        let mut decoder = Decoder::new().unwrap();
+        let mut frame_with = |others: Vec<WindowInfo>| {
+            let at = windows.arrive();
+            let mut shown = vec![window(2, "org.example.Editor", lens)];
+            shown.extend(others);
+            for taken_at in [at - Windows::READ_GAP, at + Windows::READ_GAP] {
+                windows.publish_query(WindowQuery {
+                    taken_at,
+                    capability: WindowTrackingCapability::Full,
+                    windows: shown.clone(),
+                    focus_known: true,
+                    popups_known: false,
+                    shown_workspaces: workspaces.clone(),
+                });
+            }
+            let frame = capturer.capture_and_encode().unwrap();
+            decode(&mut decoder, &frame)
+        };
+
+        let elsewhere = window(3, "org.example.Chat", (700, 100, 400, 400));
+        let rgb = frame_with(vec![elsewhere.clone()]);
+        assert!(
+            dark_share(&rgb, 480, (0, 0, 480, 480)) > 0.97,
+            "the lensed window's own untracked popups are children the scope leaves out"
+        );
+        assert_eq!(magenta_pixels(&rgb), 0);
+
+        slot.show(LensScope { target, children: true }, rect, size).unwrap();
+        let rgb = frame_with(vec![elsewhere]);
+        assert!(dark_share(&rgb, 480, (0, 0, 480, 480)) < 0.01, "a window on the other output cannot reach the lens");
+        assert!(magenta_pixels(&rgb) > 0);
+
+        let rgb = frame_with(vec![window(3, "org.example.Chat", (600, 600, 20, 20))]);
+        assert!(dark_share(&rgb, 480, (0, 0, 480, 480)) > 0.97, "its popups could open anywhere on the lens's output");
+        assert_eq!(magenta_pixels(&rgb), 0);
+        assert_eq!(provider.health().fail_closed(), None);
+    }
 }

@@ -31,6 +31,7 @@ const SELF_LABEL: &str = "opendyv";
 const HIDDEN_WORKSPACE_LABEL: &str = "Hidden workspace";
 const HIDDEN_DISPLAY_LABEL: &str = "Hidden display";
 const MASKED_REGION_LABEL: &str = "Masked region";
+const OUTSIDE_LENS_LABEL: &str = "Outside App Lens";
 const MAX_VISIBLE_PIECES: usize = 256;
 /// How long the publisher keeps snapshots. A bracket starts one staleness limit (at most 2 s)
 /// before the pixels and its wait ends at most one limit after them.
@@ -223,6 +224,36 @@ impl WindowRect {
         let length = |start: i32, end: i64| (end - i64::from(start)).clamp(0, i64::from(u32::MAX)) as u32;
         let (x, y) = (origin(left), origin(top));
         Self { x, y, width: length(x, right), height: length(y, bottom) }
+    }
+
+    /// The part of `self` inside `other`, or `None` when they do not overlap.
+    pub(crate) fn intersection(&self, other: &WindowRect) -> Option<WindowRect> {
+        let rect = Self::from_edges(
+            self.left().max(other.left()),
+            self.top().max(other.top()),
+            self.right().min(other.right()),
+            self.bottom().min(other.bottom()),
+        );
+        (self.intersection_area(other) > 0).then_some(rect)
+    }
+
+    /// The pieces of `self` that no rectangle of `cuts` covers. Past `MAX_VISIBLE_PIECES` it gives
+    /// up and returns `self` whole, which covers more than the pieces would.
+    pub(crate) fn uncovered<'a>(&self, cuts: impl IntoIterator<Item = &'a WindowRect>) -> Vec<WindowRect> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let mut pieces = vec![*self];
+        for cut in cuts {
+            pieces = pieces.iter().flat_map(|piece| piece.subtract(cut)).collect();
+            if pieces.len() > MAX_VISIBLE_PIECES {
+                return vec![*self];
+            }
+            if pieces.is_empty() {
+                break;
+            }
+        }
+        pieces
     }
 
     fn subtract(&self, cut: &WindowRect) -> Vec<WindowRect> {
@@ -992,6 +1023,7 @@ pub enum ProtectionReason {
     ExcludedWorkspace,
     ExcludedDisplay,
     MaskedRegion,
+    OutsideLens,
 }
 
 /// Why something is protected, and the label a mask may show. The label is a rule's own label or
@@ -1005,6 +1037,11 @@ pub struct Protection {
 impl Protection {
     fn new(reason: ProtectionReason, label: &str) -> Self {
         Self::named(reason, label, HIDDEN_WINDOW_LABEL)
+    }
+
+    /// A window, or bare desktop, that an App Lens does not show.
+    pub(crate) fn outside_lens() -> Self {
+        Self::new(ProtectionReason::OutsideLens, OUTSIDE_LENS_LABEL)
     }
 
     fn named(reason: ProtectionReason, label: &str, default: &str) -> Self {
@@ -1168,6 +1205,40 @@ impl ProtectedSet {
 
     pub fn rects(&self) -> &[ProtectedRect] {
         &self.rects
+    }
+
+    /// Narrows the set to what an App Lens on desktop `area` shows: `rects` are the windows it
+    /// masks, `visible` the boxes it shows when it shows only some windows, and `moving` the
+    /// windows it shows that moved during the capture. A spotlight already set keeps only its
+    /// overlap with `visible`, and with no box left the whole lens is masked.
+    pub(crate) fn confine(
+        &mut self,
+        area: WindowRect,
+        rects: Vec<ProtectedRect>,
+        visible: Option<Vec<WindowRect>>,
+        moving: Vec<WindowId>,
+    ) {
+        self.rects.extend(rects);
+        for id in moving {
+            if !self.moving.contains(&id) {
+                self.moving.push(id);
+            }
+        }
+        let Some(visible) = visible else { return };
+        let visible: Vec<WindowRect> = if self.spotlights.is_empty() {
+            visible
+        } else {
+            self.spotlights
+                .iter()
+                .flat_map(|spot| visible.iter().filter_map(|shown| spot.intersection(shown)))
+                .collect()
+        };
+        if visible.is_empty() {
+            self.spotlights.clear();
+            self.rects.push(ProtectedRect { rect: area, window: None, protection: Protection::outside_lens() });
+        } else {
+            self.spotlights = visible;
+        }
     }
 
     /// The boxes a spotlight shows. When there are any, every point outside them is protected.
@@ -1459,21 +1530,8 @@ impl<'a> Resolver<'a> {
     }
 
     fn visible_pieces(&self, index: usize, bounds: WindowRect) -> Vec<WindowRect> {
-        if bounds.is_empty() {
-            return Vec::new();
-        }
         let above = self.snapshot.windows()[..index].iter().filter(|window| window.is_shown() && window.is_opaque);
-        let mut pieces = vec![bounds];
-        for occluder in above {
-            pieces = pieces.iter().flat_map(|piece| piece.subtract(&occluder.bounds)).collect();
-            if pieces.len() > MAX_VISIBLE_PIECES {
-                return vec![bounds];
-            }
-            if pieces.is_empty() {
-                break;
-            }
-        }
-        pieces
+        bounds.uncovered(above.map(|window| &window.bounds))
     }
 }
 
