@@ -459,7 +459,7 @@ impl EventLoopConfig {
     fn privacy_audit(&self, seq: u64, kind: &CommandKind, action: PrivacyAction, detail: BlockDetail) {
         let title = detail.title.filter(|_| self.audit_window_titles);
         let line = privacy_audit_line(kind, &action, detail.label.as_deref(), title.as_deref());
-        self.print_line(format_args!("[privacy] {}", sanitize_terminal_text(&self.redactor.redact(&line))));
+        eprintln!("[privacy] {}", sanitize_terminal_text(&self.redactor.redact(&line)));
         self.emit(SessionEvent::PrivacyAudit { seq, kind: kind.clone(), action, label: detail.label, title });
     }
 
@@ -3629,6 +3629,18 @@ pub(crate) fn privacy_audit_line(
     line
 }
 
+/// The local audit line for a command `opendyv exec` ran, when the privacy gate refused it. `exec`
+/// takes no `--audit-window-titles`, so the line names no window.
+pub(crate) fn refusal_line(
+    kind: &CommandKind,
+    result: &CommandExecutionResult,
+    detail: &BlockDetail,
+) -> Option<String> {
+    let code = result.error.as_deref().and_then(privacy_block_code)?;
+    let line = privacy_audit_line(kind, &PrivacyAction::Refused(code.to_owned()), detail.label.as_deref(), None);
+    Some(format!("[privacy] {}", sanitize_terminal_text(&line)))
+}
+
 /// The code of a result the privacy gate refused, which is all of it the service sees.
 fn privacy_block_code(error: &str) -> Option<&str> {
     error.strip_prefix("blocked_by_privacy_policy:")
@@ -4799,10 +4811,7 @@ where
                             let (outcome, interrupted) = busy.execute(executor, &u.id, cmd, approved, &approvals).await;
                             let request = match outcome {
                                 Some(InputOutcome::Confirm(request)) => request,
-                                Some(InputOutcome::Done(result)) => {
-                                    asked = None;
-                                    break (Some(result), interrupted);
-                                }
+                                Some(InputOutcome::Done(result)) => break (Some(result), interrupted),
                                 None => break (None, interrupted),
                             };
                             let title = request.title().map(str::to_owned);
@@ -4815,11 +4824,14 @@ where
                             {
                                 break (Some(refused_result(&u.id, BlockReason::ConfirmationUnavailable)), false);
                             }
-                            let detail = BlockDetail { label: None, title };
-                            config.privacy_audit(command_seq, &cmd.kind, PrivacyAction::Asked(request.gate()), detail);
+                            let asks = (config.interactive_stdin || config.confirm.is_some()) && !config.dry_run;
+                            if asks && (config.confirm.is_some() || *busy.stdin_open) {
+                                let detail = BlockDetail { label: None, title };
+                                let action = PrivacyAction::Asked(request.gate());
+                                config.privacy_audit(command_seq, &cmd.kind, action, detail);
+                            }
                             let (handler, terminal) = local_confirm_prompts(&request);
                             let prompt = ConfirmPrompt { label: "privacy", handler: &handler, terminal: &terminal };
-                            let asks = (config.interactive_stdin || config.confirm.is_some()) && !config.dry_run;
                             let discard = std::mem::replace(&mut busy.discard_stdin, asks);
                             let decision = wait_for_confirmation(
                                 &mut busy,
@@ -4850,7 +4862,8 @@ where
                             break;
                         };
                         if let Some(code) = result.error.as_deref().and_then(privacy_block_code) {
-                            let detail = asked.unwrap_or_else(|| executor.block_detail());
+                            let seen = Some(executor.block_detail()).filter(|seen| *seen != BlockDetail::default());
+                            let detail = seen.or(asked).unwrap_or_default();
                             config.privacy_audit(
                                 command_seq,
                                 &cmd.kind,

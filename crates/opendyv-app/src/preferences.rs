@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 use opendyv_platform::{
-    PolicyEdit, PolicyOrigin, PolicyRefusal, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile,
-    RuleScope, WindowTracker, WindowTrackingProbe, probe_window_tracking, session_window_tracker,
+    AppRule, PolicyEdit, PolicyOrigin, PolicyRefusal, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState,
+    PrivacyProfile, RegionMask, RuleScope, WindowTracker, WindowTrackingProbe, probe_window_tracking,
+    session_window_tracker,
 };
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -150,6 +151,26 @@ impl PrivacyOptions {
     }
 }
 
+/// Gives a command-line rule or region whose id a saved one already uses the next free suffix, so
+/// a saved id cannot turn a flag into a duplicate.
+fn unclaimed(edit: &PolicyEdit, policy: &PrivacyPolicy) -> PolicyEdit {
+    let free = |base: &str, taken: &dyn Fn(&str) -> bool| {
+        let ids = std::iter::once(base.to_owned()).chain((2..).map(|n| format!("{base}-{n}")));
+        ids.into_iter().find(|id| !taken(id)).unwrap_or_default()
+    };
+    match edit {
+        PolicyEdit::AddAppRule(rule) => {
+            let id = free(&rule.id, &|id| policy.app_rules.iter().any(|rule| rule.id == id));
+            PolicyEdit::AddAppRule(AppRule { id, ..rule.clone() })
+        }
+        PolicyEdit::AddRegion(region) => {
+            let id = free(&region.id, &|id| policy.regions.iter().any(|region| region.id == id));
+            PolicyEdit::AddRegion(RegionMask { id, ..region.clone() })
+        }
+        edit => edit.clone(),
+    }
+}
+
 impl Preferences {
     pub fn load(path: &Path) -> Result<Option<Self>, PreferencesError> {
         read_private(path)?.map(|bytes| Self::parse(path, &bytes)).transpose()
@@ -180,6 +201,7 @@ impl Preferences {
             .map_err(|error| PrivacyError::Profile(error.into()))?;
         let switch = cli.profile.map(|profile| PolicyEdit::SwitchProfile(profile, Box::new(self.profile(profile))));
         for edit in switch.iter().chain(&cli.restrictions) {
+            let edit = &unclaimed(edit, handle.load().policy());
             handle.update(edit.clone(), PolicyOrigin::Cli).map_err(|refusal| match (edit, refusal) {
                 (PolicyEdit::SwitchProfile(..), refusal @ PolicyRefusal::Invalid(_)) => PrivacyError::Profile(refusal),
                 (edit, refusal) => PrivacyError::Flag { flag: crate::privacy_args::flag_of(edit), refusal },
@@ -738,6 +760,23 @@ mod tests {
         let cli = CliPrivacy { profile: Some(PrivacyProfile::Strict), restrictions: Vec::new() };
         let error = preferences.policy_handle(&cli).unwrap_err();
         assert!(matches!(error, PrivacyError::Profile(PolicyRefusal::Invalid(_))), "{error:?}");
+    }
+
+    #[test]
+    fn a_flag_whose_id_a_saved_rule_uses_takes_the_next_free_one() {
+        let mut preferences = saved();
+        let default = preferences.profiles.get_mut(&PrivacyProfile::Default).unwrap();
+        default.app_rules.push(rule("cli-deny-title-1", RuleMode::Deny, RuleScope::Persistent));
+        default.regions.push(region("cli-mask-region-1"));
+        let restrictions = vec![
+            PolicyEdit::AddAppRule(rule("cli-deny-title-1", RuleMode::Deny, RuleScope::Session)),
+            PolicyEdit::AddRegion(RegionMask { scope: RuleScope::Session, ..region("cli-mask-region-1") }),
+        ];
+        let state = preferences.policy_handle(&CliPrivacy { profile: None, restrictions }).unwrap().load();
+        let rules: Vec<_> = state.policy().app_rules.iter().map(|rule| rule.id.as_str()).collect();
+        let regions: Vec<_> = state.policy().regions.iter().map(|region| region.id.as_str()).collect();
+        assert_eq!(rules, ["cli-deny-title-1", "cli-deny-title-1-2"]);
+        assert_eq!(regions, ["cli-mask-region-1", "cli-mask-region-1-2"]);
     }
 
     #[test]

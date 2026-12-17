@@ -434,8 +434,7 @@ async fn an_approved_ask_is_audited_once_and_nothing_is_refused() {
     assert_eq!(*audits.lock().unwrap(), [(PrivacyAction::Asked(InputGate::ConfirmOnAppSwitch), None, None)]);
 }
 
-#[tokio::test]
-async fn a_refusal_by_rule_is_audited_with_the_rule_label_and_never_sent() {
+fn deny_mail() -> PrivacyPolicy {
     let rule = AppRule {
         id: "mail".into(),
         label: "Inbox".into(),
@@ -443,8 +442,13 @@ async fn a_refusal_by_rule_is_audited_with_the_rule_label_and_never_sent() {
         matcher: AppMatch { app_id: Some(MAIL.into()), ..AppMatch::default() },
         scope: RuleScope::Persistent,
     };
+    PrivacyPolicy { app_rules: vec![rule], ..PrivacyPolicy::default() }
+}
+
+#[tokio::test]
+async fn a_refusal_by_rule_is_audited_with_the_rule_label_and_never_sent() {
     for titles in [false, true] {
-        let desk = Desk::guarding(PrivacyPolicy { app_rules: vec![rule.clone()], ..PrivacyPolicy::default() });
+        let desk = Desk::guarding(deny_mail());
         desk.show(desktop(EDITOR));
         let (config, audits) = auditing(EventLoopConfig { audit_window_titles: titles, ..desk.answering(Some(true)) });
         let results = desk.run(config, &["click 800,200"]).await;
@@ -479,4 +483,62 @@ fn the_audit_line_names_the_title_only_when_given_one() {
         privacy_audit_line(&CommandKind::Text, &asked, None, None),
         "asking before text: confirm_on_terminal_type"
     );
+}
+
+#[tokio::test]
+async fn an_ask_nobody_can_answer_is_audited_as_the_refusal_alone() {
+    let unavailable =
+        (PrivacyAction::Refused("confirmation_unavailable".into()), Some("confirm_on_terminal_type".into()));
+    for config in [None, Some(EventLoopConfig { dry_run: true, ..Default::default() })] {
+        let desk = Desk::new(gates(false, false, true));
+        desk.show(desktop(TERMINAL));
+        let dry_run = config.is_some();
+        let answering = desk.answering(None);
+        let (config, audits) = auditing(config.map_or(answering, |dry| EventLoopConfig { observe: None, ..dry }));
+        let results = desk.run(config, &["type ls"]).await;
+        let audits = audits.lock().unwrap().clone();
+        if dry_run {
+            ran(&results, 1);
+            assert!(audits.is_empty(), "{audits:?}");
+        } else {
+            refused(&results[0], "confirmation_unavailable");
+            assert_eq!(audits, [(unavailable.0.clone(), unavailable.1.clone(), None)]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_approval_voided_while_answering_is_audited_with_the_question_it_answered() {
+    let desk = Desk::new(gates(false, false, true));
+    desk.show(desktop(TERMINAL));
+    let (mut config, audits) = auditing(EventLoopConfig { audit_window_titles: true, ..desk.answering(Some(true)) });
+    let (answer, windows) = (config.confirm.take().unwrap(), desk.windows.clone());
+    config.confirm = Some(Arc::new(move |request| {
+        windows.show(desktop(EDITOR));
+        answer(request)
+    }));
+    refused(&desk.run(config, &["type rm -rf build"]).await[0], "confirmation_unavailable");
+    let gate = Some("confirm_on_terminal_type".to_owned());
+    assert_eq!(
+        *audits.lock().unwrap(),
+        [
+            (PrivacyAction::Asked(InputGate::ConfirmOnTerminalType), None, Some(TITLE.into())),
+            (PrivacyAction::Refused("confirmation_unavailable".into()), gate, Some(TITLE.into())),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn exec_prints_the_refusal_with_its_rule_label_and_no_title() {
+    let desk = Desk::guarding(deny_mail());
+    desk.show(desktop(EDITOR));
+    let click = parse_dsl_line("click 800,200").unwrap();
+    let result = desk.exec.execute("local-exec", &click).await;
+    refused(&result, "denied_app");
+    let line = refusal_line(&click.kind, &result, &desk.exec.block_detail());
+    assert_eq!(line.as_deref(), Some("[privacy] refused click: denied_app (Inbox)"));
+    desk.windows.refresh();
+    let ran = desk.exec.execute("local-exec", &parse_dsl_line("click 100,100").unwrap()).await;
+    assert!(ran.ok, "{ran:?}");
+    assert_eq!(refusal_line(&click.kind, &ran, &desk.exec.block_detail()), None);
 }
