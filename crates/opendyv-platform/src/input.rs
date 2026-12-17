@@ -1481,7 +1481,10 @@ impl DesktopCommandExecutor {
                     Err(PlatformError::Blocked(BlockReason::ReleaseUncertain))
                 }
             },
-            res => res,
+            res => {
+                consent::spend(command_id, approvals);
+                res
+            }
         };
         InputOutcome::Done(command_result(command_id, res, started))
     }
