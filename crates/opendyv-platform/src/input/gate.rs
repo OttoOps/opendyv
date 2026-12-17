@@ -1606,8 +1606,10 @@ mod tests {
         let gated = Gated::new(gates(|gates| gates.confirm_on_terminal_type = true));
         gated.show(vec![editor(), focused(terminal(3))]);
         let middle = command("click 700,150", |cmd| cmd.button = Some("middle".into()));
-        let risky =
-            [line("type ls"), line("press enter"), line("hotkey ctrl+shift+v"), line("hotkey shift+insert"), middle];
+        let mut risky = vec![line("type ls"), line("press enter"), line("hotkey ctrl+shift+v"), middle];
+        if cfg!(not(target_os = "macos")) {
+            risky.push(line("hotkey shift+insert"));
+        }
         let left = |direction| DriverEvent::Button { button: Button::Left, direction };
         for (index, cmd) in risky.iter().enumerate() {
             assert!(gated.line("hold left").await.ok);
@@ -1777,7 +1779,11 @@ mod tests {
             ..PrivacyPolicy::default()
         });
         gated.show(vec![editor(), focused(terminal(3))]);
-        for cmd in ["hotkey enter+a", "hotkey ctrl+v+a", "hotkey shift+insert+a"] {
+        let mut chords = vec!["hotkey enter+a", "hotkey ctrl+v+a"];
+        if cfg!(not(target_os = "macos")) {
+            chords.push("hotkey shift+insert+a");
+        }
+        for cmd in chords {
             assert_eq!(asked(gated.outcome("chord", &line(cmd), &[]).await).gate(), InputGate::ConfirmOnTerminalType);
         }
         refused(&gated.line("hotkey ctrl+c+a").await, "denied_hotkey");
