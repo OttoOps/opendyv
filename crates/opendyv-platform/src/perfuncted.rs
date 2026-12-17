@@ -642,10 +642,19 @@ impl Perfuncted {
             self.run(call, false, cancellation, start_epoch).await?;
         } else {
             let window_rules = script_cancel.approval.is_some_and(Approval::window_rules);
-            if wayland && window_rules && cmd.kind == CommandKind::Drag {
+            if window_rules && wayland && cmd.kind == CommandKind::Drag {
                 return Err(input_error(
                     "Perfuncted Wayland drags are unavailable while a window rule is active, since pf sends the \
                      whole drag in one call that cannot be checked between its events",
+                ));
+            }
+            if window_rules
+                && cmd.kind == CommandKind::Hotkey
+                && cmd.name.as_deref().or(cmd.key.as_deref()).is_some_and(|keys| keys.contains('+'))
+            {
+                return Err(input_error(
+                    "Perfuncted hotkeys with modifiers are unavailable while a window rule is active, since pf \
+                     sends the whole chord in one call that cannot be checked between its keys",
                 ));
             }
             let invocations = plan(display, cmd, modern, if window_rules { 1 } else { TEXT_CHUNK_GRAPHEMES })?;
@@ -1835,7 +1844,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wayland_drags_are_refused_while_a_window_rule_is_active() {
+    async fn chords_and_wayland_drags_are_refused_while_a_window_rule_is_active() {
         let (pf, _socket) = FakePf::wayland("gated-drag");
         let selected = monitor(1, "test", 0, 800, 600);
         let (provider, windows) = denying_vault();
@@ -1849,8 +1858,15 @@ mod tests {
             dragged.error.as_deref().is_some_and(|error| error.contains("Perfuncted Wayland drags")),
             "{dragged:?}"
         );
+        let chord = gated(&exec, r#"{"type":"hotkey","name":"ctrl+c"}"#).await;
+        assert!(chord.error.as_deref().is_some_and(|error| error.contains("Perfuncted hotkeys")), "{chord:?}");
         assert!(gated(&exec, r#"{"type":"click","x":10,"y":10}"#).await.ok);
-        assert!(pf.pf_input().iter().all(|line| !line.starts_with("drag")), "{:?}", pf.pf_input());
+        assert!(gated(&exec, r#"{"type":"hotkey","name":"enter"}"#).await.ok);
+        assert!(
+            pf.pf_input().iter().all(|line| !line.starts_with("drag") && !line.contains("ctrl")),
+            "{:?}",
+            pf.pf_input()
+        );
     }
 
     fn window(id: u64, app: &str, (x, y, width, height): (i32, i32, u32, u32), is_focused: bool) -> WindowInfo {
