@@ -12,8 +12,12 @@ use crate::privacy::{
 };
 
 #[cfg(target_os = "linux")]
+mod sway;
+#[cfg(target_os = "linux")]
 pub(crate) mod x11;
 
+#[cfg(target_os = "linux")]
+pub use sway::SwayWindowTracker;
 #[cfg(target_os = "linux")]
 pub use x11::X11WindowTracker;
 
@@ -275,6 +279,13 @@ pub fn is_notification_window(window_type: WindowType, identity: &WindowIdentity
 
 pub fn is_own_process(pid: Option<u32>) -> bool {
     pid == Some(std::process::id())
+}
+
+#[cfg(target_os = "linux")]
+fn executable_name(pid: u32) -> Option<String> {
+    let target = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let name = target.file_name()?.to_str()?;
+    Some(name.strip_suffix(" (deleted)").unwrap_or(name).to_owned())
 }
 
 /// One window as a tracker saw it. `bounds` include frame extents, and `z_index` 0 is the top of

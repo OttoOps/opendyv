@@ -50,14 +50,14 @@ pub use privacy::{
     RegionMask, RuleMode, RuleScope, SensitiveAppPreset, Shield, SourceFault, Unavailable, WindowIdentity, WindowScope,
     staleness_limit,
 };
-#[cfg(target_os = "linux")]
-pub use window_tracking::X11WindowTracker;
 pub use window_tracking::{
     FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason, ResolveContext,
     ShownWorkspace, SnapshotError, WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshot,
     WindowSnapshotPublisher, WindowSourceUnavailable, WindowTracker, WindowTrackingCapability, WindowType,
     is_auth_prompt_window, is_notification_window, is_own_process, probe_window_tracking,
 };
+#[cfg(target_os = "linux")]
+pub use window_tracking::{SwayWindowTracker, X11WindowTracker};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

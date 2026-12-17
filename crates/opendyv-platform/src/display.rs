@@ -965,7 +965,7 @@ pub(crate) fn ghost_displays(path: &std::path::Path) -> Result<DisplayDiscovery,
 }
 
 #[cfg(target_os = "linux")]
-mod net_deadline {
+pub(crate) mod net_deadline {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
@@ -1002,7 +1002,7 @@ mod net_deadline {
         }
     }
 
-    pub(super) enum UnixTarget<'a> {
+    pub(crate) enum UnixTarget<'a> {
         Path(&'a [u8]),
         Abstract(&'a [u8]),
     }
@@ -1086,7 +1086,7 @@ mod net_deadline {
         }
     }
 
-    pub(super) fn connect_unix_with_deadline(target: UnixTarget<'_>, deadline: Instant) -> io::Result<UnixStream> {
+    pub(crate) fn connect_unix_with_deadline(target: UnixTarget<'_>, deadline: Instant) -> io::Result<UnixStream> {
         if Instant::now() >= deadline {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline expired before connect"));
         }
