@@ -71,6 +71,12 @@ impl LensTransform {
         }
         let (width, height) = (f64::from(self.encoded.width), f64::from(self.encoded.height));
         let (x, y) = if is_normalized(x, y) { (x * width, y * height) } else { (x, y) };
+        self.desktop_pixel(x, y)
+    }
+
+    /// The desktop point under pixel `(x, y)` of the encoded frame, or `None` outside the frame.
+    pub fn desktop_pixel(&self, x: f64, y: f64) -> Option<(i32, i32)> {
+        let (width, height) = (f64::from(self.encoded.width), f64::from(self.encoded.height));
         if !(0.0..=width).contains(&x) || !(0.0..=height).contains(&y) {
             return None;
         }
@@ -270,7 +276,9 @@ impl Lens {
     /// does not show is masked, or the whole lens when that window touches none. The same goes
     /// for the windows a window or app lens shows unless its scope takes in their children, so
     /// such a lens needs `children` on a tracker without popups. Windows the lens shows that
-    /// differ across the snapshots count as moving.
+    /// differ across the snapshots count as moving, and so does any other window whose positions
+    /// across the snapshots span part of the lens, since the pixels could have caught it between
+    /// them.
     pub(crate) fn cover(
         &self,
         area: WindowRect,
@@ -280,6 +288,7 @@ impl Lens {
     ) -> Result<LensCover, WindowSourceUnavailable> {
         let mut cover = LensCover::default();
         let mut first: Option<Vec<(WindowId, WindowRect)>> = None;
+        let mut others: Vec<(WindowId, WindowRect, WindowRect)> = Vec::new();
         let hides_children = !self.scope.children && !matches!(self.target(), LensTarget::Workspace(_));
         for snapshot in snapshots {
             snapshot.check_fresh(pixels_at, limit)?;
@@ -308,6 +317,11 @@ impl Lens {
                         masked = popups_reach(window);
                     }
                 } else {
+                    match others.iter_mut().find(|(id, ..)| *id == window.id) {
+                        Some((_, seen, span)) if *seen != window.bounds => *span = span.hull(&window.bounds),
+                        Some(_) => {}
+                        None => others.push((window.id, window.bounds, window.bounds)),
+                    }
                     masked.extend(
                         window.bounds.intersection(&area).map(|inside| inside.uncovered(&above)).into_iter().flatten(),
                     );
@@ -337,6 +351,11 @@ impl Lens {
             }
         }
         let shown = first.ok_or(WindowSourceUnavailable::Missing)?;
+        for (id, seen, span) in others {
+            if span != seen && span.intersection(&area).is_some() && !cover.moving.contains(&id) {
+                cover.moving.push(id);
+            }
+        }
         if !matches!(self.target(), LensTarget::Workspace(_)) {
             cover.visible = Some(shown.iter().filter_map(|(_, bounds)| bounds.intersection(&area)).collect());
         }

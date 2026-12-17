@@ -227,6 +227,16 @@ impl WindowRect {
     }
 
     /// The part of `self` inside `other`, or `None` when they do not overlap.
+    /// The smallest rectangle that holds both `self` and `other`.
+    pub(crate) fn hull(&self, other: &WindowRect) -> WindowRect {
+        Self::from_edges(
+            self.left().min(other.left()),
+            self.top().min(other.top()),
+            self.right().max(other.right()),
+            self.bottom().max(other.bottom()),
+        )
+    }
+
     pub(crate) fn intersection(&self, other: &WindowRect) -> Option<WindowRect> {
         let rect = Self::from_edges(
             self.left().max(other.left()),

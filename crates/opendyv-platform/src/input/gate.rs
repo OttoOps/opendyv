@@ -810,8 +810,8 @@ impl View {
         }
     }
 
-    /// Keyboard input under a lens goes only to a focused window the lens holds, read from a
-    /// fresh snapshot.
+    /// Keyboard input under a lens goes only to a focused window the lens holds and the video
+    /// shows some of, read from a fresh snapshot.
     fn check_lens_focus(&self) -> Result<(), PlatformError> {
         let Some(lens) = &self.lens else { return Ok(()) };
         let fresh =
@@ -819,8 +819,16 @@ impl View {
         let Some((snapshot, Ok(focused))) = fresh.map(|snapshot| (snapshot, snapshot.focused())) else {
             return blocked(BlockReason::WindowTrackingUnavailable);
         };
-        if focused.is_some_and(|window| lens.holds_in(window, snapshot.windows())) {
-            return Ok(());
+        let Some(transform) = lens.transform() else { return blocked(BlockReason::LensPaused) };
+        let area = transform.rect();
+        if let Some(window) = focused.filter(|window| lens.holds_in(window, snapshot.windows())) {
+            let cover = lens
+                .cover(area, std::slice::from_ref(snapshot), self.now, self.max_age)
+                .map_err(|_| PlatformError::Blocked(BlockReason::WindowTrackingUnavailable))?;
+            let masks: Vec<WindowRect> = cover.rects.iter().map(|protected| protected.rect).collect();
+            if window.bounds.intersection(&area).is_some_and(|inside| !inside.uncovered(&masks).is_empty()) {
+                return Ok(());
+            }
         }
         self.note(Some(LENS_LABEL.into()), focused);
         blocked(BlockReason::OutsideGeofence)
@@ -2385,7 +2393,8 @@ mod tests {
     mod lens {
         use super::*;
         use crate::display::PictureSize;
-        use crate::lens::{LensSlot, LensTarget};
+        use crate::lens::{LensScope, LensSlot, LensTarget};
+        use crate::window_tracking::ShownWorkspace;
 
         const EDITOR_ID: LensTarget = LensTarget::Window(WindowId(2));
 
@@ -2597,6 +2606,34 @@ mod tests {
             assert_eq!(moves(&gated.take_events()), [(5, 0)]);
             gated.point_at(2030, 600);
             refused(&gated.line("click").await, "outside_geofence");
+        }
+
+        #[tokio::test]
+        async fn keyboard_input_on_a_tracker_without_popups_needs_the_lens_to_show_the_window() {
+            let (gated, slot) = lensed(false);
+            let outputs = vec![
+                ShownWorkspace { name: "1".into(), bounds: WindowRect::new(0, 0, 1000, 1200) },
+                ShownWorkspace { name: "2".into(), bounds: WindowRect::new(1000, 0, 1000, 1200) },
+            ];
+            let sway = |windows: Vec<WindowInfo>| {
+                *gated.shown.lock().unwrap() = None;
+                let query = WindowQuery { popups_known: false, shown_workspaces: outputs.clone(), ..query(windows) };
+                gated.windows.publish_query(query);
+            };
+            let chat = window(3, "org.example.Chat", "Chat", (700, 600, 100, 100));
+
+            sway(vec![focused(editor()), vault()]);
+            refused(&gated.line("type a").await, "outside_geofence");
+            assert_eq!(gated.take_events(), []);
+
+            slot.show(LensScope { target: EDITOR_ID, children: true }, editor().bounds, frame(1000, 800)).unwrap();
+            sway(vec![focused(editor()), vault()]);
+            assert!(gated.line("type a").await.ok, "another output's window hides nothing in the lens");
+            assert!(!gated.take_events().is_empty());
+
+            sway(vec![focused(editor()), vault(), chat]);
+            refused(&gated.line("type a").await, "outside_geofence");
+            assert_eq!(gated.take_events(), []);
         }
 
         #[tokio::test]

@@ -512,7 +512,7 @@ impl H264ScreenCapturer {
             let encoded = transform.encoded();
             let x = frame_x.clamp(0.0, f64::from(encoded.width));
             let y = frame_y.clamp(0.0, f64::from(encoded.height));
-            if let Some(point) = transform.desktop_point(x, y) {
+            if let Some(point) = transform.desktop_pixel(x, y) {
                 return point;
             }
         }
