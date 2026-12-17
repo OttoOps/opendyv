@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.0](https://github.com/OttoOps/opendyv/compare/v0.31.0...v0.32.0) - 2026-12-17
+
+### Added
+
+- *(app)* add privacy CLI flags and commands
+- *(platform)* keep refusal detail for local audit
+
+### Fixed
+
+- *(app)* name saved allow rules in allow help
+- *(app)* close privacy gaps from review
+- *(app)* audit a question only when asked
+- *(app)* audit exec refusals and real asks only
+
 ## [0.31.0](https://github.com/OttoOps/opendyv/compare/v0.30.1...v0.31.0) - 2026-12-17
 
 ### Added
