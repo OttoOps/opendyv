@@ -16,7 +16,7 @@ pub use masker::{
     CURTAIN_CAPTION, DesktopRect, ExclusionRect, LABEL_INK, MASK_FILL, MaskGeometry, MaskPlan, Masker, PixelRect,
 };
 pub(crate) use provider::{FrameDecision, FramePlan, MaskStage};
-pub use provider::{PrivacyMaskProvider, WindowScope};
+pub use provider::{MissingSource, PrivacyMaskProvider, WindowScope};
 pub use sources::{MaskSource, SourceFault, Unavailable, staleness_limit};
 
 const RECT_EDGE_TOLERANCE: f64 = 1e-9;

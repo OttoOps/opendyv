@@ -25,6 +25,9 @@ tokio.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
 
+[features]
+test-support = []
+
 [dev-dependencies]
 serde_json.workspace = true
 

@@ -48,17 +48,17 @@ pub use overlay::{
 pub use privacy::{
     AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, DesktopRect, EncodedMask,
     ExclusionRect, FrameMask, Hotkey, InputGate, InputGateConfig, MaskGeometry, MaskPlan, MaskSource, MaskStyle,
-    Masker, NormalizedRect, PixelRect, PolicyEdit, PolicyError, PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyHealth,
-    PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionKind,
-    RegionMask, RuleMode, RuleScope, SensitiveAppPreset, Shield, SourceFault, Unavailable, WindowIdentity, WindowScope,
-    staleness_limit,
+    Masker, MissingSource, NormalizedRect, PixelRect, PolicyEdit, PolicyError, PolicyLock, PolicyOrigin, PolicyRefusal,
+    PrivacyHealth, PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile,
+    RegionKind, RegionMask, RuleMode, RuleScope, SensitiveAppPreset, Shield, SourceFault, Unavailable, WindowIdentity,
+    WindowScope, staleness_limit,
 };
 pub use window_tracking::{
     BracketError, CaptureSpan, FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason,
     ResolveContext, ShownWorkspace, SnapshotError, WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshot,
     WindowSnapshotPublisher, WindowSource, WindowSourceUnavailable, WindowTracker, WindowTrackingCapability,
     WindowTrackingProbe, WindowType, is_auth_prompt_window, is_notification_window, is_own_process,
-    probe_window_tracking,
+    probe_window_tracking, session_window_tracker,
 };
 #[cfg(target_os = "linux")]
 pub use window_tracking::{SwayWindowTracker, X11WindowTracker};

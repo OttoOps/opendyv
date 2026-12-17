@@ -32,12 +32,23 @@ pub(super) fn backend(server: DisplayServer, has_swaysock: bool) -> Backend {
     }
 }
 
+fn session_backend() -> Backend {
+    backend(crate::detect_display_server(), crate::display::has_nonempty_env("SWAYSOCK"))
+}
+
 pub(super) fn probe() -> WindowTrackingProbe {
-    let has_swaysock = crate::display::has_nonempty_env("SWAYSOCK");
-    match backend(crate::detect_display_server(), has_swaysock) {
+    match session_backend() {
         Backend::X11 => read(WindowSource::X11, Ok(X11WindowTracker::new(None)), &[]),
         Backend::Sway => read(WindowSource::Sway, SwayWindowTracker::from_env(), &SWAY_LIMITS),
         Backend::Unavailable(reason) => unavailable(None, reason.into()),
+    }
+}
+
+pub(super) fn tracker() -> Result<Box<dyn WindowTracker>, String> {
+    match session_backend() {
+        Backend::X11 => Ok(Box::new(X11WindowTracker::new(None))),
+        Backend::Sway => Ok(Box::new(SwayWindowTracker::from_env()?)),
+        Backend::Unavailable(reason) => Err(reason.into()),
     }
 }
 
