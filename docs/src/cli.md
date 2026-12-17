@@ -98,9 +98,9 @@ pending activation. The `platform.input_backend` values are `enigo`,
 `linux_wayland_portal`, `linux_ydotool`, `linux_perfuncted`, `unavailable`
 and `dry_run`. See [Platform support](platforms.md).
 
-`privacy` reports the privacy preferences file for the planned
-[privacy firewall](security.md#planned-privacy-firewall). Nothing enforces
-those preferences yet, and the `privacy` fields never change `readiness`.
+`privacy` reports the privacy preferences file that sessions enforce
+through the [privacy firewall](security.md#privacy-firewall). The
+`privacy` fields never change `readiness`.
 
 - `privacy.preferences.path`: `preferences.json` in the opendyv config
   directory, which is `$XDG_CONFIG_HOME/opendyv` on Linux,

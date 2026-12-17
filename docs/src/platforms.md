@@ -46,16 +46,17 @@ See the [launch options](cli.md#ghost-desktop-options) and
 
 ### Window tracking
 
-The [planned privacy firewall](security.md#planned-privacy-firewall) needs
-to know where windows are. opendyv reads them from the X server on X11 and
+The [privacy firewall](security.md#privacy-firewall) needs to know where
+windows are. opendyv reads them from the X server on X11 and
 from the Sway IPC socket that `$SWAYSOCK` names on Sway. Both report each
 window's position, app, title, process, focus and workspace. Sway leaves
 out menus, tooltips and notifications, so on Sway a protected window
-protects its whole display while it is shown. GNOME, KDE and other Wayland
-desktops tell applications nothing about where windows are, so rules that
-need window positions will be unavailable there, while region masks, the
-curtain and `--ghost` still work. `opendyv doctor` reports which source it
-found under `privacy.window_tracking`.
+protects its whole display while it is shown, and the notification shield
+stops the session before it connects. GNOME, KDE and other Wayland
+desktops tell applications nothing about where windows are, so a session
+there whose rules need window positions stops before it connects, while
+region masks and spotlights still work. `opendyv doctor` reports which
+source it found under `privacy.window_tracking`.
 
 ### Screen capture
 
