@@ -122,8 +122,22 @@ those preferences yet, and the `privacy` fields never change `readiness`.
   or presets, and whether it has region masks. They name no rules or
   windows, and are `null` on an error.
 - `privacy.window_tracking.capability`: `full`, `identity_only` or
-  `unavailable`, with a `reason` when unavailable. Window tracking is not
-  built yet, so it reports `unavailable`.
+  `unavailable`, with a `reason` when unavailable. `doctor` takes one
+  reading of the windows to decide, and gives up after a few seconds
+  without prompting.
+- `privacy.window_tracking.source`: where the reading came from, `x11` on
+  an X11 session or `sway` on a Wayland session with `$SWAYSOCK`. It is
+  absent when the session has no source. On any other Wayland desktop, such as GNOME
+  or KDE, the capability is `unavailable` and the reason names what works
+  there instead: region masks or a spotlight, the curtain, the portal
+  window lens, or `--ghost`. opendyv never reads XWayland's X11 windows in
+  place of a Wayland desktop's.
+- `privacy.window_tracking.limits`: what the source cannot see, absent
+  when there is nothing to report. On Sway,
+  menus, tooltips and notifications have no position, so a protected
+  window protects its whole display while it is shown, and the
+  notification shield is unavailable. The human report prints one
+  `Limit` line for each.
 
 ### `opendyv auth [status | login]`
 
