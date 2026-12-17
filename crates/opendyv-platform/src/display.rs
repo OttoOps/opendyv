@@ -850,9 +850,21 @@ pub fn primary_display() -> Result<DisplayInfo, PlatformError> {
 pub fn xwayland_output(bound: &DisplayInfo) -> Result<XwaylandOutput, NoXwaylandOutput> {
     xwayland_session()?;
     let deadline = std::time::Instant::now() + DISCOVERY_TIMEOUT;
-    let (conn, screen_num, _) =
-        x11::connect_x11_with_deadline(deadline).map_err(|err| NoXwaylandOutput::Query(err.to_string()))?;
+    let wayland = connect_wayland_display(deadline).map_err(|err| NoXwaylandOutput::Query(err.to_string()))?;
+    let (conn, screen_num) = connect_xwayland(&wayland, deadline)?;
     xwayland_output_on(bound, &conn, screen_num, deadline)
+}
+
+/// Connects to the X server on `$DISPLAY` only when it is `wayland`'s compositor or a process the
+/// compositor started, so no Xauthority entry reaches another server.
+#[cfg(target_os = "linux")]
+pub(crate) fn connect_xwayland(
+    wayland: &wayland_client::Connection,
+    deadline: std::time::Instant,
+) -> Result<(x11rb::rust_connection::RustConnection<x11::DeadlineStream>, usize), NoXwaylandOutput> {
+    use std::os::fd::AsFd;
+    let compositor = socket_peer(wayland.as_fd());
+    x11::connect_x11_admitted(deadline, &|server| same_display_server(compositor, server))
 }
 
 /// `xwayland_output` on an X connection the caller keeps, so that what it draws there goes to the
@@ -1651,18 +1663,10 @@ pub(crate) mod x11 {
         let mut last_err = None;
         for addr in parsed.connect_instruction() {
             match connect_default_stream_with_deadline(&addr, deadline) {
-                Ok((inner, (family, address))) => {
-                    let (auth_name, auth_data) = get_auth_with_deadline(family, address, parsed.display, deadline)
-                        .map_err(|e| PlatformError::Capture(format!("X11 Xauthority lookup failed: {e}")))?;
-                    let shared_deadline = SharedDeadline::new(deadline);
-                    let stream = DeadlineStream {
-                        inner,
-                        deadline: shared_deadline.clone(),
-                        cancelled: cancelled.clone(),
-                        bytes_written: AtomicU64::new(0),
-                    };
-                    let conn = RustConnection::connect_to_stream_with_auth_info(stream, screen, auth_name, auth_data)
-                        .map_err(|e| PlatformError::Capture(format!("X11 connection handshake failed: {e}")))?;
+                Ok((inner, peer)) => {
+                    let handshake =
+                        Handshake { display: parsed.display, screen, deadline, cancelled: cancelled.clone() };
+                    let (conn, shared_deadline) = handshake.run(inner, peer)?;
                     return Ok((conn, screen, shared_deadline));
                 }
                 Err(err) if err.kind() == io::ErrorKind::TimedOut => {
@@ -1676,6 +1680,86 @@ pub(crate) mod x11 {
             "failed to connect to X11 server: {}",
             last_err.map(|e| e.to_string()).unwrap_or_else(|| "no valid display address".into())
         )))
+    }
+
+    /// Connects to `$DISPLAY`'s server only through a socket whose other end `admit` accepts, and
+    /// checks that before it sends any Xauthority entry.
+    pub(crate) fn connect_x11_admitted(
+        deadline: Instant,
+        admit: &dyn Fn(Option<libc::pid_t>) -> bool,
+    ) -> Result<(RustConnection<DeadlineStream>, usize), NoXwaylandOutput> {
+        let failed =
+            |e: &dyn std::fmt::Display| NoXwaylandOutput::Query(format!("failed to connect to X11 server: {e}"));
+        let parsed = parse_display(None).map_err(|e| failed(&e))?;
+        let screen = usize::from(parsed.screen);
+        let mut refused = false;
+        let mut last_err = None;
+        for addr in parsed.connect_instruction() {
+            match connect_default_stream_with_deadline(&addr, deadline) {
+                Ok((inner, peer)) => {
+                    let handshake = Handshake { display: parsed.display, screen, deadline, cancelled: None };
+                    match admitted(inner, peer, handshake, admit).map_err(|e| failed(&e))? {
+                        Some(conn) => return Ok((conn, screen)),
+                        None => refused = true,
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::TimedOut => return Err(failed(&err)),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if refused {
+            return Err(NoXwaylandOutput::Unrelated);
+        }
+        Err(failed(&last_err.map_or_else(|| "no valid display address".to_owned(), |e| e.to_string())))
+    }
+
+    /// Sends the setup request on `inner` only once `admit` accepts the process at its other end.
+    fn admitted(
+        inner: DefaultStream,
+        peer: (Family, Vec<u8>),
+        handshake: Handshake,
+        admit: &dyn Fn(Option<libc::pid_t>) -> bool,
+    ) -> Result<Option<RustConnection<DeadlineStream>>, PlatformError> {
+        if !admit(super::socket_peer(inner.as_fd())) {
+            return Ok(None);
+        }
+        handshake.run(inner, peer).map(|(conn, _)| Some(conn))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuses_unix_stream(stream: UnixStream, admit: &dyn Fn(Option<libc::pid_t>) -> bool) -> bool {
+        let (inner, peer) = DefaultStream::from_unix_stream(stream).unwrap();
+        let handshake = Handshake { display: 0, screen: 0, deadline: Instant::now(), cancelled: None };
+        matches!(admitted(inner, peer, handshake, admit), Ok(None))
+    }
+
+    struct Handshake {
+        display: u16,
+        screen: usize,
+        deadline: Instant,
+        cancelled: Option<Arc<AtomicBool>>,
+    }
+
+    impl Handshake {
+        /// Sends the setup request with the Xauthority entry for `peer`.
+        fn run(
+            self,
+            inner: DefaultStream,
+            (family, address): (Family, Vec<u8>),
+        ) -> Result<(RustConnection<DeadlineStream>, SharedDeadline), PlatformError> {
+            let (auth_name, auth_data) = get_auth_with_deadline(family, address, self.display, self.deadline)
+                .map_err(|e| PlatformError::Capture(format!("X11 Xauthority lookup failed: {e}")))?;
+            let shared_deadline = SharedDeadline::new(self.deadline);
+            let stream = DeadlineStream {
+                inner,
+                deadline: shared_deadline.clone(),
+                cancelled: self.cancelled,
+                bytes_written: AtomicU64::new(0),
+            };
+            let conn = RustConnection::connect_to_stream_with_auth_info(stream, self.screen, auth_name, auth_data)
+                .map_err(|e| PlatformError::Capture(format!("X11 connection handshake failed: {e}")))?;
+            Ok((conn, shared_deadline))
+        }
     }
 
     pub(super) fn list_x11_displays(
@@ -3057,6 +3141,23 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         assert_eq!(socket_peer(tcp.as_fd()), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x_servers_are_admitted_before_any_xauthority_entry_reaches_them() {
+        use std::io::Read;
+        let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let seen = std::cell::Cell::new(None);
+        let refuse = |peer| {
+            seen.set(Some(peer));
+            false
+        };
+        assert!(x11::refuses_unix_stream(client, &refuse));
+        assert_eq!(seen.get(), Some(Some(libc::pid_t::try_from(std::process::id()).unwrap())));
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).unwrap();
+        assert!(sent.is_empty(), "sent {} bytes to a server it did not admit", sent.len());
     }
 
     #[cfg(target_os = "linux")]
