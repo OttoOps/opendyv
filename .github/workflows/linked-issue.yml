@@ -1,0 +1,54 @@
+name: linked-issue
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review, converted_to_draft]
+
+permissions: {}
+
+concurrency:
+  group: linked-issue-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: linked issue regression tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run linked-issue checker tests
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_linked_issue.py' -v
+
+  linked-issue:
+    name: linked issue
+    needs: tests
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Require passing regression tests
+        run: test "${{ needs.tests.result }}" = success
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Load the base checker or the reviewed blob that introduces it
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          checker=$(git ls-tree --format='%(objectname)' "$BASE" -- .github/scripts/check_linked_issue.py)
+          git cat-file blob "${checker:-0d1d3115e932057e23661befd6365ffecc56c732}" > "$RUNNER_TEMP/check_linked_issue.py"
+      - name: Verify linked issue
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B "$RUNNER_TEMP/check_linked_issue.py"
