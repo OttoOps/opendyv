@@ -583,3 +583,86 @@ pub(crate) async fn send_refusals(observe: Observer) {
         refused(&desk.run(config, &[command]).await[0], code);
     }
 }
+
+#[tokio::test]
+async fn blocked_errors_telemetry_and_tracing_logs_omit_titles_passwords_and_secrets() {
+    let (_guard, logs) = capture_logs();
+    let secret_title = "Private-Vault-Statement-777";
+    let secret_rule = "VaultRuleLabel-888";
+    let secret_password = "SyntheticPassword!Secret99";
+    let secret_token = "sk-proj-synthetic_secret_payload_123456";
+
+    let mut policy = PrivacyPolicy::default();
+    policy.app_rules.push(AppRule {
+        enabled: true,
+        id: "vault".into(),
+        label: secret_rule.into(),
+        mode: RuleMode::Deny,
+        matcher: AppMatch { app_id: Some(MAIL.into()), ..AppMatch::default() },
+        scope: RuleScope::Persistent,
+    });
+    policy.input_gates = gates(false, false, true);
+    let desk = Desk::guarding(policy);
+
+    let mail = WindowInfo { title: Some(secret_title.into()), ..window(2, MAIL, (700, 100, 600, 400)) };
+    let term =
+        WindowInfo { title: Some(secret_title.into()), is_focused: true, ..window(3, TERMINAL, (1400, 100, 400, 400)) };
+    desk.show(vec![window(1, EDITOR, (0, 0, 600, 600)), mail, term]);
+
+    let run_with_telemetry = |bodies: Vec<CommandBody>, approve: Option<bool>| {
+        let desk = &desk;
+        async move {
+            let (tx, rx) = mpsc::channel(4);
+            let (mut session, _closed) = FakeSession::new(rx);
+            let updates = bodies.into_iter().enumerate().map(|(i, cmd)| ready_update(&format!("c{i}"), cmd));
+            tx.try_send(commands(1, updates.collect())).unwrap();
+            close_after_results(tx, session.results_watcher(), 1);
+            let config =
+                EventLoopConfig { send_telemetry_reports: true, audit_window_titles: false, ..desk.answering(approve) };
+            run_event_loop_with_config(
+                &mut session,
+                desk,
+                &OverlayState::new(),
+                None,
+                None,
+                &mut mpsc::channel(1).1,
+                &mut mpsc::channel(1).1,
+                config,
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+            let results: Vec<_> =
+                session.sent_results.lock().unwrap().iter().flat_map(|(_, batch)| batch.iter().cloned()).collect();
+            let events = session.sent_events.lock().unwrap().clone();
+            (results, events)
+        }
+    };
+
+    let (results1, events1) = run_with_telemetry(
+        vec![parse_dsl_line("inspect").unwrap(), parse_dsl_line("click 800,200").unwrap()],
+        Some(true),
+    )
+    .await;
+    assert!(results1[0].ok);
+    assert_eq!(results1[0].output.as_deref(), Some(format!("display=1920x1080 os={}", std::env::consts::OS).as_str()));
+    refused(&results1[1], "denied_app");
+
+    let (results2, events2) = run_with_telemetry(
+        vec![parse_dsl_line(&format!("type {secret_password} {secret_token}")).unwrap()],
+        Some(false),
+    )
+    .await;
+    refused(&results2[0], "confirmation_denied");
+
+    let captured_logs = logs();
+    let wire_json = serde_json::to_string(&(&results1, &results2, &events1, &events2)).unwrap();
+    for forbidden in [secret_title, secret_rule, secret_password, secret_token, MAIL, TERMINAL] {
+        assert!(!wire_json.contains(forbidden), "wire/telemetry leaked {forbidden:?}: {wire_json}");
+        assert!(!captured_logs.contains(forbidden), "tracing logs leaked {forbidden:?}: {captured_logs}");
+    }
+    assert!(
+        events1.iter().chain(&events2).any(|ev| matches!(ev, ClientEvent::TelemetryReport(_))),
+        "expected telemetry reports to be emitted"
+    );
+}

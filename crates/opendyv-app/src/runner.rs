@@ -399,6 +399,7 @@ struct EventLoopConfig {
     end: SessionEnd,
     privacy: Option<PrivacyPolicyHandle>,
     audit_window_titles: bool,
+    omit_privacy_stderr_labels: bool,
     lens: Option<Arc<LensSlot>>,
     #[cfg(test)]
     confirm_observer: Option<mpsc::UnboundedSender<String>>,
@@ -476,8 +477,9 @@ impl EventLoopConfig {
     /// Records a command the privacy gate refused or asked about, on this machine only.
     fn privacy_audit(&self, seq: u64, kind: &CommandKind, action: PrivacyAction, detail: BlockDetail) {
         let title = detail.title.filter(|_| self.audit_window_titles);
-        let shown = title.as_deref().filter(|_| !std::io::stderr().is_terminal());
-        let line = privacy_audit_line(kind, &action, detail.label.as_deref(), shown);
+        let shown = title.as_deref().filter(|_| !self.omit_privacy_stderr_labels && !std::io::stderr().is_terminal());
+        let stderr_label = (!self.omit_privacy_stderr_labels).then_some(detail.label.as_deref()).flatten();
+        let line = privacy_audit_line(kind, &action, stderr_label, shown);
         eprintln!("[privacy] {}", sanitize_terminal_text(&self.redactor.redact(&line)));
         self.emit(SessionEvent::PrivacyAudit { seq, kind: kind.clone(), action, label: detail.label, title });
     }
@@ -1012,8 +1014,14 @@ impl Default for SessionBindMeta {
 
 impl SessionPrivacy {
     pub(crate) fn validate_options(options: &PrivacyOptions) -> Result<()> {
+        Self::effective_policy(options).map(|_| ())
+    }
+
+    pub(crate) fn effective_policy(options: &PrivacyOptions) -> Result<PrivacyPolicyHandle> {
         let policy = Self::policy_handle(options)?;
-        Self::apply_session_edits(&policy, &options.session_edits)
+        Self::apply_session_edits(&policy, &options.session_edits)?;
+        Self::apply_mcp_edits(&policy, &options.mcp_edits)?;
+        Ok(policy)
     }
 
     fn policy_handle(options: &PrivacyOptions) -> Result<PrivacyPolicyHandle> {
@@ -1029,6 +1037,23 @@ impl SessionPrivacy {
             policy
                 .update(edit.clone(), PolicyOrigin::Session)
                 .map_err(|refusal| anyhow!("Cannot apply session privacy rule: {refusal}"))?;
+        }
+        Ok(())
+    }
+
+    fn apply_mcp_edits(policy: &PrivacyPolicyHandle, edits: &[PolicyEdit]) -> Result<()> {
+        for edit in edits {
+            let edit = crate::preferences::unclaimed(edit, policy.load().policy());
+            policy.update(edit, PolicyOrigin::Mcp).map_err(|refusal| match refusal {
+                opendyv_platform::PolicyRefusal::RestrictOnly(_) => anyhow!(
+                    "MCP privacy restrictions may only add session-scoped restrictions without weakening local rules or CLI locks"
+                ),
+                opendyv_platform::PolicyRefusal::Locked(_) => {
+                    anyhow!("MCP privacy restrictions cannot weaken a CLI-locked privacy setting")
+                }
+                opendyv_platform::PolicyRefusal::Invalid(_) => anyhow!("Invalid MCP privacy restriction"),
+                _ => anyhow!("Cannot apply MCP privacy restriction"),
+            })?;
         }
         Ok(())
     }
@@ -1078,6 +1103,7 @@ impl SessionPrivacy {
             None => policy.share_guards(&ScreenGuards::on_desktop()),
         }
         Self::apply_session_edits(&policy, &options.session_edits)?;
+        Self::apply_mcp_edits(&policy, &options.mcp_edits)?;
         let curtain = options
             .launcher_curtain
             .as_ref()
@@ -6240,6 +6266,7 @@ async fn run_on_desktop(
         end: end.clone(),
         privacy: Some(privacy.provider.policy().clone()),
         audit_window_titles: opts.privacy.audit_window_titles,
+        omit_privacy_stderr_labels: opts.privacy.omit_stderr_labels,
         lens: lens_slot,
         ..Default::default()
     };
@@ -10008,6 +10035,72 @@ pub(crate) mod tests {
         batch: Vec<CommandBody>,
     ) -> Result<Vec<CommandKind>> {
         run_mock_stream(hooks, shutdown, batch, mpsc::channel(4)).await
+    }
+
+    pub(crate) async fn run_mock_privacy_session(
+        opts: RunOptions,
+        mut hooks: SessionHooks,
+        shutdown: impl Future<Output = ShutdownReason>,
+        tracker: Result<Box<dyn WindowTracker>, String>,
+        batch: Vec<CommandBody>,
+        dry_run_loop: bool,
+        send_telemetry_reports: bool,
+    ) -> Result<(Vec<CommandExecutionResult>, Vec<ClientEvent>, Vec<String>)> {
+        let display = DisplayInfo {
+            id: 0,
+            name: "Synthetic-Display".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let bound = SessionPrivacy::bind(&opts.privacy, tracker, &display, 4).await?;
+        let mut privacy = bound.input(4);
+        privacy.settle = Duration::ZERO;
+        let exec = DesktopCommandExecutor::new(
+            ExecutorConfig { dry_run: true, display, ghost: None, force_backend: None, privacy: Some(privacy) },
+            Arc::clone(&hooks.overlay),
+        )?;
+        let (tx, rx) = mpsc::channel(8);
+        let (mut session, _closed) = FakeSession::new(rx);
+        let updates = batch.into_iter().enumerate().map(|(i, cmd)| ready_update(&format!("c{i}"), cmd)).collect();
+        tx.try_send(commands(1, updates)).unwrap();
+        close_after_results(tx, session.results_watcher(), 1);
+        let config = EventLoopConfig {
+            dry_run: dry_run_loop,
+            send_telemetry_reports,
+            observe: Some(hooks.observe),
+            confirm: hooks.confirm,
+            quiet_stdout: hooks.quiet_stdout,
+            redactor: TokenRedactor(Some(test_creds())),
+            privacy: Some(bound.provider().policy().clone()),
+            audit_window_titles: opts.privacy.audit_window_titles,
+            omit_privacy_stderr_labels: opts.privacy.omit_stderr_labels,
+            lens: exec.lens(),
+            ..Default::default()
+        };
+        if let Some(prompt) = opts.initial_prompt {
+            session.send_text(prompt).await?;
+        }
+        run_event_loop_with_config(
+            &mut session,
+            &exec,
+            &hooks.overlay,
+            None,
+            None,
+            &mut mpsc::channel(1).1,
+            &mut hooks.input,
+            config,
+            SessionEnd::default().watch(shutdown),
+        )
+        .await?;
+        let results =
+            session.sent_results.lock().unwrap().iter().flat_map(|(_, batch)| batch.iter().cloned()).collect();
+        let events = session.sent_events.lock().unwrap().clone();
+        let texts = session.sent_texts.lock().unwrap().clone();
+        Ok((results, events, texts))
     }
 
     pub(crate) async fn run_mock_stream(

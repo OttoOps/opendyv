@@ -110,14 +110,20 @@ about confirmations. Skydive can run commands without asking for a
 confirmation, and the client can send status text and diagnostics to its
 model provider.
 
-1. You set the input mode, media flags and endpoints when you start the
-   server. The task accepts only `prompt` and `timeout_secs`. Tool arguments
-   can't change the mode or redirect credentials.
-2. For a live `confirm`, the client must declare elicitation support and
-   return `accept` with `approve` set to the boolean `true` for that request.
-   Approval defaults to false. The client is responsible for asking you.
-   A tool argument or result can't approve an action. Dry runs simulate
-   approval unless Skydive cancels the request or a safety check blocks it.
+1. You set the input mode, media flags, privacy flags and endpoints when you
+   start the server. Every session applies your persisted privacy profile and
+   the server's CLI privacy locks. The task accepts only `prompt`,
+   `timeout_secs` and optional restrict-only session `privacy` additions. Tool
+   arguments and prompts can't change the mode, redirect credentials, persist
+   edits, or weaken, disable or remove any local privacy rule or CLI lock.
+2. For a live Skydive `confirm` or a local `--confirm-on-*` privacy gate, the
+   client must declare elicitation support and return `accept` with `approve`
+   set to the boolean `true` for that request. Approval defaults to false. The
+   client is responsible for asking you. Local privacy confirmation prompts
+   omit app names and window titles. A tool argument or result can't approve an
+   action. Dry runs simulate approval unless Skydive cancels the request or a
+   safety check blocks it, while still enforcing non-confirmation privacy
+   blocks.
 3. MCP uses stdin and stdout only. There's no TCP or HTTP listener for MCP.
    Skydive sessions still use the network.
 4. Before writing an MCP message, opendyv redacts the access token and
@@ -377,8 +383,10 @@ before anything is sent to it:
   custom secret patterns. On unsupported Wayland compositors, `pick`'s fallback
   app list reads only current-user executable basenames and installed
   `.desktop` metadata (never process command lines or environments). The MCP
-  `opendyv_doctor` tool leaves out the file, its status and error, and the
-  profile.
+  `opendyv_doctor` and `opendyv_privacy_status` tools leave out the file, its
+  status and parse error, the profile name, rule and region names, window
+  titles and custom secret patterns, and MCP stderr `[privacy]` audit lines
+  omit rule labels, region labels and window titles.
 - Other output carries no redaction promise, including `opendyv auth status`,
   `opendyv auth login`, URL validation errors from command-line flags or
   environment variables such as `OPENDYV_BACKEND_URL`, and other logs at

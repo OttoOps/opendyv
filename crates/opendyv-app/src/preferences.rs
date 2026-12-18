@@ -338,8 +338,12 @@ pub struct PrivacyOptions {
     pub cli: CliPrivacy,
     /// Additional session-only privacy edits carried from an active GUI Preferences editor.
     pub session_edits: Vec<PolicyEdit>,
+    /// Additional session-only, restrict-only privacy edits supplied by an MCP client.
+    pub mcp_edits: Vec<PolicyEdit>,
     pub preferences: Option<Preferences>,
     pub audit_window_titles: bool,
+    /// Omit saved rule and region labels from local stderr `[privacy]` audit lines (used by MCP).
+    pub omit_stderr_labels: bool,
     /// The App Lens `--app-lens` or `--workspace-lens` asked for. It lasts for the session and
     /// no profile saves it.
     pub lens: Option<crate::privacy_args::LensChoice>,
@@ -387,7 +391,7 @@ impl PrivacyOptions {
 
 /// Gives a command-line rule or region whose id a saved one already uses the next free suffix, so
 /// a saved id cannot turn a flag into a duplicate.
-fn unclaimed(edit: &PolicyEdit, policy: &PrivacyPolicy) -> PolicyEdit {
+pub(crate) fn unclaimed(edit: &PolicyEdit, policy: &PrivacyPolicy) -> PolicyEdit {
     let free = |base: &str, taken: &dyn Fn(&str) -> bool| {
         let ids = std::iter::once(base.to_owned()).chain((2..).map(|n| format!("{base}-{n}")));
         ids.into_iter().find(|id| !taken(id)).unwrap_or_default()
@@ -920,14 +924,37 @@ pub struct PrivacyDiagnostics {
 
 impl PrivacyDiagnostics {
     pub fn inspect() -> Self {
+        Self::inspect_with_options(&PrivacyOptions::default())
+    }
+
+    pub fn inspect_with_options(options: &PrivacyOptions) -> Self {
         let portal_window = opendyv_platform::detect_display_server() == opendyv_platform::DisplayServer::Wayland;
+        let window_tracking = probe_window_tracking();
+        let lock_monitor_available = opendyv_platform::privacy::lock_monitor_available();
+        let at_spi_available = opendyv_platform::privacy::at_spi_available();
+        if let Some(preferences) = &options.preferences {
+            let (status, summary) = match preferences.policy_handle(&options.cli) {
+                Ok(handle) => (PreferencesStatus::Loaded, Some(PolicySummary::of(&handle.load()))),
+                Err(error) => (PreferencesStatus::Error(error.to_string()), None),
+            };
+            return Self {
+                path: preferences_path().ok(),
+                status,
+                summary,
+                window_tracking,
+                lock_monitor_available,
+                at_spi_available,
+                portal_window,
+            };
+        }
         Self {
             portal_window,
-            ..Self::inspect_at(
+            ..Self::inspect_at_with_cli(
                 preferences_path(),
-                probe_window_tracking(),
-                opendyv_platform::privacy::lock_monitor_available(),
-                opendyv_platform::privacy::at_spi_available(),
+                &options.cli,
+                window_tracking,
+                lock_monitor_available,
+                at_spi_available,
             )
         }
     }
@@ -938,8 +965,25 @@ impl PrivacyDiagnostics {
         (self.window_tracking.capability == opendyv_platform::WindowTrackingCapability::Full, self.portal_window)
     }
 
+    #[cfg(test)]
     fn inspect_at(
         path: Result<PathBuf, PreferencesError>,
+        window_tracking: WindowTrackingProbe,
+        lock_monitor_available: bool,
+        at_spi_available: bool,
+    ) -> Self {
+        Self::inspect_at_with_cli(
+            path,
+            &CliPrivacy::default(),
+            window_tracking,
+            lock_monitor_available,
+            at_spi_available,
+        )
+    }
+
+    fn inspect_at_with_cli(
+        path: Result<PathBuf, PreferencesError>,
+        cli: &CliPrivacy,
         window_tracking: WindowTrackingProbe,
         lock_monitor_available: bool,
         at_spi_available: bool,
@@ -960,7 +1004,7 @@ impl PrivacyDiagnostics {
         };
         let loaded = Preferences::load(&path).map_err(|err| err.to_string()).and_then(|preferences| {
             let status = if preferences.is_some() { PreferencesStatus::Loaded } else { PreferencesStatus::Missing };
-            let handle = preferences.unwrap_or_default().policy_handle(&CliPrivacy::default());
+            let handle = preferences.unwrap_or_default().policy_handle(cli);
             handle.map(|handle| (status, PolicySummary::of(&handle.load()))).map_err(|err| err.to_string())
         });
         let (status, summary) = match loaded {
