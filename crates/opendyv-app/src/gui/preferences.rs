@@ -329,6 +329,13 @@ impl Panel {
         let editor = Editor::load(path, cli, session.as_ref(), &masks);
         Self { live, editor: Some(editor), masks, ..Self::default() }
     }
+
+    #[cfg(test)]
+    pub(super) fn show_unbounded(&mut self, ui: &mut egui::Ui, cli: &CliPrivacy) {
+        if let Some(Ok(editor)) = self.editor.as_mut() {
+            let _ = editor.ui(ui, cli);
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Hash)]

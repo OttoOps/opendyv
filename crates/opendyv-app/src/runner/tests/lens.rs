@@ -306,3 +306,185 @@ fn a_portal_lens_opens_no_input_backend() {
     assert!(!injects_nothing(false, None));
     assert!(injects_nothing(true, None));
 }
+
+#[tokio::test]
+async fn live_lens_switch_drops_queued_backlog_and_streams_curtain_then_first_safe_idr() {
+    use opendyv_platform::{
+        AppMatch, H264ScreenCapturer, PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyProfile,
+        WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshotPublisher, WindowTrackingCapability,
+    };
+
+    let disp = DisplayInfo {
+        id: 1,
+        name: "TEST-1".into(),
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 400,
+        scale_factor: 1.0,
+        is_primary: true,
+    };
+    let app_a = WindowInfo {
+        id: WindowId(1),
+        app_id: Some("org.example.AppA".into()),
+        bounds: WindowRect::new(20, 20, 280, 200),
+        z_index: 1,
+        is_visible: true,
+        is_focused: true,
+        ..WindowInfo::default()
+    };
+    let app_b = WindowInfo {
+        id: WindowId(2),
+        app_id: Some("org.example.AppB".into()),
+        bounds: WindowRect::new(320, 20, 280, 200),
+        z_index: 2,
+        is_visible: true,
+        ..WindowInfo::default()
+    };
+
+    let windows = WindowSnapshotPublisher::new();
+    let stop_feed = Arc::new(AtomicBool::new(false));
+    let feed_flag = Arc::clone(&stop_feed);
+    let win_pub = windows.clone();
+    let w_a = app_a.clone();
+    let w_b_state = Arc::new(std::sync::Mutex::new(app_b.clone()));
+    let w_b_feed = Arc::clone(&w_b_state);
+    let feeder = std::thread::spawn(move || {
+        while !feed_flag.load(Ordering::Acquire) {
+            let w_b = w_b_feed.lock().unwrap().clone();
+            win_pub.publish_query(WindowQuery {
+                taken_at: Instant::now(),
+                capability: WindowTrackingCapability::Full,
+                windows: vec![w_a.clone(), w_b],
+                shown_workspaces: Vec::new(),
+                focus_known: true,
+                popups_known: true,
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    std::thread::sleep(Duration::from_millis(15));
+
+    let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, PrivacyPolicy::default()).unwrap();
+    let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(windows));
+    let slot = Arc::clone(provider.lens());
+
+    let frames = vec![[0x20, 0xCC, 0x40, 0xFF].repeat((disp.width * disp.height) as usize); 16];
+    let mut capturer = H264ScreenCapturer::from_rgba_frames(disp.clone(), frames, disp.width, 10).unwrap();
+    capturer.set_privacy(Arc::clone(&provider));
+    capturer.set_lens(Arc::clone(&slot));
+
+    let (frame_tx, mut frame_rx) = mpsc::channel(8);
+    let mut video = SessionVideo::new(&mut frame_rx, &|_| {}).with_privacy(provider.health(), &|_| {});
+
+    // 1. Desktop -> Lens A: buffer two full-desktop frames in `frame_tx`, then switch live to AppA.
+    let desk1 = capturer.capture_and_encode().unwrap();
+    let desk2 = capturer.capture_and_encode().unwrap();
+    frame_tx.send(desk1).await.unwrap();
+    frame_tx.send(desk2).await.unwrap();
+
+    let scope_a =
+        LensScope::from(LensTarget::App(AppMatch { app_id: Some("org.example.AppA".into()), ..AppMatch::default() }));
+    let enc_a = H264ScreenCapturer::lens_encoded_dimensions(app_a.bounds, &disp, disp.width, 10).unwrap();
+    let epoch_before_a = provider.health().protect_epoch();
+    slot.switch_to(scope_a, app_a.bounds, enc_a).unwrap();
+    assert!(provider.health().protect_epoch() > epoch_before_a);
+
+    let lens_a_idr = capturer.capture_and_encode().unwrap();
+    assert!(lens_a_idr.is_keyframe, "first post-switch Lens A frame must be an IDR");
+    assert_eq!((lens_a_idr.width, lens_a_idr.height), (enc_a.width, enc_a.height));
+    frame_tx.send(lens_a_idr).await.unwrap();
+
+    // `SessionVideo` must drop both queued full-desktop frames and admit only the Lens A IDR.
+    match video.next_activity().await {
+        VideoActivity::Frame(admitted) => {
+            assert_eq!((admitted.width, admitted.height), (enc_a.width, enc_a.height));
+            assert!(admitted.is_keyframe);
+            assert!(admitted.protect_epoch > epoch_before_a);
+            provider.health().record_keyframe_written(admitted.protect_epoch);
+        }
+        other => panic!("expected Lens A IDR frame, got {:?}", std::mem::discriminant(&other)),
+    }
+
+    // 2. Lens A -> Lens B: buffer a Lens A frame, switch live to AppB, verify Lens A backlog is
+    //    dropped and only the Lens B IDR is admitted.
+    let stale_a = capturer.capture_and_encode().unwrap();
+    frame_tx.send(stale_a).await.unwrap();
+
+    let scope_b =
+        LensScope::from(LensTarget::App(AppMatch { app_id: Some("org.example.AppB".into()), ..AppMatch::default() }));
+    let enc_b = H264ScreenCapturer::lens_encoded_dimensions(app_b.bounds, &disp, disp.width, 10).unwrap();
+    let epoch_before_b = provider.health().protect_epoch();
+    slot.switch_to(scope_b, app_b.bounds, enc_b).unwrap();
+    assert!(provider.health().protect_epoch() > epoch_before_b);
+
+    let lens_b_idr = capturer.capture_and_encode().unwrap();
+    assert!(lens_b_idr.is_keyframe, "first post-switch Lens B frame must be an IDR");
+    frame_tx.send(lens_b_idr).await.unwrap();
+
+    match video.next_activity().await {
+        VideoActivity::Frame(admitted) => {
+            assert!(admitted.is_keyframe);
+            assert!(admitted.protect_epoch > epoch_before_b);
+            provider.health().record_keyframe_written(admitted.protect_epoch);
+        }
+        other => panic!("expected Lens B IDR frame, got {:?}", std::mem::discriminant(&other)),
+    }
+
+    // 3. Lens B -> shrunk reshape: buffer a Lens B frame, reshape the lens to a smaller crop,
+    //    verify `reshape` raises `protect_epoch` synchronously, drops the old-crop backlog, and
+    //    only admits the reshaped IDR.
+    let stale_before_reshape = capturer.capture_and_encode().unwrap();
+    frame_tx.send(stale_before_reshape).await.unwrap();
+
+    let shrunk_rect = WindowRect::new(340, 40, 200, 140);
+    let shrunk_enc = H264ScreenCapturer::lens_encoded_dimensions(shrunk_rect, &disp, disp.width, 10).unwrap();
+    w_b_state.lock().unwrap().bounds = shrunk_rect;
+    std::thread::sleep(Duration::from_millis(20));
+    let epoch_before_reshape = provider.health().protect_epoch();
+    // Capturing invokes `follow_lens -> slot.reshape_from`, which must synchronously bump
+    // `protect_epoch` so the queued old-crop frame is dropped by `SessionVideo`.
+    let pre_clear_idr = capturer.capture_and_encode().unwrap();
+    assert!(provider.health().protect_epoch() > epoch_before_reshape, "reshape must raise protect_epoch");
+    assert!(pre_clear_idr.is_keyframe);
+    // Also verify a frame already admitted by `next_activity` and staged via `start_write` is
+    // dropped BEFORE `push_video_frame` is polled if a transition bumps `protect_epoch` meanwhile.
+    let (_events_tx, events_rx) = mpsc::channel(1);
+    let (fake_session, _closed) = FakeSession::new(events_rx);
+    frame_tx.send(pre_clear_idr).await.unwrap();
+    let admitted_before_clear = match video.next_activity().await {
+        VideoActivity::Frame(f) => f,
+        other => panic!("expected reshaped Lens B IDR frame, got {:?}", std::mem::discriminant(&other)),
+    };
+    assert_eq!((admitted_before_clear.width, admitted_before_clear.height), (shrunk_enc.width, shrunk_enc.height));
+    assert!(admitted_before_clear.protect_epoch > epoch_before_reshape);
+    video.start_write(&fake_session, admitted_before_clear);
+
+    // 4. Lens B -> full desktop (`clear()`): transition while `pending_write` is staged-but-unpolled.
+    //    `next_activity()` must drop the staged frame without writing it to `fake_session`, drop any
+    //    queued backlog, and admit only the full-desktop IDR at the new epoch.
+    let epoch_before_clear = provider.health().protect_epoch();
+    slot.clear();
+    assert!(provider.health().protect_epoch() > epoch_before_clear);
+
+    let full_desk_idr = capturer.capture_and_encode().unwrap();
+    assert!(full_desk_idr.is_keyframe, "first post-clear full-desktop frame must be an IDR");
+    assert_eq!((full_desk_idr.width, full_desk_idr.height), (disp.width, disp.height));
+    frame_tx.send(full_desk_idr).await.unwrap();
+
+    match video.next_activity().await {
+        VideoActivity::Frame(admitted) => {
+            assert_eq!((admitted.width, admitted.height), (disp.width, disp.height));
+            assert!(admitted.is_keyframe);
+            assert!(admitted.protect_epoch > epoch_before_clear);
+        }
+        other => panic!("expected full-desktop IDR frame, got {:?}", std::mem::discriminant(&other)),
+    }
+    assert!(
+        fake_session.sent_video.borrow().is_empty(),
+        "staged pre-clear frame must never be written to transport after lens clear"
+    );
+
+    stop_feed.store(true, Ordering::Release);
+    let _ = feeder.join();
+}

@@ -22,7 +22,7 @@ pub struct PrivacyHealth {
 
 impl PrivacyHealth {
     pub fn protect_epoch(&self) -> u64 {
-        self.protect_epoch.load(Ordering::Acquire)
+        self.protect_epoch.load(Ordering::SeqCst)
     }
 
     /// The epoch of the newest keyframe the send path has written.
@@ -46,9 +46,9 @@ impl PrivacyHealth {
     }
 
     pub(crate) fn raise_protect_epoch(&self) {
-        let mut epoch = self.protect_epoch.load(Ordering::Acquire);
+        let mut epoch = self.protect_epoch.load(Ordering::SeqCst);
         while let Some(next) = epoch.checked_add(1) {
-            match self.protect_epoch.compare_exchange_weak(epoch, next, Ordering::AcqRel, Ordering::Acquire) {
+            match self.protect_epoch.compare_exchange_weak(epoch, next, Ordering::SeqCst, Ordering::SeqCst) {
                 Ok(_) => return,
                 Err(actual) => epoch = actual,
             }

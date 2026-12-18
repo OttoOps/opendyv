@@ -19,8 +19,9 @@ use super::preferences::{Access, LOCK, Panel, Policy};
 use crate::preferences::{CliPrivacy, LauncherPolicy, ProfileEdit};
 use crate::privacy_cli::{sanitize_local_text, sanitize_picker_fallback};
 use status::{
-    RulePlan, TargetApp, TrackedWindowRow, WindowBadge, allow_advisory, classify_tracked_windows, default_title_glob,
-    desktop_name_index, fallback_matches_query, plan_app_rule, resolve_live_lens_rect, row_matches_query,
+    RulePlan, TargetApp, TrackedWindowRow, WindowBadge, allow_advisory, classify_tracked_windows,
+    default_raw_title_glob, default_title_glob, desktop_name_index, fallback_matches_query, plan_app_rule,
+    resolve_live_lens_rect, row_matches_query,
 };
 
 const DISCONNECTED_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -222,6 +223,8 @@ impl DesktopNames {
 struct Confirmation {
     target: TargetApp,
     title_glob: String,
+    initial_display_glob: String,
+    raw_default_glob: String,
     scope_to_app: bool,
     error: Option<String>,
 }
@@ -229,8 +232,23 @@ struct Confirmation {
 impl Confirmation {
     fn new(target: TargetApp) -> Self {
         let title_glob = default_title_glob(target.title.as_deref());
+        let initial_display_glob = title_glob.clone();
+        let raw_default_glob = default_raw_title_glob(target.raw_title.as_deref());
         let scope_to_app = target.primary_match.is_some();
-        Self { target, title_glob, scope_to_app, error: None }
+        Self { target, title_glob, initial_display_glob, raw_default_glob, scope_to_app, error: None }
+    }
+
+    /// Returns the actual glob to persist/enforce: when the user leaves the sanitized prefilled
+    /// display glob unedited, preserves the exact raw tracker title semantics (including repeated
+    /// whitespace, NBSP, BiDi, or control characters) without rendering unsafe characters or
+    /// silently broadening the pattern.
+    fn effective_title_glob(&self) -> String {
+        let trimmed = self.title_glob.trim();
+        if trimmed == self.initial_display_glob && !self.raw_default_glob.is_empty() {
+            self.raw_default_glob.clone()
+        } else {
+            trimmed.to_owned()
+        }
     }
 }
 
@@ -1450,6 +1468,12 @@ impl AppPicker {
                 .hint_text("*Sensitive Tab*")
                 .desired_width(360.0),
         );
+        if !confirm.raw_default_glob.is_empty()
+            && confirm.raw_default_glob != confirm.initial_display_glob
+            && confirm.title_glob.trim() == confirm.initial_display_glob
+        {
+            ui.small("Unedited pattern matches this window's exact title characters.");
+        }
         ui.add_enabled(has_identity, egui::Checkbox::new(&mut confirm.scope_to_app, "Limit to this app"));
         ui.horizontal_wrapped(|ui| {
             if ui.button("Block title always").clicked() {
@@ -1486,7 +1510,7 @@ impl AppPicker {
                 self.apply_rule_in_confirm(policy, state, &target, matcher, RuleMode::Allow, RuleScope::Persistent)
             }
             ConfirmAction::BlockTitle { scope } => {
-                let glob = self.confirmation.as_ref().map(|c| c.title_glob.trim().to_owned()).unwrap_or_default();
+                let glob = self.confirmation.as_ref().map(Confirmation::effective_title_glob).unwrap_or_default();
                 let scope_to_app = self.confirmation.as_ref().is_some_and(|c| c.scope_to_app);
                 if glob.is_empty() {
                     if let Some(c) = self.confirmation.as_mut() {
@@ -1708,8 +1732,18 @@ fn apply_app_rule(
     scope: RuleScope,
 ) -> Result<String, String> {
     let saved_ids = policy.saved_app_rule_ids();
-    match plan_app_rule(state, &saved_ids, matcher.clone(), mode, scope) {
+    let active_reveals: Vec<opendyv_platform::RevealTarget> = policy
+        .session()
+        .map(|s| s.provider.reveals(&s.display, s.fps).into_iter().map(|r| r.target).collect())
+        .unwrap_or_default();
+    match plan_app_rule(state, &saved_ids, &active_reveals, matcher.clone(), mode, scope) {
         RulePlan::AlreadyPresent(msg) => Ok(msg.to_owned()),
+        RulePlan::EndedReveals(edits) => {
+            for edit in edits {
+                policy.apply_one(edit)?;
+            }
+            Ok(format!("Ended temporary reveal; {} is blocked again.", target.display_name))
+        }
         RulePlan::Apply(edits) => {
             for edit in edits {
                 policy.apply_one(edit)?;

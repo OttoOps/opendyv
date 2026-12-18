@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use crate::PlatformError;
 use crate::display::{DisplayInfo, PictureSize};
 use crate::input::BlockReason;
-use crate::privacy::AppMatch;
+use crate::privacy::{AppMatch, PrivacyPolicyHandle};
 use crate::window_tracking::{
     ProtectedRect, Protection, WindowId, WindowInfo, WindowRect, WindowSnapshot, WindowSourceUnavailable, WindowType,
 };
@@ -556,6 +556,7 @@ pub struct LensSlot {
     released_pauses: AtomicU64,
     live_inputs: AtomicUsize,
     before_transition: Mutex<Vec<Weak<LensReleaseHook>>>,
+    policy: Option<PrivacyPolicyHandle>,
     changes: watch::Sender<Option<Arc<Lens>>>,
 }
 
@@ -574,6 +575,16 @@ impl fmt::Debug for LensSlot {
 
 impl Default for LensSlot {
     fn default() -> Self {
+        Self::new_inner(None)
+    }
+}
+
+impl LensSlot {
+    pub(crate) fn with_policy(policy: PrivacyPolicyHandle) -> Self {
+        Self::new_inner(Some(policy))
+    }
+
+    fn new_inner(policy: Option<PrivacyPolicyHandle>) -> Self {
         Self {
             changing: Mutex::default(),
             current: ArcSwapOption::empty(),
@@ -583,12 +594,17 @@ impl Default for LensSlot {
             released_pauses: AtomicU64::new(0),
             live_inputs: AtomicUsize::new(0),
             before_transition: Mutex::default(),
+            policy,
             changes: watch::channel(None).0,
         }
     }
-}
 
-impl LensSlot {
+    fn raise_protect_epoch(&self) {
+        if let Some(policy) = &self.policy {
+            policy.health().raise_protect_epoch();
+        }
+    }
+
     pub fn load(&self) -> Option<Arc<Lens>> {
         self.current.load_full()
     }
@@ -613,15 +629,20 @@ impl LensSlot {
         })
     }
 
-    pub(crate) fn register_live_input(self: &Arc<Self>) -> LensInputGuard {
-        self.live_inputs.fetch_add(1, Ordering::SeqCst);
-        LensInputGuard { slot: Arc::clone(self) }
-    }
-
-    pub(crate) fn on_before_transition(&self, hook: &Arc<LensReleaseHook>) {
+    /// Atomically attaches a live input executor and its pre-transition release hook under
+    /// `self.changing`, serialized with `clear()` / `switch_to()`. Transitions that occurred while
+    /// no live executor was attached do not arm `transition_pause`, so startup capture never gets
+    /// trapped in a curtain, while any real outstanding release from an already-attached executor
+    /// remains pending. Returns the guard and the pause count observed at registration.
+    pub(crate) fn register_live_input(self: &Arc<Self>, hook: &Arc<LensReleaseHook>) -> (LensInputGuard, u64) {
+        let _changing = self.changing.lock().unwrap_or_else(|e| e.into_inner());
         let mut hooks = self.before_transition.lock().unwrap_or_else(|e| e.into_inner());
-        hooks.retain(|hook| hook.strong_count() > 0);
+        hooks.retain(|h| h.strong_count() > 0);
         hooks.push(Arc::downgrade(hook));
+        drop(hooks);
+        self.live_inputs.fetch_add(1, Ordering::SeqCst);
+        let pauses = self.pauses.load(Ordering::SeqCst);
+        (LensInputGuard { slot: Arc::clone(self) }, pauses)
     }
 
     fn notify_before_transition(&self, pause: u64) {
@@ -643,7 +664,8 @@ impl LensSlot {
     }
 
     /// Switches an already running session onto `scope` at `rect`/`encoded`, queuing a release of
-    /// any held input before installing the new lens and keeping capture curtained until release
+    /// any held input before installing the new lens, invalidating queued pre-transition video
+    /// frames synchronously via `protect_epoch`, and keeping capture curtained until release
     /// finishes.
     pub fn switch_to(
         &self,
@@ -663,9 +685,12 @@ impl LensSlot {
         let lens =
             Arc::new(Lens { scope, revision, view: LensView::Anchored(LensTransform::new(revision, rect, encoded)?) });
         let pause = self.pauses.fetch_add(1, Ordering::SeqCst) + 1;
-        self.transition_pause.fetch_max(pause, Ordering::SeqCst);
-        self.notify_before_transition(pause);
+        if self.live_inputs.load(Ordering::SeqCst) > 0 {
+            self.transition_pause.fetch_max(pause, Ordering::SeqCst);
+            self.notify_before_transition(pause);
+        }
         self.current.store(Some(Arc::clone(&lens)));
+        self.raise_protect_epoch();
         self.changes.send_replace(Some(Arc::clone(&lens)));
         Ok(lens)
     }
@@ -738,9 +763,12 @@ impl LensSlot {
             return;
         }
         let pause = self.pauses.fetch_add(1, Ordering::SeqCst) + 1;
-        self.transition_pause.fetch_max(pause, Ordering::SeqCst);
-        self.notify_before_transition(pause);
+        if self.live_inputs.load(Ordering::SeqCst) > 0 {
+            self.transition_pause.fetch_max(pause, Ordering::SeqCst);
+            self.notify_before_transition(pause);
+        }
         self.current.store(None);
+        self.raise_protect_epoch();
         self.changes.send_replace(None);
     }
 
@@ -768,11 +796,18 @@ impl LensSlot {
         }
         let revision = REVISIONS.fetch_add(1, Ordering::Relaxed) + 1;
         let lens = Arc::new(next(revision, current.as_deref())?);
+        let prev_rect = current.as_deref().and_then(|c| c.transform().map(LensTransform::rect));
+        let next_rect = lens.transform().map(LensTransform::rect);
+        let view_changed = current.as_deref().map(Lens::scope) != Some(lens.scope()) || prev_rect != next_rect;
         let newly_unanchored = lens.is_unanchored() && !current.as_deref().is_some_and(Lens::is_unanchored);
-        if lens.is_paused() || newly_unanchored {
+        let tightening = lens.is_paused() || newly_unanchored;
+        if tightening {
             self.pauses.fetch_add(1, Ordering::SeqCst);
         }
         self.current.store(Some(Arc::clone(&lens)));
+        if tightening || view_changed {
+            self.raise_protect_epoch();
+        }
         self.changes.send_replace(Some(Arc::clone(&lens)));
         Ok(lens)
     }
