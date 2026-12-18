@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
 use openh264::decoder::{DecodedYUV, Decoder};
@@ -20,11 +21,20 @@ pub struct DecodedVideoFrame<'a> {
     pub index: usize,
     /// Whether this frame's Annex-B access unit carried an IDR slice.
     pub is_idr: bool,
+    /// Monotonic timestamp recorded when the first RTP packet of this access unit arrived on the
+    /// loopback track (before depacketization, channel queueing, or OpenH264 decoding).
+    pub first_rtp_at: Instant,
     pub width: usize,
     pub height: usize,
     pub mean_luma: f64,
     pub rgb: &'a Frame,
     pub yuv: &'a DecodedYUV<'a>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TimedAccessUnit {
+    pub(super) data: Bytes,
+    pub(super) first_rtp_at: Instant,
 }
 
 pub type VideoFrameInspector = Arc<dyn Fn(&DecodedVideoFrame<'_>) -> anyhow::Result<()> + Send + Sync>;
@@ -132,8 +142,9 @@ pub(super) async fn watch_track(
         while let Some(event) = track.poll().await {
             match event {
                 TrackRemoteEvent::OnRtpPacket(packet) => {
+                    let arrived_at = Instant::now();
                     report.update(|v| v.rtp_packets += 1);
-                    for unit in assembler.push(&packet) {
+                    for unit in assembler.push_timed(&packet, arrived_at) {
                         match unit {
                             Ok(unit) => {
                                 if units.send(unit).await.is_err() {
@@ -170,15 +181,16 @@ impl Report {
     }
 }
 
-fn decode_units(mut queued: mpsc::Receiver<Bytes>, report: &Report, check: Option<VideoFrameInspector>) {
+fn decode_units(mut queued: mpsc::Receiver<TimedAccessUnit>, report: &Report, check: Option<VideoFrameInspector>) {
     let mut decoder = match FrameDecoder::new() {
         Ok(decoder) => decoder,
         Err(error) => return report.error(error),
     };
     let mut frame_index = 0usize;
     while let Some(unit) = queued.blocking_recv() {
-        let is_idr = has_idr(&unit);
-        match decoder.decode_with(&unit, |picture| {
+        let is_idr = has_idr(&unit.data);
+        let first_rtp_at = unit.first_rtp_at;
+        match decoder.decode_with(&unit.data, |picture| {
             let (width, height) = picture.dimensions();
             let stride = picture.strides().0;
             let luma: u64 =
@@ -188,8 +200,16 @@ fn decode_units(mut queued: mpsc::Receiver<Bytes>, report: &Report, check: Optio
             let rgb = Frame::from_yuv(picture);
             frame_index += 1;
             let error = check.as_ref().and_then(|validate| {
-                let view =
-                    DecodedVideoFrame { index: frame_index, is_idr, width, height, mean_luma, rgb: &rgb, yuv: picture };
+                let view = DecodedVideoFrame {
+                    index: frame_index,
+                    is_idr,
+                    first_rtp_at,
+                    width,
+                    height,
+                    mean_luma,
+                    rgb: &rgb,
+                    yuv: picture,
+                };
                 validate(&view).err()
             });
             (DecodedFrame { width, height, mean_luma, rgb }, error)
@@ -223,6 +243,7 @@ pub(super) struct AccessUnits {
     /// A FU-A fragmented NAL has started and not yet ended.
     in_fragment: bool,
     timestamp: Option<u32>,
+    first_rtp_at: Option<Instant>,
     next_sequence: Option<u16>,
     /// The current access unit lost data and is dropped when it ends.
     broken: bool,
@@ -230,7 +251,14 @@ pub(super) struct AccessUnits {
 
 impl AccessUnits {
     /// Feeds one packet, in arrival order, and returns each access unit it completed or lost.
+    #[cfg(test)]
     pub(super) fn push(&mut self, packet: &Packet) -> Vec<Result<Bytes, String>> {
+        self.push_timed(packet, Instant::now()).into_iter().map(|r| r.map(|u| u.data)).collect()
+    }
+
+    /// Feeds one packet with its monotonic arrival time and returns each access unit stamped with
+    /// the arrival time of its first RTP packet.
+    pub(super) fn push_timed(&mut self, packet: &Packet, arrived_at: Instant) -> Vec<Result<TimedAccessUnit, String>> {
         let mut out = Vec::new();
         let header = &packet.header;
         if let Some(expected) = self.next_sequence
@@ -251,6 +279,7 @@ impl AccessUnits {
         }
         self.next_sequence = Some(header.sequence_number.wrapping_add(1));
         self.timestamp = Some(header.timestamp);
+        let first_rtp_at = *self.first_rtp_at.get_or_insert(arrived_at);
 
         if !self.broken {
             self.received += packet.payload.len();
@@ -281,7 +310,7 @@ impl AccessUnits {
             }
             let unit = self.pending.split().freeze();
             if !self.broken && !unit.is_empty() {
-                out.push(Ok(unit));
+                out.push(Ok(TimedAccessUnit { data: unit, first_rtp_at }));
             }
             self.restart();
         }
@@ -317,6 +346,7 @@ impl AccessUnits {
         self.received = 0;
         self.in_fragment = false;
         self.timestamp = None;
+        self.first_rtp_at = None;
         self.broken = false;
     }
 }
@@ -448,7 +478,7 @@ mod tests {
             let mut pixels = vec![128; 64 * 48 * 3 / 2];
             pixels[..64 * 48].fill(luma);
             let unit = encoder.encode(&YUVBuffer::from_vec(pixels, 64, 48)).unwrap().to_vec();
-            tx.try_send(unit.into()).unwrap();
+            tx.try_send(TimedAccessUnit { data: unit.into(), first_rtp_at: Instant::now() }).unwrap();
         }
         drop(tx);
         let mut seen = PeerObservation::default();
@@ -661,5 +691,29 @@ mod tests {
         }
         assert_eq!(video.error_count, MAX_VIDEO_ERRORS + 3);
         assert_eq!(video.errors.len(), MAX_VIDEO_ERRORS);
+    }
+
+    #[test]
+    fn push_timed_stamps_each_access_unit_with_its_first_packet_arrival() {
+        use std::time::Duration;
+
+        let units = frames(2);
+        let packets = packetize(&units);
+        let first_marker = packets.iter().position(|p| p.header.marker).unwrap();
+        assert!(first_marker > 0, "first access unit should span multiple RTP packets");
+
+        let t0 = Instant::now();
+        let mut assembler = AccessUnits::default();
+        let mut rebuilt = Vec::new();
+        for (idx, packet) in packets.iter().enumerate() {
+            let arrived_at = t0 + Duration::from_millis((idx as u64) * 5);
+            rebuilt.extend(assembler.push_timed(packet, arrived_at));
+        }
+
+        assert_eq!(rebuilt.len(), 2);
+        let first = rebuilt[0].as_ref().unwrap();
+        let second = rebuilt[1].as_ref().unwrap();
+        assert_eq!(first.first_rtp_at, t0);
+        assert_eq!(second.first_rtp_at, t0 + Duration::from_millis(((first_marker + 1) as u64) * 5));
     }
 }

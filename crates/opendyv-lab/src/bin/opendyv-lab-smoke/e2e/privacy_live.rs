@@ -45,15 +45,16 @@ use crate::{Context, H264_CELL_TOLERANCE, HEIGHT, WIDTH, probe_displays};
 const LENS_FIDUCIAL_APP_ID: &str = "opendyv-lens-fiducial";
 const LENS_FIDUCIAL_TITLE: &str = "OpenDyv Lens Target";
 
-// Non-origin App Lens positions & sizes (both widths > 480 so --max-width 480 exercises real
-// triangle downscaling alongside native 1:1 encoding).
+// Non-origin App Lens positions & sizes: both widths > 480 (so --max-width 480 exercises real
+// triangle downscaling alongside native 1:1 encoding) and both native (640x320 -> 768x480) and
+// downscaled (480x240 -> 480x300) cell seams align to even 4:2:0 chroma boundaries.
 const LENS_POS1_ORIGIN: (i32, i32) = (120, 80);
-const LENS_POS1_SIZE: (u32, u32) = (640, 400);
-const LENS_DECOY1_ORIGIN: (i32, i32) = (323, 197);
+const LENS_POS1_SIZE: (u32, u32) = (640, 320);
+const LENS_DECOY1_ORIGIN: (i32, i32) = (323, 163);
 const LENS_DECOY1_SIZE: (u32, u32) = (225, 153);
 
 const LENS_POS2_ORIGIN: (i32, i32) = (420, 200);
-const LENS_POS2_SIZE: (u32, u32) = (760, 440);
+const LENS_POS2_SIZE: (u32, u32) = (768, 480);
 const LENS_DECOY2_ORIGIN: (i32, i32) = (623, 317);
 const LENS_DECOY2_SIZE: (u32, u32) = (225, 153);
 
@@ -61,9 +62,11 @@ const SPOTLIGHT_FRAC: &str = "0,0,0.5,0.5";
 const SPOTLIGHT_EDGE_PAD: u32 = 2;
 const LIVE_MASK_FPS: u32 = 4;
 // At fps=4, `H264ScreenCapturer` sets `keyframe_interval = fps * 2 = 8`, so periodic IDRs occur
-// at 1-based frame indices 1, 9, 17, ...
-const LIVE_MASK_PERIODIC_IDR_INDEX: usize = 1 + (LIVE_MASK_FPS as usize) * 2;
-const LIVE_MASK_IN_FLIGHT_WINDOW: Duration = Duration::from_millis(350);
+// every 8 frames (1, 9, 17, ...).
+const LIVE_MASK_KEYFRAME_INTERVAL: usize = (LIVE_MASK_FPS as usize) * 2;
+// Arm live mask / curtain immediately after a fresh frame's RTP arrived (< 80 ms ago at 250 ms/frame),
+// leaving ~170 ms before the next capture tick begins.
+const FRESH_FRAME_MAX_AGE: Duration = Duration::from_millis(80);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct GuardRequest {
@@ -453,7 +456,7 @@ fn verify_live_region_mask(
         timeline_ref.lock().unwrap_or_else(|e| e.into_inner()).push(LiveTransitionFrame {
             index: decoded.index,
             is_idr: decoded.is_idr,
-            decoded_at: Instant::now(),
+            first_rtp_at: decoded.first_rtp_at,
             width: decoded.width,
             height: decoded.height,
             magenta,
@@ -490,25 +493,37 @@ fn verify_live_region_mask(
             .wait_for(wait, "live-mask DataChannel", |_, _| Ok(peer.observation().channel_opened.then_some(())))?;
         check_requests(server, 0, &[(TBO_PRIMARY_PATH, 200), (SIGNALING_PATH, 200)])?;
 
-        // Phase 1: Confirm unmasked stream delivers bright magenta on both an IDR and a P-frame.
-        supervisor.wait_for(wait, &format!("unmasked magenta IDR + P-frame ({tag})"), |sup, _| {
-            sup.check_daemons()?;
-            let frames = timeline.lock().unwrap_or_else(|e| e.into_inner());
-            let has_idr =
-                frames.iter().any(|f| f.is_idr && f.magenta.rgb_pixels >= min_rgb && f.magenta.yuv_samples >= min_yuv);
-            let has_p =
-                frames.iter().any(|f| !f.is_idr && f.magenta.rgb_pixels >= min_rgb && f.magenta.yuv_samples >= min_yuv);
-            Ok((has_idr && has_p).then_some(()))
-        })?;
+        // Phase 1: Confirm unmasked stream delivers bright magenta on both an IDR and a P-frame,
+        // and wait for a fresh frame boundary away from the next periodic IDR so activation lands
+        // squarely between capture ticks.
+        let (frame_before_activate, periodic_idr_index) =
+            supervisor.wait_for(wait, &format!("unmasked magenta IDR + P-frame ({tag})"), |sup, _| {
+                sup.check_daemons()?;
+                let frames = timeline.lock().unwrap_or_else(|e| e.into_inner());
+                let has_idr = frames
+                    .iter()
+                    .any(|f| f.is_idr && f.magenta.rgb_pixels >= min_rgb && f.magenta.yuv_samples >= min_yuv);
+                let has_p = frames
+                    .iter()
+                    .any(|f| !f.is_idr && f.magenta.rgb_pixels >= min_rgb && f.magenta.yuv_samples >= min_yuv);
+                let Some(last) = frames.last() else { return Ok(None) };
+                let Some(last_idr) = frames.iter().rev().find(|f| f.is_idr).map(|f| f.index) else {
+                    return Ok(None);
+                };
+                let next_periodic = last_idr + LIVE_MASK_KEYFRAME_INTERVAL;
+                let fresh = Instant::now().saturating_duration_since(last.first_rtp_at) <= FRESH_FRAME_MAX_AGE;
+                let away_from_periodic = last.index + 2 < next_periodic;
+                Ok((has_idr && has_p && fresh && away_from_periodic).then_some((frames.len(), next_periodic)))
+            })?;
 
-        // Phase 2: Activate the live region mask covering the magenta decoy mid-session and record
-        // the independent activation boundary right as the guard file lands on disk.
+        // Phase 2: Activate the live region mask covering the magenta decoy mid-session.
+        // `frame_before_activate` was snapshotted BEFORE issuing the guard request so NO frame
+        // decoded between disk publication and `"armed"` is silently classified as pre-activation.
         let req = GuardRequest { display: display.clone(), rect: mask_norm, label: "Live mask".into() };
         writeln!(guard_in, "{}", serde_json::to_string(&req)?)?;
         guard_in.flush()?;
         wait_stdout_contains(supervisor, &guard_rx, &mut guard_stdout, "armed", wait, "live mask guard armed")?;
-        let activated_at = Instant::now();
-        let frame_at_activate = timeline.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let armed_at = Instant::now();
 
         // Phase 3: Immediately verify clicks and drags into the masked region are rejected before
         // even waiting for the next video frame, while exposed fiducial clicks still succeed.
@@ -536,6 +551,14 @@ fn verify_live_region_mask(
             &format!("livemask {tag} blocked clicks/drags (decoy)"),
             sync_extra,
         )?;
+        desktop.assert_no_events(
+            supervisor,
+            fiducial_log,
+            fiducial_barrier_sock,
+            wait,
+            &format!("livemask {tag} blocked clicks/drags (fiducial)"),
+            sync_extra,
+        )?;
         verify_exposed_click(
             supervisor,
             &mut wire,
@@ -559,7 +582,7 @@ fn verify_live_region_mask(
             supervisor,
             wait,
             peer,
-            frame_at_activate,
+            frame_before_activate,
             7,
             &format!("forced IDR and clean P-frames after live mask ({tag})"),
         )?;
@@ -572,15 +595,14 @@ fn verify_live_region_mask(
         expect_closed(supervisor, peer, pid, until)?;
 
         let seen = peer.observation();
-        let drained = assert_video_drained_clean(&seen, frame_at_activate + 6, expected_dims)?;
+        let drained = assert_video_drained_clean(&seen, frame_before_activate + 6, expected_dims)?;
         let frames = timeline.lock().unwrap_or_else(|e| e.into_inner()).clone();
         ensure!(frames.len() == drained, "live-mask inspector saw {} frame(s), track reported {drained}", frames.len());
         let boundary = LiveMaskBoundary {
-            frame_at_activate,
-            activated_at,
+            frame_before_activate,
+            armed_at,
             max_in_flight: 1,
-            in_flight_window: LIVE_MASK_IN_FLIGHT_WINDOW,
-            periodic_idr_index: LIVE_MASK_PERIODIC_IDR_INDEX,
+            periodic_idr_index,
             min_positive_rgb: min_rgb,
             min_positive_yuv: min_yuv,
             min_post_pframes: 4,
@@ -917,7 +939,7 @@ fn verify_panic_curtain(
         timeline_ref.lock().unwrap_or_else(|e| e.into_inner()).push(LiveTransitionFrame {
             index: decoded.index,
             is_idr: decoded.is_idr,
-            decoded_at: Instant::now(),
+            first_rtp_at: decoded.first_rtp_at,
             width: decoded.width,
             height: decoded.height,
             magenta,
@@ -984,9 +1006,24 @@ fn verify_panic_curtain(
             |ev| matches!(ev, Event::Key { code, pressed: true, .. } if code == "KeyK"),
         )?;
 
-        // Phase 2: Raise panic curtain via local `/curtain` on stdin.
-        let frame_at_curtain_on = timeline.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let curtain_on_at = Instant::now();
+        // Phase 2: Wait for a fresh frame boundary away from the next periodic IDR, snapshot the
+        // pre-curtain count BEFORE writing `/curtain`, and record `curtain_confirmed_at` when
+        // `opendyv` reports `"Curtain up:"` (after `set_curtain` synchronously raised `protect_epoch`).
+        let pre_hold_frames = timeline.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let (frame_before_curtain_on, curtain_periodic_idr_index) =
+            supervisor.wait_for(wait, &format!("fresh frame before curtain ({tag})"), |sup, _| {
+                sup.check_daemons()?;
+                let frames = timeline.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(last) = frames.last() else { return Ok(None) };
+                let Some(last_idr) = frames.iter().rev().find(|f| f.is_idr).map(|f| f.index) else {
+                    return Ok(None);
+                };
+                let next_periodic = last_idr + LIVE_MASK_KEYFRAME_INTERVAL;
+                let fresh = frames.len() > pre_hold_frames
+                    && Instant::now().saturating_duration_since(last.first_rtp_at) <= FRESH_FRAME_MAX_AGE;
+                let away_from_periodic = last.index + 2 < next_periodic;
+                Ok((fresh && away_from_periodic).then_some((frames.len(), next_periodic)))
+            })?;
         writeln!(stdin_w, "/curtain")?;
         stdin_w.flush()?;
         wait_stdout_contains(
@@ -997,6 +1034,7 @@ fn verify_panic_curtain(
             wait,
             "opendyv run curtain up confirmation",
         )?;
+        let curtain_confirmed_at = Instant::now();
 
         // Verify ALL held inputs released automatically when the curtain rose!
         let mut saw_btn_up = false;
@@ -1090,7 +1128,7 @@ fn verify_panic_curtain(
             supervisor,
             wait,
             peer,
-            frame_at_curtain_on,
+            frame_before_curtain_on,
             6,
             &format!("blanked curtain frames ({tag})"),
         )?;
@@ -1113,7 +1151,7 @@ fn verify_panic_curtain(
         );
 
         // Phase 3: Lift panic curtain on the EXACT SAME WebRTC session and verify clean recovery.
-        let frame_at_curtain_off = timeline.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let frame_before_curtain_off = timeline.lock().unwrap_or_else(|e| e.into_inner()).len();
         writeln!(stdin_w, "/curtain")?;
         stdin_w.flush()?;
         wait_stdout_contains(
@@ -1130,7 +1168,7 @@ fn verify_panic_curtain(
             supervisor,
             wait,
             peer,
-            frame_at_curtain_off,
+            frame_before_curtain_off,
             4,
             &format!("post-curtain recovery frames ({tag})"),
         )?;
@@ -1173,15 +1211,15 @@ fn verify_panic_curtain(
         expect_closed(supervisor, peer, pid, until)?;
 
         let seen = peer.observation();
-        let drained = assert_video_drained_clean(&seen, frame_at_curtain_off + 3, expected_dims)?;
+        let drained = assert_video_drained_clean(&seen, frame_before_curtain_off + 3, expected_dims)?;
         let frames = timeline.lock().unwrap_or_else(|e| e.into_inner()).clone();
         ensure!(frames.len() == drained, "curtain inspector saw {} frame(s), track reported {drained}", frames.len());
         let boundary = CurtainLifecycleBoundary {
-            frame_at_curtain_on,
-            curtain_on_at,
-            frame_at_curtain_off,
+            frame_before_curtain_on,
+            curtain_confirmed_at,
+            frame_before_curtain_off,
+            periodic_idr_index: curtain_periodic_idr_index,
             max_in_flight: 1,
-            in_flight_window: LIVE_MASK_IN_FLIGHT_WINDOW,
             min_positive_rgb: min_rgb,
             min_positive_yuv: min_yuv,
             min_curtain_pframes: 3,
@@ -1876,7 +1914,15 @@ fn run_app_lens_scale(
                 decoy_log,
                 decoy_barrier_sock,
                 wait,
-                &format!("lens pos1 {tag} blocked decoy/oob clicks"),
+                &format!("lens pos1 {tag} blocked decoy/oob clicks (decoy)"),
+                sync_extra,
+            )?;
+            desktop.assert_no_events(
+                supervisor,
+                fiducial_log,
+                fiducial_barrier_sock,
+                wait,
+                &format!("lens pos1 {tag} blocked decoy/oob clicks (fiducial)"),
                 sync_extra,
             )?;
 
@@ -2101,7 +2147,15 @@ fn run_app_lens_scale(
                 decoy_log,
                 decoy_barrier_sock,
                 wait,
-                &format!("lens pos2 {tag} blocked decoy click"),
+                &format!("lens pos2 {tag} blocked decoy click (decoy)"),
+                sync_extra,
+            )?;
+            desktop.assert_no_events(
+                supervisor,
+                fiducial_log,
+                fiducial_barrier_sock,
+                wait,
+                &format!("lens pos2 {tag} blocked decoy click (fiducial)"),
                 sync_extra,
             )?;
 
@@ -2178,7 +2232,22 @@ fn run_app_lens_scale(
             )?;
 
             // Now bring the overlapping decoy back onto ws 1 and verify Sway immediately re-shields
-            // the resized lens with 0 magenta and refuses input!
+            // the resized lens with 0 magenta and ZERO unchecked transition frames!
+            // `dbounds1` already reflects Sway's framing (e.g. 2 px border per side) for the same
+            // client size (`LENS_DECOY2_SIZE == LENS_DECOY1_SIZE`).
+            let expected_dbounds2 = (LENS_DECOY2_ORIGIN.0, LENS_DECOY2_ORIGIN.1, dbounds1.2, dbounds1.3);
+            let expected_decoy_extra2: Vec<(PixelBox, usize, u32)> =
+                lens_relative_box(expected_dbounds2, fbounds2, dims2)
+                    .into_iter()
+                    .map(|rect| (rect, "[REDACTED: Outside App Lens]".len(), 2u32))
+                    .collect();
+            let sway_boxes2 = lens_sway_label_boxes(dims2, &expected_decoy_extra2);
+            guard.set_opaque_mask_mode(Some(OpaqueMaskMode::FullFiducialToOpaque {
+                allowed_label_boxes: sway_boxes2.clone(),
+                pattern: pat2,
+                tolerance: H264_CELL_TOLERANCE,
+                saw_opaque: false,
+            }));
             let dbounds2 = desktop.place_and_focus_decoy(
                 supervisor,
                 wait,
@@ -2187,6 +2256,10 @@ fn run_app_lens_scale(
                 LENS_DECOY2_ORIGIN,
                 LENS_DECOY2_SIZE,
             )?;
+            ensure!(
+                dbounds2 == expected_dbounds2,
+                "unexpected Sway lens decoy pos2 bounds {dbounds2:?} != {expected_dbounds2:?}"
+            );
             desktop.verify_screen_shows_magenta(
                 supervisor,
                 wait,
@@ -2194,11 +2267,6 @@ fn run_app_lens_scale(
                 dbounds2,
                 &format!("lens-pos2-sway-{max_width}"),
             )?;
-            let decoy_extra2: Vec<(PixelBox, usize, u32)> = lens_relative_box(dbounds2, fbounds2, dims2)
-                .into_iter()
-                .map(|rect| (rect, "[REDACTED: Outside App Lens]".len(), 2u32))
-                .collect();
-            let sway_boxes2 = lens_sway_label_boxes(dims2, &decoy_extra2);
             verify_sway_output_masked(
                 supervisor,
                 context,
