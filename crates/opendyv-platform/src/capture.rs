@@ -1975,15 +1975,42 @@ mod linux {
         .reply()
     }
 
+    fn pointer_leaf_window(conn: &RustConnection<DeadlineStream>, root: Window) -> Result<Window, CheckError> {
+        let mut current = root;
+        for _ in 0..64 {
+            let reply = xproto::query_pointer(conn, current)
+                .map_err(|e| CheckError::Transport(PlatformError::Input(format!("X11 QueryPointer send failed: {e}"))))?
+                .reply()
+                .map_err(|e| match e {
+                    ReplyError::X11Error(err) => {
+                        CheckError::Protocol(PlatformError::Input(format!("X11 QueryPointer reply failed: {err:?}")))
+                    }
+                    ReplyError::ConnectionError(err) => {
+                        CheckError::Transport(PlatformError::Input(format!("X11 QueryPointer reply failed: {err}")))
+                    }
+                })?;
+            if !reply.same_screen || reply.child == x11rb::NONE || reply.child == current {
+                break;
+            }
+            current = reply.child;
+        }
+        Ok(current)
+    }
+
     fn check_pointer_ungrabbed(conn: &RustConnection<DeadlineStream>, root: Window) -> Result<(), CheckError> {
-        let grab = grab_pointer_for_probe(conn, root).map_err(|e| match e {
+        let target = pointer_leaf_window(conn, root)?;
+        let probe_err = |e: ReplyError| match e {
             ReplyError::X11Error(err) => {
                 CheckError::Protocol(PlatformError::Input(format!("X11 GrabPointer reply failed: {err:?}")))
             }
             ReplyError::ConnectionError(err) => {
                 CheckError::Transport(PlatformError::Input(format!("X11 GrabPointer reply failed: {err}")))
             }
-        })?;
+        };
+        let mut grab = grab_pointer_for_probe(conn, target).map_err(&probe_err)?;
+        if grab.status == xproto::GrabStatus::NOT_VIEWABLE && target != root {
+            grab = grab_pointer_for_probe(conn, root).map_err(&probe_err)?;
+        }
         match grab.status {
             xproto::GrabStatus::SUCCESS => {
                 xproto::ungrab_pointer(conn, x11rb::CURRENT_TIME)
