@@ -839,7 +839,6 @@ pub struct ProtectedVideoGuard {
     checked_frames: Arc<AtomicUsize>,
     checked_keyframes: Arc<AtomicUsize>,
     checked_opaque_frames: Arc<AtomicUsize>,
-    last_frame_rtp_at: Arc<Mutex<Option<Instant>>>,
     opaque_mask_mode: Arc<Mutex<Option<OpaqueMaskMode>>>,
 }
 
@@ -850,7 +849,6 @@ impl ProtectedVideoGuard {
             checked_frames: Arc::new(AtomicUsize::new(0)),
             checked_keyframes: Arc::new(AtomicUsize::new(0)),
             checked_opaque_frames: Arc::new(AtomicUsize::new(0)),
-            last_frame_rtp_at: Arc::new(Mutex::new(None)),
             opaque_mask_mode: Arc::new(Mutex::new(None)),
         }
     }
@@ -881,11 +879,9 @@ impl ProtectedVideoGuard {
         let checked_frames = Arc::clone(&self.checked_frames);
         let checked_keyframes = Arc::clone(&self.checked_keyframes);
         let checked_opaque_frames = Arc::clone(&self.checked_opaque_frames);
-        let last_frame_rtp_at = Arc::clone(&self.last_frame_rtp_at);
         let opaque_mask_mode = Arc::clone(&self.opaque_mask_mode);
         Arc::new(move |decoded: &DecodedVideoFrame<'_>| {
             checked_frames.fetch_add(1, Ordering::AcqRel);
-            *last_frame_rtp_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(decoded.first_rtp_at);
             if decoded.is_idr {
                 checked_keyframes.fetch_add(1, Ordering::AcqRel);
             }
@@ -978,11 +974,6 @@ impl ProtectedVideoGuard {
 
     pub fn checked_opaque_frames(&self) -> usize {
         self.checked_opaque_frames.load(Ordering::Acquire)
-    }
-
-    /// Monotonic `first_rtp_at` timestamp of the most recently inspected decoded frame, if any.
-    pub fn last_frame_rtp_at(&self) -> Option<Instant> {
-        *self.last_frame_rtp_at.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Verifies that the peer's video track drained completely through OpenH264 with zero
@@ -1418,7 +1409,27 @@ mod tests {
             };
 
             let clean = encode_decode(&rgba);
-            assert_spotlight_masked_output(&clean, spotlight, 2).unwrap();
+            assert_spotlight_masked_output(&clean, spotlight, 0).unwrap();
+
+            // A bright white pixel right on the first exterior column (`x = fw / 2`) must fail.
+            let mut leaked_first_col = rgba.clone();
+            for y in 40..48 {
+                for x in (fw / 2)..(fw / 2 + 2) {
+                    let i = (y * fw + x) as usize * 4;
+                    leaked_first_col[i..i + 4].copy_from_slice(&[220, 220, 220, 255]);
+                }
+            }
+            assert!(assert_spotlight_masked_output(&encode_decode(&leaked_first_col), spotlight, 0).is_err());
+
+            // A bright white pixel right on the first exterior row (`y = fh / 2`) must fail.
+            let mut leaked_first_row = rgba.clone();
+            for y in (fh / 2)..(fh / 2 + 2) {
+                for x in 40..48 {
+                    let i = (y * fw + x) as usize * 4;
+                    leaked_first_row[i..i + 4].copy_from_slice(&[220, 220, 220, 255]);
+                }
+            }
+            assert!(assert_spotlight_masked_output(&encode_decode(&leaked_first_row), spotlight, 0).is_err());
 
             // A small bright white patch outside the quadrant must fail immediately.
             let mut leaked_bright = rgba.clone();
@@ -1428,7 +1439,7 @@ mod tests {
                     leaked_bright[i..i + 4].copy_from_slice(&[220, 220, 220, 255]);
                 }
             }
-            assert!(assert_spotlight_masked_output(&encode_decode(&leaked_bright), spotlight, 2).is_err());
+            assert!(assert_spotlight_masked_output(&encode_decode(&leaked_bright), spotlight, 0).is_err());
 
             // A small colored patch outside the quadrant must also fail.
             let mut leaked_color = rgba;
@@ -1438,7 +1449,7 @@ mod tests {
                     leaked_color[i..i + 4].copy_from_slice(&[0, 180, 0, 255]);
                 }
             }
-            assert!(assert_spotlight_masked_output(&encode_decode(&leaked_color), spotlight, 2).is_err());
+            assert!(assert_spotlight_masked_output(&encode_decode(&leaked_color), spotlight, 0).is_err());
         }
     }
 
