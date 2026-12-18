@@ -38,17 +38,82 @@ stream. Some servers require an audio track. **Dry run still shares enabled
 media.** It prevents desktop input. A launcher opened with a prompt starts
 a session immediately. Use Disconnect or STOP in the launcher to end it.
 
-opendyv can hide parts of the screen from the video: the
-[privacy firewall](security.md#privacy-firewall) masks the regions and
-windows that your privacy preferences and
-[privacy options](cli.md#privacy-options) protect before encoding, and
-refuses input aimed at them. Everything else on the selected display is
-streamed. You can manage profiles, rules, mask zones and live application
-targeting in the launcher's **Preferences**, **Masks**, **Pick window** and
-**Windows** controls. `/curtain`, or the
-launcher's **Curtain** button or key chord, blanks the video until you
-lower it again, and mutes the microphone when the profile's
-`mute_mic_on_curtain` shield is on.
+Everything on the selected display that is not masked is streamed. The
+[privacy firewall](security.md#privacy-firewall) masks protected regions and
+windows with opaque fills before H.264 encoding and refuses input aimed at
+them. Rule matchers, window titles, custom secret patterns, and local
+confirmation prompts are not sent over the Skydive wire protocol; the remote
+service receives opaque masked frames and generic refusal codes. However, any
+unmasked window on the shared display is captured in video - including an
+`opendyv run` terminal printing a `[privacy]` confirmation prompt (which names
+the target app) or an unmasked launcher window - so enable `--mask-self` for
+the launcher and keep your session terminal masked or off the shared display.
+Under the default `opaque_labeled` mask style, custom labels you give a region
+mask or app rule are also drawn into the shared video stream, so keep sensitive
+information out of custom labels or choose `solid_black` in **Preferences ->
+Desktop Regions**.
+
+- **Preferences and profiles.** Saved settings live in `preferences.json` in
+  your opendyv config directory (or `OPENDYV_CONFIG_DIR`), stored with `0600`
+  permissions on Unix. Open **Preferences** in the launcher to switch or edit
+  profiles (**Profiles**, **Applications**, **Desktop Regions**, **Automatic
+  Shields**, and **Action Gates & Hotkeys**), import or export profile JSON, or
+  create custom profiles. Four built-in profiles ship by default: `Default`,
+  `Strict`, `Coding`, and `Single-App`. `--privacy-profile` and lens flags set
+  the session baseline without modifying `preferences.json`; additional
+  [CLI privacy options](cli.md#privacy-options) and MCP task restrictions only
+  tighten that selected baseline for the session.
+- **App rules and presets.** Choose `denylist` or `allowlist` mode, add
+  persistent or session-only `Deny` and `Allow` rules matching `app_id`,
+  `wm_class`, `executable`, `bundle_id`, and/or `title_glob`, and toggle six
+  built-in sensitive-app presets (`password_managers`, `authenticators`,
+  `auth_prompts`, `private_browsing`, `chat_mail`, and `terminals`). Use
+  **Pick window** or the live **Windows** list in the launcher (or
+  [`opendyv privacy`](cli.md#opendyv-privacy) in a terminal) to block or allow
+  apps without clicking through to the target window. When a live session
+  streams without `mask_self`, the launcher hides local window titles in its
+  picker by default.
+- **Live masking and temporary reveals.** Open **Masks** before or during a
+  session to draw, move, resize, rename, invert, or undo exclusion zones on
+  the canvas, or use **Draw on screen** and **Outline zones on screen** on X11
+  and `wlr-layer-shell` compositors. Zones can be session-only or saved to
+  Preferences; **View as model sees** previews the opaque masks, and **Take
+  snapshot** stays local and hides automatically while streaming. Every edit
+  takes effect on the next forced keyframe and blocks affected pointer input
+  immediately (see [Inbound capability firewall](security.md#inbound-capability-firewall);
+  standalone spatial zones do not isolate keyboard focus from a hidden window).
+  During
+  a session, you can temporarily reveal one unlocked exclusion zone, deny rule,
+  or preset from the launcher for 15 seconds, 60 seconds, or until its window
+  loses focus; reveals are never saved and end immediately if you raise the
+  curtain or edit the mask.
+- **Spotlight (geofence).** Switch the mask editor to **Spotlight** or pass
+  `--spotlight` / `--geofence` to share only the chosen rectangle(s), paint the
+  rest of the display opaque, and refuse pointer input outside them (pair with
+  app rules or an App Lens if you also need to block keyboard input into a
+  focused window outside the spotlight).
+- **Automatic shields and local confirmations.** In **Preferences -> Automatic
+  Shields**, enable `mask_self`, `mask_notifications`, `mask_unknown_windows`
+  (with a **Pending windows** review queue in the launcher), Linux AT-SPI2
+  `mask_password_fields` and `redact_secret_patterns` (with optional custom
+  patterns), `blank_on_screen_lock`, and `mute_mic_on_curtain`. In **Action
+  Gates & Hotkeys**, block dangerous key chords and require local confirmation
+  before switching apps, typing in a terminal, or typing in a password field.
+- **Panic curtain.** Enter `/curtain` in a terminal session or launcher prompt,
+  click **Curtain** / **CURTAIN ON**, or press `--curtain-hotkey` (default
+  `Ctrl+Shift+P` while the launcher has focus; can be armed before connecting).
+  Raising the curtain blanks video behind a fresh keyframe, clears active
+  reveals, stops running input, releases held keys and buttons, refuses desktop
+  input other than `release`, and mutes the microphone when
+  `mute_mic_on_curtain` is enabled, while keeping the session connected.
+- **App Lens and Workspace Lens.** Use [`--app-lens` or `--workspace-lens`](cli.md#app-lens),
+  save a lens in a profile under **Preferences -> Profiles -> Saved App Lens**,
+  or choose **Share only this app (App Lens)** from the live picker to crop
+  the stream to one app, window, or workspace and refuse input outside it. On
+  Wayland desktops without global window tracking (such as GNOME and KDE),
+  `--app-lens portal` shares one window watch-only through the desktop portal.
+  See [Platform support](platforms.md#privacy-capabilities-by-platform) for
+  which privacy controls work on each OS and compositor.
 
 ## Storage, access and deletion
 
