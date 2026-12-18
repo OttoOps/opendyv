@@ -517,13 +517,14 @@ fn verify_live_region_mask(
             })?;
 
         // Phase 2: Activate the live region mask covering the magenta decoy mid-session.
-        // `frame_before_activate` was snapshotted BEFORE issuing the guard request so NO frame
-        // decoded between disk publication and `"armed"` is silently classified as pre-activation.
+        // Both `frame_before_activate` and `before_activate_at` are recorded BEFORE sending the
+        // guard request so NO post-trigger frame (even between publication and `"armed"`) can be
+        // skipped or excused as in-flight.
+        let before_activate_at = Instant::now();
         let req = GuardRequest { display: display.clone(), rect: mask_norm, label: "Live mask".into() };
         writeln!(guard_in, "{}", serde_json::to_string(&req)?)?;
         guard_in.flush()?;
         wait_stdout_contains(supervisor, &guard_rx, &mut guard_stdout, "armed", wait, "live mask guard armed")?;
-        let armed_at = Instant::now();
 
         // Phase 3: Immediately verify clicks and drags into the masked region are rejected before
         // even waiting for the next video frame, while exposed fiducial clicks still succeed.
@@ -600,7 +601,7 @@ fn verify_live_region_mask(
         ensure!(frames.len() == drained, "live-mask inspector saw {} frame(s), track reported {drained}", frames.len());
         let boundary = LiveMaskBoundary {
             frame_before_activate,
-            armed_at,
+            before_activate_at,
             max_in_flight: 1,
             periodic_idr_index,
             min_positive_rgb: min_rgb,
@@ -1006,9 +1007,10 @@ fn verify_panic_curtain(
             |ev| matches!(ev, Event::Key { code, pressed: true, .. } if code == "KeyK"),
         )?;
 
-        // Phase 2: Wait for a fresh frame boundary away from the next periodic IDR, snapshot the
-        // pre-curtain count BEFORE writing `/curtain`, and record `curtain_confirmed_at` when
-        // `opendyv` reports `"Curtain up:"` (after `set_curtain` synchronously raised `protect_epoch`).
+        // Phase 2: Wait for a fresh frame boundary away from the next periodic IDR, snapshot BOTH
+        // `frame_before_curtain_on` and `before_curtain_at` BEFORE writing `/curtain` so NO
+        // post-trigger frame (even between `set_curtain` and `"Curtain up:"`) can be excused as
+        // in-flight.
         let pre_hold_frames = timeline.lock().unwrap_or_else(|e| e.into_inner()).len();
         let (frame_before_curtain_on, curtain_periodic_idr_index) =
             supervisor.wait_for(wait, &format!("fresh frame before curtain ({tag})"), |sup, _| {
@@ -1024,6 +1026,7 @@ fn verify_panic_curtain(
                 let away_from_periodic = last.index + 2 < next_periodic;
                 Ok((fresh && away_from_periodic).then_some((frames.len(), next_periodic)))
             })?;
+        let before_curtain_at = Instant::now();
         writeln!(stdin_w, "/curtain")?;
         stdin_w.flush()?;
         wait_stdout_contains(
@@ -1034,7 +1037,6 @@ fn verify_panic_curtain(
             wait,
             "opendyv run curtain up confirmation",
         )?;
-        let curtain_confirmed_at = Instant::now();
 
         // Verify ALL held inputs released automatically when the curtain rose!
         let mut saw_btn_up = false;
@@ -1216,7 +1218,7 @@ fn verify_panic_curtain(
         ensure!(frames.len() == drained, "curtain inspector saw {} frame(s), track reported {drained}", frames.len());
         let boundary = CurtainLifecycleBoundary {
             frame_before_curtain_on,
-            curtain_confirmed_at,
+            before_curtain_at,
             frame_before_curtain_off,
             periodic_idr_index: curtain_periodic_idr_index,
             max_in_flight: 1,
@@ -1981,7 +1983,15 @@ fn run_app_lens_scale(
                 decoy_log,
                 decoy_barrier_sock,
                 wait,
-                &format!("lens pos1 sway {tag} blocked decoy click"),
+                &format!("lens pos1 sway {tag} blocked decoy click (decoy)"),
+                sync_extra,
+            )?;
+            desktop.assert_no_events(
+                supervisor,
+                fiducial_log,
+                fiducial_barrier_sock,
+                wait,
+                &format!("lens pos1 sway {tag} blocked decoy click (fiducial)"),
                 sync_extra,
             )?;
 
@@ -2026,7 +2036,16 @@ fn run_app_lens_scale(
                 dims1,
                 cell_br,
             )?;
-            // Out-of-bounds lens coordinate must still fail with outside_geofence.
+            // Drain trailing events from the legitimate lens clicks, then verify an out-of-bounds
+            // lens coordinate fails with outside_geofence and injects nothing into either window.
+            desktop.drain_log(
+                supervisor,
+                fiducial_log,
+                fiducial_barrier_sock,
+                wait,
+                "lens sway pos1 pre-oob fiducial drain",
+                sync_extra,
+            )?;
             let mut oob = CommandBody::empty(CommandKind::Click);
             oob.button = Some("left".into());
             oob.x = Some(f64::from(dims1.0) + 40.0);
@@ -2037,7 +2056,15 @@ fn run_app_lens_scale(
                 decoy_log,
                 decoy_barrier_sock,
                 wait,
-                &format!("lens pos1 sway {tag} after lens clicks"),
+                &format!("lens pos1 sway {tag} blocked oob click (decoy)"),
+                sync_extra,
+            )?;
+            desktop.assert_no_events(
+                supervisor,
+                fiducial_log,
+                fiducial_barrier_sock,
+                wait,
+                &format!("lens pos1 sway {tag} blocked oob click (fiducial)"),
                 sync_extra,
             )?;
         }
@@ -2284,6 +2311,14 @@ fn run_app_lens_scale(
                 "lens sway pos2 reshield decoy drain",
                 sync_extra,
             )?;
+            desktop.drain_log(
+                supervisor,
+                fiducial_log,
+                fiducial_barrier_sock,
+                wait,
+                "lens sway pos2 reshield fiducial drain",
+                sync_extra,
+            )?;
 
             let (dcx, dcy) = decoy_in_lens_1(dbounds2, fbounds2, dims2);
             let mut dclick = CommandBody::empty(CommandKind::Click);
@@ -2301,7 +2336,15 @@ fn run_app_lens_scale(
                 decoy_log,
                 decoy_barrier_sock,
                 wait,
-                &format!("lens pos2 sway {tag} blocked decoy click"),
+                &format!("lens pos2 sway {tag} blocked decoy click (decoy)"),
+                sync_extra,
+            )?;
+            desktop.assert_no_events(
+                supervisor,
+                fiducial_log,
+                fiducial_barrier_sock,
+                wait,
+                &format!("lens pos2 sway {tag} blocked decoy click (fiducial)"),
                 sync_extra,
             )?;
         }

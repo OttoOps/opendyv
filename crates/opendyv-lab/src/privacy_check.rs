@@ -398,12 +398,13 @@ pub struct LiveMaskBoundary {
     /// Decoded frame count snapshotted immediately BEFORE issuing the live-mask activation request,
     /// so no frame decoded between disk publication and `"armed"` acknowledgement is skipped.
     pub frame_before_activate: usize,
-    /// Monotonic timestamp recorded when live-mask publication finished (`"armed"` confirmed).
-    /// Only a frame whose `first_rtp_at <= armed_at` (already encoded and on the loopback wire
-    /// before publication completed) can count as an in-flight pre-activation frame.
-    pub armed_at: Instant,
+    /// Monotonic timestamp recorded immediately BEFORE sending the live-mask activation request.
+    /// Because policy publication cannot begin until after `before_activate_at`, only a frame
+    /// whose `first_rtp_at <= before_activate_at` (already encoded and on the loopback wire before
+    /// the activation request was sent) can count as an in-flight pre-activation frame.
+    pub before_activate_at: Instant,
     /// Maximum immediately-adjacent frames after `frame_before_activate` that may still be
-    /// in-flight pre-activation unmasked P-frames (`first_rtp_at <= armed_at`).
+    /// in-flight pre-activation unmasked P-frames (`first_rtp_at <= before_activate_at`).
     pub max_in_flight: usize,
     /// Next periodic IDR frame index (e.g. `last_pre_idr + keyframe_interval`). The forced IDR
     /// must land strictly before this index so a coincidental periodic IDR cannot mask a missing
@@ -432,9 +433,9 @@ pub struct LiveMaskTransitionOutcome {
 ///    carrying bright magenta on both RGB and YUV chroma planes.
 /// 2. Immediately after `frame_before_activate`, at most `max_in_flight` adjacent frames may still
 ///    be in-flight pre-activation frames, and ONLY if each frame's first RTP packet arrived at or
-///    before `armed_at` (`first_rtp_at <= armed_at`), it is a P-frame (`!is_idr`), and it shows
-///    full unmasked bright magenta (never a post-activation frame, partial leak, clean non-IDR
-///    P-frame, or dirty IDR).
+///    before `before_activate_at` (`first_rtp_at <= before_activate_at`), it is a P-frame
+///    (`!is_idr`), and it shows full unmasked bright magenta (never a post-trigger frame, partial
+///    leak, clean non-IDR P-frame, or dirty IDR).
 /// 3. The very next emitted frame (`forced_idr_index`, strictly `< periodic_idr_index`) MUST be a
 ///    clean IDR (`is_idr == true`, 0 magenta RGB/YUV, opaque masked region, intact exposed cells).
 /// 4. At least `min_post_pframes` consecutive P-frames (`is_idr == false`) immediately follow, and
@@ -488,20 +489,20 @@ pub fn verify_live_mask_transition(
         if f.magenta.is_clean() {
             break;
         }
-        let sent_before_armed = f.first_rtp_at <= boundary.armed_at;
+        let sent_before_trigger = f.first_rtp_at <= boundary.before_activate_at;
         let full_unmasked_pframe = !f.is_idr && has_pre_magenta(f);
-        if in_flight < boundary.max_in_flight && sent_before_armed && full_unmasked_pframe {
+        if in_flight < boundary.max_in_flight && sent_before_trigger && full_unmasked_pframe {
             in_flight += 1;
             continue;
         }
-        let after_armed = f.first_rtp_at.saturating_duration_since(boundary.armed_at);
+        let after_trigger = f.first_rtp_at.saturating_duration_since(boundary.before_activate_at);
         bail!(
-            "frame {} (offset +{} after pre-activation frame {}, first_rtp_at +{:?} after armed_at, idr={}) leaked magenta: \
-             rgb={} yuv={} (max_in_flight={}, sent_before_armed={sent_before_armed})",
+            "frame {} (offset +{} after pre-activation frame {}, first_rtp_at +{:?} after before_activate_at, idr={}) leaked magenta: \
+             rgb={} yuv={} (max_in_flight={}, sent_before_trigger={sent_before_trigger})",
             f.index,
             in_flight + 1,
             boundary.frame_before_activate,
-            after_armed,
+            after_trigger,
             f.is_idr,
             f.magenta.rgb_pixels,
             f.magenta.yuv_samples,
@@ -573,11 +574,11 @@ pub fn verify_live_mask_transition(
 pub struct CurtainLifecycleBoundary {
     /// Decoded frame count snapshotted immediately BEFORE writing `/curtain` to raise the curtain.
     pub frame_before_curtain_on: usize,
-    /// Monotonic timestamp recorded when `opendyv` printed `"Curtain up:"` (after `set_curtain`
-    /// synchronously raised `protect_epoch` so `SessionVideo` drops older-epoch queued/staged
-    /// frames before `push_video_frame`). Only a frame whose `first_rtp_at <= curtain_confirmed_at`
-    /// (already written to the loopback transport before confirmation) can count as in-flight.
-    pub curtain_confirmed_at: Instant,
+    /// Monotonic timestamp recorded immediately BEFORE writing `/curtain` to raise the curtain.
+    /// Because `set_curtain` cannot run until after `before_curtain_at`, only a frame whose
+    /// `first_rtp_at <= before_curtain_at` (already on the loopback wire before `/curtain` was
+    /// sent) can count as in-flight.
+    pub before_curtain_at: Instant,
     /// Decoded frame count snapshotted immediately BEFORE writing `/curtain` to lift the curtain.
     pub frame_before_curtain_off: usize,
     /// Next periodic IDR index relative to the last pre-curtain IDR; the forced curtain IDR must
@@ -603,7 +604,7 @@ pub struct CurtainLifecycleOutcome {
 /// Verifies a panic-curtain lifecycle across the complete drained frame sequence `frames`:
 /// 1. Pre-curtain frames show the unmasked desktop (including positive bright magenta).
 /// 2. After `/curtain` raises at `frame_before_curtain_on`, at most `max_in_flight` adjacent frames
-///    whose first RTP packet had already arrived at or before `curtain_confirmed_at` may still be
+///    whose first RTP packet had already arrived at or before `before_curtain_at` may still be
 ///    unmasked pre-curtain frames; the very next frame (strictly `< periodic_idr_index`) MUST be a
 ///    clean blanked IDR (`is_idr == true`, 0 magenta, strict `[PRIVACY CURTAIN ACTIVE]` mask).
 /// 3. At least `min_curtain_pframes` blanked P-frames follow and EVERY frame up to
@@ -646,16 +647,16 @@ pub fn verify_curtain_lifecycle(
         if f.protected_check.is_ok() && f.magenta.is_clean() {
             break;
         }
-        let sent_before_confirmed = f.first_rtp_at <= boundary.curtain_confirmed_at;
-        if in_flight < boundary.max_in_flight && sent_before_confirmed && has_pre_magenta(f) {
+        let sent_before_trigger = f.first_rtp_at <= boundary.before_curtain_at;
+        if in_flight < boundary.max_in_flight && sent_before_trigger && has_pre_magenta(f) {
             in_flight += 1;
             continue;
         }
         bail!(
-            "frame {} during curtain activation (offset +{}, first_rtp_at +{:?} after curtain_confirmed_at, idr={}) was not blanked: magenta=({},{}) sent_before_confirmed={sent_before_confirmed} check={:?}",
+            "frame {} during curtain activation (offset +{}, first_rtp_at +{:?} after before_curtain_at, idr={}) was not blanked: magenta=({},{}) sent_before_trigger={sent_before_trigger} check={:?}",
             f.index,
             in_flight + 1,
-            f.first_rtp_at.saturating_duration_since(boundary.curtain_confirmed_at),
+            f.first_rtp_at.saturating_duration_since(boundary.before_curtain_at),
             f.is_idr,
             f.magenta.rgb_pixels,
             f.magenta.yuv_samples,
@@ -1444,7 +1445,7 @@ mod tests {
         };
         let boundary = LiveMaskBoundary {
             frame_before_activate: 2,
-            armed_at: t0 + Duration::from_millis(260),
+            before_activate_at: t0 + Duration::from_millis(260),
             max_in_flight: 1,
             periodic_idr_index: 9,
             min_positive_rgb: 5_000,
@@ -1484,11 +1485,11 @@ mod tests {
         assert_eq!(out1.in_flight_frames, 1);
         assert_eq!(out1.forced_idr_index, 4);
 
-        // Bug: unmasked P-frame whose first RTP packet arrives AFTER `armed_at` (even by 1 ms!)
+        // Bug: unmasked P-frame whose first RTP packet arrives AFTER `before_activate_at` (even by 1 ms!)
         // MUST fail immediately (cannot masquerade as in-flight).
-        let mut post_armed_leak = clean_1.clone();
-        post_armed_leak[2].first_rtp_at = boundary.armed_at + Duration::from_millis(1);
-        assert!(verify_live_mask_transition(&post_armed_leak, boundary).is_err());
+        let mut post_trigger_leak = clean_1.clone();
+        post_trigger_leak[2].first_rtp_at = boundary.before_activate_at + Duration::from_millis(1);
+        assert!(verify_live_mask_transition(&post_trigger_leak, boundary).is_err());
 
         // Bug: 2 dirty frames after pre-activation boundary exceeds max_in_flight=1 -> must fail!
         let too_many_dirty = vec![
@@ -1544,7 +1545,7 @@ mod tests {
         };
         let boundary = CurtainLifecycleBoundary {
             frame_before_curtain_on: 2,
-            curtain_confirmed_at: t0 + Duration::from_millis(260),
+            before_curtain_at: t0 + Duration::from_millis(260),
             frame_before_curtain_off: 7,
             periodic_idr_index: 9,
             max_in_flight: 1,
@@ -1570,8 +1571,8 @@ mod tests {
         assert_eq!(out.recovery_idr_index, 8);
         assert_eq!(out.recovered_frames, 2);
 
-        // Post-confirmation unblanked frame (first_rtp_at > curtain_confirmed_at) must fail!
-        let mut post_confirm_leak = vec![
+        // Post-trigger unblanked frame (first_rtp_at > before_curtain_at) must fail!
+        let mut post_trigger_leak = vec![
             make(1, true, 0, 50_000, 12_000, false, true),
             make(2, false, 250, 50_000, 12_000, false, true),
             make(3, false, 261, 50_000, 12_000, false, true),
@@ -1583,11 +1584,11 @@ mod tests {
             make(9, false, 1761, 50_000, 12_000, false, true),
         ];
         let off_boundary = CurtainLifecycleBoundary { frame_before_curtain_off: 7, ..boundary };
-        assert!(verify_curtain_lifecycle(&post_confirm_leak, off_boundary).is_err());
+        assert!(verify_curtain_lifecycle(&post_trigger_leak, off_boundary).is_err());
 
-        // In-flight unblanked frame whose first RTP arrived <= curtain_confirmed_at passes.
-        post_confirm_leak[2].first_rtp_at = boundary.curtain_confirmed_at;
-        let out_inflight = verify_curtain_lifecycle(&post_confirm_leak, off_boundary).unwrap();
+        // In-flight unblanked frame whose first RTP arrived <= before_curtain_at passes.
+        post_trigger_leak[2].first_rtp_at = boundary.before_curtain_at;
+        let out_inflight = verify_curtain_lifecycle(&post_trigger_leak, off_boundary).unwrap();
         assert_eq!(out_inflight.in_flight_frames, 1);
         assert_eq!(out_inflight.curtain_idr_index, 4);
 
