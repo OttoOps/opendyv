@@ -729,6 +729,12 @@ enum WorkerRequest {
         lens: Option<u64>,
         reply: oneshot::Sender<Result<Option<String>, PlatformError>>,
     },
+    ValidateText {
+        teardown_epoch: u64,
+        cancellation: Option<tokio::sync::watch::Receiver<bool>>,
+        text: String,
+        reply: oneshot::Sender<Result<(), PlatformError>>,
+    },
     ReleaseAll {
         reply: oneshot::Sender<Result<(), PlatformError>>,
     },
@@ -1098,6 +1104,21 @@ fn run_input_worker(
                         || is_command_cancelled(cancellation.as_ref())
                 };
                 let res = state.execute(&cmd, &consent, lens, &|| reply.is_closed(), &teardown, &signals.discover);
+                let _ = reply.send(res);
+            }
+            WorkerRequest::ValidateText { teardown_epoch: epoch, cancellation, text, reply } => {
+                let cancelled = || {
+                    reply.is_closed()
+                        || signals.teardown_epoch.load(Ordering::Acquire) != epoch
+                        || is_command_cancelled(cancellation.as_ref())
+                };
+                let res = state.driver_mut().and_then(|driver| {
+                    if cancelled() {
+                        Err(PlatformError::Input("input command cancelled".into()))
+                    } else {
+                        driver.validate_text_cancellable(&text, &cancelled)
+                    }
+                });
                 let _ = reply.send(res);
             }
             WorkerRequest::ReleaseAll { reply } => {
@@ -1890,6 +1911,45 @@ async fn perfuncted_keys(perfuncted: &crate::perfuncted::Perfuncted) -> Vec<Key>
 }
 
 impl DesktopCommandExecutor {
+    /// Preflights a complete text string against the active input backend without emitting events.
+    pub async fn validate_text_cancellable(
+        &self,
+        text: &str,
+        cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<(), PlatformError> {
+        if is_command_cancelled(cancellation) {
+            return Err(PlatformError::Input("input command cancelled".into()));
+        }
+        if self.config.dry_run || self.backend == InputBackendKind::DryRun || text.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(perfuncted) = &self.perfuncted {
+            return perfuncted.validate_text(text).await;
+        }
+        let Some(worker) = &self.worker else {
+            return Ok(());
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        worker.send(WorkerRequest::ValidateText {
+            teardown_epoch: worker.current_epoch(),
+            cancellation: cancellation.cloned(),
+            text: text.to_string(),
+            reply: reply_tx,
+        })?;
+        if let Some(cancellation) = cancellation {
+            tokio::select! {
+                biased;
+                _ = wait_for_command_cancellation(Some(cancellation)) => {
+                    Err(PlatformError::Input("input command cancelled".into()))
+                }
+                res = reply_rx => res.map_err(|_| PlatformError::Input("input worker closed unexpectedly".into()))?,
+            }
+        } else {
+            reply_rx.await.map_err(|_| PlatformError::Input("input worker closed unexpectedly".into()))?
+        }
+    }
+
     fn commit(&self, consent: &Consent) {
         if let Some(gate) = &self.gate {
             gate.commit(consent);
@@ -4725,5 +4785,65 @@ mod tests {
 
             std::thread::spawn(move || drop(exec)).join().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn validate_text_cancellable_preflights_whole_value_without_emitting() {
+        struct AsciiOnlyDriver {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl InputDriver for AsciiOnlyDriver {
+            fn move_mouse(&mut self, _x: i32, _y: i32, _coordinate: Coordinate) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn location(&self) -> Result<(i32, i32), PlatformError> {
+                Ok((0, 0))
+            }
+            fn button(&mut self, _button: Button, _direction: Direction) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn scroll(&mut self, _length: i32, _axis: Axis) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn key(&mut self, _key: Key, _direction: Direction) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn validate_text(&self, text: &str) -> Result<(), PlatformError> {
+                if text.is_ascii() { Ok(()) } else { Err(PlatformError::Input("non-ASCII text unsupported".into())) }
+            }
+            fn text(&mut self, text: &str) -> Result<(), PlatformError> {
+                self.events.lock().unwrap().push(text.to_string());
+                Ok(())
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let factory_events = Arc::clone(&events);
+        let exec = DesktopCommandExecutor::new_with_driver_factory(
+            ExecutorConfig {
+                display: test_display(),
+                dry_run: false,
+                force_backend: Some(InputBackendKind::LinuxYdotool),
+                ghost: None,
+                privacy: None,
+            },
+            Arc::new(OverlayState::new()),
+            Box::new(move |_shutdown| {
+                Ok((Box::new(AsciiOnlyDriver { events: Arc::clone(&factory_events) }), CoordMode::WaylandLogical))
+            }),
+            CoordMode::WaylandLogical,
+        )
+        .unwrap();
+
+        assert!(exec.validate_text_cancellable("hello", None).await.is_ok());
+        let err = exec.validate_text_cancellable("café", None).await.unwrap_err();
+        assert!(err.to_string().contains("non-ASCII"), "{err}");
+        assert!(events.lock().unwrap().is_empty(), "preflight validation must not emit input");
+
+        let (_tx, cancel) = tokio::sync::watch::channel(true);
+        let cancelled = exec.validate_text_cancellable("hello", Some(&cancel)).await.unwrap_err();
+        assert!(cancelled.to_string().contains("cancelled"), "{cancelled}");
+
+        std::thread::spawn(move || drop(exec)).join().unwrap();
     }
 }

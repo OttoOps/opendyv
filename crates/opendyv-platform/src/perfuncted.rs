@@ -396,6 +396,16 @@ impl Perfuncted {
     }
 
     /// The modifiers the native Wayland script holds, and whether an X11 button release failed.
+    pub(crate) async fn validate_text(&self, text: &str) -> Result<(), PlatformError> {
+        if text.len() > MAX_TEXT_BYTES || text.contains('\0') {
+            return Err(input_error("pf literal text exceeds its size limit or contains NUL"));
+        }
+        if !self.held_keys().await.is_empty() {
+            script::validate_text(text)?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn held_input(&self) -> (Vec<enigo::Key>, bool) {
         let modifiers = self.script.lock().await.as_ref().map_or_else(Vec::new, |script| {
             script

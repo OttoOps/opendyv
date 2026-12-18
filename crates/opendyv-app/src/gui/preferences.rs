@@ -99,10 +99,16 @@ impl Panel {
                 badge::saved_summary(editor.unsaved_from.as_ref().unwrap_or(&editor.saved))
             });
         }
-        if !self.open
-            && !(self.live.is_some() && matches!(&self.editor, Some(Ok(editor)) if editor.unsaved_from.is_some()))
-        {
-            self.editor = None;
+        if !self.open {
+            if self.live.is_none() {
+                if let Some(Ok(editor)) = self.editor.take()
+                    && let Some(baseline) = editor.unsaved_from
+                {
+                    self.drafts.push(SaveDraft { path: editor.path, saved: editor.saved, baseline, error: None });
+                }
+            } else if !matches!(&self.editor, Some(Ok(editor)) if editor.unsaved_from.is_some()) {
+                self.editor = None;
+            }
         }
     }
 }
@@ -198,8 +204,8 @@ impl Panel {
         &self,
         base: crate::preferences::PrivacyOptions,
     ) -> Result<crate::preferences::PrivacyOptions> {
-        let needs_disk_check = matches!(&self.editor, Some(Ok(editor)) if editor.unsaved_from.is_some())
-            || (!matches!(&self.editor, Some(Ok(_))) && !self.drafts.is_empty());
+        let needs_disk_check =
+            matches!(&self.editor, Some(Ok(editor)) if editor.unsaved_from.is_some()) || !self.drafts.is_empty();
         let path = needs_disk_check.then(preferences_path).transpose()?;
         self.procedure_privacy_at(base, path.as_deref())
     }
@@ -225,6 +231,12 @@ impl Panel {
             Ok(())
         };
         if let Some(Ok(editor)) = &self.editor {
+            if !self.drafts.is_empty() {
+                bail!(
+                    "Unsaved privacy preferences conflict with the current profile; retry or discard them before \
+                     starting a procedure"
+                );
+            }
             if let Some(baseline) = &editor.unsaved_from {
                 verify_baseline(&editor.path, baseline)?;
                 base.preferences = Some(editor.saved.clone());
@@ -259,6 +271,12 @@ impl Panel {
                 }
             }
         } else if let Some(draft) = self.drafts.last() {
+            if self.drafts.len() > 1 {
+                bail!(
+                    "Multiple unsaved privacy preference drafts are pending; retry or discard them before starting a \
+                     procedure"
+                );
+            }
             verify_baseline(&draft.path, &draft.baseline)?;
             base.preferences = Some(draft.saved.clone());
         }
@@ -334,9 +352,18 @@ impl Editor {
         let disk = Preferences::load(&path)?.unwrap_or_default();
         let (saved, unsaved_from, handle) = match live {
             None => {
-                let handle = disk.policy_handle(cli)?;
-                masks.apply(&handle)?;
-                (disk, None, handle)
+                if let Some(index) =
+                    drafts.iter().rposition(|draft| draft.path == path && draft.baseline.same_document(&disk))
+                {
+                    let draft = drafts.remove(index);
+                    let handle = draft.saved.policy_handle(cli)?;
+                    masks.apply(&handle)?;
+                    (draft.saved, Some(draft.baseline), handle)
+                } else {
+                    let handle = disk.policy_handle(cli)?;
+                    masks.apply(&handle)?;
+                    (disk, None, handle)
+                }
             }
             Some(session) => {
                 let handle = session.provider.policy();
