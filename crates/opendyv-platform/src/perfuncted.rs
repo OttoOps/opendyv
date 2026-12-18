@@ -22,6 +22,13 @@ mod script;
 use script::{Record, Script};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often starting `pf` is retried while its executable is open for writing
+/// (`ETXTBSY`), and how long to wait between attempts. A writer that is
+/// replacing the binary, or a test thread that has just written a fake `pf`
+/// script another thread forked from, holds the file only briefly, so a short
+/// bounded retry rides it out instead of failing the command.
+const SPAWN_TEXT_BUSY_RETRIES: u32 = 50;
+const SPAWN_TEXT_BUSY_DELAY: Duration = Duration::from_millis(10);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024;
 const MAX_TEXT_BYTES: usize = 4096;
@@ -295,15 +302,23 @@ impl Perfuncted {
         if cancellation.is_some_and(|signal| *signal.borrow()) || self.cancel_epoch() != start_epoch {
             return Err(input_error("pf command cancelled"));
         }
-        let mut process = self.process(&invocation.args)?;
-        process.stdout(if read_output { Stdio::piped() } else { Stdio::null() }).stdin(if invocation.stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
-        let mut child = self.if_active(cancellation, start_epoch, || {
-            process.spawn().map_err(|err| input_error(format!("could not start pf: {err}")))
-        })?;
+        let mut child = {
+            let mut retries = 0;
+            loop {
+                let mut process = self.process(&invocation.args)?;
+                process
+                    .stdout(if read_output { Stdio::piped() } else { Stdio::null() })
+                    .stdin(if invocation.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+                match self.if_active(cancellation, start_epoch, || Ok(process.spawn()))? {
+                    Ok(child) => break child,
+                    Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && retries < SPAWN_TEXT_BUSY_RETRIES => {
+                        retries += 1;
+                        tokio::time::sleep(SPAWN_TEXT_BUSY_DELAY).await;
+                    }
+                    Err(err) => return Err(input_error(format!("could not start pf: {err}"))),
+                }
+            }
+        };
         let complete = tokio::time::timeout(COMMAND_TIMEOUT, exchange(&mut child, invocation.stdin.as_deref()));
         let failure = tokio::select! {
             biased;
@@ -1760,6 +1775,24 @@ mod tests {
         });
         assert!(waiting.is_err());
         assert!(backend.turn().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn starting_pf_retries_while_its_executable_is_open_for_writing() {
+        let pf = FakePf::new("text-busy");
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        // Holding the script open for writing makes exec fail with ETXTBSY,
+        // the same race a parallel test thread forking mid-write creates.
+        // Closing it shortly after the command starts must let the bounded
+        // spawn retry succeed instead of failing the command.
+        let writer = std::fs::OpenOptions::new().write(true).open(&pf.backend.executable).unwrap();
+        let closer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(writer);
+        });
+        pf.run(&selected, r#"{"type":"hotkey","name":"ctrl+a"}"#).await.unwrap();
+        closer.await.unwrap();
+        assert_eq!(pf.pf_input(), ["key -- {ctrl+a}"]);
     }
 
     #[tokio::test]
