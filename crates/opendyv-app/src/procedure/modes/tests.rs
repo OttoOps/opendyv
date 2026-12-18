@@ -1699,13 +1699,21 @@ mod privacy_enforcement {
         }
 
         // Case B: UI focus shifts into the masked right half while waiting for the delayed native
-        // snapshot before char 2. Revalidating the UI after the wait catches the shift.
+        // snapshot before char 2. Explicit synchronization ensures char 2's initial observation
+        // sees the unshifted field and only the post-wait UI revalidation sees the masked shift.
         {
             let (_dir, _stop, mut session) = super::session(Mode::Run);
             session.procedure.remove_step(0).unwrap();
 
+            struct UiShiftGate {
+                state: Mutex<(bool, Option<std::time::Instant>, bool)>, // (char2_observed, wait_after, shutdown)
+                cv: Condvar,
+            }
+            let ui_gate = Arc::new(UiShiftGate { state: Mutex::new((false, None, false)), cv: Condvar::new() });
             let shift_ui = Arc::new(AtomicBool::new(false));
             let armed = Arc::new(AtomicBool::new(false));
+            let saw_unshifted_char2 = Arc::new(AtomicBool::new(false));
+            let saw_shifted_after_wait = Arc::new(AtomicBool::new(false));
             let windows = Arc::new(Mutex::new(vec![tracked_window(
                 1,
                 "org.example.Orders",
@@ -1719,6 +1727,7 @@ mod privacy_enforcement {
                 windows: Arc<Mutex<Vec<WindowInfo>>>,
                 armed: Arc<AtomicBool>,
                 shift_ui: Arc<AtomicBool>,
+                ui_gate: Arc<UiShiftGate>,
             }
             impl WindowTracker for ShiftUiDuringQueryTracker {
                 fn capability(&self) -> WindowTrackingCapability {
@@ -1726,8 +1735,24 @@ mod privacy_enforcement {
                 }
                 fn query(&self) -> Result<WindowQuery, String> {
                     if self.armed.load(Ordering::SeqCst) && !self.shift_ui.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(80));
-                        self.shift_ui.store(true, Ordering::SeqCst);
+                        let wait_after = {
+                            let mut guard = self.ui_gate.state.lock().unwrap();
+                            while !(guard.0 && guard.1.is_some()) && !guard.2 {
+                                let (g, timeout) = self.ui_gate.cv.wait_timeout(guard, Duration::from_secs(2)).unwrap();
+                                guard = g;
+                                if timeout.timed_out() {
+                                    break;
+                                }
+                            }
+                            guard.1
+                        };
+                        if let Some(after) = wait_after {
+                            let now = std::time::Instant::now();
+                            if now < after {
+                                std::thread::sleep(after - now);
+                            }
+                            self.shift_ui.store(true, Ordering::SeqCst);
+                        }
                     }
                     Ok(WindowQuery {
                         taken_at: std::time::Instant::now(),
@@ -1743,23 +1768,48 @@ mod privacy_enforcement {
             session.privacy = policy_options(
                 mask_right_half_policy(),
                 Some(TestTracker::new({
-                    let (windows, armed, shift_ui) = (Arc::clone(&windows), Arc::clone(&armed), Arc::clone(&shift_ui));
+                    let (windows, armed, shift_ui, ui_gate) =
+                        (Arc::clone(&windows), Arc::clone(&armed), Arc::clone(&shift_ui), Arc::clone(&ui_gate));
                     move || {
                         Ok(Box::new(ShiftUiDuringQueryTracker {
                             windows: Arc::clone(&windows),
                             armed: Arc::clone(&armed),
                             shift_ui: Arc::clone(&shift_ui),
+                            ui_gate: Arc::clone(&ui_gate),
                         }))
                     }
                 })),
             );
 
             struct ShiftOnFlagObserver {
+                armed: Arc<AtomicBool>,
                 shift_ui: Arc<AtomicBool>,
+                ui_gate: Arc<UiShiftGate>,
+                saw_unshifted_char2: Arc<AtomicBool>,
+                saw_shifted_after_wait: Arc<AtomicBool>,
             }
             impl Observer for ShiftOnFlagObserver {
                 async fn snapshot(&mut self) -> Option<Snapshot> {
-                    let shifted = self.shift_ui.load(Ordering::SeqCst);
+                    let shifted = if self.armed.load(Ordering::SeqCst)
+                        && !self.saw_unshifted_char2.swap(true, Ordering::SeqCst)
+                    {
+                        assert!(
+                            !self.shift_ui.load(Ordering::SeqCst),
+                            "UI shift must not happen before char 2's initial observation"
+                        );
+                        {
+                            let mut guard = self.ui_gate.state.lock().unwrap();
+                            guard.0 = true;
+                            self.ui_gate.cv.notify_all();
+                        }
+                        false
+                    } else {
+                        let shifted = self.shift_ui.load(Ordering::SeqCst);
+                        if shifted {
+                            self.saw_shifted_after_wait.store(true, Ordering::SeqCst);
+                        }
+                        shifted
+                    };
                     let mut allowed = control("textbox", "Filename");
                     allowed.x = 50;
                     allowed.y = 200;
@@ -1785,6 +1835,7 @@ mod privacy_enforcement {
             struct ArmFlagInput {
                 inner: RealGatedInput,
                 armed: Arc<AtomicBool>,
+                ui_gate: Arc<UiShiftGate>,
             }
             impl Input for ArmFlagInput {
                 fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
@@ -1806,6 +1857,13 @@ mod privacy_enforcement {
                     self.inner.check_target(rect, check_focus)
                 }
                 async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
+                    if self.armed.load(Ordering::SeqCst) {
+                        let mut guard = self.ui_gate.state.lock().unwrap();
+                        if guard.1.is_none() {
+                            guard.1 = Some(after);
+                            self.ui_gate.cv.notify_all();
+                        }
+                    }
                     self.inner.wait_for_windows(after, cancel).await
                 }
                 async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
@@ -1817,20 +1875,32 @@ mod privacy_enforcement {
                     Ok(())
                 }
                 async fn shutdown(&self) -> Result<()> {
+                    {
+                        let mut guard = self.ui_gate.state.lock().unwrap();
+                        guard.2 = true;
+                        self.ui_gate.cv.notify_all();
+                    }
                     self.inner.shutdown().await
                 }
             }
 
             let sent = Arc::new(Mutex::new(Vec::new()));
             let shutdown = Arc::new(AtomicBool::new(false));
-            let mut screen = ShiftOnFlagObserver { shift_ui: Arc::clone(&shift_ui) };
+            let mut screen = ShiftOnFlagObserver {
+                armed: Arc::clone(&armed),
+                shift_ui: Arc::clone(&shift_ui),
+                ui_gate: Arc::clone(&ui_gate),
+                saw_unshifted_char2: Arc::clone(&saw_unshifted_char2),
+                saw_shifted_after_wait: Arc::clone(&saw_shifted_after_wait),
+            };
             let err = session
                 .execute(&mut screen, |_| {}, async { true }, {
-                    let (sent, shutdown, armed) = (Arc::clone(&sent), Arc::clone(&shutdown), Arc::clone(&armed));
+                    let (sent, shutdown, armed, ui_gate) =
+                        (Arc::clone(&sent), Arc::clone(&shutdown), Arc::clone(&armed), Arc::clone(&ui_gate));
                     move |overlay, private_text, privacy| async move {
                         let inner =
                             RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
-                        Ok(ArmFlagInput { inner, armed })
+                        Ok(ArmFlagInput { inner, armed, ui_gate })
                     }
                 })
                 .await
@@ -1838,6 +1908,11 @@ mod privacy_enforcement {
             assert_eq!(err.to_string(), "blocked_by_privacy_policy:masked_region");
             let sent = sent.lock().unwrap();
             assert_eq!(sent.len(), 1, "UI shift during window wait must block char 2: {sent:?}");
+            assert!(saw_unshifted_char2.load(Ordering::SeqCst), "char 2 initial observation must see unshifted field");
+            assert!(
+                saw_shifted_after_wait.load(Ordering::SeqCst),
+                "post-wait UI revalidation must observe the shifted masked field"
+            );
             assert!(shutdown.load(Ordering::SeqCst));
         }
 
