@@ -1,7 +1,9 @@
 use opendyv_platform::{
     AppMatch, AppPolicyMode, AppRule, Hotkey, InputGate, LensScope, LensTarget, NormalizedRect, PolicyEdit,
-    PrivacyProfile, RegionKind, RegionMask, RuleMode, RuleScope, Shield, WindowId, WindowSnapshot,
+    PrivacyProfile, ProfileLens, RegionKind, RegionMask, RuleMode, RuleScope, Shield, WindowId, WindowSnapshot,
 };
+
+pub(crate) use opendyv_platform::LensAppField as AppField;
 
 use crate::preferences::CliPrivacy;
 use opendyv_platform::privacy::SecretPatterns;
@@ -77,6 +79,32 @@ pub struct LensArgs {
     lens_children: bool,
 }
 
+#[derive(Debug, Default, Clone, clap::Args)]
+pub struct DoctorLensArgs {
+    #[arg(long, value_name = "APP|WINDOW_ID|portal", value_parser = parse_app_lens, group = "lens",
+          conflicts_with = "workspace_lens", help_heading = "Privacy",
+          help = "Preview an --app-lens override without modifying saved preferences")]
+    app_lens: Option<LensRequest>,
+    #[arg(long, value_name = "NAME|INDEX", value_parser = parse_workspace_lens, group = "lens",
+          help_heading = "Privacy",
+          help = "Preview a --workspace-lens override without modifying saved preferences")]
+    workspace_lens: Option<LensRequest>,
+    #[arg(
+        long,
+        requires = "lens",
+        help_heading = "Privacy",
+        help = "Preview including child windows and dialogs with the lens flag"
+    )]
+    lens_children: bool,
+}
+
+impl DoctorLensArgs {
+    pub fn choice(&self) -> Option<LensChoice> {
+        let request = self.app_lens.clone().or_else(|| self.workspace_lens.clone())?;
+        Some(LensChoice { request, children: self.lens_children })
+    }
+}
+
 /// What `--app-lens` or `--workspace-lens` asked to share, before the session's window tracker
 /// names the windows it means.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +139,34 @@ impl LensArgs {
 impl LensChoice {
     pub fn is_portal(&self) -> bool {
         self.request == LensRequest::Portal
+    }
+
+    pub fn from_profile(lens: &ProfileLens) -> Self {
+        match lens {
+            ProfileLens::App { field, value, children } => Self {
+                request: LensRequest::App(AppMatcher { field: *field, value: value.clone() }),
+                children: *children,
+            },
+            ProfileLens::Window { id, children } => Self { request: LensRequest::Window(*id), children: *children },
+            ProfileLens::Workspace { name, children } => {
+                Self { request: LensRequest::Workspace(name.clone()), children: *children }
+            }
+            ProfileLens::Portal => Self { request: LensRequest::Portal, children: false },
+        }
+    }
+
+    pub fn to_profile(&self) -> Result<ProfileLens, &'static str> {
+        match &self.request {
+            LensRequest::Portal if self.children => Err(
+                "--lens-children needs a window, app or workspace lens, since the portal streams only the window you pick",
+            ),
+            LensRequest::Portal => Ok(ProfileLens::Portal),
+            LensRequest::App(app) => {
+                Ok(ProfileLens::App { field: app.field, value: app.value.clone(), children: self.children })
+            }
+            LensRequest::Window(id) => Ok(ProfileLens::Window { id: *id, children: self.children }),
+            LensRequest::Workspace(name) => Ok(ProfileLens::Workspace { name: name.clone(), children: self.children }),
+        }
     }
 
     pub fn flag(&self) -> &'static str {
@@ -171,37 +227,6 @@ impl LensChoice {
 pub struct AppMatcher {
     pub(crate) field: Option<AppField>,
     pub(crate) value: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppField {
-    AppId,
-    WmClass,
-    Executable,
-    BundleId,
-}
-
-impl AppField {
-    pub(crate) const ALL: [AppField; 4] = [Self::AppId, Self::WmClass, Self::Executable, Self::BundleId];
-
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::AppId => "app_id",
-            Self::WmClass => "wm_class",
-            Self::Executable => "executable",
-            Self::BundleId => "bundle_id",
-        }
-    }
-
-    pub(crate) fn matcher(self, value: &str) -> AppMatch {
-        let value = Some(value.to_owned());
-        match self {
-            Self::AppId => AppMatch { app_id: value, ..AppMatch::default() },
-            Self::WmClass => AppMatch { wm_class: value, ..AppMatch::default() },
-            Self::Executable => AppMatch { executable: value, ..AppMatch::default() },
-            Self::BundleId => AppMatch { bundle_id: value, ..AppMatch::default() },
-        }
-    }
 }
 
 impl PrivacyArgs {
@@ -325,6 +350,8 @@ pub fn flag_of(edit: &PolicyEdit) -> String {
         PolicyEdit::SetInputGate(gate, _) => kebab(gate.name()),
         PolicyEdit::AddSecretPatterns(_) => "--secret-patterns-file".into(),
         PolicyEdit::SetShield(shield, _) => kebab(shield.name()),
+        PolicyEdit::SetLens(Some(ProfileLens::Workspace { .. })) => "--workspace-lens".into(),
+        PolicyEdit::SetLens(_) => "--app-lens".into(),
         PolicyEdit::SwitchProfile(..) => "--privacy-profile".into(),
         _ => "a privacy flag".into(),
     }
@@ -389,6 +416,16 @@ pub(crate) fn parse_app(raw: &str) -> Result<AppMatcher, String> {
     Ok(AppMatcher { field, value: value.to_owned() })
 }
 
+pub(crate) fn parse_window_id(raw: &str) -> Result<WindowId, String> {
+    let id = raw.trim();
+    let parsed = match id.strip_prefix("0x").or_else(|| id.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) => id.parse().ok(),
+        None => None,
+    };
+    parsed.map(WindowId).ok_or_else(|| "expected a decimal or 0x hexadecimal window id".into())
+}
+
 fn parse_app_lens(raw: &str) -> Result<LensRequest, String> {
     let raw = raw.trim();
     if raw == "portal" {
@@ -396,19 +433,14 @@ fn parse_app_lens(raw: &str) -> Result<LensRequest, String> {
     }
     let window = raw.strip_prefix("window=").map(str::trim);
     let id = window.unwrap_or(raw);
-    let parsed = match id.strip_prefix("0x").or_else(|| id.strip_prefix("0X")) {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
-        None if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) => id.parse().ok(),
-        None => None,
-    };
-    match (parsed, window) {
-        (Some(id), _) => Ok(LensRequest::Window(WindowId(id))),
+    match (parse_window_id(id).ok(), window) {
+        (Some(id), _) => Ok(LensRequest::Window(id)),
         (None, Some(_)) => Err("expected window=ID with a decimal or 0x hexadecimal window id".into()),
         (None, None) => parse_app(raw).map(LensRequest::App),
     }
 }
 
-fn parse_workspace_lens(raw: &str) -> Result<LensRequest, String> {
+pub(crate) fn parse_workspace_lens(raw: &str) -> Result<LensRequest, String> {
     let name = raw.trim();
     if name.is_empty() || name.contains(['\n', '\0']) {
         return Err("expected a single-line workspace name or number".into());

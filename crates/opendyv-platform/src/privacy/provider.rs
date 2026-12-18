@@ -928,7 +928,8 @@ impl MaskStage {
             let now = Instant::now();
             let guards = provider.policy().guards(display, span.from.min(now), now);
             let release_pending = active_slot.release_pending() || provider.lens().release_pending();
-            let transition_curtain = release_pending || lens_changed_mid_capture;
+            let in_transition = active_slot.in_transition() || provider.lens().in_transition();
+            let transition_curtain = release_pending || lens_changed_mid_capture || in_transition;
             let release_lifted = self.was_release_pending && !transition_curtain;
             if !state.masks_pixels()
                 && guards.is_empty()
@@ -937,6 +938,9 @@ impl MaskStage {
                 && !transition_curtain
                 && matches!(lens, LensFrame::Off)
             {
+                if active_slot.in_transition() || provider.lens().in_transition() || health.protect_epoch() != epoch {
+                    continue;
+                }
                 self.current.clear(size);
                 self.fail_closed_transition(None);
                 self.resumed = resumed;
@@ -1069,6 +1073,11 @@ impl MaskStage {
             } else {
                 epoch
             };
+            if !transition_curtain
+                && (active_slot.in_transition() || provider.lens().in_transition() || health.protect_epoch() != epoch)
+            {
+                continue;
+            }
             self.fail_closed_transition(failure);
             self.geometry = Some(geometry);
             self.style = state.policy().mask_style;

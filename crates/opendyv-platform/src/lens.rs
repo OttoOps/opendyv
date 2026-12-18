@@ -3,12 +3,13 @@
 //! Lens").
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use opendyv_protocol::{CommandBody, CommandKind};
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::PlatformError;
@@ -254,6 +255,39 @@ enum LensView {
     Paused(LensPause),
 }
 
+/// Where an active App Lens came from: a command-line flag or a saved privacy profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LensSource {
+    Flag,
+    Profile,
+}
+
+impl LensSource {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Flag => "flag",
+            Self::Profile => "profile",
+        }
+    }
+
+    fn encode(source: Option<Self>) -> u8 {
+        match source {
+            None => 0,
+            Some(Self::Flag) => 1,
+            Some(Self::Profile) => 2,
+        }
+    }
+
+    fn decode(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Flag),
+            2 => Some(Self::Profile),
+            _ => None,
+        }
+    }
+}
+
 /// One state of a session's lens. A paused lens has no transform, and every input command but
 /// `release` is refused with `lens_paused` until it shows its target again. An unanchored lens
 /// streams its target but cannot place it on the desktop, so it has no transform either, and
@@ -261,6 +295,7 @@ enum LensView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lens {
     scope: LensScope,
+    source: Option<LensSource>,
     revision: u64,
     view: LensView,
 }
@@ -272,6 +307,10 @@ impl Lens {
 
     pub fn scope(&self) -> &LensScope {
         &self.scope
+    }
+
+    pub fn source(&self) -> Option<LensSource> {
+        self.source
     }
 
     /// Which of `windows`, a snapshot's windows from the top of the stack down, the lens shows: the
@@ -551,13 +590,29 @@ pub struct LensSlot {
     changing: Mutex<()>,
     current: ArcSwapOption<Lens>,
     portal: AtomicBool,
+    portal_source: AtomicU8,
     pauses: AtomicU64,
     transition_pause: AtomicU64,
     released_pauses: AtomicU64,
     live_inputs: AtomicUsize,
+    in_transition: AtomicUsize,
     before_transition: Mutex<Vec<Weak<LensReleaseHook>>>,
     policy: Option<PrivacyPolicyHandle>,
     changes: watch::Sender<Option<Arc<Lens>>>,
+}
+
+/// Keeps capture curtained and input blocked until a coordinated live privacy policy and lens
+/// update (including any rollback) finishes.
+#[derive(Debug)]
+pub struct LensTransitionGuard {
+    slot: Arc<LensSlot>,
+}
+
+impl Drop for LensTransitionGuard {
+    fn drop(&mut self) {
+        self.slot.in_transition.fetch_sub(1, Ordering::SeqCst);
+        self.slot.raise_protect_epoch();
+    }
 }
 
 impl fmt::Debug for LensSlot {
@@ -569,6 +624,7 @@ impl fmt::Debug for LensSlot {
             .field("transition_pause", &self.transition_pause.load(Ordering::Relaxed))
             .field("released_pauses", &self.released_pauses.load(Ordering::Relaxed))
             .field("live_inputs", &self.live_inputs.load(Ordering::Relaxed))
+            .field("in_transition", &self.in_transition.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -589,10 +645,12 @@ impl LensSlot {
             changing: Mutex::default(),
             current: ArcSwapOption::empty(),
             portal: AtomicBool::new(false),
+            portal_source: AtomicU8::new(0),
             pauses: AtomicU64::new(0),
             transition_pause: AtomicU64::new(0),
             released_pauses: AtomicU64::new(0),
             live_inputs: AtomicUsize::new(0),
+            in_transition: AtomicUsize::new(0),
             before_transition: Mutex::default(),
             policy,
             changes: watch::channel(None).0,
@@ -609,6 +667,25 @@ impl LensSlot {
         self.current.load_full()
     }
 
+    /// Curtains capture and blocks input while a live profile or lens change updates both the
+    /// privacy policy and the active lens, releasing only when the returned guard drops.
+    pub fn begin_transition(self: &Arc<Self>) -> LensTransitionGuard {
+        self.in_transition.fetch_add(1, Ordering::SeqCst);
+        self.raise_protect_epoch();
+        LensTransitionGuard { slot: Arc::clone(self) }
+    }
+
+    /// Whether a coordinated live profile and lens update is currently in progress.
+    pub fn in_transition(&self) -> bool {
+        self.in_transition.load(Ordering::SeqCst) > 0
+    }
+
+    /// Records the source (`flag` or `profile`) for a portal window lens before capture installs
+    /// its first unanchored frame.
+    pub fn set_portal_source(&self, source: Option<LensSource>) {
+        self.portal_source.store(LensSource::encode(source), Ordering::SeqCst);
+    }
+
     /// Points the lens at `scope`, showing desktop `rect` as an `encoded` frame. It replaces any
     /// lens the session had.
     pub fn show(
@@ -616,6 +693,17 @@ impl LensSlot {
         scope: impl Into<LensScope>,
         rect: WindowRect,
         encoded: PictureSize,
+    ) -> Result<Arc<Lens>, LensError> {
+        self.show_with_source(scope, rect, encoded, None)
+    }
+
+    /// Like [`Self::show`], also recording whether the lens came from a CLI flag or saved profile.
+    pub fn show_with_source(
+        &self,
+        scope: impl Into<LensScope>,
+        rect: WindowRect,
+        encoded: PictureSize,
+        source: Option<LensSource>,
     ) -> Result<Arc<Lens>, LensError> {
         let scope = scope.into();
         if scope.target == LensTarget::PortalWindow {
@@ -625,7 +713,7 @@ impl LensSlot {
             if self.portal.load(Ordering::SeqCst) {
                 return Err(LensError::PortalWindow);
             }
-            Ok(Lens { scope, revision, view: LensView::Anchored(LensTransform::new(revision, rect, encoded)?) })
+            Ok(Lens { scope, source, revision, view: LensView::Anchored(LensTransform::new(revision, rect, encoded)?) })
         })
     }
 
@@ -673,6 +761,18 @@ impl LensSlot {
         rect: WindowRect,
         encoded: PictureSize,
     ) -> Result<Arc<Lens>, LensError> {
+        self.switch_to_with_source(scope, rect, encoded, None)
+    }
+
+    /// Like [`Self::switch_to`], also recording whether the lens came from a CLI flag or saved
+    /// profile.
+    pub fn switch_to_with_source(
+        &self,
+        scope: impl Into<LensScope>,
+        rect: WindowRect,
+        encoded: PictureSize,
+        source: Option<LensSource>,
+    ) -> Result<Arc<Lens>, LensError> {
         let scope = scope.into();
         if scope.target == LensTarget::PortalWindow {
             return Err(LensError::PortalWindow);
@@ -682,8 +782,42 @@ impl LensSlot {
             return Err(LensError::PortalWindow);
         }
         let revision = REVISIONS.fetch_add(1, Ordering::Relaxed) + 1;
-        let lens =
-            Arc::new(Lens { scope, revision, view: LensView::Anchored(LensTransform::new(revision, rect, encoded)?) });
+        let lens = Arc::new(Lens {
+            scope,
+            source,
+            revision,
+            view: LensView::Anchored(LensTransform::new(revision, rect, encoded)?),
+        });
+        let pause = self.pauses.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.live_inputs.load(Ordering::SeqCst) > 0 {
+            self.transition_pause.fetch_max(pause, Ordering::SeqCst);
+            self.notify_before_transition(pause);
+        }
+        self.current.store(Some(Arc::clone(&lens)));
+        self.raise_protect_epoch();
+        self.changes.send_replace(Some(Arc::clone(&lens)));
+        Ok(lens)
+    }
+
+    /// Atomically switches a running session directly onto a paused desktop lens (for example,
+    /// when a live profile switch selects a lens whose target is currently hidden or off-display),
+    /// releasing held input and raising `protect_epoch` without ever exposing an uncropped frame.
+    pub fn switch_to_paused_with_source(
+        &self,
+        scope: impl Into<LensScope>,
+        reason: LensPause,
+        source: Option<LensSource>,
+    ) -> Result<Arc<Lens>, LensError> {
+        let scope = scope.into();
+        if scope.target == LensTarget::PortalWindow {
+            return Err(LensError::PortalWindow);
+        }
+        let _changing = self.changing.lock().unwrap_or_else(|e| e.into_inner());
+        if self.portal.load(Ordering::SeqCst) {
+            return Err(LensError::PortalWindow);
+        }
+        let revision = REVISIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        let lens = Arc::new(Lens { scope, source, revision, view: LensView::Paused(reason) });
         let pause = self.pauses.fetch_add(1, Ordering::SeqCst) + 1;
         if self.live_inputs.load(Ordering::SeqCst) > 0 {
             self.transition_pause.fetch_max(pause, Ordering::SeqCst);
@@ -720,11 +854,17 @@ impl LensSlot {
         encoded: PictureSize,
     ) -> Result<Arc<Lens>, LensError> {
         self.swap(seen, |revision, current| {
-            let scope = current.ok_or(LensError::NoLens)?.scope.clone();
+            let current = current.ok_or(LensError::NoLens)?;
+            let scope = current.scope.clone();
             if scope.target == LensTarget::PortalWindow {
                 return Err(LensError::PortalWindow);
             }
-            Ok(Lens { scope, revision, view: LensView::Anchored(LensTransform::new(revision, rect, encoded)?) })
+            Ok(Lens {
+                scope,
+                source: current.source,
+                revision,
+                view: LensView::Anchored(LensTransform::new(revision, rect, encoded)?),
+            })
         })
     }
 
@@ -734,17 +874,20 @@ impl LensSlot {
         if encoded.width == 0 || encoded.height == 0 {
             return Err(LensError::EmptyFrame);
         }
-        self.swap(seen, |revision, _| {
+        self.swap(seen, |revision, current| {
             self.portal.store(true, Ordering::SeqCst);
-            Ok(Lens { scope: LensTarget::PortalWindow.into(), revision, view: LensView::Unanchored(encoded) })
+            let source = current
+                .and_then(|lens| lens.source)
+                .or_else(|| LensSource::decode(self.portal_source.load(Ordering::SeqCst)));
+            Ok(Lens { scope: LensTarget::PortalWindow.into(), source, revision, view: LensView::Unanchored(encoded) })
         })
     }
 
     /// [`Self::pause`], refused with `Superseded` unless the lens is still at revision `seen`.
     pub(crate) fn pause_from(&self, seen: Option<u64>, reason: LensPause) -> Result<Arc<Lens>, LensError> {
         self.swap(seen, |revision, current| {
-            let scope = current.ok_or(LensError::NoLens)?.scope.clone();
-            Ok(Lens { scope, revision, view: LensView::Paused(reason) })
+            let current = current.ok_or(LensError::NoLens)?;
+            Ok(Lens { scope: current.scope.clone(), source: current.source, revision, view: LensView::Paused(reason) })
         })
     }
 

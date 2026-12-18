@@ -1442,6 +1442,372 @@ mod pending {
         assert_eq!(chip.disk(), before);
         chip.position("1 pending");
     }
+
+    #[tokio::test]
+    async fn profile_lens_saves_clears_and_respects_cli_lock_in_preferences_and_badge() {
+        use opendyv_platform::{LensAppField, LensSource, ProfileLens, WindowRect};
+
+        let mut chip = Chip::new().await;
+        let mut target = window(2);
+        target.id = WindowId(77);
+        target.app_id = Some("org.example.SecretGuiApp".into());
+        target.bounds = WindowRect::new(10, 10, 200, 140);
+        chip.show(vec![target]);
+        let saved_lens = ProfileLens::App {
+            field: Some(LensAppField::AppId),
+            value: "org.example.SecretGuiApp".into(),
+            children: true,
+        };
+        {
+            let editor = chip.panel.editor.as_mut().unwrap().as_mut().unwrap();
+            editor.session = Some(Arc::clone(&chip.session));
+            editor.apply(&chip.cli, ProfileEdit::Policy(PolicyEdit::SetLens(Some(saved_lens.clone())))).unwrap();
+        }
+        assert_eq!(chip.disk().lens, Some(saved_lens.clone()));
+        assert_eq!(chip.session.provider.lens().load().and_then(|l| l.source()), Some(LensSource::Profile));
+        chip.position("Privacy: denylist · Apps 0 deny / 0 allow · Zones 0 · Spotlights 0 · Lens app");
+
+        // Clearing removes the saved lens, clears the live profile lens, and restores the plain badge.
+        {
+            let editor = chip.panel.editor.as_mut().unwrap().as_mut().unwrap();
+            editor.apply(&chip.cli, ProfileEdit::Policy(PolicyEdit::SetLens(None))).unwrap();
+        }
+        assert_eq!(chip.disk().lens, None);
+        assert!(chip.session.provider.lens().load().is_none());
+        chip.position("Privacy: denylist · Apps 0 deny / 0 allow · Zones 0 · Spotlights 0");
+
+        // Save the lens back, then verify a CLI lens lock prevents modifying it and leaves disk intact.
+        {
+            let editor = chip.panel.editor.as_mut().unwrap().as_mut().unwrap();
+            editor.apply(&chip.cli, ProfileEdit::Policy(PolicyEdit::SetLens(Some(saved_lens.clone())))).unwrap();
+        }
+        let cli_lens = crate::privacy_args::LensChoice {
+            request: crate::privacy_args::LensRequest::Workspace("2".into()),
+            children: false,
+        };
+        let mut locked_editor = Editor::load_with_drafts_and_lens(
+            chip.path.clone(),
+            &chip.cli,
+            Some(&cli_lens),
+            None,
+            false,
+            &chip.panel.masks,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(locked_editor.handle.load().is_locked(&PolicyLock::Lens));
+        assert!(locked_editor.apply(&chip.cli, ProfileEdit::Policy(PolicyEdit::SetLens(None))).is_err());
+        assert_eq!(chip.disk().lens, Some(saved_lens));
+    }
+
+    #[tokio::test]
+    async fn live_profile_switch_synchronizes_lens_slot_and_crops_emitted_frames() {
+        use opendyv_platform::{
+            H264ScreenCapturer, LensAppField, LensSource, PrivacyMaskProvider, ProfileLens, WindowId, WindowInfo,
+            WindowQuery, WindowRect, WindowSnapshotPublisher, WindowSource, WindowTrackingCapability,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config/preferences.json");
+        let disp = DisplayInfo {
+            id: 1,
+            name: "TEST-1".into(),
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 400,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let editor_win = WindowInfo {
+            id: WindowId(7),
+            app_id: Some("org.example.Editor".into()),
+            bounds: WindowRect::new(40, 20, 280, 200),
+            z_index: 1,
+            is_visible: true,
+            is_focused: true,
+            ..WindowInfo::default()
+        };
+        let mut prefs = Preferences::default();
+        prefs.profiles.insert(PrivacyProfile::Default, PrivacyPolicy::default());
+        prefs.profiles.insert(
+            named("EditorOnly"),
+            PrivacyPolicy {
+                lens: Some(ProfileLens::App {
+                    field: Some(LensAppField::AppId),
+                    value: "org.example.Editor".into(),
+                    children: false,
+                }),
+                ..PrivacyPolicy::default()
+            },
+        );
+        prefs
+            .profiles
+            .insert(named("PortalOnly"), PrivacyPolicy { lens: Some(ProfileLens::Portal), ..PrivacyPolicy::default() });
+        prefs.save(&path).unwrap();
+
+        let windows = WindowSnapshotPublisher::new();
+        windows.publish_query(WindowQuery {
+            taken_at: std::time::Instant::now(),
+            capability: WindowTrackingCapability::Full,
+            windows: vec![editor_win.clone()],
+            shown_workspaces: Vec::new(),
+            focus_known: true,
+            popups_known: true,
+        });
+        let cli = CliPrivacy::default();
+        let handle = prefs.policy_handle(&cli).unwrap();
+        let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(windows.clone()));
+        let slot = Arc::clone(provider.lens());
+
+        let frames = vec![[0x20, 0xCC, 0x40, 0xFF].repeat((disp.width * disp.height) as usize); 8];
+        let mut capturer = H264ScreenCapturer::from_rgba_frames(disp.clone(), frames, disp.width, 4).unwrap();
+        capturer.set_privacy(Arc::clone(&provider));
+        capturer.set_lens(Arc::clone(&slot));
+
+        let session = Arc::new(LauncherPolicy {
+            provider: Arc::clone(&provider),
+            display: disp.clone(),
+            fps: 4,
+            max_width: disp.width,
+            video_enabled: true,
+            cli_lens_locked: false,
+            is_ghost: false,
+            window_source: Some(WindowSource::X11),
+            window_refresh: None,
+        });
+        let mut editor = Editor::load(path.clone(), &cli, Some(&session), false, &Arc::default()).unwrap();
+
+        // 1. Initial lensless profile streams full display.
+        let before = capturer.capture_and_encode().unwrap();
+        assert_eq!((before.width, before.height), (640, 400));
+        assert!(slot.load().is_none());
+
+        // 2. Live switch to `EditorOnly` installs the profile lens, raises protect_epoch, and crops the next frame.
+        let epoch_before = provider.health().protect_epoch();
+        editor.apply(&cli, ProfileEdit::Switch(named("EditorOnly"))).unwrap();
+        assert!(provider.health().protect_epoch() > epoch_before);
+        let active = slot.load().expect("live switch must install the profile lens");
+        assert_eq!(active.source(), Some(LensSource::Profile));
+        let expected_enc =
+            H264ScreenCapturer::lens_encoded_dimensions(editor_win.bounds, &disp, disp.width, 4).unwrap();
+        let cropped = capturer.capture_and_encode().unwrap();
+        assert!(cropped.is_keyframe, "post-switch lens frame must be an IDR");
+        assert_eq!((cropped.width, cropped.height), (expected_enc.width, expected_enc.height));
+        assert!(cropped.protect_epoch > epoch_before);
+
+        // 3. Live switch to `PortalOnly` is refused and preserves `EditorOnly` and its active lens.
+        let err = editor.apply(&cli, ProfileEdit::Switch(named("PortalOnly"))).unwrap_err();
+        assert!(err.to_string().contains("Disconnect before switching to a profile with a Portal App Lens"), "{err}");
+        assert_eq!(editor.handle.load().active_profile(), named("EditorOnly"));
+        assert!(slot.load().is_some());
+
+        // 4. Reverse switch back to `Default` clears the profile lens, raises protect_epoch, and restores full display.
+        let epoch_before_clear = provider.health().protect_epoch();
+        editor.apply(&cli, ProfileEdit::Switch(PrivacyProfile::Default)).unwrap();
+        assert!(provider.health().protect_epoch() > epoch_before_clear);
+        assert!(slot.load().is_none(), "clearing back to a lensless profile must clear the profile lens");
+        let full = capturer.capture_and_encode().unwrap();
+        assert!(full.is_keyframe);
+        assert_eq!((full.width, full.height), (640, 400));
+
+        // 5. Live switch to a desktop-lens profile without window tracking fails closed and leaves Default active.
+        let untracked_provider = Arc::new(PrivacyMaskProvider::new(prefs.policy_handle(&cli).unwrap()));
+        let untracked_session = Arc::new(LauncherPolicy {
+            provider: Arc::clone(&untracked_provider),
+            display: disp,
+            fps: 4,
+            max_width: 640,
+            video_enabled: true,
+            cli_lens_locked: false,
+            is_ghost: false,
+            window_source: None,
+            window_refresh: None,
+        });
+        let mut untracked_editor = Editor::load(path, &cli, Some(&untracked_session), false, &Arc::default()).unwrap();
+        let err = untracked_editor.apply(&cli, ProfileEdit::Switch(named("EditorOnly"))).unwrap_err();
+        assert!(err.to_string().contains("needs to know where windows are"), "{err}");
+        assert_eq!(untracked_editor.handle.load().active_profile(), PrivacyProfile::Default);
+        assert!(untracked_provider.lens().load().is_none());
+        assert!(!untracked_provider.lens().in_transition());
+    }
+
+    #[tokio::test]
+    async fn live_profile_switch_curtains_mid_transition_and_rolls_back_on_refusal() {
+        use opendyv_platform::{
+            DesktopCommandExecutor, ExecutorConfig, H264ScreenCapturer, InputPrivacy, LensAppField, LensScope,
+            LensSource, LensTarget, OverlayState, PrivacyMaskProvider, ProfileLens, WindowId, WindowInfo, WindowQuery,
+            WindowRect, WindowSnapshotPublisher, WindowSource, WindowTrackingCapability,
+        };
+        use opendyv_protocol::parse_dsl_line;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config/preferences.json");
+        let disp = DisplayInfo {
+            id: 1,
+            name: "TEST-1".into(),
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 400,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let app_b = WindowInfo {
+            id: WindowId(11),
+            app_id: Some("org.example.AppB".into()),
+            bounds: WindowRect::new(40, 20, 280, 200),
+            z_index: 1,
+            is_visible: true,
+            is_focused: true,
+            ..WindowInfo::default()
+        };
+        let app_b_policy = PrivacyPolicy {
+            lens: Some(ProfileLens::App {
+                field: Some(LensAppField::AppId),
+                value: "org.example.AppB".into(),
+                children: false,
+            }),
+            regions: vec![RegionMask {
+                id: "mask-b".into(),
+                label: "Secret pane in B".into(),
+                display: Some("TEST-1".into()),
+                rect: NormalizedRect::new(0.1, 0.1, 0.2, 0.2).unwrap(),
+                kind: RegionKind::Exclude,
+                scope: RuleScope::Persistent,
+                enabled: true,
+            }],
+            ..PrivacyPolicy::default()
+        };
+        let mut prefs = Preferences::default();
+        prefs.profiles.insert(PrivacyProfile::Default, PrivacyPolicy::default());
+        prefs.profiles.insert(named("AppB"), app_b_policy.clone());
+        prefs.save(&path).unwrap();
+
+        let cli = CliPrivacy::default();
+        let handle = prefs.policy_handle(&cli).unwrap();
+        let windows = WindowSnapshotPublisher::new();
+        windows.publish_query(WindowQuery {
+            taken_at: std::time::Instant::now(),
+            capability: WindowTrackingCapability::Full,
+            windows: vec![app_b.clone()],
+            focus_known: true,
+            popups_known: true,
+            shown_workspaces: vec![],
+        });
+        let provider = Arc::new(PrivacyMaskProvider::new(handle.clone()).with_windows(windows.clone()));
+        let slot = Arc::clone(provider.lens());
+        let frames = vec![[0x20, 0x90, 0x40, 0xff].repeat((disp.width * disp.height) as usize); 8];
+        let mut capturer = H264ScreenCapturer::from_rgba_frames(disp.clone(), frames, disp.width, 4).unwrap();
+        capturer.set_privacy(Arc::clone(&provider));
+        capturer.set_lens(Arc::clone(&slot));
+
+        let stop_windows = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bg_stop = Arc::clone(&stop_windows);
+        let bg_windows = windows.clone();
+        let bg_app = app_b.clone();
+        let publisher_thread = std::thread::spawn(move || {
+            while !bg_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                bg_windows.publish_query(WindowQuery {
+                    taken_at: std::time::Instant::now(),
+                    capability: WindowTrackingCapability::Full,
+                    windows: vec![bg_app.clone()],
+                    focus_known: true,
+                    popups_known: true,
+                    shown_workspaces: vec![],
+                });
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+
+        let input_privacy = InputPrivacy {
+            provider: Arc::clone(&provider),
+            max_snapshot_age: opendyv_platform::staleness_limit(4),
+            settle: std::time::Duration::ZERO,
+        };
+        let exec = DesktopCommandExecutor::new(
+            ExecutorConfig {
+                display: disp.clone(),
+                dry_run: true,
+                ghost: None,
+                force_backend: None,
+                privacy: Some(input_privacy),
+            },
+            Arc::new(OverlayState::new()),
+        )
+        .unwrap();
+
+        // 1. Mid-transition: lens for AppB is installed while Default (weaker, unmasked) policy is
+        //    still live. The transition guard must curtain capture and block input until both agree.
+        let _initial = capturer.capture_and_encode().unwrap();
+        let expected_enc = H264ScreenCapturer::lens_encoded_dimensions(app_b.bounds, &disp, disp.width, 4).unwrap();
+        let guard = slot.begin_transition();
+        slot.switch_to_with_source(
+            LensScope {
+                target: LensTarget::App(AppMatch { app_id: Some("org.example.AppB".into()), ..Default::default() }),
+                children: false,
+            },
+            app_b.bounds,
+            expected_enc,
+            Some(LensSource::Profile),
+        )
+        .unwrap();
+        let mid_frame = capturer.capture_and_encode().unwrap();
+        let mid_full_curtain = provider.health().frame_mask().is_some_and(|frame| frame.mask.is_full());
+        let blocked = exec.execute("c1", &parse_dsl_line("click 100,100").unwrap()).await;
+
+        // Publish AppB's policy and release the guard: next frame must be a cropped IDR with AppB's mask.
+        handle.update(PolicyEdit::SwitchProfile(named("AppB"), Box::new(app_b_policy)), PolicyOrigin::Profile).unwrap();
+        drop(guard);
+        let post_frame = capturer.capture_and_encode().unwrap();
+        let post_mask = provider.health().frame_mask();
+        stop_windows.store(true, std::sync::atomic::Ordering::Relaxed);
+        publisher_thread.join().unwrap();
+
+        assert_eq!((mid_frame.width, mid_frame.height), (640, 400), "mid-transition must not emit AppB crop");
+        assert!(mid_full_curtain, "mid-transition frame must be fully curtained while lens and policy disagree");
+        assert_eq!(blocked.error.as_deref(), Some("blocked_by_privacy_policy:curtain_active"));
+        assert!(post_frame.is_keyframe, "post-transition frame must be an IDR");
+        assert_eq!((post_frame.width, post_frame.height), (expected_enc.width, expected_enc.height));
+        let mask = post_mask.expect("AppB mask must apply after transition");
+        assert!(!mask.mask.is_full() && !mask.mask.is_empty(), "AppB region mask must cover only its pane");
+
+        // 2. Refused live switch (`ProfileEditError::Changed`) rolls back `LensSlot` while curtained
+        //    and releases the transition guard cleanly.
+        let session_handle = prefs.policy_handle(&cli).unwrap();
+        let session_windows = WindowSnapshotPublisher::new();
+        session_windows.publish_query(WindowQuery {
+            taken_at: std::time::Instant::now(),
+            capability: WindowTrackingCapability::Full,
+            windows: vec![app_b],
+            focus_known: true,
+            popups_known: true,
+            shown_workspaces: vec![],
+        });
+        let session_provider = Arc::new(PrivacyMaskProvider::new(session_handle).with_windows(session_windows));
+        let session = Arc::new(LauncherPolicy {
+            provider: Arc::clone(&session_provider),
+            display: disp,
+            fps: 4,
+            max_width: 640,
+            video_enabled: true,
+            cli_lens_locked: false,
+            is_ghost: false,
+            window_source: Some(WindowSource::X11),
+            window_refresh: None,
+        });
+        let mut editor = Editor::load(path.clone(), &cli, Some(&session), false, &Arc::default()).unwrap();
+        // Mutate preferences.json externally so `edit_profiles` refuses with `ProfileEditError::Changed`.
+        let mut external = prefs.clone();
+        external.profiles.insert(named("External"), PrivacyPolicy::default());
+        external.save(&path).unwrap();
+
+        let err = editor.apply(&cli, ProfileEdit::Switch(named("AppB"))).unwrap_err();
+        assert!(err.to_string().contains("changed"), "{err}");
+        assert!(!session_provider.lens().in_transition(), "transition guard must release on refusal");
+        assert!(session_provider.lens().load().is_none(), "refused live switch must roll back LensSlot");
+        assert_eq!(editor.handle.load().active_profile(), PrivacyProfile::Default);
+    }
 }
 
 #[test]

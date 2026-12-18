@@ -220,6 +220,12 @@ through the [privacy firewall](security.md#privacy-firewall). The
   full window tracking. `privacy.app_lens.portal_window` says whether the
   session is on Wayland, where `--app-lens portal` can ask the desktop portal
   for one window. The human report prints them as one `App Lens` line.
+- `privacy.lens`: when the active profile saves a lens or you preview one with
+  `opendyv doctor --privacy-profile NAME`, `--app-lens`, `--workspace-lens` or
+  `--lens-children`, reports `kind` (`app`, `window`, `workspace`, or `portal`),
+  `children`, and `source` (`flag` or `profile`), without naming the target app,
+  window id or workspace. `null` when no lens is configured. The human report
+  prints it as `Active Lens`.
 
 `platform.desktop_annotations` says whether a session can draw Skydive's
 annotations on your screen, as
@@ -628,6 +634,34 @@ ghost windows to map before resolving the lens). `--app-lens portal` is for
 host Wayland desktop sessions and is refused with `--ghost`. On any other
 desktop the session stops before it connects, and the error names
 `--app-lens portal` for GNOME and KDE.
+
+You can also save an optional lens in any privacy profile, either in
+`preferences.json` under the profile's `lens` field or in the launcher's
+**Preferences -> Profiles -> Saved App Lens** section:
+
+```json
+{ "kind": "app", "field": "app_id", "value": "org.example.Editor", "children": true }
+{ "kind": "window", "id": 4194307, "children": false }
+{ "kind": "workspace", "name": "2", "children": true }
+{ "kind": "portal" }
+```
+
+For `app`, `field` is optional (`app_id`, `wm_class`, `executable`, or
+`bundle_id`); `children` defaults to `false` and is not supported on `portal`.
+Profiles without a `lens` field keep sharing the full display. Passing
+`--app-lens` or `--workspace-lens` on the command line overrides the saved
+profile lens for that session only, locks the session lens, and leaves
+`preferences.json` untouched. Loading a profile with a saved lens on a desktop
+without the window tracking it requires refuses to start before any frame is
+sent, with the same error as the matching flag, and never falls back to the
+full display. In a live GUI session, switching to or editing a desktop lens
+applies immediately and curtains the transition; switching into or away from a
+`portal` lens requires reconnecting. `opendyv exec` and `opendyv procedure`
+stream no video to crop and refuse to run while the selected privacy profile
+has a saved lens (select a profile without a lens with `--privacy-profile` or
+clear the profile's lens). `opendyv doctor`, `/privacy`, session startup
+notices, and local `[privacy]` audit lines report whether the active lens came
+from `flag` or `profile` without naming the target app, window id or workspace.
 
 While the session runs, the lens follows its target. When the target moves
 or resizes, the video follows with a fresh keyframe, and `inspect` reports
@@ -1348,14 +1382,15 @@ opendyv privacy unblock-app org.example.Vault
 
 - `opendyv privacy status [--profile NAME] [--json]`: print the preferences
   file status, active profile, available profiles, rule and region counts,
-  enabled presets, shields, input gates, denied hotkeys, compositor
+  enabled presets, shields, input gates, denied hotkeys, saved lens summary
+  (`saved_lens` with kind, children and `profile` source), compositor
   window-tracking capability (`full`, `identity_only`, or `unavailable` with
   its source and limits), App Lens capability (checking desktop tracking and
   passive Wayland ScreenCast portal `SOURCE_TYPE_WINDOW` support; an idle
   portal reports `false` because passive probes do not activate D-Bus
   services), AT-SPI2 availability, and lock monitor availability. `status`
   never prints saved rule names, app identifiers, title patterns, region
-  labels, window titles, or custom secret patterns.
+  labels, saved lens targets, window titles, or custom secret patterns.
 - `opendyv privacy list [--profile NAME] [--json]`: list currently tracked
   windows (when the desktop's window tracker is available) with their
   evaluated status under the saved profile (`visible`, `masked` for windows

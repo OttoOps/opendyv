@@ -6,14 +6,16 @@ use anyhow::{Result, bail};
 use eframe::egui;
 use opendyv_platform::privacy::{SecretPattern, SecretPatterns};
 use opendyv_platform::{
-    DisplayInfo, Hotkey, InputGate, PolicyEdit, PolicyLock, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile,
-    Shield,
+    DisplayInfo, H264ScreenCapturer, Hotkey, InputGate, Lens, LensPause, LensScope, LensSlot, LensSource, LensStep,
+    LensTarget, PictureSize, PolicyEdit, PolicyLock, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile,
+    ProfileLens, Shield, WindowRect, WindowTrackingCapability,
 };
 
 use crate::preferences::{
     CliPrivacy, LauncherMasks, LauncherPolicy, LauncherSlot, Preferences, ProfileEdit, ProfileEditError,
     preferences_path,
 };
+use crate::privacy_args::{LensChoice, LensRequest, SessionLens, parse_app, parse_window_id, parse_workspace_lens};
 
 mod badge;
 mod reveal;
@@ -34,6 +36,7 @@ pub(super) struct PreferencesAction {
 pub(super) struct Panel {
     pub open: bool,
     ghost: bool,
+    cli_lens: Option<LensChoice>,
     badge: badge::Badge,
     drafts: Vec<SaveDraft>,
     live: Option<LauncherSlot>,
@@ -49,8 +52,8 @@ struct SaveDraft {
 }
 
 impl Panel {
-    pub fn new(masks: Arc<LauncherMasks>, ghost: bool) -> Self {
-        Self { masks, ghost, ..Self::default() }
+    pub fn new(masks: Arc<LauncherMasks>, ghost: bool, cli_lens: Option<LensChoice>) -> Self {
+        Self { masks, ghost, cli_lens, ..Self::default() }
     }
 
     pub fn bind(&mut self, live: Option<LauncherSlot>) {
@@ -65,6 +68,10 @@ impl Panel {
 
     pub fn live_session(&self) -> Option<Arc<LauncherPolicy>> {
         self.live.as_ref()?.get().cloned()
+    }
+
+    pub fn wants_windows(&self) -> bool {
+        self.open && matches!(&self.editor, Some(Ok(editor)) if matches!(editor.fields.section, Section::Profiles))
     }
 
     pub fn refresh_saved_badge(&mut self) {
@@ -102,8 +109,9 @@ impl Panel {
                 let masks = &self.masks;
                 let drafts = &mut self.drafts;
                 let ghost = self.ghost;
+                let cli_lens = self.cli_lens.as_ref();
                 match self.editor.get_or_insert_with(|| {
-                    Editor::load_with_drafts(preferences_path()?, cli, live, ghost, masks, drafts)
+                    Editor::load_with_drafts_and_lens(preferences_path()?, cli, cli_lens, live, ghost, masks, drafts)
                 }) {
                     Ok(editor) => {
                         actions = editor.ui(ui, cli);
@@ -213,8 +221,9 @@ impl Panel {
         let masks = &self.masks;
         let drafts = &mut self.drafts;
         let ghost = self.ghost;
+        let cli_lens = self.cli_lens.as_ref();
         match self.editor.get_or_insert_with(|| {
-            Editor::load_with_drafts(preferences_path()?, cli, live.as_ref(), ghost, masks, drafts)
+            Editor::load_with_drafts_and_lens(preferences_path()?, cli, cli_lens, live.as_ref(), ghost, masks, drafts)
         }) {
             Ok(editor) => Access::Ready(Policy { editor, cli }),
             Err(_) => Access::Failed,
@@ -253,6 +262,7 @@ impl Panel {
     ) -> Result<crate::preferences::PrivacyOptions> {
         base.launcher_policy = None;
         base.lens = None;
+        base.session_lens = None;
         let verify_baseline = |path: &std::path::Path, baseline: &Preferences| -> Result<()> {
             let Some(current_path) = current_path else {
                 bail!("Saved profile changed outside the launcher");
@@ -350,6 +360,188 @@ enum Section {
     Gates,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum LensEditorKind {
+    #[default]
+    None,
+    App,
+    Window,
+    Workspace,
+    Portal,
+}
+
+impl LensEditorKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "Full display (none)",
+            Self::App => "App",
+            Self::Window => "Window ID",
+            Self::Workspace => "Workspace",
+            Self::Portal => "Portal (watch-only)",
+        }
+    }
+}
+
+#[derive(Default)]
+struct LensEditor {
+    initialized: bool,
+    kind: LensEditorKind,
+    target: String,
+    children: bool,
+}
+
+impl LensEditor {
+    fn sync_from(&mut self, saved: Option<&ProfileLens>) {
+        self.initialized = true;
+        match saved {
+            None => {
+                self.kind = LensEditorKind::None;
+                self.target.clear();
+                self.children = false;
+            }
+            Some(ProfileLens::App { field, value, children }) => {
+                self.kind = LensEditorKind::App;
+                self.target = match field {
+                    Some(field) => format!("{}={value}", field.name()),
+                    None => value.clone(),
+                };
+                self.children = *children;
+            }
+            Some(ProfileLens::Window { id, children }) => {
+                self.kind = LensEditorKind::Window;
+                self.target = id.to_string();
+                self.children = *children;
+            }
+            Some(ProfileLens::Workspace { name, children }) => {
+                self.kind = LensEditorKind::Workspace;
+                self.target.clone_from(name);
+                self.children = *children;
+            }
+            Some(ProfileLens::Portal) => {
+                self.kind = LensEditorKind::Portal;
+                self.target.clear();
+                self.children = false;
+            }
+        }
+    }
+
+    fn build_lens(&self) -> Result<Option<ProfileLens>> {
+        match self.kind {
+            LensEditorKind::None => Ok(None),
+            LensEditorKind::Portal => Ok(Some(ProfileLens::Portal)),
+            LensEditorKind::App => {
+                let app = parse_app(&self.target).map_err(anyhow::Error::msg)?;
+                Ok(Some(ProfileLens::App { field: app.field, value: app.value, children: self.children }))
+            }
+            LensEditorKind::Window => {
+                let id = parse_window_id(&self.target).map_err(anyhow::Error::msg)?;
+                Ok(Some(ProfileLens::Window { id, children: self.children }))
+            }
+            LensEditorKind::Workspace => {
+                let LensRequest::Workspace(name) = parse_workspace_lens(&self.target).map_err(anyhow::Error::msg)?
+                else {
+                    unreachable!();
+                };
+                Ok(Some(ProfileLens::Workspace { name, children: self.children }))
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, state: &PrivacyPolicyState, live: bool) -> Result<Option<ProfileEdit>> {
+        if !self.initialized {
+            self.sync_from(state.persistent_policy().lens.as_ref());
+        }
+        let locked = state.is_locked(&PolicyLock::Lens);
+        let saved = state.persistent_policy().lens.as_ref();
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Saved App Lens");
+            if locked {
+                ui.small(LOCK);
+            }
+        });
+        ui.small(if live {
+            "Saved for this profile. Desktop lenses apply immediately; Portal lenses require reconnecting."
+        } else {
+            "Optional lens saved in this profile. CLI --app-lens or --workspace-lens overrides it for one session."
+        });
+        let mut action = None;
+        ui.add_enabled_ui(!locked, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Lens");
+                egui::ComboBox::from_id_salt("saved_profile_lens_kind").selected_text(self.kind.label()).show_ui(
+                    ui,
+                    |ui| {
+                        for kind in [
+                            LensEditorKind::None,
+                            LensEditorKind::App,
+                            LensEditorKind::Window,
+                            LensEditorKind::Workspace,
+                            LensEditorKind::Portal,
+                        ] {
+                            if ui.selectable_value(&mut self.kind, kind, kind.label()).changed()
+                                && matches!(kind, LensEditorKind::None | LensEditorKind::Portal)
+                            {
+                                self.target.clear();
+                                self.children = false;
+                            }
+                        }
+                    },
+                );
+            });
+            match self.kind {
+                LensEditorKind::None => {}
+                LensEditorKind::Portal => {
+                    ui.small("Wayland desktop portal window chooser (watch-only; children/dialogs not supported).");
+                }
+                LensEditorKind::App => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("App");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.target)
+                                .hint_text("org.example.Editor or wm_class=Editor")
+                                .desired_width(240.0),
+                        );
+                    });
+                    ui.checkbox(&mut self.children, "Include child windows and dialogs");
+                }
+                LensEditorKind::Window => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Window ID");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.target)
+                                .hint_text("0x400003 or 4194307")
+                                .desired_width(200.0),
+                        );
+                    });
+                    ui.checkbox(&mut self.children, "Include child windows and dialogs");
+                }
+                LensEditorKind::Workspace => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Workspace");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.target).hint_text("2 or mail").desired_width(200.0),
+                        );
+                    });
+                    ui.checkbox(&mut self.children, "Include child windows and dialogs");
+                }
+            }
+            ui.horizontal_wrapped(|ui| -> Result<()> {
+                if ui.button("Save lens").clicked() {
+                    action = Some(ProfileEdit::Policy(PolicyEdit::SetLens(self.build_lens()?)));
+                }
+                if saved.is_some() && ui.button("Clear lens").clicked() {
+                    action = Some(ProfileEdit::Policy(PolicyEdit::SetLens(None)));
+                }
+                Ok(())
+            })
+            .inner
+        })
+        .inner?;
+        Ok(action)
+    }
+}
+
 #[derive(Default)]
 struct Fields {
     section: Section,
@@ -358,6 +550,7 @@ struct Fields {
     selected: Option<PrivacyProfile>,
     json: String,
     chord: String,
+    lens: LensEditor,
     patterns: PatternEditor,
     apps: rules::Applications,
     deleting: Option<PrivacyProfile>,
@@ -388,9 +581,22 @@ impl Editor {
         Self::load_with_drafts(path, cli, live, ghost, masks, &mut Vec::new())
     }
 
+    #[cfg(test)]
     fn load_with_drafts(
         path: PathBuf,
         cli: &CliPrivacy,
+        live: Option<&Arc<LauncherPolicy>>,
+        ghost: bool,
+        masks: &Arc<LauncherMasks>,
+        drafts: &mut Vec<SaveDraft>,
+    ) -> Result<Self> {
+        Self::load_with_drafts_and_lens(path, cli, None, live, ghost, masks, drafts)
+    }
+
+    fn load_with_drafts_and_lens(
+        path: PathBuf,
+        cli: &CliPrivacy,
+        cli_lens: Option<&LensChoice>,
         live: Option<&Arc<LauncherPolicy>>,
         ghost: bool,
         masks: &Arc<LauncherMasks>,
@@ -402,12 +608,12 @@ impl Editor {
                 if let Some(index) =
                     drafts.iter().rposition(|draft| draft.path == path && draft.baseline.same_document(&disk))
                 {
-                    let handle = drafts[index].saved.policy_handle(cli)?;
+                    let handle = drafts[index].saved.policy_handle_with_lens(cli, cli_lens)?;
                     masks.apply(&handle)?;
                     let draft = drafts.remove(index);
                     (draft.saved, Some(draft.baseline), handle)
                 } else {
-                    let handle = disk.policy_handle(cli)?;
+                    let handle = disk.policy_handle_with_lens(cli, cli_lens)?;
                     masks.apply(&handle)?;
                     (disk, None, handle)
                 }
@@ -441,6 +647,9 @@ impl Editor {
         } else {
             OnceLock::default()
         };
+        if let Some(session) = live {
+            session.wake_windows();
+        }
         Ok(Self {
             path,
             session: live.cloned(),
@@ -469,10 +678,55 @@ impl Editor {
         result
     }
 
+    fn target_profile_lens(&self, cli: &CliPrivacy, edit: &ProfileEdit) -> Option<Option<ProfileLens>> {
+        match edit {
+            ProfileEdit::Policy(PolicyEdit::SetLens(lens)) => Some(lens.clone()),
+            ProfileEdit::Switch(name) => {
+                let resolved = self.saved.resolve(name)?;
+                Some(self.saved.profile(&resolved)?.lens)
+            }
+            ProfileEdit::Delete(source) if *source == self.saved.active_profile && cli.profile.is_none() => {
+                Some(self.saved.profile(&PrivacyProfile::Default)?.lens)
+            }
+            _ => None,
+        }
+    }
+
     fn apply_edit(&mut self, cli: &CliPrivacy, edit: ProfileEdit) -> Result<()> {
         let session_only = matches!(edit, ProfileEdit::Session(_) | ProfileEdit::Reveal(..));
+        let lens_transition = self
+            .session
+            .as_ref()
+            .filter(|_| self.target_profile_lens(cli, &edit).is_some())
+            .map(|session| session.provider.lens().begin_transition());
+        let live_lens_sync = self.prepare_live_lens_sync(cli, &edit)?;
+        let prev_live_lens = match &live_lens_sync {
+            LiveLensSync::Install { session, transition } => {
+                let slot = session.provider.lens();
+                let previous = slot.load();
+                install_live_lens(slot, transition)?;
+                Some((Arc::clone(session), previous))
+            }
+            LiveLensSync::None | LiveLensSync::Clear(_) => None,
+        };
+
         let before = self.saved.clone();
-        match self.saved.edit_profiles(&self.path, cli, &self.handle, self.unsaved_from.as_ref(), edit) {
+        let outcome = self.saved.edit_profiles(&self.path, cli, &self.handle, self.unsaved_from.as_ref(), edit);
+        let live_updated = match &outcome {
+            Ok(()) | Err(ProfileEditError::Save(_)) => !before.same_document(&self.saved) || session_only,
+            Err(_) => false,
+        };
+        if !live_updated && let Some((session, previous)) = prev_live_lens {
+            rollback_live_lens(session.provider.lens(), previous);
+        }
+        if live_updated && let LiveLensSync::Clear(session) = live_lens_sync {
+            let slot = session.provider.lens();
+            if slot.load().is_some_and(|lens| lens.source() == Some(LensSource::Profile)) {
+                slot.clear();
+            }
+        }
+        drop(lens_transition);
+        match outcome {
             Err(ProfileEditError::StaleWindow) => {}
             Ok(()) if session_only => {}
             Ok(()) => self.unsaved_from = None,
@@ -482,6 +736,89 @@ impl Editor {
             Err(error) => return Err(error.into()),
         }
         Ok(())
+    }
+
+    fn prepare_live_lens_sync(&self, cli: &CliPrivacy, edit: &ProfileEdit) -> Result<LiveLensSync> {
+        let Some(session) = &self.session else {
+            return Ok(LiveLensSync::None);
+        };
+        let Some(next_lens) = self.target_profile_lens(cli, edit) else {
+            return Ok(LiveLensSync::None);
+        };
+        let state = self.handle.load();
+        if session.cli_lens_locked || state.is_locked(&PolicyLock::Lens) {
+            return Ok(LiveLensSync::None);
+        }
+        if matches!(edit, ProfileEdit::Switch(_) | ProfileEdit::Delete(_)) && state.is_locked(&PolicyLock::Profile) {
+            return Ok(LiveLensSync::None);
+        }
+        if let ProfileEdit::Delete(source) = edit
+            && (source.is_builtin() || cli.profile.as_ref() == Some(source))
+        {
+            return Ok(LiveLensSync::None);
+        }
+        let current_lens = &state.persistent_policy().lens;
+        if &next_lens == current_lens {
+            return Ok(LiveLensSync::None);
+        }
+        let active_portal =
+            session.provider.lens().load().is_some_and(|lens| matches!(lens.target(), LensTarget::PortalWindow));
+        if active_portal {
+            if next_lens == Some(ProfileLens::Portal) {
+                return Ok(LiveLensSync::None);
+            }
+            bail!("Disconnect before switching away from a Portal App Lens.");
+        }
+        let Some(saved_lens) = next_lens else {
+            return Ok(LiveLensSync::Clear(Arc::clone(session)));
+        };
+        if saved_lens.is_portal() {
+            bail!("Disconnect before switching to a profile with a Portal App Lens.");
+        }
+        if !session.video_enabled {
+            bail!("App Lens requires video (--no-video is set).");
+        }
+        let choice = LensChoice::from_profile(&saved_lens);
+        let flag = choice.flag();
+        let unavailable = |reason: &str| {
+            anyhow::anyhow!(
+                "{flag} needs to know where windows are, and {reason}, so the lens cannot be activated. On GNOME or \
+                 KDE, --app-lens portal shares one window you pick, watch-only"
+            )
+        };
+        let snapshot = session
+            .provider
+            .latest_windows()
+            .ok_or_else(|| unavailable("window tracking is unavailable for this session"))?;
+        match snapshot.capability() {
+            WindowTrackingCapability::Full => {}
+            WindowTrackingCapability::IdentityOnly => {
+                return Err(unavailable("this desktop's window tracker reads no window positions"));
+            }
+            WindowTrackingCapability::Unavailable { reason } => return Err(unavailable(reason)),
+        }
+        let SessionLens::Desktop(scope) = choice.resolve(&snapshot).map_err(anyhow::Error::msg)? else {
+            bail!("Disconnect before switching to a profile with a Portal App Lens.");
+        };
+        let display_rect = WindowRect::from(&session.display);
+        let display_encoded =
+            H264ScreenCapturer::lens_encoded_dimensions(display_rect, &session.display, session.max_width, session.fps)
+                .map_err(|err| anyhow::anyhow!("Cannot size App Lens frame: {err}"))?;
+        let probe_slot = LensSlot::default();
+        let probe = probe_slot
+            .show(scope.clone(), display_rect, display_encoded)
+            .map_err(|err| anyhow::anyhow!("Cannot activate App Lens: {err}"))?;
+        let transition = match probe.follow(&snapshot, display_rect, std::time::Instant::now(), Duration::MAX) {
+            LensStep::Show(rect) => {
+                let encoded =
+                    H264ScreenCapturer::lens_encoded_dimensions(rect, &session.display, session.max_width, session.fps)
+                        .map_err(|err| anyhow::anyhow!("Cannot size App Lens frame: {err}"))?;
+                LiveLensTransition::Show { scope, rect, encoded }
+            }
+            LensStep::Pause(reason) => LiveLensTransition::Paused { scope, reason },
+            LensStep::Keep => LiveLensTransition::Show { scope, rect: display_rect, encoded: display_encoded },
+        };
+        Ok(LiveLensSync::Install { session: Arc::clone(session), transition })
     }
 
     fn retry_save(&mut self) {
@@ -534,7 +871,11 @@ impl Editor {
             .id_salt(("privacy_settings", &fields.section))
             .auto_shrink([false, false])
             .show(ui, |ui| match fields.section {
-                Section::Profiles => fields.profiles(ui, &state, &self.saved),
+                Section::Profiles => {
+                    let profile = fields.profiles(ui, &state, &self.saved)?;
+                    let lens = fields.lens.ui(ui, &state, live)?;
+                    Ok(profile.or(lens))
+                }
                 Section::Applications => {
                     let ghost = self.ghost;
                     let source = *self.window_source.get_or_init(|| {
@@ -583,7 +924,14 @@ impl Editor {
                     | ProfileEdit::Switch(_)
                     | ProfileEdit::Delete(_)
             );
+            let reset_lens = matches!(
+                edit,
+                ProfileEdit::Policy(PolicyEdit::SetLens(_)) | ProfileEdit::Switch(_) | ProfileEdit::Delete(_)
+            );
             self.apply(cli, edit)?;
+            if reset_lens {
+                self.fields.lens = LensEditor::default();
+            }
             if reset_apps {
                 self.fields.apps = rules::Applications::default();
             }
@@ -610,6 +958,49 @@ impl Editor {
             ui.ctx().request_repaint();
         }
         launcher_actions
+    }
+}
+
+enum LiveLensTransition {
+    Show { scope: LensScope, rect: WindowRect, encoded: PictureSize },
+    Paused { scope: LensScope, reason: LensPause },
+}
+
+enum LiveLensSync {
+    None,
+    Install { session: Arc<LauncherPolicy>, transition: LiveLensTransition },
+    Clear(Arc<LauncherPolicy>),
+}
+
+fn install_live_lens(slot: &LensSlot, transition: &LiveLensTransition) -> Result<()> {
+    match transition {
+        LiveLensTransition::Show { scope, rect, encoded } => {
+            slot.switch_to_with_source(scope.clone(), *rect, *encoded, Some(LensSource::Profile))
+                .map_err(|err| anyhow::anyhow!("Cannot activate App Lens: {err}"))?;
+        }
+        LiveLensTransition::Paused { scope, reason } => {
+            slot.switch_to_paused_with_source(scope.clone(), *reason, Some(LensSource::Profile))
+                .map_err(|err| anyhow::anyhow!("Cannot activate App Lens: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn rollback_live_lens(slot: &LensSlot, previous: Option<Arc<Lens>>) {
+    match previous {
+        None => slot.clear(),
+        Some(prev) => {
+            if let Some(transform) = prev.transform() {
+                let _ = slot.switch_to_with_source(
+                    prev.scope().clone(),
+                    transform.rect(),
+                    transform.encoded(),
+                    prev.source(),
+                );
+            } else if let Some(reason) = prev.pause_reason() {
+                let _ = slot.switch_to_paused_with_source(prev.scope().clone(), reason, prev.source());
+            }
+        }
     }
 }
 

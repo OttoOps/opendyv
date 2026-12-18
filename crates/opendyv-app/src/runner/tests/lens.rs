@@ -146,7 +146,7 @@ async fn lensed(flags: &[&str], windows: Vec<WindowInfo>) -> Lensed {
         privacy: Some(privacy.input(FPS)),
     };
     let executor = DesktopCommandExecutor::new(config, Arc::default()).unwrap();
-    let lens = privacy.lens().cloned().map(|lens| (lens, executor.lens().unwrap()));
+    let lens = privacy.lens().cloned().map(|lens| (lens, privacy.lens_source(), executor.lens().unwrap()));
     let frames = vec![vec![200; (SIZE.0 * SIZE.1 * 4) as usize]; 4];
     let video = H264ScreenCapturer::from_rgba_frames(display(), frames, SIZE.0, FPS).unwrap();
     let provider = Arc::clone(&privacy.provider);
@@ -177,13 +177,13 @@ async fn the_capture_and_the_input_gate_share_the_lens_on_its_window() {
     let outside = run(&format!("click {},{}", encoded.width + 40, encoded.height + 40)).await;
     assert!(!outside.ok, "{outside:?}");
     assert!(
-        lensed.executor.block_detail().label.as_deref() == Some("App Lens"),
+        lensed.executor.block_detail().label.as_deref() == Some("App Lens, from flag"),
         "{:?}",
         lensed.executor.block_detail()
     );
 
     let summary = privacy_summary(&lensed.privacy.provider.policy().load(), Some(&slot));
-    let line = format!("app lens: one app, shown at {}x{}", encoded.width, encoded.height);
+    let line = format!("app lens: one app, from flag, shown at {}x{}", encoded.width, encoded.height);
     assert_eq!(summary.last(), Some(&line));
     assert!(!summary.iter().any(|line| line.contains("Editor")), "{summary:?}");
 }
@@ -203,19 +203,22 @@ async fn the_session_follows_the_lens_for_as_long_as_it_runs() {
     let slot = lensed.executor.lens().unwrap();
     let lens = slot.load().unwrap();
     assert!(lens.scope().children);
-    assert!(lens_summary(&lens).starts_with("app lens: one workspace with its child windows, shown at "));
+    assert!(lens_summary(&lens).starts_with("app lens: one workspace with its child windows, from flag, shown at "));
     slot.pause(opendyv_platform::LensPause::WorkspaceHidden).unwrap();
     assert_eq!(
         lens_summary(&slot.load().unwrap()),
-        "app lens: one workspace with its child windows, paused [LENS PAUSED: Workspace not shown]"
+        "app lens: one workspace with its child windows, from flag, paused [LENS PAUSED: Workspace not shown]"
     );
 
     let portal = LensSlot::default();
     portal.show_portal_window(PictureSize { width: 640, height: 400 }).unwrap();
     assert_eq!(lens_summary(&portal.load().unwrap()), "app lens: a portal window, watch-only at 640x400");
-    let notice = lens_notice(&SessionLens::Portal);
+    let notice = lens_notice(&SessionLens::Portal, Some(LensSource::Flag));
     assert!(
-        notice.contains("watch-only") && notice.contains("lens_unanchored") && notice.contains("--ghost"),
+        notice.contains("from flag")
+            && notice.contains("watch-only")
+            && notice.contains("lens_unanchored")
+            && notice.contains("--ghost"),
         "{notice}"
     );
 }
@@ -495,4 +498,297 @@ async fn live_lens_switch_drops_queued_backlog_and_streams_curtain_then_first_sa
 
     stop_feed.store(true, Ordering::Release);
     let _ = feeder.join();
+}
+
+fn with_profile_lens(lens: opendyv_platform::ProfileLens) -> Preferences {
+    let mut prefs = Preferences::default();
+    prefs.profiles.insert(
+        opendyv_platform::PrivacyProfile::Default,
+        opendyv_platform::PrivacyPolicy { lens: Some(lens), ..Default::default() },
+    );
+    prefs
+}
+
+#[tokio::test]
+async fn profile_lens_fails_closed_with_the_same_error_as_the_flag_before_any_frame() {
+    use opendyv_platform::{LensAppField, ProfileLens};
+
+    let cases: [(ProfileLens, &[&str]); 3] = [
+        (
+            ProfileLens::App { field: Some(LensAppField::AppId), value: "org.example.Editor".into(), children: false },
+            &["--app-lens", "app_id=org.example.Editor"],
+        ),
+        (ProfileLens::Window { id: WindowId(7), children: false }, &["--app-lens", "7"]),
+        (ProfileLens::Workspace { name: "2".into(), children: false }, &["--workspace-lens", "2"]),
+    ];
+
+    for (saved_lens, flag_args) in cases {
+        let mut from_profile = run_options(&[]);
+        from_profile.privacy.preferences = Some(with_profile_lens(saved_lens.clone()));
+        let from_flag = run_options(flag_args);
+
+        for make_tracker in [
+            || Err("this desktop hides windows".to_owned()),
+            || {
+                Ok(Box::new(Desktop { capability: WindowTrackingCapability::IdentityOnly, windows: vec![editor()] })
+                    as Box<dyn WindowTracker>)
+            },
+            || Ok(Desktop::with(Vec::new())),
+        ] {
+            let profile_err = SessionPrivacy::bind(&from_profile.privacy, make_tracker(), &display(), FPS)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            let flag_err = SessionPrivacy::bind(&from_flag.privacy, make_tracker(), &display(), FPS)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert_eq!(profile_err, flag_err, "profile lens refusal must match flag error for {saved_lens:?}");
+            assert!(profile_err.contains("did not start"), "{profile_err}");
+        }
+    }
+
+    // End-to-end session startup: refuses before signaling or sending any frame (no full-display fallback).
+    let server = MockServer::start(MockConfig::default()).await.unwrap();
+    let url = server.signaling_url();
+    let app_lens = ProfileLens::App { field: None, value: "org.example.Editor".into(), children: false };
+
+    let mut flag_opts = run_options(&["--app-lens", "org.example.Editor", "--signaling-url", &url]);
+    flag_opts.privacy.no_tracker = Some("this desktop hides windows");
+    let flag_err = run_with_hooks(flag_opts, async { Ok(test_creds()) }, None, std::future::pending())
+        .await
+        .unwrap_err()
+        .to_string();
+
+    let mut profile_opts = run_options(&["--signaling-url", &url]);
+    profile_opts.privacy.preferences = Some(with_profile_lens(app_lens.clone()));
+    profile_opts.privacy.no_tracker = Some("this desktop hides windows");
+    let profile_err = run_with_hooks(profile_opts, async { Ok(test_creds()) }, None, std::future::pending())
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert_eq!(profile_err, flag_err, "session startup error must match the flag error");
+    assert!(server.requests().is_empty(), "must refuse before signaling or sending any frame");
+
+    // Profile lens with --no-video also fails closed before signaling with the same error as the flag.
+    let mut no_video_opts = run_options(&["--no-video", "--signaling-url", &url]);
+    no_video_opts.privacy.preferences = Some(with_profile_lens(app_lens));
+    let err = run_with_hooks(no_video_opts, async { Ok(test_creds()) }, None, std::future::pending())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--app-lens") && err.contains("needs video"), "{err}");
+    assert!(server.requests().is_empty(), "must refuse before signaling");
+    server.shutdown().await;
+
+    // Portal lens saved in a profile binds without a tracker, reports profile source, and opens no input backend.
+    let mut portal_opts = run_options(&[]);
+    portal_opts.privacy.preferences = Some(with_profile_lens(ProfileLens::Portal));
+    let bound = SessionPrivacy::bind(&portal_opts.privacy, Err("no tracker".into()), &display(), FPS).await.unwrap();
+    assert_eq!(bound.lens(), Some(&SessionLens::Portal));
+    assert_eq!(bound.lens_source(), Some(LensSource::Profile));
+    let portal_choice = crate::privacy_args::LensChoice::from_profile(&ProfileLens::Portal);
+    assert!(injects_nothing(false, Some(&portal_choice)));
+    assert!(lens_notice(&SessionLens::Portal, Some(LensSource::Profile)).contains("from profile"));
+}
+
+#[tokio::test]
+async fn exec_and_procedure_refuse_saved_profile_lens_instead_of_ignoring_it() {
+    use opendyv_platform::{LensAppField, PrivacyPolicy, PrivacyProfile, ProfileLens};
+
+    let lenses = [
+        ProfileLens::App { field: Some(LensAppField::AppId), value: "org.example.Editor".into(), children: false },
+        ProfileLens::Window { id: WindowId(7), children: false },
+        ProfileLens::Workspace { name: "1".into(), children: false },
+        ProfileLens::Portal,
+    ];
+    let windows = vec![WindowInfo { workspace: Some("1".into()), ..editor() }];
+
+    for saved_lens in lenses {
+        let mut opts = run_options(&[]);
+        let mut prefs = with_profile_lens(saved_lens.clone());
+        prefs.profiles.insert(PrivacyProfile::Strict, PrivacyPolicy::default());
+        opts.privacy.preferences = Some(prefs.clone());
+
+        // Refuses both when window tracking is available (preventing outside-lens input) and when unavailable.
+        for tracker in [Ok(Desktop::with(windows.clone())), Err("this desktop hides windows".into())] {
+            let err = SessionPrivacy::bind_for_exec(&opts.privacy, tracker, &display(), FPS).await.err().unwrap();
+            assert!(
+                err.to_string().contains("saved App Lens") && err.to_string().contains("opendyv exec"),
+                "{saved_lens:?}: {err}"
+            );
+        }
+        for tracker in [Ok(Desktop::with(windows.clone())), Err("this desktop hides windows".into())] {
+            let err = SessionPrivacy::bind_for_procedure(&opts.privacy, tracker, &display(), FPS).await.err().unwrap();
+            assert!(
+                err.to_string().contains("saved App Lens") && err.to_string().contains("procedure"),
+                "{saved_lens:?}: {err}"
+            );
+        }
+        let err = SessionPrivacy::validate_procedure_options(&opts.privacy).unwrap_err();
+        assert!(err.to_string().contains("saved App Lens"), "{saved_lens:?}: {err}");
+
+        // Selecting a profile without a saved lens via --privacy-profile succeeds for both exec and procedure.
+        let mut clean = run_options(&["--privacy-profile", "Strict"]);
+        clean.privacy.preferences = Some(prefs);
+        SessionPrivacy::bind_for_exec(&clean.privacy, Err("no tracker".into()), &display(), FPS).await.unwrap();
+        SessionPrivacy::bind_for_procedure(&clean.privacy, Err("no tracker".into()), &display(), FPS).await.unwrap();
+        SessionPrivacy::validate_procedure_options(&clean.privacy).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn profile_lens_and_cli_override_report_their_source_in_audit_and_summary() {
+    use opendyv_platform::ProfileLens;
+
+    let windows = vec![WindowInfo { workspace: Some("1".into()), ..editor() }];
+    let saved_lens = ProfileLens::App { field: None, value: "org.example.Editor".into(), children: false };
+
+    // 1. Saved profile lens reports `from profile` in summary, startup notice, and audit block_detail.
+    let mut profile_opts = run_options(&[]);
+    profile_opts.privacy.preferences = Some(with_profile_lens(saved_lens.clone()));
+    let privacy =
+        SessionPrivacy::bind(&profile_opts.privacy, Ok(Desktop::with(windows.clone())), &display(), FPS).await.unwrap();
+    assert_eq!(privacy.lens_source(), Some(LensSource::Profile));
+    assert!(lens_notice(privacy.lens().unwrap(), privacy.lens_source()).starts_with("App Lens (from profile): "));
+
+    let config = ExecutorConfig {
+        dry_run: true,
+        display: display(),
+        ghost: None,
+        force_backend: None,
+        privacy: Some(privacy.input(FPS)),
+    };
+    let executor = DesktopCommandExecutor::new(config, Arc::default()).unwrap();
+    let slot = executor.lens().unwrap();
+    let lens = privacy.lens().cloned().map(|lens| (lens, privacy.lens_source(), Arc::clone(&slot)));
+    let frames = vec![vec![200; (SIZE.0 * SIZE.1 * 4) as usize]; 4];
+    let video = H264ScreenCapturer::from_rgba_frames(display(), frames, SIZE.0, FPS).unwrap();
+    let _capture = SessionCapture::start(
+        video,
+        display(),
+        false,
+        (Arc::default(), None),
+        Arc::clone(&privacy.provider),
+        lens,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let encoded = slot.load().unwrap().encoded().unwrap();
+    let outside = executor
+        .execute(
+            "lens-profile",
+            &parse_dsl_line(&format!("click {},{}", encoded.width + 40, encoded.height + 40)).unwrap(),
+        )
+        .await;
+    assert!(!outside.ok);
+    let detail = executor.block_detail();
+    assert_eq!(detail.label.as_deref(), Some("App Lens, from profile"));
+    let audit = refusal_line(&CommandKind::Click, &outside, &detail).unwrap();
+    assert_eq!(audit, "[privacy] refused click: outside_geofence (App Lens, from profile)");
+    let summary = privacy_summary(&privacy.provider.policy().load(), Some(&slot));
+    assert_eq!(
+        summary.last(),
+        Some(&format!("app lens: one app, from profile, shown at {}x{}", encoded.width, encoded.height))
+    );
+    assert!(!summary.iter().any(|line| line.contains("Editor")), "{summary:?}");
+
+    // 2. CLI --workspace-lens overrides the saved profile's App lens, reports `from flag`, and keeps saved profile untouched.
+    let mut override_opts = run_options(&["--workspace-lens", "1", "--lens-children"]);
+    override_opts.privacy.preferences = Some(with_profile_lens(saved_lens.clone()));
+    let privacy =
+        SessionPrivacy::bind(&override_opts.privacy, Ok(Desktop::with(windows)), &display(), FPS).await.unwrap();
+    assert_eq!(privacy.lens_source(), Some(LensSource::Flag));
+    assert_eq!(privacy.provider.policy().load().persistent_policy().lens, Some(saved_lens));
+    assert!(matches!(
+        privacy.lens(),
+        Some(SessionLens::Desktop(LensScope { target: LensTarget::Workspace(ws), children: true })) if ws == "1"
+    ));
+    let config = ExecutorConfig {
+        dry_run: true,
+        display: display(),
+        ghost: None,
+        force_backend: None,
+        privacy: Some(privacy.input(FPS)),
+    };
+    let executor = DesktopCommandExecutor::new(config, Arc::default()).unwrap();
+    let slot = executor.lens().unwrap();
+    let lens = privacy.lens().cloned().map(|lens| (lens, privacy.lens_source(), Arc::clone(&slot)));
+    let frames = vec![vec![200; (SIZE.0 * SIZE.1 * 4) as usize]; 4];
+    let video = H264ScreenCapturer::from_rgba_frames(display(), frames, SIZE.0, FPS).unwrap();
+    let _capture = SessionCapture::start(
+        video,
+        display(),
+        false,
+        (Arc::default(), None),
+        Arc::clone(&privacy.provider),
+        lens,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let encoded = slot.load().unwrap().encoded().unwrap();
+    let outside = executor
+        .execute(
+            "lens-flag",
+            &parse_dsl_line(&format!("click {},{}", encoded.width + 40, encoded.height + 40)).unwrap(),
+        )
+        .await;
+    assert!(!outside.ok);
+    let detail = executor.block_detail();
+    assert_eq!(detail.label.as_deref(), Some("App Lens, from flag"));
+    let audit = refusal_line(&CommandKind::Click, &outside, &detail).unwrap();
+    assert_eq!(audit, "[privacy] refused click: outside_geofence (App Lens, from flag)");
+    let summary = privacy_summary(&privacy.provider.policy().load(), Some(&slot));
+    assert_eq!(
+        summary.last(),
+        Some(&format!(
+            "app lens: one workspace with its child windows, from flag, shown at {}x{}",
+            encoded.width, encoded.height
+        ))
+    );
+}
+
+#[tokio::test]
+async fn deferred_launcher_policy_withholds_live_edits_until_initial_lens_is_installed() {
+    use opendyv_platform::{LensAppField, ProfileLens};
+
+    let saved_lens =
+        ProfileLens::App { field: Some(LensAppField::AppId), value: "org.example.Editor".into(), children: false };
+    let launcher_policy = Arc::new(std::sync::OnceLock::new());
+    let mut opts = run_options(&[]);
+    opts.privacy.preferences = Some(with_profile_lens(saved_lens));
+    opts.privacy.launcher_policy = Some(Arc::clone(&launcher_policy));
+
+    let meta = SessionBindMeta { defer_launcher_policy: true, ..SessionBindMeta::default() };
+    let mut privacy =
+        SessionPrivacy::bind_with_meta(&opts.privacy, Ok(Desktop::with(vec![editor()])), &display(), FPS, meta)
+            .await
+            .unwrap();
+    assert!(
+        launcher_policy.get().is_none(),
+        "launcher policy must stay unpublished while startup capture has not yet installed the initial lens"
+    );
+
+    let slot = Arc::clone(privacy.provider.lens());
+    let lens = privacy.lens().cloned().map(|lens| (lens, privacy.lens_source(), Arc::clone(&slot)));
+    let frames = vec![vec![200; (SIZE.0 * SIZE.1 * 4) as usize]; 4];
+    let video = H264ScreenCapturer::from_rgba_frames(display(), frames, SIZE.0, FPS).unwrap();
+    let _capture = SessionCapture::start(
+        video,
+        display(),
+        false,
+        (Arc::default(), None),
+        Arc::clone(&privacy.provider),
+        lens,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(launcher_policy.get().is_none(), "launcher policy stays hidden until explicitly published after startup");
+
+    privacy.publish_launcher_policy();
+    let published = launcher_policy.get().expect("launcher policy must be published once initial lens is installed");
+    assert_eq!(published.provider.lens().load().and_then(|l| l.source()), Some(LensSource::Profile));
 }

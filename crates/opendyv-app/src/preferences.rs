@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use directories::ProjectDirs;
 use opendyv_platform::{
-    AppRule, DisplayInfo, PendingWindow, PolicyEdit, PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyMaskProvider,
-    PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionMask, RevealFor, RevealTarget,
-    RuleMode, RuleScope, ScreenGuards, WindowTracker, WindowTrackingProbe, probe_window_tracking,
-    session_window_tracker,
+    AppRule, DisplayInfo, LensSource, PendingWindow, PolicyEdit, PolicyError, PolicyLock, PolicyOrigin, PolicyRefusal,
+    PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, ProfileLensKind,
+    RegionMask, RevealFor, RevealTarget, RuleMode, RuleScope, ScreenGuards, WindowTracker, WindowTrackingProbe,
+    probe_window_tracking, session_window_tracker,
 };
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -350,9 +350,13 @@ pub struct PrivacyOptions {
     pub audit_window_titles: bool,
     /// Omit saved rule and region labels from local stderr `[privacy]` audit lines (used by MCP).
     pub omit_stderr_labels: bool,
-    /// The App Lens `--app-lens` or `--workspace-lens` asked for. It lasts for the session and
-    /// no profile saves it.
+    /// The App Lens `--app-lens` or `--workspace-lens` asked for. Overrides any lens saved in the
+    /// active profile for this session only and locks the session's lens.
     pub lens: Option<crate::privacy_args::LensChoice>,
+    /// Session-only lens override chosen interactively in the GUI (for example, starting a Portal
+    /// App Lens from the fallback dialog). Overrides any profile lens for this session without
+    /// counting as a CLI launch-flag lock.
+    pub(crate) session_lens: Option<crate::privacy_args::LensChoice>,
     #[cfg(test)]
     pub no_tracker: Option<&'static str>,
     #[cfg(test)]
@@ -371,13 +375,42 @@ pub enum PrivacyError {
     Flag { flag: String, refusal: PolicyRefusal },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedLensChoice {
+    pub choice: crate::privacy_args::LensChoice,
+    pub source: Option<LensSource>,
+}
+
+/// Resolves the effective lens for a session: CLI flag overrides any GUI session override and any
+/// lens saved in `policy`, without mutating the saved profile.
+pub(crate) fn resolve_lens_choice(
+    cli_lens: Option<&crate::privacy_args::LensChoice>,
+    session_lens: Option<&crate::privacy_args::LensChoice>,
+    policy: &PrivacyPolicy,
+) -> Option<ResolvedLensChoice> {
+    if let Some(choice) = cli_lens {
+        Some(ResolvedLensChoice { choice: choice.clone(), source: Some(LensSource::Flag) })
+    } else if let Some(choice) = session_lens {
+        Some(ResolvedLensChoice { choice: choice.clone(), source: None })
+    } else {
+        policy.lens.as_ref().map(|saved| ResolvedLensChoice {
+            choice: crate::privacy_args::LensChoice::from_profile(saved),
+            source: Some(LensSource::Profile),
+        })
+    }
+}
+
 impl PrivacyOptions {
+    pub fn load_preferences(&self) -> Result<Preferences, PreferencesError> {
+        match &self.preferences {
+            Some(preferences) => Ok(preferences.clone()),
+            None => Ok(Preferences::load(&preferences_path()?)?.unwrap_or_default()),
+        }
+    }
+
     pub fn policy_handle(&self) -> Result<PrivacyPolicyHandle, PrivacyError> {
-        let preferences = match &self.preferences {
-            Some(preferences) => preferences.clone(),
-            None => Preferences::load(&preferences_path()?)?.unwrap_or_default(),
-        };
-        preferences.policy_handle(&self.cli)
+        let preferences = self.load_preferences()?;
+        preferences.policy_handle_with_lens(&self.cli, self.lens.as_ref())
     }
 
     /// The window tracker for a session on the user's own desktop. Tests stand in a desktop that
@@ -459,7 +492,19 @@ impl Preferences {
 
     /// Builds the session's policy: the saved active profile, then the command line's profile
     /// switch and restrictions. A refusal that a saved profile caused quotes nothing from the file.
+    #[cfg(test)]
     pub fn policy_handle(&self, cli: &CliPrivacy) -> Result<PrivacyPolicyHandle, PrivacyError> {
+        self.policy_handle_with_lens(cli, None)
+    }
+
+    /// Like [`Self::policy_handle`], also recording a CLI `--app-lens` / `--workspace-lens`
+    /// override in the CLI layer so `PolicyLock::Lens` and `PrivacyPolicyState::lens_source()`
+    /// reflect it without modifying the saved profile layer.
+    pub fn policy_handle_with_lens(
+        &self,
+        cli: &CliPrivacy,
+        cli_lens: Option<&crate::privacy_args::LensChoice>,
+    ) -> Result<PrivacyPolicyHandle, PrivacyError> {
         let policy = self.profile(&self.active_profile).ok_or(PrivacyError::UnknownProfile)?;
         let handle = PrivacyPolicyHandle::new(self.active_profile.clone(), policy)
             .map_err(|error| PrivacyError::Profile(error.into()))?;
@@ -470,7 +515,17 @@ impl Preferences {
         } else {
             None
         };
-        for edit in switch.iter().chain(&cli.restrictions) {
+        let cli_lens_edit = match cli_lens {
+            Some(choice) => {
+                let lens = choice.to_profile().map_err(|reason| PrivacyError::Flag {
+                    flag: choice.flag().to_owned(),
+                    refusal: PolicyRefusal::Invalid(PolicyError::InvalidLens(reason)),
+                })?;
+                Some(PolicyEdit::SetLens(Some(lens)))
+            }
+            None => None,
+        };
+        for edit in switch.iter().chain(&cli.restrictions).chain(cli_lens_edit.iter()) {
             let edit = &unclaimed(edit, handle.load().policy());
             handle.update(edit.clone(), PolicyOrigin::Cli).map_err(|refusal| match (edit, refusal) {
                 (PolicyEdit::SwitchProfile(..), refusal @ PolicyRefusal::Invalid(_)) => PrivacyError::Profile(refusal),
@@ -898,20 +953,42 @@ impl PreferencesStatus {
     }
 }
 
+/// Sanitized summary of an active App Lens for diagnostics and status output. Never names the
+/// target application, window ID or workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LensDiagnostic {
+    pub kind: ProfileLensKind,
+    pub children: bool,
+    pub source: LensSource,
+}
+
+impl LensDiagnostic {
+    pub fn from_profile(lens: &opendyv_platform::ProfileLens) -> Self {
+        Self { kind: lens.kind(), children: lens.children(), source: LensSource::Profile }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PolicySummary {
     pub active_profile: PrivacyProfile,
     pub has_app_rules: bool,
     pub has_regions: bool,
+    pub lens: Option<LensDiagnostic>,
 }
 
 impl PolicySummary {
     fn of(state: &PrivacyPolicyState) -> Self {
         let policy = state.policy();
+        let lens = policy.lens.as_ref().zip(state.lens_source()).map(|(lens, source)| LensDiagnostic {
+            kind: lens.kind(),
+            children: lens.children(),
+            source,
+        });
         Self {
             active_profile: state.active_profile(),
             has_app_rules: !policy.app_rules.is_empty() || !policy.presets.is_empty(),
             has_regions: !policy.regions.is_empty(),
+            lens,
         }
     }
 }
@@ -929,17 +1006,13 @@ pub struct PrivacyDiagnostics {
 }
 
 impl PrivacyDiagnostics {
-    pub fn inspect() -> Self {
-        Self::inspect_with_options(&PrivacyOptions::default())
-    }
-
     pub fn inspect_with_options(options: &PrivacyOptions) -> Self {
         let portal_window = opendyv_platform::detect_display_server() == opendyv_platform::DisplayServer::Wayland;
         let window_tracking = probe_window_tracking();
         let lock_monitor_available = opendyv_platform::privacy::lock_monitor_available();
         let at_spi_available = opendyv_platform::privacy::at_spi_available();
         if let Some(preferences) = &options.preferences {
-            let (status, summary) = match preferences.policy_handle(&options.cli) {
+            let (status, summary) = match preferences.policy_handle_with_lens(&options.cli, options.lens.as_ref()) {
                 Ok(handle) => (PreferencesStatus::Loaded, Some(PolicySummary::of(&handle.load()))),
                 Err(error) => (PreferencesStatus::Error(error.to_string()), None),
             };
@@ -958,6 +1031,7 @@ impl PrivacyDiagnostics {
             ..Self::inspect_at_with_cli(
                 preferences_path(),
                 &options.cli,
+                options.lens.as_ref(),
                 window_tracking,
                 lock_monitor_available,
                 at_spi_available,
@@ -981,6 +1055,7 @@ impl PrivacyDiagnostics {
         Self::inspect_at_with_cli(
             path,
             &CliPrivacy::default(),
+            None,
             window_tracking,
             lock_monitor_available,
             at_spi_available,
@@ -990,6 +1065,7 @@ impl PrivacyDiagnostics {
     fn inspect_at_with_cli(
         path: Result<PathBuf, PreferencesError>,
         cli: &CliPrivacy,
+        cli_lens: Option<&crate::privacy_args::LensChoice>,
         window_tracking: WindowTrackingProbe,
         lock_monitor_available: bool,
         at_spi_available: bool,
@@ -1010,7 +1086,7 @@ impl PrivacyDiagnostics {
         };
         let loaded = Preferences::load(&path).map_err(|err| err.to_string()).and_then(|preferences| {
             let status = if preferences.is_some() { PreferencesStatus::Loaded } else { PreferencesStatus::Missing };
-            let handle = preferences.unwrap_or_default().policy_handle(cli);
+            let handle = preferences.unwrap_or_default().policy_handle_with_lens(cli, cli_lens);
             handle.map(|handle| (status, PolicySummary::of(&handle.load()))).map_err(|err| err.to_string())
         });
         let (status, summary) = match loaded {
@@ -1053,6 +1129,7 @@ impl PrivacyDiagnostics {
             "has_regions": self.summary.as_ref().map(|summary| summary.has_regions),
             "window_tracking": self.window_tracking,
             "app_lens": { "desktop": desktop, "portal_window": portal_window },
+            "lens": self.summary.as_ref().and_then(|summary| summary.lens),
         })
     }
 }
@@ -1637,6 +1714,158 @@ mod tests {
     }
 
     #[test]
+    fn profile_lenses_of_each_kind_round_trip_and_preserve_profiles_without_a_lens() {
+        use opendyv_platform::{LensAppField, ProfileLens, WindowId};
+
+        let dir = private_dir();
+        let path = dir.path().join(FILE_NAME);
+        let cases = [
+            (
+                "AppAny",
+                ProfileLens::App { field: None, value: "org.example.Editor".into(), children: false },
+                json!({"kind": "app", "value": "org.example.Editor"}),
+            ),
+            (
+                "AppFieldChildren",
+                ProfileLens::App { field: Some(LensAppField::WmClass), value: "Editor".into(), children: true },
+                json!({"kind": "app", "field": "wm_class", "value": "Editor", "children": true}),
+            ),
+            (
+                "WindowLens",
+                ProfileLens::Window { id: WindowId(0x40_0003), children: true },
+                json!({"kind": "window", "id": 0x40_0003u64, "children": true}),
+            ),
+            (
+                "WorkspaceLens",
+                ProfileLens::Workspace { name: "mail".into(), children: true },
+                json!({"kind": "workspace", "name": "mail", "children": true}),
+            ),
+            ("PortalLens", ProfileLens::Portal, json!({"kind": "portal"})),
+        ];
+
+        let mut prefs = Preferences::default();
+        prefs.profiles.insert(PrivacyProfile::Default, PrivacyPolicy::default());
+        for (name, lens, _) in &cases {
+            prefs.profiles.insert(named(name), PrivacyPolicy { lens: Some(lens.clone()), ..PrivacyPolicy::default() });
+        }
+        prefs.save(&path).unwrap();
+
+        let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(raw["profiles"]["Default"].get("lens").is_none(), "profiles without a lens omit `lens`: {raw}");
+        for (name, _, expected_json) in &cases {
+            assert_eq!(&raw["profiles"][*name]["lens"], expected_json, "{name}");
+        }
+
+        let loaded = Preferences::load(&path).unwrap().unwrap();
+        assert_eq!(loaded, prefs);
+        assert_eq!(loaded.profile(&PrivacyProfile::Default).unwrap().lens, None);
+        for (name, expected_lens, _) in &cases {
+            assert_eq!(loaded.profile(&named(name)).unwrap().lens.as_ref(), Some(expected_lens), "{name}");
+            let exported = loaded.export_profile(&named(name)).unwrap();
+            let reimported = Preferences::parse(&path, exported.as_bytes()).unwrap();
+            assert_eq!(reimported.profile(&named(name)).unwrap().lens.as_ref(), Some(expected_lens), "{name}");
+        }
+    }
+
+    #[test]
+    fn invalid_profile_lenses_fail_closed() {
+        for text in [
+            r#"{"schema":2,"profiles":{"Default":{"lens":{"kind":"portal","children":true}}}}"#,
+            r#"{"schema":2,"profiles":{"Default":{"lens":{"kind":"portal","children":false}}}}"#,
+            r#"{"schema":2,"profiles":{"Default":{"lens":{"kind":"app","value":"   "}}}}"#,
+            r#"{"schema":2,"profiles":{"Default":{"lens":{"kind":"app","value":"a\nb"}}}}"#,
+            r#"{"schema":2,"profiles":{"Default":{"lens":{"kind":"workspace","name":""}}}}"#,
+            r#"{"schema":2,"profiles":{"Default":{"lens":{"kind":"workspace","name":"1\n2"}}}}"#,
+            r#"{"schema":2,"profiles":{"Default":{"lens":{"kind":"app","value":"x","extra":true}}}}"#,
+            r#"{"schema":2,"profiles":{"Default":{"lens":{"kind":"unknown"}}}}"#,
+        ] {
+            load_error(text);
+        }
+    }
+
+    #[test]
+    fn cli_lens_overrides_profile_lens_without_changing_saved_preferences_and_locks_it() {
+        use opendyv_platform::{LensAppField, LensSource, ProfileLens};
+
+        let dir = private_dir();
+        let path = dir.path().join(FILE_NAME);
+        let saved_lens = ProfileLens::App {
+            field: Some(LensAppField::AppId),
+            value: "org.example.SecretEditor".into(),
+            children: false,
+        };
+        let mut prefs = Preferences::default();
+        prefs.profiles.insert(
+            PrivacyProfile::Default,
+            PrivacyPolicy { lens: Some(saved_lens.clone()), ..PrivacyPolicy::default() },
+        );
+        prefs.save(&path).unwrap();
+
+        // Without CLI lens: profile lens is active and unlocked.
+        let handle = prefs.policy_handle_with_lens(&CliPrivacy::default(), None).unwrap();
+        let state = handle.load();
+        assert_eq!(state.policy().lens.as_ref(), Some(&saved_lens));
+        assert_eq!(state.lens_source(), Some(LensSource::Profile));
+        assert!(!state.is_locked(&PolicyLock::Lens));
+        assert_eq!(
+            handle.update(PolicyEdit::SetLens(None), PolicyOrigin::Mcp),
+            Err(PolicyRefusal::RestrictOnly(PolicyOrigin::Mcp))
+        );
+
+        // With CLI lens: CLI overrides effective lens, locks it, and leaves persistent profile untouched.
+        let cli_lens = crate::privacy_args::LensChoice {
+            request: crate::privacy_args::LensRequest::Workspace("SecretWork".into()),
+            children: true,
+        };
+        let handle = prefs.policy_handle_with_lens(&CliPrivacy::default(), Some(&cli_lens)).unwrap();
+        let state = handle.load();
+        assert_eq!(state.policy().lens, Some(ProfileLens::Workspace { name: "SecretWork".into(), children: true }));
+        assert_eq!(state.lens_source(), Some(LensSource::Flag));
+        assert!(state.is_locked(&PolicyLock::Lens));
+        assert_eq!(state.persistent_policy().lens.as_ref(), Some(&saved_lens));
+        for origin in [PolicyOrigin::Profile, PolicyOrigin::Session] {
+            assert_eq!(handle.update(PolicyEdit::SetLens(None), origin), Err(PolicyRefusal::Locked(PolicyLock::Lens)));
+        }
+        // Remembering and saving the state keeps the saved profile's lens, never the CLI override.
+        let mut updated = prefs.clone();
+        updated.remember(&handle.load());
+        updated.save(&path).unwrap();
+        let on_disk = Preferences::load(&path).unwrap().unwrap();
+        assert_eq!(on_disk.profile(&PrivacyProfile::Default).unwrap().lens.as_ref(), Some(&saved_lens));
+
+        // Diagnostics report source accurately and never leak target names.
+        let unavailable = WindowTrackingProbe {
+            capability: opendyv_platform::WindowTrackingCapability::Unavailable { reason: "not built".into() },
+            source: None,
+            limits: Vec::new(),
+        };
+        let from_profile = PrivacyDiagnostics::inspect_at_with_cli(
+            Ok(path.clone()),
+            &CliPrivacy::default(),
+            None,
+            unavailable.clone(),
+            false,
+            false,
+        );
+        assert_eq!(from_profile.to_json()["lens"], json!({"kind": "app", "children": false, "source": "profile"}));
+        assert_eq!(from_profile.summary_json()["lens"], from_profile.to_json()["lens"]);
+        assert!(!from_profile.to_json().to_string().contains("SecretEditor"));
+
+        let from_flag = PrivacyDiagnostics::inspect_at_with_cli(
+            Ok(path),
+            &CliPrivacy::default(),
+            Some(&cli_lens),
+            unavailable,
+            false,
+            false,
+        );
+        assert_eq!(from_flag.to_json()["lens"], json!({"kind": "workspace", "children": true, "source": "flag"}));
+        assert_eq!(from_flag.summary_json()["lens"], from_flag.to_json()["lens"]);
+        let rendered = from_flag.to_json().to_string();
+        assert!(!rendered.contains("SecretWork") && !rendered.contains("SecretEditor"), "{rendered}");
+    }
+
+    #[test]
     fn diagnostics_report_status_and_presence_without_rule_names() {
         let unavailable = WindowTrackingProbe {
             capability: opendyv_platform::WindowTrackingCapability::Unavailable { reason: "not built".into() },
@@ -1663,8 +1892,9 @@ mod tests {
         assert_eq!((json["has_app_rules"].clone(), json["has_regions"].clone()), (json!(true), json!(true)));
         assert_eq!(json["window_tracking"], json!({"capability": "unavailable", "reason": "not built"}));
         let summary = loaded.summary_json();
-        assert_eq!(summary.as_object().unwrap().len(), 4, "{summary}");
+        assert_eq!(summary.as_object().unwrap().len(), 5, "{summary}");
         assert_eq!(summary["app_lens"], json!({"desktop": false, "portal_window": false}));
+        assert_eq!(summary["lens"], Value::Null);
         assert!(summary.get("preferences").is_none() && summary.get("active_profile").is_none());
         for rendered in [json.to_string(), summary.to_string()] {
             assert!(!rendered.contains("vault") && !rendered.contains("Chat"), "{rendered}");
@@ -1683,6 +1913,51 @@ mod tests {
         let unresolved = PrivacyDiagnostics::inspect_at(Err(PreferencesError::NoConfigDir), unavailable, false, true);
         assert_eq!(unresolved.to_json()["preferences"]["path"], Value::Null);
         assert_eq!(unresolved.to_json()["preferences"]["status"], "error");
+    }
+
+    #[test]
+    fn doctor_diagnostics_reject_invalid_portal_lens_with_children_instead_of_reporting_active() {
+        let invalid =
+            crate::privacy_args::LensChoice { request: crate::privacy_args::LensRequest::Portal, children: true };
+        let unavailable = WindowTrackingProbe {
+            capability: opendyv_platform::WindowTrackingCapability::Unavailable { reason: "not built".into() },
+            source: None,
+            limits: Vec::new(),
+        };
+
+        // 1. With in-memory preferences (PrivacyOptions).
+        let diag = PrivacyDiagnostics::inspect_with_options(&PrivacyOptions {
+            preferences: Some(Preferences::default()),
+            lens: Some(invalid.clone()),
+            ..Default::default()
+        });
+        assert!(
+            matches!(&diag.status, PreferencesStatus::Error(err) if err.contains("--lens-children")),
+            "{:?}",
+            diag.status
+        );
+        assert_eq!(diag.summary, None);
+        assert_eq!(diag.to_json()["lens"], Value::Null);
+        assert_eq!(diag.summary_json()["lens"], Value::Null);
+
+        // 2. With missing preferences.json on disk.
+        let dir = private_dir();
+        let path = dir.path().join(FILE_NAME);
+        let diag_missing = PrivacyDiagnostics::inspect_at_with_cli(
+            Ok(path),
+            &CliPrivacy::default(),
+            Some(&invalid),
+            unavailable,
+            false,
+            false,
+        );
+        assert!(
+            matches!(&diag_missing.status, PreferencesStatus::Error(err) if err.contains("--lens-children")),
+            "{:?}",
+            diag_missing.status
+        );
+        assert_eq!(diag_missing.summary, None);
+        assert_eq!(diag_missing.to_json()["lens"], Value::Null);
     }
 
     #[test]

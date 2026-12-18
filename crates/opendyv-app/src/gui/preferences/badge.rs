@@ -16,8 +16,9 @@ fn summary(policy: &PrivacyPolicy) -> String {
         AppPolicyMode::Allowlist => "allowlist",
         AppPolicyMode::Denylist => "denylist",
     };
+    let lens = policy.lens.as_ref().map(|lens| format!(" · Lens {}", lens.kind().name())).unwrap_or_default();
     format!(
-        "Privacy: {mode} · Apps {} deny / {} allow · Zones {} · Spotlights {}",
+        "Privacy: {mode} · Apps {} deny / {} allow · Zones {} · Spotlights {}{lens}",
         counts.deny, counts.allow, counts.exclude, counts.spotlight
     )
 }
@@ -176,9 +177,18 @@ impl Panel {
         if let Some(mode) = mode {
             let masks = &self.masks;
             let ghost = self.ghost;
+            let cli_lens = self.cli_lens.as_ref();
             let drafts = &mut self.drafts;
             let editor = self.editor.get_or_insert_with(|| {
-                Editor::load_with_drafts(preferences_path()?, cli, Some(&session), ghost, masks, drafts)
+                Editor::load_with_drafts_and_lens(
+                    preferences_path()?,
+                    cli,
+                    cli_lens,
+                    Some(&session),
+                    ghost,
+                    masks,
+                    drafts,
+                )
             });
             let Ok(editor) = editor else { bail!("Cannot load preferences") };
             editor.apply(cli, ProfileEdit::Pending(session, Box::new(window.clone()), mode))?;

@@ -31,6 +31,13 @@ const STABLE_PASSES: usize = 4;
 /// The label a lens refusal carries in the local audit log.
 const LENS_LABEL: &str = "App Lens";
 
+fn lens_label(lens: Option<&Lens>) -> String {
+    match lens.and_then(Lens::source) {
+        Some(source) => format!("{LENS_LABEL}, from {}", source.name()),
+        None => LENS_LABEL.to_owned(),
+    }
+}
+
 /// Why the input gate refused a command. The wire carries only [`BlockReason::code`], never a
 /// window title, app id, rule label or typed text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -383,8 +390,14 @@ impl PrivacyGate {
     /// Records a refusal for a coordinate outside the lens, which the executor makes before it
     /// asks the gate.
     pub(super) fn note_outside_lens(&self) {
+        let lens = self.lens.load();
         *self.noted.lock().unwrap_or_else(|e| e.into_inner()) =
-            BlockDetail { label: Some(LENS_LABEL.into()), title: None };
+            BlockDetail { label: Some(lens_label(lens.as_deref())), title: None };
+    }
+
+    fn note_lens(&self, lens: &Lens) {
+        *self.noted.lock().unwrap_or_else(|e| e.into_inner()) =
+            BlockDetail { label: Some(lens_label(Some(lens))), title: None };
     }
 
     /// What the last check that refused for a window or a region saw. Every check starts afresh.
@@ -531,10 +544,19 @@ impl PrivacyGate {
         if provider.is_takeover_active() {
             return Err(PlatformError::Input("ghost desktop is under user takeover".into()));
         }
+        if self.lens.in_transition() || provider.lens().in_transition() {
+            return blocked(BlockReason::CurtainActive);
+        }
         let lens = self.lens.load();
         match (&lens, input.lens) {
-            (Some(lens), _) if lens.is_paused() => return blocked(BlockReason::LensPaused),
-            (Some(lens), _) if lens.is_unanchored() => return blocked(BlockReason::LensUnanchored),
+            (Some(lens), _) if lens.is_paused() => {
+                self.note_lens(lens);
+                return blocked(BlockReason::LensPaused);
+            }
+            (Some(lens), _) if lens.is_unanchored() => {
+                self.note_lens(lens);
+                return blocked(BlockReason::LensUnanchored);
+            }
             (Some(lens), Some(mapped)) if lens.revision() == mapped => {}
             (None, None) => {}
             _ => return blocked(BlockReason::WindowTrackingUnavailable),
@@ -916,7 +938,10 @@ impl View {
         let Some((snapshot, Ok(focused))) = fresh.map(|snapshot| (snapshot, snapshot.focused())) else {
             return blocked(BlockReason::WindowTrackingUnavailable);
         };
-        let Some(transform) = lens.transform() else { return blocked(without_transform(lens)) };
+        let Some(transform) = lens.transform() else {
+            self.note(Some(lens_label(Some(lens))), None);
+            return blocked(without_transform(lens));
+        };
         let area = transform.rect();
         if let Some(window) = focused.filter(|window| lens.holds_in(window, snapshot.windows())) {
             let cover = lens
@@ -926,7 +951,7 @@ impl View {
                 return Ok(());
             }
         }
-        self.note(Some(LENS_LABEL.into()), focused);
+        self.note(Some(lens_label(Some(lens))), focused);
         blocked(BlockReason::OutsideGeofence)
     }
 
@@ -999,9 +1024,12 @@ impl View {
     /// is refused. A window or app lens also refuses bare desktop.
     fn check_lens_path(&self, path: Segment) -> Result<(), PlatformError> {
         let Some(lens) = &self.lens else { return Ok(()) };
-        let Some(transform) = lens.transform() else { return blocked(without_transform(lens)) };
+        let Some(transform) = lens.transform() else {
+            self.note(Some(lens_label(Some(lens))), None);
+            return blocked(without_transform(lens));
+        };
         let outside = |window: Option<&WindowInfo>| {
-            self.note(Some(LENS_LABEL.into()), window);
+            self.note(Some(lens_label(Some(lens))), window);
             blocked(BlockReason::OutsideGeofence)
         };
         let (lens_area, display) = (bounds(transform.rect()), bounds(self.display));

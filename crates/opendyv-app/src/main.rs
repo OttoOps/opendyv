@@ -30,7 +30,7 @@ use opendyv_platform::{
 };
 use opendyv_protocol::{ReasoningEffort, parse_dsl_line};
 
-use crate::preferences::{PreferencesStatus, PrivacyDiagnostics, PrivacyOptions};
+use crate::preferences::{CliPrivacy, LensDiagnostic, PreferencesStatus, PrivacyDiagnostics, PrivacyOptions};
 use crate::runner::{GhostOptions, RunOptions, SessionPrivacy, run_session};
 
 const EXEC_FPS: u32 = 4;
@@ -54,6 +54,11 @@ enum Commands {
     Doctor {
         #[arg(long)]
         json: bool,
+        #[arg(long, value_name = "NAME", value_parser = privacy_args::ParseProfile, help_heading = "Privacy",
+              help = "Inspect a saved or built-in privacy profile instead of the active profile")]
+        privacy_profile: Option<opendyv_platform::PrivacyProfile>,
+        #[command(flatten)]
+        lens: privacy_args::DoctorLensArgs,
     },
     /// Inspect or initialize ChatGPT/Codex authentication
     Auth {
@@ -445,7 +450,7 @@ async fn main() -> Result<ExitCode> {
         command,
         Commands::Update(_)
             | Commands::Mcp(_)
-            | Commands::Doctor { json: true }
+            | Commands::Doctor { json: true, .. }
             | Commands::Privacy(
                 privacy_cli::Command::Status { json: true, .. }
                     | privacy_cli::Command::List { json: true, .. }
@@ -468,7 +473,14 @@ async fn main() -> Result<ExitCode> {
             anyhow::bail!("{}", update::STORE);
         }
         Commands::Update(args) => return update::run(args).await,
-        Commands::Doctor { json } => cmd_doctor(json).await?,
+        Commands::Doctor { json, privacy_profile, lens } => {
+            let privacy_options = PrivacyOptions {
+                cli: CliPrivacy { profile: privacy_profile, restrictions: Vec::new() },
+                lens: lens.choice(),
+                ..PrivacyOptions::default()
+            };
+            cmd_doctor(json, privacy_options).await?;
+        }
         Commands::Auth { action } => match action.unwrap_or(AuthAction::Status) {
             AuthAction::Status => cmd_auth_status().await?,
             AuthAction::Login => {
@@ -505,7 +517,7 @@ async fn main() -> Result<ExitCode> {
                 list_displays_detailed()?.primary_for_input_backend(detected_backend.expect("checked non-dry-run"))?
             };
             let options = PrivacyOptions { cli: privacy.cli_privacy(), ..PrivacyOptions::default() };
-            let bound = SessionPrivacy::bind(&options, options.tracker(), &display, EXEC_FPS).await?;
+            let bound = SessionPrivacy::bind_for_exec(&options, options.tracker(), &display, EXEC_FPS).await?;
             let config = ExecutorConfig {
                 dry_run,
                 display,
@@ -1080,6 +1092,16 @@ fn format_doctor_report_human(report: &DoctorReport) -> String {
     out
 }
 
+fn format_lens_diagnostic(lens: LensDiagnostic) -> String {
+    let kind = lens.kind.name();
+    let detail = match lens.kind {
+        opendyv_platform::ProfileLensKind::Portal => ", watch-only",
+        _ if lens.children => " with children",
+        _ => "",
+    };
+    format!("{kind}{detail} (from {})", lens.source.name())
+}
+
 fn format_privacy_human(out: &mut String, privacy: &PrivacyDiagnostics) {
     let path = privacy.path.as_ref().map(|path| sanitize_diagnostic_text(&path.display().to_string()));
     let path = path.as_deref().unwrap_or("(unresolved)");
@@ -1099,6 +1121,9 @@ fn format_privacy_human(out: &mut String, privacy: &PrivacyDiagnostics) {
             presence(summary.has_app_rules),
             presence(summary.has_regions)
         );
+        if let Some(active_lens) = summary.lens {
+            let _ = writeln!(out, "    Active Lens  : {}", format_lens_diagnostic(active_lens));
+        }
     }
     let at_spi = if privacy.at_spi_available { "available" } else { "unavailable" };
     let _ = writeln!(out, "    AT-SPI2      : {at_spi}");
@@ -1130,11 +1155,11 @@ fn format_privacy_human(out: &mut String, privacy: &PrivacyDiagnostics) {
     let _ = writeln!(out, "    App Lens     : {lens}");
 }
 
-async fn cmd_doctor(as_json: bool) -> Result<()> {
+async fn cmd_doctor(as_json: bool, privacy_options: PrivacyOptions) -> Result<()> {
     // Keep platform diagnostics on the OS main thread (macOS AppKit/NSScreen enumeration requires it).
     let diag = collect_diagnostics();
     let auth = inspect_doctor_auth(|_| {}).await;
-    let report = DoctorReport::new(diag, auth, PrivacyDiagnostics::inspect());
+    let report = DoctorReport::new(diag, auth, PrivacyDiagnostics::inspect_with_options(&privacy_options));
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report.to_json())?);
@@ -1512,7 +1537,7 @@ mod tests {
         let Commands::Gui(gui) = launch_command(args, true).unwrap() else { unreachable!() };
         assert!(gui.args.session.dry_run && gui.args.prompt.is_none());
         let args = vec!["opendyv.exe".into(), "doctor".into(), "--json".into()];
-        assert!(matches!(launch_command(args, true).unwrap(), Commands::Doctor { json: true }));
+        assert!(matches!(launch_command(args, true).unwrap(), Commands::Doctor { json: true, .. }));
     }
 
     #[test]
@@ -1928,6 +1953,7 @@ mod tests {
             active_profile: opendyv_platform::PrivacyProfile::Strict,
             has_app_rules: true,
             has_regions: false,
+            lens: None,
         });
         PrivacyDiagnostics {
             path: Some(std::path::PathBuf::from("/synthetic-home/opendyv/preferences.json")),
@@ -1982,6 +2008,57 @@ mod tests {
             privacy.summary_json()["window_tracking"],
             serde_json::json!({"capability": "unavailable", "reason": "sway IPC GET_TREE failed", "source": "sway"})
         );
+    }
+
+    #[test]
+    fn doctor_reports_active_lens_source_and_parses_preview_flags() {
+        use opendyv_platform::{LensSource, ProfileLensKind};
+
+        let mut privacy = sample_privacy(PreferencesStatus::Loaded);
+        privacy.summary.as_mut().unwrap().lens = Some(crate::preferences::LensDiagnostic {
+            kind: ProfileLensKind::App,
+            children: true,
+            source: LensSource::Profile,
+        });
+        let mut human = String::new();
+        format_privacy_human(&mut human, &privacy);
+        assert!(human.contains("Active Lens  : app with children (from profile)\n"), "{human}");
+
+        privacy.summary.as_mut().unwrap().lens = Some(crate::preferences::LensDiagnostic {
+            kind: ProfileLensKind::Workspace,
+            children: false,
+            source: LensSource::Flag,
+        });
+        human.clear();
+        format_privacy_human(&mut human, &privacy);
+        assert!(human.contains("Active Lens  : workspace (from flag)\n"), "{human}");
+
+        privacy.summary.as_mut().unwrap().lens = Some(crate::preferences::LensDiagnostic {
+            kind: ProfileLensKind::Portal,
+            children: false,
+            source: LensSource::Profile,
+        });
+        human.clear();
+        format_privacy_human(&mut human, &privacy);
+        assert!(human.contains("Active Lens  : portal, watch-only (from profile)\n"), "{human}");
+
+        let cli = Cli::try_parse_from([
+            "opendyv",
+            "doctor",
+            "--json",
+            "--privacy-profile",
+            "Coding",
+            "--app-lens",
+            "org.example.Editor",
+            "--lens-children",
+        ])
+        .unwrap();
+        let Commands::Doctor { json, privacy_profile, lens } = cli.command else { unreachable!() };
+        assert!(json);
+        assert_eq!(privacy_profile, Some(opendyv_platform::PrivacyProfile::Coding));
+        let choice = lens.choice().unwrap();
+        assert_eq!(choice.to_profile().unwrap().kind(), ProfileLensKind::App);
+        assert!(choice.children);
     }
 
     #[test]

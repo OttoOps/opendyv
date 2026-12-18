@@ -218,6 +218,7 @@ async fn ghost_session_privacy_isolates_launcher_masks_and_dbus() {
         is_ghost: true,
         ghost_dbus: Some(missing_ghost_bus.clone()),
         cli_lens_locked: false,
+        ..SessionBindMeta::default()
     };
     let tracker: Result<Box<dyn WindowTracker>, String> = Err("no tracker".into());
     // 1. Missing ghost D-Bus fails closed at session bind time when password shield is enabled,

@@ -388,8 +388,10 @@ before anything is sent to it:
   preferences file, the active profile and any error loading the file. The local
   `/privacy` command also prints the [profile name](cli.md#privacy-profiles), so
   leave sensitive details out of it. A load error can quote text from the file,
-  including rule and region IDs. Their summary fields and counts report rule and
-  region presence without naming them, any window, or custom secret patterns.
+  including rule and region IDs. Their summary fields and counts report rule,
+  region, and saved/active lens presence, kind, children setting, and source
+  (`flag` or `profile`) without naming any rule, region, lens target, window,
+  or custom secret pattern.
   `opendyv privacy list` and `opendyv privacy pick` stay local and sanitize
   tracked window titles and identities to strip terminal escape sequences,
   control characters and Unicode bidirectional overrides, and never print
@@ -397,9 +399,9 @@ before anything is sent to it:
   app list reads only current-user executable basenames and installed
   `.desktop` metadata (never process command lines or environments). The MCP
   `opendyv_doctor` and `opendyv_privacy_status` tools leave out the file, its
-  status and parse error, the profile name, rule and region names, window
-  titles and custom secret patterns, and MCP stderr `[privacy]` audit lines
-  omit rule labels, region labels and window titles.
+  status and parse error, the profile name, rule and region names, lens targets,
+  window titles and custom secret patterns, and MCP stderr `[privacy]` audit
+  lines omit rule labels, region labels and window titles.
 - Other output carries no redaction promise, including `opendyv auth status`,
   `opendyv auth login`, URL validation errors from command-line flags or
   environment variables such as `OPENDYV_BACKEND_URL`, and other logs at
