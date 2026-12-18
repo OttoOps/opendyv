@@ -193,6 +193,8 @@ mod linux {
         ProbeOverlay,
         #[value(name = "probe-screen-tools", hide = true)]
         ProbeScreenTools,
+        #[value(name = "live-mask-guard", hide = true)]
+        LiveMaskGuard,
     }
 
     impl Session {
@@ -215,6 +217,7 @@ mod linux {
                 Session::ProbeX11Grabs => "probe-x11-grabs",
                 Session::ProbeOverlay => "probe-overlay",
                 Session::ProbeScreenTools => "probe-screen-tools",
+                Session::LiveMaskGuard => "live-mask-guard",
             }
         }
 
@@ -234,7 +237,8 @@ mod linux {
                 | Session::PickerSwayFixture
                 | Session::ProbeX11Grabs
                 | Session::ProbeOverlay
-                | Session::ProbeScreenTools => &[],
+                | Session::ProbeScreenTools
+                | Session::LiveMaskGuard => &[],
             }
         }
     }
@@ -1056,6 +1060,9 @@ mod linux {
         if args.session == Session::ProbeScreenTools {
             return crate::screen_tools::run_probe(args.fixture_out.as_deref());
         }
+        if args.session == Session::LiveMaskGuard {
+            return crate::e2e::privacy_live::run_live_mask_guard();
+        }
         if args.session == Session::ProbeInput {
             let Some(socket) = args.control_socket.as_deref() else {
                 eprintln!("probe-input requires --control-socket");
@@ -1144,7 +1151,8 @@ mod linux {
                 | Session::PickerSwayFixture
                 | Session::ProbeX11Grabs
                 | Session::ProbeOverlay
-                | Session::ProbeScreenTools => unreachable!("handled before supervisor setup"),
+                | Session::ProbeScreenTools
+                | Session::LiveMaskGuard => unreachable!("handled before supervisor setup"),
             }
         });
         let cleanup = supervisor.as_mut().map(Supervisor::shutdown).unwrap_or_default();

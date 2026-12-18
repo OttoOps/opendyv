@@ -28,40 +28,40 @@ use crate::windows::{ProbedWindow, Rect, WindowsProbe, probe_windows};
 use crate::{Context, H264_CELL_TOLERANCE, HEIGHT, WIDTH};
 use opendyv_lab::mock::{SIGNALING_PATH, TBO_PRIMARY_PATH};
 
-const DECOY_APP_ID: &str = "opendyv-decoy-vault";
-const DECOY_TITLE: &str = "Secret Decoy Vault 98765";
+pub(super) const DECOY_APP_ID: &str = "opendyv-decoy-vault";
+pub(super) const DECOY_TITLE: &str = "Secret Decoy Vault 98765";
 
 // Non-16px-aligned odd positions and sizes to stress triangle resampling, YUV 4:2:0 chroma
 // subsampling, and 16x16 H.264 macroblock boundaries at both native 1280x720 and --max-width 640.
-const POS1_ORIGIN: (i32, i32) = (243, 147);
-const POS1_SIZE: (u32, u32) = (315, 213);
-const POS2_ORIGIN: (i32, i32) = (651, 365);
-const POS2_SIZE: (u32, u32) = (367, 239);
+pub(super) const POS1_ORIGIN: (i32, i32) = (243, 147);
+pub(super) const POS1_SIZE: (u32, u32) = (315, 213);
+pub(super) const POS2_ORIGIN: (i32, i32) = (651, 365);
+pub(super) const POS2_SIZE: (u32, u32) = (367, 239);
 
 // Exposed fiducial cell centers:
 // - Cell (1, 1): bounds [80..160, 72..144], center (120, 108) - outside both POS1 and POS2.
 // - Cell (4, 3): bounds [320..400, 216..288], center (360, 252) - inside POS1, exposed after move to POS2.
-const EXPOSED_CELL_A: (f64, f64) = (120.0, 108.0);
-const EXPOSED_CELL_B: (f64, f64) = (360.0, 252.0);
+pub(super) const EXPOSED_CELL_A: (f64, f64) = (120.0, 108.0);
+pub(super) const EXPOSED_CELL_B: (f64, f64) = (360.0, 252.0);
 // Cell (14, 1): bounds [1120..1200, 72..144], center (1160, 108) - right side, outside POS1 & POS2.
-const EXPOSED_CELL_RIGHT: (f64, f64) = (1160.0, 108.0);
+pub(super) const EXPOSED_CELL_RIGHT: (f64, f64) = (1160.0, 108.0);
 // Cell (1, 7): bounds [80..160, 504..576], center (120, 540) - bottom-left, outside POS1 & POS2.
-const EXPOSED_CELL_BOTTOM_LEFT: (f64, f64) = (120.0, 540.0);
+pub(super) const EXPOSED_CELL_BOTTOM_LEFT: (f64, f64) = (120.0, 540.0);
 // Cell (14, 7): bounds [1120..1200, 504..576], center (1160, 540) - bottom-right, outside POS2's right edge (~1022).
-const EXPOSED_CELL_BOTTOM_RIGHT: (f64, f64) = (1160.0, 540.0);
+pub(super) const EXPOSED_CELL_BOTTOM_RIGHT: (f64, f64) = (1160.0, 540.0);
 
 const MASK_MARGIN_PX: i32 = 24;
-const MIN_POSITIVE_MAGENTA_RGB: usize = 10_000;
-const MIN_POSITIVE_MAGENTA_YUV: usize = 2_000;
-const MIN_PROTECTED_FRAMES_PER_SCALE: usize = 6;
+pub(super) const MIN_POSITIVE_MAGENTA_RGB: usize = 10_000;
+pub(super) const MIN_POSITIVE_MAGENTA_YUV: usize = 2_000;
+pub(super) const MIN_PROTECTED_FRAMES_PER_SCALE: usize = 6;
 
 #[derive(Clone, Copy, Debug)]
-enum ExpectedResult {
+pub(super) enum ExpectedResult {
     Succeeded,
     Blocked(&'static [&'static str]),
 }
 
-struct WireSession<'a> {
+pub(super) struct WireSession<'a> {
     runtime: &'a Runtime,
     peer: &'a MockPeer,
     wait: Duration,
@@ -70,11 +70,11 @@ struct WireSession<'a> {
 }
 
 impl<'a> WireSession<'a> {
-    fn new(runtime: &'a Runtime, peer: &'a MockPeer, wait: Duration) -> Self {
+    pub(super) fn new(runtime: &'a Runtime, peer: &'a MockPeer, wait: Duration) -> Self {
         Self { runtime, peer, wait, batch: 0, next_msg: 0 }
     }
 
-    fn send_one(
+    pub(super) fn send_one(
         &mut self,
         supervisor: &mut Supervisor,
         id: &str,
@@ -120,7 +120,7 @@ impl<'a> WireSession<'a> {
         Ok(())
     }
 
-    fn send_stop(&mut self, id: &str) -> Result<()> {
+    pub(super) fn send_stop(&mut self, id: &str) -> Result<()> {
         self.batch += 1;
         let batch = self.batch;
         let update = ready(id, CommandBody::empty(CommandKind::Stop));
@@ -155,7 +155,7 @@ fn verify_single_result(id: &str, result: &Value, expected: ExpectedResult) -> R
     Ok(())
 }
 
-fn verify_no_title_or_token_disclosure(seen: &PeerObservation, log_text: &str, token: &str) -> Result<()> {
+pub(super) fn verify_no_title_or_token_disclosure(seen: &PeerObservation, log_text: &str, token: &str) -> Result<()> {
     for raw in &seen.command_result_messages {
         let text = String::from_utf8_lossy(raw);
         ensure!(!text.contains(DECOY_TITLE), "command results disclosed decoy title: {text}");
@@ -175,7 +175,7 @@ fn verify_no_title_or_token_disclosure(seen: &PeerObservation, log_text: &str, t
     Ok(())
 }
 
-fn make_empty_config_dir(base: &Path, name: &str) -> Result<PathBuf> {
+pub(super) fn make_empty_config_dir(base: &Path, name: &str) -> Result<PathBuf> {
     let dir = base.join(name);
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
@@ -186,7 +186,7 @@ fn make_empty_config_dir(base: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// Returns a point well inside the decoy's bright magenta client area (below any X11 title bar).
-fn decoy_interior_point(bounds: Rect) -> (i32, i32) {
+pub(super) fn decoy_interior_point(bounds: Rect) -> (i32, i32) {
     let (x, y, w, h) = bounds;
     (x + (w as i32) / 2, y + (h as i32) * 3 / 5)
 }
@@ -197,7 +197,7 @@ fn rects_overlap_with_margin(a: (i32, i32, i32, i32), b: Rect, margin: i32) -> b
     ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0
 }
 
-fn cell_overlaps_decoy(cell: Cell, decoy_bounds: Rect) -> bool {
+pub(super) fn cell_overlaps_decoy(cell: Cell, decoy_bounds: Rect) -> bool {
     let pattern = Pattern::new(WIDTH, HEIGHT).expect("1280x720 pattern");
     let bounds = pattern.cell_bounds(cell).expect("valid cell");
     rects_overlap_with_margin(
@@ -207,25 +207,25 @@ fn cell_overlaps_decoy(cell: Cell, decoy_bounds: Rect) -> bool {
     )
 }
 
-struct Desktop<'a> {
-    session: DisplayServer,
-    wayland_input: Option<&'a mut InputWorker>,
+pub(super) struct Desktop<'a> {
+    pub(super) session: DisplayServer,
+    pub(super) wayland_input: Option<&'a mut InputWorker>,
 }
 
 impl<'a> Desktop<'a> {
-    fn backend_arg(&self) -> &'static str {
+    pub(super) fn backend_arg(&self) -> &'static str {
         match self.session {
             DisplayServer::X11 => "x11",
             _ => "wayland",
         }
     }
 
-    fn swaymsg(&self, supervisor: &mut Supervisor, wait: Duration, command: &str) -> Result<()> {
+    pub(super) fn swaymsg(&self, supervisor: &mut Supervisor, wait: Duration, command: &str) -> Result<()> {
         supervisor.run("swaymsg", ["--raw", command], deadline(wait)?)?;
         Ok(())
     }
 
-    fn prepare(&self, supervisor: &mut Supervisor, wait: Duration) -> Result<()> {
+    pub(super) fn prepare(&self, supervisor: &mut Supervisor, wait: Duration) -> Result<()> {
         if self.session == DisplayServer::Wayland {
             self.swaymsg(supervisor, wait, "floating_modifier Mod4")?;
             self.swaymsg(
@@ -253,7 +253,7 @@ impl<'a> Desktop<'a> {
         send_lab_marker(sock, marker_id)
     }
 
-    fn drain_log(
+    pub(super) fn drain_log(
         &mut self,
         supervisor: &mut Supervisor,
         log: &mut LogTail,
@@ -278,7 +278,7 @@ impl<'a> Desktop<'a> {
         }
     }
 
-    fn assert_no_events(
+    pub(super) fn assert_no_events(
         &mut self,
         supervisor: &mut Supervisor,
         log: &mut LogTail,
@@ -305,7 +305,12 @@ impl<'a> Desktop<'a> {
         Ok(())
     }
 
-    fn park_cursor(&mut self, supervisor: &mut Supervisor, wait: Duration, (x, y): (i32, i32)) -> Result<()> {
+    pub(super) fn park_cursor(
+        &mut self,
+        supervisor: &mut Supervisor,
+        wait: Duration,
+        (x, y): (i32, i32),
+    ) -> Result<()> {
         match self.session {
             DisplayServer::X11 => {
                 supervisor.run("xdotool", ["mousemove", "--sync", &x.to_string(), &y.to_string()], deadline(wait)?)?;
@@ -319,7 +324,7 @@ impl<'a> Desktop<'a> {
         Ok(())
     }
 
-    fn ensure_fiducial_bounds(
+    pub(super) fn ensure_fiducial_bounds(
         &self,
         supervisor: &mut Supervisor,
         wait: Duration,
@@ -342,7 +347,7 @@ impl<'a> Desktop<'a> {
         })
     }
 
-    fn place_and_focus_decoy(
+    pub(super) fn place_and_focus_decoy(
         &self,
         supervisor: &mut Supervisor,
         wait: Duration,
@@ -416,7 +421,7 @@ impl<'a> Desktop<'a> {
         })
     }
 
-    fn hide_decoy_on_sway(
+    pub(super) fn hide_decoy_on_sway(
         &self,
         supervisor: &mut Supervisor,
         wait: Duration,
@@ -445,7 +450,7 @@ impl<'a> Desktop<'a> {
         })
     }
 
-    fn verify_screen_shows_magenta(
+    pub(super) fn verify_screen_shows_magenta(
         &self,
         supervisor: &mut Supervisor,
         wait: Duration,
@@ -464,7 +469,7 @@ impl<'a> Desktop<'a> {
     }
 }
 
-fn wait_for_new_frames(
+pub(super) fn wait_for_new_frames(
     supervisor: &mut Supervisor,
     wait: Duration,
     peer: &MockPeer,
@@ -487,7 +492,7 @@ fn wait_for_new_frames(
     })
 }
 
-fn verify_exposed_fiducial_cells(
+pub(super) fn verify_exposed_fiducial_cells(
     supervisor: &mut Supervisor,
     context: &Context,
     peer: &MockPeer,
@@ -525,7 +530,7 @@ fn verify_exposed_fiducial_cells(
     )
 }
 
-fn scale_rect_to_frame((x, y, w, h): Rect, frame_dims: (u32, u32)) -> PixelBox {
+pub(super) fn scale_rect_to_frame((x, y, w, h): Rect, frame_dims: (u32, u32)) -> PixelBox {
     let x0 = ((x.max(0) as u64) * u64::from(frame_dims.0) / u64::from(WIDTH)) as u32;
     let y0 = ((y.max(0) as u64) * u64::from(frame_dims.1) / u64::from(HEIGHT)) as u32;
     let x1 = (((x.max(0) as u64 + u64::from(w)) * u64::from(frame_dims.0)).div_ceil(u64::from(WIDTH)) as u32)
@@ -540,7 +545,7 @@ fn scale_rect_to_frame((x, y, w, h): Rect, frame_dims: (u32, u32)) -> PixelBox {
 /// `opendyv-platform` renders as `[REDACTED: Hidden window]` for both the full output's
 /// `UnownedPopup` exclusion and each decoy exclusion rect). Every pixel outside these boxes
 /// must be dark mask fill, and every pixel in the frame must be neutral grayscale.
-fn sway_opaque_label_boxes(expected_dims: (u32, u32), decoy_rects: &[Rect]) -> Vec<PixelBox> {
+pub(super) fn sway_opaque_label_boxes(expected_dims: (u32, u32), decoy_rects: &[Rect]) -> Vec<PixelBox> {
     const REDACTED_HIDDEN_WINDOW_LEN: usize = "[REDACTED: Hidden window]".len();
     let mut boxes = Vec::with_capacity(1 + decoy_rects.len());
     if let Some(full) = centered_label_box(
@@ -566,7 +571,7 @@ fn sway_opaque_label_boxes(expected_dims: (u32, u32), decoy_rects: &[Rect]) -> V
     boxes
 }
 
-fn verify_sway_output_masked(
+pub(super) fn verify_sway_output_masked(
     supervisor: &mut Supervisor,
     context: &Context,
     peer: &MockPeer,
@@ -590,7 +595,7 @@ fn verify_sway_output_masked(
     })
 }
 
-fn verify_full_fiducial_frame(
+pub(super) fn verify_full_fiducial_frame(
     supervisor: &mut Supervisor,
     context: &Context,
     peer: &MockPeer,
@@ -604,7 +609,7 @@ fn verify_full_fiducial_frame(
     })
 }
 
-fn desktop_to_wire((x, y): (f64, f64), frame_dims: (u32, u32)) -> (f64, f64) {
+pub(super) fn desktop_to_wire((x, y): (f64, f64), frame_dims: (u32, u32)) -> (f64, f64) {
     (x * f64::from(frame_dims.0) / f64::from(WIDTH), y * f64::from(frame_dims.1) / f64::from(HEIGHT))
 }
 
@@ -666,7 +671,7 @@ fn build_adversarial_commands(
     ])
 }
 
-fn verify_exposed_click(
+pub(super) fn verify_exposed_click(
     supervisor: &mut Supervisor,
     wire: &mut WireSession<'_>,
     fiducial_log: &mut LogTail,
