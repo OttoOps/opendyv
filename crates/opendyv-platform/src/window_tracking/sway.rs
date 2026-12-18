@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 
 use super::{
     ShownWorkspace, WindowId, WindowInfo, WindowQuery, WindowRect, WindowTracker, WindowTrackingCapability, WindowType,
-    executable_name, is_auth_prompt_window, is_notification_window, is_own_process,
+    executable_name, io_error_class, is_auth_prompt_window, is_notification_window, is_own_process,
 };
 use crate::display::DisplayInfo;
 use crate::display::net_deadline::{UnixTarget, connect_unix_with_deadline};
@@ -72,9 +72,10 @@ impl SwayWindowTracker {
     /// Wayland display, so a stray `$SWAYSOCK` cannot describe another compositor's windows.
     fn connect(&self, deadline: Instant) -> Result<UnixStream, String> {
         let compositor = self.compositor_pid(deadline)?;
-        let stream = connect(&self.socket, deadline).map_err(|error| format!("cannot connect to sway IPC: {error}"))?;
-        let owner =
-            peer_pid(stream.as_fd()).map_err(|error| format!("cannot identify the sway IPC server: {error}"))?;
+        let stream = connect(&self.socket, deadline)
+            .map_err(|error| format!("cannot connect to sway IPC: {}", io_error_class(error.kind())))?;
+        let owner = peer_pid(stream.as_fd())
+            .map_err(|error| format!("cannot identify the sway IPC server: {}", peer_pid_error_class(error)))?;
         if owner != compositor {
             return Err("the sway IPC socket belongs to another compositor than the Wayland display".into());
         }
@@ -82,14 +83,16 @@ impl SwayWindowTracker {
     }
 
     fn compositor_pid(&self, deadline: Instant) -> Result<u32, String> {
-        let unidentified = |error: io::Error| format!("cannot identify the Wayland compositor: {error}");
+        let unidentified =
+            |error: PeerPidError| format!("cannot identify the Wayland compositor: {}", peer_pid_error_class(error));
         let path = match &self.compositor {
             Compositor::Socket(path) => path.clone(),
             Compositor::Env => {
                 if crate::display::inherited_wayland_connection().is_none()
                     && crate::display::has_nonempty_env("WAYLAND_SOCKET")
                 {
-                    crate::display::list_displays().map_err(|error| error.to_string())?;
+                    crate::display::list_displays()
+                        .map_err(|_| "cannot connect to the inherited Wayland display".to_owned())?;
                 }
                 if let Some(connection) = crate::display::inherited_wayland_connection() {
                     let backend = connection.backend();
@@ -98,8 +101,8 @@ impl SwayWindowTracker {
                 wayland_display_path()?
             }
         };
-        let stream =
-            connect(&path, deadline).map_err(|error| format!("cannot connect to the Wayland display: {error}"))?;
+        let stream = connect(&path, deadline)
+            .map_err(|error| format!("cannot connect to the Wayland display: {}", io_error_class(error.kind())))?;
         peer_pid(stream.as_fd()).map_err(unidentified)
     }
 
@@ -110,7 +113,7 @@ impl SwayWindowTracker {
             Displays::Discovered { outputs, displays } => {
                 if outputs.as_ref() != Some(&reading.outputs) {
                     *displays = crate::display::list_displays()
-                        .map_err(|error| format!("cannot list the displays sway shows: {error}"))?;
+                        .map_err(|_| "cannot list the displays sway shows".to_owned())?;
                     *outputs = Some(reading.outputs.clone());
                 }
                 Ok(displays.clone())
@@ -167,7 +170,29 @@ fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-fn peer_pid(fd: BorrowedFd<'_>) -> io::Result<u32> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerPidError {
+    Io(io::ErrorKind),
+    MissingPid,
+}
+
+fn peer_pid_error_class(error: PeerPidError) -> &'static str {
+    match error {
+        PeerPidError::Io(kind) => io_error_class(kind),
+        PeerPidError::MissingPid => "the socket's server has no process id",
+    }
+}
+
+fn json_error_class(category: serde_json::error::Category) -> &'static str {
+    match category {
+        serde_json::error::Category::Io => "I/O error",
+        serde_json::error::Category::Syntax => "invalid JSON syntax",
+        serde_json::error::Category::Data => "unexpected JSON shape",
+        serde_json::error::Category::Eof => "unexpected end of JSON",
+    }
+}
+
+fn peer_pid(fd: BorrowedFd<'_>) -> Result<u32, PeerPidError> {
     let mut credentials = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: credentials and length are writable and sized for getsockopt(SO_PEERCRED).
@@ -181,31 +206,32 @@ fn peer_pid(fd: BorrowedFd<'_>) -> io::Result<u32> {
         )
     };
     if result != 0 {
-        return Err(io::Error::last_os_error());
+        return Err(PeerPidError::Io(io::Error::last_os_error().kind()));
     }
-    u32::try_from(credentials.pid)
-        .ok()
-        .filter(|&pid| pid != 0)
-        .ok_or_else(|| io::Error::other("the socket's server has no process id"))
+    u32::try_from(credentials.pid).ok().filter(|&pid| pid != 0).ok_or(PeerPidError::MissingPid)
 }
 
 fn read(stream: &mut UnixStream, deadline: Instant) -> Result<Reading, String> {
-    let mut mismatch = String::new();
     for _ in 0..READ_ATTEMPTS {
         let taken_at = Instant::now();
         let workspaces: Vec<IpcWorkspace> = request(stream, GET_WORKSPACES, deadline)?;
         let tree: Node = request(stream, GET_TREE, deadline)?;
-        match Reading::new(taken_at, &tree, &workspaces) {
-            Ok(reading) => return Ok(reading),
-            Err(reason) => mismatch = reason,
+        if let Ok(reading) = Reading::new(taken_at, &tree, &workspaces) {
+            return Ok(reading);
         }
     }
-    Err(format!("sway's workspaces changed during every reading: {mismatch}"))
+    Err("sway's workspaces changed during every reading".into())
 }
 
 fn request<T: DeserializeOwned>(stream: &mut UnixStream, kind: u32, deadline: Instant) -> Result<T, String> {
     let name = if kind == GET_TREE { "GET_TREE" } else { "GET_WORKSPACES" };
-    let failed = |error: io::Error| format!("sway IPC {name} failed: {error}");
+    let failed = |error: io::Error| {
+        let detail = match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "sway did not answer in time",
+            kind => io_error_class(kind),
+        };
+        format!("sway IPC {name} failed: {detail}")
+    };
     let mut message = Vec::with_capacity(HEADER_LEN);
     message.extend_from_slice(MAGIC);
     message.extend_from_slice(&0u32.to_ne_bytes());
@@ -225,7 +251,8 @@ fn request<T: DeserializeOwned>(stream: &mut UnixStream, kind: u32, deadline: In
     }
     let mut body = vec![0u8; length];
     read_exact(stream, &mut body, deadline).map_err(failed)?;
-    serde_json::from_slice(&body).map_err(|error| format!("sway IPC {name} reply cannot be read: {error}"))
+    serde_json::from_slice(&body)
+        .map_err(|error| format!("sway IPC {name} reply cannot be read: {}", json_error_class(error.classify())))
 }
 
 fn remaining(deadline: Instant) -> io::Result<Duration> {
@@ -995,7 +1022,27 @@ mod tests {
         let tracker = SwayWindowTracker::new(&sway_path, &wayland_path, Vec::new());
         let error = tracker.query().unwrap_err();
         assert!(error.contains("cannot connect to the Wayland display"), "{error}");
+        assert!(!error.contains(&wayland_path.display().to_string()), "{error}");
+        assert!(!error.contains(&sway_path.display().to_string()), "{error}");
         drop(sway);
+    }
+
+    #[test]
+    fn sway_json_and_mismatch_errors_omit_payload_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sway, _wayland, sway_path, wayland_path) = pair(dir.path());
+        let bad_tree = json!({
+            "id": 1,
+            "type": "synthetic-private-node-kind",
+            "rect": rect_json(OUTPUT),
+        });
+        let server = serve(sway, vec![vec![Reply::Json(GET_WORKSPACES, json!([])), Reply::Json(GET_TREE, bad_tree)]]);
+        let tracker = SwayWindowTracker::new(&sway_path, &wayland_path, Vec::new());
+        let error = tracker.query().unwrap_err();
+        assert_eq!(error, "sway IPC GET_TREE reply cannot be read: unexpected JSON shape");
+        assert!(!error.contains("synthetic-private-node-kind"), "{error}");
+        drop(tracker);
+        server.join().unwrap();
     }
 
     #[test]
