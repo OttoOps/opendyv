@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.39.0](https://github.com/OttoOps/opendyv/compare/v0.38.0...v0.39.0) - 2026-12-18
+
+### Added
+
+- *(app)* honour screen guards of other runs
+- *(app)* draw mask zones on screen
+- add interactive window targeting
+- *(app)* add an update banner to the launcher
+- *(platform)* share guards across processes
+- *(platform)* share screen guards across handles
+- *(platform)* select mask zones on screen
+
+### Fixed
+
+- gate Linux-only window picker helpers
+- reduce annotation latency
+- gate Linux-only test import in window_picker
+
+### Other
+
+- *(app)* share the update notice follow loop
+- *(lab)* smoke the on-screen mask tools
+
 ## [0.38.0](https://github.com/OttoOps/opendyv/compare/v0.37.0...v0.38.0) - 2026-12-17
 
 ### Added
