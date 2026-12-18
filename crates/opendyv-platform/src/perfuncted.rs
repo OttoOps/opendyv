@@ -151,6 +151,17 @@ enum Target {
     Wayland(PathBuf, FileIdentity),
 }
 
+/// The safety checks an input-bearing `pf` call passed right before it was
+/// started. A spawn retry waits, and focus can move to a denied application
+/// (or the terminal's signal keys can come back on) during that wait, so the
+/// checks run again after every retry delay, before the next attempt sends
+/// any input. Non-input calls (`version`, `output list`) pass `None`.
+struct SpawnPreflight<'a> {
+    display: &'a DisplayInfo,
+    cancellation: script::Cancellation<'a>,
+    guarded: Option<&'a (dyn Fn() -> Result<(), PlatformError> + Sync)>,
+}
+
 impl Perfuncted {
     pub(crate) fn new(server: DisplayServer, discover: DiscoverDisplays) -> Result<Self, PlatformError> {
         let target = match server {
@@ -298,6 +309,7 @@ impl Perfuncted {
         read_output: bool,
         cancellation: CommandCancellation<'_>,
         start_epoch: u64,
+        preflight: Option<SpawnPreflight<'_>>,
     ) -> Result<Vec<u8>, PlatformError> {
         if cancellation.is_some_and(|signal| *signal.borrow()) || self.cancel_epoch() != start_epoch {
             return Err(input_error("pf command cancelled"));
@@ -314,6 +326,16 @@ impl Perfuncted {
                     Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && retries < SPAWN_TEXT_BUSY_RETRIES => {
                         retries += 1;
                         tokio::time::sleep(SPAWN_TEXT_BUSY_DELAY).await;
+                        // The wait can outlast the approval this call was
+                        // checked under: reconfirm the display, the privacy
+                        // gate, and the terminal guard before retrying an
+                        // input-bearing spawn.
+                        if let Some(preflight) = &preflight {
+                            self.check_display(preflight.display, preflight.cancellation).await?;
+                            if let Some(guarded) = preflight.guarded {
+                                guarded()?;
+                            }
+                        }
                     }
                     Err(err) => return Err(input_error(format!("could not start pf: {err}"))),
                 }
@@ -596,7 +618,7 @@ impl Perfuncted {
         let modern = *self
             .modern
             .get_or_try_init(|| async {
-                let version = self.run(Invocation::new(&["version"]), true, cancellation, start_epoch).await?;
+                let version = self.run(Invocation::new(&["version"]), true, cancellation, start_epoch, None).await?;
                 modern_cli(&version)
             })
             .await?;
@@ -654,7 +676,8 @@ impl Perfuncted {
             let mut call = Invocation::new(&["move", "--verify=false"]);
             call.coordinates("--dx", "--dy", dx, dy);
             self.check_display(display, script_cancel).await?;
-            self.run(call, false, cancellation, start_epoch).await?;
+            let preflight = SpawnPreflight { display, cancellation: script_cancel, guarded: None };
+            self.run(call, false, cancellation, start_epoch, Some(preflight)).await?;
         } else {
             let window_rules = script_cancel.approval.is_some_and(Approval::window_rules);
             if window_rules && wayland && cmd.kind == CommandKind::Drag {
@@ -692,7 +715,9 @@ impl Perfuncted {
                         script.command(Record::Input(&line), script_cancel).await?;
                     }
                     _ => {
-                        self.run(invocation, false, cancellation, start_epoch).await?;
+                        let preflight =
+                            SpawnPreflight { display, cancellation: script_cancel, guarded: Some(&guarded) };
+                        self.run(invocation, false, cancellation, start_epoch, Some(preflight)).await?;
                     }
                 }
             }
@@ -753,7 +778,8 @@ impl Perfuncted {
         cancellation: CommandCancellation<'_>,
         start_epoch: u64,
     ) -> Result<DisplayInfo, PlatformError> {
-        let info = self.run(Invocation::new(&["output", "list", "--json"]), true, cancellation, start_epoch).await?;
+        let info =
+            self.run(Invocation::new(&["output", "list", "--json"]), true, cancellation, start_epoch, None).await?;
         let output = scoped_output(&info, selected, backend)?;
         if backend == "wayland" && self.selected_output.get_or_init(|| output.clone()) != &output {
             return Err(input_error("Perfuncted Wayland output changed during the input session"));
@@ -1793,6 +1819,31 @@ mod tests {
         pf.run(&selected, r#"{"type":"hotkey","name":"ctrl+a"}"#).await.unwrap();
         closer.await.unwrap();
         assert_eq!(pf.pf_input(), ["key -- {ctrl+a}"]);
+    }
+
+    #[tokio::test]
+    async fn a_spawn_retry_reconfirms_the_gate_before_it_sends_input() {
+        let pf = FakePf::new("text-busy-recheck");
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let provider = provider(PrivacyPolicy::default());
+        let mut backend = pf.another_backend();
+        // Cache the version probe, so the input call itself is the spawn
+        // that retries while the executable is busy.
+        backend.modern.set(true).unwrap();
+        let exec = DesktopCommandExecutor::with_perfuncted(gated_config(&provider, selected), backend);
+        let writer = std::fs::OpenOptions::new().write(true).open(&pf.backend.executable).unwrap();
+        let curtain = Arc::clone(&provider);
+        let closer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Focus moving to a denied application during the retry wait
+            // must stop the retried spawn from sending the input.
+            curtain.policy().update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+            drop(writer);
+        });
+        let result = gated(&exec, r#"{"type":"text","text":"Hi"}"#).await;
+        closer.await.unwrap();
+        assert_eq!(result.error.as_deref(), Some("blocked_by_privacy_policy:curtain_active"));
+        assert!(pf.pf_input().is_empty(), "{:?}", pf.pf_input());
     }
 
     #[tokio::test]
