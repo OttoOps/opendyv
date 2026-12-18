@@ -70,6 +70,10 @@ pub use window_picker::{
     discover_fallback_apps_from, discover_installed_desktop_apps, pick_window, pick_window_on_ghost,
     resolve_sway_overlay_click, resolve_window_at_point,
 };
+#[cfg(target_os = "macos")]
+pub use window_tracking::CoreGraphicsWindowTracker;
+#[cfg(target_os = "windows")]
+pub use window_tracking::Win32WindowTracker;
 pub use window_tracking::{
     BracketError, CaptureSpan, FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason,
     ResolveContext, ShownWorkspace, SnapshotError, WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshot,

@@ -104,26 +104,61 @@ fn status_and_list_work_with_missing_preferences_without_creating_files() {
     assert_eq!(status["counts"]["allow_app_rules"], 0);
     assert_eq!(status["counts"]["regions"], 0);
     assert_eq!(status["counts"]["presets"], 0);
-    assert_eq!(status["window_tracking"]["capability"], "unavailable");
-
     let (status_human, _) = run_ok(isolated_privacy_cmd(temp.path(), &config_dir).args(["privacy", "status"]));
     assert!(status_human.contains("Active profile : Default"), "{status_human}");
-    assert!(status_human.contains("Tracking       : unavailable"), "{status_human}");
 
     let (list_json_out, _) = run_ok(isolated_privacy_cmd(temp.path(), &config_dir).args(["privacy", "list", "--json"]));
     let list: Value = serde_json::from_str(&list_json_out).expect("valid list JSON");
     assert_eq!(list["active_profile"], "Default");
     assert_eq!(list["profile"], "Default");
-    assert_eq!(list["window_tracking"]["capability"], "unavailable");
-    assert_eq!(list["windows"], json!([]));
     assert_eq!(list["app_rules"], json!([]));
     assert_eq!(list["presets"], json!([]));
     assert_eq!(list["regions"], json!([]));
 
     let (list_human, _) = run_ok(isolated_privacy_cmd(temp.path(), &config_dir).args(["privacy", "list"]));
-    assert!(list_human.contains("Tracked windows (0):"), "{list_human}");
-    assert!(list_human.contains("window tracking unavailable"), "{list_human}");
     assert!(list_human.contains("Saved app rules (0):"), "{list_human}");
+
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(status["window_tracking"]["capability"], "unavailable");
+        assert!(status_human.contains("Tracking       : unavailable"), "{status_human}");
+        assert_eq!(list["window_tracking"]["capability"], "unavailable");
+        assert_eq!(list["windows"], json!([]));
+        assert!(list_human.contains("Tracked windows (0):"), "{list_human}");
+        assert!(list_human.contains("window tracking unavailable"), "{list_human}");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        assert_eq!(status["window_tracking"]["source"], "win32");
+        assert_eq!(status["window_tracking"]["capability"], "full");
+        assert!(status_human.contains("Tracking       : full (win32)"), "{status_human}");
+        assert_eq!(list["window_tracking"]["source"], "win32");
+        assert_eq!(list["window_tracking"]["capability"], "full");
+        assert!(list["windows"].is_array());
+        assert!(list_human.contains("Tracking: full (win32)"), "{list_human}");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(status["window_tracking"]["source"], "core_graphics");
+        assert_eq!(list["window_tracking"]["source"], "core_graphics");
+        match status["window_tracking"]["capability"].as_str() {
+            Some("full") => {
+                assert!(status_human.contains("Tracking       : full (core_graphics)"), "{status_human}");
+                assert_eq!(list["window_tracking"]["capability"], "full");
+                assert!(list["windows"].is_array());
+            }
+            Some("unavailable") => {
+                assert!(
+                    status["window_tracking"]["reason"].as_str().is_some_and(|r| r.contains("Screen Recording")),
+                    "{status}"
+                );
+                assert!(status_human.contains("Tracking       : unavailable (core_graphics:"), "{status_human}");
+                assert_eq!(list["window_tracking"]["capability"], "unavailable");
+                assert_eq!(list["windows"], json!([]));
+            }
+            other => panic!("unexpected macOS window_tracking capability: {other:?} ({status})"),
+        }
+    }
 
     assert!(!config_dir.exists(), "read-only privacy status/list must not create config dir");
 

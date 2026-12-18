@@ -162,7 +162,7 @@ impl LiveHarness {
         saved.save(&path).unwrap();
 
         let handle = saved.policy_handle(&cli).unwrap();
-        let popups_known = source == WindowSource::X11;
+        let popups_known = matches!(source, WindowSource::X11 | WindowSource::Win32 | WindowSource::CoreGraphics);
         let feeder = SnapshotFeeder::start(windows, popups_known);
         let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(feeder.publisher.clone()));
         let display = test_display();

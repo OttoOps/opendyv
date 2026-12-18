@@ -227,13 +227,32 @@ impl Applications {
 fn match_warnings(ui: &mut egui::Ui, matcher: &AppMatch, source: Option<WindowSource>) {
     let Some(source) = source else { return };
     let color = ui.visuals().warn_fg_color;
-    if source == WindowSource::X11 && matcher.app_id.is_some() {
-        ui.colored_label(color, "This rule cannot match on X11. Use WM_CLASS instead of App ID.");
+    match source {
+        WindowSource::X11 => {
+            if matcher.app_id.is_some() {
+                ui.colored_label(color, "This rule cannot match on X11. Use WM_CLASS instead of App ID.");
+            }
+        }
+        WindowSource::Sway => {
+            if matcher.app_id.is_some() && matcher.wm_class.is_some() {
+                ui.colored_label(color, "Use separate rules for native App ID and XWayland WM_CLASS on Sway.");
+            }
+        }
+        WindowSource::Win32 => {
+            if matcher.app_id.is_some() || matcher.wm_class.is_some() {
+                ui.colored_label(color, "This rule cannot match on Windows. Use Executable or Title glob instead.");
+            }
+        }
+        WindowSource::CoreGraphics => {
+            if matcher.app_id.is_some() || matcher.wm_class.is_some() {
+                ui.colored_label(
+                    color,
+                    "This rule cannot match on macOS. Use Bundle ID, Executable or Title glob instead.",
+                );
+            }
+        }
     }
-    if source == WindowSource::Sway && matcher.app_id.is_some() && matcher.wm_class.is_some() {
-        ui.colored_label(color, "Use separate rules for native App ID and XWayland WM_CLASS on Sway.");
-    }
-    if matcher.bundle_id.is_some() {
+    if source != WindowSource::CoreGraphics && matcher.bundle_id.is_some() {
         ui.colored_label(color, "This rule cannot match here. The tracker does not report Bundle ID.");
     }
     if matcher.executable.as_deref().is_some_and(|exe| exe.contains(['/', '\\'])) {
@@ -265,6 +284,8 @@ fn rule_form(
             WindowSource::Sway => {
                 "Sway can report App ID for native windows, WM_CLASS for XWayland, executable name and title."
             }
+            WindowSource::Win32 => "Windows can report executable name and title.",
+            WindowSource::CoreGraphics => "macOS can report Bundle ID, executable name and title.",
         });
     }
     let m = &mut draft.matcher;

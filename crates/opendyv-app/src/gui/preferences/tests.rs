@@ -753,7 +753,7 @@ async fn unmatched_fields_warn_before_saving_and_enabling_a_rule_for_another_des
             .iter()
             .all(|s| !matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("cannot match")))
     );
-    for source in [WindowSource::X11, WindowSource::Sway] {
+    for source in [WindowSource::X11, WindowSource::Sway, WindowSource::Win32] {
         app.editor.window_source = OnceLock::from(Some(source));
         app.editor.fields.apps.draft.as_mut().unwrap().matcher = AppMatch {
             bundle_id: Some("org.example.Vault".into()),
@@ -763,6 +763,24 @@ async fn unmatched_fields_warn_before_saving_and_enabling_a_rule_for_another_des
         app.position("This rule cannot match here. The tracker does not report Bundle ID.");
         app.position("This rule cannot match here. Enter the executable name without its path.");
     }
+    app.editor.window_source = OnceLock::from(Some(WindowSource::Win32));
+    app.editor.fields.apps.draft.as_mut().unwrap().matcher =
+        AppMatch { wm_class: Some("Chrome_WidgetWin_1".into()), ..Default::default() };
+    app.position("This rule cannot match on Windows. Use Executable or Title glob instead.");
+    app.editor.window_source = OnceLock::from(Some(WindowSource::CoreGraphics));
+    app.editor.fields.apps.draft.as_mut().unwrap().matcher =
+        AppMatch { bundle_id: Some("com.1password.1password".into()), ..Default::default() };
+    let mac_bundle_out = app.frame(vec![]);
+    assert!(
+        mac_bundle_out
+            .shapes
+            .iter()
+            .all(|s| !matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("cannot match"))),
+        "macOS CoreGraphics supports Bundle ID without warning"
+    );
+    app.editor.fields.apps.draft.as_mut().unwrap().matcher =
+        AppMatch { app_id: Some("org.example.Vault".into()), ..Default::default() };
+    app.position("This rule cannot match on macOS. Use Bundle ID, Executable or Title glob instead.");
 }
 
 #[tokio::test]

@@ -448,6 +448,35 @@ mod tests {
             ..WindowInfo::default()
         };
         assert_eq!(PickedWindow::from_window(WindowSource::X11, &path_only).primary_identity_spec(), None);
+
+        let win32_win = WindowInfo {
+            id: WindowId(0x45),
+            executable: Some("KeePassXC.exe".into()),
+            title: Some("Personal Vault".into()),
+            is_visible: true,
+            ..WindowInfo::default()
+        };
+        let picked_win32 = PickedWindow::from_window(WindowSource::Win32, &win32_win);
+        assert_eq!(picked_win32.primary_identity_spec(), Some(("executable", "KeePassXC.exe")));
+        assert_eq!(
+            picked_win32.primary_app_match(),
+            Some(AppMatch { executable: Some("KeePassXC.exe".into()), ..AppMatch::default() })
+        );
+
+        let mac_win = WindowInfo {
+            id: WindowId(0x46),
+            bundle_id: Some("com.1password.1password".into()),
+            executable: Some("1Password".into()),
+            title: Some("Private Vault".into()),
+            is_visible: true,
+            ..WindowInfo::default()
+        };
+        let picked_mac = PickedWindow::from_window(WindowSource::CoreGraphics, &mac_win);
+        assert_eq!(picked_mac.primary_identity_spec(), Some(("bundle_id", "com.1password.1password")));
+        assert_eq!(
+            picked_mac.primary_app_match(),
+            Some(AppMatch { bundle_id: Some("com.1password.1password".into()), ..AppMatch::default() })
+        );
     }
 
     #[test]

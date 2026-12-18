@@ -202,19 +202,24 @@ through the [privacy firewall](security.md#privacy-firewall). The
   `unavailable`, with a `reason` when unavailable. `doctor` takes one
   reading of the windows to decide, and gives up after a few seconds
   without prompting.
-- `privacy.window_tracking.source`: where the reading came from, `x11` on
-  an X11 session or `sway` on a Wayland session with `$SWAYSOCK`. It is
-  absent when the session has no source. On any other Wayland desktop, such as GNOME
-  or KDE, the capability is `unavailable` and the reason names what works
-  there instead: region masks or a spotlight, the curtain, the portal
-  window lens, or `--ghost`. opendyv never reads XWayland's X11 windows in
-  place of a Wayland desktop's.
+- `privacy.window_tracking.source`: where the reading came from: `x11` on
+  an X11 session, `sway` on a Wayland session with `$SWAYSOCK`, `win32` on
+  Windows, or `core_graphics` on macOS. It is absent when the session has no
+  source. On any other Wayland desktop, such as GNOME or KDE, the capability
+  is `unavailable` and the reason names what works there instead: region masks
+  or a spotlight, the curtain, the portal window lens, or `--ghost`. opendyv
+  never reads XWayland's X11 windows in place of a Wayland desktop's. On
+  macOS without Screen Recording permission, the source is `core_graphics`
+  with `unavailable` capability and a permission reason.
 - `privacy.window_tracking.limits`: what the source leaves out, absent
   when there is nothing to report. On Sway,
   menus, tooltips and notifications have no position, so a protected
   window protects its whole display while it is shown, and the
-  notification shield is unavailable. The human report prints one
-  `Limit` line for each.
+  notification shield is unavailable. On Windows, UIPI can hide elevated
+  executables and Windows does not expose virtual desktop names or a single
+  notification type for every toast. On macOS, `CGWindowListCopyWindowInfo`
+  does not report keyboard focus and includes only on-screen windows on the
+  active Space. The human report prints one `Limit` line for each.
 - `privacy.app_lens.desktop` says whether this desktop can run
   `--app-lens` with an app or window id and `--workspace-lens`, which need
   full window tracking. `privacy.app_lens.portal_window` says whether the
