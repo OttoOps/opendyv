@@ -1298,3 +1298,125 @@ async fn reblocking_revealed_deny_rule_ends_matching_reveal_preserves_unrelated_
     assert_eq!(r_v2.error.as_deref(), Some("blocked_by_privacy_policy:denied_app"));
     assert!(h.executor.execute("ok-chat-2", &parse_dsl_line("click 360,80").unwrap()).await.ok);
 }
+
+#[test]
+fn ghost_app_picker_never_queries_host_or_falls_back_on_missing_stale_or_disconnected_tracking() {
+    use super::{FallbackLoad, GhostPreviewTarget, PickWorker};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config/preferences.json");
+    Preferences::default().save(&path).unwrap();
+    let cli = CliPrivacy::default();
+    let masks = Arc::new(LauncherMasks::default());
+    let mut panel = Panel::loaded(path.clone(), &cli, None, Arc::clone(&masks));
+    let ctx = egui::Context::default();
+    let mut picker = AppPicker { windows_open: true, ..Default::default() };
+
+    // 1. Disconnected in ghost mode: poll() must NEVER spawn a host DisconnectedMonitor or fallback.
+    picker.poll(&ctx, None, false, true);
+    assert!(picker.disconnected.is_none(), "ghost mode must never start host DisconnectedMonitor");
+    assert!(matches!(picker.fallback, FallbackLoad::Idle), "ghost mode must never start host /proc fallback");
+    assert!(picker.resolve_snapshot(None, true).is_none());
+    let reason = picker.tracking_unavailable_reason(None, true).unwrap();
+    assert!(reason.contains("ghost"), "{reason}");
+
+    let picker_ctx = PickerContext {
+        ghost: true,
+        active: false,
+        no_video: false,
+        curtain_up: false,
+        cli_lens_locked: false,
+        has_ghost_preview: true,
+    };
+    let render_windows = |ctx: &egui::Context, picker: &mut AppPicker, panel: &mut Panel, pctx: PickerContext| {
+        let mut texts = Vec::new();
+        fn collect(shape: &Shape, out: &mut Vec<String>) {
+            match shape {
+                Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                Shape::Vec(items) => items.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                picker.show(ui.ctx(), panel, &cli, pctx);
+            });
+            out.textures_delta.clear();
+            texts.clear();
+            for clipped in &out.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
+        }
+        texts
+    };
+    let texts = render_windows(&ctx, &mut picker, &mut panel, picker_ctx);
+    assert!(
+        texts.iter().any(|t| t.contains("Ghost window tracking unavailable")),
+        "disconnected ghost picker must show unavailable notice, got {texts:?}"
+    );
+    assert!(matches!(picker.fallback, FallbackLoad::Idle), "rendering ghost picker must never trigger host fallback");
+
+    // 2. Live ghost session with failed or stale tracking: resolve_snapshot returns None,
+    //    Running windows shows unavailable notice (no host fallback), and ghost_preview_overlay
+    //    fails closed instead of hanging in Aligning.
+    let publisher = WindowSnapshotPublisher::new();
+    publisher.publish_failure(Instant::now(), "ghost sway IPC disconnected");
+    let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, PrivacyPolicy::default()).unwrap();
+    let provider =
+        Arc::new(PrivacyMaskProvider::new(handle).with_windows(publisher.clone()).with_ghost_isolation(None));
+    let session = Arc::new(LauncherPolicy {
+        provider: Arc::clone(&provider),
+        window_source: Some(WindowSource::Sway),
+        fps: FPS,
+        max_width: DISPLAY_W,
+        video_enabled: true,
+        cli_lens_locked: false,
+        is_ghost: true,
+        window_refresh: None,
+        display: test_display(),
+    });
+    let slot = Arc::new(OnceLock::from(Arc::clone(&session)));
+    let mut live_panel = Panel::loaded(path, &cli, Some(slot), masks);
+
+    picker.poll(&ctx, Some(&session), true, true);
+    assert!(picker.disconnected.is_none());
+    assert!(picker.resolve_snapshot(Some(&session), true).is_none());
+    let fail_reason = picker.tracking_unavailable_reason(Some(&session), true).unwrap();
+    assert!(fail_reason.contains("disconnected") || fail_reason.contains("failed"), "{fail_reason}");
+    let texts = render_windows(&ctx, &mut picker, &mut live_panel, PickerContext { active: true, ..picker_ctx });
+    assert!(texts.iter().any(|t| t.contains("Ghost window tracking unavailable")));
+    assert!(matches!(picker.fallback, FallbackLoad::Idle));
+
+    // Ghost preview overlay on failed snapshot fails closed immediately.
+    picker.start_pick(&ctx, PickerContext { active: true, ..picker_ctx });
+    assert!(matches!(picker.worker, PickWorker::GhostPreview { .. }));
+    let mut overlay_out = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 400.0))), ..Default::default() },
+        |ui| {
+            let (area, painter) = ui.allocate_painter(vec2(640.0, 400.0), egui::Sense::click());
+            let target = GhostPreviewTarget { canvas: area.rect, display: vec2(640.0, 400.0) };
+            picker.ghost_preview_overlay(ui, &painter, &area, target, Some(&session));
+        },
+    );
+    overlay_out.textures_delta.clear();
+    assert!(matches!(picker.worker, PickWorker::Idle), "failed ghost snapshot must exit pick mode immediately");
+    assert!(picker.error.as_deref().is_some_and(|e| e.contains("disconnected") || e.contains("failed")));
+
+    // Stale ghost snapshot also fails closed without host fallback.
+    publisher.publish_query(WindowQuery {
+        taken_at: Instant::now() - Duration::from_secs(10),
+        capability: WindowTrackingCapability::Full,
+        windows: vec![make_window(1, Some("org.ghost.Editor"), None, Some("Ghost"), WindowRect::new(0, 0, 320, 400))],
+        shown_workspaces: vec![],
+        focus_known: true,
+        popups_known: false,
+    });
+    assert!(picker.resolve_snapshot(Some(&session), true).is_none(), "stale ghost snapshot must be rejected");
+    let stale_reason = picker.tracking_unavailable_reason(Some(&session), true).unwrap();
+    assert!(stale_reason.contains("stale"), "{stale_reason}");
+    assert!(matches!(picker.fallback, FallbackLoad::Idle));
+}

@@ -175,9 +175,10 @@ impl Panel {
     ) -> Result<()> {
         if let Some(mode) = mode {
             let masks = &self.masks;
+            let ghost = self.ghost;
             let drafts = &mut self.drafts;
             let editor = self.editor.get_or_insert_with(|| {
-                Editor::load_with_drafts(preferences_path()?, cli, Some(&session), masks, drafts)
+                Editor::load_with_drafts(preferences_path()?, cli, Some(&session), ghost, masks, drafts)
             });
             let Ok(editor) = editor else { bail!("Cannot load preferences") };
             editor.apply(cli, ProfileEdit::Pending(session, Box::new(window.clone()), mode))?;

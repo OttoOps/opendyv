@@ -61,11 +61,11 @@ pub struct PrivacyArgs {
 #[derive(Debug, Default, Clone, clap::Args)]
 pub struct LensArgs {
     #[arg(long, value_name = "APP|WINDOW_ID|portal", value_parser = parse_app_lens, group = "lens",
-          conflicts_with_all = ["workspace_lens", "no_video", "ghost"], help_heading = "Privacy",
+          conflicts_with_all = ["workspace_lens", "no_video"], help_heading = "Privacy",
           help = "Share only one app's windows, by [FIELD=]ID as for --deny-app, or one window by its id; `portal` picks a window in the desktop portal, watch-only")]
     app_lens: Option<LensRequest>,
     #[arg(long, value_name = "NAME|INDEX", value_parser = parse_workspace_lens, group = "lens",
-          conflicts_with_all = ["no_video", "ghost"], help_heading = "Privacy",
+          conflicts_with_all = ["no_video"], help_heading = "Privacy",
           help = "Share only one workspace, by its name or number")]
     workspace_lens: Option<LensRequest>,
     #[arg(
@@ -745,7 +745,7 @@ mod tests {
 
     #[test]
     fn lens_flags_refuse_bad_targets_and_each_other() {
-        let refused: [(&[&str], &str); 9] = [
+        let refused: [(&[&str], &str); 8] = [
             (&["--app-lens", "org.example.Editor", "--workspace-lens", "1"], "--workspace-lens"),
             (&["--app-lens", "title=Editor"], "--app-lens"),
             (&["--app-lens", "window=editor"], "window=ID"),
@@ -754,12 +754,15 @@ mod tests {
             (&["--lens-children"], "--lens-children"),
             (&["--app-lens", "portal", "--no-video"], "--no-video"),
             (&["--workspace-lens", "1", "--no-video"], "--no-video"),
-            (&["--app-lens", "org.example.Editor", "--ghost"], "--ghost"),
         ];
         for (flags, named) in refused {
             let argv = [&["opendyv", "run"][..], flags].concat();
             let error = lens_of(&argv).unwrap_err();
             assert!(error.contains(named), "{flags:?}: {error}");
+        }
+        for flags in [&["--ghost", "--app-lens", "org.example.Editor"][..], &["--ghost", "--workspace-lens", "1"][..]] {
+            let argv = [&["opendyv", "run"][..], flags].concat();
+            assert!(lens_of(&argv).unwrap().is_some(), "{flags:?}");
         }
         let exec = Cli::try_parse_from(["opendyv", "exec", "--app-lens", "portal", "click 1,1"]).unwrap_err();
         assert!(exec.to_string().contains("--app-lens"), "exec streams no video to crop: {exec}");

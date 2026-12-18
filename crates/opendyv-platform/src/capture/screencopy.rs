@@ -91,7 +91,6 @@ struct Screencopy {
     queue: EventQueue<State>,
     storage: File,
     size: (u32, u32),
-    preview: GhostPreview,
     frames: u64,
 }
 
@@ -113,13 +112,12 @@ pub(crate) fn open(
         queue,
         storage: tempfile::tempfile_in(target.wayland_socket().parent().unwrap()).map_err(failure)?,
         size,
-        preview,
         frames: 0,
     };
     backend
         .wait(None, Instant::now() + TIMEOUT, |s| s.shm.is_some() && s.manager.is_some() && s.output.is_some())
         .map_err(|err| failure(format!("need wl_shm, HEADLESS-1 and zwlr_screencopy_manager_v1 ({err})")))?;
-    H264ScreenCapturer::from_opened(
+    let mut capturer = H264ScreenCapturer::from_opened(
         OpenedBackend {
             backend: Box::new(backend),
             display,
@@ -128,7 +126,9 @@ pub(crate) fn open(
         },
         max_width,
         fps,
-    )
+    )?;
+    capturer.set_preview(preview);
+    Ok(capturer)
 }
 
 impl Screencopy {
@@ -202,7 +202,6 @@ impl Screencopy {
         frame.destroy();
         buffer.destroy();
         let rgba = read_rgba(&self.storage, width, height, stride, swap, self.state.inverted)?;
-        self.preview.publish(width, height, &rgba);
         self.frames += 1;
         Ok(CapturedFrame { width: width as usize, height: height as usize, rgba, updated_display: None, generation: 0 })
     }

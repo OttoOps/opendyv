@@ -166,8 +166,9 @@ impl Session {
         options.privacy.launcher_curtain = Some(Arc::clone(&curtain));
         let masks = Arc::new(LauncherMasks::on_desktop());
         options.privacy.launcher_masks = Some(Arc::clone(&masks));
+        let ghost = options.ghost.is_some();
         Self {
-            preferences: super::preferences::Panel::new(masks),
+            preferences: super::preferences::Panel::new(masks, ghost),
             masks: super::mask_editor::MaskEditor::default(),
             app_picker: super::app_picker::AppPicker::default(),
             record: options.record_procedure,
@@ -351,7 +352,7 @@ impl Session {
 
     pub fn poll(&mut self, ctx: &egui::Context) {
         let live_session = self.preferences.live_session();
-        self.app_picker.poll(ctx, live_session.as_deref(), self.active());
+        self.app_picker.poll(ctx, live_session.as_deref(), self.active(), self.ghost());
         let (escape, close) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.viewport().close_requested()));
         if close || (escape && !self.app_picker.handle_escape()) {
             self.stop();

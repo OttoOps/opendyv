@@ -29,8 +29,13 @@ When you connect, opendyv starts headless Sway with a private session bus
 and Xwayland disabled. It captures the ghost directly over
 `wlr-screencopy`, so screen sharing needs neither PipeWire nor a portal
 on your desktop. A private EIS bridge sends input to Sway's virtual
-pointer and keyboard. The launcher stays on your desktop and shows a
-watch-only preview when video is on. Clicking the preview sends no input.
+pointer and keyboard. Privacy window tracking binds strictly to the ghost's
+own Sway IPC socket and private session bus (never host `$SWAYSOCK`,
+`$DISPLAY`, or `$DBUS_SESSION_BUS_ADDRESS`) and fails closed without falling
+back to host state if tracking is missing, stale, or disconnected. The
+launcher stays on your desktop and shows a post-redaction watch-only preview
+when video is on (applying app rules, live region masks, App Lens, and panic
+curtain). Clicking the preview sends no input.
 
 The default desktop is 1280x800 at scale 1. At the default 4 frames per
 second and 1280-pixel width limit, H.264 Level 3.1 limits the stream to

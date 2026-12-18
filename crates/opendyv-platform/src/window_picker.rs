@@ -22,7 +22,7 @@ mod x11;
 
 pub use fallback::{
     FallbackAppEntry, FallbackAppSource, PickerFallback, PortalWindowLensFallback, collect_picker_fallback,
-    discover_fallback_apps, discover_fallback_apps_from,
+    discover_fallback_apps, discover_fallback_apps_from, discover_installed_desktop_apps,
 };
 
 #[cfg(target_os = "linux")]

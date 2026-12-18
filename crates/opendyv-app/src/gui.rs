@@ -208,7 +208,13 @@ impl OpenDyvGui {
         self.update_video(ui.ctx(), frame);
         ui.horizontal(|ui| {
             let is_ghost_preview = self.session.preview().is_some();
-            ui.strong(if is_ghost_preview { "Ghost preview (watch only)" } else { "Annotations" });
+            let takeover_active =
+                self.session.preferences.live_session().is_some_and(|s| s.provider.is_takeover_active());
+            ui.strong(if is_ghost_preview {
+                if takeover_active { "Ghost preview (user takeover)" } else { "Ghost preview (watch only)" }
+            } else {
+                "Annotations"
+            });
             if is_ghost_preview {
                 let picker_ctx = self.session.picker_context();
                 if self.session.app_picker.is_ghost_preview_picking() {
@@ -257,7 +263,24 @@ impl OpenDyvGui {
             let texture = self.video.as_ref().map(|v| v.texture.id());
             let picture = self.session.view.picture;
             let preview_bounds = area.rect.shrink(6.0);
-            let counts = paint_preview(&painter, preview_bounds, display, picture, texture, &self.drawables);
+            let live_session = self.session.preferences.live_session();
+            let lens_active = live_session.as_ref().is_some_and(|s| s.provider.lens().load().is_some());
+            let curtained = self.session.curtain.is_up()
+                || self.session.view.privacy.is_some()
+                || live_session.as_ref().is_some_and(|s| {
+                    s.provider.policy().load().curtain_active() || s.provider.health().fail_closed().is_some()
+                });
+            let frame_size = if lens_active {
+                self.video
+                    .as_ref()
+                    .map(|v| egui::vec2(v.frame.width as f32, v.frame.height as f32))
+                    .or(picture)
+                    .unwrap_or(display)
+            } else {
+                display
+            };
+            let drawables: &[OverlayDrawable] = if curtained { &[] } else { &self.drawables };
+            let counts = paint_preview(&painter, preview_bounds, frame_size, picture, texture, drawables);
             if self.session.app_picker.is_ghost_preview_picking()
                 && preview_bounds.is_positive()
                 && preview_bounds.is_finite()
@@ -1542,5 +1565,52 @@ mod tests {
             assert_ne!(viewport.transparent, Some(true));
             assert_eq!(viewport.window_level == Some(egui::WindowLevel::AlwaysOnTop), server == DisplayServer::X11);
         }
+    }
+
+    #[test]
+    fn ghost_preview_hides_annotations_when_curtained_and_uses_lens_aspect() {
+        let (ctx, mut app) = launcher();
+        app.session.view.target = Some((vec2(640.0, 400.0), InputBackendKind::LinuxGhost));
+        app.session.overlay.apply_command(
+            &serde_json::from_value(json!({
+                "type": "rect",
+                "x": 0.25,
+                "y": 0.25,
+                "width": 0.5,
+                "height": 0.5
+            }))
+            .unwrap(),
+        );
+        let run_preview = |app: &mut OpenDyvGui| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 500.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.preview(ui);
+                });
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Uncurtained: annotation rectangle is painted.
+        let _ = run_preview(&mut app);
+        let painted_before = app.last_paint.map(|(_, c)| c.in_bounds + c.partial).unwrap_or(0);
+        assert!(painted_before >= 1, "annotations should paint when uncurtained");
+
+        // Curtained: annotations are suppressed on the preview.
+        app.session.curtain.set(true);
+        let _ = run_preview(&mut app);
+        let painted_curtained = app.last_paint.map(|(_, c)| c.in_bounds + c.partial).unwrap_or(0);
+        assert_eq!(painted_curtained, 0, "annotations must not paint over a curtained preview");
+
+        // Fail-closed privacy banner also suppresses annotations.
+        app.session.curtain.set(false);
+        app.session.view.privacy = Some("mask source unavailable".into());
+        let _ = run_preview(&mut app);
+        let painted_fail_closed = app.last_paint.map(|(_, c)| c.in_bounds + c.partial).unwrap_or(0);
+        assert_eq!(painted_fail_closed, 0, "annotations must not paint while fail-closed");
     }
 }

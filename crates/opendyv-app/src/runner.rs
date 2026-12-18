@@ -987,9 +987,10 @@ impl Drop for CaptureHandle {
 }
 
 const MIN_WINDOW_REFRESH: Duration = Duration::from_millis(5);
+const GHOST_LAUNCH_LENS_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const UNUSABLE_PREFERENCES: &str = "The privacy preferences cannot be used, so the session did not start. `opendyv \
                                     doctor` reports why in `privacy.preferences.error`";
-const GHOST_WINDOWS: &str = "--ghost sessions do not track windows yet";
+const GHOST_WINDOWS: &str = "ghost desktop window tracking is unavailable";
 const UNUSABLE_FLAGS: &str = "The privacy flags cannot be applied, so the session did not start";
 const FLAGS_ONLY_RESTRICT: &str = "Privacy flags only add restrictions to the active privacy profile";
 
@@ -1004,11 +1005,13 @@ pub(crate) struct SessionBindMeta {
     pub max_width: u32,
     pub video_enabled: bool,
     pub is_ghost: bool,
+    pub ghost_dbus: Option<String>,
+    pub cli_lens_locked: bool,
 }
 
 impl Default for SessionBindMeta {
     fn default() -> Self {
-        Self { max_width: 1280, video_enabled: true, is_ghost: false }
+        Self { max_width: 1280, video_enabled: true, is_ghost: false, ghost_dbus: None, cli_lens_locked: false }
     }
 }
 
@@ -1096,11 +1099,21 @@ impl SessionPrivacy {
     ) -> Result<Self> {
         let publisher = WindowSnapshotPublisher::new();
         let policy = Self::policy_handle(options)?;
-        match &options.launcher_masks {
-            Some(masks) => {
-                masks.apply(&policy).map_err(|refusal| anyhow!("Cannot apply the launcher's mask zones: {refusal}"))?;
+        if meta.is_ghost {
+            if let Some(masks) = &options.launcher_masks {
+                masks
+                    .apply_regions_only(&policy)
+                    .map_err(|refusal| anyhow!("Cannot apply the launcher's mask zones: {refusal}"))?;
             }
-            None => policy.share_guards(&ScreenGuards::on_desktop()),
+        } else {
+            match &options.launcher_masks {
+                Some(masks) => {
+                    masks
+                        .apply(&policy)
+                        .map_err(|refusal| anyhow!("Cannot apply the launcher's mask zones: {refusal}"))?;
+                }
+                None => policy.share_guards(&ScreenGuards::on_desktop()),
+            }
         }
         Self::apply_session_edits(&policy, &options.session_edits)?;
         Self::apply_mcp_edits(&policy, &options.mcp_edits)?;
@@ -1110,7 +1123,10 @@ impl SessionPrivacy {
             .map(|curtain| curtain.bind(&policy))
             .transpose()
             .map_err(|refusal| anyhow!("Cannot raise the privacy curtain: {refusal}"))?;
-        let mut provider = PrivacyMaskProvider::new(policy);
+        let mut provider = PrivacyMaskProvider::new(policy).with_video_enabled(meta.video_enabled);
+        if meta.is_ghost {
+            provider = provider.with_ghost_isolation(meta.ghost_dbus);
+        }
         if tracker.is_ok() {
             provider = provider.with_windows(publisher.clone());
         }
@@ -1131,7 +1147,7 @@ impl SessionPrivacy {
                 fps,
                 max_width: meta.max_width,
                 video_enabled: meta.video_enabled,
-                cli_lens_locked: options.lens.is_some(),
+                cli_lens_locked: meta.cli_lens_locked || options.lens.is_some(),
                 is_ghost: meta.is_ghost,
                 window_source,
                 window_refresh: refresh_channel.as_ref().map(|(control, _)| Arc::clone(control)),
@@ -1166,13 +1182,61 @@ impl SessionPrivacy {
                 Arc::clone(&provider),
                 display.clone(),
                 fps,
-                desktop_lens.is_some() || track_spatial,
+                desktop_lens.is_some() || meta.cli_lens_locked || track_spatial,
                 control,
                 rx,
             )?),
             _ => None,
         };
         Ok(Self { provider, lens, _windows: windows, _curtain: curtain })
+    }
+
+    /// Resolves a CLI App Lens or Workspace Lens against the ghost compositor's live tracker after
+    /// `--launch` applications have been started, waiting briefly for launched windows to map.
+    async fn resolve_launched_lens(
+        &mut self,
+        choice: &LensChoice,
+        shutdown: &mut Pin<&mut impl Future<Output = ()>>,
+    ) -> Result<bool> {
+        let flag = choice.flag();
+        let unavailable = |reason: &str| {
+            anyhow!(
+                "{flag} needs to know where windows are, and {reason}, so the session did not start. On GNOME or \
+                 KDE, --app-lens portal shares one window you pick, watch-only"
+            )
+        };
+        let Some(windows) = &self._windows else {
+            return Err(unavailable(GHOST_WINDOWS));
+        };
+        let deadline = Instant::now() + GHOST_LAUNCH_LENS_WAIT;
+        loop {
+            windows.control.wake();
+            if let Some(snapshot) = self.provider.latest_windows() {
+                match snapshot.capability() {
+                    WindowTrackingCapability::Full => match choice.resolve(&snapshot) {
+                        Ok(lens) => {
+                            self.lens = Some(lens);
+                            return Ok(true);
+                        }
+                        Err(err) if Instant::now() >= deadline => {
+                            return Err(anyhow!("{err}, so the session did not start"));
+                        }
+                        Err(_) => {}
+                    },
+                    WindowTrackingCapability::IdentityOnly => {
+                        return Err(unavailable("this desktop's window tracker reads no window positions"));
+                    }
+                    WindowTrackingCapability::Unavailable { reason } => return Err(unavailable(reason)),
+                }
+            } else if Instant::now() >= deadline {
+                return Err(unavailable(GHOST_WINDOWS));
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown.as_mut() => return Ok(false),
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            }
+        }
     }
 
     /// The lens this session runs with, named in its window tracker's first reading.
@@ -1253,13 +1317,14 @@ fn refusal(missing: MissingSource, no_tracker: Option<&String>) -> String {
 
 struct WindowRefresh {
     control: Arc<crate::preferences::WindowRefreshControl>,
+    _hand_back_hook: Arc<opendyv_platform::CurtainHook>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl WindowRefresh {
     /// Reads the windows every half frame while the policy or an active lens needs them, and at
     /// a lower cadence while the launcher's running-windows list is open. Wakes immediately when
-    /// signalled after a live rule or lens change.
+    /// signalled after a live rule, lens, or takeover hand-back change.
     fn spawn(
         tracker: Box<dyn WindowTracker>,
         provider: Arc<PrivacyMaskProvider>,
@@ -1271,6 +1336,11 @@ impl WindowRefresh {
     ) -> Result<Self> {
         let period = window_refresh_period(fps);
         let ui_period = period.max(Duration::from_millis(250));
+        let hand_back_control = Arc::clone(&control);
+        let hand_back_hook: Arc<opendyv_platform::CurtainHook> = Arc::new(move || {
+            hand_back_control.wake();
+        });
+        provider.on_takeover_ended(&hand_back_hook);
         let thread_control = Arc::clone(&control);
         let thread = thread::Builder::new()
             .name("opendyv-windows".into())
@@ -1305,7 +1375,7 @@ impl WindowRefresh {
                 }
             })
             .context("failed to spawn the window tracking worker")?;
-        Ok(Self { control, thread: Some(thread) })
+        Ok(Self { control, _hand_back_hook: hand_back_hook, thread: Some(thread) })
     }
 }
 
@@ -6162,11 +6232,30 @@ async fn run_on_desktop(
                 Err(GHOST_WINDOWS.into())
             }
         };
-    let meta = SessionBindMeta { max_width: opts.max_width, video_enabled: !opts.no_video, is_ghost: !on_desktop };
-    let privacy = tokio::select! {
+    #[cfg(target_os = "linux")]
+    let ghost_dbus = config.ghost.as_ref().and_then(GhostTarget::dbus_address);
+    #[cfg(not(target_os = "linux"))]
+    let ghost_dbus = None;
+    let deferred_lens = if !on_desktop && launcher.as_ref().is_some_and(|(_, launch)| !launch.is_empty()) {
+        opts.privacy.lens.clone()
+    } else {
+        None
+    };
+    let mut bind_privacy = opts.privacy.clone();
+    if deferred_lens.is_some() {
+        bind_privacy.lens = None;
+    }
+    let meta = SessionBindMeta {
+        max_width: opts.max_width,
+        video_enabled: !opts.no_video,
+        is_ghost: !on_desktop,
+        ghost_dbus,
+        cli_lens_locked: opts.privacy.lens.is_some(),
+    };
+    let mut privacy = tokio::select! {
         biased;
         _ = &mut shutdown => return Ok(()),
-        privacy = SessionPrivacy::bind_with_meta(&opts.privacy, tracker, &config.display, fps, meta) => privacy?,
+        privacy = SessionPrivacy::bind_with_meta(&bind_privacy, tracker, &config.display, fps, meta) => privacy?,
     };
     config.privacy = Some(privacy.input(fps));
     if let Some((desktop, launch)) = launcher {
@@ -6178,6 +6267,11 @@ async fn run_on_desktop(
             }
             desktop.launch(argv).map_err(|err| anyhow!("--launch #{} failed: {err}", i + 1))?;
         }
+    }
+    if let Some(choice) = &deferred_lens
+        && !privacy.resolve_launched_lens(choice, &mut shutdown).await?
+    {
+        return Ok(());
     }
     let primary = &config.display;
     let overlay = hooks.as_ref().map(|hooks| hooks.overlay.clone()).unwrap_or_default();
@@ -6382,11 +6476,25 @@ async fn run_on_desktop(
 }
 
 /// Refuses a lens this session cannot run: one without video, which would show the model nothing
-/// it could crop, or one on a ghost desktop, whose windows no tracker reads yet.
+/// it could crop, or `--app-lens portal` on a ghost desktop (the desktop portal captures host
+/// Wayland windows, never the ghost compositor).
 fn check_lens_session(choice: &LensChoice, no_video: bool, on_desktop: bool) -> Result<()> {
     let flag = choice.flag();
     ensure!(!no_video, "{flag} shares only what the video shows, so it needs video; turn video on or drop {flag}");
-    ensure!(on_desktop, "{flag} cannot follow a window on a ghost desktop: {GHOST_WINDOWS}");
+    if !on_desktop {
+        ensure!(
+            !choice.is_portal(),
+            "--app-lens portal is for Wayland desktop sessions, not ghost desktops; pass an app, window id, or --workspace-lens"
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("{flag} cannot follow a window on a ghost desktop: ghost desktops require Linux");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            return Ok(());
+        }
+    }
     ensure!(
         !choice.is_portal() || detect_display_server() == opendyv_platform::DisplayServer::Wayland,
         "--app-lens portal needs a Wayland session with the desktop portal; on X11 or sway pass an app or window id"

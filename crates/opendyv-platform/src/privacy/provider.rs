@@ -2,16 +2,16 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 
 use super::a11y::{self, ProbeError, Query, Reading};
 use super::{
-    CURTAIN_CAPTION, DesktopRect, EncodedMask, ExclusionRect, FrameMask, MaskGeometry, MaskPlan, MaskSource, MaskStyle,
-    Masker, PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, RegionMask, RevealTarget, Shield,
-    SourceFault, Unavailable, staleness_limit,
+    CURTAIN_CAPTION, CurtainHook, DesktopRect, EncodedMask, ExclusionRect, FrameMask, MaskGeometry, MaskPlan,
+    MaskSource, MaskStyle, Masker, PrivacyHealth, PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, RegionMask,
+    RevealTarget, Shield, SourceFault, Unavailable, staleness_limit,
 };
 use crate::PlatformError;
 use crate::capture::CaptureGeometry;
@@ -90,6 +90,15 @@ impl WindowScope {
     }
 }
 
+/// Timestamp and protection epoch recorded when local user takeover (#170) hands control back
+/// to the agent. Agent input stays blocked until both a fresh post-settle window snapshot (when a
+/// tracker exists) and the post-hand-back IDR keyframe write complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HandBack {
+    pub(crate) at: Instant,
+    pub(crate) epoch: u64,
+}
+
 /// What `H264ScreenCapturer` masks each frame with: the policy handle, whose [`PrivacyHealth`] it
 /// writes, the window tracker's snapshots and the session's [`WindowScope`]. A change to any of
 /// them applies from the next captured frame.
@@ -99,6 +108,24 @@ pub struct PrivacyMaskProvider {
     scope: ArcSwap<WindowScope>,
     lens: Arc<LensSlot>,
     accessibility: a11y::Probe,
+    /// True when bound to an isolated Wayland compositor (such as a ghost desktop), so
+    /// accessibility origin handling and isolation never depend on the host display server.
+    isolated_wayland: bool,
+    /// True when the session streams video, so post-hand-back IDR keyframe barriers apply even
+    /// before the first capture commits a `FrameMask`.
+    video_enabled: AtomicBool,
+    /// True while a local user has taken over ghost desktop input (#170), pausing agent input
+    /// while privacy redaction stays active on every frame.
+    takeover_active: AtomicBool,
+    /// Pending hand-back barrier until both a fresh post-settle window snapshot and the
+    /// post-hand-back IDR keyframe write complete.
+    hand_back: Mutex<Option<HandBack>>,
+    /// Hooks invoked synchronously when local user takeover begins, releasing held agent input
+    /// on live executors immediately.
+    takeover_hooks: Mutex<Vec<Weak<CurtainHook>>>,
+    /// Hooks invoked synchronously when local user takeover hands control back, waking the live
+    /// window tracker immediately so the post-hand-back snapshot settles without delay.
+    hand_back_hooks: Mutex<Vec<Weak<CurtainHook>>>,
     overlay: AtomicU64,
     /// When the tracker last read windows for a reveal that follows focus.
     pub(super) followed: Mutex<Option<Instant>>,
@@ -110,11 +137,112 @@ impl PrivacyMaskProvider {
         Self {
             policy,
             accessibility: a11y::Probe::default(),
+            isolated_wayland: false,
+            video_enabled: AtomicBool::new(false),
+            takeover_active: AtomicBool::new(false),
+            hand_back: Mutex::default(),
+            takeover_hooks: Mutex::default(),
+            hand_back_hooks: Mutex::default(),
             windows: None,
             scope: ArcSwap::from_pointee(WindowScope::default()),
             lens,
             overlay: AtomicU64::new(0),
             followed: Mutex::default(),
+        }
+    }
+
+    /// Isolates this provider to a ghost desktop's private bus so accessibility checks never
+    /// connect to the host's `$DBUS_SESSION_BUS_ADDRESS` and always treat coordinates as Wayland.
+    pub fn with_ghost_isolation(mut self, dbus_address: Option<String>) -> Self {
+        self.accessibility = a11y::Probe::isolated(dbus_address);
+        self.isolated_wayland = true;
+        self
+    }
+
+    /// Declares whether this session streams video, so hand-back IDR barriers cannot be bypassed
+    /// before the first frame commits a `FrameMask`.
+    pub fn with_video_enabled(self, enabled: bool) -> Self {
+        self.video_enabled.store(enabled, Ordering::Release);
+        self
+    }
+
+    pub(crate) fn mark_video_enabled(&self) {
+        self.video_enabled.store(true, Ordering::Release);
+    }
+
+    /// Whether this session has an active or configured video stream that must write a
+    /// post-hand-back IDR keyframe before agent input resumes.
+    pub(crate) fn requires_video_keyframe(&self) -> bool {
+        self.video_enabled.load(Ordering::Acquire) || self.policy.health().frame_mask().is_some()
+    }
+
+    pub(crate) fn needs_a11y_origins(&self) -> bool {
+        self.isolated_wayland || a11y::needs_origins()
+    }
+
+    /// Registers a hook called whenever local user takeover begins, until the last clone is dropped.
+    pub fn on_takeover_started(&self, hook: &Arc<CurtainHook>) {
+        let mut hooks = self.takeover_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        hooks.retain(|entry| entry.strong_count() > 0);
+        hooks.push(Arc::downgrade(hook));
+    }
+
+    /// Registers a hook called whenever local user takeover hands control back, until the last
+    /// clone is dropped.
+    pub fn on_takeover_ended(&self, hook: &Arc<CurtainHook>) {
+        let mut hooks = self.hand_back_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        hooks.retain(|entry| entry.strong_count() > 0);
+        hooks.push(Arc::downgrade(hook));
+    }
+
+    /// Whether a local user has currently taken over ghost desktop input (#170).
+    pub fn is_takeover_active(&self) -> bool {
+        self.takeover_active.load(Ordering::Acquire)
+    }
+
+    /// Marks user takeover active, pausing agent input and invoking live input-release hooks while
+    /// keeping privacy masking active.
+    pub fn begin_takeover(&self) {
+        if !self.takeover_active.swap(true, Ordering::AcqRel) {
+            self.policy.health().raise_protect_epoch();
+            let hooks = self.takeover_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            for hook in hooks.iter().filter_map(Weak::upgrade) {
+                hook();
+            }
+        }
+    }
+
+    /// Ends user takeover and records a hand-back barrier (timestamp + protection epoch) so agent
+    /// input cannot resume until a fresh post-settle window snapshot (when tracked) and the
+    /// post-hand-back IDR keyframe write complete.
+    pub fn end_takeover(&self) {
+        self.policy.health().raise_protect_epoch();
+        let epoch = self.policy.health().protect_epoch();
+        *self.hand_back.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(HandBack { at: Instant::now(), epoch });
+        self.takeover_active.store(false, Ordering::Release);
+        let hooks = self.hand_back_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        for hook in hooks.iter().filter_map(Weak::upgrade) {
+            hook();
+        }
+    }
+
+    /// Pending hand-back barrier, if takeover ended and has not yet settled.
+    pub(crate) fn hand_back(&self) -> Option<HandBack> {
+        *self.hand_back.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// When the last user takeover handed control back to the agent, if still settling.
+    pub(crate) fn hand_back_at(&self) -> Option<Instant> {
+        self.hand_back().map(|hb| hb.at)
+    }
+
+    /// Clears `hb` once both the post-settle window snapshot and IDR keyframe write have been
+    /// observed, leaving any newer hand-back untouched.
+    pub(crate) fn clear_hand_back_if_settled(&self, hb: HandBack) {
+        let mut guard = self.hand_back.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard == Some(hb) {
+            *guard = None;
         }
     }
 
@@ -187,11 +315,12 @@ impl PrivacyMaskProvider {
         let state = self.policy.load();
         let scope = self.scope.load();
         let policy = state.policy();
-        self.lens.load().is_some_and(|lens| !matches!(lens.target(), LensTarget::PortalWindow))
+        self.hand_back().is_some()
+            || self.lens.load().is_some_and(|lens| !matches!(lens.target(), LensTarget::PortalWindow))
             || policy.input_gates.needs_windows()
             || state.follows_focus()
             || policy.input_gates.confirm_on_password_field
-            || (policy.accessibility_source().is_some() && a11y::needs_origins())
+            || (policy.accessibility_source().is_some() && self.needs_a11y_origins())
             || ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now)
     }
 
@@ -249,7 +378,7 @@ impl PrivacyMaskProvider {
     ) -> Result<AccessibilitySample, ProbeError> {
         let start = Instant::now();
         let current = ResolveContext { now: start, pixels_at: start, ..*context };
-        let tracking = a11y::needs_origins()
+        let tracking = self.needs_a11y_origins()
             || ProtectedSet::needs_window_tracking(
                 policy,
                 current.excluded_workspaces,
@@ -264,7 +393,7 @@ impl PrivacyMaskProvider {
             vec![]
         };
         let set = ProtectedSet::resolve_bracket(policy, &recent, &current).map_err(|_| ProbeError)?;
-        let query = Query::capture(policy, &set, &recent, captured, bracket)?;
+        let query = Query::capture_with_origins(policy, &set, &recent, captured, bracket, self.needs_a11y_origins())?;
         let reading = self.read_accessibility(query)?;
         let end = Instant::now();
         if end.duration_since(start) > current.max_snapshot_age {
@@ -440,8 +569,9 @@ impl PrivacyMaskProvider {
         let mut set = ProtectedSet::resolve(policy, snapshot.as_deref(), &context)
             .map_err(|_| BlockReason::WindowTrackingUnavailable)?;
         if policy.accessibility_source().is_some() {
-            let query = Query::windows(policy, false, &set, snapshot.as_deref(), limit)
-                .map_err(|_| BlockReason::MaskSourceUnavailable)?;
+            let query =
+                Query::windows_with_origins(policy, false, &set, snapshot.as_deref(), limit, self.needs_a11y_origins())
+                    .map_err(|_| BlockReason::MaskSourceUnavailable)?;
             let reading = self.read_accessibility(query).map_err(|_| BlockReason::MaskSourceUnavailable)?;
             set.add_redactions(&reading.rects);
         }

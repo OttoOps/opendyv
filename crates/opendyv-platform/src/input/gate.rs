@@ -310,7 +310,10 @@ struct Stamp {
     revision: u64,
     serial: Option<u64>,
     epoch: u64,
+    keyframe_epoch: u64,
     fail_closed: Option<Unavailable>,
+    takeover: bool,
+    hand_back: Option<crate::privacy::HandBack>,
     frame: Option<Arc<FrameMask>>,
     scope: Arc<WindowScope>,
     lens: Option<Arc<Lens>>,
@@ -318,8 +321,16 @@ struct Stamp {
 
 impl Stamp {
     fn same(&self, other: &Self) -> bool {
-        (self.revision, self.serial, self.epoch, self.fail_closed)
-            == (other.revision, other.serial, other.epoch, other.fail_closed)
+        (self.revision, self.serial, self.epoch, self.keyframe_epoch, self.fail_closed, self.takeover, self.hand_back)
+            == (
+                other.revision,
+                other.serial,
+                other.epoch,
+                other.keyframe_epoch,
+                other.fail_closed,
+                other.takeover,
+                other.hand_back,
+            )
             && Arc::ptr_eq(&self.scope, &other.scope)
             && same(&self.frame, &other.frame)
             && same(&self.lens, &other.lens)
@@ -356,6 +367,10 @@ impl PrivacyGate {
         &self.lens
     }
 
+    pub(super) fn provider(&self) -> &Arc<PrivacyMaskProvider> {
+        &self.privacy.provider
+    }
+
     /// Records a refusal for a coordinate outside the lens, which the executor makes before it
     /// asks the gate.
     pub(super) fn note_outside_lens(&self) {
@@ -380,10 +395,21 @@ impl PrivacyGate {
     }
 
     /// The moment the tracker's snapshot must postdate before `consent`'s command reads windows,
-    /// and how long to wait for one, when the policy reads windows at all.
+    /// and how long to wait for one, when the policy reads windows or a takeover hand-back barrier
+    /// is pending.
     pub(super) fn windows_due(&self, consent: &Consent) -> Option<(Instant, Instant)> {
         let after = self.fresh_after(consent)?;
-        self.window_rules_active().then(|| (after, after + self.privacy.max_snapshot_age))
+        let hand_back_waiting = self.privacy.provider.hand_back().is_some()
+            && (self.privacy.provider.windows().is_some() || self.privacy.provider.requires_video_keyframe());
+        (self.window_rules_active() || hand_back_waiting).then(|| (after, after + self.privacy.max_snapshot_age))
+    }
+
+    /// Whether a pending takeover hand-back is still waiting for the post-hand-back IDR keyframe
+    /// write to complete on the active video stream.
+    pub(super) fn hand_back_keyframe_pending(&self) -> bool {
+        let provider = &self.privacy.provider;
+        let Some(hb) = provider.hand_back() else { return false };
+        provider.requires_video_keyframe() && provider.health().keyframe_epoch() < hb.epoch
     }
 
     /// When the tracker's latest snapshot was taken.
@@ -392,7 +418,11 @@ impl PrivacyGate {
     }
 
     fn fresh_after(&self, consent: &Consent) -> Option<Instant> {
-        consent.windows_after().map(|after| after + self.privacy.settle)
+        let after = match (consent.windows_after(), self.privacy.provider.hand_back_at()) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        after.map(|after| after + self.privacy.settle)
     }
 
     /// Records the app `consent`'s command reached last, once it ran, so the app switch gate asks
@@ -449,7 +479,10 @@ impl PrivacyGate {
         let health = provider.health();
         Stamp {
             epoch: health.protect_epoch(),
+            keyframe_epoch: health.keyframe_epoch(),
             fail_closed: health.fail_closed(),
+            takeover: provider.is_takeover_active(),
+            hand_back: provider.hand_back(),
             revision: provider.policy().load().revision(),
             serial: provider.windows().map(|windows| windows.load().serial()),
             frame: health.frame_mask(),
@@ -485,6 +518,9 @@ impl PrivacyGate {
         if provider.health().fail_closed().is_some() {
             return blocked(BlockReason::MaskSourceUnavailable);
         }
+        if provider.is_takeover_active() {
+            return Err(PlatformError::Input("ghost desktop is under user takeover".into()));
+        }
         let lens = self.lens.load();
         match (&lens, input.lens) {
             (Some(lens), _) if lens.is_paused() => return blocked(BlockReason::LensPaused),
@@ -507,6 +543,21 @@ impl PrivacyGate {
                 .map(|windows| windows.load())
                 .filter(|snapshot| fresh_after.is_none_or(|after| snapshot.taken_at() >= after)),
         };
+        if let Some(hb) = provider.hand_back() {
+            if provider.requires_video_keyframe() && provider.health().keyframe_epoch() < hb.epoch {
+                return blocked(BlockReason::WindowTrackingUnavailable);
+            }
+            if provider.windows().is_some() {
+                let settled = snapshot.as_deref().is_some_and(|snap| {
+                    snap.taken_at() >= hb.at + self.privacy.settle
+                        && snap.check_fresh(now, self.privacy.max_snapshot_age).is_ok()
+                });
+                if !settled {
+                    return blocked(BlockReason::WindowTrackingUnavailable);
+                }
+            }
+            provider.clear_hand_back_if_settled(hb);
+        }
         let guards = provider.policy().guards(&self.display, now, now);
         let enforced = provider
             .enforced_on(&state, &self.display, snapshot.as_deref(), now, self.privacy.max_snapshot_age)
@@ -550,8 +601,15 @@ impl PrivacyGate {
         let mut password = None;
         if focus || masks {
             let unavailable = |_| PlatformError::Blocked(BlockReason::MaskSourceUnavailable);
-            let query = Query::windows(policy, focus, &view.set, snapshot.as_deref(), context.max_snapshot_age)
-                .map_err(unavailable)?;
+            let query = Query::windows_with_origins(
+                policy,
+                focus,
+                &view.set,
+                snapshot.as_deref(),
+                context.max_snapshot_age,
+                provider.needs_a11y_origins(),
+            )
+            .map_err(unavailable)?;
             if passwords.as_ref().is_none_or(|(last, at, _)| last != &query || at.elapsed() > context.max_snapshot_age)
             {
                 let reading = provider.read_accessibility(query.clone()).map_err(unavailable)?;

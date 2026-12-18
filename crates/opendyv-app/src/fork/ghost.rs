@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use opendyv_auth::{AuthError, Credentials};
-use opendyv_platform::{GhostDesktop, GhostFrame, GhostInput, GhostPreview, GhostTarget, WriterPause};
+use opendyv_platform::{GhostDesktop, GhostFrame, GhostInput, GhostPreview, GhostTarget, WindowTracker, WriterPause};
 use opendyv_protocol::CommandKind;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -14,7 +14,12 @@ use uuid::Uuid;
 use super::manager::BranchRunner;
 use super::state::Branch;
 use super::workspace::{IsolationProvider, Workspace, WriteIsolation};
-use crate::runner::{GhostOptions, RunOptions, SessionEvent, SessionHooks, ShutdownReason, run_with_hooks};
+use crate::preferences::PrivacyOptions;
+use crate::privacy_args::SessionLens;
+use crate::runner::{
+    GhostOptions, RunOptions, SessionBindMeta, SessionEvent, SessionHooks, SessionPrivacy, ShutdownReason,
+    run_with_hooks,
+};
 
 pub(crate) const WORKSPACE: &str = "{workspace}";
 const FRAME_MAGIC: &[u8; 8] = b"ODVGHST1";
@@ -188,7 +193,7 @@ impl BranchRunner for GhostRunner {
             return Ok(Vec::new());
         }
         let width = self.size.0;
-        let frame = tokio::task::spawn_blocking(move || final_frame(&target, width)).await??;
+        let frame = final_frame(&target, width, &self.session.privacy).await?;
         Ok(encode_frame(branch.id, &frame))
     }
 }
@@ -255,11 +260,45 @@ impl Drop for Session {
     }
 }
 
-fn final_frame(target: &GhostTarget, width: u32) -> Result<Arc<GhostFrame>> {
-    let preview = GhostPreview::default();
-    let mut capture = target.open_capture(width, 1, preview.clone())?;
-    capture.capture_and_encode()?;
-    preview.latest().context("ghost capture produced no frame")
+async fn final_frame(target: &GhostTarget, width: u32, privacy_options: &PrivacyOptions) -> Result<Arc<GhostFrame>> {
+    let mut options = privacy_options.clone();
+    options.launcher_policy = None;
+    #[cfg(target_os = "linux")]
+    let tracker = target.window_tracker().map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>);
+    #[cfg(not(target_os = "linux"))]
+    let tracker: Result<Box<dyn WindowTracker>, String> = Err("ghost desktops require Linux".into());
+    #[cfg(target_os = "linux")]
+    let ghost_dbus = target.dbus_address();
+    #[cfg(not(target_os = "linux"))]
+    let ghost_dbus = None;
+    let meta = SessionBindMeta {
+        max_width: width,
+        video_enabled: true,
+        is_ghost: true,
+        ghost_dbus,
+        cli_lens_locked: options.lens.is_some(),
+    };
+    let privacy = SessionPrivacy::bind_with_meta(&options, tracker, target.display(), 4, meta).await?;
+    let provider = Arc::clone(privacy.provider());
+    let lens = privacy.lens().cloned();
+    let target = target.clone();
+    let frame = tokio::task::spawn_blocking(move || -> Result<Arc<GhostFrame>> {
+        let preview = GhostPreview::default();
+        let mut capture = target.open_capture(width, 4, preview.clone())?;
+        capture.set_privacy(Arc::clone(&provider));
+        let slot = Arc::clone(provider.lens());
+        if let Some(SessionLens::Desktop(scope)) = lens {
+            let rect = opendyv_platform::WindowRect::from(target.display());
+            let encoded = capture.lens_frame_size(rect)?;
+            slot.show(scope, rect, encoded).map_err(|err| anyhow!("cannot start the App Lens: {err}"))?;
+        }
+        capture.set_lens(slot);
+        capture.capture_and_encode()?;
+        preview.latest().context("ghost capture produced no frame")
+    })
+    .await??;
+    drop(privacy);
+    Ok(frame)
 }
 
 pub(crate) fn encode_frame(branch: Uuid, frame: &GhostFrame) -> Vec<u8> {

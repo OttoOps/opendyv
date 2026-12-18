@@ -53,19 +53,19 @@ pub use overlay::{
     probe_desktop_annotations, probe_screen_mask_tools, screen_selection,
 };
 pub use privacy::{
-    ActiveReveal, AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, DenyMatch, DesktopRect, EncodedMask,
-    ExclusionRect, FrameMask, GUARD_LINGER, Hotkey, InputGate, InputGateConfig, MaskGeometry, MaskPlan, MaskSource,
-    MaskStyle, Masker, MissingSource, NormalizedRect, Outline, PendingWindow, PixelRect, PolicyEdit, PolicyError,
-    PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle,
-    PrivacyPolicyState, PrivacyProfile, RegionKind, RegionMask, Reveal, RevealFor, RevealTarget, RuleMode, RuleScope,
-    ScreenGuard, ScreenGuards, SensitiveAppPreset, Shield, SourceFault, Unavailable, WindowIdentity, WindowScope,
-    paint_region_preview, staleness_limit,
+    ActiveReveal, AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, CurtainHook, DenyMatch, DesktopRect,
+    EncodedMask, ExclusionRect, FrameMask, GUARD_LINGER, Hotkey, InputGate, InputGateConfig, MaskGeometry, MaskPlan,
+    MaskSource, MaskStyle, Masker, MissingSource, NormalizedRect, Outline, PendingWindow, PixelRect, PolicyEdit,
+    PolicyError, PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicy,
+    PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionKind, RegionMask, Reveal, RevealFor, RevealTarget,
+    RuleMode, RuleScope, ScreenGuard, ScreenGuards, SensitiveAppPreset, Shield, SourceFault, Unavailable,
+    WindowIdentity, WindowScope, paint_region_preview, staleness_limit,
 };
 pub use window_picker::{
     FallbackAppEntry, FallbackAppSource, PickError, PickOptions, PickOutcome, PickedWindow, PickerCancellation,
     PickerFallback, PortalWindowLensFallback, collect_picker_fallback, discover_fallback_apps,
-    discover_fallback_apps_from, pick_window, pick_window_on_ghost, resolve_sway_overlay_click,
-    resolve_window_at_point,
+    discover_fallback_apps_from, discover_installed_desktop_apps, pick_window, pick_window_on_ghost,
+    resolve_sway_overlay_click, resolve_window_at_point,
 };
 pub use window_tracking::{
     BracketError, CaptureSpan, FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason,

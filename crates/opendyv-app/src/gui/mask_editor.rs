@@ -173,7 +173,9 @@ impl MaskEditor {
         if !self.screen.wants_border() {
             return;
         }
-        self.screen.check(ctx, panel.session_display(), launcher.dry_run);
+        if !launcher.ghost {
+            self.screen.check(ctx, panel.session_display(), launcher.dry_run);
+        }
         let handle = match panel.policy(cli) {
             Access::Ready(policy) => Some(policy.handle().clone()),
             Access::Waiting | Access::Failed => None,
@@ -219,7 +221,9 @@ impl MaskEditor {
         self.undo.retain(|(profile, step)| *profile == active && current(&state, step));
         self.saved_ids = policy.saved_region_ids();
         let reveals = policy.reveals();
-        self.screen.check(ui.ctx(), session.clone(), launcher.dry_run);
+        if !launcher.ghost {
+            self.screen.check(ui.ctx(), session.clone(), launcher.dry_run);
+        }
         let mut step = self.toolbar(ui, &state, display.as_deref(), launcher, session);
         let on_screen = self.screen.ui(ui, policy.handle(), self.kind(), launcher.ghost);
         step = step.or_else(|| on_screen.map(|rect| self.new_zone(rect, &state)));
@@ -347,6 +351,9 @@ impl MaskEditor {
             (Snapshot::Ready(_), true) => Some(SHARING_HIDES.to_owned()),
             (Snapshot::Failed(error), _) => Some(format!("Cannot take a snapshot: {error}")),
             (Snapshot::Taking(..), _) => Some("Taking a snapshot…".into()),
+            (Snapshot::None, _) if launcher.ghost => {
+                Some("Drag to draw a mask zone over the ghost desktop layout.".into())
+            }
             (Snapshot::None, _) => Some("Drag to draw a mask zone. Take a snapshot to see your screen here.".into()),
             _ => None,
         };

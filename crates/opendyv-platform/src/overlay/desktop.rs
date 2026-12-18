@@ -791,6 +791,7 @@ mod tests {
             let subscriber = tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::DEBUG)
                 .with_ansi(false)
+                .without_time()
                 .with_writer(logs_bg)
                 .finish();
             tracing::subscriber::with_default(subscriber, || {
@@ -874,7 +875,19 @@ mod tests {
         assert!(output.contains("overlay_presented"), "expected overlay_presented debug event, got: {output}");
         assert!(output.contains("local surface submission"), "log must distinguish local submission from scanout");
         assert!(!output.contains(secret), "overlay log must never leak annotation text");
-        assert!(!output.contains("321") && !output.contains("456"), "overlay log must never leak coordinates");
+        let sanitized: Vec<&str> = output
+            .split_whitespace()
+            .filter(|token| {
+                !["revision_to_present_ms=", "raster_ms=", "present_ms=", "dirty_pixels="].iter().any(|prefix| {
+                    token.strip_prefix(prefix).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                })
+            })
+            .collect();
+        let sanitized = sanitized.join(" ");
+        assert!(
+            !sanitized.contains("321") && !sanitized.contains("456"),
+            "overlay log must never leak coordinates: {sanitized}"
+        );
     }
 
     #[test]

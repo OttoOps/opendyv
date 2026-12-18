@@ -11,8 +11,9 @@ use opendyv_auth::sanitize_diagnostic_text;
 use opendyv_platform::{
     AppMatch, FallbackAppEntry, FallbackAppSource, H264ScreenCapturer, LensScope, LensTarget, PendingWindow, PickError,
     PickOptions, PickOutcome, PickedWindow, PickerFallback, PolicyEdit, PrivacyPolicyState, RuleMode, RuleScope,
-    Shield, WindowSnapshot, WindowSource, WindowTrackingCapability, collect_picker_fallback, discover_fallback_apps,
-    pick_window, probe_window_tracking, resolve_sway_overlay_click, session_window_tracker, staleness_limit,
+    Shield, WindowSnapshot, WindowSource, WindowTrackingCapability, collect_picker_fallback,
+    discover_installed_desktop_apps, pick_window, probe_window_tracking, resolve_sway_overlay_click,
+    session_window_tracker, staleness_limit,
 };
 
 use super::preferences::{Access, LOCK, Panel, Policy};
@@ -69,6 +70,7 @@ enum PickWorker {
     GhostPreview {
         displayed: Option<Arc<WindowSnapshot>>,
         woke: bool,
+        started_at: Instant,
         pending_click: Option<PendingGhostClick>,
     },
 }
@@ -192,7 +194,7 @@ impl DesktopNames {
         if thread::Builder::new()
             .name("opendyv-desktop-names".into())
             .spawn(move || {
-                let names = desktop_name_index(&discover_fallback_apps());
+                let names = desktop_name_index(&discover_installed_desktop_apps());
                 let _ = tx.send(names);
                 ctx.request_repaint();
             })
@@ -339,13 +341,19 @@ impl AppPicker {
 
         if picker_ctx.ghost {
             if picker_ctx.active && picker_ctx.has_ghost_preview {
-                self.worker = PickWorker::GhostPreview { displayed: None, woke: false, pending_click: None };
+                self.worker = PickWorker::GhostPreview {
+                    displayed: None,
+                    woke: false,
+                    started_at: Instant::now(),
+                    pending_click: None,
+                };
                 self.notice =
                     Some("Click a window in the ghost preview to target it (Esc or right-click to cancel).".into());
             } else {
                 self.windows_open = true;
                 self.notice = Some(
-                    "Connect with video to click windows in the ghost preview, or use the running-windows list.".into(),
+                    "Connect with video to click windows in the ghost preview, or connect to view ghost windows."
+                        .into(),
                 );
             }
             ctx.request_repaint();
@@ -407,15 +415,31 @@ impl AppPicker {
         ui.ctx().request_repaint_after(LIVE_REPAINT_INTERVAL);
 
         let max_age = staleness_limit(session.fps).max(Duration::from_millis(750));
+        if session.window_source.is_none() {
+            self.worker = PickWorker::Idle;
+            self.apply_pick_outcome(PickOutcome::Ambiguous {
+                reason: "ghost desktop window tracking is unavailable for this session".into(),
+            });
+            return;
+        }
         let live_snapshot = session.provider.latest_windows();
+        let mut align_error: Option<&'static str> = None;
         let (displayed, verifying_click) = match &mut self.worker {
-            PickWorker::GhostPreview { displayed, woke, pending_click } => {
+            PickWorker::GhostPreview { displayed, woke, started_at, pending_click } => {
                 if displayed.is_none() {
-                    if let Some(snap) = live_snapshot.as_ref()
-                        && !snap.is_failed()
-                        && snap.check_fresh(Instant::now(), max_age).is_ok()
-                    {
-                        *displayed = Some(Arc::clone(snap));
+                    if let Some(snap) = live_snapshot.as_ref() {
+                        if snap.is_failed() {
+                            align_error = Some("ghost window tracking disconnected or failed; try again");
+                        } else if snap.check_fresh(Instant::now(), max_age).is_ok() {
+                            *displayed = Some(Arc::clone(snap));
+                        } else if started_at.elapsed() >= max_age {
+                            align_error = Some("ghost window tracking is stale; try again");
+                        } else if !*woke {
+                            *woke = true;
+                            session.wake_windows();
+                        }
+                    } else if started_at.elapsed() >= max_age {
+                        align_error = Some("ghost window tracking did not respond; try again");
                     } else if !*woke {
                         *woke = true;
                         session.wake_windows();
@@ -425,6 +449,11 @@ impl AppPicker {
             }
             _ => return,
         };
+        if let Some(reason) = align_error {
+            self.worker = PickWorker::Idle;
+            self.apply_pick_outcome(PickOutcome::Ambiguous { reason: reason.into() });
+            return;
+        }
 
         if verifying_click {
             self.resolve_pending_ghost_click(ui.ctx(), session);
@@ -582,8 +611,8 @@ impl AppPicker {
     }
 
     /// Polls background picker/fallback/desktop-name threads and syncs live/disconnected window
-    /// tracking watchers.
-    pub fn poll(&mut self, ctx: &egui::Context, session: Option<&LauncherPolicy>, active: bool) {
+    /// tracking watchers. In `--ghost` mode, never starts a host `DisconnectedMonitor`.
+    pub fn poll(&mut self, ctx: &egui::Context, session: Option<&LauncherPolicy>, active: bool, ghost: bool) {
         self.desktop_names.poll();
         if let FallbackLoad::Loading(rx) = &self.fallback {
             match rx.try_recv() {
@@ -631,6 +660,9 @@ impl AppPicker {
         let need_windows = self.windows_open || self.is_picking() || self.confirmation.is_some();
         if let Some(session) = session {
             session.set_watching_windows(need_windows);
+            self.disconnected = None;
+        } else if ghost {
+            // Never query host desktop windows when running in --ghost mode.
             self.disconnected = None;
         } else if need_windows {
             #[cfg(test)]
@@ -853,10 +885,20 @@ impl AppPicker {
             ui.colored_label(ui.visuals().error_fg_color, "Save failed. Retry it in Preferences.");
         }
 
-        let live_snapshot: Option<(WindowSource, WindowSnapshot)> = self.resolve_snapshot(session.as_deref());
-        let unavailable_reason = self.tracking_unavailable_reason(session.as_deref());
+        let live_snapshot: Option<(WindowSource, WindowSnapshot)> =
+            self.resolve_snapshot(session.as_deref(), picker_ctx.ghost);
+        let unavailable_reason = self.tracking_unavailable_reason(session.as_deref(), picker_ctx.ghost);
 
         if let Some(reason) = unavailable_reason {
+            if picker_ctx.ghost {
+                ui.colored_label(ui.visuals().warn_fg_color, "Ghost window tracking unavailable");
+                ui.small(&reason);
+                if let Some(session) = &session {
+                    session.wake_windows();
+                    ui.ctx().request_repaint_after(LIVE_REPAINT_INTERVAL);
+                }
+                return;
+            }
             self.ensure_fallback_loaded(ui.ctx(), reason);
             self.render_fallback_body(ui, &mut policy, &state, picker_ctx, command);
             return;
@@ -1661,15 +1703,33 @@ impl AppPicker {
         });
     }
 
-    fn resolve_snapshot(&self, session: Option<&LauncherPolicy>) -> Option<(WindowSource, WindowSnapshot)> {
-        #[cfg(test)]
-        if let Some((source, snap)) = &self.test_snapshot {
-            return Some((*source, snap.clone()));
+    fn resolve_snapshot(
+        &self,
+        session: Option<&LauncherPolicy>,
+        ghost: bool,
+    ) -> Option<(WindowSource, WindowSnapshot)> {
+        if !ghost {
+            #[cfg(test)]
+            if let Some((source, snap)) = &self.test_snapshot {
+                return Some((*source, snap.clone()));
+            }
         }
         if let Some(session) = session {
             let source = session.window_source?;
             let snap = session.provider.latest_windows()?;
+            if snap.is_failed() {
+                return None;
+            }
+            if ghost || session.is_ghost {
+                let max_age = staleness_limit(session.fps).max(Duration::from_millis(750));
+                if snap.check_fresh(Instant::now(), max_age).is_err() {
+                    return None;
+                }
+            }
             return Some((source, (*snap).clone()));
+        }
+        if ghost {
+            return None;
         }
         let reading = self.disconnected.as_ref()?.reading()?;
         let source = reading.0?;
@@ -1677,20 +1737,40 @@ impl AppPicker {
         Some((source, snap))
     }
 
-    fn tracking_unavailable_reason(&self, session: Option<&LauncherPolicy>) -> Option<String> {
-        #[cfg(test)]
-        if self.test_snapshot.is_some() {
-            return None;
-        }
-        if let Some(session) = session {
-            if session.window_source.is_some() {
+    fn tracking_unavailable_reason(&self, session: Option<&LauncherPolicy>, ghost: bool) -> Option<String> {
+        if !ghost {
+            #[cfg(test)]
+            if self.test_snapshot.is_some() {
                 return None;
             }
-            return Some(if session.is_ghost {
-                "ghost desktop window tracking is unavailable for this session".into()
-            } else {
-                "this compositor does not expose global window geometry or click-to-target selection".into()
-            });
+        }
+        if let Some(session) = session {
+            if session.window_source.is_none() {
+                return Some(if session.is_ghost || ghost {
+                    "ghost desktop window tracking is unavailable for this session".into()
+                } else {
+                    "this compositor does not expose global window geometry or click-to-target selection".into()
+                });
+            }
+            if session.is_ghost || ghost {
+                let Some(snap) = session.provider.latest_windows() else {
+                    return Some("ghost desktop window tracking is unavailable for this session".into());
+                };
+                if snap.is_failed() {
+                    return Some(
+                        "ghost desktop window tracking disconnected or failed; never falling back to host windows"
+                            .into(),
+                    );
+                }
+                let max_age = staleness_limit(session.fps).max(Duration::from_millis(750));
+                if snap.check_fresh(Instant::now(), max_age).is_err() {
+                    return Some("ghost desktop window tracking is stale; waiting for a fresh ghost snapshot".into());
+                }
+            }
+            return None;
+        }
+        if ghost {
+            return Some("Connect the ghost session to view or pick windows inside the ghost desktop.".into());
         }
         let (_, capability, _) = self.disconnected.as_ref()?.reading()?;
         match capability {

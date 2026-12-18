@@ -1258,6 +1258,7 @@ pub struct DesktopCommandExecutor {
     picture: Mutex<Option<PictureSize>>,
     signal_keys: SignalKeys,
     released_lens_pauses: AtomicU64,
+    user_takeover: AtomicBool,
     _curtain: Option<Arc<CurtainHook>>,
     _lens_hook: Option<Arc<LensReleaseHook>>,
     _lens_input: Option<LensInputGuard>,
@@ -1455,6 +1456,7 @@ impl DesktopCommandExecutor {
                 }
             });
             privacy.provider.policy().on_curtain_raised(&hook);
+            privacy.provider.on_takeover_started(&hook);
             hook
         });
 
@@ -1510,6 +1512,7 @@ impl DesktopCommandExecutor {
             picture: Mutex::new(None),
             signal_keys: SignalKeys::new(tty),
             released_lens_pauses: AtomicU64::new(initial_pauses),
+            user_takeover: AtomicBool::new(false),
             _curtain: curtain,
             _lens_hook: lens_hook,
             _lens_input: lens_input,
@@ -1530,6 +1533,7 @@ impl DesktopCommandExecutor {
             picture: Mutex::new(None),
             signal_keys: SignalKeys::new(None),
             released_lens_pauses: AtomicU64::new(0),
+            user_takeover: AtomicBool::new(false),
             _curtain: None,
             _lens_hook: None,
             _lens_input: None,
@@ -1588,6 +1592,33 @@ impl DesktopCommandExecutor {
     /// outside the lens or its focused window is refused, and `inspect` reports the lens.
     pub fn lens(&self) -> Option<Arc<LensSlot>> {
         self.gate.as_ref().map(|gate| Arc::clone(gate.lens()))
+    }
+
+    /// Pauses agent input while a local user takes over ghost desktop control (#170), releasing
+    /// any currently held agent keys and mouse buttons while keeping privacy redaction active.
+    pub async fn begin_user_takeover(&self) -> Result<(), PlatformError> {
+        self.user_takeover.store(true, Ordering::Release);
+        if let Some(gate) = &self.gate {
+            gate.provider().begin_takeover();
+        }
+        self.cancel_owned_input().await;
+        self.release_all().await
+    }
+
+    /// Hands ghost desktop control back to the agent (#170), recording a focus-settle barrier so
+    /// the next agent command waits for a fresh post-hand-back window snapshot before acting.
+    pub fn end_user_takeover(&self) {
+        if let Some(gate) = &self.gate {
+            gate.sent();
+            gate.provider().end_takeover();
+        }
+        self.user_takeover.store(false, Ordering::Release);
+    }
+
+    /// Whether agent input is currently paused for local user takeover.
+    pub fn is_user_takeover(&self) -> bool {
+        self.user_takeover.load(Ordering::Acquire)
+            || self.gate.as_ref().is_some_and(|gate| gate.provider().is_takeover_active())
     }
 
     fn has_live_input_driver(&self) -> bool {
@@ -1923,7 +1954,14 @@ impl DesktopCommandExecutor {
                 Ok(approval) => Some(approval),
                 Err(err) => return self.refused(cmd, Err(err)).await,
             },
-            None => None,
+            None => {
+                if cmd.kind != CommandKind::Release && self.is_user_takeover() {
+                    return self
+                        .refused(cmd, Err(PlatformError::Input("ghost desktop is under user takeover".into())))
+                        .await;
+                }
+                None
+            }
         };
 
         if self.config.dry_run || self.backend == InputBackendKind::DryRun {
@@ -2111,7 +2149,7 @@ impl DesktopCommandExecutor {
     async fn await_windows(&self, consent: &Consent, cancellation: Option<&tokio::sync::watch::Receiver<bool>>) {
         let Some(gate) = &self.gate else { return };
         let Some((after, deadline)) = gate.windows_due(consent) else { return };
-        while gate.windows_taken_at().is_some_and(|taken| taken < after)
+        while (gate.windows_taken_at().is_some_and(|taken| taken < after) || gate.hand_back_keyframe_pending())
             && Instant::now() < deadline
             && !is_command_cancelled(cancellation)
         {

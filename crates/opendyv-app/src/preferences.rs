@@ -292,6 +292,12 @@ impl LauncherMasks {
     /// Adds the zones to a starting session's policy, before it masks a frame.
     pub(crate) fn apply(&self, policy: &PrivacyPolicyHandle) -> Result<(), PolicyRefusal> {
         policy.share_guards(&self.1);
+        self.apply_regions_only(policy)
+    }
+
+    /// Adds the launcher's session-only region masks without sharing host desktop screen guards,
+    /// keeping isolated ghost sessions decoupled from host `$XDG_RUNTIME_DIR` guard files.
+    pub(crate) fn apply_regions_only(&self, policy: &PrivacyPolicyHandle) -> Result<(), PolicyRefusal> {
         for region in self.regions() {
             policy.update(PolicyEdit::AddRegion(region), PolicyOrigin::Session)?;
         }

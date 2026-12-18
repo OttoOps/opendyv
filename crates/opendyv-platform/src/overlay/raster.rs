@@ -47,6 +47,11 @@ impl Annotations {
         self.updated_at
     }
 
+    pub(crate) fn has_drawables(&mut self) -> bool {
+        self.refresh();
+        !self.drawables.is_empty()
+    }
+
     pub(crate) fn paint(&mut self, rgba: &mut [u8], width: usize, height: usize, picture: (usize, usize)) {
         self.refresh();
         if self.drawables.is_empty() || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {

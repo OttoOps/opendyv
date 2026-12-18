@@ -772,3 +772,17 @@ async fn the_tools_stay_up_while_the_display_is_read_again() {
     assert!(harness.find("Draw on screen").is_none());
     assert!(harness.find("Checking whether this desktop can draw on screen…").is_some(), "a first check says so");
 }
+
+#[test]
+fn ghost_mask_editor_never_probes_host_displays_and_keeps_ghost_prompt() {
+    let mut harness = Harness::before(CliPrivacy::default());
+    harness.editor.screen.probe = screen::Probe::None;
+    harness.launcher.ghost = true;
+    let _ = harness.frame(vec![]);
+    let _ = harness.frame(vec![]);
+    assert!(
+        matches!(harness.editor.screen.probe, screen::Probe::None),
+        "ghost mask editor must never probe host displays"
+    );
+    assert!(harness.find("Drag to draw a mask zone over the ghost desktop layout.").is_some());
+}

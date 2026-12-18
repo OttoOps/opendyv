@@ -33,6 +33,7 @@ pub(super) struct PreferencesAction {
 #[derive(Default)]
 pub(super) struct Panel {
     pub open: bool,
+    ghost: bool,
     badge: badge::Badge,
     drafts: Vec<SaveDraft>,
     live: Option<LauncherSlot>,
@@ -48,8 +49,8 @@ struct SaveDraft {
 }
 
 impl Panel {
-    pub fn new(masks: Arc<LauncherMasks>) -> Self {
-        Self { masks, ..Self::default() }
+    pub fn new(masks: Arc<LauncherMasks>, ghost: bool) -> Self {
+        Self { masks, ghost, ..Self::default() }
     }
 
     pub fn bind(&mut self, live: Option<LauncherSlot>) {
@@ -100,10 +101,10 @@ impl Panel {
                 };
                 let masks = &self.masks;
                 let drafts = &mut self.drafts;
-                match self
-                    .editor
-                    .get_or_insert_with(|| Editor::load_with_drafts(preferences_path()?, cli, live, masks, drafts))
-                {
+                let ghost = self.ghost;
+                match self.editor.get_or_insert_with(|| {
+                    Editor::load_with_drafts(preferences_path()?, cli, live, ghost, masks, drafts)
+                }) {
                     Ok(editor) => {
                         actions = editor.ui(ui, cli);
                     }
@@ -211,10 +212,10 @@ impl Panel {
         };
         let masks = &self.masks;
         let drafts = &mut self.drafts;
-        match self
-            .editor
-            .get_or_insert_with(|| Editor::load_with_drafts(preferences_path()?, cli, live.as_ref(), masks, drafts))
-        {
+        let ghost = self.ghost;
+        match self.editor.get_or_insert_with(|| {
+            Editor::load_with_drafts(preferences_path()?, cli, live.as_ref(), ghost, masks, drafts)
+        }) {
             Ok(editor) => Access::Ready(Policy { editor, cli }),
             Err(_) => Access::Failed,
         }
@@ -326,8 +327,9 @@ impl Panel {
         masks: Arc<LauncherMasks>,
     ) -> Self {
         let session = live.as_ref().map(|slot| Arc::clone(slot.get().expect("a bound session")));
-        let editor = Editor::load(path, cli, session.as_ref(), &masks);
-        Self { live, editor: Some(editor), masks, ..Self::default() }
+        let ghost = session.as_ref().is_some_and(|s| s.is_ghost);
+        let editor = Editor::load(path, cli, session.as_ref(), ghost, &masks);
+        Self { live, ghost, editor: Some(editor), masks, ..Self::default() }
     }
 
     #[cfg(test)]
@@ -365,6 +367,7 @@ struct Fields {
 struct Editor {
     path: PathBuf,
     session: Option<Arc<LauncherPolicy>>,
+    ghost: bool,
     window_source: OnceLock<Option<opendyv_platform::WindowSource>>,
     saved: Preferences,
     unsaved_from: Option<Preferences>,
@@ -379,15 +382,17 @@ impl Editor {
         path: PathBuf,
         cli: &CliPrivacy,
         live: Option<&Arc<LauncherPolicy>>,
+        ghost: bool,
         masks: &Arc<LauncherMasks>,
     ) -> Result<Self> {
-        Self::load_with_drafts(path, cli, live, masks, &mut Vec::new())
+        Self::load_with_drafts(path, cli, live, ghost, masks, &mut Vec::new())
     }
 
     fn load_with_drafts(
         path: PathBuf,
         cli: &CliPrivacy,
         live: Option<&Arc<LauncherPolicy>>,
+        ghost: bool,
         masks: &Arc<LauncherMasks>,
         drafts: &mut Vec<SaveDraft>,
     ) -> Result<Self> {
@@ -428,10 +433,19 @@ impl Editor {
                 }
             }
         };
+        let window_source = if let Some(session) = live {
+            OnceLock::from(session.window_source)
+        } else if ghost {
+            // Ghost sessions track only their own isolated Sway compositor; never probe host windows.
+            OnceLock::from(cfg!(target_os = "linux").then_some(opendyv_platform::WindowSource::Sway))
+        } else {
+            OnceLock::default()
+        };
         Ok(Self {
             path,
             session: live.cloned(),
-            window_source: live.map(|session| OnceLock::from(session.window_source)).unwrap_or_default(),
+            ghost,
+            window_source,
             saved,
             unsaved_from,
             handle,
@@ -522,7 +536,11 @@ impl Editor {
             .show(ui, |ui| match fields.section {
                 Section::Profiles => fields.profiles(ui, &state, &self.saved),
                 Section::Applications => {
+                    let ghost = self.ghost;
                     let source = *self.window_source.get_or_init(|| {
+                        if ghost {
+                            return cfg!(target_os = "linux").then_some(opendyv_platform::WindowSource::Sway);
+                        }
                         let probe = opendyv_platform::probe_window_tracking();
                         probe.source.filter(|_| probe.capability == opendyv_platform::WindowTrackingCapability::Full)
                     });
