@@ -815,17 +815,18 @@ pub enum OpaqueMaskMode {
     /// regressions.
     OpaqueOrFullFiducial { allowed_label_boxes: Vec<PixelBox>, pattern: Pattern, tolerance: u8, saw_fiducial: bool },
     /// Reverse transition mode while re-engaging an output-wide shield (for example bringing an
-    /// unowned decoy back onto a Sway workspace under App Lens): pre-move frames must match the
-    /// full unmasked fiducial grid (`160/160` cells) and are only accepted while
-    /// `fiducial_cutoff_at` is unset or `decoded.first_rtp_at <= cutoff`; once the shield engages
-    /// (or once `first_rtp_at > cutoff`), every frame must strictly satisfy
-    /// [`assert_opaque_masked_output`] without partial leaks, delayed shielding, or regressions.
+    /// unowned decoy back onto a Sway workspace under App Lens): pre-trigger frames must match the
+    /// full unmasked fiducial grid (`160/160` cells) and are only accepted when
+    /// `decoded.first_rtp_at <= fiducial_cutoff_at` (recorded before triggering the move); once
+    /// the shield engages or once `first_rtp_at > fiducial_cutoff_at`, every frame must strictly
+    /// satisfy [`assert_opaque_masked_output`] without partial leaks, delayed shielding, or
+    /// regressions.
     FullFiducialToOpaque {
         allowed_label_boxes: Vec<PixelBox>,
         pattern: Pattern,
         tolerance: u8,
         saw_opaque: bool,
-        fiducial_cutoff_at: Option<Instant>,
+        fiducial_cutoff_at: Instant,
     },
 }
 
@@ -873,16 +874,6 @@ impl ProtectedVideoGuard {
     /// Sets the per-frame opaque mask enforcement mode (strict, spotlight, transition to full fiducial, or off).
     pub fn set_opaque_mask_mode(&self, mode: Option<OpaqueMaskMode>) {
         *self.opaque_mask_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
-    }
-
-    /// Sets the RTP arrival cutoff on an active [`OpaqueMaskMode::FullFiducialToOpaque`] transition
-    /// (preserving `saw_opaque`). Any frame transmitted after `cutoff` (`first_rtp_at > cutoff`)
-    /// must already be opaque-shielded and may not remain an unmasked fiducial frame.
-    pub fn set_reshield_cutoff(&self, cutoff: Instant) {
-        let mut guard = self.opaque_mask_mode.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(OpaqueMaskMode::FullFiducialToOpaque { fiducial_cutoff_at, .. }) = guard.as_mut() {
-            *fiducial_cutoff_at = Some(cutoff);
-        }
     }
 
     pub fn inspector(&self) -> VideoFrameInspector {
@@ -951,18 +942,16 @@ impl ProtectedVideoGuard {
                     } else if assert_opaque_masked_output(decoded.rgb, allowed_label_boxes).is_ok() {
                         *saw_opaque = true;
                         checked_opaque_frames.fetch_add(1, Ordering::AcqRel);
-                    } else if fiducial_cutoff_at.is_none_or(|cutoff| decoded.first_rtp_at <= cutoff)
+                    } else if decoded.first_rtp_at <= *fiducial_cutoff_at
                         && assert_full_fiducial_cells(decoded.rgb, pattern, *tolerance).is_ok()
                     {
-                        // Frame transmitted before the unowned window became visible on the workspace.
-                    } else if let Some(cutoff) = *fiducial_cutoff_at
-                        && decoded.first_rtp_at > cutoff
-                    {
+                        // Frame already transmitted on the wire before the reshield move began.
+                    } else if decoded.first_rtp_at > *fiducial_cutoff_at {
                         let opaque_err = assert_opaque_masked_output(decoded.rgb, allowed_label_boxes).unwrap_err();
                         anyhow::bail!(
-                            "{}: frame transmitted +{:?} after decoy became visible was not opaque-shielded ({opaque_err})",
+                            "{}: frame transmitted +{:?} after reshield move started was not opaque-shielded ({opaque_err})",
                             frame_ctx(),
-                            decoded.first_rtp_at.saturating_duration_since(cutoff),
+                            decoded.first_rtp_at.saturating_duration_since(*fiducial_cutoff_at),
                         );
                     } else {
                         let fiducial_err = assert_full_fiducial_cells(decoded.rgb, pattern, *tolerance).unwrap_err();
@@ -1364,24 +1353,21 @@ mod tests {
         assert!(check_rgba(&off_center_partial).is_err());
         assert!(check_rgba(&black).is_err());
 
-        // Reverse transition (`FullFiducialToOpaque`) must accept clean fiducial before cutoff,
-        // reject any partial non-magenta frame during transition, reject a full-fiducial frame
-        // transmitted AFTER `fiducial_cutoff_at`, and reject regressing back to unshielded
-        // fiducial once opaque.
+        // Reverse transition (`FullFiducialToOpaque`) must accept clean fiducial at or before
+        // `fiducial_cutoff_at`, reject any partial non-magenta frame during transition, reject a
+        // full-fiducial frame transmitted AFTER `fiducial_cutoff_at`, and reject regressing back
+        // to unshielded fiducial once opaque.
         let cutoff = Instant::now();
         guard.set_opaque_mask_mode(Some(OpaqueMaskMode::FullFiducialToOpaque {
             allowed_label_boxes: vec![label_box],
             pattern: Pattern::new(w as u32, h as u32).unwrap(),
             tolerance: 32,
             saw_opaque: false,
-            fiducial_cutoff_at: None,
+            fiducial_cutoff_at: cutoff,
         }));
         check_rgba_at(&fiducial, cutoff).unwrap();
         assert!(check_rgba_at(&partial_leak, cutoff).is_err());
         assert!(check_rgba_at(&off_center_partial, cutoff).is_err());
-        guard.set_reshield_cutoff(cutoff);
-        // Pre-cutoff fiducial frame is still accepted; post-cutoff fiducial frame fails!
-        check_rgba_at(&fiducial, cutoff).unwrap();
         assert!(check_rgba_at(&fiducial, cutoff + std::time::Duration::from_millis(1)).is_err());
         check_rgba_at(&black, cutoff + std::time::Duration::from_millis(2)).unwrap();
         check_rgba_at(&black, cutoff + std::time::Duration::from_millis(3)).unwrap();
