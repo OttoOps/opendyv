@@ -1249,6 +1249,12 @@ impl SessionPrivacy {
         &self.provider
     }
 
+    pub(crate) fn wake_windows(&self) {
+        if let Some(windows) = &self._windows {
+            windows.control.wake();
+        }
+    }
+
     /// The input gate's view of this policy, which shares the capture's mask provider.
     pub(crate) fn input(&self, fps: u32) -> InputPrivacy {
         InputPrivacy {
