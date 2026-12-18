@@ -4,6 +4,10 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use opendyv_auth::{AuthSource, Credentials, resolve_credentials};
+use opendyv_platform::{
+    AppMatch, AppPolicyMode, AppRule, InputGate, Lens, PolicyEdit, PrivacyPolicyState, RegionKind, RegionMask,
+    RuleMode, RuleScope, Shield,
+};
 use opendyv_protocol::{ClientEvent, CloseReason, CommandKind, MAX_EVENT_BYTES, SafetyOutcome};
 use semver::Version;
 use serde::Serialize;
@@ -12,22 +16,30 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::preferences::PrivacyDiagnostics;
+use crate::preferences::{LauncherSlot, PrivacyDiagnostics, PrivacyOptions};
+use crate::privacy_args::{AppField, LensChoice, parse_app, parse_hotkey, parse_rect, parse_region, parse_title};
 use crate::runner::{
-    ConfirmHandler, ConfirmResponse, RunOptions, SessionEvent, SessionHooks, ShutdownReason, command_kind_label,
-    run_with_hooks,
+    ConfirmHandler, ConfirmResponse, RunOptions, SessionEvent, SessionHooks, SessionPrivacy, ShutdownReason,
+    command_kind_label, run_with_hooks,
 };
 use crate::update::{self, Installed, check};
 use crate::{DoctorReport, collect_diagnostics, inspect_doctor_auth};
 
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE: usize = 8 * MAX_EVENT_BYTES;
+const MAX_MCP_PRIVACY_ITEMS: usize = 64;
 
 fn tools() -> Value {
     let none = json!({"type":"object","properties":{},"additionalProperties":false});
+    let string_list = json!({"type":"array","items":{"type":"string"},"maxItems":MAX_MCP_PRIVACY_ITEMS});
+    let enable_only = json!({"type":"boolean","const":true});
     json!({"tools":[
         {"name":"opendyv_doctor","description":"Check local platform and sign-in readiness.",
          "inputSchema":none},
+        {"name":"opendyv_privacy_status",
+         "description":"Return a read-only sanitized summary of active privacy enforcement for this MCP server.",
+         "inputSchema":none,
+         "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
         {"name":"opendyv_update_check",
          "description":"Look up the latest opendyv release and say how this installation updates.",
          "inputSchema":none,"annotations":{"readOnlyHint":true,"openWorldHint":true}},
@@ -40,11 +52,27 @@ fn tools() -> Value {
              update instructions. Restart the MCP server afterwards to run the new version.",
          "inputSchema":none,
          "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}},
-        {"name":"skydive_task","description":"Run one Skydive desktop task. Can control the desktop unless started with --dry-run.",
+        {"name":"skydive_task",
+         "description":"Run one Skydive desktop task. Can control the desktop unless started with --dry-run. Optional \
+             privacy restrictions can only tighten this session and never weaken local rules or CLI locks.",
          "inputSchema":{"type":"object","properties":{
              "prompt":{"type":"string","minLength":1,"maxLength":MAX_EVENT_BYTES,"pattern":r"\S",
                  "description":format!("The encoded Skydive event must fit in {MAX_EVENT_BYTES} bytes.")},
-             "timeout_secs":{"type":"number","exclusiveMinimum":0}
+             "timeout_secs":{"type":"number","exclusiveMinimum":0},
+             "privacy":{"type":"object","properties":{
+                 "deny_apps":string_list,
+                 "deny_titles":string_list,
+                 "mask_regions":string_list,
+                 "spotlight":{"type":"string"},
+                 "deny_hotkeys":string_list,
+                 "confirm_on_app_switch":enable_only,
+                 "confirm_on_password_field":enable_only,
+                 "confirm_on_terminal_type":enable_only,
+                 "mask_unknown_windows":enable_only,
+                 "mask_self":enable_only,
+                 "redact_secret_patterns":enable_only,
+                 "curtain":enable_only
+             },"additionalProperties":false}
          },"required":["prompt"],"additionalProperties":false}}
     ]})
 }
@@ -52,29 +80,161 @@ fn tools() -> Value {
 struct TaskArgs {
     prompt: String,
     deadline: Option<Instant>,
+    mcp_edits: Vec<PolicyEdit>,
+}
+
+fn parse_string_list<'a>(value: &'a Value, err: &'static str) -> Result<Vec<&'a str>, &'static str> {
+    let items = value.as_array().ok_or(err)?;
+    if items.len() > MAX_MCP_PRIVACY_ITEMS {
+        return Err(err);
+    }
+    items.iter().map(|item| item.as_str().ok_or(err)).collect()
+}
+
+fn parse_enable_only(value: &Value) -> Result<(), &'static str> {
+    if value.as_bool() == Some(true) { Ok(()) } else { Err("MCP privacy toggles may only enable restrictions (true)") }
+}
+
+fn parse_mcp_privacy(value: &Value) -> Result<Vec<PolicyEdit>, &'static str> {
+    const INVALID: &str = "Invalid MCP privacy restrictions; only additive session-scoped restrictions are allowed";
+    let obj = value.as_object().ok_or(INVALID)?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "deny_apps"
+                | "deny_titles"
+                | "mask_regions"
+                | "spotlight"
+                | "deny_hotkeys"
+                | "confirm_on_app_switch"
+                | "confirm_on_password_field"
+                | "confirm_on_terminal_type"
+                | "mask_unknown_windows"
+                | "mask_self"
+                | "redact_secret_patterns"
+                | "curtain"
+        ) {
+            return Err(INVALID);
+        }
+    }
+    let mut edits = Vec::new();
+    if let Some(apps) = obj.get("deny_apps") {
+        for (n, raw) in parse_string_list(apps, INVALID)?.into_iter().enumerate() {
+            let app = parse_app(raw).map_err(|_| INVALID)?;
+            let fields = app.field.map_or(AppField::ALL.to_vec(), |field| vec![field]);
+            for field in fields {
+                edits.push(PolicyEdit::AddAppRule(AppRule {
+                    enabled: true,
+                    id: format!("mcp-deny-app-{}-{}", n + 1, field.name()),
+                    label: String::new(),
+                    mode: RuleMode::Deny,
+                    matcher: field.matcher(&app.value),
+                    scope: RuleScope::Session,
+                }));
+            }
+        }
+    }
+    if let Some(titles) = obj.get("deny_titles") {
+        for (n, raw) in parse_string_list(titles, INVALID)?.into_iter().enumerate() {
+            let glob = parse_title(raw).map_err(|_| INVALID)?;
+            edits.push(PolicyEdit::AddAppRule(AppRule {
+                enabled: true,
+                id: format!("mcp-deny-title-{}", n + 1),
+                label: String::new(),
+                mode: RuleMode::Deny,
+                matcher: AppMatch { title_glob: Some(glob), ..AppMatch::default() },
+                scope: RuleScope::Session,
+            }));
+        }
+    }
+    if let Some(regions) = obj.get("mask_regions") {
+        for (n, raw) in parse_string_list(regions, INVALID)?.into_iter().enumerate() {
+            let (rect, label) = parse_region(raw).map_err(|_| INVALID)?;
+            edits.push(PolicyEdit::AddRegion(RegionMask {
+                id: format!("mcp-mask-region-{}", n + 1),
+                label,
+                kind: RegionKind::Exclude,
+                display: None,
+                rect,
+                enabled: true,
+                scope: RuleScope::Session,
+            }));
+        }
+    }
+    if let Some(spotlight) = obj.get("spotlight") {
+        let raw = spotlight.as_str().ok_or(INVALID)?;
+        let rect = parse_rect(raw).map_err(|_| INVALID)?;
+        edits.push(PolicyEdit::AddRegion(RegionMask {
+            id: "mcp-spotlight".into(),
+            label: String::new(),
+            kind: RegionKind::Spotlight,
+            display: None,
+            rect,
+            enabled: true,
+            scope: RuleScope::Session,
+        }));
+    }
+    if let Some(hotkeys) = obj.get("deny_hotkeys") {
+        for raw in parse_string_list(hotkeys, INVALID)? {
+            let chord = parse_hotkey(raw).map_err(|_| INVALID)?;
+            edits.push(PolicyEdit::AddDeniedHotkey(chord));
+        }
+    }
+    for (key, gate) in [
+        ("confirm_on_app_switch", InputGate::ConfirmOnAppSwitch),
+        ("confirm_on_password_field", InputGate::ConfirmOnPasswordField),
+        ("confirm_on_terminal_type", InputGate::ConfirmOnTerminalType),
+    ] {
+        if let Some(val) = obj.get(key) {
+            parse_enable_only(val)?;
+            edits.push(PolicyEdit::SetInputGate(gate, true));
+        }
+    }
+    for (key, shield) in [
+        ("redact_secret_patterns", Shield::RedactSecretPatterns),
+        ("mask_unknown_windows", Shield::MaskUnknownWindows),
+        ("mask_self", Shield::MaskSelf),
+    ] {
+        if let Some(val) = obj.get(key) {
+            parse_enable_only(val)?;
+            edits.push(PolicyEdit::SetShield(shield, true));
+        }
+    }
+    if let Some(curtain) = obj.get("curtain") {
+        parse_enable_only(curtain)?;
+        edits.push(PolicyEdit::SetCurtain(true));
+    }
+    Ok(edits)
 }
 
 impl TaskArgs {
-    fn parse(args: &Value) -> Option<Self> {
-        if args.as_object()?.keys().any(|key| !matches!(key.as_str(), "prompt" | "timeout_secs")) {
-            return None;
+    fn parse(args: &Value) -> Result<Self, &'static str> {
+        const EXPECTED: &str = "Expected prompt, optional positive timeout_secs, and optional privacy restrictions";
+        let obj = args.as_object().ok_or(EXPECTED)?;
+        if obj.keys().any(|key| !matches!(key.as_str(), "prompt" | "timeout_secs" | "privacy")) {
+            return Err(EXPECTED);
         }
-        let prompt = args["prompt"].as_str()?;
+        let prompt = obj.get("prompt").and_then(Value::as_str).ok_or(EXPECTED)?;
         if prompt.trim().is_empty() || prompt.len() > MAX_EVENT_BYTES {
-            return None;
+            return Err(EXPECTED);
         }
-        ClientEvent::text_prompt(prompt).to_wire_bytes().ok()?;
-        let deadline = match args.get("timeout_secs") {
+        ClientEvent::text_prompt(prompt).to_wire_bytes().map_err(|_| EXPECTED)?;
+        let deadline = match obj.get("timeout_secs") {
             None => None,
             Some(value) => {
-                let secs = value.as_f64()?;
+                let secs = value.as_f64().ok_or(EXPECTED)?;
                 if !secs.is_finite() || secs <= 0.0 {
-                    return None;
+                    return Err(EXPECTED);
                 }
-                Some(Instant::now().checked_add(Duration::try_from_secs_f64(secs).ok()?)?)
+                let duration = Duration::try_from_secs_f64(secs).map_err(|_| EXPECTED)?;
+                Some(Instant::now().checked_add(duration).ok_or(EXPECTED)?)
             }
         };
-        Some(Self { prompt: prompt.into(), deadline })
+        let mcp_edits = match obj.get("privacy") {
+            None => Vec::new(),
+            Some(privacy) => parse_mcp_privacy(privacy)?,
+        };
+        Ok(Self { prompt: prompt.into(), deadline, mcp_edits })
     }
 }
 
@@ -210,10 +370,18 @@ impl Summary {
                 self.executed_commands += 1;
                 format!("starting {}", command_kind_label(&kind))
             }
-            SessionEvent::CommandResult { kind, ok, .. } => {
+            SessionEvent::CommandResult { kind, ok, error, .. } => {
                 if !ok {
                     self.failed_commands += 1;
-                    if kind == CommandKind::Confirm {
+                    if kind == CommandKind::Confirm
+                        || matches!(
+                            error.as_deref(),
+                            Some(
+                                "blocked_by_privacy_policy:confirmation_denied"
+                                    | "blocked_by_privacy_policy:confirmation_unavailable"
+                            )
+                        )
+                    {
                         self.outcome = "denied";
                     }
                 } else if matches!(kind, CommandKind::Stop | CommandKind::Hangup) {
@@ -255,6 +423,8 @@ struct Active {
     id: Value,
     stop: Stop,
     prompts: Arc<Elicitation>,
+    policy_slot: LauncherSlot,
+    privacy: PrivacyOptions,
     job: Job,
 }
 
@@ -271,6 +441,7 @@ impl Active {
         let (tx, mut rx) = watch::channel(None);
         let prompts = Arc::new(Elicitation::default());
         let summary = Arc::new(Mutex::new(Summary::default()));
+        let policy_slot = LauncherSlot::default();
         let observe = {
             let output = output.clone();
             let summary = summary.clone();
@@ -295,6 +466,10 @@ impl Active {
         if let Some(ghost) = &mut opts.ghost {
             ghost.preview = Default::default();
         }
+        opts.privacy.mcp_edits.extend(args.mcp_edits);
+        opts.privacy.omit_stderr_labels = true;
+        opts.privacy.launcher_policy = Some(Arc::clone(&policy_slot));
+        let privacy = opts.privacy.clone();
         opts.initial_prompt = Some(args.prompt);
         let timeout = tx.clone();
         let shutdown = Box::pin(async move {
@@ -325,7 +500,7 @@ impl Active {
             };
             output.tool(&request_id, json!(*summary), summary.outcome != "finished");
         });
-        Self { id, stop: tx, prompts, job }
+        Self { id, stop: tx, prompts, policy_slot, privacy, job }
     }
 }
 
@@ -338,18 +513,136 @@ async fn session(opts: RunOptions, hooks: SessionHooks, shutdown: Shutdown, outp
     run_with_hooks(opts, credentials, Some(hooks), shutdown).await
 }
 
-async fn doctor(output: Output, id: Value) {
+async fn doctor(output: Output, id: Value, privacy_options: PrivacyOptions) {
     #[cfg(target_os = "macos")]
     let platform = collect_diagnostics();
     #[cfg(not(target_os = "macos"))]
     let Ok(platform) = tokio::task::spawn_blocking(collect_diagnostics).await else {
         return output.error(&id, -32603, "Could not collect diagnostics");
     };
-    let Ok(privacy) = tokio::task::spawn_blocking(PrivacyDiagnostics::inspect).await else {
+    let Ok(privacy) =
+        tokio::task::spawn_blocking(move || PrivacyDiagnostics::inspect_with_options(&privacy_options)).await
+    else {
         return output.error(&id, -32603, "Could not inspect privacy preferences");
     };
     let auth = inspect_doctor_auth(|creds| output.remember(creds)).await;
     output.tool(&id, DoctorReport::new(platform, auth, privacy).to_mcp_json(), false);
+}
+
+fn privacy_status_from_state(
+    state: &PrivacyPolicyState,
+    lens_choice: Option<&LensChoice>,
+    live_lens: Option<&Lens>,
+    fail_closed: bool,
+    release_pending: bool,
+    session_active: bool,
+    dry_run: bool,
+) -> Value {
+    let now = std::time::Instant::now();
+    let policy = state.policy();
+    let has_app_rules = policy.app_rules.iter().any(|rule| rule.is_active(now)) || !policy.presets.is_empty();
+    let has_region_masks = policy.regions.iter().any(|region| region.enabled && region.scope.is_active(now));
+    let has_spotlight = policy
+        .regions
+        .iter()
+        .any(|region| region.enabled && region.kind == RegionKind::Spotlight && region.scope.is_active(now));
+    let has_denied_hotkeys = !policy.input_gates.denied_hotkeys.is_empty();
+    let has_cli_locks = !state.locks().is_empty() || lens_choice.is_some();
+    let app_policy_mode = match policy.app_policy_mode {
+        AppPolicyMode::Denylist => "denylist",
+        AppPolicyMode::Allowlist => "allowlist",
+    };
+    let lens = match live_lens {
+        Some(lens) if lens.is_paused() => "paused",
+        Some(lens) if lens.is_unanchored() => "watch_only",
+        Some(_) => "active",
+        None => match lens_choice {
+            Some(choice) if choice.is_portal() => "watch_only",
+            Some(_) => "configured",
+            None => "none",
+        },
+    };
+    json!({
+        "policy_valid": true,
+        "session_active": session_active,
+        "dry_run": dry_run,
+        "curtain_active": state.curtain_active() || fail_closed || release_pending,
+        "fail_closed": fail_closed,
+        "app_policy_mode": app_policy_mode,
+        "has_app_rules": has_app_rules,
+        "has_region_masks": has_region_masks,
+        "has_spotlight": has_spotlight,
+        "has_denied_hotkeys": has_denied_hotkeys,
+        "has_cli_locks": has_cli_locks,
+        "lens": lens,
+        "shields": {
+            "mask_self": policy.shields.mask_self,
+            "mask_notifications": policy.shields.mask_notifications,
+            "mask_password_fields": policy.shields.mask_password_fields,
+            "redact_secret_patterns": policy.shields.redact_secret_patterns,
+            "mask_unknown_windows": policy.shields.mask_unknown_windows,
+            "blank_on_screen_lock": policy.shields.blank_on_screen_lock,
+            "mute_mic_on_curtain": policy.shields.mute_mic_on_curtain,
+        },
+        "input_gates": {
+            "confirm_on_app_switch": policy.input_gates.confirm_on_app_switch,
+            "confirm_on_password_field": policy.input_gates.confirm_on_password_field,
+            "confirm_on_terminal_type": policy.input_gates.confirm_on_terminal_type,
+        },
+    })
+}
+
+async fn privacy_status(
+    output: Output,
+    id: Value,
+    active_slot: Option<LauncherSlot>,
+    privacy_options: PrivacyOptions,
+    session_active: bool,
+    dry_run: bool,
+) {
+    if let Some(live) = active_slot.as_ref().and_then(|slot| slot.get()) {
+        let state = live.provider.policy().load();
+        let fail_closed = live.provider.health().fail_closed().is_some();
+        let release_pending = live.provider.lens().release_pending();
+        let live_lens = live.provider.lens().load();
+        let data = privacy_status_from_state(
+            &state,
+            privacy_options.lens.as_ref(),
+            live_lens.as_deref(),
+            fail_closed,
+            release_pending,
+            true,
+            dry_run,
+        );
+        return output.tool(&id, data, false);
+    }
+    let lens_choice = privacy_options.lens.clone();
+    let Ok(resolved) = tokio::task::spawn_blocking(move || SessionPrivacy::effective_policy(&privacy_options)).await
+    else {
+        return output.error(&id, -32603, "Could not inspect privacy enforcement");
+    };
+    match resolved {
+        Ok(handle) => {
+            let state = handle.load();
+            let data =
+                privacy_status_from_state(&state, lens_choice.as_ref(), None, false, false, session_active, dry_run);
+            output.tool(&id, data, false);
+        }
+        Err(err) => {
+            output.tool(
+                &id,
+                json!({
+                    "policy_valid": false,
+                    "session_active": session_active,
+                    "dry_run": dry_run,
+                    "curtain_active": true,
+                    "fail_closed": true,
+                    "error": err.to_string(),
+                }),
+                true,
+            );
+        }
+    }
 }
 
 fn installed() -> Version {
@@ -490,6 +783,7 @@ struct Server {
     initialized: bool,
     active: Option<Active>,
     doctor: Option<Job>,
+    privacy_status: Option<Job>,
     upkeep: Option<Upkeep>,
     restart: Option<Version>,
 }
@@ -554,7 +848,24 @@ impl Server {
                         if self.doctor.is_some() {
                             return output.error(id, -32000, "Diagnostics busy");
                         }
-                        self.doctor = Some(Box::pin(doctor(output.clone(), id.clone())));
+                        self.doctor = Some(Box::pin(doctor(output.clone(), id.clone(), self.options.privacy.clone())));
+                    }
+                    Some("opendyv_privacy_status") if args == &empty => {
+                        if self.privacy_status.is_some() {
+                            return output.error(id, -32000, "Privacy status busy");
+                        }
+                        let (active_slot, privacy_options, session_active) = match &self.active {
+                            Some(active) => (Some(Arc::clone(&active.policy_slot)), active.privacy.clone(), true),
+                            None => (None, self.options.privacy.clone(), false),
+                        };
+                        self.privacy_status = Some(Box::pin(privacy_status(
+                            output.clone(),
+                            id.clone(),
+                            active_slot,
+                            privacy_options,
+                            session_active,
+                            self.options.dry_run,
+                        )));
                     }
                     Some(name @ ("opendyv_update_check" | "opendyv_update")) if args == &empty => {
                         if self.upkeep.is_some() {
@@ -571,8 +882,9 @@ impl Server {
                         output.tool(id, data, error);
                     }
                     Some("skydive_task") => {
-                        let Some(args) = TaskArgs::parse(args) else {
-                            return output.error(id, -32602, "Expected prompt and optional positive timeout_secs");
+                        let args = match TaskArgs::parse(args) {
+                            Ok(args) => args,
+                            Err(msg) => return output.error(id, -32602, msg),
                         };
                         if self.active.is_some() {
                             return output.error(id, -32000, "Session busy");
@@ -624,6 +936,7 @@ async fn serve<F: Future<Output = Result<()>> + 'static>(
         initialized: false,
         active: None,
         doctor: None,
+        privacy_status: None,
         upkeep: None,
         restart: None,
     };
@@ -645,6 +958,7 @@ async fn serve<F: Future<Output = Result<()>> + 'static>(
             _ = failure.changed() => break Err(anyhow::anyhow!("MCP output queue full")),
             _ = async { server.active.as_mut().unwrap().job.as_mut().await }, if server.active.is_some() => server.active = None,
             _ = async { server.doctor.as_mut().unwrap().as_mut().await }, if server.doctor.is_some() => server.doctor = None,
+            _ = async { server.privacy_status.as_mut().unwrap().as_mut().await }, if server.privacy_status.is_some() => server.privacy_status = None,
             installed = async { server.upkeep.as_mut().unwrap().job.as_mut().await }, if server.upkeep.is_some() => {
                 server.upkeep = None;
                 server.restart = installed.or(server.restart.take());
@@ -665,7 +979,7 @@ async fn serve<F: Future<Output = Result<()>> + 'static>(
             }
         }
     };
-    wind_down(server.active.take(), server.doctor.take(), server.upkeep.take()).await;
+    wind_down(server.active.take(), server.doctor.take(), server.privacy_status.take(), server.upkeep.take()).await;
     drop(server);
     result?;
     write.await
@@ -673,7 +987,7 @@ async fn serve<F: Future<Output = Result<()>> + 'static>(
 
 /// Interrupts an update before waiting on the task and the doctor, whose teardown can take long
 /// enough for the update to replace the binary.
-async fn wind_down(active: Option<Active>, doctor: Option<Job>, upkeep: Option<Upkeep>) {
+async fn wind_down(active: Option<Active>, doctor: Option<Job>, privacy_status: Option<Job>, upkeep: Option<Upkeep>) {
     let upkeep = upkeep.map(|mut upkeep| {
         upkeep.cancel.take();
         upkeep.job
@@ -684,6 +998,9 @@ async fn wind_down(active: Option<Active>, doctor: Option<Job>, upkeep: Option<U
     }
     if let Some(doctor) = doctor {
         doctor.await;
+    }
+    if let Some(privacy_status) = privacy_status {
+        privacy_status.await;
     }
     if let Some(job) = upkeep {
         job.await;
@@ -824,7 +1141,7 @@ mod tests {
         let doctor: Job = Box::pin(async move {
             let _ = update_stopped.await;
         });
-        timeout(Duration::from_secs(5), wind_down(None, Some(doctor), Some(upkeep)))
+        timeout(Duration::from_secs(5), wind_down(None, Some(doctor), None, Some(upkeep)))
             .await
             .expect("the update ran on while the doctor's teardown was awaited");
     }
@@ -957,5 +1274,679 @@ mod tests {
         for case in ["cancel", "eof", "timeout", "hold-cancel", "hold-eof"] {
             exercise(case).await;
         }
+    }
+
+    struct StaticTracker(Vec<opendyv_platform::WindowInfo>);
+
+    impl opendyv_platform::WindowTracker for StaticTracker {
+        fn capability(&self) -> opendyv_platform::WindowTrackingCapability {
+            opendyv_platform::WindowTrackingCapability::Full
+        }
+
+        fn query(&self) -> Result<opendyv_platform::WindowQuery, String> {
+            Ok(opendyv_platform::WindowQuery {
+                taken_at: std::time::Instant::now(),
+                capability: opendyv_platform::WindowTrackingCapability::Full,
+                windows: self.0.clone(),
+                shown_workspaces: Vec::new(),
+                focus_known: true,
+                popups_known: true,
+            })
+        }
+    }
+
+    fn synthetic_window(
+        id: u64,
+        app_id: &str,
+        title: &str,
+        bounds: (i32, i32, u32, u32),
+        focused: bool,
+    ) -> opendyv_platform::WindowInfo {
+        opendyv_platform::WindowInfo {
+            id: opendyv_platform::WindowId(id),
+            app_id: Some(app_id.into()),
+            title: Some(title.into()),
+            bounds: opendyv_platform::WindowRect::new(bounds.0, bounds.1, bounds.2, bounds.3),
+            z_index: id as u32,
+            is_visible: true,
+            is_focused: focused,
+            ..opendyv_platform::WindowInfo::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn privacy_status_reports_effective_enforcement_without_sensitive_metadata() {
+        use std::collections::BTreeMap;
+
+        use opendyv_platform::{NormalizedRect, PrivacyPolicy, PrivacyProfile};
+
+        use crate::preferences::Preferences;
+
+        let profile = PrivacyProfile::try_from("PrivateVaultProfile".to_owned()).unwrap();
+        let mut policy = PrivacyPolicy::default();
+        policy.app_rules.push(AppRule {
+            enabled: true,
+            id: "saved-vault-rule".into(),
+            label: "MyBankRule".into(),
+            mode: RuleMode::Deny,
+            matcher: AppMatch {
+                app_id: Some("org.example.SecretBank".into()),
+                title_glob: Some("*SecretStatement*".into()),
+                ..AppMatch::default()
+            },
+            scope: RuleScope::Persistent,
+        });
+        policy.regions.push(RegionMask {
+            id: "saved-secret-region".into(),
+            label: "TopSecretRegion".into(),
+            kind: RegionKind::Exclude,
+            display: None,
+            rect: NormalizedRect::new(0.0, 0.0, 0.25, 0.25).unwrap(),
+            enabled: true,
+            scope: RuleScope::Persistent,
+        });
+        policy.secret_patterns = serde_json::from_value(json!([{"literal": "SYNTHETIC_SECRET_PATTERN_999"}])).unwrap();
+
+        let mut opts = options(&["--deny-hotkeys", "ctrl+shift+q", "--confirm-on-terminal-type"]);
+        opts.privacy.preferences =
+            Some(Preferences { active_profile: profile.clone(), profiles: BTreeMap::from([(profile, policy)]) });
+
+        let (mut writer, input) = duplex(8192);
+        let (output, response) = duplex(8192);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve(opts, BufReader::new(input), output, |_, _, _, _| async { panic!("unexpected session") });
+        let client = async {
+            send(
+                &mut writer,
+                json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            )
+            .await;
+            read(&mut lines).await;
+            send(&mut writer, json!({"method":"notifications/initialized"})).await;
+
+            // Rejects any arguments (read-only tool).
+            send(
+                &mut writer,
+                json!({"id":2,"method":"tools/call","params":{"name":"opendyv_privacy_status","arguments":{"curtain_active":false}}}),
+            )
+            .await;
+            assert_eq!(read(&mut lines).await["error"]["code"], -32602);
+
+            // Returns sanitized active enforcement summary.
+            send(&mut writer, json!({"id":3,"method":"tools/call","params":{"name":"opendyv_privacy_status"}})).await;
+            let raw_line = lines.next_line().await.unwrap().unwrap();
+            for forbidden in [
+                "PrivateVaultProfile",
+                "saved-vault-rule",
+                "MyBankRule",
+                "org.example.SecretBank",
+                "SecretStatement",
+                "saved-secret-region",
+                "TopSecretRegion",
+                "SYNTHETIC_SECRET_PATTERN_999",
+                "ctrl+shift+q",
+            ] {
+                assert!(!raw_line.contains(forbidden), "privacy status leaked {forbidden:?}: {raw_line}");
+            }
+            let msg: Value = serde_json::from_str(&raw_line).unwrap();
+            assert_eq!(msg["result"]["isError"], false);
+            let data = &msg["result"]["structuredContent"];
+            assert_eq!(data["policy_valid"], true);
+            assert_eq!(data["session_active"], false);
+            assert_eq!(data["curtain_active"], false);
+            assert_eq!(data["fail_closed"], false);
+            assert_eq!(data["has_app_rules"], true);
+            assert_eq!(data["has_region_masks"], true);
+            assert_eq!(data["has_spotlight"], false);
+            assert_eq!(data["has_denied_hotkeys"], true);
+            assert_eq!(data["has_cli_locks"], true);
+            assert_eq!(data["lens"], "none");
+            assert_eq!(data["input_gates"]["confirm_on_terminal_type"], true);
+            assert!(data.get("active_profile").is_none());
+            assert!(data.get("preferences").is_none());
+            drop(writer);
+        };
+        let (server, ()) = tokio::join!(run, client);
+        server.unwrap();
+
+        // Conflicting CLI flags fail closed in opendyv_privacy_status.
+        let mut bad = options(&["--privacy-profile", "Single-App", "--allow-app", "org.example.Editor"]);
+        bad.privacy.preferences = Some(Preferences::default());
+        let (mut writer, input) = duplex(8192);
+        let (output, response) = duplex(8192);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve(bad, BufReader::new(input), output, |_, _, _, _| async { panic!("unexpected session") });
+        let client = async {
+            send(
+                &mut writer,
+                json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            )
+            .await;
+            read(&mut lines).await;
+            send(&mut writer, json!({"method":"notifications/initialized"})).await;
+            send(&mut writer, json!({"id":2,"method":"tools/call","params":{"name":"opendyv_privacy_status"}})).await;
+            let msg = read(&mut lines).await;
+            assert_eq!(msg["result"]["isError"], true);
+            let data = &msg["result"]["structuredContent"];
+            assert_eq!(data["policy_valid"], false);
+            assert_eq!(data["curtain_active"], true);
+            assert_eq!(data["fail_closed"], true);
+            assert!(data["error"].as_str().unwrap().contains("--allow-app"));
+            drop(writer);
+        };
+        let (server, ()) = tokio::join!(run, client);
+        server.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_local_confirm_gates_route_through_elicitation_and_deny_when_unsupported_or_declined() {
+        use opendyv_protocol::parse_dsl_line;
+
+        use crate::preferences::Preferences;
+        use crate::runner::tests::run_mock_privacy_session;
+
+        for (case, flags, elicit, dry_run, expected_outcome, expected_prompt) in [
+            (
+                "terminal-approve",
+                &["--confirm-on-terminal-type"][..],
+                true,
+                false,
+                "finished",
+                Some("Allow the next action to type into a terminal?"),
+            ),
+            (
+                "terminal-decline",
+                &["--confirm-on-terminal-type"][..],
+                true,
+                false,
+                "denied",
+                Some("Allow the next action to type into a terminal?"),
+            ),
+            ("terminal-unsupported", &["--confirm-on-terminal-type"][..], false, false, "denied", None),
+            (
+                "terminal-dry-run",
+                &["--dry-run", "--confirm-on-terminal-type", "--deny-app", "org.example.SecretVault"][..],
+                true,
+                true,
+                "cancelled",
+                None,
+            ),
+            (
+                "app-switch-approve",
+                &["--confirm-on-app-switch"][..],
+                true,
+                false,
+                "finished",
+                Some("Allow the next action to switch to another app?"),
+            ),
+            ("app-switch-unsupported", &["--confirm-on-app-switch"][..], false, false, "denied", None),
+        ] {
+            let (mut client, input) = duplex(8192);
+            let (output, response) = duplex(8192);
+            let mut lines = BufReader::new(response).lines();
+            let mut opts = options(flags);
+            opts.privacy.preferences = Some(Preferences::default());
+            let results_holder = Arc::new(Mutex::new(Vec::new()));
+            let results_sink = Arc::clone(&results_holder);
+            let run = serve(opts, BufReader::new(input), output, move |opts, hooks, shutdown, _| {
+                let results_sink = Arc::clone(&results_sink);
+                async move {
+                    let windows = vec![
+                        synthetic_window(1, "org.example.Editor", "Private-Editor-Title", (0, 0, 600, 600), true),
+                        synthetic_window(
+                            2,
+                            "org.gnome.Terminal",
+                            "Secret-Terminal-ProdDB",
+                            (700, 100, 600, 400),
+                            false,
+                        ),
+                        synthetic_window(
+                            3,
+                            "org.example.SecretVault",
+                            "Top-Secret-Vault-Window",
+                            (1400, 100, 400, 400),
+                            false,
+                        ),
+                    ];
+                    let windows = if case.starts_with("terminal") {
+                        vec![
+                            synthetic_window(1, "org.example.Editor", "Private-Editor-Title", (0, 0, 600, 600), false),
+                            synthetic_window(
+                                2,
+                                "org.gnome.Terminal",
+                                "Secret-Terminal-ProdDB",
+                                (700, 100, 600, 400),
+                                true,
+                            ),
+                            synthetic_window(
+                                3,
+                                "org.example.SecretVault",
+                                "Top-Secret-Vault-Window",
+                                (1400, 100, 400, 400),
+                                false,
+                            ),
+                        ]
+                    } else {
+                        windows
+                    };
+                    let batch = if case == "terminal-dry-run" {
+                        vec![
+                            parse_dsl_line("type SyntheticPasswordText!99").unwrap(),
+                            parse_dsl_line("click 1500,200").unwrap(),
+                            CommandBody::empty(CommandKind::TaskFinish),
+                        ]
+                    } else if case.starts_with("terminal") {
+                        vec![
+                            parse_dsl_line("type SyntheticPasswordText!99").unwrap(),
+                            CommandBody::empty(CommandKind::TaskFinish),
+                        ]
+                    } else {
+                        vec![
+                            parse_dsl_line("type hello").unwrap(),
+                            parse_dsl_line("click 800,200").unwrap(),
+                            CommandBody::empty(CommandKind::TaskFinish),
+                        ]
+                    };
+                    let (results, _, _) = run_mock_privacy_session(
+                        opts,
+                        hooks,
+                        shutdown,
+                        Ok(Box::new(StaticTracker(windows))),
+                        batch,
+                        dry_run,
+                        false,
+                    )
+                    .await?;
+                    *results_sink.lock().unwrap() = results;
+                    Ok(())
+                }
+            });
+            let drive = async {
+                let capabilities = if elicit { json!({"elicitation":{}}) } else { json!({}) };
+                send(
+                    &mut client,
+                    json!({"method":"initialize","id":1,"params":{"protocolVersion":"2025-06-18","capabilities":capabilities}}),
+                )
+                .await;
+                read(&mut lines).await;
+                send(&mut client, json!({"method":"notifications/initialized"})).await;
+                send(
+                    &mut client,
+                    json!({"method":"tools/call","id":"task","params":{"name":"skydive_task","arguments":{"prompt":"run"},"_meta":{"progressToken":1}}}),
+                )
+                .await;
+                let mut asked = false;
+                loop {
+                    let raw = lines.next_line().await.unwrap().unwrap();
+                    for forbidden in [
+                        "Private-Editor-Title",
+                        "Secret-Terminal-ProdDB",
+                        "Top-Secret-Vault-Window",
+                        "org.gnome.Terminal",
+                        "org.example.SecretVault",
+                        "SyntheticPasswordText!99",
+                    ] {
+                        assert!(!raw.contains(forbidden), "{case}: MCP leaked {forbidden:?}: {raw}");
+                    }
+                    let msg: Value = serde_json::from_str(&raw).unwrap();
+                    if msg["id"] == "task" {
+                        assert_eq!(msg["result"]["structuredContent"]["outcome"], expected_outcome, "{case}: {msg}");
+                        assert_eq!(asked, expected_prompt.is_some(), "{case}");
+                        break;
+                    }
+                    if msg["method"] == "elicitation/create" {
+                        asked = true;
+                        assert_eq!(msg["params"]["message"].as_str(), expected_prompt, "{case}");
+                        assert_eq!(msg["params"]["requestedSchema"]["properties"]["approve"]["default"], false);
+                        let approve = case.ends_with("approve");
+                        let reply = if approve {
+                            json!({"id":msg["id"],"result":{"action":"accept","content":{"approve":true}}})
+                        } else {
+                            json!({"id":msg["id"],"result":{"action":"decline"}})
+                        };
+                        send(&mut client, reply).await;
+                    }
+                }
+                drop(client);
+            };
+            let (result, ()) = timeout(Duration::from_secs(5), async { tokio::join!(run, drive) }).await.unwrap();
+            result.unwrap();
+            let results = results_holder.lock().unwrap();
+            match case {
+                "terminal-approve" => assert!(results[0].ok && results[1].ok, "{results:?}"),
+                "terminal-decline" => {
+                    assert_eq!(results[0].error.as_deref(), Some("blocked_by_privacy_policy:confirmation_denied"));
+                }
+                "terminal-unsupported" => {
+                    assert_eq!(results[0].error.as_deref(), Some("blocked_by_privacy_policy:confirmation_unavailable"));
+                }
+                "terminal-dry-run" => {
+                    assert!(results[0].ok, "dry run simulates confirmation without prompting: {results:?}");
+                    assert_eq!(
+                        results[1].error.as_deref(),
+                        Some("blocked_by_privacy_policy:denied_app"),
+                        "dry run still blocks denied apps"
+                    );
+                }
+                "app-switch-approve" => assert!(results[0].ok && results[1].ok && results[2].ok, "{results:?}"),
+                "app-switch-unsupported" => {
+                    assert!(results[0].ok);
+                    assert_eq!(results[1].error.as_deref(), Some("blocked_by_privacy_policy:confirmation_unavailable"));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_session_privacy_tightens_only_preserves_isolation_and_reflects_live_curtain_and_lens() {
+        use opendyv_platform::{LensScope, LensTarget, PictureSize, WindowId, WindowRect};
+        use opendyv_protocol::parse_dsl_line;
+
+        use crate::preferences::Preferences;
+        use crate::runner::tests::run_mock_privacy_session;
+
+        let mut opts = options(&["--mask-region", "0,0,0.2,0.2:CliZone"]);
+        opts.privacy.preferences = Some(Preferences::default());
+
+        let (bound_tx, bound_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let bound_tx = Arc::new(Mutex::new(Some(bound_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let (mut client, input) = duplex(8192);
+        let (output, response) = duplex(8192);
+        let mut lines = BufReader::new(response).lines();
+        let prompts_sink = Arc::clone(&sent_prompts);
+        let run = serve(opts, BufReader::new(input), output, move |opts, hooks, shutdown, _| {
+            let call = call_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let bound_tx = Arc::clone(&bound_tx);
+            let release_rx = Arc::clone(&release_rx);
+            let prompts_sink = Arc::clone(&prompts_sink);
+            async move {
+                let display = opendyv_platform::DisplayInfo {
+                    id: 0,
+                    name: "Synthetic".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_factor: 1.0,
+                    is_primary: true,
+                };
+                if call == 0 {
+                    let bound = SessionPrivacy::bind(&opts.privacy, Err("no tracker".into()), &display, 4).await?;
+                    // Activate a live lens on the bound session provider to test live lens reporting.
+                    bound
+                        .provider()
+                        .lens()
+                        .show(
+                            LensScope { target: LensTarget::Window(WindowId(7)), children: false },
+                            WindowRect::new(0, 0, 800, 600),
+                            PictureSize { width: 800, height: 600 },
+                        )
+                        .unwrap();
+                    bound_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+                    let rx = release_rx.lock().unwrap().take().unwrap();
+                    let _ = rx.await;
+                    let mut privacy = bound.input(4);
+                    privacy.settle = Duration::ZERO;
+                    let exec = opendyv_platform::DesktopCommandExecutor::new(
+                        opendyv_platform::ExecutorConfig {
+                            dry_run: true,
+                            display,
+                            ghost: None,
+                            force_backend: None,
+                            privacy: Some(privacy),
+                        },
+                        Arc::clone(&hooks.overlay),
+                    )?;
+                    // Prompt "/curtain" must NOT lower the curtain; input inside the lens must be refused with curtain_active.
+                    assert_eq!(opts.initial_prompt.as_deref(), Some("/curtain"));
+                    let res = exec.execute("c0", &parse_dsl_line("click 400,300").unwrap()).await;
+                    assert_eq!(res.error.as_deref(), Some("blocked_by_privacy_policy:curtain_active"));
+                    prompts_sink.lock().unwrap().push(opts.initial_prompt.unwrap());
+                    (hooks.observe)(SessionEvent::TaskFinished { seq: 1 });
+                    Ok(())
+                } else {
+                    // Second session must NOT inherit Task 1's curtain, MCP mask region, or denied hotkey,
+                    // while STILL enforcing CLI --mask-region 0,0,0.2,0.2.
+                    let (results, _, texts) = run_mock_privacy_session(
+                        opts,
+                        hooks,
+                        shutdown,
+                        Err("no tracker".into()),
+                        vec![
+                            parse_dsl_line("click 1000,500").unwrap(),
+                            parse_dsl_line("hotkey ctrl+q").unwrap(),
+                            parse_dsl_line("click 50,50").unwrap(),
+                            CommandBody::empty(CommandKind::TaskFinish),
+                        ],
+                        true,
+                        false,
+                    )
+                    .await?;
+                    assert!(results[0].ok, "Task 1 curtain/MCP region must not bleed: {results:?}");
+                    assert!(results[1].ok, "Task 1 MCP denied hotkey must not bleed: {results:?}");
+                    assert_eq!(
+                        results[2].error.as_deref(),
+                        Some("blocked_by_privacy_policy:masked_region"),
+                        "CLI --mask-region must still apply in Task 2"
+                    );
+                    prompts_sink.lock().unwrap().extend(texts);
+                    Ok(())
+                }
+            }
+        });
+        let drive = async {
+            send(
+                &mut client,
+                json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            )
+            .await;
+            read(&mut lines).await;
+            send(&mut client, json!({"method":"notifications/initialized"})).await;
+
+            // Start Task 1 with MCP session-only restrictions and a "/curtain" prompt.
+            send(
+                &mut client,
+                json!({
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "skydive_task",
+                        "arguments": {
+                            "prompt": "/curtain",
+                            "privacy": {
+                                "curtain": true,
+                                "mask_regions": ["0.5,0,0.5,1:McpZone"],
+                                "deny_hotkeys": ["ctrl+q"]
+                            }
+                        }
+                    }
+                }),
+            )
+            .await;
+            bound_rx.await.unwrap();
+
+            // Query opendyv_privacy_status mid-session: reflects live curtain, MCP restrictions, and active lens.
+            send(&mut client, json!({"id":11,"method":"tools/call","params":{"name":"opendyv_privacy_status"}})).await;
+            let raw = lines.next_line().await.unwrap().unwrap();
+            assert!(!raw.contains("CliZone") && !raw.contains("McpZone") && !raw.contains("ctrl+q"), "{raw}");
+            let status: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(status["id"], 11);
+            let data = &status["result"]["structuredContent"];
+            assert_eq!(data["session_active"], true);
+            assert_eq!(data["curtain_active"], true);
+            assert_eq!(data["has_region_masks"], true);
+            assert_eq!(data["has_denied_hotkeys"], true);
+            assert_eq!(data["has_cli_locks"], true);
+            assert_eq!(data["lens"], "active");
+
+            release_tx.send(()).unwrap();
+            let task1 = read(&mut lines).await;
+            assert_eq!(task1["id"], 10);
+            assert_eq!(task1["result"]["structuredContent"]["outcome"], "finished");
+
+            // After Task 1 ends, MCP restrictions are gone (session isolation).
+            send(&mut client, json!({"id":12,"method":"tools/call","params":{"name":"opendyv_privacy_status"}})).await;
+            let idle = read(&mut lines).await;
+            assert_eq!(idle["id"], 12);
+            let data = &idle["result"]["structuredContent"];
+            assert_eq!(data["session_active"], false);
+            assert_eq!(data["curtain_active"], false);
+            assert_eq!(data["has_region_masks"], true);
+            assert_eq!(data["has_denied_hotkeys"], false);
+            assert_eq!(data["lens"], "none");
+
+            // Start Task 2 without MCP restrictions.
+            send(
+                &mut client,
+                json!({"id":20,"method":"tools/call","params":{"name":"skydive_task","arguments":{"prompt":"second"}}}),
+            )
+            .await;
+            let task2 = read(&mut lines).await;
+            assert_eq!(task2["id"], 20);
+            drop(client);
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async { tokio::join!(run, drive) }).await.unwrap();
+        result.unwrap();
+        assert_eq!(*sent_prompts.lock().unwrap(), ["/curtain", "second"]);
+    }
+
+    #[tokio::test]
+    async fn mcp_clients_cannot_weaken_disable_or_remove_local_rules_or_cli_locks() {
+        use std::collections::BTreeMap;
+
+        use opendyv_platform::{NormalizedRect, PrivacyPolicy, PrivacyProfile};
+
+        use crate::preferences::Preferences;
+
+        // 1. Structural weakening attempts are rejected immediately with -32602 before launching a session.
+        let (mut writer, input) = duplex(8192);
+        let (output, response) = duplex(8192);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve(
+            options(&["--mask-self", "--confirm-on-terminal-type"]),
+            BufReader::new(input),
+            output,
+            |_, _, _, _| async { panic!("weakening request must never launch a session") },
+        );
+        let client = async {
+            send(
+                &mut writer,
+                json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            )
+            .await;
+            read(&mut lines).await;
+            send(&mut writer, json!({"method":"notifications/initialized"})).await;
+
+            for (i, bad_privacy) in [
+                json!(false),
+                json!(null),
+                json!({"confirm_on_app_switch": false}),
+                json!({"confirm_on_password_field": false}),
+                json!({"confirm_on_terminal_type": false}),
+                json!({"mask_unknown_windows": false}),
+                json!({"mask_self": false}),
+                json!({"redact_secret_patterns": false}),
+                json!({"curtain": false}),
+                json!({"allow_apps": ["org.example.Editor"]}),
+                json!({"allow_titles": ["*"]}),
+                json!({"privacy_profile": "Default"}),
+                json!({"profile": "Default"}),
+                json!({"remove_app_rules": ["r1"]}),
+                json!({"remove_regions": ["z1"]}),
+                json!({"reveal": "z1"}),
+                json!({"app_policy_mode": "denylist"}),
+                json!({"mask_style": "opaque_labeled"}),
+                json!({"disable_privacy": true}),
+                json!({"secret_patterns_file": "/etc/passwd"}),
+                json!({"mask_regions": ["not-a-rect"]}),
+                json!({"spotlight": "0,0,2,1"}),
+                json!({"deny_hotkeys": ["not-a-key"]}),
+                json!({"deny_apps": ["title=Vault"]}),
+                json!({"deny_titles": ["   "]}),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = (i + 10) as u64;
+                send(
+                    &mut writer,
+                    json!({"id":id,"method":"tools/call","params":{"name":"skydive_task","arguments":{"prompt":"test","privacy":bad_privacy}}}),
+                )
+                .await;
+                let resp = read(&mut lines).await;
+                assert_eq!(resp["error"]["code"], -32602, "expected -32602 for {bad_privacy}: {resp}");
+            }
+            drop(writer);
+        };
+        let (server, ()) = tokio::join!(run, client);
+        server.unwrap();
+
+        // 2. Policy-layer widening (second spotlight on top of saved spotlight) is refused without leaking saved IDs.
+        let mut policy = PrivacyPolicy::default();
+        policy.regions.push(RegionMask {
+            id: "secret-saved-spotlight-id".into(),
+            label: "SecretSavedSpotlightLabel".into(),
+            kind: RegionKind::Spotlight,
+            display: None,
+            rect: NormalizedRect::new(0.0, 0.0, 0.5, 1.0).unwrap(),
+            enabled: true,
+            scope: RuleScope::Persistent,
+        });
+        let mut opts = options(&[]);
+        opts.privacy.preferences = Some(Preferences {
+            active_profile: PrivacyProfile::Default,
+            profiles: BTreeMap::from([(PrivacyProfile::Default, policy)]),
+        });
+        let (mut writer, input) = duplex(8192);
+        let (output, response) = duplex(8192);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve(opts, BufReader::new(input), output, |opts, _, _, _| async move {
+            let display = opendyv_platform::DisplayInfo {
+                id: 0,
+                name: "Synthetic".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            };
+            SessionPrivacy::bind(&opts.privacy, Err("no tracker".into()), &display, 4).await?;
+            panic!("conflicting MCP spotlight must fail closed")
+        });
+        let client = async {
+            send(
+                &mut writer,
+                json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            )
+            .await;
+            read(&mut lines).await;
+            send(&mut writer, json!({"method":"notifications/initialized"})).await;
+            send(
+                &mut writer,
+                json!({"id":2,"method":"tools/call","params":{"name":"skydive_task","arguments":{"prompt":"widen","privacy":{"spotlight":"0.5,0,0.5,1"}}}}),
+            )
+            .await;
+            let raw = lines.next_line().await.unwrap().unwrap();
+            assert!(!raw.contains("secret-saved-spotlight-id") && !raw.contains("SecretSavedSpotlightLabel"), "{raw}");
+            let resp: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(resp["result"]["isError"], true);
+            assert_eq!(resp["result"]["structuredContent"]["outcome"], "error");
+            assert!(
+                resp["result"]["structuredContent"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("only add session-scoped restrictions")
+            );
+            drop(writer);
+        };
+        let (server, ()) = tokio::join!(run, client);
+        server.unwrap();
     }
 }

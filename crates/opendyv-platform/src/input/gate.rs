@@ -3241,6 +3241,62 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn inspect_reports_lens_geometry_and_omits_denied_window_and_display_metadata() {
+            let mut policy = PrivacyPolicy::default();
+            policy.app_rules.push(AppRule {
+                enabled: true,
+                id: "secret-bank".into(),
+                label: "SecretBankRuleLabel".into(),
+                mode: RuleMode::Deny,
+                matcher: AppMatch { app_id: Some("org.example.SecretBank".into()), ..AppMatch::default() },
+                scope: RuleScope::Persistent,
+            });
+            let display = crate::DisplayInfo { name: "Secret-Display-Monitor-999".into(), ..test_display() };
+            let gated = Gated::build(policy, false, move |mut config, overlay, factory| {
+                config.display = display;
+                DesktopCommandExecutor::new_with_driver_factory(config, overlay, factory, CoordMode::X11I16)
+            });
+            let denied = WindowInfo {
+                id: WindowId(99),
+                app_id: Some("org.example.SecretBank".into()),
+                wm_class: Some("SecretBankClass".into()),
+                title: Some("Private Bank Account 4242".into()),
+                bounds: WindowRect::new(0, 0, 1920, 1080),
+                z_index: 2,
+                is_visible: true,
+                is_focused: true,
+                ..WindowInfo::default()
+            };
+            gated.show(vec![editor(), denied]);
+            let slot = gated.exec.lens().unwrap();
+            let os = std::env::consts::OS;
+            let forbidden = [
+                "Secret-Display-Monitor-999",
+                "org.example.SecretBank",
+                "SecretBankClass",
+                "Private Bank Account 4242",
+                "SecretBankRuleLabel",
+                "org.example.Editor",
+            ];
+            let check = |output: Option<String>, expected: String| {
+                let text = output.expect("inspect returned output");
+                assert_eq!(text, expected);
+                for secret in forbidden {
+                    assert!(!text.contains(secret), "inspect leaked {secret:?}: {text:?}");
+                }
+            };
+            check(gated.line("inspect").await.output, format!("display=1920x1080 os={os}"));
+            slot.show(EDITOR_ID, editor().bounds, frame(1000, 800)).unwrap();
+            check(gated.line("inspect").await.output, format!("display=1000x800 os={os} lens=active"));
+            slot.reshape(WindowRect::new(200, 120, 320, 240), frame(640, 480)).unwrap();
+            check(gated.line("inspect").await.output, format!("display=640x480 os={os} lens=active"));
+            slot.pause(LensPause::Hidden).unwrap();
+            check(gated.line("inspect").await.output, format!("display=none os={os} lens=paused"));
+            slot.show_portal_window(frame(800, 600)).unwrap();
+            check(gated.line("inspect").await.output, format!("display=800x600 os={os} lens=watch_only"));
+        }
+
+        #[tokio::test]
         async fn a_lens_that_changes_after_a_command_was_mapped_refuses_the_rest_of_it() {
             let drag = drag(Some((10.0, 10.0)), (400.0, 300.0));
             for change in [

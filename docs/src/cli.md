@@ -894,18 +894,33 @@ Set `--ghost-size` and any `--launch` commands at registration. The programs
 you launch still have access to your home directory, even in a dry run.
 
 The server reads one JSON-RPC message per line on stdin, writes replies and
-notifications to stdout and logs to stderr. It offers five tools.
+notifications to stdout and logs to stderr. It offers six tools.
 
 - `opendyv_doctor` takes no arguments and returns the
-  [doctor JSON report](#opendyv-doctor), with `privacy.preferences` and
-  `privacy.active_profile` left out. You can call it during a task.
+  [doctor JSON report](#opendyv-doctor) with the server's privacy flags applied
+  and `privacy.preferences` and `privacy.active_profile` left out. You can call
+  it during a task.
+- `opendyv_privacy_status` takes no arguments and returns a read-only sanitized
+  summary of active privacy enforcement (`policy_valid`, `session_active`,
+  `dry_run`, `curtain_active`, `fail_closed`, `app_policy_mode`,
+  `has_app_rules`, `has_region_masks`, `has_spotlight`, `has_denied_hotkeys`,
+  `has_cli_locks`, `lens`, `shields` and `input_gates`). It omits profile names,
+  preferences paths, rule or region names, window titles and custom secret
+  patterns. You can call it during a task to see live curtain, fail-closed,
+  lens and session-restriction state.
 - `opendyv_update_check`, `opendyv_update_dismiss` and `opendyv_update`
   take no arguments and act on the binary that runs the server. See
   [Updates from an MCP client](#updates-from-an-mcp-client).
 - `skydive_task` starts one session with a nonblank `prompt`. The encoded
   Skydive event, including the prompt, must fit in 65,536 bytes. Set
   `timeout_secs` to a positive number to limit the session, including
-  startup. A second task gets a busy error until the first session ends.
+  startup. Optional `privacy` restrictions (`deny_apps`, `deny_titles`,
+  `mask_regions`, `spotlight`, `deny_hotkeys`, and enable-only `true` toggles
+  for `confirm_on_app_switch`, `confirm_on_password_field`,
+  `confirm_on_terminal_type`, `mask_unknown_windows`, `mask_self`,
+  `redact_secret_patterns` and `curtain`) only tighten that single session;
+  they never persist or weaken local rules or CLI locks. A second task gets a
+  busy error until the first session ends.
 
 For example, call `skydive_task` with these arguments.
 
@@ -916,8 +931,9 @@ For example, call `skydive_task` with these arguments.
 Supply `params._meta.progressToken` on `tools/call` to receive
 `notifications/progress` as the session connects, updates the status label,
 runs commands, reports safety decisions and stops. During a live session,
-opendyv uses `elicitation/create` to ask you to approve a Skydive `confirm`.
-If the client doesn't support elicitation, opendyv denies the request.
+opendyv uses `elicitation/create` to ask you to approve a Skydive `confirm` or
+a local `--confirm-on-*` privacy gate (without naming the target app or window
+title). If the client doesn't support elicitation, opendyv denies the request.
 
 The session ends after opendyv sends the result for `task.finish`, on
 `stop`, `hangup`, session close or error, or when you cancel or reach the

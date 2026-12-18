@@ -420,7 +420,7 @@ pub(crate) fn parse_title(raw: &str) -> Result<String, String> {
     if raw.trim().is_empty() { Err("expected a title pattern".into()) } else { Ok(raw.to_owned()) }
 }
 
-fn parse_rect(raw: &str) -> Result<NormalizedRect, String> {
+pub(crate) fn parse_rect(raw: &str) -> Result<NormalizedRect, String> {
     let expected = || "expected X,Y,W,H with fractions of the display from 0 to 1, such as 0.5,0,0.5,1".to_owned();
     let values: Vec<f64> =
         raw.split(',').map(|part| part.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| expected())?;
@@ -428,12 +428,12 @@ fn parse_rect(raw: &str) -> Result<NormalizedRect, String> {
     NormalizedRect::new(x, y, width, height).map_err(|error| error.to_string())
 }
 
-fn parse_region(raw: &str) -> Result<(NormalizedRect, String), String> {
+pub(crate) fn parse_region(raw: &str) -> Result<(NormalizedRect, String), String> {
     let (rect, label) = raw.split_once(':').unwrap_or((raw, ""));
     Ok((parse_rect(rect)?, label.trim().to_owned()))
 }
 
-fn parse_hotkey(raw: &str) -> Result<Hotkey, String> {
+pub(crate) fn parse_hotkey(raw: &str) -> Result<Hotkey, String> {
     Hotkey::parse(raw.trim()).map_err(|error| error.to_string())
 }
 
