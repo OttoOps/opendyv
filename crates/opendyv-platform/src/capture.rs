@@ -561,6 +561,21 @@ impl H264ScreenCapturer {
         self.lens_size(rect, (self.source_width, self.source_height))
     }
 
+    /// Computes an encodable lens frame size for desktop `rect` on `display` at `max_width` and
+    /// `fps` when activating an App Lens from the launcher.
+    pub fn lens_encoded_dimensions(
+        rect: WindowRect,
+        display: &DisplayInfo,
+        max_width: u32,
+        fps: u32,
+    ) -> Result<PictureSize, PlatformError> {
+        let source = (display.width.max(2), display.height.max(2));
+        let crop = LensCrop::new(rect, display, source)
+            .ok_or_else(|| PlatformError::Capture(format!("App Lens rectangle {rect:?} holds no source pixel")))?;
+        let (width, height) = compute_encoded_dimensions(crop.width as u32, crop.height as u32, max_width, fps)?;
+        Ok(PictureSize { width: width as u32, height: height as u32 })
+    }
+
     fn lens_size(&self, rect: WindowRect, source: (u32, u32)) -> Result<PictureSize, PlatformError> {
         let crop = LensCrop::new(rect, &self.display, source)
             .ok_or_else(|| PlatformError::Capture(format!("App Lens rectangle {rect:?} holds no source pixel")))?;

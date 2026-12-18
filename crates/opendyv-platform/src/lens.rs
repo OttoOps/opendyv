@@ -2,8 +2,9 @@
 //! and the model addresses the lens instead of the desktop (ADR-0005, "Coordinate spaces and App
 //! Lens").
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
@@ -524,20 +525,51 @@ impl Lens {
 /// session's lens never passes for another's.
 static REVISIONS: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) type LensReleaseHook = dyn Fn(u64) + Send + Sync;
+
+/// Marks that a live (non-dry-run) input executor is attached to a [`LensSlot`], so full-desktop
+/// or switched-lens capture stays curtained after `clear()` / `switch_to()` until the executor
+/// finishes releasing any held keys and buttons.
+pub(crate) struct LensInputGuard {
+    slot: Arc<LensSlot>,
+}
+
+impl Drop for LensInputGuard {
+    fn drop(&mut self) {
+        self.slot.live_inputs.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Holds a session's lens. Readers load the current `Arc<Lens>` without a lock. Every change
 /// swaps in a whole new state with a new revision, so a reader never sees a transform from one
 /// revision with the target or pause state of another, and a command mapped with one revision is
 /// refused once another is current. [`Self::subscribe`] wakes on every change, and
-/// [`Self::pauses`] counts the pauses a subscriber may have missed between wakes. Once a slot
-/// shows a portal window it stays on it: it can pause, but never clears or takes a desktop
-/// rectangle, so its input stays refused for as long as the session lasts.
-#[derive(Debug)]
+/// [`Self::pauses`] counts the pauses and live transitions a subscriber may have missed between
+/// wakes. Once a slot shows a portal window it stays on it: it can pause, but never clears or
+/// takes a desktop rectangle, so its input stays refused for as long as the session lasts.
 pub struct LensSlot {
     changing: Mutex<()>,
     current: ArcSwapOption<Lens>,
     portal: AtomicBool,
     pauses: AtomicU64,
+    transition_pause: AtomicU64,
+    released_pauses: AtomicU64,
+    live_inputs: AtomicUsize,
+    before_transition: Mutex<Vec<Weak<LensReleaseHook>>>,
     changes: watch::Sender<Option<Arc<Lens>>>,
+}
+
+impl fmt::Debug for LensSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LensSlot")
+            .field("current", &self.current.load())
+            .field("portal", &self.portal.load(Ordering::Relaxed))
+            .field("pauses", &self.pauses.load(Ordering::Relaxed))
+            .field("transition_pause", &self.transition_pause.load(Ordering::Relaxed))
+            .field("released_pauses", &self.released_pauses.load(Ordering::Relaxed))
+            .field("live_inputs", &self.live_inputs.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 impl Default for LensSlot {
@@ -547,6 +579,10 @@ impl Default for LensSlot {
             current: ArcSwapOption::empty(),
             portal: AtomicBool::new(false),
             pauses: AtomicU64::new(0),
+            transition_pause: AtomicU64::new(0),
+            released_pauses: AtomicU64::new(0),
+            live_inputs: AtomicUsize::new(0),
+            before_transition: Mutex::default(),
             changes: watch::channel(None).0,
         }
     }
@@ -575,6 +611,63 @@ impl LensSlot {
             }
             Ok(Lens { scope, revision, view: LensView::Anchored(LensTransform::new(revision, rect, encoded)?) })
         })
+    }
+
+    pub(crate) fn register_live_input(self: &Arc<Self>) -> LensInputGuard {
+        self.live_inputs.fetch_add(1, Ordering::SeqCst);
+        LensInputGuard { slot: Arc::clone(self) }
+    }
+
+    pub(crate) fn on_before_transition(&self, hook: &Arc<LensReleaseHook>) {
+        let mut hooks = self.before_transition.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.retain(|hook| hook.strong_count() > 0);
+        hooks.push(Arc::downgrade(hook));
+    }
+
+    fn notify_before_transition(&self, pause: u64) {
+        let hooks = self.before_transition.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for hook in hooks.iter().filter_map(Weak::upgrade) {
+            hook(pause);
+        }
+    }
+
+    pub(crate) fn ack_release(&self, pause: u64) {
+        self.released_pauses.fetch_max(pause, Ordering::SeqCst);
+    }
+
+    /// True after a live `clear()` or `switch_to()` while a live input executor has not yet
+    /// confirmed that held keys and buttons from the previous lens have been released.
+    pub fn release_pending(&self) -> bool {
+        self.live_inputs.load(Ordering::SeqCst) > 0
+            && self.released_pauses.load(Ordering::SeqCst) < self.transition_pause.load(Ordering::SeqCst)
+    }
+
+    /// Switches an already running session onto `scope` at `rect`/`encoded`, queuing a release of
+    /// any held input before installing the new lens and keeping capture curtained until release
+    /// finishes.
+    pub fn switch_to(
+        &self,
+        scope: impl Into<LensScope>,
+        rect: WindowRect,
+        encoded: PictureSize,
+    ) -> Result<Arc<Lens>, LensError> {
+        let scope = scope.into();
+        if scope.target == LensTarget::PortalWindow {
+            return Err(LensError::PortalWindow);
+        }
+        let _changing = self.changing.lock().unwrap_or_else(|e| e.into_inner());
+        if self.portal.load(Ordering::SeqCst) {
+            return Err(LensError::PortalWindow);
+        }
+        let revision = REVISIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        let lens =
+            Arc::new(Lens { scope, revision, view: LensView::Anchored(LensTransform::new(revision, rect, encoded)?) });
+        let pause = self.pauses.fetch_add(1, Ordering::SeqCst) + 1;
+        self.transition_pause.fetch_max(pause, Ordering::SeqCst);
+        self.notify_before_transition(pause);
+        self.current.store(Some(Arc::clone(&lens)));
+        self.changes.send_replace(Some(Arc::clone(&lens)));
+        Ok(lens)
     }
 
     /// Points the lens at the window a portal window stream shows, as an `encoded` frame. The
@@ -631,13 +724,22 @@ impl LensSlot {
     }
 
     /// Ends the lens, so the session shares and addresses its whole display again. A slot that
-    /// shows a portal window keeps it, since its capture still streams the window.
+    /// shows a portal window keeps it, since its capture still streams the window. Clearing an
+    /// active lens queues an immediate release of held input before clearing the slot and keeps
+    /// capture curtained until release finishes.
     pub fn clear(&self) {
         let _changing = self.changing.lock().unwrap_or_else(|e| e.into_inner());
         if self.portal.load(Ordering::SeqCst) {
             tracing::warn!("A portal window lens stays on its window for as long as the session lasts");
             return;
         }
+        if self.current.load().is_none() {
+            self.changes.send_replace(None);
+            return;
+        }
+        let pause = self.pauses.fetch_add(1, Ordering::SeqCst) + 1;
+        self.transition_pause.fetch_max(pause, Ordering::SeqCst);
+        self.notify_before_transition(pause);
         self.current.store(None);
         self.changes.send_replace(None);
     }
@@ -667,10 +769,10 @@ impl LensSlot {
         let revision = REVISIONS.fetch_add(1, Ordering::Relaxed) + 1;
         let lens = Arc::new(next(revision, current.as_deref())?);
         let newly_unanchored = lens.is_unanchored() && !current.as_deref().is_some_and(Lens::is_unanchored);
-        self.current.store(Some(Arc::clone(&lens)));
         if lens.is_paused() || newly_unanchored {
             self.pauses.fetch_add(1, Ordering::SeqCst);
         }
+        self.current.store(Some(Arc::clone(&lens)));
         self.changes.send_replace(Some(Arc::clone(&lens)));
         Ok(lens)
     }
@@ -1082,9 +1184,19 @@ mod tests {
         assert!(!changes.borrow_and_update().as_deref().is_some_and(Lens::is_paused), "the watch shows the resume");
         assert_eq!(slot.pauses(), before + 1, "and the count shows the pause it skipped");
 
+        let before_clear = slot.pauses();
         slot.clear();
         changes.changed().await.unwrap();
         assert_eq!(*changes.borrow_and_update(), None);
+        assert_eq!(slot.pauses(), before_clear + 1, "clearing an active lens bumps pauses so held input releases");
+
+        slot.clear();
+        assert_eq!(slot.pauses(), before_clear + 1, "clearing an already empty lens does not bump pauses again");
+
+        let before_switch = slot.pauses();
+        slot.switch_to(LensTarget::Window(WindowId(7)), rect, frame).unwrap();
+        changes.changed().await.unwrap();
+        assert_eq!(slot.pauses(), before_switch + 1, "live lens switch bumps pauses so held input releases");
     }
 
     #[test]

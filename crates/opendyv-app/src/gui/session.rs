@@ -12,6 +12,7 @@ use opendyv_protocol::{ClientEvent, MAX_EVENT_BYTES};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::preferences::{LauncherCurtain, LauncherMasks};
+use crate::privacy_args::{LensChoice, LensRequest};
 use crate::procedure::{Procedure, SessionTrace};
 use crate::runner::{
     RunOptions, ScreenOverlay, SessionEvent, SessionHooks, ShutdownReason, StdinLine, privacy_audit_line,
@@ -147,6 +148,7 @@ pub(super) struct Session {
     options: RunOptions,
     pub preferences: super::preferences::Panel,
     pub masks: super::mask_editor::MaskEditor,
+    pub app_picker: super::app_picker::AppPicker,
     worker: Option<Worker>,
     pub overlay: Arc<OverlayState>,
     pub curtain: Arc<LauncherCurtain>,
@@ -154,6 +156,7 @@ pub(super) struct Session {
     pub dry_run: bool,
     pub record: bool,
     pub draft: Option<Draft>,
+    pending_portal_lens: bool,
 }
 
 impl Session {
@@ -166,6 +169,7 @@ impl Session {
         Self {
             preferences: super::preferences::Panel::new(masks),
             masks: super::mask_editor::MaskEditor::default(),
+            app_picker: super::app_picker::AppPicker::default(),
             record: options.record_procedure,
             draft: None,
             dry_run: options.dry_run,
@@ -174,6 +178,7 @@ impl Session {
             overlay: Arc::default(),
             curtain,
             view: View::default(),
+            pending_portal_lens: false,
         }
     }
 
@@ -196,10 +201,67 @@ impl Session {
         self.preferences.badge(ui, &self.options.privacy.cli, interactive, self.curtain.is_up());
     }
 
+    pub fn picker_context(&self) -> super::app_picker::PickerContext {
+        super::app_picker::PickerContext {
+            active: self.active(),
+            ghost: self.ghost(),
+            has_ghost_preview: self.preview().is_some(),
+            no_video: self.options.no_video,
+            curtain_up: self.curtain.is_up(),
+            cli_lens_locked: self.options.privacy.lens.is_some(),
+        }
+    }
+
+    pub fn app_picker_toolbar(&mut self, ui: &mut egui::Ui) {
+        let picker_ctx = self.picker_context();
+        self.app_picker.toolbar(ui, &mut self.preferences, picker_ctx);
+    }
+
+    pub fn ghost_preview_overlay(
+        &mut self,
+        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        area: &egui::Response,
+        target: super::app_picker::GhostPreviewTarget,
+    ) {
+        let session = self.preferences.live_session();
+        self.app_picker.ghost_preview_overlay(ui, painter, area, target, session.as_deref());
+    }
+
     pub fn show_preferences(&mut self, ctx: &egui::Context) {
         if self.preferences.open {
-            self.preferences.show(ctx, &self.options.privacy.cli);
+            let actions = self.preferences.show(ctx, &self.options.privacy.cli);
+            if actions.pick_window {
+                let picker_ctx = self.picker_context();
+                self.app_picker.start_pick(ctx, picker_ctx);
+            }
+            if actions.open_windows {
+                self.app_picker.open_windows(ctx);
+            }
         }
+    }
+
+    pub fn show_app_picker(&mut self, ctx: &egui::Context) -> Option<String> {
+        let picker_ctx = self.picker_context();
+        let command = self.app_picker.show(ctx, &mut self.preferences, &self.options.privacy.cli, picker_ctx);
+        if command.start_portal_lens {
+            if self.active() {
+                self.pending_portal_lens = true;
+                self.stop_worker();
+                ctx.request_repaint();
+                return None;
+            }
+            return self
+                .submit_with_lens(
+                    ctx,
+                    None,
+                    Some(LensChoice { request: LensRequest::Portal, children: false }),
+                    opendyv_auth::resolve_credentials(),
+                )
+                .err()
+                .map(|err| err.to_string());
+        }
+        None
     }
 
     pub fn show_masks(&mut self, ctx: &egui::Context) {
@@ -263,13 +325,19 @@ impl Session {
         self.worker.as_ref().is_some_and(|worker| worker.stop.is_none() || self.view.stopping)
     }
 
-    pub fn stop(&mut self) {
+    fn stop_worker(&mut self) {
+        self.app_picker.stop();
         if let Some(worker) = &mut self.worker
             && let Some(stop) = worker.stop.take()
         {
             let _ = stop.send(());
             worker.confirmations.dismiss();
         }
+    }
+
+    pub fn stop(&mut self) {
+        self.pending_portal_lens = false;
+        self.stop_worker();
     }
 
     pub fn show_confirmation(&mut self, ctx: &egui::Context) {
@@ -282,7 +350,10 @@ impl Session {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
+        let live_session = self.preferences.live_session();
+        self.app_picker.poll(ctx, live_session.as_deref(), self.active());
+        let (escape, close) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.viewport().close_requested()));
+        if close || (escape && !self.app_picker.handle_escape()) {
             self.stop();
         }
         let Some(worker) = &mut self.worker else { return };
@@ -291,12 +362,23 @@ impl Session {
         }
         if self.view.finished {
             self.join();
+            if std::mem::take(&mut self.pending_portal_lens)
+                && let Err(err) = self.submit_with_lens(
+                    ctx,
+                    None,
+                    Some(LensChoice { request: LensRequest::Portal, children: false }),
+                    opendyv_auth::resolve_credentials(),
+                )
+            {
+                self.view.error = Some(err.to_string());
+            }
         }
     }
 
     fn join(&mut self) {
         if let Some(worker) = self.worker.take() {
             self.preferences.bind(None);
+            self.app_picker.reset_session_visibility();
             self.view.connected = false;
             self.view.privacy = None;
             match worker.thread.join() {
@@ -313,6 +395,16 @@ impl Session {
         &mut self,
         ctx: &egui::Context,
         prompt: Option<&str>,
+        credentials: impl Future<Output = Result<Credentials, AuthError>> + Send + 'static,
+    ) -> Result<()> {
+        self.submit_with_lens(ctx, prompt, None, credentials)
+    }
+
+    pub fn submit_with_lens(
+        &mut self,
+        ctx: &egui::Context,
+        prompt: Option<&str>,
+        lens_override: Option<LensChoice>,
         credentials: impl Future<Output = Result<Credentials, AuthError>> + Send + 'static,
     ) -> Result<()> {
         let prompt = prompt.map(str::trim);
@@ -352,6 +444,11 @@ impl Session {
         }
 
         let mut options = self.options.clone();
+        if let Some(lens) = lens_override
+            && options.privacy.lens.is_none()
+        {
+            options.privacy.lens = Some(lens);
+        }
         let policy = Arc::default();
         options.privacy.launcher_policy = Some(Arc::clone(&policy));
         let record = self.record;
@@ -381,6 +478,7 @@ impl Session {
             Ok(trace.and_then(|trace| trace.draft().ok().map(|draft| (trace.session_id(), draft))))
         })?;
         self.preferences.bind(Some(policy));
+        self.app_picker.reset_session_visibility();
         self.draft = None;
         self.worker =
             Some(Worker { observe, confirmations, preview, input: tx, stop: Some(stop), updates: rx, thread });

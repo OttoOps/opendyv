@@ -1,4 +1,3 @@
-#[cfg(any(target_os = "linux", test))]
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
@@ -12,7 +11,6 @@ use serde::Serialize;
 use crate::DisplayServer;
 use crate::ghost::GhostTarget;
 use crate::privacy::{AppMatch, WindowIdentity};
-#[cfg(any(target_os = "linux", test))]
 use crate::window_tracking::WindowSnapshot;
 use crate::window_tracking::{WindowId, WindowInfo, WindowRect, WindowSource, WindowType};
 
@@ -29,7 +27,6 @@ pub use fallback::{
 
 #[cfg(target_os = "linux")]
 const UNSUPPORTED_WAYLAND_REASON: &str = "this Wayland compositor does not expose window geometry or global click-to-target selection; use the XDG ScreenCast window portal App Lens or choose an application from the local list instead";
-#[cfg(any(target_os = "linux", test))]
 const MAX_TRANSIENT_HOPS: usize = 16;
 
 /// Local-only identity of a window targeted by the interactive window picker.
@@ -301,10 +298,9 @@ pub fn pick_window_on_ghost(target: &GhostTarget, options: PickOptions) -> Resul
 /// Resolves the topmost shown tracked window at desktop point `(x, y)` in `snapshot`.
 ///
 /// Callers on trackers where `!snapshot.popups_known()` (such as Sway) must only use this
-/// against an opaque tracked-window overlay so untracked popups or layer surfaces cannot
-/// occlude the clicked coordinates.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn resolve_window_at_point(source: WindowSource, snapshot: &WindowSnapshot, x: i32, y: i32) -> PickOutcome {
+/// against an opaque tracked-window overlay or watch-only ghost preview so untracked popups or
+/// layer surfaces cannot occlude the clicked coordinates.
+pub fn resolve_window_at_point(source: WindowSource, snapshot: &WindowSnapshot, x: i32, y: i32) -> PickOutcome {
     let Some(window) = snapshot.windows().iter().find(|window| window.is_shown() && window.bounds.contains(x, y))
     else {
         return PickOutcome::NoTarget { reason: "no application window at the clicked location".into() };
@@ -317,15 +313,10 @@ pub(crate) fn resolve_window_at_point(source: WindowSource, snapshot: &WindowSna
     resolve_top_level_target(source, snapshot, window)
 }
 
-/// Resolves a Sway opaque-overlay click by checking both the snapshot rendered on the overlay
-/// and a fresh live Sway snapshot at `(x, y)`. Refuses to guess if windows changed in between.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn resolve_sway_overlay_click(
-    displayed: &WindowSnapshot,
-    live: &WindowSnapshot,
-    x: i32,
-    y: i32,
-) -> PickOutcome {
+/// Resolves a Sway opaque-overlay or frozen ghost-preview click by checking both the snapshot
+/// rendered on the overlay/preview and a fresh live Sway snapshot at `(x, y)`. Refuses to guess
+/// if windows changed in between.
+pub fn resolve_sway_overlay_click(displayed: &WindowSnapshot, live: &WindowSnapshot, x: i32, y: i32) -> PickOutcome {
     let shown = resolve_window_at_point(WindowSource::Sway, displayed, x, y);
     let current = resolve_window_at_point(WindowSource::Sway, live, x, y);
     match (shown, current) {
@@ -342,7 +333,6 @@ pub(crate) fn resolve_sway_overlay_click(
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn resolve_top_level_target(
     source: WindowSource,
     snapshot: &WindowSnapshot,

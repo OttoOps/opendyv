@@ -824,7 +824,7 @@ impl SessionCapture {
         cancel: &AtomicBool,
     ) -> Result<Self, PlatformError> {
         let mut capture = Self { video, display };
-        capture.video.set_privacy(privacy);
+        capture.video.set_privacy(Arc::clone(&privacy));
         let (overlay, desktop) = overlay;
         capture.video.set_annotations(overlay);
         if let Some(link) = desktop {
@@ -838,6 +838,8 @@ impl SessionCapture {
                     .map_err(|err| PlatformError::Capture(format!("cannot start the App Lens: {err}")))?;
             }
             capture.video.set_lens(slot);
+        } else {
+            capture.video.set_lens(Arc::clone(privacy.lens()));
         }
         let frame = capture.frame(cancel)?;
         if ghost && (frame.width, frame.height) != (capture.display.width, capture.display.height) {
@@ -996,6 +998,18 @@ pub(crate) struct SessionPrivacy {
     _curtain: Option<crate::preferences::CurtainBinding>,
 }
 
+pub(crate) struct SessionBindMeta {
+    pub max_width: u32,
+    pub video_enabled: bool,
+    pub is_ghost: bool,
+}
+
+impl Default for SessionBindMeta {
+    fn default() -> Self {
+        Self { max_width: 1280, video_enabled: true, is_ghost: false }
+    }
+}
+
 impl SessionPrivacy {
     pub(crate) fn validate_options(options: &PrivacyOptions) -> Result<()> {
         let policy = Self::policy_handle(options)?;
@@ -1025,7 +1039,7 @@ impl SessionPrivacy {
         display: &DisplayInfo,
         fps: u32,
     ) -> Result<Self> {
-        Self::bind_inner(options, tracker, display, fps, false).await
+        Self::bind_inner(options, tracker, display, fps, SessionBindMeta::default(), false).await
     }
 
     pub(crate) async fn bind_for_procedure(
@@ -1034,7 +1048,17 @@ impl SessionPrivacy {
         display: &DisplayInfo,
         fps: u32,
     ) -> Result<Self> {
-        Self::bind_inner(options, tracker, display, fps, true).await
+        Self::bind_inner(options, tracker, display, fps, SessionBindMeta::default(), true).await
+    }
+
+    pub(crate) async fn bind_with_meta(
+        options: &PrivacyOptions,
+        tracker: Result<Box<dyn WindowTracker>, String>,
+        display: &DisplayInfo,
+        fps: u32,
+        meta: SessionBindMeta,
+    ) -> Result<Self> {
+        Self::bind_inner(options, tracker, display, fps, meta, false).await
     }
 
     async fn bind_inner(
@@ -1042,6 +1066,7 @@ impl SessionPrivacy {
         tracker: Result<Box<dyn WindowTracker>, String>,
         display: &DisplayInfo,
         fps: u32,
+        meta: SessionBindMeta,
         track_spatial: bool,
     ) -> Result<Self> {
         let publisher = WindowSnapshotPublisher::new();
@@ -1064,6 +1089,10 @@ impl SessionPrivacy {
             provider = provider.with_windows(publisher.clone());
         }
         let provider = Arc::new(provider);
+        let refresh_channel = tracker.is_ok().then(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            (Arc::new(crate::preferences::WindowRefreshControl::new(tx)), rx)
+        });
         if let Some(slot) = &options.launcher_policy {
             let window_source = tracker
                 .as_ref()
@@ -1074,7 +1103,12 @@ impl SessionPrivacy {
                 provider: provider.clone(),
                 display: display.clone(),
                 fps,
+                max_width: meta.max_width,
+                video_enabled: meta.video_enabled,
+                cli_lens_locked: options.lens.is_some(),
+                is_ghost: meta.is_ghost,
                 window_source,
+                window_refresh: refresh_channel.as_ref().map(|(control, _)| Arc::clone(control)),
             }));
         }
         let check = Arc::clone(&provider);
@@ -1100,15 +1134,17 @@ impl SessionPrivacy {
         }
         let lens =
             options.lens.as_ref().map(|choice| resolve_lens(choice, tracker.as_deref(), &publisher)).transpose()?;
-        let windows = match tracker {
-            Ok(tracker) => Some(WindowRefresh::spawn(
+        let windows = match (tracker, refresh_channel) {
+            (Ok(tracker), Some((control, rx))) => Some(WindowRefresh::spawn(
                 tracker,
                 Arc::clone(&provider),
                 display.clone(),
                 fps,
                 desktop_lens.is_some() || track_spatial,
+                control,
+                rx,
             )?),
-            Err(_) => None,
+            _ => None,
         };
         Ok(Self { provider, lens, _windows: windows, _curtain: curtain })
     }
@@ -1190,39 +1226,66 @@ fn refusal(missing: MissingSource, no_tracker: Option<&String>) -> String {
 }
 
 struct WindowRefresh {
-    stop: Option<std::sync::mpsc::Sender<()>>,
+    control: Arc<crate::preferences::WindowRefreshControl>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl WindowRefresh {
-    /// Reads the windows every half frame while the policy needs them, or always for a lens,
-    /// which follows its target in every reading.
+    /// Reads the windows every half frame while the policy or an active lens needs them, and at
+    /// a lower cadence while the launcher's running-windows list is open. Wakes immediately when
+    /// signalled after a live rule or lens change.
     fn spawn(
         tracker: Box<dyn WindowTracker>,
         provider: Arc<PrivacyMaskProvider>,
         display: DisplayInfo,
         fps: u32,
         always: bool,
+        control: Arc<crate::preferences::WindowRefreshControl>,
+        signals: std::sync::mpsc::Receiver<crate::preferences::WindowRefreshSignal>,
     ) -> Result<Self> {
         let period = window_refresh_period(fps);
-        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let ui_period = period.max(Duration::from_millis(250));
+        let thread_control = Arc::clone(&control);
         let thread = thread::Builder::new()
             .name("opendyv-windows".into())
             .spawn(move || {
-                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(period) {
-                    if always || provider.needs_windows(Instant::now()) {
-                        provider.track_windows(tracker.as_ref(), &display, fps);
+                let mut last_ui_refresh = Instant::now();
+                let mut last_revision = provider.policy().load().revision();
+                loop {
+                    let now = Instant::now();
+                    let active = always || provider.needs_windows(now);
+                    let wait = if active { period } else { ui_period };
+                    match signals.recv_timeout(wait) {
+                        Ok(crate::preferences::WindowRefreshSignal::Stop)
+                        | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Ok(crate::preferences::WindowRefreshSignal::Wake) => {
+                            last_revision = provider.policy().load().revision();
+                            last_ui_refresh = Instant::now();
+                            provider.track_windows(tracker.as_ref(), &display, fps);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            let now = Instant::now();
+                            let revision = provider.policy().load().revision();
+                            let changed = revision != last_revision;
+                            let watching =
+                                thread_control.is_watching() && now.duration_since(last_ui_refresh) >= ui_period;
+                            if always || provider.needs_windows(now) || changed || watching {
+                                last_revision = revision;
+                                last_ui_refresh = now;
+                                provider.track_windows(tracker.as_ref(), &display, fps);
+                            }
+                        }
                     }
                 }
             })
             .context("failed to spawn the window tracking worker")?;
-        Ok(Self { stop: Some(stop), thread: Some(thread) })
+        Ok(Self { control, thread: Some(thread) })
     }
 }
 
 impl Drop for WindowRefresh {
     fn drop(&mut self) {
-        drop(self.stop.take());
+        self.control.stop();
         if let Some(thread) = self.thread.take() {
             join_thread_on_drop(thread);
         }
@@ -6035,11 +6098,26 @@ async fn run_on_desktop(
         }
     };
     let fps = opts.fps.max(1);
-    let tracker = if on_desktop { opts.privacy.tracker() } else { Err(GHOST_WINDOWS.into()) };
+    let tracker =
+        if on_desktop {
+            opts.privacy.tracker()
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                config.ghost.as_ref().ok_or_else(|| GHOST_WINDOWS.to_owned()).and_then(|target| {
+                    target.window_tracker().map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err(GHOST_WINDOWS.into())
+            }
+        };
+    let meta = SessionBindMeta { max_width: opts.max_width, video_enabled: !opts.no_video, is_ghost: !on_desktop };
     let privacy = tokio::select! {
         biased;
         _ = &mut shutdown => return Ok(()),
-        privacy = SessionPrivacy::bind(&opts.privacy, tracker, &config.display, fps) => privacy?,
+        privacy = SessionPrivacy::bind_with_meta(&opts.privacy, tracker, &config.display, fps, meta) => privacy?,
     };
     config.privacy = Some(privacy.input(fps));
     if let Some((desktop, launch)) = launcher {
@@ -6059,7 +6137,7 @@ async fn run_on_desktop(
         Some(lens) => Some((lens.clone(), executor.lens().context("an App Lens needs the session's privacy gate")?)),
         None => None,
     };
-    let lens_slot = lens.as_ref().map(|(_, slot)| Arc::clone(slot));
+    let lens_slot = lens.as_ref().map(|(_, slot)| Arc::clone(slot)).or_else(|| executor.lens());
     let report: OverlayReport = {
         let observe = hooks.as_ref().map(|hooks| Arc::clone(&hooks.observe));
         let (video, preview) = (!opts.no_video, opts.launcher);

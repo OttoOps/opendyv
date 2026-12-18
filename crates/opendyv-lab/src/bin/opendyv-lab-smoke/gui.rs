@@ -51,6 +51,9 @@ pub fn verify(
             ensure!((frame.width, frame.height) == (WIDTH, HEIGHT), "unexpected GUI capture dimensions");
             Ok(frame)
         };
+        let config_dir = supervisor.dir().join("gui-config");
+        std::fs::create_dir_all(&config_dir)?;
+        let config_env = config_dir.to_string_lossy().into_owned();
         let pid = supervisor.start_with(
             "opendyv-gui",
             context.app_bin,
@@ -65,7 +68,7 @@ pub fn verify(
                 &server.signaling_url(),
                 PROMPT,
             ],
-            &[("OPENDYV_ACCESS_TOKEN", "synthetic-lab-gui-token")],
+            &[("OPENDYV_ACCESS_TOKEN", "synthetic-lab-gui-token"), ("OPENDYV_CONFIG_DIR", &config_env)],
             None,
         )?;
         supervisor.wait_for(wait, "GUI input.text.append", |_, _| {

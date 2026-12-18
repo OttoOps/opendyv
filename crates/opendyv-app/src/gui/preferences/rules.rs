@@ -7,7 +7,7 @@ use opendyv_platform::{
     RuleMode, RuleScope, SensitiveAppPreset, WindowSource,
 };
 
-use super::{LOCK, ProfileEdit, Reveals, toggle};
+use super::{LOCK, PreferencesAction, ProfileEdit, Reveals, toggle};
 
 fn scoped(scope: RuleScope, edit: PolicyEdit) -> ProfileEdit {
     match scope {
@@ -52,6 +52,7 @@ impl Applications {
         source: Option<WindowSource>,
         live: bool,
         reveals: &Reveals,
+        launcher_actions: &mut PreferencesAction,
     ) -> Result<Option<ProfileEdit>> {
         if source.is_none() {
             ui.colored_label(ui.visuals().warn_fg_color, "Global window tracking unavailable");
@@ -81,21 +82,39 @@ impl Applications {
                 self.draft = None;
             }
         } else {
-            if ui.button("New rule").clicked() {
-                let mode = if policy.app_policy_mode == AppPolicyMode::Allowlist && !locked {
-                    RuleMode::Allow
-                } else {
-                    RuleMode::Deny
-                };
-                self.draft = Some(AppRule {
-                    id: String::new(),
-                    label: String::new(),
-                    enabled: true,
-                    scope: RuleScope::Persistent,
-                    mode,
-                    matcher: AppMatch::default(),
-                });
-            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("New rule").clicked() {
+                    let mode = if policy.app_policy_mode == AppPolicyMode::Allowlist && !locked {
+                        RuleMode::Allow
+                    } else {
+                        RuleMode::Deny
+                    };
+                    self.draft = Some(AppRule {
+                        id: String::new(),
+                        label: String::new(),
+                        enabled: true,
+                        scope: RuleScope::Persistent,
+                        mode,
+                        matcher: AppMatch::default(),
+                    });
+                }
+                if ui
+                    .button("Pick window")
+                    .on_hover_text(
+                        "Click a window on screen (or open the fallback app list) to block, allow, or lens it",
+                    )
+                    .clicked()
+                {
+                    launcher_actions.pick_window = true;
+                }
+                if ui
+                    .button("Running windows")
+                    .on_hover_text("Open the live searchable running-windows list with status badges and quick actions")
+                    .clicked()
+                {
+                    launcher_actions.open_windows = true;
+                }
+            });
             for rule in &policy.app_rules {
                 let rule_locked = state.is_locked(&PolicyLock::AppRule(rule.id.clone()));
                 ui.push_id(&rule.id, |ui| {

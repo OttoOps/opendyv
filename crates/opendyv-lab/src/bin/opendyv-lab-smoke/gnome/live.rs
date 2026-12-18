@@ -615,6 +615,47 @@ pub fn doctor(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     Ok(())
 }
 
+pub fn picker_fallback(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
+    let config_dir = supervisor.dir().join("gnome-picker-config");
+    fs::create_dir_all(&config_dir)?;
+    let config_env = config_dir.to_string_lossy().into_owned();
+    let until = deadline(context.timeout)?;
+    let output = supervisor.try_run_named_with(
+        "privacy-pick-gnome",
+        context.app_bin,
+        ["privacy", "pick", "--block", "--json"],
+        &[("OPENDYV_CONFIG_DIR", &config_env)],
+        until,
+    )?;
+    ensure!(
+        !output.success(),
+        "expected GNOME Wayland `privacy pick` to exit nonzero with unsupported fallback, got success: {}",
+        output.stdout_text()
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).context("invalid privacy pick JSON on GNOME")?;
+    ensure!(report["outcome"] == "unsupported", "unexpected GNOME pick outcome: {report}");
+    ensure!(report["saved"] == false, "GNOME unsupported pick must not save preferences: {report}");
+    let fallback = &report["fallback"];
+    let portal = &fallback["portal_window_lens"];
+    ensure!(
+        portal["command"] == "opendyv run --app-lens portal",
+        "unexpected portal fallback command on GNOME: {portal}"
+    );
+    ensure!(
+        portal["note"].as_str().is_some_and(|note| !note.is_empty()),
+        "expected GNOME ScreenCast portal fallback note: {portal}"
+    );
+    let apps = fallback["apps"].as_array().context("missing fallback apps array on GNOME")?;
+    ensure!(!apps.is_empty(), "expected local running/desktop fallback apps on GNOME");
+    ensure!(!config_dir.join("preferences.json").exists(), "GNOME unsupported pick must not create preferences.json");
+    (context.say)(&format!(
+        "picker (gnome): exited promptly with unsupported fallback (portal_available={}, apps={}) and zero preference edits",
+        portal["available"],
+        apps.len()
+    ));
+    Ok(())
+}
+
 /// Every portal session the runs opened was closed by the time they ended.
 pub fn portal_closed(supervisor: &mut Supervisor, context: &Context, log: &PathBuf) -> Result<()> {
     let events = supervisor.wait_for(context.timeout, "the lab portal to close every session", |_, _| {

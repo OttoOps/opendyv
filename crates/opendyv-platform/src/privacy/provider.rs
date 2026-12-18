@@ -17,7 +17,7 @@ use crate::PlatformError;
 use crate::capture::CaptureGeometry;
 use crate::display::DisplayInfo;
 use crate::input::BlockReason;
-use crate::lens::{Lens, LensPause};
+use crate::lens::{Lens, LensPause, LensSlot, LensTarget};
 use crate::window_tracking::{
     BracketError, CaptureSpan, KnownWindows, ProtectedSet, ResolveContext, WindowId, WindowRect, WindowSnapshot,
     WindowSourceUnavailable,
@@ -97,6 +97,7 @@ pub struct PrivacyMaskProvider {
     policy: PrivacyPolicyHandle,
     windows: Option<crate::window_tracking::WindowSnapshotPublisher>,
     scope: ArcSwap<WindowScope>,
+    lens: Arc<LensSlot>,
     accessibility: a11y::Probe,
     overlay: AtomicU64,
     /// When the tracker last read windows for a reveal that follows focus.
@@ -110,6 +111,7 @@ impl PrivacyMaskProvider {
             accessibility: a11y::Probe::default(),
             windows: None,
             scope: ArcSwap::from_pointee(WindowScope::default()),
+            lens: Arc::default(),
             overlay: AtomicU64::new(0),
             followed: Mutex::default(),
         }
@@ -142,6 +144,32 @@ impl PrivacyMaskProvider {
         self.windows.as_ref()
     }
 
+    /// Returns the newest window snapshot published to this provider, if a window tracker is bound.
+    pub fn latest_windows(&self) -> Option<Arc<WindowSnapshot>> {
+        self.windows.as_ref().map(crate::window_tracking::WindowSnapshotPublisher::load)
+    }
+
+    /// The session's shared App Lens slot, enforced by both capture and the input gate.
+    pub fn lens(&self) -> &Arc<LensSlot> {
+        &self.lens
+    }
+
+    /// Returns the effective policy enforced on `display` at `now` (with any active temporary
+    /// reveals removed) and whether at least one reveal is currently active.
+    pub fn enforced_policy(
+        &self,
+        state: &PrivacyPolicyState,
+        display: &DisplayInfo,
+        snapshot: Option<&WindowSnapshot>,
+        now: Instant,
+        limit: Duration,
+    ) -> (PrivacyPolicy, bool) {
+        let guards = self.policy.guards(display, now, now);
+        let enforced = self.enforced_on(state, display, snapshot, now, limit).with_guards(&guards);
+        let revealed = !enforced.revealed.is_empty();
+        (enforced.policy.into_owned(), revealed)
+    }
+
     pub fn window_scope(&self) -> Arc<WindowScope> {
         self.scope.load_full()
     }
@@ -150,14 +178,16 @@ impl PrivacyMaskProvider {
         self.scope.store(Arc::new(scope));
     }
 
-    /// Whether the policy needs window snapshots at `now`, for masking, for a reveal that follows
-    /// focus or for an input confirmation gate, so a tracker has to keep publishing. A revealed
-    /// mask still counts, so its windows are known the moment it is back.
+    /// Whether the policy needs window snapshots at `now`, for masking, for an active desktop App
+    /// Lens, for a reveal that follows focus or for an input confirmation gate, so a tracker has
+    /// to keep publishing. A revealed mask still counts, so its windows are known the moment it is
+    /// back.
     pub fn needs_windows(&self, now: Instant) -> bool {
         let state = self.policy.load();
         let scope = self.scope.load();
         let policy = state.policy();
-        policy.input_gates.needs_windows()
+        self.lens.load().is_some_and(|lens| !matches!(lens.target(), LensTarget::PortalWindow))
+            || policy.input_gates.needs_windows()
             || state.follows_focus()
             || policy.input_gates.confirm_on_password_field
             || (policy.accessibility_source().is_some() && a11y::needs_origins())
@@ -610,6 +640,7 @@ pub(crate) struct MaskStage {
     curtain: Vec<u8>,
     published: Option<Arc<FrameMask>>,
     resumed: Option<Instant>,
+    was_release_pending: bool,
 }
 
 impl MaskStage {
@@ -637,6 +668,7 @@ impl MaskStage {
             curtain: Vec::new(),
             published: None,
             resumed: None,
+            was_release_pending: false,
         }
     }
 
@@ -708,16 +740,20 @@ impl MaskStage {
             let lifted = resumed.is_some() && resumed != self.resumed;
             let now = Instant::now();
             let guards = provider.policy().guards(display, span.from.min(now), now);
+            let release_pending = provider.lens().release_pending();
+            let release_lifted = self.was_release_pending && !release_pending;
             if !state.masks_pixels()
                 && guards.is_empty()
                 && scope.excludes_nothing()
                 && !before_resume
+                && !release_pending
                 && matches!(lens, LensFrame::Off)
             {
                 self.current.clear(size);
                 self.fail_closed_transition(None);
                 self.resumed = resumed;
-                let keyframe = lifted || health.keyframe_epoch() < epoch;
+                self.was_release_pending = false;
+                let keyframe = lifted || release_lifted || health.keyframe_epoch() < epoch;
                 return Ok(FrameDecision { plan: FramePlan::Clear, epoch, keyframe });
             }
 
@@ -729,6 +765,10 @@ impl MaskStage {
                 (FramePlan::Curtain, Some(failure))
             } else if state.curtain_active() || before_resume {
                 self.current.cover_frame(size);
+                (FramePlan::Curtain, None)
+            } else if release_pending {
+                self.current.cover_frame(size);
+                self.lens_paused = Some(LENS_PAUSED_CAPTION);
                 (FramePlan::Curtain, None)
             } else if let LensFrame::Paused(reason) = lens {
                 self.current.cover_frame(size);
@@ -842,7 +882,12 @@ impl MaskStage {
             self.geometry = Some(geometry);
             self.style = state.policy().mask_style;
             self.resumed = resumed;
-            return Ok(FrameDecision { plan, epoch, keyframe: lifted || growth || health.keyframe_epoch() < epoch });
+            self.was_release_pending = release_pending;
+            return Ok(FrameDecision {
+                plan,
+                epoch,
+                keyframe: lifted || release_lifted || growth || health.keyframe_epoch() < epoch,
+            });
         }
     }
 
@@ -989,10 +1034,15 @@ fn missing_geometry() -> PlatformError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::display::PictureSize;
+    use crate::lens::{LensScope, LensTarget};
     use crate::privacy::{
-        AppMatch, AppRule, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyProfile, RegionKind, RuleMode, RuleScope,
+        AppMatch, AppRule, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyPolicy, PrivacyProfile, RegionKind,
+        RuleMode, RuleScope,
     };
-    use crate::window_tracking::{WindowInfo, WindowQuery, WindowSnapshotPublisher, WindowTrackingCapability};
+    use crate::window_tracking::{
+        WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshotPublisher, WindowTrackingCapability,
+    };
 
     fn display() -> DisplayInfo {
         DisplayInfo {
@@ -1214,5 +1264,68 @@ mod tests {
             app_only_provider.check_target(&disp, allowed_rect, true, 4),
             Err(BlockReason::WindowTrackingUnavailable)
         );
+    }
+
+    #[test]
+    fn capture_stays_curtained_after_lens_clear_or_switch_until_input_release_acks() {
+        let display = DisplayInfo {
+            id: 1,
+            name: "TEST-1".into(),
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 400,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, PrivacyPolicy::default()).unwrap();
+        let provider = Arc::new(PrivacyMaskProvider::new(handle));
+        let slot = Arc::clone(provider.lens());
+        let _guard = slot.register_live_input();
+        let rect = WindowRect::new(0, 0, 640, 400);
+        let pic = PictureSize { width: 640, height: 400 };
+        slot.show(LensScope::from(LensTarget::Window(WindowId(1))), rect, pic).unwrap();
+
+        let mut stage = MaskStage::new(Arc::clone(&provider));
+        let geometry =
+            CaptureGeometry { source_width: 640, source_height: 400, encoded_width: 640, encoded_height: 400 };
+        let area = DesktopRect::from(&display);
+
+        // Exiting the lens while the live input executor has not yet acknowledged release must
+        // keep capture curtained (never showing unmasked full desktop before keys are released).
+        slot.clear();
+        assert!(slot.release_pending());
+        let during = stage
+            .prepare(&display, area, geometry, LensFrame::Off, 10, CaptureSpan::at(Instant::now()), None, None)
+            .unwrap();
+        assert_eq!(during.plan, FramePlan::Curtain);
+        stage.commit(during.epoch);
+
+        // Once the input worker acknowledges release, capture resumes clear on an IDR keyframe.
+        slot.ack_release(slot.pauses());
+        assert!(!slot.release_pending());
+        let after = stage
+            .prepare(&display, area, geometry, LensFrame::Off, 10, CaptureSpan::at(Instant::now()), None, None)
+            .unwrap();
+        assert_eq!(after.plan, FramePlan::Clear);
+        assert!(after.keyframe);
+        stage.commit(after.epoch);
+
+        // Same curtain guarantee on live `switch_to()`.
+        let switched = slot.switch_to(LensScope::from(LensTarget::Window(WindowId(2))), rect, pic).unwrap();
+        assert!(slot.release_pending());
+        let during_switch = stage
+            .prepare(
+                &display,
+                area,
+                geometry,
+                LensFrame::Shown(&switched, rect),
+                10,
+                CaptureSpan::at(Instant::now()),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(during_switch.plan, FramePlan::Curtain);
     }
 }

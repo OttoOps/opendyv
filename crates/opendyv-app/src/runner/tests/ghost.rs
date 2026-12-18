@@ -78,6 +78,8 @@ async fn session(exit: &str, size: Option<&str>, video: (usize, usize)) {
     let mut opts = options(&server, size);
     let dry = exit == "quit";
     opts.dry_run = dry;
+    let launcher_policy = Arc::new(std::sync::OnceLock::new());
+    opts.privacy.launcher_policy = Some(Arc::clone(&launcher_policy));
     let ghost = opts.ghost.as_mut().unwrap();
     let desktop = ghost.size;
     let preview = ghost.preview.clone();
@@ -123,6 +125,10 @@ exec sleep 60
         assert_eq!(decoded.video.iter().find_map(|v| v.dimensions), Some(video));
         let frame = preview.latest().unwrap();
         assert_eq!((frame.width, frame.height), desktop);
+        let bound = launcher_policy.get().expect("ghost session binds launcher policy");
+        assert!(bound.is_ghost);
+        assert_eq!(bound.window_source, Some(opendyv_platform::WindowSource::Sway));
+        assert!(bound.provider.latest_windows().is_some(), "ghost session exposes live Sway window tracking");
         let runtime = PathBuf::from(fs::read_to_string(dir.path().join("first")).unwrap());
         assert_eq!(runtime, PathBuf::from(fs::read_to_string(dir.path().join("second app")).unwrap()));
         assert!(runtime.join("bus").exists());

@@ -24,6 +24,12 @@ pub(super) use reveal::Reveals;
 pub(super) const LOCK: &str = "🔒 Locked by launch flag";
 const QUICK: [&str; 4] = ["ctrl+q", "alt+f4", "super+l", "ctrl+alt+del"];
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PreferencesAction {
+    pub pick_window: bool,
+    pub open_windows: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub open: bool,
@@ -56,7 +62,21 @@ impl Panel {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, cli: &CliPrivacy) {
+    pub fn live_session(&self) -> Option<Arc<LauncherPolicy>> {
+        self.live.as_ref()?.get().cloned()
+    }
+
+    pub fn refresh_saved_badge(&mut self) {
+        if self.live.is_none() {
+            self.badge.saved = self.editor.as_ref().and_then(|editor| {
+                let editor = editor.as_ref().ok()?;
+                badge::saved_summary(editor.unsaved_from.as_ref().unwrap_or(&editor.saved))
+            });
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, cli: &CliPrivacy) -> PreferencesAction {
+        let mut actions = PreferencesAction::default();
         let mut bounds = ctx.content_rect();
         bounds.min.y += 46.0;
         egui::Window::new("Preferences")
@@ -84,7 +104,9 @@ impl Panel {
                     .editor
                     .get_or_insert_with(|| Editor::load_with_drafts(preferences_path()?, cli, live, masks, drafts))
                 {
-                    Ok(editor) => editor.ui(ui, cli),
+                    Ok(editor) => {
+                        actions = editor.ui(ui, cli);
+                    }
                     Err(_) => {
                         ui.label("Cannot load privacy preferences. Check opendyv doctor and the launch flags.");
                         if ui.button("Reload").clicked() {
@@ -93,12 +115,7 @@ impl Panel {
                     }
                 }
             });
-        if self.live.is_none() {
-            self.badge.saved = self.editor.as_ref().and_then(|editor| {
-                let editor = editor.as_ref().ok()?;
-                badge::saved_summary(editor.unsaved_from.as_ref().unwrap_or(&editor.saved))
-            });
-        }
+        self.refresh_saved_badge();
         if !self.open {
             if self.live.is_none() {
                 if let Some(Ok(editor)) = self.editor.take()
@@ -110,6 +127,7 @@ impl Panel {
                 self.editor = None;
             }
         }
+        actions
     }
 }
 
@@ -140,12 +158,29 @@ impl Policy<'_> {
         self.editor.saved.profiles.values().flat_map(|policy| policy.regions.iter().map(|r| r.id.clone())).collect()
     }
 
+    /// The ids of the app rules every saved profile holds.
+    pub fn saved_app_rule_ids(&self) -> Vec<String> {
+        self.editor.saved.profiles.values().flat_map(|policy| policy.app_rules.iter().map(|r| r.id.clone())).collect()
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.editor.session.is_some()
+    }
+
+    pub fn session(&self) -> Option<Arc<LauncherPolicy>> {
+        self.editor.session.clone()
+    }
+
     pub fn reveals(&self) -> Reveals {
         Reveals::of(self.editor.session.as_ref())
     }
 
     pub fn save_failed(&self) -> bool {
         self.editor.unsaved_from.is_some()
+    }
+
+    pub fn apply_one(&mut self, edit: ProfileEdit) -> Result<(), String> {
+        self.editor.apply(self.cli, edit).map_err(|error| edit_error(&error))
     }
 
     /// Applies each edit in order. When one is refused, it applies the undo of every edit before
@@ -405,6 +440,11 @@ impl Editor {
         };
         let result = self.apply_edit(cli, edit);
         self.masks.follow(&self.handle.load(), added.as_deref());
+        if result.is_ok()
+            && let Some(session) = &self.session
+        {
+            session.wake_windows();
+        }
         result
     }
 
@@ -435,7 +475,8 @@ impl Editor {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, cli: &CliPrivacy) {
+    fn ui(&mut self, ui: &mut egui::Ui, cli: &CliPrivacy) -> PreferencesAction {
+        let mut launcher_actions = PreferencesAction::default();
         let state = self.handle.load();
         if self.unsaved_from.is_some() {
             ui.horizontal_wrapped(|ui| {
@@ -478,7 +519,7 @@ impl Editor {
                         let probe = opendyv_platform::probe_window_tracking();
                         probe.source.filter(|_| probe.capability == opendyv_platform::WindowTrackingCapability::Full)
                     });
-                    fields.apps.ui(ui, &state, source, live, &reveals)
+                    fields.apps.ui(ui, &state, source, live, &reveals, &mut launcher_actions)
                 }
                 Section::Regions => Ok(rules::regions(ui, &state, &reveals)),
                 Section::Shields => {
@@ -543,6 +584,7 @@ impl Editor {
             self.fields.error = Some(edit_error(&err));
             ui.ctx().request_repaint();
         }
+        launcher_actions
     }
 }
 
