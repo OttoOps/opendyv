@@ -254,41 +254,119 @@ rather than guessing:
 
 ## Windows
 
+- **Window tracking**: Win32 (`win32`), using `EnumWindows`, `DwmGetWindowAttribute`
+  (`DWMWA_EXTENDED_FRAME_BOUNDS` with `GetWindowRect` fallback and `DWMWA_CLOAKED`
+  filtering), `GetWindowThreadProcessId`, `QueryFullProcessImageNameW` (basename
+  only, resolving UWP child windows under `ApplicationFrameHost.exe`),
+  `GetForegroundWindow`, and `WindowFromPoint`.
 - **Screen capture**: GDI via `xcap`.
 - **Input injection**: Win32 `SendInput` via `enigo`.
 - **Microphone and playback**: WASAPI via `cpal`.
 
 Use the [Windows x64 ZIP](getting-started.md#windows-zip) or
 [build with MSVC](getting-started.md#windows). The executable declares
-per-monitor DPI awareness so the CLI and launcher use the same physical
-desktop coordinates on scaled displays.
+per-monitor DPI awareness so capture, input, and window tracking all use the
+same physical virtual desktop coordinates on scaled and multi-monitor displays.
 
-CI starts the CLI on a disposable Windows desktop, sends H.264 to a local
-mock peer with audio and input disabled, checks for decoded frames and
-ends the session. The release job extracts the ZIP and checks the version,
-`doctor --json` and a dry-run pointer command.
+### Windows window tracking behavior and limits
 
-For a native desktop check, use a disposable account with no private
-windows open. Run `.\opendyv.exe doctor` and compare the reported monitors
-with Windows display settings. Check a single display, then a pair with
-different scale factors. On a test desktop where moving the pointer is safe,
-run `.\opendyv.exe exec "move 100,100"` and check its position on the primary
-monitor. Repeat after changing the primary display. Check microphone input
-and playback separately using the [mock peer](mock-server.md) with a
-headset. The hosted CI run does not verify physical audio devices or live
-input on a mixed-DPI desktop.
+`opendyv doctor` reports `win32` under `privacy.window_tracking`. Rules match
+on executable basename (for example `KeePassXC.exe`) and window title; Win32
+class names are used internally to classify dialogs, popups, tooltips, docks,
+and desktop surfaces rather than as `wm_class` matchers. Cloaked windows
+(suspended UWP frames and windows on other virtual desktops) are excluded from
+visible geometry, and windows are never assumed opaque so translucent or
+rounded surfaces never punch holes in masks beneath them.
+
+- **Focus and fail-closed behavior**: keyboard focus comes from
+  `GetForegroundWindow()` resolved to its top-level root window. When
+  `GetForegroundWindow()` returns null (such as on a UAC Secure Desktop, lock
+  screen, or mid-switch transition) or references an unlisted window, the
+  tracker reports focus as unknown so focus-dependent gates fail closed. If
+  `EnumWindows` or display discovery fails, the reading fails closed instead
+  of returning an empty snapshot.
+- **UIPI and elevated windows**: an unelevated `opendyv` process still sees
+  elevated window bounds and titles, while `QueryFullProcessImageNameW` can
+  fail with access denied under UIPI, leaving `executable` unset for those
+  windows.
+- **Virtual desktops and notifications**: Windows does not expose virtual
+  desktop names or a single standard window type for every toast notification.
+  Use region masks if you need to cover custom or localized notification areas.
+
+CI builds and tests `Win32WindowTracker` on `windows-latest` (including
+synthetic conversion/matching fixtures, live `EnumWindows`/`WindowFromPoint`
+and `privacy status`/`list` checks), and starts the CLI on a disposable Windows
+desktop to stream H.264 to a local mock peer with audio and input disabled. The
+release job extracts the ZIP and checks the version, `doctor --json` and a
+dry-run pointer command.
+
+For an interactive native desktop check (not covered by hosted CI), use a
+disposable account with no private windows open. Run `.\opendyv.exe doctor` and
+compare the reported monitors and `privacy.window_tracking` with Windows
+display settings. Check a single display, then a pair with different scale
+factors, and verify app rules against both standard Win32 and UWP apps (plus
+an elevated window if you test UIPI behavior). On a test desktop where moving
+the pointer is safe, run `.\opendyv.exe exec "move 100,100"` and check its
+position on the primary monitor. Repeat after changing the primary display.
+Check microphone input and playback separately using the
+[mock peer](mock-server.md) with a headset.
 
 ## macOS
 
+- **Window tracking**: CoreGraphics (`core_graphics`), using
+  `CGWindowListCopyWindowInfo` (`kCGWindowListOptionOnScreenOnly |
+  kCGWindowListExcludeDesktopElements`), reading owner name and PID, logical
+  Quartz bounds, window layer, and bundle identifier / executable basename
+  lookup (`NSRunningApplication` and `proc_pidpath`).
 - **Screen capture**: CoreGraphics via `xcap`.
 - **Input injection**: CoreGraphics / Accessibility via `enigo`.
 - **Audio probe**: CoreAudio via `cpal`.
 
 Grant **Screen Recording** and **Accessibility** permissions to your terminal
 or `opendyv` binary in **System Settings > Privacy & Security** before running
-a live capture or input session. CI checks macOS arm64 on `macos-15` on every
-push to `main` and on pull requests whose diff can behave differently on macOS
+a live capture, window-tracked privacy session, or input session.
+
+### macOS window tracking behavior and limits
+
+`opendyv doctor` reports `core_graphics` under `privacy.window_tracking`.
+Window bounds use Quartz global logical points (origin at the primary display's
+top-left corner), matching `CGDisplayBounds`, `xcap` capture, and `enigo`
+input. Rules match on Bundle ID (for example `com.1password.1password`),
+executable basename, and window title. All on-screen Quartz layers - including
+menus, popups, dialogs, and Notification Center banners - are enumerated, and
+windows are never assumed opaque.
+
+- **Screen Recording permission (fail-closed, non-prompting)**: macOS strips
+  `kCGWindowName` (window titles) from other processes' windows when Screen
+  Recording is not granted, which would silently bypass title-based rules such
+  as private browsing detection. `opendyv` checks permission non-interactively
+  with `CGPreflightScreenCaptureAccess()` without triggering a system prompt.
+  When permission is absent - or when `CGWindowListCopyWindowInfo` returns no
+  window list - tracking reports `unavailable` and fails closed. Enable
+  **Screen & System Audio Recording** in **System Settings > Privacy &
+  Security** and restart the terminal or `opendyv`.
+- **Unknown keyboard focus**: `CGWindowListCopyWindowInfo` does not report
+  which window holds keyboard focus. The tracker therefore reports
+  `focus_known = false`, so focus-dependent input gates
+  (`--confirm-on-app-switch`, `--confirm-on-terminal-type`) and focus-following
+  reveals stay unavailable and fail closed rather than guessing from stacking
+  order.
+- **Active Space only and parentless sheets/panels**:
+  `kCGWindowListOptionOnScreenOnly` reports only on-screen windows on the
+  active Space; minimized windows and windows on other Spaces are omitted, and
+  Space names are not reported. Because `CGWindowListCopyWindowInfo` does not
+  report parent-window links (`transient_for`), firm protections on a window
+  (such as a title-denied private browsing window) fail closed across all
+  same-PID windows - including normal-level sheets, modal panels, and floating
+  utility windows - without relaxing allowlist rules.
+
+CI checks macOS arm64 on `macos-15` on every push to `main` and on pull
+requests whose diff can behave differently on macOS
 ([ADR-0005](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0005-macos-ci-scope.md)).
+Hosted macOS CI compiles and tests `CoreGraphicsWindowTracker` with synthetic
+conversion/matching fixtures and verifies the non-prompting Screen Recording
+fail-closed path; live visual masking with Screen Recording granted requires an
+interactive macOS desktop test in an isolated account.
 
 Each release tag also builds `.tar.gz` archives for `aarch64-apple-darwin`
 and `x86_64-apple-darwin` on `macos-15`, listed in `SHA256SUMS` with build

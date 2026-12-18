@@ -12,15 +12,22 @@ use crate::privacy::{
     AppDecision, AppPolicyMode, DesktopRect, PrivacyPolicy, RegionKind, RuleMode, SensitiveAppPreset, WindowIdentity,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "macos", test))]
+mod macos;
 mod probe;
 #[cfg(target_os = "linux")]
 mod sway;
+#[cfg(any(target_os = "windows", test))]
+mod windows;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11;
 
+#[cfg(target_os = "macos")]
+pub use macos::CoreGraphicsWindowTracker;
 #[cfg(target_os = "linux")]
 pub use sway::SwayWindowTracker;
+#[cfg(target_os = "windows")]
+pub use windows::Win32WindowTracker;
 #[cfg(target_os = "linux")]
 pub use x11::X11WindowTracker;
 
@@ -52,6 +59,8 @@ const NOTIFICATION_DAEMONS: &[&str] = &[
     "deadd-notification-center",
 ];
 
+const NOTIFICATION_BUNDLES: &[&str] = &["com.apple.notificationcenterui"];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "capability", rename_all = "snake_case")]
 pub enum WindowTrackingCapability {
@@ -77,10 +86,20 @@ pub struct WindowTrackingProbe {
 pub enum WindowSource {
     X11,
     Sway,
+    Win32,
+    CoreGraphics,
 }
 
-#[cfg(not(target_os = "linux"))]
-const NOT_IMPLEMENTED: &str = "window tracking is not implemented on this platform yet";
+impl WindowSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X11 => "x11",
+            Self::Sway => "sway",
+            Self::Win32 => "win32",
+            Self::CoreGraphics => "core_graphics",
+        }
+    }
+}
 
 /// Picks the session's window source and reads it once, within a bounded time and without prompting.
 pub fn probe_window_tracking() -> WindowTrackingProbe {
@@ -90,34 +109,13 @@ pub fn probe_window_tracking() -> WindowTrackingProbe {
 /// Picks the session's window source, reads it once without prompting, and returns both the probe
 /// metadata and the snapshot when the reading succeeded.
 pub fn snapshot_window_tracking() -> (WindowTrackingProbe, Option<WindowSnapshot>) {
-    #[cfg(target_os = "linux")]
-    {
-        probe::snapshot()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        (
-            WindowTrackingProbe {
-                capability: WindowTrackingCapability::Unavailable { reason: NOT_IMPLEMENTED.into() },
-                source: None,
-                limits: Vec::new(),
-            },
-            None,
-        )
-    }
+    probe::snapshot()
 }
 
 /// The tracker for the user's own session, picked as [`probe_window_tracking`] picks it, or why
 /// there is none.
 pub fn session_window_tracker() -> Result<Box<dyn WindowTracker>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        probe::tracker()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err(NOT_IMPLEMENTED.into())
-    }
+    probe::tracker()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
@@ -228,7 +226,7 @@ impl WindowRect {
         Self::from_edges(left as i64, top as i64, right as i64, bottom as i64)
     }
 
-    fn from_edges(left: i64, top: i64, right: i64, bottom: i64) -> Self {
+    pub(super) fn from_edges(left: i64, top: i64, right: i64, bottom: i64) -> Self {
         let origin = |edge: i64| edge.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         let length = |start: i32, end: i64| (end - i64::from(start)).clamp(0, i64::from(u32::MAX)) as u32;
         let (x, y) = (origin(left), origin(top));
@@ -383,6 +381,9 @@ pub fn is_notification_window(window_type: WindowType, identity: &WindowIdentity
     if window_type == WindowType::Notification {
         return true;
     }
+    if identity.bundle_id.is_some_and(|id| NOTIFICATION_BUNDLES.iter().any(|bundle| bundle.eq_ignore_ascii_case(id))) {
+        return true;
+    }
     let executable = identity.executable.map(|path| path.rsplit(['/', '\\']).next().unwrap_or(path));
     [identity.app_id, identity.wm_class, identity.wm_instance, executable]
         .into_iter()
@@ -453,6 +454,11 @@ pub struct WindowInfo {
     /// windows below it.
     pub is_opaque: bool,
     pub is_override_redirect: bool,
+    /// The tracker cannot report parent-window (`transient_for`) links for this window (for
+    /// example, macOS `CGWindowListCopyWindowInfo` omits parent links for normal-level sheets), so
+    /// firm protections on another window of the same PID propagate to this window without
+    /// relaxing allowlist matching.
+    pub inherit_pid_protection: bool,
     pub is_notification: bool,
     pub is_auth_prompt: bool,
     pub is_self: bool,
@@ -501,6 +507,7 @@ impl fmt::Debug for WindowInfo {
             .field("is_minimized", &self.is_minimized)
             .field("is_opaque", &self.is_opaque)
             .field("is_override_redirect", &self.is_override_redirect)
+            .field("inherit_pid_protection", &self.inherit_pid_protection)
             .field("is_notification", &self.is_notification)
             .field("is_auth_prompt", &self.is_auth_prompt)
             .field("is_self", &self.is_self)
@@ -1016,6 +1023,8 @@ struct KnownWindow {
     app_id: Option<String>,
     wm_class: Option<String>,
     wm_instance: Option<String>,
+    executable: Option<String>,
+    bundle_id: Option<String>,
 }
 
 impl KnownWindow {
@@ -1026,6 +1035,8 @@ impl KnownWindow {
             app_id: window.app_id.clone(),
             wm_class: window.wm_class.clone(),
             wm_instance: window.wm_instance.clone(),
+            executable: window.executable.clone(),
+            bundle_id: window.bundle_id.clone(),
         }
     }
 
@@ -1034,6 +1045,8 @@ impl KnownWindow {
             && self.app_id == window.app_id
             && self.wm_class == window.wm_class
             && self.wm_instance == window.wm_instance
+            && self.executable == window.executable
+            && self.bundle_id == window.bundle_id
     }
 }
 
@@ -1362,6 +1375,7 @@ struct Resolver<'a> {
     context: &'a ResolveContext<'a>,
     own: Vec<Option<Protection>>,
     owners: Vec<Vec<usize>>,
+    pid_protect_owners: Vec<Vec<usize>>,
     owner_known: Vec<bool>,
 }
 
@@ -1396,6 +1410,22 @@ impl<'a> Resolver<'a> {
                     .collect()
             })
             .collect();
+        let direct_pid_protect: Vec<Vec<usize>> = windows
+            .iter()
+            .enumerate()
+            .map(|(index, window)| {
+                if is_overlay(window.id) {
+                    return Vec::new();
+                }
+                let siblings = window.pid.filter(|_| window.inherit_pid_protection).and_then(|pid| by_pid.get(&pid));
+                direct_owners[index]
+                    .iter()
+                    .copied()
+                    .chain(siblings.into_iter().flatten().copied())
+                    .filter(|&owner| owner != index)
+                    .collect()
+            })
+            .collect();
         let owner_known = windows
             .iter()
             .zip(&direct_owners)
@@ -1410,8 +1440,9 @@ impl<'a> Resolver<'a> {
             })
             .collect();
         let owners = (0..windows.len()).map(|index| Self::closure(index, &direct_owners)).collect();
+        let pid_protect_owners = (0..windows.len()).map(|index| Self::closure(index, &direct_pid_protect)).collect();
         let own = windows.iter().map(|window| Self::own_protection(policy, context, snapshot, window)).collect();
-        Self { policy, snapshot, context, own, owners, owner_known }
+        Self { policy, snapshot, context, own, owners, pid_protect_owners, owner_known }
     }
 
     fn is_overlay(&self, id: WindowId) -> bool {
@@ -1584,7 +1615,10 @@ impl<'a> Resolver<'a> {
         let sources: Vec<bool> =
             decided.iter().map(|protection| protection.as_ref().is_some_and(|p| p.reason == reason)).collect();
         for (index, protection) in decided.iter_mut().enumerate() {
-            if protection.is_none() && self.owners[index].iter().any(|&owner| sources[owner]) {
+            let inherited = self.owners[index].iter().any(|&owner| sources[owner])
+                || (reason == ProtectionReason::UnknownWindow
+                    && self.pid_protect_owners[index].iter().any(|&owner| sources[owner]));
+            if protection.is_none() && inherited {
                 *protection = Some(Protection::new(ProtectionReason::ProtectedOwner, label));
             }
         }
@@ -1598,6 +1632,10 @@ impl<'a> Resolver<'a> {
             let label = self.firm(owner).map_or(HIDDEN_WINDOW_LABEL, |protection| protection.label.as_str());
             return Some(Protection::new(ProtectionReason::ProtectedOwner, label));
         }
+        if let Some(owner) = self.pid_protect_owners[index].iter().copied().find(|&owner| self.firm(owner).is_some()) {
+            let label = self.firm(owner).map_or(HIDDEN_WINDOW_LABEL, |protection| protection.label.as_str());
+            return Some(Protection::new(ProtectionReason::ProtectedOwner, label));
+        }
         (self.not_allowlisted(index) && !self.reaches_allowed(index)).then(|| self.own[index].clone()).flatten()
     }
 
@@ -1606,7 +1644,10 @@ impl<'a> Resolver<'a> {
     }
 
     fn firmly_held(&self, index: usize) -> bool {
-        std::iter::once(index).chain(self.owners[index].iter().copied()).any(|candidate| self.firm(candidate).is_some())
+        std::iter::once(index)
+            .chain(self.owners[index].iter().copied())
+            .chain(self.pid_protect_owners[index].iter().copied())
+            .any(|candidate| self.firm(candidate).is_some())
     }
 
     fn not_allowlisted(&self, index: usize) -> bool {
@@ -3035,5 +3076,67 @@ mod tests {
         let resolved = ProtectedSet::resolve_bracket(&unknown_policy, &bracket, &context).unwrap();
         assert!(resolved.moving().is_empty());
         assert!(resolved.is_empty());
+    }
+
+    #[test]
+    fn window_source_names_and_serialization_cover_all_backends() {
+        for (source, expected) in [
+            (WindowSource::X11, "x11"),
+            (WindowSource::Sway, "sway"),
+            (WindowSource::Win32, "win32"),
+            (WindowSource::CoreGraphics, "core_graphics"),
+        ] {
+            assert_eq!(source.as_str(), expected);
+            assert_eq!(serde_json::to_value(source).unwrap(), serde_json::json!(expected));
+        }
+    }
+
+    #[test]
+    fn shared_matching_recognizes_windows_and_macos_identities_and_recycled_ids() {
+        let win_vault = WindowInfo {
+            id: WindowId(0x100),
+            pid: Some(42),
+            executable: Some("KeePassXC.exe".into()),
+            is_visible: true,
+            ..WindowInfo::default()
+        };
+        let win_recycled = WindowInfo {
+            id: WindowId(0x100),
+            pid: Some(42),
+            executable: Some("notepad.exe".into()),
+            is_visible: true,
+            ..WindowInfo::default()
+        };
+        let mut known = KnownWindows::default();
+        known.acknowledge(&win_vault);
+        assert!(known.knows(&win_vault));
+        assert!(!known.knows(&win_recycled), "recycled window ID with different executable must be treated as new");
+
+        let mac_vault = WindowInfo {
+            id: WindowId(0x200),
+            pid: Some(84),
+            bundle_id: Some("com.1password.1password".into()),
+            executable: Some("1Password".into()),
+            is_visible: true,
+            ..WindowInfo::default()
+        };
+        let mac_recycled = WindowInfo {
+            id: WindowId(0x200),
+            pid: Some(84),
+            bundle_id: Some("com.apple.Safari".into()),
+            executable: Some("1Password".into()),
+            is_visible: true,
+            ..WindowInfo::default()
+        };
+        known.acknowledge(&mac_vault);
+        assert!(known.knows(&mac_vault));
+        assert!(!known.knows(&mac_recycled), "recycled window ID with different bundle_id must be treated as new");
+
+        assert!(SensitiveAppPreset::PasswordManagers.matches(&win_vault.identity()));
+        assert!(SensitiveAppPreset::PasswordManagers.matches(&mac_vault.identity()));
+        assert!(is_notification_window(
+            WindowType::Utility,
+            &WindowIdentity { bundle_id: Some("com.apple.notificationcenterui"), ..WindowIdentity::default() }
+        ));
     }
 }

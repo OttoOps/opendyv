@@ -1087,10 +1087,7 @@ fn format_mask_style(style: MaskStyle) -> &'static str {
 }
 
 fn format_tracking_summary(probe: &WindowTrackingProbe) -> String {
-    let source = probe.source.map(|source| match source {
-        WindowSource::X11 => "x11",
-        WindowSource::Sway => "sway",
-    });
+    let source = probe.source.map(WindowSource::as_str);
     let raw = match (&probe.capability, source) {
         (WindowTrackingCapability::Full, Some(source)) => format!("full ({source})"),
         (WindowTrackingCapability::Full, None) => "full".into(),
@@ -1653,10 +1650,7 @@ fn format_pick_human(report: &PickReport, requested_mode: Option<RuleMode>) -> S
     match report.outcome {
         PickReportOutcome::Picked => {
             if let Some(window) = &report.window {
-                let source = match window.source {
-                    WindowSource::X11 => "x11",
-                    WindowSource::Sway => "sway",
-                };
+                let source = window.source.as_str();
                 let _ = writeln!(out, "Picked window {} ({source})", window.id);
                 if let Some(app_id) = &window.app_id {
                     let _ = writeln!(out, "  app_id      : {app_id}");

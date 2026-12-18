@@ -1106,14 +1106,12 @@ fn format_privacy_human(out: &mut String, privacy: &PrivacyDiagnostics) {
     let lock_monitor = if privacy.lock_monitor_available { "available" } else { "unavailable" };
     let _ = writeln!(out, "    Lock monitor : {lock_monitor}");
     let probe = &privacy.window_tracking;
-    let source = probe.source.map(|source| match source {
-        WindowSource::X11 => "x11",
-        WindowSource::Sway => "sway",
-    });
+    let source = probe.source.map(WindowSource::as_str);
     let tracking = match (&probe.capability, source) {
         (WindowTrackingCapability::Full, Some(source)) => format!("full ({source})"),
         (WindowTrackingCapability::Full, None) => "full".into(),
-        (WindowTrackingCapability::IdentityOnly, _) => "identity only".into(),
+        (WindowTrackingCapability::IdentityOnly, Some(source)) => format!("identity only ({source})"),
+        (WindowTrackingCapability::IdentityOnly, None) => "identity only".into(),
         (WindowTrackingCapability::Unavailable { reason }, Some(source)) => format!("unavailable ({source}: {reason})"),
         (WindowTrackingCapability::Unavailable { reason }, None) => format!("unavailable ({reason})"),
     };
@@ -1981,6 +1979,33 @@ mod tests {
         assert_eq!(
             privacy.summary_json()["window_tracking"],
             serde_json::json!({"capability": "unavailable", "reason": "sway IPC GET_TREE failed", "source": "sway"})
+        );
+
+        privacy.portal_window = false;
+        privacy.window_tracking = opendyv_platform::WindowTrackingProbe {
+            capability: WindowTrackingCapability::Full,
+            source: Some(WindowSource::Win32),
+            limits: vec!["UIPI hides elevated executables".into()],
+        };
+        let mut human = String::new();
+        format_privacy_human(&mut human, &privacy);
+        assert!(human.contains("Tracking     : full (win32)\n"), "{human}");
+        assert_eq!(
+            privacy.summary_json()["window_tracking"],
+            serde_json::json!({"capability": "full", "source": "win32", "limits": ["UIPI hides elevated executables"]})
+        );
+
+        privacy.window_tracking = opendyv_platform::WindowTrackingProbe {
+            capability: WindowTrackingCapability::Unavailable { reason: "Screen Recording required".into() },
+            source: Some(WindowSource::CoreGraphics),
+            limits: Vec::new(),
+        };
+        let mut human = String::new();
+        format_privacy_human(&mut human, &privacy);
+        assert!(human.contains("Tracking     : unavailable (core_graphics: Screen Recording required)\n"), "{human}");
+        assert_eq!(
+            privacy.summary_json()["window_tracking"],
+            serde_json::json!({"capability": "unavailable", "reason": "Screen Recording required", "source": "core_graphics"})
         );
     }
 
