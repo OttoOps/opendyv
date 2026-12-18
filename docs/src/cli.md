@@ -222,9 +222,12 @@ through the [privacy firewall](security.md#privacy-firewall). The
   active Space. The human report prints one `Limit` line for each.
 - `privacy.app_lens.desktop` says whether this desktop can run
   `--app-lens` with an app or window id and `--workspace-lens`, which need
-  full window tracking. `privacy.app_lens.portal_window` says whether the
-  session is on Wayland, where `--app-lens portal` can ask the desktop portal
-  for one window. The human report prints them as one `App Lens` line.
+  full window tracking (`--workspace-lens` also needs reported workspace names,
+  available on X11, Sway and Linux `--ghost`). `privacy.app_lens.portal_window`
+  says whether the session is on Wayland, where `--app-lens portal` can ask
+  the desktop portal for one window; unlike `opendyv privacy status`, `doctor`
+  does not probe whether the active portal advertises `SOURCE_TYPE_WINDOW`.
+  The human report prints them as one `App Lens` line.
 - `privacy.lens`: when the active profile saves a lens or you preview one with
   `opendyv doctor --privacy-profile NAME`, `--app-lens`, `--workspace-lens` or
   `--lens-children`, reports `kind` (`app`, `window`, `workspace`, or `portal`),
@@ -366,24 +369,50 @@ settings make a signal key:
   the DataChannel (samples already handed to the OS audio backend's active
   low-latency output buffer, typically ~20-40 ms, may finish playing).
 - `/quit` or `/exit`: end the session cleanly.
-- `/curtain`: raise the privacy curtain, or lower it again. While it's up,
-  the video is blank and every input command is refused with
-  `curtain_active`. Raising it stops any input still running and releases
+- `/curtain`: toggle the privacy curtain up or down. Takes no arguments or
+  subcommands (exact trimmed line `/curtain`). While it's up,
+  the video is blank and every desktop input command other than `release` is
+  refused with `curtain_active` (unless a higher-priority `release_uncertain`
+  or lock-monitor `mask_source_unavailable` failure applies). Raising it stops
+  any input still running, clears active temporary reveals, and releases
   held keys and buttons at once. A command it stops does not resume when
-  the curtain lowers, and the rest of a batch the model sent before then
-  is refused with `curtain_active`. If the profile's `mute_mic_on_curtain`
+  the curtain lowers. For remaining commands in a batch the model sent before
+  then, `release`, `stop`, `hangup`, and `confirm.cancel` still run (and
+  `task.finish` is not cut off by the curtain unless an earlier command in the
+  batch already failed); otherwise the first suppressed command fails with
+  `curtain_active` and later commands in the batch are skipped after that
+  failure. If
+  the profile's `mute_mic_on_curtain`
   shield is on, as in Strict, Coding and Single-App, the microphone is muted
   too. Lowering it resumes the video with a fresh keyframe, and the session
-  stays connected throughout. The line never reaches Skydive. With `blank_on_screen_lock` enabled, unlocking
-  the screen leaves the curtain up. Enter `/curtain` locally to resume
+  stays connected throughout. The line never reaches Skydive (and in MCP
+  `skydive_task` prompts, `"/curtain"` is not treated as a local command).
+  Lowering is refused if a CLI or MCP lock holds the curtain up. With
+  `blank_on_screen_lock` enabled, unlocking
+  the screen leaves the curtain up; enter `/curtain` locally to resume
   once the monitor reports an unlocked screen.
-- `/privacy`: print the active privacy profile, whether the curtain is up,
-  how many app rules and regions the policy has, which presets, shields and
-  input gates are on, and which hotkeys it denies. With an
-  [App Lens](#app-lens), it also prints what kind of target the lens has,
-  whether it is shown, paused or watch-only, and its frame size. It names
-  no app, window, workspace, title pattern or region, and the line never
-  reaches Skydive.
+- `/privacy`: print the active privacy summary. Takes no arguments or
+  subcommands (exact trimmed line `/privacy`). Prints the active profile,
+  whether the curtain is up, app policy mode, counts of enabled app rules,
+  exclude regions and spotlights, which presets, shields and input gates are
+  on, denied hotkeys, CLI lock count, and any active
+  [App Lens](#app-lens) kind, child-window setting, source (`flag` or
+  `profile`), and state. It names no app, window, workspace, title pattern or
+  region, and the line never reaches Skydive.
+
+```text
+/privacy
+/curtain
+/curtain
+```
+
+When a local confirmation gate (`--confirm-on-app-switch`,
+`--confirm-on-terminal-type`, or `--confirm-on-password-field`) triggers during
+`opendyv run`, the terminal prompts locally with a fresh 6-character hex code:
+
+```text
+[privacy #a1b2c3] "Allow the next action to type into a terminal (Alacritty)?" -> reply [y a1b2c3 / n]: y a1b2c3
+```
 - Any other non-blank line: send it to Skydive as a prompt. `opendyv` ignores
   blank lines, discards lines longer than 64 KiB in the Unix and Windows stdin
   readers, and logs an error without sending if the serialized DataChannel
@@ -497,85 +526,135 @@ A server error ends the session, and `opendyv run` exits non-zero.
 
 #### Privacy options
 
-`run`, `gui`, `mcp` and `exec` apply the active profile of the privacy
+`run`, `gui`, `mcp`, `exec` and `procedure` (`teach`, `run`, `verify`,
+`validate`) apply the active profile of the privacy
 preferences file that [`opendyv doctor`](#opendyv-doctor) names, through the
-[privacy firewall](security.md#privacy-firewall). These flags add
-restrictions to it for one session and change nothing in the file. They
-can't loosen the profile, and nothing during the session can undo them.
+[privacy firewall](security.md#privacy-firewall). `--privacy-profile` selects
+a different baseline profile for the session (and lens flags override any saved
+profile lens), without modifying `preferences.json`. All other privacy flags
+below add locked restrictions on top of that selected baseline: they can't
+loosen it, and nothing during the session can undo them.
 
 ```sh
-opendyv run --deny-app org.example.Vault --mask-region 0.75,0,0.25,0.1:Clock "Tidy my desktop"
+opendyv run --privacy-profile Coding \
+  --deny-app org.example.Vault --deny-title "*Private*" \
+  --mask-region 0.75,0,0.25,0.1:Clock "Tidy my desktop"
+
+opendyv run --spotlight 0,0,0.5,0.5 \
+  --deny-hotkeys ctrl+shift+k,ctrl+q \
+  --confirm-on-app-switch --confirm-on-terminal-type \
+  --mask-self --mask-unknown-windows "Review the left pane"
+
+opendyv run --allow-app app_id=org.example.Editor --mask-unknown-windows \
+  --secret-patterns-file ./patterns.json --audit-window-titles 2>privacy.log
 ```
 
-- `--privacy-profile NAME` selects a [saved or built-in profile](#privacy-profiles)
-  for this session. For example, `--privacy-profile "Team demo"` selects
-  the saved profile even if you named it `Team Demo`. An unknown name
-  stops startup. The flag locks the selection and leaves the file alone.
+- `--privacy-profile NAME`: select a [saved or built-in profile](#privacy-profiles)
+  for this session (case-insensitive). For example,
+  `--privacy-profile "Team demo"` selects the saved profile even if you named
+  it `Team Demo`. An unknown name stops startup. The flag locks the selection
+  and leaves the file alone.
 - `--deny-app [FIELD=]ID`: hide an app's windows and refuse input to them.
-  FIELD is `app_id`, `wm_class`, `executable` or `bundle_id`. Without it, ID
-  matches any of the four. Repeatable.
-- `--deny-title GLOB`: hide windows whose title matches GLOB, where `*` and
-  `?` are wildcards, and refuse input to them. Repeatable.
-- `--allow-app [FIELD=]ID` and `--allow-title GLOB`: show only the apps and
-  windows they name, along with any the profile already allows, hide the
-  rest and refuse input to it. Repeatable. A profile that already shows
-  only chosen apps, such as Single-App, refuses them, since they would show
-  more. So does a profile that hides windows you haven't accepted, such as
-  Strict, since an allow rule accepts the windows it names.
+  `FIELD` is `app_id`, `wm_class`, `executable` or `bundle_id`. Without it, `ID`
+  expands to match all four fields. Mask labels stay empty. Repeatable.
+- `--deny-title GLOB`: hide windows whose title matches `GLOB`, where `*` and
+  `?` are wildcards (case-folded), and refuse input to them. Repeatable.
+- `--allow-app [FIELD=]ID` and `--allow-title GLOB`: switch the session to
+  `allowlist` mode, showing only the apps and windows they name (along with any
+  allow rules the profile already has), hiding the rest and refusing input to
+  it. Repeatable. A profile already in `allowlist` mode, such as `Single-App`,
+  refuses them since they would widen the allowlist. A saved profile that
+  already enables `mask_unknown_windows`, such as `Strict`, also refuses them;
+  passing `--allow-app` or `--allow-title` alongside `--mask-unknown-windows`
+  on the same command line is allowed.
 - `--mask-region X,Y,W,H[:LABEL]`: hide a rectangle of the display and
-  refuse input to it. X, Y, W and H are fractions of the display from `0` to
-  `1`, so `0.75,0,0.25,0.1` is the top-right corner. The mask shows LABEL, or
-  "Masked region" without one. Repeatable.
-- `--spotlight X,Y,W,H`, or `--geofence X,Y,W,H`: show only this rectangle
-  of the display and refuse input outside it with `outside_geofence`. A
-  geofence hides the rest of the display too, since the firewall has no
-  input-only fence. Give one per session. A profile with its own spotlight
-  refuses it, since two spotlights show more than one.
+  refuse pointer input whose checked target or path hits it (absolute `move`
+  and coordinate-bearing absolute `click` check the destination point only,
+  in-place actions check the current pointer, and relative `move` and `drag`
+  check the full segment; standalone region masks do not block keyboard input
+  into a focused window behind the mask - see
+  [Inbound capability firewall](security.md#inbound-capability-firewall)). `X`, `Y`, `W` and `H` are fractions
+  of the display from `0` to `1` (`W > 0`, `H > 0`, `X + W <= 1`,
+  `Y + H <= 1`), so `0.75,0,0.25,0.1` is the top-right corner. Applies to all
+  displays. Under `opaque_labeled` (the default), the mask draws `LABEL` (or
+  "Masked region" without one) into the shared video stream, so keep private
+  details out of `LABEL`. Repeatable.
+- `--spotlight X,Y,W,H` (alias `--geofence X,Y,W,H`): show only this rectangle
+  of the display and refuse pointer input outside it with `outside_geofence`
+  (pair with window rules or an App Lens to isolate keyboard input from focused
+  windows outside the spotlight). A geofence hides the rest of the display too,
+  since the firewall has no input-only fence. Give one per session. A profile
+  with its own spotlight refuses it, since two spotlights show more than one.
 - `--deny-hotkeys CHORD,...`: refuse these key chords, such as
-  `ctrl+alt+delete,super+l`. Repeatable.
-- `--confirm-on-app-switch`: ask before input reaches a different app than
-  the last input did.
-- `--confirm-on-terminal-type`: ask before text, Enter or a paste reaches a
-  terminal.
-- `--confirm-on-password-field`: ask before typing into a password field.
-  On Linux, opendyv checks AT-SPI2 focus in the active window's process.
+  `ctrl+alt+delete,super+l` (modifiers accept `ctrl`/`control`, `alt`/`option`,
+  `shift`, `super`/`meta`/`win`, `cmd`/`command`). Blocks both direct `hotkey`
+  commands and synthesized chords formed from held modifiers with `press` or
+  `text`, and releases held modifiers on refusal. Repeatable and comma-separated.
+- `--confirm-on-app-switch`: ask locally before input reaches a different app
+  than the last input did.
+- `--confirm-on-terminal-type`: ask locally before text, Enter, a paste chord
+  (`Ctrl+V`, `Super+V`, `Shift+Insert`), or a middle-button click, drag or hold
+  reaches a terminal window.
+- `--confirm-on-password-field`: ask locally before typing into a password
+  field. On Linux, opendyv checks AT-SPI2 focus in the active window's process.
   If the window or focused field is unknown, including on platforms without
-  AT-SPI2, keyboard commands fail with `mask_source_unavailable`.
-- `--mask-unknown-windows` hides windows that no allow rule covers and
-  refuses input to them. This flag locks the shield. To accept windows
+  AT-SPI2 or Wayland compositors without window origins, keyboard commands fail
+  with `mask_source_unavailable`.
+- `--mask-unknown-windows`: hide windows that no allow rule covers and
+  refuse input to them. This flag locks the shield. To accept windows
   during a session, turn on the shield in [Preferences](#opendyv-gui)
   instead of setting the flag.
-- `--redact-secret-patterns` turns on [local secret scanning](security.md)
-  for visible text on Linux. Strict and Coding already turn it on.
-- `--secret-patterns-file FILE` turns on scanning and adds patterns for
-  this session. Keep the file private. It holds up to 64 KiB of JSON,
-  for example `[{"literal":"demo.id"},{"regex":"DEMO_[0-9]+"}]`.
-  To save patterns, put the same array in the profile's `secret_patterns`
-  field in `preferences.json` and set `shields.redact_secret_patterns`
-  to `true`. The profile and session together can have up to 16 patterns
-  of 1 to 512 bytes each. Use Rust regex syntax. The client rejects
-  expressions that can match empty text, exceed the compilation limits,
-  or use lookaround or backreferences.
-- `--mask-self`: hide opendyv's own windows, and refuse input to them.
-- `--audit-window-titles`: name the window in local privacy audit lines
-  when stderr goes to a file or a pipe. Only `run` and `gui` take it.
+- `--redact-secret-patterns`: turn on [local AT-SPI2 secret scanning](security.md#outbound-pre-encoder-pixel-masking)
+  for visible text on Linux. `Strict` and `Coding` already turn it on.
+- `--secret-patterns-file FILE`: turn on scanning, lock `redact_secret_patterns`,
+  and add patterns for this session. Keep the file private. It must be a
+  regular file of up to 64 KiB holding a JSON array, for example
+  `[{"literal":"demo.id"},{"regex":"DEMO_[0-9]+"}]`. To save patterns, put the
+  same array in the profile's `secret_patterns` field in `preferences.json` and
+  set `shields.redact_secret_patterns` to `true`. The profile and session
+  together can have up to 16 patterns of 1 to 512 bytes each. Use Rust regex
+  syntax; expressions that can match empty text, exceed the compilation limits,
+  or use lookaround or backreferences are rejected.
+- `--mask-self`: hide opendyv's own windows and refuse input to them.
+- `--audit-window-titles`: include the window title in local stderr `[privacy]`
+  audit lines when stderr goes to a file or pipe. Only `run` and `gui` accept
+  it (not `mcp`, `exec`, `procedure` or `fork`), and the launcher log always
+  omits window titles.
+
+Settings that live in `preferences.json` or the launcher's **Preferences**
+dialog rather than standalone CLI flags include `mask_style` (`opaque_labeled`
+or `solid_black`), individual sensitive-app `presets` (`password_managers`,
+`authenticators`, `auth_prompts`, `private_browsing`, `chat_mail`, `terminals`),
+`shields.mask_password_fields`, `shields.mask_notifications`,
+`shields.blank_on_screen_lock`, `shields.mute_mic_on_curtain`, and per-display
+region targeting (`regions[].display`).
 
 App and title rules, `--mask-unknown-windows`, `--mask-self`,
 `--confirm-on-app-switch` and `--confirm-on-terminal-type` need window
-positions, which opendyv reads on X11, on Sway, and inside Linux `--ghost`
-sessions (bound strictly to the ghost compositor's own Sway IPC socket, never
-host `$SWAYSOCK` or `$DISPLAY`). Elsewhere, or if ghost window tracking is
-unavailable, they stop the session before it connects. The two
-confirmation flags also need to know which window has focus, which X11
-reports only under a window manager that supports EWMH. Region masks,
-spotlights and denied hotkeys work everywhere. A flag the profile refuses
-also stops the session before it connects, and the error names the flag.
+positions, which opendyv reads on Linux X11 (`x11`), Linux Sway (`sway`),
+Linux `--ghost` sessions (bound strictly to the ghost compositor's Sway IPC
+socket, never host `$SWAYSOCK` or `$DISPLAY`), Windows (`win32`), and macOS
+(`core_graphics`, requiring Screen Recording permission). On Wayland desktops
+without window tracking (such as GNOME, KDE Plasma, and Hyprland), or when
+ghost window tracking is unavailable, they stop the session before signaling.
+The two confirmation flags also require reported keyboard focus, which X11
+reports only under an EWMH window manager and macOS `CGWindowListCopyWindowInfo`
+does not report (so focus-dependent gates and keyboard input under window rules
+fail closed on macOS). `--redact-secret-patterns` and `--secret-patterns-file`
+require Linux AT-SPI2 (plus Sway window origins on Wayland) and stop startup
+before signaling off Linux or on non-Sway Wayland compositors;
+`--confirm-on-password-field` alone allows the session to start and refuses
+keyboard commands at command time with `mask_source_unavailable` when AT-SPI2
+focus is unreadable. Region masks, spotlights and denied hotkeys work
+everywhere. A flag the profile refuses also stops the session before
+connecting, and the error names the flag.
 
-When a confirmation flag asks, `run` prints the question with the app it
-names and a code, as it does for a Skydive [`confirm`](#opendyv-run-prompt).
-`gui` shows a [dialog](#opendyv-gui) and `mcp` asks the MCP client with
-`elicitation/create`. `exec` and a terminal-less `run` can't ask, so they
-refuse the command with `confirmation_unavailable`.
+When a confirmation flag asks, `run` prints a `[privacy #<code>]` question and
+waits for `y <code>` / `yes <code>` or `n` / `no`, just like a Skydive
+[`confirm`](#opendyv-run-prompt). `gui` shows a 60-second [dialog](#opendyv-gui)
+and `mcp` asks the MCP client with `elicitation/create`. `exec`, `fork`
+branches, and a terminal-less `run` can't ask, so they refuse the command with
+`confirmation_unavailable`.
 
 Each refused command and each question prints a `[privacy]` line to stderr
 on this machine, such as `[privacy] refused click: denied_app (Hidden window)`. The
@@ -592,12 +671,15 @@ which names no title, app, rule label or region.
 
 An App Lens shares one app, window or workspace for the session. The video
 is cropped to it and everything else is masked, and input outside it is
-refused. `run`, `gui` and `mcp` take it. `exec` doesn't, since it streams no
-video.
+refused. `run`, `gui` and `mcp` take it. `exec`, `procedure` and `fork` don't
+take lens flags (`exec` and `procedure` also refuse profiles with a saved lens).
 
 ```sh
 opendyv run --app-lens org.example.Editor "Rename the open file"
+opendyv run --app-lens org.example.Editor --lens-children "Save the file"
+opendyv run --app-lens 0x400003 "Check this window"
 opendyv run --workspace-lens 2 "Tidy this workspace"
+opendyv run --app-lens portal "Describe this window"
 ```
 
 - `--app-lens [FIELD=]ID` shares the windows of one app. FIELD and ID work
@@ -620,25 +702,32 @@ opendyv run --workspace-lens 2 "Tidy this workspace"
   lens needs `--lens-children` to stream anything.
 - `--app-lens portal` asks the desktop portal to let you pick one window on
   GNOME, KDE or another Wayland desktop whose portal offers window capture.
-  The session is watch-only. The portal never says where the window is, so
-  every command except `release` is refused with `lens_unanchored`. The
-  session says so when it starts, and it opens no input backend, as with
-  `--dry-run`. To let Skydive act in one app, use an app
-  or window lens on X11 or Sway, or run the app on a [ghost desktop](#ghost-desktop-options).
+  The session is watch-only and irreversible for the session. The portal never
+  says where the window is, so every command except `release` is refused with
+  `lens_unanchored`. The session says so when it starts, and it opens no input
+  backend, as with `--dry-run`. To let Skydive act in one app, use an app
+  or window lens on a desktop with window tracking, or run the app on a
+  [ghost desktop](#ghost-desktop-options).
   A region mask, a spotlight or a password or secret shield curtains the
-  window, since the portal doesn't say where it sits. A policy that needs
-  window tracking, such as an app rule, still stops the session before it
-  connects, as it does without a lens. No overlay window draws on the
-  desktop, and the annotations go into the streamed frames only.
+  window (`[APP LENS PAUSED: Masks need window positions]`), since the portal
+  doesn't say where it sits. A policy that needs window tracking, such as an
+  app rule, still stops the session before it connects, as it does without a
+  lens. No overlay window draws on the desktop, and the annotations go into
+  the streamed frames only.
 
 Give one lens per session. `--app-lens` and `--workspace-lens` refuse each
-other and `--no-video`. A window, app or workspace lens needs full window
-tracking, which opendyv has on X11, on Sway, and inside Linux `--ghost`
-sessions (when combined with `--launch`, startup waits briefly for launched
-ghost windows to map before resolving the lens). `--app-lens portal` is for
-host Wayland desktop sessions and is refused with `--ghost`. On any other
-desktop the session stops before it connects, and the error names
-`--app-lens portal` for GNOME and KDE.
+other and `--no-video`. `--lens-children` requires a lens and is refused with
+`--app-lens portal`. An app or window lens needs full window tracking, which
+opendyv has on Linux X11, Linux Sway, Linux `--ghost` sessions (when combined
+with `--launch`, startup waits up to 5 seconds for launched ghost windows to
+map before resolving the lens), Windows (`win32`), and macOS (`core_graphics`,
+where `focus_known = false` causes keyboard input under a lens to fail closed).
+`--workspace-lens` also needs reported workspace names, so it runs on X11,
+Sway, and Linux `--ghost`, and is unavailable on Windows, macOS, and Wayland
+compositors without window tracking. `--app-lens portal` is for host Wayland
+desktop sessions and is refused with `--ghost`. On any desktop lacking the
+required tracker, the session stops before it connects, and on Wayland the
+error names `--app-lens portal`.
 
 You can also save an optional lens in any privacy profile, either in
 `preferences.json` under the profile's `lens` field or in the launcher's
@@ -682,7 +771,16 @@ display. Annotations on your own screen are drawn over the lens's rectangle.
 
 `Default`, `Strict`, `Coding` and `Single-App` always exist. Use those
 spellings in `preferences.json`. If you omit a built-in from `profiles`,
-opendyv uses its original settings. Give each custom profile its own
+opendyv uses its original settings:
+
+| Profile | Mode & style | Presets & rules | Shields | Input gates & denied hotkeys |
+| --- | --- | --- | --- | --- |
+| `Default` | `denylist`, `opaque_labeled` | None | None | None |
+| `Strict` | `denylist`, `solid_black` | `password_managers`, `authenticators`, `auth_prompts`, `private_browsing`, `chat_mail` | All 7 (`mask_self`, `mask_notifications`, `mask_password_fields`, `redact_secret_patterns`, `mask_unknown_windows`, `blank_on_screen_lock`, `mute_mic_on_curtain`) | All 3 (`confirm_on_app_switch`, `confirm_on_password_field`, `confirm_on_terminal_type`); `ctrl+alt+delete`, `super+l` |
+| `Coding` | `denylist`, `opaque_labeled` | Same 5 presets + deny title `*.env*` | `mask_self`, `blank_on_screen_lock`, `mute_mic_on_curtain`, `mask_password_fields`, `redact_secret_patterns` | `confirm_on_password_field`; `ctrl+alt+delete`, `super+l` |
+| `Single-App` | `allowlist`, `opaque_labeled` | `password_managers`, `authenticators`, `auth_prompts` | `mask_self`, `blank_on_screen_lock`, `mute_mic_on_curtain`, `mask_notifications`, `mask_unknown_windows` | `confirm_on_app_switch`; `ctrl+alt+delete`, `super+l` |
+
+Give each custom profile its own
 entry under `profiles` and set `active_profile` to the name you want
 sessions to use. Each entry contains the whole policy.
 
@@ -1068,6 +1166,11 @@ opendyv fork --workspace ~/notes --max-concurrent 3 --ghost-size 1280x720 \
   inject no input. The ghosts and applications still start.
 
 The signaling, discovery and model flags from `run` apply to every branch.
+`opendyv fork` does not accept CLI privacy or lens flags, though each branch
+loads and enforces the active profile from `preferences.json` inside its
+isolated ghost desktop (fork launches started from `opendyv gui` also carry
+the launcher's session privacy options; confirmation gates fail closed with
+`confirmation_unavailable` in non-interactive fork branches).
 Commands arrive as JSON, one per line on stdin, and events leave as JSON
 lines on stdout.
 
@@ -1451,17 +1554,22 @@ opendyv privacy unblock-app org.example.Vault
   client via the window tracker, and releases its grabs or overlay on selection,
   Esc, right click, errors, or interruption. Cancellation, empty desktop clicks,
   ambiguous targets, or windows with no stable app identity exit nonzero without
-  modifying `preferences.json`. On unsupported Wayland compositors (such as
+  modifying `preferences.json`. `pick` exits `0` only when a window is picked
+  and `1` on cancellation, empty desktop, ambiguous target, or an unsupported
+  compositor/platform. On unsupported Wayland compositors (such as
   GNOME or KDE), `pick` exits promptly without hanging or editing preferences
   and offers both XDG ScreenCast portal App Lens
   (`opendyv run --app-lens portal`) and a local list of running processes
   (current user, executable basename only) and installed `.desktop`
-  applications.
+  applications. On Windows and macOS, interactive click-to-target `pick` is not
+  yet implemented and returns `unsupported` with an empty fallback app list
+  (use `block-app` / `allow-app` or **Preferences -> Applications** instead).
 
 ## Environment variables
 
 | Variable | Effect |
 | --- | --- |
+| `OPENDYV_CONFIG_DIR` | Overrides the config directory holding `preferences.json` and update-check cache files (must be an absolute path; defaults to `$XDG_CONFIG_HOME/opendyv` on Linux, `~/Library/Application Support/opendyv` on macOS, `%APPDATA%\opendyv\config` on Windows) |
 | `OPENDYV_RELEASES_URL` | Overrides `https://github.com/OttoOps/opendyv/releases`. Use a trusted HTTPS base URL without credentials, query or fragment. HTTP works only on `localhost` or `127.0.0.1`. |
 | `OPENDYV_GH` | Selects the GitHub CLI executable for build verification. An empty or unset value uses `gh` on `PATH`. |
 | `GH_TOKEN`, `GITHUB_TOKEN` | If you set either variable, opendyv treats a failed `gh` token lookup as an error even if you appear signed out. |

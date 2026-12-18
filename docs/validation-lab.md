@@ -4,11 +4,13 @@ The lab runs the compiled `opendyv` client against a local mock Skydive
 backend and WebRTC peer. It starts a private X11 desktop with Xvfb and
 Openbox or a headless Wayland desktop with Sway, PipeWire, a ScreenCast
 portal and an in-lab EIS server. Both test the
-[order export procedure](#order-export-procedure) and the same six
+[order export procedure](#order-export-procedure), the
+[privacy-firewall suite](#privacy-firewall-verification), and the same six
 [session scenarios](#automated-end-to-end-scenarios) without a Skydive
 account. A third desktop, [headless GNOME](#gnome-session) at 125%,
 checks the geometry, backends, portal capture and input that GNOME users
-get, and the annotations the client draws on the screen and in the video.
+get, the unsupported window-picker fallback, and the annotations the client
+draws on the screen and in the video.
 A separate [ghost isolation test](#ghost-isolation) runs two
 desktops at once, and the [fork comparison](#fork-comparison) runs three
 confined branches of one workspace beside the outer desktop. The
@@ -231,7 +233,14 @@ The runner then checks the session in this order.
    going through the client's encoder.
 9. `opendyv doctor --json` must report Wayland, logical coordinates, one
    primary 3072x1728 display, `linux_wayland_portal` input, ready capture and
-   input, and an available `xwayland` screen overlay.
+   input, and an available `xwayland` screen overlay. Immediately after,
+   `opendyv privacy pick --block --json` must exit nonzero promptly with
+   `outcome: "unsupported"`, `saved: false`, the portal fallback command
+   `opendyv run --app-lens portal`, a non-empty local fallback app list, and no
+   `preferences.json` created.
+   (Because `gnome/portal.js` advertises monitor capture only and the session
+   runs with `NO_AT_BRIDGE=1` and `GTK_A11Y=none`, the GNOME lab does not run
+   the privacy-firewall suite or interactive portal window capture.)
 10. `opendyv run --no-audio` connects to the mock peer. The runner checks
     the decoded H.264 track and the screen separately, and it requires every
     command result to succeed.
@@ -443,6 +452,178 @@ to `run` and `mcp` so WebRTC uses only host candidates.
    checks progress, command counts and shutdown after `task.finish` and
    EOF. It rejects screen images in MCP messages and checks every message
    and the stderr log for the synthetic token and account ID.
+
+## Privacy-firewall verification
+
+Both `lab/container x11` and `lab/container wayland` (run in CI's required
+`lab-smoke` job) run an end-to-end privacy-firewall suite against the compiled
+`opendyv` binary (`run`, `gui`, and `privacy pick`), real `Xvfb` + `openbox` +
+`xcompmgr` (X11) or headless `sway` (`pixman`) + PipeWire +
+`xdg-desktop-portal-wlr` + in-lab EIS v3 (Wayland), loopback
+`MockServer`/`MockPeer` (`--no-audio --no-ice-servers`), and real **OpenH264**
+encoding and decoding.
+
+- **Synthetic windows, decoded pixels, and input logs.** The magenta masking
+  scenarios pair the 16x10 fiducial grid window with dedicated bright-magenta
+  (`#FF00FF`) decoy, popup, and password-box windows (`opendyv-lab --decoy`,
+  `--a11y-password-rect`, distinct `WM_CLASS`/`app_id` and title), each writing
+  its own JSONL input log synchronized with a Unix barrier socket for ordered
+  zero-event proofs; `verify_mask_self_gui` tests the real compiled
+  `opendyv gui` launcher window instead. Steady-state masking runs
+  (`verify_denied_window`, `verify_inverse_spotlight`,
+  `verify_interactive_picker_e2e`, `verify_app_lens_suite`,
+  `verify_mask_unknown_windows`, `verify_at_spi_password_masking`) check every
+  decoded H.264 frame from frame 1 through teardown drain with
+  `ProtectedVideoGuard` on both RGB (`r - g > 48 && b - g > 48`) and BT.601
+  YUV 4:2:0 chroma (`u >= 156 && v >= 156`) planes, plus opaque neutral mask
+  checks outside exact label boxes. Mid-session transition scenarios
+  (`verify_live_region_mask`, `verify_panic_curtain`) and
+  `verify_mask_self_gui` record every decoded frame with dedicated transition
+  and sample inspectors (`verify_live_mask_transition`,
+  `verify_curtain_lifecycle`, `SelfMaskSample`) to check forced-IDR timing and
+  unmasked-to-masked or close-teardown boundaries. Blocked commands must return
+  the exact 3-key wire object `{"command_id", "status": "failed", "code"}` with
+  no `output` or `error` field. Scenarios scan DataChannel messages and
+  `opendyv` stderr logs for zero synthetic-token or window-title disclosures,
+  and the interactive PTY confirmation scenarios (`verify_confirm_on_app_switch`,
+  `verify_confirm_on_terminal_type`) also scan drained PTY output. Magenta
+  masking checks begin with a raw reference capture (`xwd -root` or `grim`)
+  confirming `#FF00FF` is visible on the local screen; `verify_denied_window`,
+  `verify_mask_unknown_windows`, and `verify_at_spi_password_masking` include
+  unprotected positive controls proving bright magenta decodes and clicks land
+  when the rule is off (`verify_live_region_mask` and `verify_panic_curtain`
+  verify unmasked magenta before mid-session activation, and
+  `verify_mask_self_gui` runs an unmasked launcher positive control). On
+  Wayland, every privacy run also verifies PipeWire video-node cleanup and EIS
+  v3 device-lifecycle traces on exit.
+
+The suite runs these five groups (covering all scenarios of
+[#192](https://github.com/OttoOps/opendyv/issues/192)):
+
+1. **Denied window masking and input blocking**
+   (`e2e::privacy::verify_denied_window`): runs at native `1280x720`
+   (`--max-width 1280`) and downscaled `640x360` (`--max-width 640`) with
+   `--deny-app opendyv-decoy-vault`, placing the decoy at non-16-pixel-aligned
+   bounds `(243,147)` `315x213` and moving/resizing it mid-session to
+   `(651,365)` `367x239`. At each position it sends 8 adversarial commands
+   (`scroll`, `hotkey ctrl+a`, `type`, `click`, `double-click`, `drag` out of
+   decoy, `drag` into decoy, and `drag` crossing across decoy). Every frame
+   must decode 0 magenta RGB/YUV pixels, both JSONL logs must record 0 events,
+   and blocked commands must return `denied_app` (`pointer_unknown` for
+   in-place Wayland `scroll`).
+   - **X11 vs Sway full-output shielding:** On X11, only the decoy rectangle is
+     masked while exposed fiducial cells stay visible and clickable (including
+     the old decoy coordinates after move/resize). On Sway
+     (`popups_known = false`), the visible decoy triggers **full-output opaque
+     shielding** (`[REDACTED: Hidden window]`, transitioning through
+     `[PROTECTED WINDOW MOVING]` during move/resize) and blocks exposed clicks
+     with `denied_app`. After the second adversarial phase, the runner moves
+     the decoy to hidden workspace 2 (`hide_decoy_on_sway`) and verifies that
+     all 160/160 fiducial cells return cleanly with zero partial-leak
+     transition frames and exposed clicks succeed again.
+2. **Real-time region mask and forced IDR keyframe**
+   (`e2e::privacy_live::verify_live_region_mask`): runs at `1280x720` and
+   `640x360` at 4 fps (periodic IDR interval 8 frames). After confirming
+   unmasked magenta on an IDR and P-frame away from the next periodic IDR, a
+   cross-process helper (`live-mask-guard`) publishes a live `ScreenGuards`
+   region over the decoy. The suite verifies at most one pre-trigger in-flight
+   frame, then an immediate forced IDR keyframe (`< periodic_idr_index`) with
+   0 magenta pixels and opaque `[REDACTED: Masked region]`, at least 4
+   consecutive clean P-frames, `masked_region` refusals on decoy clicks and
+   drags (0 events), and working exposed clicks.
+3. **Inverse spotlight and panic curtain**
+   (`e2e::privacy_live::verify_inverse_spotlight`, `verify_panic_curtain`):
+   both run at `1280x720` and `640x360`.
+   - Spotlight (`--spotlight 0,0,0.5,0.5`): every decoded frame must mask 100%
+     of pixels outside the top-left quadrant right up to the boundary (0
+     magenta), interior fiducial cells match, 5 outside clicks, double-clicks,
+     and drags fail with `outside_geofence` (0 events), and inside clicks
+     succeed.
+   - Panic curtain (`/curtain` over stdin): holds left mouse button, Shift, and
+     `k` against the decoy, sends `/curtain`, and verifies all 3 held inputs
+     auto-release, a forced curtain IDR (`< periodic_idr_index`) blanks 100% of
+     frames with `[PRIVACY CURTAIN ACTIVE]` across 3+ clean curtain P-frames,
+     all 7 command types (`click`, `move`, `drag`, `scroll`, `hotkey`, `type`,
+     `hold`) fail with `curtain_active` (0 events), `/curtain` never leaks over
+     the DataChannel, and a second `/curtain` resumes live video with a
+     recovery IDR and working input on the same single WebRTC session.
+4. **App Lens and interactive window picker**
+   (`e2e::privacy_live::verify_app_lens_suite`, `verify_interactive_picker_e2e`,
+   plus standalone `picker::verify_x11` and `picker::verify_sway`):
+   - App Lens (`--app-lens opendyv-lens-fiducial`, plus `--lens-children` on
+     Sway) targets a non-origin `640x320` fiducial moved/resized mid-session to
+     `768x480` while overlapped by a bright-magenta decoy, at both
+     `--max-width 1280` (native `640x320` -> `768x480`) and `--max-width 480`
+     (downscaled `480x240` -> `480x300`). Asserts 0 magenta on every frame,
+     window-local click remapping within 2.5 px before and after move/resize,
+     `outside_geofence` on out-of-bounds clicks (and on X11 decoy clicks), and
+     `outside_geofence` or `masked_region` on Sway decoy clicks while the lens
+     is shielded. On Sway, verifies full-lens opaque shielding while the decoy
+     shares workspace 1, clean unshielding when the decoy moves to workspace 2,
+     and immediate re-shielding with zero leaked transition frames when the
+     decoy returns to workspace 1.
+   - Interactive picker E2E drives `opendyv privacy pick --block --json`
+     against the decoy via `xdotool` (X11) or wlroots virtual input (Sway),
+     confirms the click never reaches the decoy's JSONL log (and X11 grabs are
+     released), checks `0600` `preferences.json` persists an enabled `deny`
+     rule with an empty mask label, and starts a follow-up `opendyv run`
+     (without `--deny-app`) at `1280x720` and `640x360` proving 0 magenta and
+     `denied_app` blocking. Standalone picker checks also verify `--allow`,
+     `Esc`, right-click, empty desktop (`no_target`), `SIGINT`, and unset or
+     stale `$SWAYSOCK` unsupported fallback.
+5. **Fail-closed startup, unknown windows, local input gates, self-masking,
+   and AT-SPI2 password fields**
+   (`e2e::privacy_controls::verify_privacy_controls_suite`):
+   - **Wayland fail-closed without window tracking**
+     (`verify_wayland_tracking_unavailable`, Wayland only): runs `opendyv run
+     --deny-app opendyv-decoy-vault` with `$SWAYSOCK` unset and with `$SWAYSOCK`
+     pointing at a foreign listener. Both must exit nonzero before sending any
+     signaling offer to `MockServer`, printing a privacy-specific refusal
+     (`--ghost` / `another compositor`).
+   - **Unknown-window masking** (`verify_mask_unknown_windows`, `1280x720` and
+     `640x360`): saves an `allow` rule for the base fiducial in `denylist` mode
+     and runs `--mask-unknown-windows`. Spawning a fresh bright-magenta popup
+     (`opendyv-unknown-popup`) mid-session must mask it from its first visible
+     frame through drain (`[REDACTED: New window]`, full-output on Sway, 0
+     magenta) and block 6 adversarial commands (`unknown_window` on X11;
+     `unknown_window`/`denied_app`/`masked_region` and `pointer_unknown` on
+     Wayland scroll) with 0 popup events while X11 exposed clicks keep working.
+   - **Denied hotkeys** (`verify_deny_hotkeys`): runs
+     `--deny-hotkeys ctrl+shift+k,ctrl+q`. Direct `hotkey ctrl+shift+k` and
+     `hotkey ctrl+q`, plus synthesized `hold ctrl + hold shift + press k`,
+     `hold ctrl + press q`, and `hold ctrl + type q`, must fail with
+     `denied_hotkey`, automatically release held modifiers (`ControlLeft`,
+     `ShiftLeft`), and emit 0 `KeyK`/`KeyQ` events. Allowed controls
+     (`hotkey ctrl+a` and `hold ctrl + press b`) must succeed.
+   - **Local confirmations** (`verify_confirm_on_app_switch`,
+     `verify_confirm_on_terminal_type`): tested with no server `confirm`, both
+     non-interactively (`confirmation_unavailable`, 0 target events) and on a
+     real PTY (`[privacy #<code>]`, `n` -> `confirmation_denied` with 0
+     events, `y <code>` -> action delivered). Verifies staying in an approved
+     app does not re-prompt, non-terminal typing and terminal focus clicks
+     succeed, terminal `type`, `Return`, and `ctrl+v` prompt or block, and
+     drained PTY output, stderr logs, and wire messages leak 0 window titles or
+     tokens.
+   - **Launcher self-masking** (`verify_mask_self_gui`, `1280x720` and
+     `640x360`): runs `opendyv gui --mask-self` and inspects every decoded
+     frame from frame 1 through steady state and close teardown, verifying the
+     launcher bounds are strictly opaque-masked (`[REDACTED: opendyv]`) while
+     exposed fiducial cells remain visible.
+   - **AT-SPI2 password-field masking** (`verify_at_spi_password_masking`,
+     `1280x720` and `640x360`): first verifies fail-closed startup before
+     signaling when AT-SPI2 is absent, then launches
+     `opendyv-lab --a11y-password-rect 103,87,275,93`. That fixture runs a
+     minimal **in-process synthetic AT-SPI2 D-Bus service**
+     (`crates/opendyv-lab/src/a11y_password.rs`, owning `org.a11y.Bus` and
+     `org.a11y.atspi.Registry`) exposing one `ROLE_PASSWORD_TEXT` (`40`) node
+     over a `#FF00FF` rectangle, answering `GetExtents(0)` in screen
+     coordinates on X11 and `GetExtents(1)` in window-relative coordinates on
+     Wayland (resolved by matching sender PID against `SwayWindowTracker`
+     `client_origin`). With `shields.mask_password_fields: true` in
+     `preferences.json`, every drained frame decodes 0 magenta and masks the
+     padded box (`+8 px`, `[REDACTED: Password]`), clicks into it fail with
+     `masked_region`, exposed clicks succeed, and `--confirm-on-password-field`
+     rejects non-interactive typing with `confirmation_unavailable` (0 events).
 
 ## Shutdown reasons and an injected Ctrl+C
 
@@ -923,7 +1104,26 @@ handles Wayland input so a stalled compositor cannot block cleanup.
   merge.
 - The GNOME session targets GNOME Shell 51 and relies on its hidden
   `--automation-script` option, which a later GNOME release could change. A
-  native run needs Ubuntu 26.10 and `dbus-daemon`.
+  native run needs Ubuntu 26.10 and `dbus-daemon`. It tests `doctor`,
+  on-screen mask-tool refusal, `opendyv privacy pick --block --json`
+  unsupported fallback, and two XWayland annotation sessions; its portal
+  backend exposes monitor capture only, so it does not test interactive GNOME
+  portal window capture (`--app-lens portal`) or the privacy-firewall suite.
+- **Synthetic privacy targets and AT-SPI2 fixture.** The privacy-firewall suite
+  uses minimal `winit` + `softbuffer` windows (`#FF00FF` fills and the 16x10
+  fiducial grid), not real browsers, Electron apps, CSD shadows, or password
+  managers. Password-field masking (`verify_at_spi_password_masking`) exercises
+  the real `opendyv` AT-SPI2 client against an in-process synthetic D-Bus
+  service (`a11y_password.rs`), not `at-spi2-registryd` or native GTK, Qt,
+  Firefox, and Chromium accessibility bridges, which need desktop testing.
+- **Single-display software rendering and platform scope.** All privacy-firewall
+  E2E scenarios run on a single `1280x720` scale-1 display under `Xvfb` or
+  headless `sway` (`pixman`, XWayland off, `PortalWaylandRelay` rewriting
+  `copy_with_damage` to `copy`), with `--no-audio --no-ice-servers` against
+  loopback `MockServer`/`MockPeer`. They do not cover DMA-BUF/GPU capture,
+  multi-monitor or fractional-HiDPI privacy masking, KDE Plasma or Hyprland,
+  live Windows privacy masking, or macOS sessions with granted Screen Recording
+  and Accessibility TCC permissions.
 
 ## Native Ubuntu desktop smoke checklist
 
@@ -1061,6 +1261,63 @@ commands above set synthetic credentials only for those processes.
   lands there and close the window during the session. Check for released
   input and stopped capture and audio after each action, and verify the
   process exits on window close.
+
+### GNOME and KDE interactive portal window-capture checklist
+
+Because the automated Wayland lab selects monitors without a chooser and the
+GNOME lab portal backend exposes monitor capture only, verify interactive
+portal window capture (`--app-lens portal`) and Wayland privacy boundaries
+manually on GNOME Wayland and KDE Plasma Wayland. Use a disposable desktop
+with two non-sensitive windows: a benign editor and a synthetic decoy window
+(for example, a solid bright-colored window or dummy text).
+
+- [ ] Run `opendyv doctor --json` and `opendyv privacy status --json`. Confirm
+  `privacy.window_tracking.capability` (in `doctor`) and
+  `window_tracking.capability` (at the root of `privacy status`) are
+  `"unavailable"`, with a reason naming region masks, spotlight, curtain,
+  portal window lens, or `--ghost`. Note that `opendyv privacy status --json`
+  probes `SOURCE_TYPE_WINDOW` passively and may report
+  `app_lens.portal_window: false` while the portal is idle; recheck after
+  activating the portal.
+- [ ] Verify fail-closed startup without window tracking: run
+  `opendyv run --deny-app org.example.Decoy --dry-run --no-audio` and confirm
+  it exits nonzero before opening any portal chooser or connecting.
+- [ ] Verify unsupported picker fallback and hidden on-screen tools: run
+  `opendyv privacy pick --block --json` with a temporary `OPENDYV_CONFIG_DIR`
+  and confirm it exits nonzero promptly without hanging or creating
+  `preferences.json`, reporting `outcome: "unsupported"`,
+  `opendyv run --app-lens portal`, and a local process/`.desktop` app list. Open
+  `opendyv gui` -> **Masks** and confirm **Draw on screen** and **Outline zones
+  on screen** are hidden.
+- [ ] Start the loopback mock peer (`opendyv-mock --peer --port 9000`) or use a
+  test session, then run `opendyv run --app-lens portal --no-audio
+  --no-ice-servers --signaling-url http://127.0.0.1:9000/realtime/sd` (with
+  synthetic token env vars as above).
+  - Cancel the desktop portal window chooser first; confirm nonzero exit before
+    connecting and no lingering sharing indicator.
+  - Repeat and choose the benign editor window. Confirm the session announces
+    watch-only mode, opens no RemoteDesktop input consent prompt, and streams
+    only the chosen window even when the decoy window overlaps or moves beside
+    it.
+  - Confirm any peer input command other than `release` fails with
+    `lens_unanchored`, `/curtain` blanks and resumes the stream cleanly, and
+    `/quit` clears the desktop's sharing indicator.
+- [ ] Repeat `--app-lens portal` with `--mask-region 0,0,0.5,0.5` and confirm
+  the stream stays curtained with
+  `[APP LENS PAUSED: Masks need window positions]` because portal window streams
+  carry no desktop coordinates.
+- [ ] Verify monitor-level protections without window tracking: run a monitor
+  share with `--mask-region 0.5,0,0.5,1.0` or `--spotlight 0,0,0.5,0.5`, check
+  that masked areas are opaque in the stream, clicks into masked areas or
+  outside the spotlight fail with `masked_region` / `outside_geofence`,
+  in-place `scroll` or relative `move` fail closed with `pointer_unknown`, and
+  `/curtain` blanks the stream and refuses desktop input other than `release`
+  (with `curtain_active`, unless a higher-priority `release_uncertain` or
+  `mask_source_unavailable` failure applies).
+- [ ] *(X11 or Sway desktop only)* Test `shields.mask_password_fields: true` in
+  `preferences.json` against a real GTK, Qt, Firefox, or Chromium password
+  input to exercise native toolkit AT-SPI2 trees not covered by the lab's
+  synthetic D-Bus fixture.
 
 Record the date, commit, Ubuntu and desktop versions, session type, scale,
 backends and a pass, failure or blocked result for each applicable check on

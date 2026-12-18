@@ -10,6 +10,51 @@ coordinate space, input backend, monitors and readiness checks. Use
 `opendyv doctor --json` for the underlying Linux probes. An idle portal
 can appear unavailable until a live session activates it.
 
+## Privacy capabilities by platform
+
+Privacy enforcement depends on two separate capabilities that work
+differently, especially on Wayland:
+
+- **Window tracking (`WindowTracker`)** reads live window bounds, stacking
+  order, app identities, and (where supported) keyboard focus and workspaces
+  from the display server or OS. App and title rules, sensitive-app presets,
+  `mask_self`, `mask_notifications`, `mask_unknown_windows`, interactive App
+  and Workspace Lenses, and `--confirm-on-app-switch` /
+  `--confirm-on-terminal-type` require window tracking and fail closed before
+  signaling when it is unavailable.
+- **Portal capture (Wayland XDG Desktop Portal `ScreenCast` + PipeWire)**
+  delivers pixel frames only, with no desktop coordinate, stacking-order, or
+  other-window metadata. Monitor capture streams all visible pixels on the
+  selected monitor (including any other windows on it), while portal window
+  capture (`--app-lens portal`) streams pixels of only the chosen window. On
+  Wayland compositors without a `WindowTracker` backend in `opendyv` (GNOME,
+  KDE Plasma, Hyprland, and other non-Sway compositors), monitor capture still
+  enforces region masks, spotlights, and the panic curtain, and
+  `--app-lens portal` can stream one chosen window watch-only (refusing all
+  input except `release` with `lens_unanchored`, and curtaining if combined
+  with spatial masks). `opendyv` never falls back to XWayland X11 windows to
+  emulate Wayland window tracking.
+
+| Capability | Linux X11 | Linux Wayland: Sway (and `--ghost`) | Other Linux Wayland (GNOME, KDE, Hyprland, other wlroots) | Windows | macOS |
+| --- | --- | --- | --- | --- | --- |
+| `WindowTracker` (`doctor` source) | Yes (`x11`) | Yes (`sway`; `$SWAYSOCK` verified via `SO_PEERCRED` PID) | Unavailable (`unavailable`) | Yes (`win32`) | Yes (`core_graphics`) if Screen Recording granted, else `unavailable` |
+| Bounds, z-order & identities | `wm_class`, `wm_instance`, `executable`, `title`, `pid`, `transient_for` | `app_id`, XWayland `wm_class`/`wm_instance`, `executable`, `title`, `pid`, `client_origin` | None | `executable` (basename; UWP child resolved), `title`, `pid`, `GW_OWNER` | `bundle_id`, `executable`, `title`, `pid` (active Space on-screen windows only) |
+| Popups & notifications (`popups_known`) | Yes (override-redirect + EWMH types) | No (`popups_known = false`: non-self protected windows shield the whole output; `mask_notifications` refused) | N/A | Yes (heuristic for toast notifications) | Yes (Quartz layers; no `transient_for` links, so firm protections inherit across same-PID layer-0 windows) |
+| Keyboard focus (`focus_known`) | Yes under EWMH WM (`_NET_ACTIVE_WINDOW`), else unknown | Yes | N/A | Yes (`GetForegroundWindow`), else unknown | No (`focus_known = false` always: focus-dependent gates, focus reveals, and keyboard input under window rules/App Lens fail closed) |
+| Workspaces / virtual desktops | Yes (EWMH desktops) | Yes (`GET_WORKSPACES`) | N/A | Monitor only (no virtual desktop names) | Monitor only (active Space only, no Space names) |
+| Pointer readback | Yes (`Enigo`; atomic X11 `GrabServer` + `QueryPointer` with window rules) | No on EIS, `ydotool`, and Wayland Perfuncted (`pointer_unknown` on relative/in-place pointer commands when spatial masks active) | No on EIS, `ydotool`, and Wayland Perfuncted (`pointer_unknown` when spatial masks active) | Yes (`Enigo`) | Yes (`Enigo`) |
+| Region masks, spotlight, panic curtain | Yes | Yes | Yes | Yes | Yes |
+| App/title rules, presets, `mask_self`, `mask_unknown_windows` | Yes | Yes (non-self protected windows shield full output) | Unavailable (fails closed at startup) | Yes | Yes (with Screen Recording permission; keyboard input fails closed due to unknown focus) |
+| App / Window Lens (interactive) | Yes | Yes (requires `--lens-children` to avoid output-wide shield) | Unavailable (fails closed at startup) | Yes | Yes (pointer only; keyboard input fails closed due to unknown focus) |
+| Workspace Lens (`--workspace-lens`) | Yes | Yes | Unavailable | Unavailable (no workspace names) | Unavailable (no Space names) |
+| Portal Window Lens (`--app-lens portal`, watch-only) | No (Wayland only) | Only if portal advertises `SOURCE_TYPE_WINDOW` (refused with `--ghost`) | Yes on GNOME/KDE (`SOURCE_TYPE_WINDOW` required; watch-only, irreversible) | No | No |
+| Interactive window picker (`privacy pick` / **Pick window**) | Yes (X11 grabs) | Yes (`wlr-layer-shell` overlay; ghost preview canvas in GUI) | Unsupported fallback (portal lens + local `/proc` and `.desktop` list) | Not implemented (`unsupported`) | Not implemented (`unsupported`) |
+| On-screen mask tools (**Draw on screen**, **Outline zones**) | Yes (with compositing manager) | Yes (`wlr-layer-shell`; hidden in `--ghost`) | Hidden on GNOME/KDE; `wlr-layer-shell` compositors such as Hyprland support them | Not implemented (hidden) | Not implemented (hidden) |
+| Password-field & secret scanning (`a11y`, `confirm_on_password_field`) | Yes (AT-SPI2 `GetExtents(0)` screen coords) | Yes (AT-SPI2 `GetExtents(1)` + Sway `client_origin`; masking/scanning fail closed at startup in `--ghost` unless AT-SPI2 runs on ghost bus) | Unavailable (`mask_password_fields` and `redact_secret_patterns` fail closed at startup because Wayland needs window origins; `confirm_on_password_field` alone refuses keyboard commands at command time with `mask_source_unavailable`) | Unavailable (Linux-only: `mask_password_fields`/`redact_secret_patterns` fail closed at startup; `confirm_on_password_field` alone refuses keyboard commands at command time) | Unavailable (Linux-only: `mask_password_fields`/`redact_secret_patterns` fail closed at startup; `confirm_on_password_field` alone refuses keyboard commands at command time) |
+| Screen-lock shield (`blank_on_screen_lock`) | Yes (`logind` + `ScreenSaver` D-Bus) | Yes (`logind` + `ScreenSaver` D-Bus) | Yes (`logind` + `ScreenSaver` D-Bus) | Unavailable (Linux-only; fails closed if enabled) | Unavailable (Linux-only; fails closed if enabled) |
+| Required OS permissions / services | X11 `$DISPLAY`, XTEST, MIT-SHM/`GetImage`, EWMH WM; AT-SPI2 & `logind`/`ScreenSaver` for those shields | Matching `$SWAYSOCK`, ScreenCast portal + PipeWire, RemoteDesktop EIS / `ydotool` / `pf`, `wlr-layer-shell`; AT-SPI2 & `logind`/`ScreenSaver` for those shields | ScreenCast portal + PipeWire (`SOURCE_TYPE_WINDOW` for portal lens), RemoteDesktop EIS / `ydotool` | Interactive desktop, PerMonitorV2 DPI manifest (UIPI hides elevated process executables from unelevated callers) | **Screen Recording** (non-prompting preflight; required for capture and `CoreGraphicsWindowTracker`) and **Accessibility** (for input injection) |
+| Automated CI verification | Full privacy-firewall E2E lab (`lab/container x11`) | Full privacy-firewall E2E lab on Sway (`lab/container wayland`); `lab/container ghost` and `lab/container fork` run separate ghost-isolation and confined-fork suites (`e2e::ghost`, `e2e::fork`), while ghost privacy isolation and takeover are covered by `opendyv-platform` tests (`ghost/privacy_tests.rs`) | GNOME lab checks `doctor`, XWayland overlay, mask-tool refusal, and picker fallback only (non-blocking); KDE & Hyprland unverified in CI | `Win32WindowTracker` unit + live `EnumWindows` tests + dry-run capture smoke (no live privacy-masking E2E) | `CoreGraphicsWindowTracker` unit tests + non-prompting denied-permission fail-closed check (live granted TCC flow unverified in CI) |
+
 ## Linux (Wayland and X11)
 
 ### Ghost desktops
@@ -52,16 +97,21 @@ See the [launch options](cli.md#ghost-desktop-options) and
 ### Window tracking
 
 The [privacy firewall](security.md#privacy-firewall) needs to know where
-windows are. opendyv reads them from the X server on X11 and
-from the Sway IPC socket that `$SWAYSOCK` names on Sway. Both report each
-window's position, app, title, process, focus and workspace. Sway leaves
-out menus, tooltips and notifications, so on Sway a protected window
-protects its whole display while it is shown, and the notification shield
-stops the session before it connects. GNOME, KDE and other Wayland
-desktops tell applications nothing about where windows are, so a session
-there whose rules need window positions stops before it connects, while
-region masks and spotlights still work. `opendyv doctor` reports which
-source it found under `privacy.window_tracking`.
+windows are (see [Privacy capabilities by platform](#privacy-capabilities-by-platform)
+for the full matrix across Linux, Windows and macOS). On Linux, opendyv reads
+them from the X server on X11 and from the Sway IPC socket that `$SWAYSOCK`
+names on Sway (verifying via `SO_PEERCRED` that the socket belongs to the same
+process as the Wayland display). Both report each window's position, app,
+title, process, focus and workspace. Sway leaves out menus, tooltips and
+notifications (`popups_known = false`), so on Sway a protected window other
+than `mask_self` protects its whole display while it is shown, and the
+notification shield stops the session before it connects. `opendyv` has no
+`WindowTracker` backend for GNOME, KDE Plasma, Hyprland, or other non-Sway
+Wayland compositors, and never falls back to XWayland's X11 windows there; a
+session whose rules need window tracking stops before it connects, while
+region masks, spotlights, the curtain, `--app-lens portal` (watch-only) and
+`--ghost` still work. `opendyv doctor` reports which source it found under
+`privacy.window_tracking`.
 
 ### Screen capture
 
@@ -289,9 +339,16 @@ rounded surfaces never punch holes in masks beneath them.
   elevated window bounds and titles, while `QueryFullProcessImageNameW` can
   fail with access denied under UIPI, leaving `executable` unset for those
   windows.
-- **Virtual desktops and notifications**: Windows does not expose virtual
-  desktop names or a single standard window type for every toast notification.
-  Use region masks if you need to cover custom or localized notification areas.
+- **Virtual desktops, notifications, and Linux-only shields**: Windows does not
+  expose virtual desktop names (`--workspace-lens` is unavailable) or a single
+  standard window type for every toast notification; use region masks if you
+  need to cover custom or localized notification areas. Interactive
+  click-to-target `opendyv privacy pick` is not yet implemented on Windows
+  (returns `unsupported`). Password-field masking (`mask_password_fields`),
+  secret scanning (`redact_secret_patterns`), and `blank_on_screen_lock` are
+  currently Linux-only and fail closed at startup if enabled on Windows;
+  `--confirm-on-password-field` alone does not stop startup and instead refuses
+  keyboard commands at command time with `mask_source_unavailable`.
 
 CI builds and tests `Win32WindowTracker` on `windows-latest` (including
 synthetic conversion/matching fixtures, live `EnumWindows`/`WindowFromPoint`
@@ -348,17 +405,24 @@ windows are never assumed opaque.
 - **Unknown keyboard focus**: `CGWindowListCopyWindowInfo` does not report
   which window holds keyboard focus. The tracker therefore reports
   `focus_known = false`, so focus-dependent input gates
-  (`--confirm-on-app-switch`, `--confirm-on-terminal-type`) and focus-following
-  reveals stay unavailable and fail closed rather than guessing from stacking
-  order.
-- **Active Space only and parentless sheets/panels**:
+  (`--confirm-on-app-switch`, `--confirm-on-terminal-type`), focus-following
+  reveals, and keyboard input under window-tracked rules or App Lens stay
+  unavailable and fail closed rather than guessing from stacking order.
+- **Active Space only, parentless sheets/panels, and Linux-only shields**:
   `kCGWindowListOptionOnScreenOnly` reports only on-screen windows on the
   active Space; minimized windows and windows on other Spaces are omitted, and
-  Space names are not reported. Because `CGWindowListCopyWindowInfo` does not
-  report parent-window links (`transient_for`), firm protections on a window
-  (such as a title-denied private browsing window) fail closed across all
-  same-PID windows - including normal-level sheets, modal panels, and floating
-  utility windows - without relaxing allowlist rules.
+  Space names are not reported (`--workspace-lens` is unavailable). Because
+  `CGWindowListCopyWindowInfo` does not report parent-window links
+  (`transient_for`), firm protections on a window (such as a title-denied
+  private browsing window) fail closed across all same-PID windows - including
+  normal-level sheets, modal panels, and floating utility windows - without
+  relaxing allowlist rules. Interactive click-to-target `opendyv privacy pick`
+  is not yet implemented on macOS (returns `unsupported`). Password-field
+  masking (`mask_password_fields`), secret scanning (`redact_secret_patterns`),
+  and `blank_on_screen_lock` are currently Linux-only and fail closed at
+  startup if enabled on macOS; `--confirm-on-password-field` alone does not
+  stop startup and instead refuses keyboard commands at command time with
+  `mask_source_unavailable`.
 
 CI checks macOS arm64 on `macos-15` on every push to `main` and on pull
 requests whose diff can behave differently on macOS
