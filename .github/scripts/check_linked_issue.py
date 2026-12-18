@@ -37,10 +37,13 @@ LIST_MARKER_RE = re.compile(r"^(?P<marker>[-*+]|\d{1,9}[.)])(?P<after>[ \t]+|$)"
 FENCE_BODY_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})(?P<info>[^\n]*)$")
 ATX_HEADING_RE = re.compile(r"^#{1,6}(?:[ \t]|$)")
 THEMATIC_BREAK_RE = re.compile(r"^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+PRE_BLOCK_OPEN_RE = re.compile(r"^<pre(?:\s|>|$)", re.IGNORECASE)
+PRE_BLOCK_CLOSE_RE = re.compile(r"</pre\s*>", re.IGNORECASE)
 HTML_CODE_TAG_RE = re.compile(
     r"<(?P<close>/)?(?P<tag>pre|code)(?=\s|/?>)[^>]*>",
     re.IGNORECASE,
 )
+ASCII_PUNCTUATION = frozenset(r"""!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~""")
 
 
 @dataclass(frozen=True)
@@ -157,6 +160,11 @@ def _strip_inline_code_and_comments(text: str) -> str:
             i += 1
             continue
 
+        if text[i] == "\\" and i + 1 < n and text[i + 1] in ASCII_PUNCTUATION:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+
         if text.startswith("<!--", i):
             comment_end = text.find("-->", i + 4)
             if comment_end == -1:
@@ -227,6 +235,8 @@ def strip_markdown_non_prose(body: str) -> str:
     prose_lines: list[str] = []
     # Active fence: (fence_char, fence_len, bq_depth, min_indent, inner_bq_depth)
     active_fence: tuple[str, int, int, int, int] | None = None
+    # Active raw <pre> HTML block: outer bq_depth
+    active_pre_bq: int | None = None
     in_comment = False
     can_start_indented_code = True
     list_indents: list[int] = []
@@ -235,6 +245,27 @@ def strip_markdown_non_prose(body: str) -> str:
 
     while idx < len(lines):
         line = lines[idx]
+
+        if active_pre_bq is not None:
+            got_bq, after_bq = _strip_bq_prefix(line, max_depth=active_pre_bq)
+            if got_bq < active_pre_bq:
+                active_pre_bq = None
+                can_start_indented_code = True
+                continue  # Re-process line outside the ended blockquote.
+            close_match = PRE_BLOCK_CLOSE_RE.search(after_bq)
+            if close_match is None:
+                prose_lines.append("")
+                idx += 1
+                continue
+            active_pre_bq = None
+            trailing = after_bq[close_match.end() :]
+            scanned_trailing, opened_comment = _scan_line_for_comment_open(trailing)
+            if opened_comment:
+                in_comment = True
+            prose_lines.append("\x00" + scanned_trailing if scanned_trailing else "")
+            can_start_indented_code = True
+            idx += 1
+            continue
 
         if active_fence is not None:
             fence_char, fence_len, fence_bq, min_indent, inner_bq = active_fence
@@ -323,7 +354,8 @@ def strip_markdown_non_prose(body: str) -> str:
             idx += 1
             continue
 
-        # Check for a fenced code block (interrupts paragraphs and closes deeper list items).
+        # Check for a fenced code block or raw <pre> HTML block
+        # (both interrupt paragraphs and close deeper list items).
         eff_list_indents = list_indents
         while eff_list_indents and indent < eff_list_indents[-1]:
             eff_list_indents = eff_list_indents[:-1]
@@ -334,6 +366,21 @@ def strip_markdown_non_prose(body: str) -> str:
                 list_indents = list(eff_list_indents)
                 active_fence = (fence[0], fence[1], bq_depth, eff_list_indent, 0)
                 prose_lines.append("")
+                idx += 1
+                continue
+            if PRE_BLOCK_OPEN_RE.match(rest) is not None:
+                list_indents = list(eff_list_indents)
+                close_match = PRE_BLOCK_CLOSE_RE.search(rest)
+                if close_match is None:
+                    active_pre_bq = bq_depth
+                    prose_lines.append("")
+                else:
+                    trailing = rest[close_match.end() :]
+                    scanned_trailing, opened_comment = _scan_line_for_comment_open(trailing)
+                    if opened_comment:
+                        in_comment = True
+                    prose_lines.append("\x00" + scanned_trailing if scanned_trailing else "")
+                can_start_indented_code = True
                 idx += 1
                 continue
 
@@ -379,6 +426,20 @@ def strip_markdown_non_prose(body: str) -> str:
                 if fence is not None:
                     active_fence = (fence[0], fence[1], bq_depth, list_indent, inner_bq)
                     prose_lines.append("")
+                    consumed_line = True
+                    break
+                if PRE_BLOCK_OPEN_RE.match(rest) is not None:
+                    close_match = PRE_BLOCK_CLOSE_RE.search(rest)
+                    if close_match is None:
+                        active_pre_bq = bq_depth
+                        prose_lines.append("")
+                    else:
+                        trailing = rest[close_match.end() :]
+                        scanned_trailing, opened_comment = _scan_line_for_comment_open(trailing)
+                        if opened_comment:
+                            in_comment = True
+                        prose_lines.append("\x00" + scanned_trailing if scanned_trailing else "")
+                    can_start_indented_code = True
                     consumed_line = True
                     break
                 continue
@@ -439,6 +500,11 @@ def _scan_line_for_comment_open(line: str) -> tuple[str, bool]:
     i = 0
     n = len(line)
     while i < n:
+        if line[i] == "\\" and i + 1 < n and line[i + 1] in ASCII_PUNCTUATION:
+            out.append(line[i : i + 2])
+            i += 2
+            continue
+
         if line[i] == "`":
             j = i
             while j < n and line[j] == "`":

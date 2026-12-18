@@ -154,6 +154,12 @@ class TestStripAndExtract(unittest.TestCase):
             "Refs `other/repo`#333",
             "Refs `other/repo` #333",
             "Closes <!-- other/repo --> #333",
+            r"Render \\<code>Refs #333</code>",
+            "<pre>log</pre>\n    Refs #333",
+            "<pre>\nlog\n</pre>\n    Refs #333",
+            "1. item\n<pre>log</pre>\n    Refs #333",
+            "- <pre>log</pre>\n      Refs #333",
+            "> <pre>log</pre>\n>     Refs #333",
         ):
             self.assertEqual(
                 checker.extract_references(body, REPO, SERVER), [], msg=repr(body)
@@ -197,6 +203,21 @@ class TestStripAndExtract(unittest.TestCase):
         self.assertEqual(
             [(r.number, r.is_same_repo) for r in refs3], [(336, True), (337, True)]
         )
+
+        for body in (
+            r"Render \<code> literally." + "\n\nRefs #333",
+            r"Render \<pre> literally." + "\n\nRefs #333",
+            r"Render \\\<code> literally." + "\n\nRefs #333",
+            "<code>log</code>\n    Refs #333",
+            "See <pre>log</pre>\n    Refs #333",
+            "<pre>log</pre> Refs #333",
+        ):
+            refs_case = checker.extract_references(body, REPO, SERVER)
+            self.assertEqual(
+                [(r.number, r.is_same_repo) for r in refs_case],
+                [(333, True)],
+                msg=repr(body),
+            )
 
     def test_ignores_unclosed_comment_and_unclosed_fence(self) -> None:
         self.assertEqual(

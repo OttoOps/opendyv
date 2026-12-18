@@ -46,7 +46,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           checker=$(git ls-tree --format='%(objectname)' "$BASE" -- .github/scripts/check_linked_issue.py)
-          git cat-file blob "${checker:-da72c1ad6e1ba4638e893d06af3430fb2adc4886}" > "$RUNNER_TEMP/check_linked_issue.py"
+          git cat-file blob "${checker:-a864c7bd15a4a1c1c35e9819edac23946fcd87ad}" > "$RUNNER_TEMP/check_linked_issue.py"
       - name: Verify linked issue
         working-directory: ${{ runner.temp }}
         env:
