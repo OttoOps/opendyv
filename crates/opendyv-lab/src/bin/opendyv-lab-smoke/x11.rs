@@ -96,6 +96,15 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         |_| Ok(()),
         |_, _| Ok(()),
     )?;
+    crate::e2e::privacy_live::verify_live_privacy_suite(
+        supervisor,
+        context,
+        DisplayServer::X11,
+        None,
+        capture_screen,
+        |_| Ok(()),
+        |_, _| Ok(()),
+    )?;
 
     let log_path = supervisor.dir().join("lab-x11.jsonl");
     let barrier_sock = supervisor.dir().join("lab-x11-barrier.sock");

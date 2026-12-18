@@ -326,10 +326,10 @@ impl ApplicationHandler for SwayPickerFixture {
     }
 }
 
-struct PickerRunOutput {
-    success: bool,
-    stdout: String,
-    stderr: String,
+pub(crate) struct PickerRunOutput {
+    pub(crate) success: bool,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
 fn make_isolated_config_dir(base: &Path, name: &str) -> Result<PathBuf> {
@@ -339,7 +339,7 @@ fn make_isolated_config_dir(base: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn run_picker_interactive<F>(
+pub(crate) fn run_picker_interactive<F>(
     supervisor: &mut Supervisor,
     context: &Context,
     config_dir: &Path,
@@ -473,7 +473,7 @@ fn probe_x11_grabs_inner() -> Result<()> {
     Ok(())
 }
 
-fn verify_x11_grabs_free(supervisor: &mut Supervisor, timeout: Duration) -> Result<()> {
+pub(crate) fn verify_x11_grabs_free(supervisor: &mut Supervisor, timeout: Duration) -> Result<()> {
     let exe = std::env::current_exe().context("cannot locate opendyv-lab-smoke for X11 grab probe")?;
     supervisor.run_named("probe-x11-grabs", exe, ["probe-x11-grabs"], deadline(timeout)?)?;
     Ok(())

@@ -264,23 +264,36 @@ fn verify_privacy_denied_window(
     supervisor.set_env("LIBEI_SOCKET", socket);
     let baseline = supervisor.wait_for(context.timeout, "initial PipeWire video snapshot", video_nodes)?;
     let mut sessions = 0;
-    let result = crate::e2e::privacy::verify_denied_window(
-        supervisor,
-        context,
-        DisplayServer::Wayland,
-        Some(input),
-        capture_screen,
-        |sup| bridge.drain_input(sup, context.timeout),
-        |sup, until| {
-            let remaining = || until.saturating_duration_since(Instant::now());
-            let (_, traces) = bridge.sync_snapshot(sup, remaining())?;
-            sup.wait_for(remaining(), "the CLI's PipeWire video nodes to disappear", |sup, end| {
-                Ok(video_nodes(sup, end)?.filter(|nodes| nodes.is_subset(&baseline)))
-            })?;
-            sessions += 1;
-            verify_eis_lifecycle_traces(&traces, sessions)
-        },
-    );
+    let mut sync_extra = |sup: &mut Supervisor| bridge.drain_input(sup, context.timeout);
+    let mut after_exit = |sup: &mut Supervisor, until: Instant| {
+        let remaining = || until.saturating_duration_since(Instant::now());
+        let (_, traces) = bridge.sync_snapshot(sup, remaining())?;
+        sup.wait_for(remaining(), "the CLI's PipeWire video nodes to disappear", |sup, end| {
+            Ok(video_nodes(sup, end)?.filter(|nodes| nodes.is_subset(&baseline)))
+        })?;
+        sessions += 1;
+        verify_eis_lifecycle_traces(&traces, sessions)
+    };
+    let result = (|| -> Result<()> {
+        crate::e2e::privacy::verify_denied_window(
+            supervisor,
+            context,
+            DisplayServer::Wayland,
+            Some(input),
+            capture_screen,
+            &mut sync_extra,
+            &mut after_exit,
+        )?;
+        crate::e2e::privacy_live::verify_live_privacy_suite(
+            supervisor,
+            context,
+            DisplayServer::Wayland,
+            Some(input),
+            capture_screen,
+            &mut sync_extra,
+            &mut after_exit,
+        )
+    })();
     supervisor.remove_env("LIBEI_SOCKET");
     result
 }
