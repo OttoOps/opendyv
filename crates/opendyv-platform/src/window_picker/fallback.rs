@@ -607,11 +607,36 @@ fn merge_fallback_apps(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn desktop_parser_extracts_app_id_wm_class_and_exec_basename_and_skips_hidden() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = TestTempDir::new("opendyv-fallback-apps");
         let apps = dir.path().join("applications");
         fs::create_dir_all(apps.join("sub")).unwrap();
 
@@ -643,7 +668,7 @@ mod tests {
         )
         .unwrap();
 
-        let proc_dir = tempfile::tempdir().unwrap();
+        let proc_dir = TestTempDir::new("opendyv-fallback-proc");
         let pid1 = proc_dir.path().join("1001");
         let pid2 = proc_dir.path().join("1002");
         let pid3 = proc_dir.path().join("1003");

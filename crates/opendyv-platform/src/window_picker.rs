@@ -1,7 +1,10 @@
+#[cfg(any(target_os = "linux", test))]
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -9,7 +12,9 @@ use serde::Serialize;
 use crate::DisplayServer;
 use crate::ghost::GhostTarget;
 use crate::privacy::{AppMatch, WindowIdentity};
-use crate::window_tracking::{WindowId, WindowInfo, WindowRect, WindowSnapshot, WindowSource, WindowType};
+#[cfg(any(target_os = "linux", test))]
+use crate::window_tracking::WindowSnapshot;
+use crate::window_tracking::{WindowId, WindowInfo, WindowRect, WindowSource, WindowType};
 
 mod fallback;
 #[cfg(target_os = "linux")]
@@ -24,6 +29,7 @@ pub use fallback::{
 
 #[cfg(target_os = "linux")]
 const UNSUPPORTED_WAYLAND_REASON: &str = "this Wayland compositor does not expose window geometry or global click-to-target selection; use the XDG ScreenCast window portal App Lens or choose an application from the local list instead";
+#[cfg(any(target_os = "linux", test))]
 const MAX_TRANSIENT_HOPS: usize = 16;
 
 /// Local-only identity of a window targeted by the interactive window picker.
@@ -297,6 +303,7 @@ pub fn pick_window_on_ghost(target: &GhostTarget, options: PickOptions) -> Resul
 /// Callers on trackers where `!snapshot.popups_known()` (such as Sway) must only use this
 /// against an opaque tracked-window overlay so untracked popups or layer surfaces cannot
 /// occlude the clicked coordinates.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn resolve_window_at_point(source: WindowSource, snapshot: &WindowSnapshot, x: i32, y: i32) -> PickOutcome {
     let Some(window) = snapshot.windows().iter().find(|window| window.is_shown() && window.bounds.contains(x, y))
     else {
@@ -335,6 +342,7 @@ pub(crate) fn resolve_sway_overlay_click(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn resolve_top_level_target(
     source: WindowSource,
     snapshot: &WindowSnapshot,
