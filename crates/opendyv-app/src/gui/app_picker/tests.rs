@@ -1004,3 +1004,297 @@ fn both_entry_points_preferences_and_launcher_toolbar_open_running_windows_and_p
     }
     assert!(triggered_pick, "Preferences -> Applications must trigger Pick window");
 }
+
+#[tokio::test]
+async fn raw_title_matching_preserves_whitespace_nbsp_bidi_and_control_chars_without_broadening() {
+    let repeated_raw = "Private  Bank";
+    let single_space = "Private Bank";
+    let nbsp_raw = "Account\u{00A0}9999";
+    let normal_space = "Account 9999";
+    let bidi_ansi_raw = "Vault \x1b[31m7777\x1b[0m \u{202e}spoof";
+
+    let w_repeated =
+        make_window(1, Some("org.example.Browser"), None, Some(repeated_raw), WindowRect::new(20, 20, 120, 100));
+    let w_single =
+        make_window(2, Some("org.example.Browser"), None, Some(single_space), WindowRect::new(160, 20, 120, 100));
+    let w_nbsp = make_window(3, Some("org.example.Browser"), None, Some(nbsp_raw), WindowRect::new(300, 20, 120, 100));
+    let w_normal =
+        make_window(4, Some("org.example.Browser"), None, Some(normal_space), WindowRect::new(440, 20, 120, 100));
+    let w_bidi =
+        make_window(5, Some("org.example.Browser"), None, Some(bidi_ansi_raw), WindowRect::new(20, 160, 140, 100));
+
+    let mut h = LiveHarness::new(
+        CliPrivacy::default(),
+        WindowSource::X11,
+        vec![w_repeated.clone(), w_single.clone(), w_nbsp.clone(), w_normal.clone(), w_bidi.clone()],
+        true,
+    );
+    let _ = h.capturer.capture_and_encode().unwrap();
+    let _ = h.capturer.capture_and_encode().unwrap();
+
+    // 1. ANSI + BiDi control title selected via Running windows -> More…:
+    //    - Debug redacts both title and raw_title.
+    //    - UI never renders raw ESC or BiDi override characters.
+    //    - Confirming unedited Block title always blocks the raw window in both capture and input.
+    let bidi_picked = PickedWindow::from_window(WindowSource::X11, &w_bidi);
+    let bidi_target = TargetApp::from_picked(&bidi_picked, &Default::default());
+    let dbg = format!("{bidi_target:?}");
+    assert!(!dbg.contains("7777") && !dbg.contains('\x1b') && !dbg.contains('\u{202e}'), "{dbg}");
+
+    h.picker.windows_open = true;
+    h.picker.search = "7777".into();
+    h.click("More…");
+    let rendered = h.frame(vec![]).0;
+    for shape in rendered.shapes {
+        if let Shape::Text(label) = shape.shape {
+            let text = label.galley.text();
+            assert!(!text.contains('\x1b') && !text.contains('\u{202e}'), "unsafe control rendered in UI: {text:?}");
+        }
+    }
+    h.click("Block title always");
+
+    let f_bidi = h.capturer.capture_and_encode().unwrap();
+    assert!(f_bidi.is_keyframe);
+    let mask_bidi = h.provider.health().frame_mask().unwrap();
+    assert!(mask_bidi.mask.masks(60, 200), "BiDi/ANSI raw title window must be masked");
+    let r_bidi = h.executor.execute("bidi", &parse_dsl_line("click 60,200").unwrap()).await;
+    assert_eq!(r_bidi.error.as_deref(), Some("blocked_by_privacy_policy:denied_app"));
+
+    // Reloading preferences from disk must still block the original raw tracked ANSI/BiDi title.
+    let reloaded = Preferences::load(&h.path).unwrap().unwrap().policy_handle(&CliPrivacy::default()).unwrap();
+    assert!(
+        reloaded.load().policy().app_decision(&w_bidi.identity(), Instant::now()).is_protected(),
+        "reloaded persisted rule must block the original raw ANSI/BiDi title"
+    );
+
+    // Offline Preferences rule listing AND rule editor must sanitize the persisted raw title glob
+    // when displayed/edited, while preserving the raw matching glob if saved without editing.
+    let mut offline_panel = Panel::loaded(h.path.clone(), &h.cli, None, Arc::<LauncherMasks>::default());
+    let offline_ctx = egui::Context::default();
+    let run_prefs = |panel: &mut Panel, events| {
+        let mut out = offline_ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 1200.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                panel.show_unbounded(ui, &h.cli);
+            },
+        );
+        out.textures_delta.clear();
+        out
+    };
+    let click_prefs_text = |panel: &mut Panel, needle: &str| {
+        let _ = run_prefs(panel, vec![]);
+        let out = run_prefs(panel, vec![]);
+        let pos = out
+            .shapes
+            .into_iter()
+            .find_map(|s| match s.shape {
+                Shape::Text(label) if label.galley.text() == needle => Some(label.visual_bounding_rect().center()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected `{needle}` in Preferences"));
+        for pressed in [true, false] {
+            let _ = run_prefs(
+                panel,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    click_prefs_text(&mut offline_panel, "Applications");
+    let list_out = run_prefs(&mut offline_panel, vec![]);
+    let mut saw_sanitized_title_glob = false;
+    for shape in list_out.shapes {
+        if let Shape::Text(label) = shape.shape {
+            let text = label.galley.text();
+            assert!(
+                !text.contains('\x1b') && !text.contains('\u{202e}'),
+                "unsafe control in Preferences list: {text:?}"
+            );
+            if text.starts_with("Title glob = ") && text.contains("Vault") {
+                saw_sanitized_title_glob = true;
+            }
+        }
+    }
+    assert!(saw_sanitized_title_glob, "expected sanitized offline Title glob row in Preferences");
+    click_prefs_text(&mut offline_panel, "Edit");
+    let edit_out = run_prefs(&mut offline_panel, vec![]);
+    for shape in edit_out.shapes {
+        if let Shape::Text(label) = shape.shape {
+            let text = label.galley.text();
+            assert!(
+                !text.contains('\x1b') && !text.contains('\u{202e}'),
+                "unsafe control in Preferences edit: {text:?}"
+            );
+        }
+    }
+    click_prefs_text(&mut offline_panel, "Save rule");
+    let reloaded_after_edit =
+        Preferences::load(&h.path).unwrap().unwrap().policy_handle(&CliPrivacy::default()).unwrap();
+    assert!(
+        reloaded_after_edit.load().policy().app_decision(&w_bidi.identity(), Instant::now()).is_protected(),
+        "saving an unedited title rule in Preferences must preserve raw ANSI/BiDi matching"
+    );
+    h.panel.open = false;
+
+    // 2. Repeated spaces via Pick window -> unedited Block title always matches "Private  Bank"
+    //    and does NOT broaden to "Private Bank".
+    h.picker.inject_outcome_for_test(PickOutcome::Picked(PickedWindow::from_window(WindowSource::X11, &w_repeated)));
+    h.click("Block title always");
+
+    let f_rep = h.capturer.capture_and_encode().unwrap();
+    assert!(f_rep.is_keyframe);
+    let mask_rep = h.provider.health().frame_mask().unwrap();
+    assert!(mask_rep.mask.masks(60, 60), "repeated-space window must be masked");
+    assert!(!mask_rep.mask.masks(200, 60), "single-space sibling must NOT be broadened");
+    let r_rep = h.executor.execute("rep", &parse_dsl_line("click 60,60").unwrap()).await;
+    assert_eq!(r_rep.error.as_deref(), Some("blocked_by_privacy_policy:denied_app"));
+    let r_single = h.executor.execute("single", &parse_dsl_line("click 200,60").unwrap()).await;
+    assert!(r_single.ok, "single-space sibling must stay controllable: {:?}", r_single.error);
+
+    // 3. NBSP via Pick window -> unedited Block title (this session) matches NBSP and does NOT
+    //    broaden to ASCII space.
+    h.picker.inject_outcome_for_test(PickOutcome::Picked(PickedWindow::from_window(WindowSource::X11, &w_nbsp)));
+    h.click("Block title (this session)");
+
+    let f_nbsp = h.capturer.capture_and_encode().unwrap();
+    assert!(f_nbsp.is_keyframe);
+    let mask_nbsp = h.provider.health().frame_mask().unwrap();
+    assert!(mask_nbsp.mask.masks(340, 60), "NBSP window must be masked");
+    assert!(!mask_nbsp.mask.masks(480, 60), "ASCII-space sibling must NOT be broadened");
+    let r_nbsp = h.executor.execute("nbsp", &parse_dsl_line("click 340,60").unwrap()).await;
+    assert_eq!(r_nbsp.error.as_deref(), Some("blocked_by_privacy_policy:denied_app"));
+    let r_normal = h.executor.execute("normal", &parse_dsl_line("click 480,60").unwrap()).await;
+    assert!(r_normal.ok, "ASCII-space sibling must stay controllable: {:?}", r_normal.error);
+
+    // 3b. Leading/trailing NBSP must NOT be trimmed in the raw default glob (avoid broadening).
+    let edge_nbsp_win = make_window(
+        6,
+        Some("org.example.Browser"),
+        None,
+        Some("\u{00A0}EdgeSecret\u{00A0}"),
+        WindowRect::new(200, 160, 120, 100),
+    );
+    let plain_edge_win =
+        make_window(7, Some("org.example.Browser"), None, Some("EdgeSecret"), WindowRect::new(340, 160, 120, 100));
+    h.picker.inject_outcome_for_test(PickOutcome::Picked(PickedWindow::from_window(WindowSource::X11, &edge_nbsp_win)));
+    h.click("Block title (this session)");
+    let state_after_edge = h.provider.policy().load();
+    assert!(
+        state_after_edge.policy().app_decision(&edge_nbsp_win.identity(), Instant::now()).is_protected(),
+        "leading/trailing NBSP title must be protected by its unedited raw default glob"
+    );
+    assert!(
+        !state_after_edge.policy().app_decision(&plain_edge_win.identity(), Instant::now()).is_protected(),
+        "trimmed plain title must NOT be broadened by a leading/trailing NBSP title glob"
+    );
+
+    // 4. Explicitly editing the title glob in Confirmation must apply the user's edited pattern
+    //    rather than forcing the raw default.
+    h.picker.windows_open = false;
+    h.picker.inject_outcome_for_test(PickOutcome::Picked(PickedWindow::from_window(WindowSource::X11, &w_bidi)));
+    h.picker.confirmation.as_mut().unwrap().title_glob = "*custom-override*".into();
+    h.click("Block title (this session)");
+    assert!(
+        h.provider
+            .policy()
+            .load()
+            .policy()
+            .app_rules
+            .iter()
+            .any(|r| r.matcher.title_glob.as_deref() == Some("*custom-override*")),
+        "explicitly edited title glob must take effect verbatim"
+    );
+}
+
+#[tokio::test]
+async fn reblocking_revealed_deny_rule_ends_matching_reveal_preserves_unrelated_and_protects_immediately() {
+    use opendyv_platform::{AppRule, RevealFor, RevealTarget};
+
+    let vault = make_window(1, Some("org.example.Vault"), None, Some("Secrets"), WindowRect::new(40, 40, 200, 120));
+    let chat = make_window(2, Some("org.example.Chat"), None, Some("Team Chat"), WindowRect::new(300, 40, 200, 120));
+    let mut h = LiveHarness::new(CliPrivacy::default(), WindowSource::X11, vec![vault.clone(), chat.clone()], true);
+
+    // Persist two enabled Deny rules: `vault` and `chat`.
+    let add_rule = |h: &mut LiveHarness, id: &str, app_id: &str| {
+        let mut policy = match h.panel.policy(&h.cli) {
+            Access::Ready(p) => p,
+            _ => panic!("policy ready"),
+        };
+        policy
+            .apply_one(ProfileEdit::Policy(PolicyEdit::AddAppRule(AppRule {
+                enabled: true,
+                id: id.into(),
+                label: String::new(),
+                mode: RuleMode::Deny,
+                matcher: AppMatch { app_id: Some(app_id.into()), ..AppMatch::default() },
+                scope: RuleScope::Persistent,
+            })))
+            .unwrap();
+    };
+    add_rule(&mut h, "vault", "org.example.Vault");
+    add_rule(&mut h, "chat", "org.example.Chat");
+    let _ = h.capturer.capture_and_encode().unwrap();
+    let _ = h.capturer.capture_and_encode().unwrap();
+
+    // Reveal BOTH rules for 60 seconds.
+    let vault_target = RevealTarget::AppRule("vault".into());
+    let chat_target = RevealTarget::AppRule("chat".into());
+    h.provider.reveal(vault_target.clone(), RevealFor::Seconds60).unwrap();
+    h.provider.reveal(chat_target.clone(), RevealFor::Seconds60).unwrap();
+    let _ = h.capturer.capture_and_encode().unwrap();
+    assert!(h.executor.execute("rev-vault", &parse_dsl_line("click 100,80").unwrap()).await.ok);
+    assert!(h.executor.execute("rev-chat", &parse_dsl_line("click 360,80").unwrap()).await.ok);
+
+    // 1. Clicking "Block always" on Vault in Running windows ends Vault's reveal immediately,
+    //    preserves Chat's reveal, masks Vault on the very next IDR frame, and blocks Vault input.
+    h.picker.windows_open = true;
+    h.picker.search = "Vault".into();
+    h.click("Block always");
+
+    let active_reveals: Vec<RevealTarget> =
+        h.provider.reveals(&test_display(), FPS).into_iter().map(|r| r.target).collect();
+    assert!(!active_reveals.contains(&vault_target), "Block always must end Vault reveal immediately");
+    assert!(active_reveals.contains(&chat_target), "unrelated Chat reveal must be preserved");
+    let f1 = h.capturer.capture_and_encode().unwrap();
+    assert!(f1.is_keyframe, "ending reveal via Block always must force an IDR");
+    let m1 = h.provider.health().frame_mask().unwrap();
+    assert!(m1.mask.masks(100, 80), "Vault must be masked immediately");
+    assert!(!m1.mask.masks(360, 80), "Chat must remain revealed");
+    let r_v1 = h.executor.execute("blk-vault-1", &parse_dsl_line("click 100,80").unwrap()).await;
+    assert_eq!(r_v1.error.as_deref(), Some("blocked_by_privacy_policy:denied_app"));
+    assert!(h.executor.execute("ok-chat-1", &parse_dsl_line("click 360,80").unwrap()).await.ok);
+
+    // 2. Re-reveal Vault for 60s and click "Block session": must ALSO end Vault's reveal
+    //    immediately without duplicating disk rules, preserve Chat's reveal, mask next frame with
+    //    IDR, and block input.
+    let saved_before = h.disk().profile(&PrivacyProfile::Default).unwrap().app_rules.len();
+    h.provider.reveal(vault_target.clone(), RevealFor::Seconds60).unwrap();
+    let _ = h.capturer.capture_and_encode().unwrap();
+    assert!(h.executor.execute("rev-vault-2", &parse_dsl_line("click 100,80").unwrap()).await.ok);
+
+    h.click("Block session");
+    let active_reveals: Vec<RevealTarget> =
+        h.provider.reveals(&test_display(), FPS).into_iter().map(|r| r.target).collect();
+    assert!(!active_reveals.contains(&vault_target), "Block session must end Vault reveal immediately");
+    assert!(active_reveals.contains(&chat_target), "unrelated Chat reveal must stay active");
+    assert_eq!(h.disk().profile(&PrivacyProfile::Default).unwrap().app_rules.len(), saved_before);
+    let f2 = h.capturer.capture_and_encode().unwrap();
+    assert!(f2.is_keyframe, "ending reveal via Block session must force an IDR");
+    let m2 = h.provider.health().frame_mask().unwrap();
+    assert!(m2.mask.masks(100, 80));
+    assert!(!m2.mask.masks(360, 80));
+    let r_v2 = h.executor.execute("blk-vault-2", &parse_dsl_line("click 100,80").unwrap()).await;
+    assert_eq!(r_v2.error.as_deref(), Some("blocked_by_privacy_policy:denied_app"));
+    assert!(h.executor.execute("ok-chat-2", &parse_dsl_line("click 360,80").unwrap()).await.ok);
+}

@@ -883,6 +883,7 @@ impl H264ScreenCapturer {
                 area,
                 geometry,
                 lens_frame,
+                self.lens.as_deref(),
                 self.fps,
                 span,
                 received.filter(|_| newest).map(|_| captured_at),
@@ -970,7 +971,7 @@ impl H264ScreenCapturer {
             stage.commit(decision.epoch);
         }
         self.encoded_generation = Some(frame.generation);
-        self.encoded_lens = lens_revision;
+        self.encoded_lens = (decision.plan != FramePlan::Curtain).then_some(lens_revision).flatten();
         self.frame_index += 1;
         self.frames_since_reinit += 1;
 

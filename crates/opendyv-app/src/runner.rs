@@ -4556,7 +4556,9 @@ struct SessionVideo<'a> {
 
 struct Sending {
     picture: PictureSize,
+    protect_epoch: u64,
     keyframe_epoch: Option<u64>,
+    started: bool,
 }
 
 struct VideoPrivacy<'a> {
@@ -4601,14 +4603,35 @@ impl<'a> SessionVideo<'a> {
 
     fn start_write(&mut self, session: &impl SessionTransport, frame: EncodedVideoFrame) {
         debug_assert!(self.pending_write.is_none());
+        if self.privacy.as_mut().is_some_and(|privacy| !privacy.admits(&frame)) {
+            return;
+        }
         self.sending = Some(Sending {
             picture: PictureSize { width: frame.width, height: frame.height },
+            protect_epoch: frame.protect_epoch,
             keyframe_epoch: frame.is_keyframe.then_some(frame.protect_epoch),
+            started: false,
         });
         self.pending_write = Some(Box::pin(session.push_video_frame(frame)));
     }
 
     async fn next_activity(&mut self) -> VideoActivity {
+        if let Some(sent) = &mut self.sending {
+            if !sent.started
+                && let Some(privacy) = &self.privacy
+                && sent.protect_epoch < privacy.health.protect_epoch()
+            {
+                debug!(
+                    frame_epoch = sent.protect_epoch,
+                    epoch = privacy.health.protect_epoch(),
+                    "Dropping a staged video frame before transport write because protection grew"
+                );
+                self.pending_write = None;
+                self.sending = None;
+            } else {
+                sent.started = true;
+            }
+        }
         if let Some(write) = &mut self.pending_write {
             let result = write.await;
             self.pending_write = None;

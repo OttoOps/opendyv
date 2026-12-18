@@ -42,6 +42,10 @@ fn choice<T: Copy + PartialEq>(ui: &mut egui::Ui, current: T, choices: [(T, &str
 #[derive(Default)]
 pub(super) struct Applications {
     pub(super) draft: Option<AppRule>,
+    /// Stores `(sanitized_display, raw_title_glob)` while editing a saved rule whose stored
+    /// `title_glob` differs from `sanitize_local_text`, keeping raw ANSI/BiDi/control characters
+    /// out of the editor while preserving exact matching semantics unless the user edits the glob.
+    raw_title_glob: Option<(String, String)>,
 }
 
 impl Applications {
@@ -76,10 +80,11 @@ impl Applications {
         ui.separator();
         ui.strong("Application rules");
         if let Some(draft) = &mut self.draft {
-            if let Some(edit) = rule_form(ui, draft, state, live, source)? {
+            if let Some(edit) = rule_form(ui, draft, self.raw_title_glob.as_ref(), state, live, source)? {
                 action = Some(edit);
             } else if ui.button("Cancel").clicked() {
                 self.draft = None;
+                self.raw_title_glob = None;
             }
         } else {
             ui.horizontal_wrapped(|ui| {
@@ -89,6 +94,7 @@ impl Applications {
                     } else {
                         RuleMode::Deny
                     };
+                    self.raw_title_glob = None;
                     self.draft = Some(AppRule {
                         id: String::new(),
                         label: String::new(),
@@ -137,7 +143,7 @@ impl Applications {
                             if live && name == "Title glob" {
                                 ui.small("Title glob hidden during sharing");
                             } else {
-                                ui.small(format!("{name} = {value}"));
+                                ui.small(format!("{name} = {}", crate::privacy_cli::sanitize_local_text(value)));
                             }
                         }
                     }
@@ -155,7 +161,18 @@ impl Applications {
                             ));
                         }
                         if ui.add_enabled(!rule_locked, egui::Button::new("Edit")).clicked() {
-                            self.draft = Some(rule.clone());
+                            let mut cloned = rule.clone();
+                            self.raw_title_glob = rule.matcher.title_glob.as_deref().and_then(|raw| {
+                                let sanitized = crate::privacy_cli::sanitize_local_text(raw);
+                                if sanitized != raw {
+                                    let raw_owned = raw.to_owned();
+                                    cloned.matcher.title_glob = (!sanitized.is_empty()).then_some(sanitized.clone());
+                                    Some((sanitized, raw_owned))
+                                } else {
+                                    None
+                                }
+                            });
+                            self.draft = Some(cloned);
                         }
                         if ui.add_enabled(!rule_locked, egui::Button::new("Remove")).clicked() {
                             action = Some(scoped(rule.scope, PolicyEdit::RemoveAppRule(rule.id.clone())));
@@ -227,6 +244,7 @@ fn match_warnings(ui: &mut egui::Ui, matcher: &AppMatch, source: Option<WindowSo
 fn rule_form(
     ui: &mut egui::Ui,
     draft: &mut AppRule,
+    raw_title_glob: Option<&(String, String)>,
     state: &PrivacyPolicyState,
     live: bool,
     source: Option<WindowSource>,
@@ -270,12 +288,22 @@ fn rule_form(
             ui.end_row();
         }
     });
+    if let Some((sanitized, _)) = raw_title_glob
+        && m.title_glob.as_deref().unwrap_or("") == sanitized
+    {
+        ui.small("Unedited title glob keeps its exact saved pattern.");
+    }
     match_warnings(ui, m, source);
     if !ui.button(if adding { "Add rule" } else { "Save rule" }).clicked() {
         return Ok(None);
     }
-    ensure!(draft.matcher != AppMatch::default(), "Enter an app identifier or a title glob.");
     let mut rule = draft.clone();
+    if let Some((sanitized, raw)) = raw_title_glob
+        && rule.matcher.title_glob.as_deref().unwrap_or("") == sanitized
+    {
+        rule.matcher.title_glob = Some(raw.clone());
+    }
+    ensure!(rule.matcher != AppMatch::default(), "Enter an app identifier or a title glob.");
     if adding {
         rule.id = (1..)
             .map(|i| format!("gui-app-{i}"))

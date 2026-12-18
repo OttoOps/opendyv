@@ -3418,6 +3418,98 @@ mod tests {
             );
         }
 
+        #[tokio::test]
+        async fn pre_registration_switch_uncurtains_startup_capture_while_post_registration_failures_stay_fail_closed()
+        {
+            let windows = WindowSnapshotPublisher::new();
+            windows.publish_query(WindowQuery {
+                taken_at: Instant::now(),
+                capability: WindowTrackingCapability::Full,
+                windows: vec![focused(editor()), vault()],
+                shown_workspaces: Vec::new(),
+                focus_known: true,
+                popups_known: true,
+            });
+            let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, PrivacyPolicy::default()).unwrap();
+            let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(windows.clone()));
+            let slot = Arc::clone(provider.lens());
+
+            // Simulate GUI calling `switch_to` after `SessionPrivacy::bind_with_meta` and BEFORE
+            // `DesktopCommandExecutor` is constructed during startup.
+            slot.switch_to(EDITOR_ID, editor().bounds, frame(1000, 800)).unwrap();
+            assert!(!slot.release_pending());
+
+            let driver = Arc::new(Mutex::new(MockDriverState::default()));
+            driver.lock().unwrap().track_cursor_on_abs = true;
+            let state = Arc::clone(&driver);
+            let factory: DriverFactory = Box::new(move |_| {
+                Ok((Box::new(MockDriver { state, x11_mode: true }) as Box<dyn InputDriver>, CoordMode::X11I16))
+            });
+            let exec = DesktopCommandExecutor::new_with_driver_factory(
+                ExecutorConfig {
+                    dry_run: false,
+                    display: test_display(),
+                    ghost: None,
+                    force_backend: Some(InputBackendKind::Enigo),
+                    privacy: Some(InputPrivacy {
+                        provider: Arc::clone(&provider),
+                        max_snapshot_age: Duration::from_secs(5),
+                        settle: Duration::ZERO,
+                    }),
+                },
+                Arc::new(OverlayState::new()),
+                factory,
+                CoordMode::X11I16,
+            )
+            .unwrap();
+
+            // Registration must NOT leave startup capture curtained in `release_pending`.
+            assert!(!slot.release_pending(), "startup must uncurtain without a second switch or command");
+
+            // Capture directly produces an uncurtained frame on the very first call.
+            let display = test_display();
+            let width = display.width;
+            let frames = vec![[0x20, 0xCC, 0x40, 0xFF].repeat((display.width * display.height) as usize); 4];
+            let mut capturer = crate::H264ScreenCapturer::from_rgba_frames(display, frames, width, 10).unwrap();
+            capturer.set_privacy(Arc::clone(&provider));
+            capturer.set_lens(Arc::clone(&slot));
+            let refresh_stop = Arc::new(AtomicBool::new(false));
+            let refresh_flag = Arc::clone(&refresh_stop);
+            let win_clone = windows.clone();
+            let feeder = std::thread::spawn(move || {
+                while !refresh_flag.load(Ordering::Acquire) {
+                    win_clone.publish_query(WindowQuery {
+                        taken_at: Instant::now(),
+                        capability: WindowTrackingCapability::Full,
+                        windows: vec![focused(editor()), vault()],
+                        shown_workspaces: Vec::new(),
+                        focus_known: true,
+                        popups_known: true,
+                    });
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let first = capturer.capture_and_encode().unwrap();
+            refresh_stop.store(true, Ordering::Release);
+            let _ = feeder.join();
+            assert!(first.is_keyframe);
+            assert_eq!(provider.health().fail_closed(), None);
+            let mask = provider.health().frame_mask().unwrap();
+            assert_eq!(mask.lens_revision, slot.load().map(|l| l.revision()));
+            assert!(!mask.mask.is_full(), "startup lensed window must be uncurtained on the first frame");
+            assert!(!mask.mask.masks(250, 200), "interior of lensed editor must be unmasked on the first frame");
+
+            // Post-registration release failures still fail closed.
+            driver.lock().unwrap().cursor = (250, 150);
+            assert!(exec.execute("h1", &parse_dsl_line("hold left").unwrap()).await.ok);
+            driver.lock().unwrap().stuck_button = Some(Button::Left);
+            slot.clear();
+            let res = exec.execute("c1", &parse_dsl_line("type a").unwrap()).await;
+            refused(&res, "release_uncertain");
+            assert!(slot.release_pending(), "failed release must keep capture curtained fail-closed");
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+        }
+
         #[test]
         fn only_a_privacy_gate_can_carry_a_lens() {
             let config = ExecutorConfig {

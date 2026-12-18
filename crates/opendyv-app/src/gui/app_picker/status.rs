@@ -6,8 +6,8 @@ use eframe::egui;
 use opendyv_platform::{
     AppDecision, AppMatch, AppPolicyMode, AppRule, DenyMatch, DisplayInfo, FallbackAppEntry, KnownWindows, Lens,
     LensTarget, PickedWindow, PolicyEdit, PolicyLock, PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyState,
-    ProtectedSet, ProtectionReason, ResolveContext, RuleMode, RuleScope, SensitiveAppPreset, WindowId, WindowInfo,
-    WindowRect, WindowSnapshot, WindowSource, staleness_limit,
+    ProtectedSet, ProtectionReason, ResolveContext, RevealTarget, RuleMode, RuleScope, SensitiveAppPreset, WindowId,
+    WindowInfo, WindowRect, WindowSnapshot, WindowSource, staleness_limit,
 };
 
 use crate::preferences::{LauncherPolicy, ProfileEdit};
@@ -98,6 +98,7 @@ pub(crate) struct TargetApp {
     pub primary_spec: Option<String>,
     pub identities: Vec<(&'static str, String)>,
     pub title: Option<String>,
+    pub raw_title: Option<String>,
     pub bounds: Option<WindowRect>,
     pub is_self: bool,
 }
@@ -111,6 +112,7 @@ impl fmt::Debug for TargetApp {
             .field("primary_spec", &self.primary_spec)
             .field("identities", &self.identities)
             .field("title", &self.title.as_ref().map(|_| "<redacted>"))
+            .field("raw_title", &self.raw_title.as_ref().map(|_| "<redacted>"))
             .field("is_self", &self.is_self)
             .finish()
     }
@@ -137,6 +139,7 @@ impl TargetApp {
         );
         let color_key = primary_spec.as_deref().unwrap_or(&display_name);
         let title = picked.title.as_deref().map(sanitize_local_text).filter(|t| !t.is_empty());
+        let raw_title = picked.title.clone().filter(|t| !t.trim().is_empty());
         Self {
             window_id: Some(picked.id),
             source: Some(picked.source),
@@ -147,6 +150,7 @@ impl TargetApp {
             primary_spec,
             identities,
             title,
+            raw_title,
             bounds: Some(picked.bounds),
             is_self: picked.is_self,
         }
@@ -170,6 +174,7 @@ impl TargetApp {
             primary_spec,
             identities,
             title: None,
+            raw_title: None,
             bounds: None,
             is_self: false,
         }
@@ -630,18 +635,36 @@ pub(crate) fn fallback_matches_query(entry: &FallbackAppEntry, query: &str) -> b
 
 pub(crate) enum RulePlan {
     AlreadyPresent(&'static str),
+    EndedReveals(Vec<ProfileEdit>),
     Apply(Vec<ProfileEdit>),
 }
 
 /// Plans a persistent or session-only `AppRule` edit, deduplicating or re-enabling existing
-/// matching rules and keeping deny rule mask labels empty so shared frames never leak app names.
+/// matching rules, ending any active temporary reveals on matching deny rules so re-blocking
+/// takes effect immediately while preserving unrelated reveals, and keeping deny rule mask labels
+/// empty so shared frames never leak app names.
 pub(crate) fn plan_app_rule(
     state: &PrivacyPolicyState,
     saved_ids: &[String],
+    active_reveals: &[RevealTarget],
     matcher: AppMatch,
     mode: RuleMode,
     scope: RuleScope,
 ) -> RulePlan {
+    let end_reveals: Vec<ProfileEdit> = if mode == RuleMode::Deny {
+        state
+            .policy()
+            .app_rules
+            .iter()
+            .filter(|rule| rule.enabled && rule.mode == RuleMode::Deny && same_matcher(&rule.matcher, &matcher))
+            .map(|rule| RevealTarget::AppRule(rule.id.clone()))
+            .filter(|target| active_reveals.contains(target))
+            .map(|target| ProfileEdit::Session(PolicyEdit::EndReveal(target)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let rules = match scope {
         RuleScope::Persistent => &state.persistent_policy().app_rules,
         _ => &state.policy().app_rules,
@@ -649,6 +672,9 @@ pub(crate) fn plan_app_rule(
     let existing: Vec<&AppRule> =
         rules.iter().filter(|rule| rule.mode == mode && same_matcher(&rule.matcher, &matcher)).collect();
     if existing.iter().any(|rule| rule.enabled) {
+        if !end_reveals.is_empty() {
+            return RulePlan::EndedReveals(end_reveals);
+        }
         let msg = match (mode, scope) {
             (RuleMode::Deny, RuleScope::Persistent) => "Already blocked in this profile.",
             (RuleMode::Deny, _) => "Already blocked in this session.",
@@ -665,7 +691,9 @@ pub(crate) fn plan_app_rule(
             RuleScope::Persistent => ProfileEdit::Policy(edit),
             _ => ProfileEdit::Session(edit),
         };
-        return RulePlan::Apply(vec![wrapped]);
+        let mut edits = vec![wrapped];
+        edits.extend(end_reveals);
+        return RulePlan::Apply(edits);
     }
     let prefix = match scope {
         RuleScope::Persistent => "gui-app",
@@ -678,7 +706,9 @@ pub(crate) fn plan_app_rule(
         RuleScope::Persistent => ProfileEdit::Policy(edit),
         _ => ProfileEdit::Session(edit),
     };
-    RulePlan::Apply(vec![wrapped])
+    let mut edits = vec![wrapped];
+    edits.extend(end_reveals);
+    RulePlan::Apply(edits)
 }
 
 pub(crate) fn free_app_rule_id(prefix: &str, state: &PrivacyPolicyState, saved_ids: &[String]) -> String {
@@ -744,6 +774,19 @@ pub(crate) fn default_title_glob(title: Option<&str>) -> String {
     let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) else {
         return String::new();
     };
+    wrap_title_glob(title)
+}
+
+/// Builds a default raw title glob from the original tracker title without trimming edge
+/// whitespace (such as leading/trailing NBSP or spaces) so matching never silently broadens.
+pub(crate) fn default_raw_title_glob(title: Option<&str>) -> String {
+    let Some(title) = title.filter(|t| !t.trim().is_empty()) else {
+        return String::new();
+    };
+    wrap_title_glob(title)
+}
+
+fn wrap_title_glob(title: &str) -> String {
     let mut out = String::with_capacity(title.len() + 2);
     if !title.starts_with('*') {
         out.push('*');

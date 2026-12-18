@@ -1458,14 +1458,13 @@ impl DesktopCommandExecutor {
             hook
         });
 
-        let (lens_hook, lens_input) = if let Some(privacy) = config.privacy.as_ref() {
+        let (lens_hook, lens_input, initial_pauses) = if let Some(privacy) = config.privacy.as_ref() {
             #[cfg(target_os = "linux")]
             let has_live_input = worker.is_some() || perfuncted.is_some();
             #[cfg(not(target_os = "linux"))]
             let has_live_input = worker.is_some();
             if has_live_input {
                 let slot = privacy.provider.lens();
-                let guard = slot.register_live_input();
                 let worker_release = worker.as_ref().map(|w| w.release_on_lens_transition(Arc::clone(slot)));
                 #[cfg(target_os = "linux")]
                 let perfuncted_release = perfuncted.clone().zip(tokio::runtime::Handle::try_current().ok());
@@ -1490,15 +1489,14 @@ impl DesktopCommandExecutor {
                     #[cfg(not(target_os = "linux"))]
                     let _ = &slot_for_hook;
                 });
-                slot.on_before_transition(&hook);
-                (Some(hook), Some(guard))
+                let (guard, pauses) = slot.register_live_input(&hook);
+                (Some(hook), Some(guard), pauses)
             } else {
-                (None, None)
+                (None, None, privacy.provider.lens().pauses())
             }
         } else {
-            (None, None)
+            (None, None, 0)
         };
-        let initial_pauses = gate.as_ref().map_or(0, |gate| gate.lens().pauses());
 
         Ok(Self {
             config,

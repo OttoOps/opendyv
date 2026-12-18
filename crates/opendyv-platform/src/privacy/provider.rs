@@ -106,12 +106,13 @@ pub struct PrivacyMaskProvider {
 
 impl PrivacyMaskProvider {
     pub fn new(policy: PrivacyPolicyHandle) -> Self {
+        let lens = Arc::new(LensSlot::with_policy(policy.clone()));
         Self {
             policy,
             accessibility: a11y::Probe::default(),
             windows: None,
             scope: ArcSwap::from_pointee(WindowScope::default()),
-            lens: Arc::default(),
+            lens,
             overlay: AtomicU64::new(0),
             followed: Mutex::default(),
         }
@@ -713,6 +714,7 @@ impl MaskStage {
         area: DesktopRect,
         capture: CaptureGeometry,
         lens: LensFrame<'_>,
+        lens_slot: Option<&LensSlot>,
         fps: u32,
         span: CaptureSpan,
         newest_at: Option<Instant>,
@@ -720,15 +722,20 @@ impl MaskStage {
     ) -> Result<FrameDecision, PlatformError> {
         let size = (capture.encoded_width, capture.encoded_height);
         self.area = area;
-        self.lens_revision = match lens {
+        let captured_lens_revision = match lens {
             LensFrame::Shown(lens, _) | LensFrame::Unanchored(lens) => Some(lens.revision()),
             LensFrame::Off | LensFrame::Paused(_) => None,
         };
+        self.lens_revision = captured_lens_revision;
         let provider = Arc::clone(&self.provider);
+        let active_slot = lens_slot.unwrap_or_else(|| provider.lens());
         let health = provider.health();
         let limit = staleness_limit(fps);
         loop {
             let epoch = health.protect_epoch();
+            let live_lens_revision = active_slot.load().map(|l| l.revision());
+            let lens_changed_mid_capture =
+                !matches!(lens, LensFrame::Paused(_)) && live_lens_revision != captured_lens_revision;
             let state = provider.policy().load();
             self.revision = state.revision();
             self.serial = None;
@@ -740,13 +747,14 @@ impl MaskStage {
             let lifted = resumed.is_some() && resumed != self.resumed;
             let now = Instant::now();
             let guards = provider.policy().guards(display, span.from.min(now), now);
-            let release_pending = provider.lens().release_pending();
-            let release_lifted = self.was_release_pending && !release_pending;
+            let release_pending = active_slot.release_pending() || provider.lens().release_pending();
+            let transition_curtain = release_pending || lens_changed_mid_capture;
+            let release_lifted = self.was_release_pending && !transition_curtain;
             if !state.masks_pixels()
                 && guards.is_empty()
                 && scope.excludes_nothing()
                 && !before_resume
-                && !release_pending
+                && !transition_curtain
                 && matches!(lens, LensFrame::Off)
             {
                 self.current.clear(size);
@@ -766,7 +774,8 @@ impl MaskStage {
             } else if state.curtain_active() || before_resume {
                 self.current.cover_frame(size);
                 (FramePlan::Curtain, None)
-            } else if release_pending {
+            } else if transition_curtain {
+                self.lens_revision = None;
                 self.current.cover_frame(size);
                 self.lens_paused = Some(LENS_PAUSED_CAPTION);
                 (FramePlan::Curtain, None)
@@ -882,7 +891,7 @@ impl MaskStage {
             self.geometry = Some(geometry);
             self.style = state.policy().mask_style;
             self.resumed = resumed;
-            self.was_release_pending = release_pending;
+            self.was_release_pending = transition_curtain;
             return Ok(FrameDecision {
                 plan,
                 epoch,
@@ -1035,7 +1044,7 @@ fn missing_geometry() -> PlatformError {
 mod tests {
     use super::*;
     use crate::display::PictureSize;
-    use crate::lens::{LensScope, LensTarget};
+    use crate::lens::{LensReleaseHook, LensScope, LensTarget};
     use crate::privacy::{
         AppMatch, AppRule, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyPolicy, PrivacyProfile, RegionKind,
         RuleMode, RuleScope,
@@ -1281,7 +1290,8 @@ mod tests {
         let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, PrivacyPolicy::default()).unwrap();
         let provider = Arc::new(PrivacyMaskProvider::new(handle));
         let slot = Arc::clone(provider.lens());
-        let _guard = slot.register_live_input();
+        let noop_hook: Arc<LensReleaseHook> = Arc::new(|_| {});
+        let (_guard, _) = slot.register_live_input(&noop_hook);
         let rect = WindowRect::new(0, 0, 640, 400);
         let pic = PictureSize { width: 640, height: 400 };
         slot.show(LensScope::from(LensTarget::Window(WindowId(1))), rect, pic).unwrap();
@@ -1293,10 +1303,22 @@ mod tests {
 
         // Exiting the lens while the live input executor has not yet acknowledged release must
         // keep capture curtained (never showing unmasked full desktop before keys are released).
+        let epoch_before = provider.health().protect_epoch();
         slot.clear();
+        assert!(provider.health().protect_epoch() > epoch_before, "clear must raise protect_epoch");
         assert!(slot.release_pending());
         let during = stage
-            .prepare(&display, area, geometry, LensFrame::Off, 10, CaptureSpan::at(Instant::now()), None, None)
+            .prepare(
+                &display,
+                area,
+                geometry,
+                LensFrame::Off,
+                Some(&slot),
+                10,
+                CaptureSpan::at(Instant::now()),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(during.plan, FramePlan::Curtain);
         stage.commit(during.epoch);
@@ -1305,14 +1327,26 @@ mod tests {
         slot.ack_release(slot.pauses());
         assert!(!slot.release_pending());
         let after = stage
-            .prepare(&display, area, geometry, LensFrame::Off, 10, CaptureSpan::at(Instant::now()), None, None)
+            .prepare(
+                &display,
+                area,
+                geometry,
+                LensFrame::Off,
+                Some(&slot),
+                10,
+                CaptureSpan::at(Instant::now()),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(after.plan, FramePlan::Clear);
         assert!(after.keyframe);
         stage.commit(after.epoch);
 
-        // Same curtain guarantee on live `switch_to()`.
+        // Same curtain guarantee and protect_epoch bump on live `switch_to()`.
+        let epoch_before_switch = provider.health().protect_epoch();
         let switched = slot.switch_to(LensScope::from(LensTarget::Window(WindowId(2))), rect, pic).unwrap();
+        assert!(provider.health().protect_epoch() > epoch_before_switch, "switch_to must raise protect_epoch");
         assert!(slot.release_pending());
         let during_switch = stage
             .prepare(
@@ -1320,6 +1354,7 @@ mod tests {
                 area,
                 geometry,
                 LensFrame::Shown(&switched, rect),
+                Some(&slot),
                 10,
                 CaptureSpan::at(Instant::now()),
                 None,
@@ -1327,5 +1362,89 @@ mod tests {
             )
             .unwrap();
         assert_eq!(during_switch.plan, FramePlan::Curtain);
+        stage.commit(during_switch.epoch);
+
+        // An in-flight capture that loaded `LensFrame::Off` (full desktop) before `switch_to`
+        // must be curtained even after release has been acknowledged so stale full-desktop pixels
+        // are never stamped with the post-switch protect_epoch.
+        slot.ack_release(slot.pauses());
+        assert!(!slot.release_pending());
+        let in_flight = stage
+            .prepare(
+                &display,
+                area,
+                geometry,
+                LensFrame::Off,
+                Some(&slot),
+                10,
+                CaptureSpan::at(Instant::now()),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(in_flight.plan, FramePlan::Curtain);
+    }
+
+    #[test]
+    fn pre_registration_lens_switch_uncurtains_without_second_switch_and_preserves_outstanding_release() {
+        let display = DisplayInfo {
+            id: 1,
+            name: "TEST-1".into(),
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 400,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, PrivacyPolicy::default()).unwrap();
+        let provider = Arc::new(PrivacyMaskProvider::new(handle));
+        let slot = Arc::clone(provider.lens());
+        let rect = WindowRect::new(0, 0, 640, 400);
+        let pic = PictureSize { width: 640, height: 400 };
+
+        // Simulate startup: GUI activates App Lens via `switch_to()` after `bind_with_meta`,
+        // BEFORE `DesktopCommandExecutor` registers its live input hook.
+        let switched = slot.switch_to(LensScope::from(LensTarget::Window(WindowId(1))), rect, pic).unwrap();
+        assert!(!slot.release_pending());
+
+        // Now executor registers: startup must NOT get stuck in `release_pending` curtain.
+        let noop_hook: Arc<LensReleaseHook> = Arc::new(|_| {});
+        let (_guard1, pauses1) = slot.register_live_input(&noop_hook);
+        assert_eq!(pauses1, slot.pauses());
+        assert!(!slot.release_pending(), "pre-registration switch must not trap capture in a curtain");
+
+        let mut stage = MaskStage::new(Arc::clone(&provider));
+        let geometry =
+            CaptureGeometry { source_width: 640, source_height: 400, encoded_width: 640, encoded_height: 400 };
+        let area = DesktopRect::from(&display);
+        // Clear the lens before any input was held (hook is noop so test checks real pending):
+        // First verify the pre-registration switch itself was NOT curtained by `release_pending`:
+        // (with no window snapshot it would only curtain for window tracking, so verify `clear()`
+        // after registration DOES arm `release_pending`, and a second registration does NOT clear
+        // that real outstanding release!)
+        let _ = switched;
+        slot.clear();
+        assert!(slot.release_pending(), "post-registration transition must arm release_pending");
+        let during = stage
+            .prepare(
+                &display,
+                area,
+                geometry,
+                LensFrame::Off,
+                Some(&slot),
+                10,
+                CaptureSpan::at(Instant::now()),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(during.plan, FramePlan::Curtain);
+
+        let (_guard2, _) = slot.register_live_input(&noop_hook);
+        assert!(
+            slot.release_pending(),
+            "registering another live input must not acknowledge a real outstanding release"
+        );
     }
 }
