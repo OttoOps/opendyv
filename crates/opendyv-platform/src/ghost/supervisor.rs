@@ -415,7 +415,10 @@ impl Supervisor {
                         if let Ok(discovery) = crate::display::ghost_displays(&wayland) {
                             let display = discovery.primary_display()?;
                             if (display.width, display.height) == (width, height) {
-                                return Ok(GhostTarget { display, wayland, eis: self.dir.join("eis") });
+                                let target = GhostTarget { display, wayland, eis: self.dir.join("eis") };
+                                if target.sway_ipc_socket().is_some() {
+                                    return Ok(target);
+                                }
                             }
                         }
                     }

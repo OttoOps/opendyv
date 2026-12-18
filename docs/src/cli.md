@@ -551,8 +551,10 @@ opendyv run --deny-app org.example.Vault --mask-region 0.75,0,0.25,0.1:Clock "Ti
 
 App and title rules, `--mask-unknown-windows`, `--mask-self`,
 `--confirm-on-app-switch` and `--confirm-on-terminal-type` need window
-positions, which opendyv reads on X11 and on Sway. Elsewhere, and in
-`--ghost` sessions, they stop the session before it connects. The two
+positions, which opendyv reads on X11, on Sway, and inside Linux `--ghost`
+sessions (bound strictly to the ghost compositor's own Sway IPC socket, never
+host `$SWAYSOCK` or `$DISPLAY`). Elsewhere, or if ghost window tracking is
+unavailable, they stop the session before it connects. The two
 confirmation flags also need to know which window has focus, which X11
 reports only under a window manager that supports EWMH. Region masks,
 spotlights and denied hotkeys work everywhere. A flag the profile refuses
@@ -619,8 +621,11 @@ opendyv run --workspace-lens 2 "Tidy this workspace"
   desktop, and the annotations go into the streamed frames only.
 
 Give one lens per session. `--app-lens` and `--workspace-lens` refuse each
-other, `--no-video` and `--ghost`. A window, app or workspace lens needs
-full window tracking, which opendyv has on X11 and on Sway. On any other
+other and `--no-video`. A window, app or workspace lens needs full window
+tracking, which opendyv has on X11, on Sway, and inside Linux `--ghost`
+sessions (when combined with `--launch`, startup waits briefly for launched
+ghost windows to map before resolving the lens). `--app-lens portal` is for
+host Wayland desktop sessions and is refused with `--ghost`. On any other
 desktop the session stops before it connects, and the error names
 `--app-lens portal` for GNOME and KDE.
 
@@ -678,7 +683,8 @@ opendyv gui --ghost --ghost-size 1280x720 --launch firefox --launch 'code "proje
 ```
 
 - `--ghost` starts a private Wayland desktop for the session. The GUI
-  preview is watch-only.
+  preview is watch-only and displays post-redaction frames (after app rules,
+  region masks, App Lens, and panic curtain are applied).
 - `--ghost-size WxH` requires `--ghost` and defaults to `1280x800`. Each
   side must be 16 to 8192 pixels, with at most 16,777,216 pixels total.
   Use `1280x720` for 1:1 video at the default frame rate and width limit.

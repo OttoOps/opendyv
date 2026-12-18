@@ -169,3 +169,256 @@ exec sleep 60
     peer.shutdown().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn ghost_session_privacy_isolates_launcher_masks_and_dbus() {
+    use crate::preferences::{LauncherMasks, Preferences, PrivacyOptions};
+    use opendyv_platform::{
+        DisplayInfo, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyProfile, RegionKind, RegionMask, RuleScope,
+        Shield,
+    };
+
+    let display = DisplayInfo {
+        id: 1,
+        name: "HEADLESS-1".into(),
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 400,
+        scale_factor: 1.0,
+        is_primary: true,
+    };
+    let masks = Arc::new(LauncherMasks::default());
+    let region = RegionMask {
+        id: "launcher-zone".into(),
+        label: "Launcher zone".into(),
+        kind: RegionKind::Exclude,
+        display: None,
+        rect: NormalizedRect::new(0.0, 0.0, 0.5, 0.5).unwrap(),
+        enabled: true,
+        scope: RuleScope::Session,
+    };
+    let launcher_handle = Preferences::default().policy_handle(&Default::default()).unwrap();
+    launcher_handle.update(PolicyEdit::AddRegion(region.clone()), PolicyOrigin::Session).unwrap();
+    masks.follow(&launcher_handle.load(), Some("launcher-zone"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let missing_ghost_bus = format!("unix:path={}/missing-ghost-bus", dir.path().display());
+    let mut prefs = Preferences::default();
+    prefs.profiles.entry(PrivacyProfile::Default).or_default().shields.mask_password_fields = true;
+
+    let options = PrivacyOptions {
+        preferences: Some(prefs),
+        launcher_masks: Some(Arc::clone(&masks)),
+        ..PrivacyOptions::default()
+    };
+    let make_meta = || SessionBindMeta {
+        max_width: 640,
+        video_enabled: true,
+        is_ghost: true,
+        ghost_dbus: Some(missing_ghost_bus.clone()),
+        cli_lens_locked: false,
+    };
+    let tracker: Result<Box<dyn WindowTracker>, String> = Err("no tracker".into());
+    // 1. Missing ghost D-Bus fails closed at session bind time when password shield is enabled,
+    //    proving ghost sessions never fall back to the host's $DBUS_SESSION_BUS_ADDRESS.
+    let err = SessionPrivacy::bind_with_meta(&options, tracker, &display, 4, make_meta()).await.err().unwrap();
+    assert!(
+        err.to_string().contains(Shield::MaskPasswordFields.name()),
+        "missing ghost AT-SPI2 bus must refuse to start with password shield: {err}"
+    );
+
+    // 2. Without password shield, ghost session binds cleanly and inherits launcher session-only
+    //    region masks without sharing host desktop screen guards.
+    let mut clean_prefs = Preferences::default();
+    clean_prefs.profiles.entry(PrivacyProfile::Default).or_default().shields.mask_password_fields = false;
+    let clean_options = PrivacyOptions {
+        preferences: Some(clean_prefs),
+        launcher_masks: Some(Arc::clone(&masks)),
+        ..PrivacyOptions::default()
+    };
+    let privacy = SessionPrivacy::bind_with_meta(&clean_options, Err("no tracker".into()), &display, 4, make_meta())
+        .await
+        .unwrap();
+    let state = privacy.provider().policy().load();
+    assert!(
+        state.policy().regions.iter().any(|r| r.id == "launcher-zone"),
+        "ghost session must inherit launcher session-only region masks"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_ghost_session_enforces_regions_workspace_lens_curtain_and_post_redaction_preview() {
+    if probe_ghost_readiness().check.status != ReadinessStatus::Ready {
+        return;
+    }
+    let peer = MockPeer::new();
+    let server =
+        MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+    let url = server.signaling_url();
+    let args = crate::Cli::try_parse_from([
+        "opendyv",
+        "run",
+        "--ghost",
+        "--ghost-size",
+        "640x400",
+        "--dry-run",
+        "--no-audio",
+        "--no-ice-servers",
+        "--signaling-url",
+        &url,
+        "--mask-region",
+        "0,0,0.5,0.5",
+        "--workspace-lens",
+        "1",
+        "inspect",
+    ])
+    .unwrap();
+    let crate::Commands::Run(args) = args.command else { unreachable!() };
+    let mut opts: RunOptions = args.into();
+    let launcher_policy = Arc::new(std::sync::OnceLock::new());
+    opts.privacy.launcher_policy = Some(Arc::clone(&launcher_policy));
+    let preview = opts.ghost.as_ref().unwrap().preview.clone();
+    let (tx, input) = mpsc::channel(4);
+    let (_cancel, stopped) = oneshot::channel::<()>();
+    let (events, mut observed) = mpsc::unbounded_channel();
+    let hooks = SessionHooks {
+        confirm: None,
+        quiet_stdout: false,
+        overlay: Arc::default(),
+        input,
+        observe: Arc::new(move |e| {
+            let _ = events.send(e);
+        }),
+    };
+    let mut run = Box::pin(run_with_hooks(opts, async { Ok(synthetic_creds()) }, Some(hooks), async {
+        let _ = stopped.await;
+        ShutdownReason::ExplicitQuit
+    }));
+    let exercise = async {
+        peer.wait_until(WAIT, |o| o.video.iter().any(|v| v.dimensions.is_some())).await.unwrap();
+        let bound = launcher_policy.get().expect("ghost session binds launcher policy");
+        assert!(bound.is_ghost);
+        assert_eq!(bound.window_source, Some(opendyv_platform::WindowSource::Sway));
+        assert!(bound.provider.lens().load().is_some(), "--workspace-lens 1 must be active on ghost");
+        let frame = preview.latest().expect("ghost preview must publish post-redaction frame");
+        assert_eq!((frame.width, frame.height), (640, 400));
+        // Top-left corner lies inside the excluded `--mask-region 0,0,0.5,0.5` and must be masked black.
+        assert_eq!(
+            &frame.rgba[0..4],
+            &[0, 0, 0, 255],
+            "masked region top-left corner must be redacted in GhostPreview"
+        );
+
+        let parse_result = |raw: &[u8]| -> serde_json::Value {
+            let msg: serde_json::Value = serde_json::from_slice(raw).expect("valid command results JSON");
+            assert_eq!(msg["type"], "computer.command.results");
+            msg["results"][0].clone()
+        };
+
+        // 1. Clicking inside the masked region (0..320, 0..200) must be blocked by policy.
+        peer.act(vec![PeerAction::commands(1, vec![ready_update("masked", parse_dsl_line("click 100,100").unwrap())])])
+            .await
+            .unwrap();
+        let res1 = peer.wait_until(WAIT, |o| !o.command_result_messages.is_empty()).await.unwrap();
+        let r1 = parse_result(&res1.command_result_messages[0]);
+        assert_eq!(r1["command_id"], "masked");
+        assert_eq!(r1["status"], "failed");
+        assert_eq!(r1["code"], "masked_region");
+
+        // 2. Clicking outside the masked region (480, 300) succeeds.
+        peer.act(vec![PeerAction::commands(2, vec![ready_update("ok", parse_dsl_line("click 480,300").unwrap())])])
+            .await
+            .unwrap();
+        let res2 = peer.wait_until(WAIT, |o| o.command_result_messages.len() >= 2).await.unwrap();
+        let r2 = parse_result(&res2.command_result_messages[1]);
+        assert_eq!(r2["command_id"], "ok");
+        assert_eq!(r2["status"], "succeeded");
+        assert!(r2["code"].is_null());
+
+        // 3. Live takeover pauses agent input on the running session (wire code `input_failed`,
+        //    local error mentions takeover); hand-back resumes after fresh post-settle snapshot
+        //    + IDR keyframe write complete.
+        bound.provider.begin_takeover();
+        assert!(bound.provider.is_takeover_active());
+        peer.act(vec![PeerAction::commands(3, vec![ready_update("tk", parse_dsl_line("click 480,300").unwrap())])])
+            .await
+            .unwrap();
+        let res3 = peer.wait_until(WAIT, |o| o.command_result_messages.len() >= 3).await.unwrap();
+        let r3 = parse_result(&res3.command_result_messages[2]);
+        assert_eq!(r3["command_id"], "tk");
+        assert_eq!(r3["status"], "failed");
+        assert_eq!(r3["code"], "input_failed");
+        let mut saw_local_takeover = false;
+        while let Ok(Some(event)) = tokio::time::timeout(WAIT, observed.recv()).await {
+            if let SessionEvent::CommandResult { command_id, ok, error, .. } = event
+                && command_id == "tk"
+            {
+                assert!(!ok);
+                assert!(
+                    error.as_deref().is_some_and(|e| e.contains("takeover")),
+                    "local CommandResult for tk must carry takeover reason: {error:?}"
+                );
+                saw_local_takeover = true;
+                break;
+            }
+        }
+        assert!(saw_local_takeover, "expected local SessionEvent::CommandResult for tk");
+
+        // 4. Hand-back settles fresh snapshot + written IDR keyframe, then input succeeds again.
+        bound.provider.end_takeover();
+        assert!(!bound.provider.is_takeover_active());
+        peer.act(vec![PeerAction::commands(4, vec![ready_update("hb", parse_dsl_line("click 480,300").unwrap())])])
+            .await
+            .unwrap();
+        let res4 = peer.wait_until(WAIT, |o| o.command_result_messages.len() >= 4).await.unwrap();
+        let r4 = parse_result(&res4.command_result_messages[3]);
+        assert_eq!(r4["command_id"], "hb");
+        assert_eq!(r4["status"], "succeeded");
+        assert!(r4["code"].is_null());
+
+        // 5. Raising the panic curtain blocks input everywhere and curtains the live preview.
+        let pre_curtain = preview.latest().expect("pre-curtain ghost preview");
+        tx.send(StdinLine::now("/curtain")).await.unwrap();
+        let started = std::time::Instant::now();
+        while !bound.provider.policy().load().curtain_active() && started.elapsed() < WAIT {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(bound.provider.policy().load().curtain_active());
+        let is_curtain_frame = |f: &opendyv_platform::GhostFrame| {
+            f.rgba.as_chunks::<4>().0.iter().all(|px| *px == [0, 0, 0, 255] || *px == [0xE6, 0xE6, 0xE6, 255])
+        };
+        let curtain_frame = loop {
+            if let Some(next) = preview.latest()
+                && !Arc::ptr_eq(&next, &pre_curtain)
+                && is_curtain_frame(&next)
+            {
+                break next;
+            }
+            assert!(started.elapsed() < WAIT, "timed out waiting for curtained GhostPreview frame");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!((curtain_frame.width, curtain_frame.height), (640, 400));
+        peer.act(vec![PeerAction::commands(5, vec![ready_update("curt", parse_dsl_line("click 480,300").unwrap())])])
+            .await
+            .unwrap();
+        let res5 = peer.wait_until(WAIT, |o| o.command_result_messages.len() >= 5).await.unwrap();
+        let r5 = parse_result(&res5.command_result_messages[4]);
+        assert_eq!(r5["command_id"], "curt");
+        assert_eq!(r5["status"], "failed");
+        assert_eq!(r5["code"], "curtain_active");
+
+        tx.send(StdinLine::now("/quit")).await.unwrap();
+    };
+    tokio::time::timeout(WAIT, async {
+        tokio::select! {
+            result = &mut run => panic!("early exit: {result:?}"),
+            () = exercise => {}
+        }
+        (&mut run).await.unwrap();
+    })
+    .await
+    .expect("live ghost privacy test timed out");
+    peer.shutdown().await;
+    server.shutdown().await;
+}

@@ -159,10 +159,23 @@ trust. With `run` and `gui`, audio still uses your devices unless you pass
 The applications in an `opendyv fork` branch run confined, as
 [Fork branches](#fork-branches) describes.
 
-With `--ghost`, opendyv reads pixels only from the ghost's Wayland socket
-and sends input only through its private EIS socket. A connection failure
-stops that operation. There is no fallback to your desktop's capture or
-input backends. With `--ghost --dry-run`, opendyv skips the input worker
+With `--ghost`, opendyv reads pixels only from the ghost's Wayland socket,
+tracks windows only over the ghost's Sway IPC socket (verified against the
+ghost Wayland compositor's peer PID), queries accessibility only on the
+ghost's private D-Bus session socket, and sends input only through its
+private EIS socket. A missing, stale, or disconnected ghost source fails
+closed (curtaining both encoded video and the launcher preview, and blocking
+input) with zero fallback to host `$SWAYSOCK`, `$DISPLAY`, host
+`$DBUS_SESSION_BUS_ADDRESS`, host window pickers, or host desktop capture
+and input backends. Ghost sessions also isolate launcher screen guards from
+host `$XDG_RUNTIME_DIR` guard files, apply privacy redaction before
+publishing live launcher previews and fork branch preview frames, and wire
+takeover/hand-back hooks into the live executor, window tracker, and video
+keyframe gate (coordinating with interactive preview takeover in #170 so
+takeover releases held agent input and keeps privacy masking active, while
+hand-back blocks agent input until a fresh post-settle window snapshot and
+post-hand-back IDR keyframe write complete).
+With `--ghost --dry-run`, opendyv skips the input worker
 and EIS bridge, opens no EIS connection and injects no events. It still
 starts the applications you request and shares the ghost unless you pass
 `--no-video`.

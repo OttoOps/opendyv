@@ -116,10 +116,18 @@ async fn a_lens_session_without_video_or_on_a_ghost_stops_before_signaling() {
 
     for flags in [&["--app-lens", "org.example.Editor"][..], &["--workspace-lens", "1"]] {
         let choice = run_options(flags).privacy.lens.unwrap();
-        let error = check_lens_session(&choice, false, false).unwrap_err().to_string();
-        assert!(error.starts_with(flags[0]) && error.contains(GHOST_WINDOWS), "{error}");
+        #[cfg(target_os = "linux")]
+        check_lens_session(&choice, false, false).unwrap();
+        #[cfg(not(target_os = "linux"))]
+        {
+            let error = check_lens_session(&choice, false, false).unwrap_err().to_string();
+            assert!(error.starts_with(flags[0]) && error.contains("Linux"), "{error}");
+        }
         check_lens_session(&choice, false, true).unwrap();
     }
+    let portal = run_options(&["--app-lens", "portal"]).privacy.lens.unwrap();
+    let error = check_lens_session(&portal, false, false).unwrap_err().to_string();
+    assert!(error.contains("--app-lens portal") && error.contains("ghost"), "{error}");
 }
 
 struct Lensed {

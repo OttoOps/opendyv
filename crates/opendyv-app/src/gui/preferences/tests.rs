@@ -41,7 +41,7 @@ impl Launcher {
         };
         let session = SessionPrivacy::bind(&options, Err("no tracker".into()), &display, 4).await.unwrap();
         let runner = session.input(4).provider.policy().clone();
-        let editor = Editor::load(path, &cli, Some(slot.get().unwrap()), &Arc::default()).unwrap();
+        let editor = Editor::load(path, &cli, Some(slot.get().unwrap()), false, &Arc::default()).unwrap();
         Self { _dir: dir, ctx: egui::Context::default(), editor, cli, runner }
     }
 
@@ -273,10 +273,10 @@ fn disconnected_edits_survive_reopening_and_reject_a_stale_save() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config/preferences.json");
     let cli = CliPrivacy::default();
-    let mut editor = Editor::load(path.clone(), &cli, None, &Arc::default()).unwrap();
+    let mut editor = Editor::load(path.clone(), &cli, None, false, &Arc::default()).unwrap();
     let edit = |enabled| ProfileEdit::Policy(PolicyEdit::SetShield(Shield::MaskSelf, enabled));
     editor.apply(&cli, edit(true)).unwrap();
-    let mut reopened = Editor::load(path.clone(), &cli, None, &Arc::default()).unwrap();
+    let mut reopened = Editor::load(path.clone(), &cli, None, false, &Arc::default()).unwrap();
     assert!(reopened.handle.load().policy().shields.mask_self);
     reopened.apply(&cli, ProfileEdit::Switch(PrivacyProfile::SingleApp)).unwrap();
     assert!(editor.apply(&cli, edit(false)).is_err());
@@ -311,7 +311,7 @@ async fn retry_preserves_another_launchers_edits() {
     std::fs::create_dir(&lock).unwrap();
     app.editor.apply(&app.cli, ProfileEdit::Switch(named("Demo"))).unwrap();
     std::fs::remove_dir(lock).unwrap();
-    let mut other = Editor::load(app.editor.path.clone(), &app.cli, None, &Arc::default()).unwrap();
+    let mut other = Editor::load(app.editor.path.clone(), &app.cli, None, false, &Arc::default()).unwrap();
     other.apply(&app.cli, ProfileEdit::Switch(PrivacyProfile::Strict)).unwrap();
     app.editor.retry_save();
     assert!(app.editor.unsaved_from.is_some());
@@ -677,7 +677,7 @@ fn a_reveal_needs_a_session() {
     let path = dir.path().join("config/preferences.json");
     Preferences::default().save(&path).unwrap();
     let cli = CliPrivacy::default();
-    let mut editor = Editor::load(path, &cli, None, &Arc::default()).unwrap();
+    let mut editor = Editor::load(path, &cli, None, false, &Arc::default()).unwrap();
     editor
         .apply(&cli, ProfileEdit::Policy(PolicyEdit::AddRegion(zone(RegionKind::Exclude, RuleScope::Persistent))))
         .unwrap();
@@ -925,7 +925,7 @@ fn unsaved_preferences_can_reopen_and_edit_live_during_procedure() {
     assert_eq!(panel.drafts.len(), 1);
 
     // Reopening Preferences against the live procedure restores the unsaved draft instead of erroring.
-    let mut editor = Editor::load_with_drafts(path.clone(), &cli, Some(&session), &masks, &mut panel.drafts)
+    let mut editor = Editor::load_with_drafts(path.clone(), &cli, Some(&session), false, &masks, &mut panel.drafts)
         .expect("live Preferences must reopen when unsaved edits were carried into the procedure");
     assert!(panel.drafts.is_empty(), "restored draft should move back into the active editor");
     assert!(editor.unsaved_from.is_some());
@@ -967,7 +967,7 @@ fn unsaved_preferences_can_reopen_and_edit_live_during_procedure() {
     external.save(&path).unwrap();
     let err = panel.procedure_privacy_at(crate::preferences::PrivacyOptions::default(), Some(&path)).unwrap_err();
     assert!(err.to_string().contains("Saved profile changed outside the launcher"), "{err}");
-    let err = Editor::load_with_drafts(path, &cli, Some(&session), &masks, &mut panel.drafts)
+    let err = Editor::load_with_drafts(path, &cli, Some(&session), false, &masks, &mut panel.drafts)
         .err()
         .expect("external disk edit must still fail to load");
     assert!(err.to_string().contains("Saved profile changed outside the launcher"), "{err}");
@@ -1077,7 +1077,7 @@ fn reopening_disconnected_preferences_preserves_or_rejects_pending_draft() {
 
     // Case 1: Reopening disconnected Preferences while disk still matches the draft's baseline
     // restores the draft into the editor so the next procedure keeps the unsaved deny rule.
-    let editor = Editor::load_with_drafts(path.clone(), &cli, None, &masks, &mut panel.drafts).unwrap();
+    let editor = Editor::load_with_drafts(path.clone(), &cli, None, false, &masks, &mut panel.drafts).unwrap();
     assert!(panel.drafts.is_empty());
     assert!(editor.unsaved_from.is_some());
     panel.editor = Some(Ok(editor));
@@ -1103,7 +1103,7 @@ fn reopening_disconnected_preferences_preserves_or_rejects_pending_draft() {
     let mut external = baseline;
     external.profiles.entry(PrivacyProfile::Default).or_default().shields.mask_self = true;
     external.save(&path).unwrap();
-    let editor = Editor::load_with_drafts(path.clone(), &cli, None, &masks, &mut panel.drafts).unwrap();
+    let editor = Editor::load_with_drafts(path.clone(), &cli, None, false, &masks, &mut panel.drafts).unwrap();
     assert!(editor.unsaved_from.is_none());
     assert_eq!(panel.drafts.len(), 1, "conflicting draft must stay queued");
     panel.editor = Some(Ok(editor));
@@ -1148,7 +1148,7 @@ fn failed_disconnected_reopen_retains_pending_draft() {
     // Reopen disconnected Preferences with a CLI flag that fails `policy_handle(cli)?`
     // (unknown profile). The draft must stay queued rather than being lost before the error.
     let bad_cli = CliPrivacy { profile: Some(named("NoSuchProfile")), ..CliPrivacy::default() };
-    let err = Editor::load_with_drafts(path.clone(), &bad_cli, None, &masks, &mut panel.drafts).err();
+    let err = Editor::load_with_drafts(path.clone(), &bad_cli, None, false, &masks, &mut panel.drafts).err();
     assert!(err.is_some(), "unknown CLI profile must fail Editor::load_with_drafts");
     assert_eq!(panel.drafts.len(), 1, "failed reconstruction must retain the pending draft");
 
@@ -1442,4 +1442,37 @@ mod pending {
         assert_eq!(chip.disk(), before);
         chip.position("1 pending");
     }
+}
+
+#[test]
+fn ghost_preferences_editor_never_probes_host_window_tracking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config/preferences.json");
+    Preferences::default().save(&path).unwrap();
+    let cli = CliPrivacy::default();
+    let masks = Arc::new(LauncherMasks::default());
+    let editor = Editor::load(path, &cli, None, true, &masks).unwrap();
+    assert!(editor.ghost);
+    #[cfg(target_os = "linux")]
+    let expected_source = Some(Some(opendyv_platform::WindowSource::Sway));
+    #[cfg(not(target_os = "linux"))]
+    let expected_source = Some(None);
+    assert_eq!(
+        editor.window_source.get().copied(),
+        expected_source,
+        "disconnected ghost editor uses static ghost WindowSource without probing host"
+    );
+
+    let ctx = egui::Context::default();
+    let runner = editor.handle.clone();
+    let mut app = Launcher { _dir: dir, ctx, editor, cli, runner };
+    app.click("Applications");
+    app.click("New rule");
+    // Give any accidental background probe thread a moment; ghost mode must never spawn one.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(
+        app.editor.window_source.get().copied(),
+        expected_source,
+        "disconnected ghost editor must keep static ghost window source instead of probing host desktop"
+    );
 }

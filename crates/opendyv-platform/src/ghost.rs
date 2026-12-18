@@ -11,6 +11,8 @@ mod cgroup;
 mod confine;
 #[cfg(target_os = "linux")]
 mod launch;
+#[cfg(all(test, target_os = "linux"))]
+mod privacy_tests;
 #[cfg(target_os = "linux")]
 mod supervisor;
 
@@ -28,9 +30,12 @@ impl GhostPreview {
         self.0.lock().unwrap_or_else(|err| err.into_inner()).clone()
     }
 
-    #[cfg(target_os = "linux")]
+    pub(crate) fn is_observed(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
     pub(crate) fn publish(&self, width: u32, height: u32, rgba: &[u8]) {
-        if Arc::strong_count(&self.0) > 1 {
+        if self.is_observed() {
             let frame = Arc::new(GhostFrame { width, height, rgba: rgba.to_vec() });
             *self.0.lock().unwrap_or_else(|err| err.into_inner()) = Some(frame);
         }
@@ -53,6 +58,29 @@ impl GhostTarget {
     }
     pub fn eis_socket(&self) -> &Path {
         &self.eis
+    }
+
+    /// The ghost desktop's private D-Bus session socket beside its Wayland socket.
+    pub fn dbus_socket(&self) -> PathBuf {
+        self.wayland.parent().map_or_else(|| PathBuf::from("bus"), |dir| dir.join("bus"))
+    }
+
+    /// The ghost desktop's private D-Bus address (`unix:path=...`), or `None` when the path
+    /// cannot form a valid single D-Bus address. Never reads `$DBUS_SESSION_BUS_ADDRESS`.
+    #[cfg(target_os = "linux")]
+    pub fn dbus_address(&self) -> Option<String> {
+        let path = self.dbus_socket();
+        let text = path.to_str()?;
+        if text.is_empty() || text.contains([';', '\0', '\n', '\r']) {
+            return None;
+        }
+        Some(format!("unix:path={text}"))
+    }
+
+    /// Constructs a synthetic `GhostTarget` for offline isolation tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_sockets_for_test(wayland: PathBuf, eis: PathBuf, display: DisplayInfo) -> Self {
+        Self { wayland, eis, display }
     }
 
     /// Finds the ghost Sway compositor's IPC socket (`sway-ipc.*.sock`) beside its Wayland socket.

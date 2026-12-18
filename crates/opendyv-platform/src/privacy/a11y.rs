@@ -32,14 +32,15 @@ pub(crate) struct Query {
 }
 
 impl Query {
-    pub(crate) fn windows(
+    pub(crate) fn windows_with_origins(
         policy: &PrivacyPolicy,
         focus: bool,
         set: &ProtectedSet,
         snapshot: Option<&WindowSnapshot>,
         limit: Duration,
+        wayland_origins: bool,
     ) -> Result<Self, ProbeError> {
-        let mut query = Self { focus, ..Self::for_policy(policy) };
+        let mut query = Self { focus, ..Self::for_policy(policy, wayland_origins) };
         query.block(set)?;
         if query.origins.is_some() || focus || !query.blocked.is_empty() {
             let snapshot = snapshot.ok_or(ProbeError)?;
@@ -54,15 +55,16 @@ impl Query {
         Ok(query)
     }
 
-    fn for_policy(policy: &PrivacyPolicy) -> Self {
+    fn for_policy(policy: &PrivacyPolicy, wayland_origins: bool) -> Self {
         Self {
             masks: policy.shields.mask_password_fields,
             secrets: policy.shields.redact_secret_patterns.then(|| policy.secret_patterns.clone()),
-            origins: (policy.accessibility_source().is_some() && needs_origins()).then(BTreeMap::new),
+            origins: (policy.accessibility_source().is_some() && wayland_origins).then(BTreeMap::new),
             ..Self::default()
         }
     }
 
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn capture(
         policy: &PrivacyPolicy,
         current: &ProtectedSet,
@@ -70,7 +72,18 @@ impl Query {
         captured: &ProtectedSet,
         bracket: &[Arc<WindowSnapshot>],
     ) -> Result<Self, ProbeError> {
-        let mut query = Self::for_policy(policy);
+        Self::capture_with_origins(policy, current, recent, captured, bracket, needs_origins())
+    }
+
+    pub(super) fn capture_with_origins(
+        policy: &PrivacyPolicy,
+        current: &ProtectedSet,
+        recent: &[Arc<WindowSnapshot>],
+        captured: &ProtectedSet,
+        bracket: &[Arc<WindowSnapshot>],
+        wayland_origins: bool,
+    ) -> Result<Self, ProbeError> {
+        let mut query = Self::for_policy(policy, wayland_origins);
         query.block(current)?;
         query.block(captured)?;
         for snapshot in recent.iter().chain(bracket) {
@@ -122,8 +135,20 @@ impl Reading {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+enum BusTarget {
+    #[default]
+    HostSession,
+    /// Bound exclusively to an isolated session bus (such as a ghost desktop's private D-Bus).
+    /// `None` fails closed without ever reading `$DBUS_SESSION_BUS_ADDRESS`.
+    Isolated(Option<String>),
+}
+
 #[derive(Default)]
 pub(crate) struct Probe {
+    #[cfg(target_os = "linux")]
+    bus: BusTarget,
     #[cfg(target_os = "linux")]
     worker: std::sync::OnceLock<Option<linux::Worker>>,
     #[cfg(test)]
@@ -131,6 +156,18 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
+    pub(crate) fn isolated(dbus_address: Option<String>) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self { bus: BusTarget::Isolated(dbus_address), ..Self::default() }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = dbus_address;
+            Self::default()
+        }
+    }
+
     pub(super) fn available(&self) -> bool {
         self.read(Query { capability_only: true, ..Query::default() }).is_ok()
     }
@@ -148,7 +185,7 @@ impl Probe {
         }
         #[cfg(target_os = "linux")]
         {
-            self.worker.get_or_init(linux::Worker::start).as_ref().ok_or(ProbeError)?.read(query)
+            self.worker.get_or_init(|| linux::Worker::start(self.bus.clone())).as_ref().ok_or(ProbeError)?.read(query)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -196,13 +233,13 @@ mod linux {
     pub(super) struct Worker(mpsc::SyncSender<Request>);
 
     impl Worker {
-        pub(super) fn start() -> Option<Self> {
+        pub(super) fn start(bus: BusTarget) -> Option<Self> {
             let (tx, rx) = mpsc::sync_channel::<Request>(1);
             std::thread::Builder::new()
                 .name("at-spi".into())
                 .spawn(move || {
                     for request in rx {
-                        let result = Tree::connect(request.deadline).and_then(|tree| tree.scan(request.query));
+                        let result = Tree::connect(&bus, request.deadline).and_then(|tree| tree.scan(request.query));
                         let _ = request.reply.send(result);
                     }
                 })
@@ -241,9 +278,18 @@ mod linux {
     }
 
     impl Tree {
-        fn connect(deadline: Instant) -> Result<Self, ProbeError> {
+        fn connect(target: &BusTarget, deadline: Instant) -> Result<Self, ProbeError> {
             timeout(deadline)?;
-            let session = Connection::new_session()?;
+            let session = match target {
+                BusTarget::HostSession => Connection::new_session()?,
+                BusTarget::Isolated(Some(address)) => {
+                    if !address.starts_with("unix:") || address.contains(';') || address.contains('\0') {
+                        return Err(ProbeError);
+                    }
+                    Connection::new_address(address)?
+                }
+                BusTarget::Isolated(None) => return Err(ProbeError),
+            };
             let proxy = session.with_proxy(BUS, "/org/a11y/bus", timeout(deadline)?);
             if !proxy.get::<bool>("org.a11y.Status", "IsEnabled")? {
                 return Err(ProbeError);

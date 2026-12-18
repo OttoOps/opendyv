@@ -102,6 +102,19 @@ pub fn collect_picker_fallback(reason: impl Into<String>) -> PickerFallback {
     }
 }
 
+/// Discovers installed XDG `.desktop` applications without scanning host `/proc` processes.
+pub fn discover_installed_desktop_apps() -> Vec<FallbackAppEntry> {
+    #[cfg(target_os = "linux")]
+    {
+        let app_dirs = default_xdg_application_dirs();
+        discover_fallback_apps_from(None, &app_dirs, None, None)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Discovers local running applications (current user only, executable basename only, never cmdline)
 /// and installed XDG `.desktop` applications for use when global click-to-target is unavailable.
 pub fn discover_fallback_apps() -> Vec<FallbackAppEntry> {

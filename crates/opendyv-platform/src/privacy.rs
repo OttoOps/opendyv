@@ -26,7 +26,7 @@ pub use masker::{
     CURTAIN_CAPTION, DesktopRect, ExclusionRect, LABEL_INK, MASK_FILL, MaskGeometry, MaskPlan, Masker, PixelRect,
 };
 pub use pending::PendingWindow;
-pub(crate) use provider::{FrameDecision, FramePlan, LensFrame, MaskStage};
+pub(crate) use provider::{FrameDecision, FramePlan, HandBack, LensFrame, MaskStage};
 pub use provider::{MissingSource, PrivacyMaskProvider, WindowScope, paint_region_preview};
 pub use reveal::{ActiveReveal, Reveal, RevealFor, RevealTarget};
 pub use secrets::{SecretPattern, SecretPatterns};

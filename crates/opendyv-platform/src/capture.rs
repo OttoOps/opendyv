@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize};
+use crate::ghost::GhostPreview;
 use crate::lens::{Lens, LensError, LensPause, LensSlot, LensStep, LensTarget, LensTransform};
 use crate::overlay::{Annotations, OverlayArea, OverlayLink, OverlayState};
 use crate::privacy::{
@@ -316,6 +317,7 @@ pub struct H264ScreenCapturer {
     closed_window_checks: Option<Instant>,
     closed_window_until: Option<Instant>,
     privacy: Option<MaskStage>,
+    preview: Option<GhostPreview>,
     lens: Option<Arc<LensSlot>>,
     encoded_lens: Option<u64>,
     source: CaptureSource,
@@ -432,6 +434,7 @@ impl H264ScreenCapturer {
             closed_window_checks: None,
             closed_window_until: None,
             privacy: None,
+            preview: None,
             lens: None,
             encoded_lens: None,
             source: CaptureSource::Monitor,
@@ -490,7 +493,15 @@ impl H264ScreenCapturer {
 
     /// Masks every frame this capturer encodes from now on with `provider`'s policy and sources.
     pub fn set_privacy(&mut self, provider: Arc<PrivacyMaskProvider>) {
+        provider.mark_video_enabled();
         self.privacy = Some(MaskStage::new(provider));
+    }
+
+    /// Publishes post-redaction RGBA frames to `preview` (after App Lens cropping and privacy
+    /// masking or curtain painting, and before local annotation compositing so launcher previews
+    /// never leak masked pixels or double-draw annotations).
+    pub fn set_preview(&mut self, preview: GhostPreview) {
+        self.preview = Some(preview);
     }
 
     /// Streams the App Lens in `lens` from now on: while it shows its target, each frame is the
@@ -895,14 +906,44 @@ impl H264ScreenCapturer {
             self.request_keyframe();
         }
 
+        let observe_preview = self.preview.as_ref().is_some_and(GhostPreview::is_observed);
+        let paint_annotations = !desktop && self.annotations.as_mut().is_some_and(Annotations::has_drawables);
         let mut scaled;
         let mut composited_revision: Option<(u64, Option<Instant>, u64)> = None;
         let rgba_slice: &[u8] = match (self.privacy.as_mut(), decision.plan) {
-            (Some(stage), FramePlan::Curtain) => stage.curtain_frame()?,
-            (stage, FramePlan::Clear) | (stage @ Some(_), FramePlan::Mask) => {
-                if let Some(annotations) = &mut self.annotations
-                    && !desktop
-                {
+            (Some(stage), FramePlan::Curtain) => {
+                let curtain = stage.curtain_frame()?;
+                if observe_preview && let Some(preview) = &self.preview {
+                    preview.publish(self.target_width as u32, self.target_height as u32, curtain);
+                }
+                curtain
+            }
+            (mut stage, FramePlan::Clear) | (mut stage @ Some(_), FramePlan::Mask) => {
+                if observe_preview && let Some(preview) = &self.preview {
+                    match (stage.as_mut(), decision.plan) {
+                        (_, FramePlan::Clear) => {
+                            preview.publish(frame.width as u32, frame.height as u32, &frame.rgba);
+                        }
+                        (Some(stage), FramePlan::Mask) if paint_annotations => {
+                            let mut preview_rgba =
+                                if frame.width == self.target_width && frame.height == self.target_height {
+                                    frame.rgba.clone()
+                                } else {
+                                    resample_rgba_triangle(
+                                        &frame.rgba,
+                                        frame.width,
+                                        frame.height,
+                                        self.target_width,
+                                        self.target_height,
+                                    )?
+                                };
+                            stage.paint(&mut preview_rgba)?;
+                            preview.publish(self.target_width as u32, self.target_height as u32, &preview_rgba);
+                        }
+                        _ => {}
+                    }
+                }
+                if paint_annotations && let Some(annotations) = &mut self.annotations {
                     let paint_start = Instant::now();
                     annotations.paint(
                         &mut frame.rgba,
@@ -930,6 +971,12 @@ impl H264ScreenCapturer {
                 };
                 if let (Some(stage), FramePlan::Mask) = (stage, decision.plan) {
                     stage.paint(rgba)?;
+                    if observe_preview
+                        && !paint_annotations
+                        && let Some(preview) = &self.preview
+                    {
+                        preview.publish(self.target_width as u32, self.target_height as u32, rgba);
+                    }
                 }
                 rgba.as_slice()
             }
@@ -3711,6 +3758,7 @@ mod tests {
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
             .with_ansi(false)
+            .without_time()
             .with_writer(logs.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
@@ -3732,7 +3780,19 @@ mod tests {
         );
         assert!(output.contains("local encode"), "log must distinguish local encode from remote receipt");
         assert!(!output.contains(secret), "capture log must never leak annotation text");
-        assert!(!output.contains("123") && !output.contains("145"), "capture log must never leak coordinates");
+        let sanitized: Vec<&str> = output
+            .split_whitespace()
+            .filter(|token| {
+                !["revision_to_encode_ms=", "paint_ms="].iter().any(|prefix| {
+                    token.strip_prefix(prefix).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                })
+            })
+            .collect();
+        let sanitized = sanitized.join(" ");
+        assert!(
+            !sanitized.contains("123") && !sanitized.contains("145"),
+            "capture log must never leak coordinates: {sanitized}"
+        );
     }
 
     fn assert_independent_idr_and_cadence(capturer: &mut H264ScreenCapturer) {
