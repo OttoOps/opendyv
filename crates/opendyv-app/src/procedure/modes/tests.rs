@@ -1798,6 +1798,273 @@ mod privacy_enforcement {
     }
 
     #[tokio::test]
+    async fn stalled_tracker_fails_closed_and_cancels_promptly_during_window_wait() {
+        // Case 1: Tracker stops producing fresh readings (returns stale `taken_at` / stalls) after
+        // startup; `UiVisible` evidence fails closed with `window_tracking_unavailable`.
+        {
+            let (_dir, _stop, mut session) = super::session(Mode::Run);
+            fs::remove_file(&session.values["output"]).unwrap();
+
+            let policy = deny_vault_policy();
+            let frozen_at = Arc::new(Mutex::new(None::<std::time::Instant>));
+            let tracker_frozen = Arc::clone(&frozen_at);
+            struct FreezingTracker {
+                frozen_at: Arc<Mutex<Option<std::time::Instant>>>,
+            }
+            impl WindowTracker for FreezingTracker {
+                fn capability(&self) -> WindowTrackingCapability {
+                    WindowTrackingCapability::Full
+                }
+                fn query(&self) -> Result<WindowQuery, String> {
+                    let taken_at = (*self.frozen_at.lock().unwrap()).unwrap_or_else(std::time::Instant::now);
+                    Ok(WindowQuery {
+                        taken_at,
+                        capability: WindowTrackingCapability::Full,
+                        windows: vec![tracked_window(
+                            1,
+                            "org.example.Orders",
+                            "Orders",
+                            WindowRect::new(0, 0, 800, 600),
+                            true,
+                            1,
+                        )],
+                        shown_workspaces: Vec::new(),
+                        focus_known: true,
+                        popups_known: true,
+                    })
+                }
+            }
+            session.privacy = policy_options(
+                policy,
+                Some(TestTracker::new(move || {
+                    Ok(Box::new(FreezingTracker { frozen_at: Arc::clone(&tracker_frozen) }))
+                })),
+            );
+
+            struct FreezeOnClickInput {
+                inner: RealGatedInput,
+                frozen_at: Arc<Mutex<Option<std::time::Instant>>>,
+                clicked: Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl Input for FreezeOnClickInput {
+                fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+                    self.inner.display()
+                }
+                fn enforces_privacy(&self) -> bool {
+                    self.inner.enforces_privacy()
+                }
+                fn needs_windows(&self) -> bool {
+                    self.inner.needs_windows()
+                }
+                fn windows_taken_at(&self) -> Option<std::time::Instant> {
+                    self.inner.windows_taken_at()
+                }
+                fn check_screen(&self) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_screen()
+                }
+                fn check_target(&self, rect: WindowRect, check_focus: bool) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_target(rect, check_focus)
+                }
+                async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
+                    self.inner.wait_for_windows(after, cancel).await
+                }
+                async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
+                    let is_click = command.kind == CommandKind::Click;
+                    self.inner.send(command, cancel).await?;
+                    if is_click {
+                        // Freeze tracker timestamp before the click so no post-click reading arrives.
+                        *self.frozen_at.lock().unwrap() = Some(std::time::Instant::now() - Duration::from_secs(1));
+                        self.clicked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(())
+                }
+                async fn shutdown(&self) -> Result<()> {
+                    self.inner.shutdown().await
+                }
+            }
+
+            struct PostClickDialogObserver {
+                clicked: Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl Observer for PostClickDialogObserver {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    let controls = if !self.clicked.load(std::sync::atomic::Ordering::SeqCst) {
+                        vec![export()]
+                    } else {
+                        vec![dialog()]
+                    };
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls,
+                    })
+                }
+            }
+
+            let clicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut screen = PostClickDialogObserver { clicked: Arc::clone(&clicked) };
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown, frozen_at, clicked) =
+                        (Arc::clone(&sent), Arc::clone(&shutdown), Arc::clone(&frozen_at), Arc::clone(&clicked));
+                    move |overlay, private_text, privacy| async move {
+                        let inner =
+                            RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
+                        Ok(FreezeOnClickInput { inner, frozen_at, clicked })
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "blocked_by_privacy_policy:window_tracking_unavailable");
+            assert_eq!(sent.lock().unwrap().len(), 1, "stalled tracker must not allow step 2");
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        // Case 2: Cancelling while waiting for a stalled tracker aborts promptly instead of waiting
+        // for the full staleness deadline.
+        {
+            let (_dir, stop, mut session) = super::session(Mode::Run);
+            fs::remove_file(&session.values["output"]).unwrap();
+
+            let frozen_at = Arc::new(Mutex::new(None::<std::time::Instant>));
+            let tracker_frozen = Arc::clone(&frozen_at);
+            struct CancellingTracker {
+                frozen_at: Arc<Mutex<Option<std::time::Instant>>>,
+            }
+            impl WindowTracker for CancellingTracker {
+                fn capability(&self) -> WindowTrackingCapability {
+                    WindowTrackingCapability::Full
+                }
+                fn query(&self) -> Result<WindowQuery, String> {
+                    let taken_at = (*self.frozen_at.lock().unwrap()).unwrap_or_else(std::time::Instant::now);
+                    Ok(WindowQuery {
+                        taken_at,
+                        capability: WindowTrackingCapability::Full,
+                        windows: vec![tracked_window(
+                            1,
+                            "org.example.Orders",
+                            "Orders",
+                            WindowRect::new(0, 0, 800, 600),
+                            true,
+                            1,
+                        )],
+                        shown_workspaces: Vec::new(),
+                        focus_known: true,
+                        popups_known: true,
+                    })
+                }
+            }
+            session.privacy = policy_options(
+                deny_vault_policy(),
+                Some(TestTracker::new(move || {
+                    Ok(Box::new(CancellingTracker { frozen_at: Arc::clone(&tracker_frozen) }))
+                })),
+            );
+
+            struct CancelWaitInput {
+                inner: RealGatedInput,
+                frozen_at: Arc<Mutex<Option<std::time::Instant>>>,
+                clicked: Arc<std::sync::atomic::AtomicBool>,
+                stop: watch::Sender<bool>,
+            }
+            impl Input for CancelWaitInput {
+                fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+                    self.inner.display()
+                }
+                fn enforces_privacy(&self) -> bool {
+                    self.inner.enforces_privacy()
+                }
+                fn needs_windows(&self) -> bool {
+                    self.inner.needs_windows()
+                }
+                fn windows_taken_at(&self) -> Option<std::time::Instant> {
+                    self.inner.windows_taken_at()
+                }
+                fn check_screen(&self) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_screen()
+                }
+                fn check_target(&self, rect: WindowRect, check_focus: bool) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_target(rect, check_focus)
+                }
+                async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
+                    if self.clicked.load(std::sync::atomic::Ordering::SeqCst) {
+                        let stop = self.stop.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            let _ = stop.send(true);
+                        });
+                    }
+                    self.inner.wait_for_windows(after, cancel).await
+                }
+                async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
+                    let is_click = command.kind == CommandKind::Click;
+                    self.inner.send(command, cancel).await?;
+                    if is_click {
+                        *self.frozen_at.lock().unwrap() = Some(std::time::Instant::now() - Duration::from_secs(1));
+                        self.clicked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(())
+                }
+                async fn shutdown(&self) -> Result<()> {
+                    self.inner.shutdown().await
+                }
+            }
+
+            struct PostClickObserver {
+                clicked: Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl Observer for PostClickObserver {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    let controls = if !self.clicked.load(std::sync::atomic::Ordering::SeqCst) {
+                        vec![export()]
+                    } else {
+                        vec![dialog()]
+                    };
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls,
+                    })
+                }
+            }
+
+            let clicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut screen = PostClickObserver { clicked: Arc::clone(&clicked) };
+            let started = std::time::Instant::now();
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown, frozen_at, clicked, stop) = (
+                        Arc::clone(&sent),
+                        Arc::clone(&shutdown),
+                        Arc::clone(&frozen_at),
+                        Arc::clone(&clicked),
+                        stop.clone(),
+                    );
+                    move |overlay, private_text, privacy| async move {
+                        let inner =
+                            RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
+                        Ok(CancelWaitInput { inner, frozen_at, clicked, stop })
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "procedure cancelled");
+            assert!(
+                started.elapsed() < Duration::from_millis(750),
+                "cancellation during window wait must be bounded: {:?}",
+                started.elapsed()
+            );
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
     async fn type_preflights_whole_value_before_sending_first_character() {
         let (_dir, _stop, mut session) = super::session(Mode::Run);
         session.procedure.remove_step(0).unwrap();
