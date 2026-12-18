@@ -9,6 +9,7 @@ use opendyv_platform::OverlayState;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::paint_preview;
+use crate::preferences::{LauncherSlot, PrivacyOptions};
 use crate::procedure::modes::{Mode, Session};
 use crate::procedure::{Bindings, Procedure};
 
@@ -80,19 +81,22 @@ impl Panel {
         }
     }
 
-    fn start(&mut self, mode: Mode, live: bool) -> Result<()> {
+    fn start(&mut self, mode: Mode, live: bool, mut privacy: PrivacyOptions) -> Result<LauncherSlot> {
         ensure!(self.task.is_none() && self.reviewed.is_some(), "review the draft first");
         ensure!(live || !matches!(mode, Mode::Run), "live control disabled");
         let ui_port = if self.observer.trim().is_empty() { None } else { Some(self.observer.trim().parse()?) };
         let (stop, cancel) = watch::channel(false);
         let (canvas, size) = watch::channel((0, 0));
         let overlay = Arc::<OverlayState>::default();
+        let policy = LauncherSlot::default();
+        privacy.launcher_policy = Some(Arc::clone(&policy));
         let mut session = Session {
             procedure: Procedure::load(self.editor.as_bytes())?,
             mode,
             values: self.values.clone(),
             ui_port,
             scope: self.scope.clone(),
+            privacy,
             canvas,
             overlay: overlay.clone(),
             cancel,
@@ -116,7 +120,7 @@ impl Panel {
         self.log.clear();
         self.error = None;
         self.verified = None;
-        Ok(())
+        Ok(policy)
     }
 
     pub fn stop(&mut self) {
@@ -126,11 +130,12 @@ impl Panel {
         }
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context) {
+    /// Polls the running procedure worker; returns `true` when a task just finished and joined.
+    pub fn poll(&mut self, ctx: &egui::Context) -> bool {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
             self.stop();
         }
-        let Some(task) = &mut self.task else { return };
+        let Some(task) = &mut self.task else { return false };
         let finished = task.thread.is_finished();
         while let Ok(update) = task.updates.try_recv() {
             match update {
@@ -141,8 +146,10 @@ impl Panel {
         }
         if finished {
             self.join();
+            true
         } else {
             ctx.request_repaint_after(Duration::from_millis(50));
+            false
         }
     }
 
@@ -158,7 +165,13 @@ impl Panel {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, live: bool) {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        live: bool,
+        privacy: impl FnOnce() -> Result<PrivacyOptions>,
+    ) -> Option<LauncherSlot> {
+        let mut started = None;
         ui.horizontal(|ui| {
             ui.heading("Procedure");
             if self.task.is_some() {
@@ -196,8 +209,9 @@ impl Panel {
         } else {
             let height = if self.log.is_empty() { ui.available_height() } else { ui.available_height() * 0.55 };
             egui::ScrollArea::vertical().id_salt("procedure-form").max_height(height).show(ui, |ui| {
-                if let Err(e) = self.form(ui, live) {
-                    self.error = Some(e.to_string());
+                match self.form(ui, live, privacy) {
+                    Ok(slot) => started = slot,
+                    Err(e) => self.error = Some(e.to_string()),
                 }
             });
         }
@@ -206,9 +220,15 @@ impl Panel {
                 ui.label(line);
             }
         });
+        started
     }
 
-    fn form(&mut self, ui: &mut egui::Ui, live: bool) -> Result<()> {
+    fn form(
+        &mut self,
+        ui: &mut egui::Ui,
+        live: bool,
+        privacy: impl FnOnce() -> Result<PrivacyOptions>,
+    ) -> Result<Option<LauncherSlot>> {
         let mut load = false;
         let mut save = false;
         ui.horizontal(|ui| {
@@ -237,7 +257,7 @@ impl Panel {
             if ui.button("Review edited draft and bind inputs").clicked() {
                 self.review()?;
             }
-            return Ok(());
+            return Ok(None);
         };
         if ui.button("Edit draft").clicked() {
             self.reviewed = None;
@@ -245,7 +265,7 @@ impl Panel {
             self.values.clear();
             self.example.clear();
             self.log.clear();
-            return Ok(());
+            return Ok(None);
         }
         ui.horizontal(|ui| {
             ui.label("Trusted local UI observer port");
@@ -300,9 +320,9 @@ impl Panel {
             });
         }
         if let Some(mode) = mode {
-            self.start(mode, live)?;
+            return Ok(Some(self.start(mode, live, privacy()?)?));
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -333,14 +353,18 @@ mod tests {
         panel.values.insert("location".into(), "private-location".into());
         panel.observer = "1".into();
         panel.scope = "orders/main/export".into();
-        assert!(panel.start(Mode::Run, false).is_err());
+        let privacy = PrivacyOptions {
+            preferences: Some(crate::preferences::Preferences::default()),
+            ..PrivacyOptions::default()
+        };
+        assert!(panel.start(Mode::Run, false, privacy.clone()).is_err());
         let dir = tempfile::tempdir().unwrap();
         panel.path = dir.path().join("copy.json").to_str().unwrap().into();
         panel.save().unwrap();
         let saved = std::fs::read_to_string(&panel.path).unwrap();
         assert!(!saved.contains("verified") && !saved.contains("private-location"));
         for _ in 0..2 {
-            panel.start(Mode::Run, true).unwrap();
+            panel.start(Mode::Run, true, privacy.clone()).unwrap();
             let task = panel.task.as_mut().unwrap();
             let Some(Update::Line(line)) = task.updates.recv().await else { panic!() };
             assert!(line.contains("Type input location") && !line.contains("private-location"));
@@ -353,5 +377,32 @@ mod tests {
             assert!(permit.send(()).is_err());
             assert!(panel.error.as_deref().unwrap().contains("cancelled"));
         }
+    }
+
+    #[test]
+    fn launcher_procedure_privacy_propagates_cli_curtain_and_masks_without_lens() {
+        use clap::Parser;
+        let crate::Commands::Gui(args) = crate::Cli::try_parse_from([
+            "opendyv",
+            "gui",
+            "--deny-app",
+            "org.example.Vault",
+            "--mask-region",
+            "0.5,0,0.5,1",
+            "--app-lens",
+            "org.example.Editor",
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!()
+        };
+        let session = crate::gui::session::Session::new(args.into());
+        let privacy = session.procedure_privacy().unwrap();
+        assert!(privacy.lens.is_none(), "procedure privacy must not inherit a video-only lens");
+        assert!(privacy.launcher_policy.is_none());
+        assert!(privacy.launcher_curtain.as_ref().is_some_and(|c| Arc::ptr_eq(c, &session.curtain)));
+        assert!(privacy.launcher_masks.is_some());
+        assert!(!privacy.cli.restrictions.is_empty());
     }
 }

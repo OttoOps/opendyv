@@ -41,6 +41,10 @@ fn session(mode: Mode) -> (tempfile::TempDir, watch::Sender<bool>, Session) {
             values,
             ui_port: Some(1),
             scope: SCOPE.into(),
+            privacy: PrivacyOptions {
+                preferences: Some(crate::preferences::Preferences::default()),
+                ..PrivacyOptions::default()
+            },
             cancel,
             overlay: Arc::default(),
             canvas: watch::channel((0, 0)).0,
@@ -118,7 +122,7 @@ impl Input for &Driver {
     }
 }
 
-fn forbidden(_: Arc<OverlayState>, _: bool) -> Result<&'static Driver> {
+async fn forbidden(_: Arc<OverlayState>, _: bool, _: PrivacyOptions) -> Result<&'static Driver> {
     panic!("unexpected input backend initialization")
 }
 
@@ -243,14 +247,15 @@ async fn live_run_resolves_moved_target_checks_focus_and_verifies_afterwards() {
         let mut screen = Screen([vec![export()], vec![dialog()], vec![field]].into());
         fs::remove_file(&session.values["output"]).unwrap();
         let driver = Driver { export: Some(GOOD), ..Default::default() };
+        let driver_ref = &driver;
         let result = session
             .execute(
                 &mut screen,
                 |_| {},
                 async { true },
-                |_, private_text| {
+                |_, private_text, _| async move {
                     assert!(private_text);
-                    Ok(&driver)
+                    Ok(driver_ref)
                 },
             )
             .await;
@@ -278,7 +283,8 @@ async fn run_stops_on_missing_or_ambiguous_target_post_state_drift_or_cancellati
         let (_dir, stop, mut session) = session(Mode::Run);
         let driver = Driver { stop: cancel.then(|| stop.clone()), ..Default::default() };
         let mut screen = Screen([controls].into());
-        let error = session.execute(&mut screen, |_| {}, async { true }, |_, _| Ok(&driver)).await.unwrap_err();
+        let error =
+            session.execute(&mut screen, |_| {}, async { true }, |_, _, _| async { Ok(&driver) }).await.unwrap_err();
         assert!(error.to_string().contains(if cancel { "cancelled" } else { "paused" }));
         assert_eq!(driver.sent.borrow().len(), count);
         assert!(!driver.held.get() && driver.shutdown.get());
@@ -320,7 +326,7 @@ async fn run_rejects_an_aliased_output_and_fails_incorrect_final_assertions() {
     let mut screen = Screen([vec![export()], vec![dialog()], vec![control("textbox", "Filename")]].into());
     let driver = Driver { export: Some("order_id,quantity\nmissing,1"), ..Default::default() };
     let mut lines = Vec::new();
-    let result = session.execute(&mut screen, |s| lines.push(s), async { true }, |_, _| Ok(&driver)).await;
+    let result = session.execute(&mut screen, |s| lines.push(s), async { true }, |_, _, _| async { Ok(&driver) }).await;
     assert!(result.is_err() && driver.shutdown.get());
     assert!(lines.last().unwrap().contains("Check 1 failed"));
 }
@@ -330,7 +336,7 @@ async fn stale_files_do_not_prove_a_live_or_validation_step_or_final_result() {
     let (_dir, _stop, mut session) = session(Mode::Run);
     let driver = Driver::default();
     let mut screen = Screen([vec![export()], vec![dialog()], vec![control("textbox", "Filename")]].into());
-    let err = session.execute(&mut screen, |_| {}, async { true }, |_, _| Ok(&driver)).await.unwrap_err();
+    let err = session.execute(&mut screen, |_| {}, async { true }, |_, _, _| async { Ok(&driver) }).await.unwrap_err();
     assert!(err.to_string().contains("no fresh output"));
     session.procedure.remove_step(1).unwrap();
     session.mode = Mode::Validate { example: bindings("old"), example_session: None };
@@ -377,8 +383,10 @@ async fn same_named_focused_field_in_another_scope_or_display_cannot_receive_tex
             _ => snapshot.coordinate_space = DisplayCoordinateSpace::Logical,
         }
         let driver = Driver::default();
-        let err =
-            session.execute(&mut Once(Some(snapshot)), |_| {}, async { true }, |_, _| Ok(&driver)).await.unwrap_err();
+        let err = session
+            .execute(&mut Once(Some(snapshot)), |_| {}, async { true }, |_, _, _| async { Ok(&driver) })
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("paused"));
         assert!(driver.sent.borrow().is_empty() && driver.shutdown.get());
     }
@@ -394,7 +402,8 @@ async fn clicks_require_a_positive_cross_window_hit_test_at_the_center() {
     for button in [covered, unknown] {
         let driver = Driver::default();
         let mut screen = Screen([vec![button]].into());
-        let err = session.execute(&mut screen, |_| {}, async { true }, |_, _| Ok(&driver)).await.unwrap_err();
+        let err =
+            session.execute(&mut screen, |_| {}, async { true }, |_, _, _| async { Ok(&driver) }).await.unwrap_err();
         assert!(err.to_string().contains("click point"));
         assert!(driver.sent.borrow().is_empty() && driver.shutdown.get());
     }
@@ -417,7 +426,8 @@ async fn existing_ui_postcondition_cannot_certify_a_step_or_trigger_another_clic
         session.procedure.remove_step(1).unwrap();
         let mut screen = Screen([vec![export(), dialog()], vec![export(), dialog()]].into());
         let driver = Driver::default();
-        let err = session.execute(&mut screen, |_| {}, async { true }, |_, _| Ok(&driver)).await.unwrap_err();
+        let err =
+            session.execute(&mut screen, |_| {}, async { true }, |_, _, _| async { Ok(&driver) }).await.unwrap_err();
         assert!(err.to_string().contains("already visible"));
         assert!(driver.sent.borrow().is_empty());
         assert_eq!(session.procedure.status(), Status::Draft);
@@ -434,5 +444,1098 @@ async fn teaching_and_validation_reject_aliases_before_instructing_the_user() {
         let err = session.execute(&mut None, |_| panic!(), no_consent(), forbidden).await.unwrap_err();
         assert!(err.to_string().contains("independent files"));
         assert!(session.overlay.snapshot().is_empty());
+    }
+}
+
+mod privacy_enforcement {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use opendyv_platform::{
+        AppMatch, AppRule, InputGateConfig, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyPolicy, PrivacyProfile,
+        RegionKind, RegionMask, RuleMode, RuleScope, WindowId, WindowInfo, WindowQuery, WindowRect, WindowTracker,
+        WindowTrackingCapability,
+    };
+
+    use super::*;
+    use crate::preferences::{CliPrivacy, LauncherCurtain, LauncherMasks, Preferences, TestTracker};
+
+    const DENIED_APP: &str = "org.example.SecretVault";
+    const DENIED_TITLE: &str = "TopSecret-Vault-Title-777";
+    const REGION_LABEL: &str = "SensitiveCornerMask";
+
+    struct StaticTracker {
+        windows: Arc<Mutex<Vec<WindowInfo>>>,
+        fail: Arc<Mutex<Option<String>>>,
+    }
+
+    impl WindowTracker for StaticTracker {
+        fn capability(&self) -> WindowTrackingCapability {
+            WindowTrackingCapability::Full
+        }
+
+        fn query(&self) -> std::result::Result<WindowQuery, String> {
+            if let Some(reason) = self.fail.lock().unwrap().clone() {
+                return Err(reason);
+            }
+            Ok(WindowQuery {
+                taken_at: std::time::Instant::now(),
+                capability: WindowTrackingCapability::Full,
+                windows: self.windows.lock().unwrap().clone(),
+                shown_workspaces: Vec::new(),
+                focus_known: true,
+                popups_known: true,
+            })
+        }
+    }
+
+    fn tracked_window(id: u64, app_id: &str, title: &str, bounds: WindowRect, focused: bool, z: u32) -> WindowInfo {
+        WindowInfo {
+            id: WindowId(id),
+            app_id: Some(app_id.into()),
+            title: Some(title.into()),
+            bounds,
+            z_index: z,
+            is_visible: true,
+            is_focused: focused,
+            ..Default::default()
+        }
+    }
+
+    fn policy_options(policy: PrivacyPolicy, tracker: Option<TestTracker>) -> PrivacyOptions {
+        let profiles = BTreeMap::from([(PrivacyProfile::Default, policy)]);
+        PrivacyOptions {
+            preferences: Some(Preferences { active_profile: PrivacyProfile::Default, profiles }),
+            test_tracker: tracker,
+            no_tracker: Some("no window tracker in unit test"),
+            ..PrivacyOptions::default()
+        }
+    }
+
+    fn tracker_factory(windows: Arc<Mutex<Vec<WindowInfo>>>, fail: Arc<Mutex<Option<String>>>) -> TestTracker {
+        TestTracker::new(move || Ok(Box::new(StaticTracker { windows: Arc::clone(&windows), fail: Arc::clone(&fail) })))
+    }
+
+    /// Wraps a real `SessionPrivacy` and real `DesktopCommandExecutor::new_with_text_privacy` (in
+    /// dry-run driver mode, where `PrivacyGate` still runs synchronously before dispatch) and
+    /// records every command that survived the gate.
+    struct RealGatedInput {
+        display: DisplayInfo,
+        privacy: SessionPrivacy,
+        executor: DesktopCommandExecutor,
+        sent: Arc<Mutex<Vec<CommandBody>>>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        export: Option<&'static str>,
+        bypass_precheck: bool,
+    }
+
+    impl RealGatedInput {
+        async fn open(
+            overlay: Arc<OverlayState>,
+            private_text: bool,
+            options: PrivacyOptions,
+            sent: Arc<Mutex<Vec<CommandBody>>>,
+            shutdown: Arc<std::sync::atomic::AtomicBool>,
+            export: Option<&'static str>,
+            bypass_precheck: bool,
+        ) -> Result<Self> {
+            assert!(private_text, "procedure with private input must preserve private_text");
+            let disp = display();
+            let bound = SessionPrivacy::bind_for_procedure(&options, options.tracker(), &disp, PROCEDURE_FPS).await?;
+            let config = ExecutorConfig {
+                display: disp.clone(),
+                dry_run: true,
+                force_backend: None,
+                ghost: None,
+                privacy: Some(bound.input(PROCEDURE_FPS)),
+            };
+            let executor = DesktopCommandExecutor::new_with_text_privacy(config, overlay, private_text)?;
+            Ok(Self { display: disp, privacy: bound, executor, sent, shutdown, export, bypass_precheck })
+        }
+    }
+
+    impl Input for RealGatedInput {
+        fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+            (&self.display, DisplayCoordinateSpace::Physical)
+        }
+
+        fn enforces_privacy(&self) -> bool {
+            !self.bypass_precheck
+        }
+
+        fn check_screen(&self) -> std::result::Result<(), BlockReason> {
+            if self.bypass_precheck {
+                Ok(())
+            } else {
+                self.privacy.provider().check_screen(&self.display, PROCEDURE_FPS)
+            }
+        }
+
+        fn check_target(&self, rect: WindowRect, check_focus: bool) -> std::result::Result<(), BlockReason> {
+            if self.bypass_precheck {
+                Ok(())
+            } else {
+                self.privacy.provider().check_target(&self.display, rect, check_focus, PROCEDURE_FPS)
+            }
+        }
+
+        async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) {
+            if !self.bypass_precheck {
+                wait_for_provider_windows(self.privacy.provider(), after, cancel).await;
+            }
+        }
+
+        async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
+            let result = self.executor.execute_cancellable("procedure", &command, Some(cancel)).await;
+            if let Some(_line) = crate::runner::refusal_line(&command.kind, &result, &self.executor.block_detail()) {
+                bail!("{}", result.error.as_deref().unwrap_or("blocked_by_privacy_policy"));
+            }
+            ensure!(result.ok, "desktop action failed");
+            if command.kind != CommandKind::Release {
+                if let (Some(data), Some(path)) = (self.export, &command.text) {
+                    fs::write(path, data)?;
+                }
+                self.sent.lock().unwrap().push(command);
+            }
+            Ok(())
+        }
+
+        async fn shutdown(&self) -> Result<()> {
+            self.executor.shutdown().await?;
+            self.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn deny_vault_policy() -> PrivacyPolicy {
+        PrivacyPolicy {
+            app_rules: vec![AppRule {
+                enabled: true,
+                id: "deny-vault".into(),
+                label: "VaultLabel".into(),
+                mode: RuleMode::Deny,
+                matcher: AppMatch { app_id: Some(DENIED_APP.into()), ..AppMatch::default() },
+                scope: RuleScope::Persistent,
+            }],
+            ..PrivacyPolicy::default()
+        }
+    }
+
+    fn mask_right_half_policy() -> PrivacyPolicy {
+        PrivacyPolicy {
+            regions: vec![RegionMask {
+                id: "right".into(),
+                label: REGION_LABEL.into(),
+                kind: RegionKind::Exclude,
+                display: None,
+                rect: NormalizedRect::new(0.5, 0.0, 0.5, 1.0).unwrap(),
+                enabled: true,
+                scope: RuleScope::Persistent,
+            }],
+            ..PrivacyPolicy::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_fails_closed_before_input_for_masked_region_and_spotlight_without_skipping() {
+        // Export button is at (530, 345, 100x20), inside the right half [400..800, 0..600].
+        for (policy, expected_code) in [
+            (mask_right_half_policy(), "masked_region"),
+            (
+                PrivacyPolicy {
+                    regions: vec![RegionMask {
+                        id: "left-spot".into(),
+                        label: String::new(),
+                        kind: RegionKind::Spotlight,
+                        display: None,
+                        rect: NormalizedRect::new(0.0, 0.0, 0.5, 1.0).unwrap(),
+                        enabled: true,
+                        scope: RuleScope::Persistent,
+                    }],
+                    ..PrivacyPolicy::default()
+                },
+                "outside_geofence",
+            ),
+        ] {
+            for bypass_precheck in [false, true] {
+                let (_dir, _stop, mut session) = session(Mode::Run);
+                fs::remove_file(&session.values["output"]).unwrap();
+                session.privacy = policy_options(policy.clone(), None);
+                let mut screen = Screen([vec![export()], vec![dialog()], vec![control("textbox", "Filename")]].into());
+                let sent = Arc::new(Mutex::new(Vec::new()));
+                let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let sent_open = Arc::clone(&sent);
+                let shutdown_open = Arc::clone(&shutdown);
+                let mut lines = Vec::new();
+                let err = session
+                    .execute(
+                        &mut screen,
+                        |s| lines.push(s),
+                        async { true },
+                        move |overlay, private_text, privacy| {
+                            RealGatedInput::open(
+                                overlay,
+                                private_text,
+                                privacy,
+                                sent_open,
+                                shutdown_open,
+                                Some(GOOD),
+                                bypass_precheck,
+                            )
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                let msg = err.to_string();
+                assert_eq!(msg, format!("blocked_by_privacy_policy:{expected_code}"), "bypass={bypass_precheck}");
+                assert!(!msg.contains(REGION_LABEL));
+                assert!(sent.lock().unwrap().is_empty(), "blocked step must not inject input or skip to step 2");
+                assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst), "executor must shut down on refusal");
+                assert!(!std::path::Path::new(&session.values["output"]).exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_fails_closed_for_denied_app_on_click_and_on_step_two_type_without_leaking_metadata() {
+        // Case 1: Step 1 click targets a control covered by a denied app window.
+        for bypass_precheck in [false, true] {
+            let (_dir, _stop, mut session) = session(Mode::Run);
+            fs::remove_file(&session.values["output"]).unwrap();
+            let windows = Arc::new(Mutex::new(vec![tracked_window(
+                10,
+                DENIED_APP,
+                DENIED_TITLE,
+                WindowRect::new(400, 0, 400, 600),
+                true,
+                2,
+            )]));
+            let fail = Arc::new(Mutex::new(None));
+            session.privacy = policy_options(deny_vault_policy(), Some(tracker_factory(windows, fail)));
+            let mut screen = Screen([vec![export()], vec![dialog()], vec![control("textbox", "Filename")]].into());
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut lines = Vec::new();
+            let err = session
+                .execute(&mut screen, |s| lines.push(s), async { true }, {
+                    let (sent, shutdown) = (Arc::clone(&sent), Arc::clone(&shutdown));
+                    move |overlay, private_text, privacy| {
+                        RealGatedInput::open(
+                            overlay,
+                            private_text,
+                            privacy,
+                            sent,
+                            shutdown,
+                            Some(GOOD),
+                            bypass_precheck,
+                        )
+                    }
+                })
+                .await
+                .unwrap_err();
+            let report = format!("{err} {}", lines.join(" "));
+            assert_eq!(err.to_string(), "blocked_by_privacy_policy:denied_app");
+            for secret in [DENIED_APP, DENIED_TITLE, "VaultLabel"] {
+                assert!(!report.contains(secret), "refusal leaked {secret}: {report}");
+            }
+            assert!(sent.lock().unwrap().is_empty());
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        // Case 2: Step 1 click succeeds in an allowed region of an allowed app; before Step 2 Type,
+        // focus moves to a denied app (or Step 2 textbox sits in a masked region). Step 2 must fail
+        // closed before typing, without skipping.
+        for target_in_masked_region in [false, true] {
+            let (_dir, _stop, mut session) = session(Mode::Run);
+            fs::remove_file(&session.values["output"]).unwrap();
+            let mut allowed_btn = export();
+            allowed_btn.x = 50;
+            allowed_btn.y = 50;
+            let mut allowed_dialog = dialog();
+            allowed_dialog.x = 50;
+            allowed_dialog.y = 120;
+            let mut field = control("textbox", "Filename");
+            field.x = if target_in_masked_region { 530 } else { 50 };
+            field.y = 200;
+
+            let windows = Arc::new(Mutex::new(vec![
+                tracked_window(1, "org.example.Orders", "Orders", WindowRect::new(0, 0, 400, 600), true, 1),
+                tracked_window(2, DENIED_APP, DENIED_TITLE, WindowRect::new(400, 0, 400, 600), false, 2),
+            ]));
+            let fail = Arc::new(Mutex::new(None));
+            let policy = if target_in_masked_region { mask_right_half_policy() } else { deny_vault_policy() };
+            session.privacy = policy_options(policy, Some(tracker_factory(Arc::clone(&windows), fail)));
+
+            struct SwitchingScreen {
+                frames: VecDeque<Vec<Control>>,
+                windows: Arc<Mutex<Vec<WindowInfo>>>,
+                switch_focus_on_step_2: bool,
+            }
+            impl Observer for SwitchingScreen {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    let controls = self.frames.pop_front()?;
+                    if self.switch_focus_on_step_2 && controls.iter().any(|c| c.role == "textbox") {
+                        {
+                            let mut guard = self.windows.lock().unwrap();
+                            guard[0].is_focused = false;
+                            guard[1].is_focused = true;
+                        }
+                        // Wait for WindowRefresh (125ms period at 4 FPS) to publish the focus change.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls,
+                    })
+                }
+            }
+
+            let mut screen = SwitchingScreen {
+                frames: [vec![allowed_btn], vec![allowed_dialog], vec![field]].into(),
+                windows,
+                switch_focus_on_step_2: !target_in_masked_region,
+            };
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown) = (Arc::clone(&sent), Arc::clone(&shutdown));
+                    move |overlay, private_text, privacy| {
+                        RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, Some(GOOD), false)
+                    }
+                })
+                .await
+                .unwrap_err();
+            let expected = if target_in_masked_region { "masked_region" } else { "denied_app" };
+            assert_eq!(err.to_string(), format!("blocked_by_privacy_policy:{expected}"));
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "step 1 ran, step 2 must not inject text");
+            assert_eq!(sent[0].kind, CommandKind::Click);
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(!std::path::Path::new(&session.values["output"]).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_enforces_curtain_confirmation_gate_and_missing_window_tracker() {
+        // 1. Launcher curtain blocks replay before input.
+        let (_dir, _stop, mut session) = session(Mode::Run);
+        let curtain = Arc::new(LauncherCurtain::default());
+        curtain.set(true);
+        session.privacy.launcher_curtain = Some(curtain);
+        let mut screen = Screen([vec![export()]].into());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let err = session
+            .execute(&mut screen, |_| {}, async { true }, {
+                let (sent, shutdown) = (Arc::clone(&sent), Arc::clone(&shutdown));
+                move |overlay, private_text, privacy| {
+                    RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, Some(GOOD), false)
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "blocked_by_privacy_policy:curtain_active");
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 2. Local confirmation gate (confirm_on_terminal_type) fails closed with confirmation_unavailable before typing.
+        let (_dir, _stop, mut session) = super::session(Mode::Run);
+        session.procedure.remove_step(0).unwrap();
+        let windows = Arc::new(Mutex::new(vec![tracked_window(
+            1,
+            "Alacritty",
+            "shell",
+            WindowRect::new(0, 0, 800, 600),
+            true,
+            1,
+        )]));
+        let fail = Arc::new(Mutex::new(None));
+        let policy = PrivacyPolicy {
+            input_gates: InputGateConfig { confirm_on_terminal_type: true, ..InputGateConfig::default() },
+            ..PrivacyPolicy::default()
+        };
+        session.privacy = policy_options(policy, Some(tracker_factory(windows, fail)));
+        let mut screen = Screen([vec![control("textbox", "Filename")]].into());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let err = session
+            .execute(&mut screen, |_| {}, async { true }, {
+                let (sent, shutdown) = (Arc::clone(&sent), Arc::clone(&shutdown));
+                move |overlay, private_text, privacy| {
+                    RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, Some(GOOD), false)
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "blocked_by_privacy_policy:confirmation_unavailable");
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 3. Missing window tracker fails closed before opening executor when app rules are active.
+        let (_dir, _stop, mut session) = super::session(Mode::Run);
+        session.privacy = policy_options(deny_vault_policy(), None);
+        let mut screen = Screen([vec![export()]].into());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let err = session
+            .execute(&mut screen, |_| {}, async { true }, {
+                let (sent, shutdown) = (Arc::clone(&sent), Arc::clone(&shutdown));
+                move |overlay, private_text, privacy| {
+                    RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, Some(GOOD), false)
+                }
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("privacy policy cannot be enforced"), "{err}");
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_privacy_flags_fail_closed_even_in_dry_run_and_verify() {
+        let conflicting = CliPrivacy {
+            profile: Some(PrivacyProfile::SingleApp),
+            restrictions: vec![PolicyEdit::AddAppRule(AppRule {
+                enabled: true,
+                id: "cli-allow-1".into(),
+                label: String::new(),
+                mode: RuleMode::Allow,
+                matcher: AppMatch { app_id: Some("org.example.Orders".into()), ..AppMatch::default() },
+                scope: RuleScope::Session,
+            })],
+        };
+        for mode in [Mode::DryRun, Mode::Verify, Mode::Run] {
+            let (_dir, _stop, mut session) = session(mode);
+            session.privacy.cli = conflicting.clone();
+            let err = session.execute(&mut None, |_| {}, no_consent(), forbidden).await.unwrap_err();
+            assert!(err.to_string().contains("privacy flags cannot be applied"), "{err}");
+        }
+        // Valid privacy flags preserve inert DryRun behavior without touching display or backend.
+        let (_dir, _stop, mut session) = session(Mode::DryRun);
+        session.privacy = policy_options(deny_vault_policy(), None);
+        let mut lines = Vec::new();
+        session.execute(&mut None, |s| lines.push(s), no_consent(), forbidden).await.unwrap();
+        assert!(lines.last().unwrap().contains("Dry run complete"));
+    }
+
+    #[tokio::test]
+    async fn teach_and_validate_fail_closed_before_highlighting_masked_or_denied_targets_and_checks() {
+        // 1. Step target inside a masked region or denied app fails closed before overlay highlight or target coordinates.
+        for use_denied_app in [false, true] {
+            for mode in [Mode::Teach, Mode::Validate { example: bindings("old"), example_session: None }] {
+                let (dir, _stop, mut session) = session(mode);
+                fs::remove_file(&session.values["output"]).unwrap();
+                if use_denied_app {
+                    let windows = Arc::new(Mutex::new(vec![tracked_window(
+                        1,
+                        DENIED_APP,
+                        DENIED_TITLE,
+                        WindowRect::new(400, 0, 400, 600),
+                        false,
+                        2,
+                    )]));
+                    session.privacy =
+                        policy_options(deny_vault_policy(), Some(tracker_factory(windows, Arc::new(Mutex::new(None)))));
+                } else {
+                    session.privacy = policy_options(mask_right_half_policy(), None);
+                }
+                let mut screen = Screen([vec![export()], vec![dialog()]].into());
+                let mut lines = Vec::new();
+                let err = session.execute(&mut screen, |s| lines.push(s), no_consent(), forbidden).await.unwrap_err();
+                let expected = if use_denied_app { "denied_app" } else { "masked_region" };
+                assert_eq!(err.to_string(), format!("blocked_by_privacy_policy:{expected}"));
+                assert!(
+                    lines.is_empty(),
+                    "must not emit target coordinates or step prompt before privacy check: {lines:?}"
+                );
+                assert!(session.overlay.snapshot().is_empty());
+                assert!(session.overlay.status_label().is_none());
+                assert_eq!(session.procedure.status(), Status::Draft);
+                assert!(!dir.path().join("verified.json").exists());
+            }
+        }
+
+        // 2. Step target is unmasked, but expected Check::UiVisible control sits inside a masked region:
+        //    must fail closed and never certify the step or mark Validate as Verified.
+        let (_dir, _stop, mut session) = session(Mode::Validate { example: bindings("old"), example_session: None });
+        fs::remove_file(&session.values["output"]).unwrap();
+        session.privacy = policy_options(mask_right_half_policy(), None);
+        let mut allowed_btn = export();
+        allowed_btn.x = 50;
+        let masked_dialog = dialog(); // x = 530, inside right half mask
+        let mut screen = Screen([vec![allowed_btn], vec![masked_dialog]].into());
+        let mut lines = Vec::new();
+        let err = session.execute(&mut screen, |s| lines.push(s), no_consent(), forbidden).await.unwrap_err();
+        assert_eq!(err.to_string(), "blocked_by_privacy_policy:masked_region");
+        assert!(!lines.iter().any(|l| l.contains("passed")), "masked UI must never pass step: {lines:?}");
+        assert_eq!(session.procedure.status(), Status::Draft);
+
+        // 3. LauncherMasks session-only zone also blocks Teach.
+        let (_dir, _stop, mut session) = super::session(Mode::Teach);
+        let masks = Arc::new(LauncherMasks::default());
+        let handle = opendyv_platform::PrivacyPolicyHandle::default();
+        handle
+            .update(
+                PolicyEdit::AddRegion(RegionMask {
+                    id: "launcher-zone".into(),
+                    label: "DrawnZone".into(),
+                    kind: RegionKind::Exclude,
+                    display: None,
+                    rect: NormalizedRect::new(0.5, 0.0, 0.5, 1.0).unwrap(),
+                    enabled: true,
+                    scope: RuleScope::Session,
+                }),
+                PolicyOrigin::Session,
+            )
+            .unwrap();
+        masks.follow(&handle.load(), Some("launcher-zone"));
+        session.privacy.launcher_masks = Some(masks);
+        let mut screen = Screen([vec![export()]].into());
+        let err = session.execute(&mut screen, |_| {}, no_consent(), forbidden).await.unwrap_err();
+        assert_eq!(err.to_string(), "blocked_by_privacy_policy:masked_region");
+    }
+
+    #[tokio::test]
+    async fn verify_never_passes_ui_visible_from_masked_region_denied_app_or_curtain() {
+        for case in 0..3 {
+            let (_dir, _stop, mut session) = session(Mode::Verify);
+            session
+                .procedure
+                .edit_checks()
+                .insert(0, Check::UiVisible { target: Target { role: "dialog".into(), name: "Export orders".into() } });
+            let expected_code = match case {
+                0 => {
+                    session.privacy = policy_options(mask_right_half_policy(), None);
+                    "masked_region"
+                }
+                1 => {
+                    let windows = Arc::new(Mutex::new(vec![tracked_window(
+                        1,
+                        DENIED_APP,
+                        DENIED_TITLE,
+                        WindowRect::new(400, 0, 400, 600),
+                        false,
+                        2,
+                    )]));
+                    session.privacy =
+                        policy_options(deny_vault_policy(), Some(tracker_factory(windows, Arc::new(Mutex::new(None)))));
+                    "denied_app"
+                }
+                _ => {
+                    let curtain = Arc::new(LauncherCurtain::default());
+                    curtain.set(true);
+                    session.privacy.launcher_curtain = Some(curtain);
+                    "curtain_active"
+                }
+            };
+            let mut screen = Screen([vec![dialog()]].into());
+            let mut lines = Vec::new();
+            let err = session.execute(&mut screen, |s| lines.push(s), no_consent(), forbidden).await.unwrap_err();
+            assert!(err.to_string().contains("verification incomplete or failed"), "{err}");
+            assert_eq!(lines.len(), 2, "must still report subsequent file checks: {lines:?}");
+            assert_eq!(lines[0], format!("Check 1 unverifiable - blocked_by_privacy_policy:{expected_code}"));
+            assert!(lines[1].contains("Check 2 passed"));
+            let combined = lines.join(" ");
+            for secret in [DENIED_APP, DENIED_TITLE, REGION_LABEL, "VaultLabel"] {
+                assert!(!combined.contains(secret), "verify output leaked {secret}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_type_under_region_mask_rechecks_focus_and_stops_when_focus_moves_into_masked_region() {
+        // Case 1: Region mask active, unmasked textbox, NO window tracker -> fails closed before any text is sent.
+        {
+            let (_dir, _stop, mut session) = super::session(Mode::Run);
+            session.procedure.remove_step(0).unwrap();
+            session.privacy = policy_options(mask_right_half_policy(), None);
+            let mut field = control("textbox", "Filename");
+            field.x = 50;
+            field.y = 200;
+            let mut screen = Screen([vec![field]].into());
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown) = (Arc::clone(&sent), Arc::clone(&shutdown));
+                    move |overlay, private_text, privacy| {
+                        RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false)
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "blocked_by_privacy_policy:window_tracking_unavailable");
+            assert!(sent.lock().unwrap().is_empty());
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        // Case 2: Intra-window focus moves from unmasked `Filename` to a masked textbox after the first character.
+        {
+            let (_dir, _stop, mut session) = super::session(Mode::Run);
+            session.procedure.remove_step(0).unwrap();
+            let windows = Arc::new(Mutex::new(vec![tracked_window(
+                1,
+                "org.example.Orders",
+                "Orders",
+                WindowRect::new(0, 0, 800, 600),
+                true,
+                1,
+            )]));
+            session.privacy =
+                policy_options(mask_right_half_policy(), Some(tracker_factory(windows, Arc::new(Mutex::new(None)))));
+
+            let mut allowed_field = control("textbox", "Filename");
+            allowed_field.x = 50;
+            allowed_field.y = 200;
+            allowed_field.focused = true;
+
+            let mut unfocused_allowed = control("textbox", "Filename");
+            unfocused_allowed.x = 50;
+            unfocused_allowed.y = 200;
+            unfocused_allowed.focused = false;
+
+            let mut masked_field = control("textbox", "SecretNotes");
+            masked_field.x = 530;
+            masked_field.y = 200;
+            masked_field.focused = true;
+
+            let mut screen = Screen([vec![allowed_field], vec![unfocused_allowed, masked_field]].into());
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown) = (Arc::clone(&sent), Arc::clone(&shutdown));
+                    move |overlay, private_text, privacy| {
+                        RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false)
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "blocked_by_privacy_policy:masked_region");
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "only the first char before focus moved may be sent: {sent:?}");
+            assert_eq!(sent[0].text.as_deref(), Some(&session.values["output"][..1]));
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        // Case 3: Native window focus moves to a window inside the masked region after the first character.
+        {
+            let (_dir, _stop, mut session) = super::session(Mode::Run);
+            session.procedure.remove_step(0).unwrap();
+            let windows = Arc::new(Mutex::new(vec![
+                tracked_window(1, "org.example.Orders", "Orders", WindowRect::new(0, 0, 400, 600), true, 1),
+                tracked_window(2, "org.example.Chat", "Chat", WindowRect::new(400, 0, 400, 600), false, 2),
+            ]));
+            session.privacy = policy_options(
+                mask_right_half_policy(),
+                Some(tracker_factory(Arc::clone(&windows), Arc::new(Mutex::new(None)))),
+            );
+
+            struct ShiftNativeFocus {
+                calls: usize,
+                windows: Arc<Mutex<Vec<WindowInfo>>>,
+            }
+            impl Observer for ShiftNativeFocus {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    self.calls += 1;
+                    if self.calls == 2 {
+                        {
+                            let mut guard = self.windows.lock().unwrap();
+                            guard[0].is_focused = false;
+                            guard[1].is_focused = true;
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    let mut field = control("textbox", "Filename");
+                    field.x = 50;
+                    field.y = 200;
+                    field.focused = true;
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls: vec![field],
+                    })
+                }
+            }
+
+            let mut screen = ShiftNativeFocus { calls: 0, windows };
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown) = (Arc::clone(&sent), Arc::clone(&shutdown));
+                    move |overlay, private_text, privacy| {
+                        RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false)
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "blocked_by_privacy_policy:masked_region");
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "typing must halt before char 2 once native focus enters masked region");
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        // Case 4: No spatial mask exists before char 1; Preferences adds a region mask dynamically
+        // mid-typing and focus moves into the newly masked field before char 2.
+        {
+            let (_dir, _stop, mut session) = super::session(Mode::Run);
+            session.procedure.remove_step(0).unwrap();
+            let slot: crate::preferences::LauncherSlot = Arc::new(std::sync::OnceLock::new());
+            let windows = Arc::new(Mutex::new(vec![tracked_window(
+                1,
+                "org.example.Orders",
+                "Orders",
+                WindowRect::new(0, 0, 800, 600),
+                true,
+                1,
+            )]));
+            let mut opts = policy_options(
+                PrivacyPolicy::default(),
+                Some(tracker_factory(Arc::clone(&windows), Arc::new(Mutex::new(None)))),
+            );
+            opts.launcher_policy = Some(Arc::clone(&slot));
+            session.privacy = opts;
+
+            struct MidTypeMaskObserver {
+                calls: usize,
+            }
+            impl Observer for MidTypeMaskObserver {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    self.calls += 1;
+                    let mut allowed = control("textbox", "Filename");
+                    allowed.x = 50;
+                    allowed.y = 200;
+                    allowed.focused = self.calls == 1;
+                    let mut masked = control("textbox", "SecretNotes");
+                    masked.x = 530;
+                    masked.y = 200;
+                    masked.focused = self.calls > 1;
+                    let controls = if self.calls == 1 { vec![allowed] } else { vec![allowed, masked] };
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls,
+                    })
+                }
+            }
+
+            struct MidTypeMaskInput {
+                inner: RealGatedInput,
+                slot: crate::preferences::LauncherSlot,
+                added: std::sync::atomic::AtomicBool,
+            }
+            impl Input for MidTypeMaskInput {
+                fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+                    self.inner.display()
+                }
+                fn enforces_privacy(&self) -> bool {
+                    self.inner.enforces_privacy()
+                }
+                fn check_screen(&self) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_screen()
+                }
+                fn check_target(&self, rect: WindowRect, check_focus: bool) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_target(rect, check_focus)
+                }
+                async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) {
+                    self.inner.wait_for_windows(after, cancel).await;
+                }
+                async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
+                    let is_text = command.kind == CommandKind::Text;
+                    self.inner.send(command, cancel).await?;
+                    if is_text && !self.added.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let policy = self.slot.get().expect("procedure bound launcher slot").provider.policy();
+                        policy
+                            .update(
+                                opendyv_platform::PolicyEdit::AddRegion(RegionMask {
+                                    id: "mid-type-right".into(),
+                                    label: REGION_LABEL.into(),
+                                    kind: RegionKind::Exclude,
+                                    display: None,
+                                    rect: NormalizedRect::new(0.5, 0.0, 0.5, 1.0).unwrap(),
+                                    enabled: true,
+                                    scope: RuleScope::Session,
+                                }),
+                                opendyv_platform::PolicyOrigin::Session,
+                            )
+                            .unwrap();
+                    }
+                    Ok(())
+                }
+                async fn shutdown(&self) -> Result<()> {
+                    self.inner.shutdown().await
+                }
+            }
+
+            let mut screen = MidTypeMaskObserver { calls: 0 };
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown, slot) = (Arc::clone(&sent), Arc::clone(&shutdown), Arc::clone(&slot));
+                    move |overlay, private_text, privacy| async move {
+                        let inner =
+                            RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
+                        Ok(MidTypeMaskInput { inner, slot, added: std::sync::atomic::AtomicBool::new(false) })
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "blocked_by_privacy_policy:masked_region");
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "only char 1 before the mid-typing region mask may be sent: {sent:?}");
+            assert_eq!(sent[0].text.as_deref(), Some(&session.values["output"][..1]));
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        // Case 5: Only an app rule is active (no spatial masks); intra-window focus moves to a
+        // different control after char 1. Typing must stop before char 2.
+        {
+            let (_dir, _stop, mut session) = super::session(Mode::Run);
+            session.procedure.remove_step(0).unwrap();
+            let windows = Arc::new(Mutex::new(vec![tracked_window(
+                1,
+                "org.example.Orders",
+                "Orders",
+                WindowRect::new(0, 0, 800, 600),
+                true,
+                1,
+            )]));
+            session.privacy =
+                policy_options(deny_vault_policy(), Some(tracker_factory(windows, Arc::new(Mutex::new(None)))));
+
+            let mut target_field = control("textbox", "Filename");
+            target_field.x = 50;
+            target_field.y = 200;
+            target_field.focused = true;
+
+            let mut unfocused_target = control("textbox", "Filename");
+            unfocused_target.x = 50;
+            unfocused_target.y = 200;
+            unfocused_target.focused = false;
+
+            let mut other_field = control("textbox", "OtherField");
+            other_field.x = 220;
+            other_field.y = 200;
+            other_field.focused = true;
+
+            let mut screen = Screen([vec![target_field], vec![unfocused_target, other_field]].into());
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown) = (Arc::clone(&sent), Arc::clone(&shutdown));
+                    move |overlay, private_text, privacy| {
+                        RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false)
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("text target lacks unique focus"), "{err}");
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "only char 1 before intra-window focus shift may be sent: {sent:?}");
+            assert_eq!(sent[0].text.as_deref(), Some(&session.values["output"][..1]));
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        // Case 6: Only an app rule is active (no spatial masks); native window focus switches to
+        // another allowed window that does not contain the target control after char 1.
+        {
+            let (_dir, _stop, mut session) = super::session(Mode::Run);
+            session.procedure.remove_step(0).unwrap();
+            let windows = Arc::new(Mutex::new(vec![
+                tracked_window(1, "org.example.Orders", "Orders", WindowRect::new(0, 0, 400, 600), true, 1),
+                tracked_window(2, "org.example.Notes", "Notes", WindowRect::new(400, 0, 400, 600), false, 2),
+            ]));
+            session.privacy = policy_options(
+                deny_vault_policy(),
+                Some(tracker_factory(Arc::clone(&windows), Arc::new(Mutex::new(None)))),
+            );
+
+            struct ShiftToOtherAllowedWindow {
+                calls: usize,
+                windows: Arc<Mutex<Vec<WindowInfo>>>,
+            }
+            impl Observer for ShiftToOtherAllowedWindow {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    self.calls += 1;
+                    if self.calls == 2 {
+                        {
+                            let mut guard = self.windows.lock().unwrap();
+                            guard[0].is_focused = false;
+                            guard[1].is_focused = true;
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    let mut field = control("textbox", "Filename");
+                    field.x = 50;
+                    field.y = 200;
+                    field.focused = true;
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls: vec![field],
+                    })
+                }
+            }
+
+            let mut screen = ShiftToOtherAllowedWindow { calls: 0, windows };
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown) = (Arc::clone(&sent), Arc::clone(&shutdown));
+                    move |overlay, private_text, privacy| {
+                        RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false)
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "blocked_by_privacy_policy:window_tracking_unavailable");
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "only char 1 before switching to another allowed window may be sent: {sent:?}");
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn click_into_another_window_then_type_waits_for_native_focus_refresh() {
+        let (_dir, _stop, mut session) = super::session(Mode::Run);
+        fs::remove_file(&session.values["output"]).unwrap();
+        let output_path = session.values["output"].clone();
+        // Keep the typed value short so char-by-char re-observation completes quickly.
+        let short_output = std::path::Path::new(&output_path).with_file_name("o");
+        session.values.insert("output".into(), short_output.display().to_string());
+
+        let windows = Arc::new(Mutex::new(vec![
+            tracked_window(1, "org.example.Orders", "Orders", WindowRect::new(0, 0, 400, 600), true, 1),
+            tracked_window(2, "org.example.SaveDialog", "Save", WindowRect::new(400, 0, 400, 600), false, 2),
+        ]));
+        // Default no-rule policy with a Full-geometry window tracker.
+        session.privacy = policy_options(
+            PrivacyPolicy::default(),
+            Some(tracker_factory(Arc::clone(&windows), Arc::new(Mutex::new(None)))),
+        );
+
+        let mut btn = export();
+        btn.x = 50;
+        btn.y = 50;
+        let mut dlg = dialog();
+        dlg.x = 450;
+        dlg.y = 100;
+        let mut field = control("textbox", "Filename");
+        field.x = 450;
+        field.y = 200;
+        field.focused = true;
+
+        struct CrossWindowObserver {
+            clicked: Arc<std::sync::atomic::AtomicBool>,
+            btn: Control,
+            dlg: Control,
+            field: Control,
+        }
+        impl Observer for CrossWindowObserver {
+            async fn snapshot(&mut self) -> Option<Snapshot> {
+                let controls = if !self.clicked.load(std::sync::atomic::Ordering::SeqCst) {
+                    vec![Control { role: self.btn.role.clone(), name: self.btn.name.clone(), ..self.btn }]
+                } else {
+                    vec![
+                        Control { role: self.dlg.role.clone(), name: self.dlg.name.clone(), ..self.dlg },
+                        Control { role: self.field.role.clone(), name: self.field.name.clone(), ..self.field },
+                    ]
+                };
+                Some(Snapshot {
+                    scope: SCOPE.into(),
+                    display: display(),
+                    coordinate_space: DisplayCoordinateSpace::Physical,
+                    controls,
+                })
+            }
+        }
+
+        struct CrossWindowClickInput {
+            inner: RealGatedInput,
+            windows: Arc<Mutex<Vec<WindowInfo>>>,
+            clicked: Arc<std::sync::atomic::AtomicBool>,
+            typed: Arc<Mutex<String>>,
+            target_file: String,
+        }
+        impl Input for CrossWindowClickInput {
+            fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+                self.inner.display()
+            }
+            fn enforces_privacy(&self) -> bool {
+                self.inner.enforces_privacy()
+            }
+            fn check_screen(&self) -> std::result::Result<(), BlockReason> {
+                self.inner.check_screen()
+            }
+            fn check_target(&self, rect: WindowRect, check_focus: bool) -> std::result::Result<(), BlockReason> {
+                self.inner.check_target(rect, check_focus)
+            }
+            async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) {
+                self.inner.wait_for_windows(after, cancel).await;
+            }
+            async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
+                let kind = command.kind.clone();
+                let text = command.text.clone();
+                self.inner.send(command, cancel).await?;
+                if kind == CommandKind::Click {
+                    // Clicking opens/focuses Window 2 immediately; WindowRefresh publishes the new
+                    // native focus on its next 125ms tick.
+                    {
+                        let mut guard = self.windows.lock().unwrap();
+                        guard[0].is_focused = false;
+                        guard[1].is_focused = true;
+                    }
+                    self.clicked.store(true, std::sync::atomic::Ordering::SeqCst);
+                } else if kind == CommandKind::Text
+                    && let Some(piece) = text
+                {
+                    let mut typed = self.typed.lock().unwrap();
+                    typed.push_str(&piece);
+                    if *typed == self.target_file {
+                        fs::write(&self.target_file, GOOD)?;
+                    }
+                }
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<()> {
+                self.inner.shutdown().await
+            }
+        }
+
+        let clicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let typed = Arc::new(Mutex::new(String::new()));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let target_file = short_output.display().to_string();
+        let mut screen = CrossWindowObserver { clicked: Arc::clone(&clicked), btn, dlg, field };
+        session
+            .execute(&mut screen, |_| {}, async { true }, {
+                let (sent, shutdown, windows, clicked, typed, target_file) = (
+                    Arc::clone(&sent),
+                    Arc::clone(&shutdown),
+                    Arc::clone(&windows),
+                    Arc::clone(&clicked),
+                    Arc::clone(&typed),
+                    target_file.clone(),
+                );
+                move |overlay, private_text, privacy| async move {
+                    let inner =
+                        RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
+                    Ok(CrossWindowClickInput { inner, windows, clicked, typed, target_file })
+                }
+            })
+            .await
+            .expect("step 2 typing must wait for the post-click native focus refresh instead of aborting");
+        assert_eq!(*typed.lock().unwrap(), target_file);
+        assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

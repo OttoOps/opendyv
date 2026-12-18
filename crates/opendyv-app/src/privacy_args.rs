@@ -472,6 +472,7 @@ mod tests {
             Commands::Run(args) | Commands::Gui(crate::GuiArgs { args, .. }) => RunOptions::from(args).privacy.cli,
             Commands::Mcp(args) => RunOptions::from(args).privacy.cli,
             Commands::Exec { privacy, .. } => privacy.cli_privacy(),
+            Commands::Procedure(procedure) => procedure.privacy().unwrap().cli_privacy(),
             _ => unreachable!(),
         }
     }
@@ -527,10 +528,26 @@ mod tests {
 
     #[test]
     fn the_flags_reach_the_policy_on_each_subcommand() {
-        let subcommands: [&[&str]; 4] = [&["run"], &["gui"], &["mcp"], &["exec"]];
+        let subcommands: [&[&str]; 8] = [
+            &["run"],
+            &["gui"],
+            &["mcp"],
+            &["exec"],
+            &["procedure", "teach"],
+            &["procedure", "run"],
+            &["procedure", "verify"],
+            &["procedure", "validate"],
+        ];
         let cli = privacy_of(&[&["opendyv", "run"][..], &FLAGS, &["go"]].concat());
         for subcommand in subcommands {
-            let tail: &[&str] = if subcommand == ["exec"] { &["click 1,1"] } else { &[] };
+            let tail: &[&str] = match subcommand {
+                ["exec"] => &["click 1,1"],
+                ["procedure", "validate"] => {
+                    &["draft.json", "--reviewed", "--example", "example.json", "--save-as", "verified.json"]
+                }
+                ["procedure", _] => &["procedure.json"],
+                _ => &[],
+            };
             let argv = [&["opendyv"][..], subcommand, &FLAGS, tail].concat();
             assert_eq!(privacy_of(&argv), cli, "{subcommand:?}");
         }
@@ -563,7 +580,14 @@ mod tests {
 
     #[test]
     fn no_flags_leave_the_saved_preferences_alone() {
-        for argv in [&["opendyv", "run", "go"][..], &["opendyv", "mcp"], &["opendyv", "exec", "click 1,1"]] {
+        for argv in [
+            &["opendyv", "run", "go"][..],
+            &["opendyv", "mcp"],
+            &["opendyv", "exec", "click 1,1"],
+            &["opendyv", "procedure", "teach", "procedure.json"],
+            &["opendyv", "procedure", "run", "procedure.json"],
+            &["opendyv", "procedure", "verify", "procedure.json"],
+        ] {
             assert_eq!(privacy_of(argv), CliPrivacy::default(), "{argv:?}");
         }
         let state = Preferences::default().policy_handle(&CliPrivacy::default()).unwrap().load();

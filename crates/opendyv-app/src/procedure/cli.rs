@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 use super::modes::{Mode, Session};
 use super::{Bindings, MAX_BYTES, Procedure};
+use crate::preferences::PrivacyOptions;
+use crate::privacy_args::PrivacyArgs;
 
 #[derive(Debug, Args)]
 pub(crate) struct Use {
@@ -23,6 +25,8 @@ pub(crate) struct Use {
     ui_port: Option<u16>,
     #[arg(long, default_value = "", help = "Exact trusted observer subtree (application/window/ancestor)")]
     ui_scope: String,
+    #[command(flatten)]
+    privacy: PrivacyArgs,
 }
 
 #[derive(Debug, Subcommand)]
@@ -58,6 +62,17 @@ pub(crate) enum Command {
         #[arg(long)]
         save_as: PathBuf,
     },
+}
+
+impl Command {
+    pub(crate) fn privacy(&self) -> Option<&PrivacyArgs> {
+        match self {
+            Self::Review { .. } => None,
+            Self::Teach(args) | Self::Verify(args) | Self::Run { args, .. } | Self::Validate { args, .. } => {
+                Some(&args.privacy)
+            }
+        }
+    }
 }
 
 fn bindings(path: Option<&Path>) -> Result<Bindings> {
@@ -120,6 +135,7 @@ pub(crate) async fn run(command: Command) -> Result<()> {
         values: bindings(args.bindings.as_deref())?,
         ui_port: args.ui_port,
         scope: args.ui_scope,
+        privacy: PrivacyOptions { cli: args.privacy.cli_privacy(), ..PrivacyOptions::default() },
         overlay: overlay.clone(),
         canvas,
         cancel,

@@ -782,6 +782,253 @@ async fn a_launch_spotlight_locks_only_enabling_an_overlapping_saved_spotlight()
     assert!(app.runner.load().policy().regions[1].enabled);
 }
 
+#[test]
+fn procedure_privacy_inherits_unsaved_and_session_only_preferences_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cfg").join("preferences.json");
+    let cli = CliPrivacy::default();
+    let masks = Arc::new(LauncherMasks::default());
+    let mut panel = Panel::loaded(path.clone(), &cli, None, Arc::clone(&masks));
+
+    let session_rule = AppRule {
+        enabled: true,
+        id: "session-deny-vault".into(),
+        label: "SessionVault".into(),
+        mode: RuleMode::Deny,
+        matcher: AppMatch { app_id: Some("org.example.SessionVault".into()), ..AppMatch::default() },
+        scope: RuleScope::Session,
+    };
+    panel
+        .editor
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .apply(&cli, ProfileEdit::Session(PolicyEdit::AddAppRule(session_rule.clone())))
+        .unwrap();
+
+    let unsaved_rule = AppRule {
+        enabled: true,
+        id: "unsaved-deny-mail".into(),
+        label: "UnsavedMail".into(),
+        mode: RuleMode::Deny,
+        matcher: AppMatch { app_id: Some("org.example.UnsavedMail".into()), ..AppMatch::default() },
+        scope: RuleScope::Persistent,
+    };
+    {
+        let editor = panel.editor.as_mut().unwrap().as_mut().unwrap();
+        let before = editor.saved.clone();
+        let mut policy = editor.saved.profile(&PrivacyProfile::Default).unwrap();
+        policy.app_rules.push(unsaved_rule);
+        editor.saved.profiles.insert(PrivacyProfile::Default, policy);
+        editor.unsaved_from = Some(before);
+    }
+
+    let base = crate::preferences::PrivacyOptions {
+        launcher_masks: Some(masks),
+        ..crate::preferences::PrivacyOptions::default()
+    };
+    let effective = panel.procedure_privacy_at(base, Some(&path)).unwrap();
+    assert!(effective.preferences.is_some(), "unsaved preferences must be carried to procedures");
+    assert_eq!(effective.session_edits, vec![PolicyEdit::AddAppRule(session_rule)]);
+    let handle = effective.policy_handle().unwrap();
+    for edit in &effective.session_edits {
+        handle.update(edit.clone(), PolicyOrigin::Session).unwrap();
+    }
+    let state = handle.load();
+    let ids: Vec<&str> = state.policy().app_rules.iter().map(|r| r.id.as_str()).collect();
+    assert!(ids.contains(&"session-deny-vault"), "missing session-only rule: {ids:?}");
+    assert!(ids.contains(&"unsaved-deny-mail"), "missing unsaved persistent rule: {ids:?}");
+
+    // If another process modifies preferences.json on disk while the open editor holds unsaved edits,
+    // procedure_privacy_at must fail closed rather than silently overriding the newer saved policy.
+    let mut external = Preferences::default();
+    external.profiles.entry(PrivacyProfile::Default).or_default().shields.mask_self = true;
+    external.save(&path).unwrap();
+    let err = panel.procedure_privacy_at(crate::preferences::PrivacyOptions::default(), Some(&path)).unwrap_err();
+    assert!(err.to_string().contains("Saved profile changed outside the launcher"), "{err}");
+}
+
+#[test]
+fn unsaved_preferences_can_reopen_and_edit_live_during_procedure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cfg").join("preferences.json");
+    let baseline = Preferences::default();
+    baseline.save(&path).unwrap();
+    let cli = CliPrivacy::default();
+    let masks = Arc::new(LauncherMasks::default());
+    let mut panel = Panel::loaded(path.clone(), &cli, None, Arc::clone(&masks));
+
+    // Simulate a failed persistent save before launching a procedure.
+    let lock = path.with_file_name("preferences.lock");
+    let _ = std::fs::remove_file(&lock);
+    std::fs::create_dir(&lock).unwrap();
+    let unsaved_rule = AppRule {
+        enabled: true,
+        id: "unsaved-deny-vault".into(),
+        label: "UnsavedVault".into(),
+        mode: RuleMode::Deny,
+        matcher: AppMatch { app_id: Some("org.example.UnsavedVault".into()), ..AppMatch::default() },
+        scope: RuleScope::Persistent,
+    };
+    panel
+        .editor
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .apply(&cli, ProfileEdit::Policy(PolicyEdit::AddAppRule(unsaved_rule)))
+        .unwrap();
+    assert!(panel.editor.as_ref().unwrap().as_ref().unwrap().unsaved_from.is_some());
+
+    // Launch a procedure with the unsaved preferences and bind its live policy slot.
+    let options = panel
+        .procedure_privacy_at(
+            crate::preferences::PrivacyOptions {
+                launcher_masks: Some(Arc::clone(&masks)),
+                ..crate::preferences::PrivacyOptions::default()
+            },
+            Some(&path),
+        )
+        .unwrap();
+    let live_handle = options.policy_handle().unwrap();
+    let session = Arc::new(LauncherPolicy {
+        provider: Arc::new(opendyv_platform::PrivacyMaskProvider::new(live_handle.clone())),
+        window_source: None,
+        fps: 4,
+        display: DisplayInfo {
+            id: 1,
+            name: "Test".into(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+            is_primary: true,
+        },
+    });
+    let slot: LauncherSlot = Arc::new(OnceLock::from(Arc::clone(&session)));
+    panel.bind(Some(Arc::clone(&slot)));
+    assert!(panel.editor.is_none());
+    assert_eq!(panel.drafts.len(), 1);
+
+    // Reopening Preferences against the live procedure restores the unsaved draft instead of erroring.
+    let mut editor = Editor::load_with_drafts(path.clone(), &cli, Some(&session), &masks, &mut panel.drafts)
+        .expect("live Preferences must reopen when unsaved edits were carried into the procedure");
+    assert!(panel.drafts.is_empty(), "restored draft should move back into the active editor");
+    assert!(editor.unsaved_from.is_some());
+
+    // Live session edits during the procedure immediately update the running procedure's handle.
+    let live_rule = AppRule {
+        enabled: true,
+        id: "live-deny-chat".into(),
+        label: "LiveChat".into(),
+        mode: RuleMode::Deny,
+        matcher: AppMatch { app_id: Some("org.example.LiveChat".into()), ..AppMatch::default() },
+        scope: RuleScope::Session,
+    };
+    editor.apply(&cli, ProfileEdit::Session(PolicyEdit::AddAppRule(live_rule))).unwrap();
+    let live_ids: Vec<String> = live_handle.load().policy().app_rules.iter().map(|r| r.id.clone()).collect();
+    assert!(live_ids.contains(&"unsaved-deny-vault".into()));
+    assert!(live_ids.contains(&"live-deny-chat".into()));
+
+    // Unbinding at procedure end preserves the unsaved draft for retry, and an external disk edit
+    // still refuses both reopening Preferences and launching another procedure with the stale draft.
+    panel.editor = Some(Ok(editor));
+    panel.bind(None);
+    assert_eq!(panel.drafts.len(), 1);
+    std::fs::remove_dir(&lock).unwrap();
+    // Stale draft with a different preferences path must fail closed.
+    let other_path = dir.path().join("other").join("preferences.json");
+    let err = panel.procedure_privacy_at(crate::preferences::PrivacyOptions::default(), Some(&other_path)).unwrap_err();
+    assert!(err.to_string().contains("Saved profile changed outside the launcher"), "{err}");
+    // Another process adds a deny rule to preferences.json; launching another procedure must fail closed.
+    let mut external = baseline;
+    external.profiles.entry(PrivacyProfile::Default).or_default().app_rules.push(AppRule {
+        enabled: true,
+        id: "external-deny-bank".into(),
+        label: "Bank".into(),
+        mode: RuleMode::Deny,
+        matcher: AppMatch { app_id: Some("org.example.Bank".into()), ..AppMatch::default() },
+        scope: RuleScope::Persistent,
+    });
+    external.save(&path).unwrap();
+    let err = panel.procedure_privacy_at(crate::preferences::PrivacyOptions::default(), Some(&path)).unwrap_err();
+    assert!(err.to_string().contains("Saved profile changed outside the launcher"), "{err}");
+    let err = Editor::load_with_drafts(path, &cli, Some(&session), &masks, &mut panel.drafts)
+        .err()
+        .expect("external disk edit must still fail to load");
+    assert!(err.to_string().contains("Saved profile changed outside the launcher"), "{err}");
+}
+
+#[test]
+fn procedure_privacy_excludes_renamed_cli_rules_and_regions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cfg").join("preferences.json");
+    let mut saved = Preferences::default();
+    let default_policy = saved.profiles.entry(PrivacyProfile::Default).or_default();
+    default_policy.app_rules.push(AppRule {
+        enabled: true,
+        id: "cli-deny-title-1".into(),
+        label: "SavedTitle".into(),
+        mode: RuleMode::Deny,
+        matcher: AppMatch { title_glob: Some("*Saved*".into()), ..AppMatch::default() },
+        scope: RuleScope::Persistent,
+    });
+    default_policy.regions.push(RegionMask {
+        id: "cli-exclude-1".into(),
+        label: "SavedRegion".into(),
+        kind: RegionKind::Exclude,
+        display: None,
+        rect: NormalizedRect::new(0.0, 0.0, 0.25, 0.25).unwrap(),
+        enabled: true,
+        scope: RuleScope::Persistent,
+    });
+    saved.save(&path).unwrap();
+
+    // CLI adds rules/regions whose generated IDs collide with the saved IDs above and get renamed
+    // by `Preferences::policy_handle` (`cli-deny-title-1-2`, `cli-exclude-1-2`).
+    let cli = CliPrivacy {
+        restrictions: vec![
+            PolicyEdit::AddAppRule(AppRule {
+                enabled: true,
+                id: "cli-deny-title-1".into(),
+                label: "CliTitle".into(),
+                mode: RuleMode::Deny,
+                matcher: AppMatch { title_glob: Some("*Secret*".into()), ..AppMatch::default() },
+                scope: RuleScope::Session,
+            }),
+            PolicyEdit::AddRegion(RegionMask {
+                id: "cli-exclude-1".into(),
+                label: "CliRegion".into(),
+                kind: RegionKind::Exclude,
+                display: None,
+                rect: NormalizedRect::new(0.5, 0.0, 0.5, 0.5).unwrap(),
+                enabled: true,
+                scope: RuleScope::Session,
+            }),
+        ],
+        ..CliPrivacy::default()
+    };
+    let masks = Arc::new(LauncherMasks::default());
+    let panel = Panel::loaded(path.clone(), &cli, None, Arc::clone(&masks));
+
+    let base = crate::preferences::PrivacyOptions {
+        cli,
+        launcher_masks: Some(masks),
+        preferences: Some(saved),
+        ..crate::preferences::PrivacyOptions::default()
+    };
+    let effective = panel.procedure_privacy_at(base, Some(&path)).unwrap();
+    assert!(
+        effective.session_edits.is_empty(),
+        "renamed CLI rules/regions must not be duplicated into session_edits: {:?}",
+        effective.session_edits
+    );
+    crate::runner::SessionPrivacy::validate_options(&effective)
+        .expect("validating GUI procedure options with colliding CLI IDs must succeed");
+}
+
 mod pending {
     use super::*;
     use opendyv_platform::{

@@ -250,12 +250,32 @@ impl LauncherMasks {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+pub struct TestTracker(Arc<dyn Fn() -> Result<Box<dyn WindowTracker>, String> + Send + Sync>);
+
+#[cfg(test)]
+impl TestTracker {
+    pub fn new(factory: impl Fn() -> Result<Box<dyn WindowTracker>, String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(factory))
+    }
+}
+
+#[cfg(test)]
+impl fmt::Debug for TestTracker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TestTracker(..)")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PrivacyOptions {
     pub launcher_policy: Option<LauncherSlot>,
     pub launcher_curtain: Option<Arc<LauncherCurtain>>,
     pub launcher_masks: Option<Arc<LauncherMasks>>,
     pub cli: CliPrivacy,
+    /// Additional session-only privacy edits carried from an active GUI Preferences editor.
+    pub session_edits: Vec<PolicyEdit>,
     pub preferences: Option<Preferences>,
     pub audit_window_titles: bool,
     /// The App Lens `--app-lens` or `--workspace-lens` asked for. It lasts for the session and
@@ -263,6 +283,8 @@ pub struct PrivacyOptions {
     pub lens: Option<crate::privacy_args::LensChoice>,
     #[cfg(test)]
     pub no_tracker: Option<&'static str>,
+    #[cfg(test)]
+    pub test_tracker: Option<TestTracker>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -289,6 +311,10 @@ impl PrivacyOptions {
     /// The window tracker for a session on the user's own desktop. Tests stand in a desktop that
     /// tracks no windows.
     pub fn tracker(&self) -> Result<Box<dyn WindowTracker>, String> {
+        #[cfg(test)]
+        if let Some(factory) = &self.test_tracker {
+            return (factory.0)();
+        }
         #[cfg(test)]
         if let Some(reason) = self.no_tracker {
             return Err(reason.into());

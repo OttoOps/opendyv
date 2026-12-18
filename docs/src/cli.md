@@ -857,6 +857,8 @@ opendyv procedure run procedure.json --bindings live.json \
 Verify reads the existing result and reports each final check as
 `passed`, `failed` or `unverifiable` with a reason. You can omit bindings
 used only by steps. Only final UI checks need the observer options.
+`teach`, `validate`, `run` and `verify` also accept the
+[privacy options](#privacy-options) and enforce the active privacy profile.
 See [procedure security](security.md#local-procedures) for what each
 check establishes.
 
