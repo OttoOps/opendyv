@@ -75,22 +75,27 @@ fn write_preferences(config_dir: &Path, value: &serde_json::Value) -> Result<()>
 fn verify_no_secret_in_output(
     seen: &opendyv_lab::mock::PeerObservation,
     log_text: &str,
-    secret_title: &str,
+    secret_titles: &[&str],
     token: &str,
 ) -> Result<()> {
     verify_no_title_or_token_disclosure(seen, log_text, token)?;
-    for raw in &seen.command_result_messages {
-        let text = String::from_utf8_lossy(raw);
-        ensure!(!text.contains(secret_title), "command results disclosed title {secret_title:?}: {text}");
+    for &secret_title in secret_titles {
+        for raw in &seen.command_result_messages {
+            let text = String::from_utf8_lossy(raw);
+            ensure!(!text.contains(secret_title), "command results disclosed title {secret_title:?}: {text}");
+        }
+        for text in &seen.unparsed {
+            ensure!(
+                !text.contains(secret_title),
+                "unparsed DataChannel message disclosed title {secret_title:?}: {text}"
+            );
+        }
+        for event in &seen.received {
+            let text = serde_json::to_string(event)?;
+            ensure!(!text.contains(secret_title), "client event disclosed title {secret_title:?}: {text}");
+        }
+        ensure!(!log_text.contains(secret_title), "opendyv run log disclosed title {secret_title:?}");
     }
-    for text in &seen.unparsed {
-        ensure!(!text.contains(secret_title), "unparsed DataChannel message disclosed title {secret_title:?}: {text}");
-    }
-    for event in &seen.received {
-        let text = serde_json::to_string(event)?;
-        ensure!(!text.contains(secret_title), "client event disclosed title {secret_title:?}: {text}");
-    }
-    ensure!(!log_text.contains(secret_title), "opendyv run log disclosed title {secret_title:?}");
     Ok(())
 }
 
@@ -223,7 +228,7 @@ fn place_and_focus_window(
         let probe = probe_windows(sup, until)?;
         Ok(probe.windows.into_iter().find(|w| w.pid == Some(win_pid)))
     })?;
-    match desktop.session {
+    let sway_place_cmd = match desktop.session {
         DisplayServer::X11 => {
             let id = initial.id.to_string();
             supervisor.run(
@@ -237,22 +242,22 @@ fn place_and_focus_window(
                 deadline(wait)?,
             )?;
             supervisor.run("xdotool", ["windowactivate", "--sync", &id], deadline(wait)?)?;
+            None
         }
         _ => {
             let outer_w = client_size.0 + sway_border_px * 2;
             let outer_h = client_size.1 + sway_border_px * 2;
             let border_cmd =
                 if sway_border_px == 0 { "border none".to_owned() } else { format!("border pixel {sway_border_px}") };
-            desktop.swaymsg(
-                supervisor,
-                wait,
-                &format!(
-                    r#"[pid={win_pid}] move container to workspace 1, floating enable, {border_cmd}, resize set width {outer_w} px height {outer_h} px, move position {} {}, focus"#,
-                    origin.0, origin.1
-                ),
-            )?;
+            let cmd = format!(
+                r#"[pid={win_pid}] move container to workspace 1, floating enable, {border_cmd}, resize set width {outer_w} px height {outer_h} px, move position {} {}, focus"#,
+                origin.0, origin.1
+            );
+            desktop.swaymsg(supervisor, wait, &cmd)?;
+            Some(cmd)
         }
-    }
+    };
+    let mut last_sway_apply = Instant::now();
     supervisor.wait_for(wait, &format!("{app_id} to settle with focus"), |sup, until| {
         let probe = probe_windows(sup, until)?;
         let Some(win) = probe.windows.iter().find(|w| w.pid == Some(win_pid)) else {
@@ -277,6 +282,14 @@ fn place_and_focus_window(
         if id_ok && win.title.as_deref() == Some(title) && win.is_visible && win.is_focused && z_ok && pos_ok {
             Ok(Some(win.bounds))
         } else {
+            // If an initial Sway tiled configure commit landed after the first swaymsg, re-apply
+            // the floating placement command so the container converges instead of stalling.
+            if let Some(cmd) = sway_place_cmd.as_deref()
+                && last_sway_apply.elapsed() >= Duration::from_millis(250)
+            {
+                sup.run("swaymsg", ["--raw", cmd], until)?;
+                last_sway_apply = Instant::now();
+            }
             Ok(None)
         }
     })
@@ -842,7 +855,7 @@ fn verify_mask_unknown_windows(
                 let seen = peer.observation();
                 let total_frames = guard.verify_drained(&seen, MIN_PROTECTED_FRAMES_PER_SCALE)?;
                 let log_text = fs::read_to_string(supervisor.dir().join("logs").join(format!("{name}.log")))?;
-                verify_no_secret_in_output(&seen, &log_text, UNKNOWN_POPUP_TITLE, token)?;
+                verify_no_secret_in_output(&seen, &log_text, &[UNKNOWN_POPUP_TITLE], token)?;
                 after_exit(supervisor, until)?;
                 desktop.assert_no_events(
                     supervisor,
@@ -968,7 +981,40 @@ fn verify_deny_hotkeys(
             parse_dsl_line("press k")?,
             ExpectedResult::Blocked(&["denied_hotkey"]),
         )?;
-        // Privacy refusal while keys are held safely releases held modifiers without ever emitting KeyK.
+        // Privacy refusal while keys are held must release every held modifier without emitting KeyK.
+        let assert_modifiers_released =
+            |events: &[Event], expected_codes: &[&str], denied_code: &str, what: &str| -> Result<()> {
+                ensure!(
+                    !events.iter().any(|ev| matches!(ev, Event::Key { code, .. } if code == denied_code)),
+                    "{what}: denied chord leaked {denied_code}: {events:?}"
+                );
+                ensure!(
+                    events.iter().all(|ev| matches!(ev, Event::Key { pressed: false, .. } | Event::Modifiers(_))),
+                    "{what}: unexpected non-release event on denied chord: {events:?}"
+                );
+                for &expected in expected_codes {
+                    ensure!(
+                        events
+                            .iter()
+                            .any(|ev| matches!(ev, Event::Key { code, pressed: false, .. } if code == expected)),
+                        "{what}: expected release of held modifier {expected}, got {events:?}"
+                    );
+                }
+                let final_mods = events
+                    .iter()
+                    .rev()
+                    .find_map(|ev| match ev {
+                        Event::Modifiers(m) => Some(*m),
+                        _ => None,
+                    })
+                    .with_context(|| format!("{what}: missing final Modifiers clear event in {events:?}"))?;
+                ensure!(
+                    !final_mods.shift && !final_mods.ctrl && !final_mods.alt && !final_mods.super_key,
+                    "{what}: modifiers remained held after refusal: {final_mods:?} ({events:?})"
+                );
+                Ok(())
+            };
+
         let synth_k_events = desktop.drain_log(
             supervisor,
             &mut fiducial_log,
@@ -977,14 +1023,7 @@ fn verify_deny_hotkeys(
             "hk synth ctrl+shift+k",
             sync_extra,
         )?;
-        ensure!(
-            !synth_k_events.iter().any(|ev| matches!(ev, Event::Key { code, .. } if code == "KeyK")),
-            "denied synthesized chord ctrl+shift+k leaked KeyK: {synth_k_events:?}"
-        );
-        ensure!(
-            synth_k_events.iter().all(|ev| matches!(ev, Event::Key { pressed: false, .. } | Event::Modifiers(_))),
-            "unexpected non-release event on denied ctrl+shift+k: {synth_k_events:?}"
-        );
+        assert_modifiers_released(&synth_k_events, &["ControlLeft", "ShiftLeft"], "KeyK", "ctrl+shift+k")?;
 
         // Re-hold ctrl -> `press q` must synthesize denied `ctrl+q` and release ctrl without emitting KeyQ.
         wire.send_one(supervisor, "hk-hold-ctrl-2", parse_dsl_line("hold ctrl")?, ExpectedResult::Succeeded)?;
@@ -997,14 +1036,7 @@ fn verify_deny_hotkeys(
         )?;
         let synth_q_events =
             desktop.drain_log(supervisor, &mut fiducial_log, &fiducial_sock, wait, "hk synth ctrl+q", sync_extra)?;
-        ensure!(
-            !synth_q_events.iter().any(|ev| matches!(ev, Event::Key { code, .. } if code == "KeyQ")),
-            "denied synthesized chord ctrl+q leaked KeyQ: {synth_q_events:?}"
-        );
-        ensure!(
-            synth_q_events.iter().all(|ev| matches!(ev, Event::Key { pressed: false, .. } | Event::Modifiers(_))),
-            "unexpected non-release event on denied ctrl+q: {synth_q_events:?}"
-        );
+        assert_modifiers_released(&synth_q_events, &["ControlLeft"], "KeyQ", "ctrl+q")?;
 
         // Re-hold ctrl -> `type q` must synthesize denied `ctrl+q` via text without emitting KeyQ.
         wire.send_one(supervisor, "hk-hold-ctrl-3", parse_dsl_line("hold ctrl")?, ExpectedResult::Succeeded)?;
@@ -1023,14 +1055,7 @@ fn verify_deny_hotkeys(
             "hk synth text ctrl+q",
             sync_extra,
         )?;
-        ensure!(
-            !synth_text_q_events.iter().any(|ev| matches!(ev, Event::Key { code, .. } if code == "KeyQ")),
-            "denied synthesized text ctrl+q leaked KeyQ: {synth_text_q_events:?}"
-        );
-        ensure!(
-            synth_text_q_events.iter().all(|ev| matches!(ev, Event::Key { pressed: false, .. } | Event::Modifiers(_))),
-            "unexpected non-release event on denied text ctrl+q: {synth_text_q_events:?}"
-        );
+        assert_modifiers_released(&synth_text_q_events, &["ControlLeft"], "KeyQ", "text ctrl+q")?;
 
         // Positive control with held ctrl: `press b` (`ctrl+b`, not denied) must succeed.
         wire.send_one(supervisor, "hk-hold-ctrl-4", parse_dsl_line("hold ctrl")?, ExpectedResult::Succeeded)?;
@@ -1060,7 +1085,7 @@ fn verify_deny_hotkeys(
         expect_closed(supervisor, peer, pid, until)?;
         let seen = peer.observation();
         let log_text = fs::read_to_string(supervisor.dir().join("logs").join(format!("{name}.log")))?;
-        verify_no_title_or_token_disclosure(&seen, &log_text, token)?;
+        verify_no_secret_in_output(&seen, &log_text, &["Hotkey Target"], token)?;
         after_exit(supervisor, until)?;
         Ok(())
     });
@@ -1129,6 +1154,16 @@ fn launch_side_by_side_windows(
         if desktop.session == DisplayServer::X11 {
             args.extend([OsStr::new("--position"), OsStr::new(&pos_arg)]);
         } else {
+            // Map side-by-side windows floating from the start so Sway never tiles them to full
+            // output width and races an initial 1280x720 configure commit against `place_and_focus_window`.
+            desktop.swaymsg(
+                supervisor,
+                wait,
+                &format!(
+                    r#"for_window [app_id="^{app_id}$"] "floating enable, border none, move position {} {}""#,
+                    origin.0, origin.1
+                ),
+            )?;
             args.extend([OsStr::new("--redraw-ms"), OsStr::new("50")]);
         }
         let pid = supervisor.start(&format!("opendyv-lab-{tag}-{side}"), context.lab_bin, args)?;
@@ -1262,7 +1297,7 @@ fn verify_confirm_on_app_switch(
             supervisor.finish_expected_daemon(child, until)?;
             expect_closed(supervisor, peer, pid, until)?;
             let log_text = fs::read_to_string(supervisor.dir().join("logs").join(format!("{name}.log")))?;
-            verify_no_title_or_token_disclosure(&peer.observation(), &log_text, token)?;
+            verify_no_secret_in_output(&peer.observation(), &log_text, &[APP_ALPHA_TITLE, APP_BETA_TITLE], token)?;
             after_exit(supervisor, until)?;
             Ok(())
         })?;
@@ -1378,8 +1413,12 @@ fn verify_confirm_on_app_switch(
             supervisor.finish_expected_daemon(child, until)?;
             expect_closed(supervisor, peer, pid, until)?;
             let log_text = fs::read_to_string(supervisor.dir().join("logs").join(format!("{name}.log")))?;
-            verify_no_title_or_token_disclosure(&peer.observation(), &log_text, token)?;
+            verify_no_secret_in_output(&peer.observation(), &log_text, &[APP_ALPHA_TITLE, APP_BETA_TITLE], token)?;
             ensure!(!pty_buf.contains(token), "PTY output exposed synthetic access token");
+            ensure!(
+                !pty_buf.contains(APP_ALPHA_TITLE) && !pty_buf.contains(APP_BETA_TITLE),
+                "PTY output disclosed window titles"
+            );
             after_exit(supervisor, until)?;
             Ok(())
         })?;
@@ -1499,7 +1538,7 @@ fn verify_confirm_on_terminal_type(
             supervisor.finish_expected_daemon(child, until)?;
             expect_closed(supervisor, peer, pid, until)?;
             let log_text = fs::read_to_string(supervisor.dir().join("logs").join(format!("{name}.log")))?;
-            verify_no_title_or_token_disclosure(&peer.observation(), &log_text, token)?;
+            verify_no_secret_in_output(&peer.observation(), &log_text, &[NOTES_TITLE, TERMINAL_TITLE], token)?;
             after_exit(supervisor, until)?;
             Ok(())
         })?;
@@ -1585,8 +1624,12 @@ fn verify_confirm_on_terminal_type(
             supervisor.finish_expected_daemon(child, until)?;
             expect_closed(supervisor, peer, pid, until)?;
             let log_text = fs::read_to_string(supervisor.dir().join("logs").join(format!("{name}.log")))?;
-            verify_no_title_or_token_disclosure(&peer.observation(), &log_text, token)?;
+            verify_no_secret_in_output(&peer.observation(), &log_text, &[NOTES_TITLE, TERMINAL_TITLE], token)?;
             ensure!(!pty_buf.contains(token), "PTY output exposed synthetic access token");
+            ensure!(
+                !pty_buf.contains(NOTES_TITLE) && !pty_buf.contains(TERMINAL_TITLE),
+                "PTY output disclosed window titles"
+            );
             after_exit(supervisor, until)?;
             Ok(())
         })?;
@@ -1796,19 +1839,23 @@ fn verify_mask_self_gui(
                     Ok(assert_region_masked_opaque(&frame, desktop_gui_box, &desktop_label_boxes).is_err().then_some(()))
                 })?;
 
-                // Wait for at least `MIN_PROTECTED_FRAMES_PER_SCALE` frames while `opendyv gui` is
-                // confirmed open on the local desktop, then close it and validate EVERY single
-                // decoded frame from frame 1 through full drain.
+                // Wait until at least `MIN_PROTECTED_FRAMES_PER_SCALE` recorded frames have
+                // `first_rtp_at >= visible_at` (using the exact same timestamp criterion as the
+                // final drain assertion, so queued pre-`visible_at` frames cannot short-circuit the
+                // wait on slow runners).
                 let visible_at = Instant::now();
-                let after = peer.observation().video.first().map_or(0, |v| v.frames);
-                wait_for_new_frames(
-                    supervisor,
-                    wait,
-                    &peer,
-                    after,
-                    MIN_PROTECTED_FRAMES_PER_SCALE,
-                    &format!("masked opendyv gui frames ({tag})"),
-                )?;
+                supervisor.wait_for(wait, &format!("masked opendyv gui frames ({tag})"), |_, _| {
+                    let seen = peer.observation();
+                    let Some(video) = seen.video.first() else { return Ok(None) };
+                    ensure!(video.error_count == 0, "mask-self video decode error: {:?}", video.errors);
+                    let count = recorded
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .filter(|s| s.first_rtp_at >= visible_at)
+                        .count();
+                    Ok((count >= MIN_PROTECTED_FRAMES_PER_SCALE).then_some(count))
+                })?;
 
                 let scaled_gui = scale_rect_to_frame(gui_bounds, expected_dims);
                 let label_boxes = labeled_boxes_for_rect(gui_bounds, expected_dims, "opendyv");
@@ -2262,7 +2309,7 @@ fn verify_at_spi_password_masking(
                     let seen = peer.observation();
                     let frames = guard.verify_drained(&seen, MIN_PROTECTED_FRAMES_PER_SCALE)?;
                     let log_text = fs::read_to_string(supervisor.dir().join("logs").join(format!("{name}.log")))?;
-                    verify_no_title_or_token_disclosure(&seen, &log_text, token)?;
+                    verify_no_secret_in_output(&seen, &log_text, &[A11Y_TITLE], token)?;
                     after_exit(supervisor, until)?;
                     Ok(frames)
                 })?;
@@ -2332,6 +2379,8 @@ fn verify_at_spi_password_masking(
                     wire.send_stop("stop-a11y-confirm")?;
                     supervisor.finish_expected_daemon(child, until)?;
                     expect_closed(supervisor, peer, pid, until)?;
+                    let log_text = fs::read_to_string(supervisor.dir().join("logs").join(format!("{name}.log")))?;
+                    verify_no_secret_in_output(&peer.observation(), &log_text, &[A11Y_TITLE], token)?;
                     after_exit(supervisor, until)?;
                     Ok(())
                 })?;

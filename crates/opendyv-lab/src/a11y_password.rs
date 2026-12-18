@@ -59,8 +59,13 @@ impl A11yPasswordServer {
 
         let conn = Connection::new_session().context("cannot connect to session D-Bus for AT-SPI2 password widget")?;
         for name in [BUS, REGISTRY] {
-            conn.request_name(name, false, true, true)
+            let reply = conn
+                .request_name(name, false, false, true)
                 .with_context(|| format!("cannot claim {name} on session D-Bus"))?;
+            ensure!(
+                reply == dbus::blocking::stdintf::org_freedesktop_dbus::RequestNameReply::PrimaryOwner,
+                "expected primary ownership of {name} on session D-Bus, got {reply:?}"
+            );
         }
         let owner = conn.unique_name().to_string();
 
