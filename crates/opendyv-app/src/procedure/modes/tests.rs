@@ -563,8 +563,16 @@ mod privacy_enforcement {
             !self.bypass_precheck
         }
 
-        fn needs_windows(&self) -> bool {
-            !self.bypass_precheck && self.privacy.provider().needs_windows(std::time::Instant::now())
+        fn needs_windows(&self, check_focus: bool) -> bool {
+            if self.bypass_precheck {
+                return false;
+            }
+            let now = std::time::Instant::now();
+            if check_focus {
+                self.privacy.provider().needs_windows_for_focus(&self.display, now)
+            } else {
+                self.privacy.provider().needs_windows(now)
+            }
         }
 
         fn windows_taken_at(&self) -> Option<std::time::Instant> {
@@ -588,11 +596,7 @@ mod privacy_enforcement {
         }
 
         async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
-            if !self.bypass_precheck {
-                wait_for_provider_windows(self.privacy.provider(), after, cancel).await
-            } else {
-                false
-            }
+            if !self.bypass_precheck { wait_for_provider_windows(&self.privacy, after, cancel).await } else { false }
         }
 
         async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
@@ -894,7 +898,18 @@ mod privacy_enforcement {
             ..PrivacyPolicy::default()
         };
         session.privacy = policy_options(policy, Some(tracker_factory(windows, fail)));
-        let mut screen = Screen([vec![control("textbox", "Filename")], vec![control("textbox", "Filename")]].into());
+        struct StaticFieldObserver;
+        impl Observer for StaticFieldObserver {
+            async fn snapshot(&mut self) -> Option<Snapshot> {
+                Some(Snapshot {
+                    scope: SCOPE.into(),
+                    display: display(),
+                    coordinate_space: DisplayCoordinateSpace::Physical,
+                    controls: vec![control("textbox", "Filename")],
+                })
+            }
+        }
+        let mut screen = StaticFieldObserver;
         let sent = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let err = session
@@ -1122,26 +1137,35 @@ mod privacy_enforcement {
             session.privacy =
                 policy_options(mask_right_half_policy(), Some(tracker_factory(windows, Arc::new(Mutex::new(None)))));
 
-            let mut allowed_field = control("textbox", "Filename");
-            allowed_field.x = 50;
-            allowed_field.y = 200;
-            allowed_field.focused = true;
-
-            let mut unfocused_allowed = control("textbox", "Filename");
-            unfocused_allowed.x = 50;
-            unfocused_allowed.y = 200;
-            unfocused_allowed.focused = false;
-
-            let mut masked_field = control("textbox", "SecretNotes");
-            masked_field.x = 530;
-            masked_field.y = 200;
-            masked_field.focused = true;
-
-            let allowed_field_again =
-                Control { role: allowed_field.role.clone(), name: allowed_field.name.clone(), ..allowed_field };
-            let mut screen =
-                Screen([vec![allowed_field], vec![allowed_field_again], vec![unfocused_allowed, masked_field]].into());
+            struct ShiftFieldAfterFirstChar {
+                sent: Arc<Mutex<Vec<CommandBody>>>,
+            }
+            impl Observer for ShiftFieldAfterFirstChar {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    let shifted = !self.sent.lock().unwrap().is_empty();
+                    let mut allowed = control("textbox", "Filename");
+                    allowed.x = 50;
+                    allowed.y = 200;
+                    allowed.focused = !shifted;
+                    let controls = if !shifted {
+                        vec![allowed]
+                    } else {
+                        let mut masked = control("textbox", "SecretNotes");
+                        masked.x = 530;
+                        masked.y = 200;
+                        masked.focused = true;
+                        vec![allowed, masked]
+                    };
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls,
+                    })
+                }
+            }
             let sent = Arc::new(Mutex::new(Vec::new()));
+            let mut screen = ShiftFieldAfterFirstChar { sent: Arc::clone(&sent) };
             let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let err = session
                 .execute(&mut screen, |_| {}, async { true }, {
@@ -1173,19 +1197,17 @@ mod privacy_enforcement {
             );
 
             struct ShiftNativeFocus {
-                calls: usize,
+                sent: Arc<Mutex<Vec<CommandBody>>>,
+                shifted: bool,
                 windows: Arc<Mutex<Vec<WindowInfo>>>,
             }
             impl Observer for ShiftNativeFocus {
                 async fn snapshot(&mut self) -> Option<Snapshot> {
-                    self.calls += 1;
-                    if self.calls == 3 {
-                        {
-                            let mut guard = self.windows.lock().unwrap();
-                            guard[0].is_focused = false;
-                            guard[1].is_focused = true;
-                        }
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    if !self.shifted && !self.sent.lock().unwrap().is_empty() {
+                        self.shifted = true;
+                        let mut guard = self.windows.lock().unwrap();
+                        guard[0].is_focused = false;
+                        guard[1].is_focused = true;
                     }
                     let mut field = control("textbox", "Filename");
                     field.x = 50;
@@ -1200,8 +1222,8 @@ mod privacy_enforcement {
                 }
             }
 
-            let mut screen = ShiftNativeFocus { calls: 0, windows };
             let sent = Arc::new(Mutex::new(Vec::new()));
+            let mut screen = ShiftNativeFocus { sent: Arc::clone(&sent), shifted: false, windows };
             let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let err = session
                 .execute(&mut screen, |_| {}, async { true }, {
@@ -1239,21 +1261,22 @@ mod privacy_enforcement {
             opts.launcher_policy = Some(Arc::clone(&slot));
             session.privacy = opts;
 
+            let added = Arc::new(std::sync::atomic::AtomicBool::new(false));
             struct MidTypeMaskObserver {
-                calls: usize,
+                added: Arc<std::sync::atomic::AtomicBool>,
             }
             impl Observer for MidTypeMaskObserver {
                 async fn snapshot(&mut self) -> Option<Snapshot> {
-                    self.calls += 1;
+                    let shifted = self.added.load(std::sync::atomic::Ordering::SeqCst);
                     let mut allowed = control("textbox", "Filename");
                     allowed.x = 50;
                     allowed.y = 200;
-                    allowed.focused = self.calls <= 2;
+                    allowed.focused = !shifted;
                     let mut masked = control("textbox", "SecretNotes");
                     masked.x = 530;
                     masked.y = 200;
-                    masked.focused = self.calls > 2;
-                    let controls = if self.calls <= 2 { vec![allowed] } else { vec![allowed, masked] };
+                    masked.focused = shifted;
+                    let controls = if !shifted { vec![allowed] } else { vec![allowed, masked] };
                     Some(Snapshot {
                         scope: SCOPE.into(),
                         display: display(),
@@ -1266,7 +1289,7 @@ mod privacy_enforcement {
             struct MidTypeMaskInput {
                 inner: RealGatedInput,
                 slot: crate::preferences::LauncherSlot,
-                added: std::sync::atomic::AtomicBool,
+                added: Arc<std::sync::atomic::AtomicBool>,
             }
             impl Input for MidTypeMaskInput {
                 fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
@@ -1275,8 +1298,8 @@ mod privacy_enforcement {
                 fn enforces_privacy(&self) -> bool {
                     self.inner.enforces_privacy()
                 }
-                fn needs_windows(&self) -> bool {
-                    self.inner.needs_windows()
+                fn needs_windows(&self, check_focus: bool) -> bool {
+                    self.inner.needs_windows(check_focus)
                 }
                 fn windows_taken_at(&self) -> Option<std::time::Instant> {
                     self.inner.windows_taken_at()
@@ -1317,16 +1340,17 @@ mod privacy_enforcement {
                 }
             }
 
-            let mut screen = MidTypeMaskObserver { calls: 0 };
+            let mut screen = MidTypeMaskObserver { added: Arc::clone(&added) };
             let sent = Arc::new(Mutex::new(Vec::new()));
             let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let err = session
                 .execute(&mut screen, |_| {}, async { true }, {
-                    let (sent, shutdown, slot) = (Arc::clone(&sent), Arc::clone(&shutdown), Arc::clone(&slot));
+                    let (sent, shutdown, slot, added) =
+                        (Arc::clone(&sent), Arc::clone(&shutdown), Arc::clone(&slot), Arc::clone(&added));
                     move |overlay, private_text, privacy| async move {
                         let inner =
                             RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
-                        Ok(MidTypeMaskInput { inner, slot, added: std::sync::atomic::AtomicBool::new(false) })
+                        Ok(MidTypeMaskInput { inner, slot, added })
                     }
                 })
                 .await
@@ -1354,26 +1378,35 @@ mod privacy_enforcement {
             session.privacy =
                 policy_options(deny_vault_policy(), Some(tracker_factory(windows, Arc::new(Mutex::new(None)))));
 
-            let mut target_field = control("textbox", "Filename");
-            target_field.x = 50;
-            target_field.y = 200;
-            target_field.focused = true;
-
-            let mut unfocused_target = control("textbox", "Filename");
-            unfocused_target.x = 50;
-            unfocused_target.y = 200;
-            unfocused_target.focused = false;
-
-            let mut other_field = control("textbox", "OtherField");
-            other_field.x = 220;
-            other_field.y = 200;
-            other_field.focused = true;
-
-            let target_field_again =
-                Control { role: target_field.role.clone(), name: target_field.name.clone(), ..target_field };
-            let mut screen =
-                Screen([vec![target_field], vec![target_field_again], vec![unfocused_target, other_field]].into());
+            struct ShiftOtherFieldAfterFirstChar {
+                sent: Arc<Mutex<Vec<CommandBody>>>,
+            }
+            impl Observer for ShiftOtherFieldAfterFirstChar {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    let shifted = !self.sent.lock().unwrap().is_empty();
+                    let mut target = control("textbox", "Filename");
+                    target.x = 50;
+                    target.y = 200;
+                    target.focused = !shifted;
+                    let controls = if !shifted {
+                        vec![target]
+                    } else {
+                        let mut other = control("textbox", "OtherField");
+                        other.x = 220;
+                        other.y = 200;
+                        other.focused = true;
+                        vec![target, other]
+                    };
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls,
+                    })
+                }
+            }
             let sent = Arc::new(Mutex::new(Vec::new()));
+            let mut screen = ShiftOtherFieldAfterFirstChar { sent: Arc::clone(&sent) };
             let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let err = session
                 .execute(&mut screen, |_| {}, async { true }, {
@@ -1406,19 +1439,17 @@ mod privacy_enforcement {
             );
 
             struct ShiftToOtherAllowedWindow {
-                calls: usize,
+                sent: Arc<Mutex<Vec<CommandBody>>>,
+                shifted: bool,
                 windows: Arc<Mutex<Vec<WindowInfo>>>,
             }
             impl Observer for ShiftToOtherAllowedWindow {
                 async fn snapshot(&mut self) -> Option<Snapshot> {
-                    self.calls += 1;
-                    if self.calls == 3 {
-                        {
-                            let mut guard = self.windows.lock().unwrap();
-                            guard[0].is_focused = false;
-                            guard[1].is_focused = true;
-                        }
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    if !self.shifted && !self.sent.lock().unwrap().is_empty() {
+                        self.shifted = true;
+                        let mut guard = self.windows.lock().unwrap();
+                        guard[0].is_focused = false;
+                        guard[1].is_focused = true;
                     }
                     let mut field = control("textbox", "Filename");
                     field.x = 50;
@@ -1433,8 +1464,8 @@ mod privacy_enforcement {
                 }
             }
 
-            let mut screen = ShiftToOtherAllowedWindow { calls: 0, windows };
             let sent = Arc::new(Mutex::new(Vec::new()));
+            let mut screen = ShiftToOtherAllowedWindow { sent: Arc::clone(&sent), shifted: false, windows };
             let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let err = session
                 .execute(&mut screen, |_| {}, async { true }, {
@@ -1449,6 +1480,513 @@ mod privacy_enforcement {
             let sent = sent.lock().unwrap();
             assert_eq!(sent.len(), 1, "only char 1 before switching to another allowed window may be sent: {sent:?}");
             assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_type_under_region_mask_waits_for_delayed_tracker_revalidates_ui_and_fails_closed() {
+        use std::sync::Condvar;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Case A: Region-only policy (no app rules) with a deterministically delayed tracker after
+        // char 1. Native focus moves into the masked right half right after char 1, while the
+        // tracker holds its next query behind a condvar gate until released well past 200ms. Char
+        // 2 must wait for the fresh post-settle snapshot instead of reusing char 1's snapshot,
+        // revalidate the UI after waiting, and stop with masked_region after exactly 1 character.
+        {
+            let (_dir, _stop, mut session) = super::session(Mode::Run);
+            session.procedure.remove_step(0).unwrap();
+
+            struct Gate {
+                state: Mutex<(bool, bool)>,
+                cv: Condvar,
+            }
+            let gate = Arc::new(Gate { state: Mutex::new((false, false)), cv: Condvar::new() });
+            let armed = Arc::new(AtomicBool::new(false));
+            let query_started = Arc::new(AtomicBool::new(false));
+            let query_finished = Arc::new(AtomicBool::new(false));
+            let windows = Arc::new(Mutex::new(vec![
+                tracked_window(1, "org.example.Orders", "Orders", WindowRect::new(0, 0, 400, 600), true, 1),
+                tracked_window(2, "org.example.Chat", "Chat", WindowRect::new(400, 0, 400, 600), false, 2),
+            ]));
+
+            struct DelayedRegionTracker {
+                windows: Arc<Mutex<Vec<WindowInfo>>>,
+                armed: Arc<AtomicBool>,
+                gate: Arc<Gate>,
+                query_started: Arc<AtomicBool>,
+                query_finished: Arc<AtomicBool>,
+            }
+            impl WindowTracker for DelayedRegionTracker {
+                fn capability(&self) -> WindowTrackingCapability {
+                    WindowTrackingCapability::Full
+                }
+                fn query(&self) -> Result<WindowQuery, String> {
+                    if self.armed.load(Ordering::SeqCst) && !self.query_started.swap(true, Ordering::SeqCst) {
+                        let mut guard = self.gate.state.lock().unwrap();
+                        guard.0 = true;
+                        self.gate.cv.notify_all();
+                        while !guard.1 {
+                            let (g, timeout) = self.gate.cv.wait_timeout(guard, Duration::from_secs(2)).unwrap();
+                            guard = g;
+                            if timeout.timed_out() {
+                                break;
+                            }
+                        }
+                        self.query_finished.store(true, Ordering::SeqCst);
+                    }
+                    Ok(WindowQuery {
+                        taken_at: std::time::Instant::now(),
+                        capability: WindowTrackingCapability::Full,
+                        windows: self.windows.lock().unwrap().clone(),
+                        shown_workspaces: Vec::new(),
+                        focus_known: true,
+                        popups_known: true,
+                    })
+                }
+            }
+
+            session.privacy = policy_options(
+                mask_right_half_policy(),
+                Some(TestTracker::new({
+                    let (windows, armed, gate, query_started, query_finished) = (
+                        Arc::clone(&windows),
+                        Arc::clone(&armed),
+                        Arc::clone(&gate),
+                        Arc::clone(&query_started),
+                        Arc::clone(&query_finished),
+                    );
+                    move || {
+                        Ok(Box::new(DelayedRegionTracker {
+                            windows: Arc::clone(&windows),
+                            armed: Arc::clone(&armed),
+                            gate: Arc::clone(&gate),
+                            query_started: Arc::clone(&query_started),
+                            query_finished: Arc::clone(&query_finished),
+                        }))
+                    }
+                })),
+            );
+
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let post_release_observes = Arc::new(AtomicUsize::new(0));
+
+            struct CountingObserver {
+                query_finished: Arc<AtomicBool>,
+                post_release_observes: Arc<AtomicUsize>,
+            }
+            impl Observer for CountingObserver {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    if self.query_finished.load(Ordering::SeqCst) {
+                        self.post_release_observes.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let mut field = control("textbox", "Filename");
+                    field.x = 50;
+                    field.y = 200;
+                    field.focused = true;
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls: vec![field],
+                    })
+                }
+            }
+
+            struct ArmAfterFirstCharInput {
+                inner: RealGatedInput,
+                windows: Arc<Mutex<Vec<WindowInfo>>>,
+                armed: Arc<AtomicBool>,
+                gate: Arc<Gate>,
+            }
+            impl Input for ArmAfterFirstCharInput {
+                fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+                    self.inner.display()
+                }
+                fn enforces_privacy(&self) -> bool {
+                    self.inner.enforces_privacy()
+                }
+                fn needs_windows(&self, check_focus: bool) -> bool {
+                    self.inner.needs_windows(check_focus)
+                }
+                fn windows_taken_at(&self) -> Option<std::time::Instant> {
+                    self.inner.windows_taken_at()
+                }
+                fn check_screen(&self) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_screen()
+                }
+                fn check_target(&self, rect: WindowRect, check_focus: bool) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_target(rect, check_focus)
+                }
+                async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
+                    self.inner.wait_for_windows(after, cancel).await
+                }
+                async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
+                    let is_text = command.kind == CommandKind::Text;
+                    self.inner.send(command, cancel).await?;
+                    if is_text && !self.armed.swap(true, Ordering::SeqCst) {
+                        {
+                            let mut guard = self.windows.lock().unwrap();
+                            guard[0].is_focused = false;
+                            guard[1].is_focused = true;
+                        }
+                        let gate = Arc::clone(&self.gate);
+                        std::thread::spawn(move || {
+                            let mut guard = gate.state.lock().unwrap();
+                            while !guard.0 {
+                                let (g, timeout) = gate.cv.wait_timeout(guard, Duration::from_secs(2)).unwrap();
+                                guard = g;
+                                if timeout.timed_out() {
+                                    return;
+                                }
+                            }
+                            drop(guard);
+                            // Hold the tracker past the old 200ms sleep but within staleness_limit(4).
+                            std::thread::sleep(Duration::from_millis(220));
+                            let mut guard = gate.state.lock().unwrap();
+                            guard.1 = true;
+                            gate.cv.notify_all();
+                        });
+                    }
+                    Ok(())
+                }
+                async fn shutdown(&self) -> Result<()> {
+                    {
+                        let mut guard = self.gate.state.lock().unwrap();
+                        guard.1 = true;
+                        self.gate.cv.notify_all();
+                    }
+                    self.inner.shutdown().await
+                }
+            }
+
+            let mut screen = CountingObserver {
+                query_finished: Arc::clone(&query_finished),
+                post_release_observes: Arc::clone(&post_release_observes),
+            };
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown, windows, armed, gate) = (
+                        Arc::clone(&sent),
+                        Arc::clone(&shutdown),
+                        Arc::clone(&windows),
+                        Arc::clone(&armed),
+                        Arc::clone(&gate),
+                    );
+                    move |overlay, private_text, privacy| async move {
+                        let inner =
+                            RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
+                        assert!(
+                            !inner.needs_windows(false) && inner.needs_windows(true),
+                            "region-only policy must require fresh windows for focus checks"
+                        );
+                        Ok(ArmAfterFirstCharInput { inner, windows, armed, gate })
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "blocked_by_privacy_policy:masked_region");
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "delayed tracker must still halt before char 2: {sent:?}");
+            assert_eq!(sent[0].text.as_deref(), Some(&session.values["output"][..1]));
+            assert!(query_finished.load(Ordering::SeqCst), "delayed tracker gate must have completed");
+            assert!(
+                post_release_observes.load(Ordering::SeqCst) >= 1,
+                "UI must be revalidated after waiting for the delayed native window snapshot"
+            );
+            assert!(shutdown.load(Ordering::SeqCst));
+        }
+
+        // Case B: UI focus shifts into the masked right half while waiting for the delayed native
+        // snapshot before char 2. Revalidating the UI after the wait catches the shift.
+        {
+            let (_dir, _stop, mut session) = super::session(Mode::Run);
+            session.procedure.remove_step(0).unwrap();
+
+            let shift_ui = Arc::new(AtomicBool::new(false));
+            let armed = Arc::new(AtomicBool::new(false));
+            let windows = Arc::new(Mutex::new(vec![tracked_window(
+                1,
+                "org.example.Orders",
+                "Orders",
+                WindowRect::new(0, 0, 800, 600),
+                true,
+                1,
+            )]));
+
+            struct ShiftUiDuringQueryTracker {
+                windows: Arc<Mutex<Vec<WindowInfo>>>,
+                armed: Arc<AtomicBool>,
+                shift_ui: Arc<AtomicBool>,
+            }
+            impl WindowTracker for ShiftUiDuringQueryTracker {
+                fn capability(&self) -> WindowTrackingCapability {
+                    WindowTrackingCapability::Full
+                }
+                fn query(&self) -> Result<WindowQuery, String> {
+                    if self.armed.load(Ordering::SeqCst) && !self.shift_ui.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(80));
+                        self.shift_ui.store(true, Ordering::SeqCst);
+                    }
+                    Ok(WindowQuery {
+                        taken_at: std::time::Instant::now(),
+                        capability: WindowTrackingCapability::Full,
+                        windows: self.windows.lock().unwrap().clone(),
+                        shown_workspaces: Vec::new(),
+                        focus_known: true,
+                        popups_known: true,
+                    })
+                }
+            }
+
+            session.privacy = policy_options(
+                mask_right_half_policy(),
+                Some(TestTracker::new({
+                    let (windows, armed, shift_ui) = (Arc::clone(&windows), Arc::clone(&armed), Arc::clone(&shift_ui));
+                    move || {
+                        Ok(Box::new(ShiftUiDuringQueryTracker {
+                            windows: Arc::clone(&windows),
+                            armed: Arc::clone(&armed),
+                            shift_ui: Arc::clone(&shift_ui),
+                        }))
+                    }
+                })),
+            );
+
+            struct ShiftOnFlagObserver {
+                shift_ui: Arc<AtomicBool>,
+            }
+            impl Observer for ShiftOnFlagObserver {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    let shifted = self.shift_ui.load(Ordering::SeqCst);
+                    let mut allowed = control("textbox", "Filename");
+                    allowed.x = 50;
+                    allowed.y = 200;
+                    allowed.focused = !shifted;
+                    let controls = if !shifted {
+                        vec![allowed]
+                    } else {
+                        let mut masked = control("textbox", "SecretNotes");
+                        masked.x = 530;
+                        masked.y = 200;
+                        masked.focused = true;
+                        vec![allowed, masked]
+                    };
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls,
+                    })
+                }
+            }
+
+            struct ArmFlagInput {
+                inner: RealGatedInput,
+                armed: Arc<AtomicBool>,
+            }
+            impl Input for ArmFlagInput {
+                fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+                    self.inner.display()
+                }
+                fn enforces_privacy(&self) -> bool {
+                    self.inner.enforces_privacy()
+                }
+                fn needs_windows(&self, check_focus: bool) -> bool {
+                    self.inner.needs_windows(check_focus)
+                }
+                fn windows_taken_at(&self) -> Option<std::time::Instant> {
+                    self.inner.windows_taken_at()
+                }
+                fn check_screen(&self) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_screen()
+                }
+                fn check_target(&self, rect: WindowRect, check_focus: bool) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_target(rect, check_focus)
+                }
+                async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
+                    self.inner.wait_for_windows(after, cancel).await
+                }
+                async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
+                    let is_text = command.kind == CommandKind::Text;
+                    self.inner.send(command, cancel).await?;
+                    if is_text {
+                        self.armed.store(true, Ordering::SeqCst);
+                    }
+                    Ok(())
+                }
+                async fn shutdown(&self) -> Result<()> {
+                    self.inner.shutdown().await
+                }
+            }
+
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let mut screen = ShiftOnFlagObserver { shift_ui: Arc::clone(&shift_ui) };
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown, armed) = (Arc::clone(&sent), Arc::clone(&shutdown), Arc::clone(&armed));
+                    move |overlay, private_text, privacy| async move {
+                        let inner =
+                            RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
+                        Ok(ArmFlagInput { inner, armed })
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "blocked_by_privacy_policy:masked_region");
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "UI shift during window wait must block char 2: {sent:?}");
+            assert!(shutdown.load(Ordering::SeqCst));
+        }
+
+        // Case C: Region-only policy where tracker stalls past the bounded staleness deadline
+        // after char 1 must fail closed with window_tracking_unavailable, and cancellation during
+        // the wait aborts promptly without sending char 2.
+        for cancel_during_wait in [false, true] {
+            let (_dir, stop, mut session) = super::session(Mode::Run);
+            session.procedure.remove_step(0).unwrap();
+
+            let frozen_at: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+            struct StallingRegionTracker {
+                frozen_at: Arc<Mutex<Option<std::time::Instant>>>,
+            }
+            impl WindowTracker for StallingRegionTracker {
+                fn capability(&self) -> WindowTrackingCapability {
+                    WindowTrackingCapability::Full
+                }
+                fn query(&self) -> Result<WindowQuery, String> {
+                    let taken_at = self.frozen_at.lock().unwrap().unwrap_or_else(std::time::Instant::now);
+                    Ok(WindowQuery {
+                        taken_at,
+                        capability: WindowTrackingCapability::Full,
+                        windows: vec![tracked_window(
+                            1,
+                            "org.example.Orders",
+                            "Orders",
+                            WindowRect::new(0, 0, 400, 600),
+                            true,
+                            1,
+                        )],
+                        shown_workspaces: Vec::new(),
+                        focus_known: true,
+                        popups_known: true,
+                    })
+                }
+            }
+            session.privacy = policy_options(
+                mask_right_half_policy(),
+                Some(TestTracker::new({
+                    let frozen_at = Arc::clone(&frozen_at);
+                    move || Ok(Box::new(StallingRegionTracker { frozen_at: Arc::clone(&frozen_at) }))
+                })),
+            );
+
+            struct StaticAllowedObserver;
+            impl Observer for StaticAllowedObserver {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    let mut field = control("textbox", "Filename");
+                    field.x = 50;
+                    field.y = 200;
+                    field.focused = true;
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls: vec![field],
+                    })
+                }
+            }
+
+            struct FreezeAfterFirstCharInput {
+                inner: RealGatedInput,
+                frozen_at: Arc<Mutex<Option<std::time::Instant>>>,
+                stop: Option<watch::Sender<bool>>,
+                cancel_started: Arc<Mutex<Option<std::time::Instant>>>,
+            }
+            impl Input for FreezeAfterFirstCharInput {
+                fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+                    self.inner.display()
+                }
+                fn enforces_privacy(&self) -> bool {
+                    self.inner.enforces_privacy()
+                }
+                fn needs_windows(&self, check_focus: bool) -> bool {
+                    self.inner.needs_windows(check_focus)
+                }
+                fn windows_taken_at(&self) -> Option<std::time::Instant> {
+                    self.inner.windows_taken_at()
+                }
+                fn check_screen(&self) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_screen()
+                }
+                fn check_target(&self, rect: WindowRect, check_focus: bool) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_target(rect, check_focus)
+                }
+                async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
+                    self.inner.wait_for_windows(after, cancel).await
+                }
+                async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
+                    let is_text = command.kind == CommandKind::Text;
+                    self.inner.send(command, cancel).await?;
+                    if is_text {
+                        *self.frozen_at.lock().unwrap() = Some(std::time::Instant::now() - Duration::from_secs(1));
+                        if let Some(stop) = self.stop.clone() {
+                            *self.cancel_started.lock().unwrap() = Some(std::time::Instant::now());
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                let _ = stop.send(true);
+                            });
+                        }
+                    }
+                    Ok(())
+                }
+                async fn shutdown(&self) -> Result<()> {
+                    self.inner.shutdown().await
+                }
+            }
+
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let cancel_started: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+            let mut screen = StaticAllowedObserver;
+            let started = std::time::Instant::now();
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown, frozen_at, stop, cancel_started) = (
+                        Arc::clone(&sent),
+                        Arc::clone(&shutdown),
+                        Arc::clone(&frozen_at),
+                        cancel_during_wait.then(|| stop.clone()),
+                        Arc::clone(&cancel_started),
+                    );
+                    move |overlay, private_text, privacy| async move {
+                        let inner =
+                            RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
+                        Ok(FreezeAfterFirstCharInput { inner, frozen_at, stop, cancel_started })
+                    }
+                })
+                .await
+                .unwrap_err();
+            if cancel_during_wait {
+                assert_eq!(err.to_string(), "procedure cancelled");
+                let elapsed = cancel_started.lock().unwrap().expect("cancel timer armed after char 1").elapsed();
+                assert!(
+                    elapsed < Duration::from_millis(500),
+                    "cancellation during delayed focus wait must be prompt: {elapsed:?}"
+                );
+            } else {
+                assert_eq!(err.to_string(), "blocked_by_privacy_policy:window_tracking_unavailable");
+                assert!(
+                    started.elapsed() < Duration::from_secs(3),
+                    "stalled focus refresh must fail closed within bounded deadline: {:?}",
+                    started.elapsed()
+                );
+            }
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "stalled/cancelled refresh must not send char 2: {sent:?}");
+            assert!(shutdown.load(Ordering::SeqCst));
         }
     }
 
@@ -1521,8 +2059,8 @@ mod privacy_enforcement {
             fn enforces_privacy(&self) -> bool {
                 self.inner.enforces_privacy()
             }
-            fn needs_windows(&self) -> bool {
-                self.inner.needs_windows()
+            fn needs_windows(&self, check_focus: bool) -> bool {
+                self.inner.needs_windows(check_focus)
             }
             fn windows_taken_at(&self) -> Option<std::time::Instant> {
                 self.inner.windows_taken_at()
@@ -1652,8 +2190,8 @@ mod privacy_enforcement {
                 fn enforces_privacy(&self) -> bool {
                     self.inner.enforces_privacy()
                 }
-                fn needs_windows(&self) -> bool {
-                    self.inner.needs_windows()
+                fn needs_windows(&self, check_focus: bool) -> bool {
+                    self.inner.needs_windows(check_focus)
                 }
                 fn windows_taken_at(&self) -> Option<std::time::Instant> {
                     self.inner.windows_taken_at()
@@ -1764,8 +2302,8 @@ mod privacy_enforcement {
             fn enforces_privacy(&self) -> bool {
                 self.inner.enforces_privacy()
             }
-            fn needs_windows(&self) -> bool {
-                self.inner.needs_windows()
+            fn needs_windows(&self, check_focus: bool) -> bool {
+                self.inner.needs_windows(check_focus)
             }
             fn windows_taken_at(&self) -> Option<std::time::Instant> {
                 self.inner.windows_taken_at()
@@ -1885,8 +2423,8 @@ mod privacy_enforcement {
                 fn enforces_privacy(&self) -> bool {
                     self.inner.enforces_privacy()
                 }
-                fn needs_windows(&self) -> bool {
-                    self.inner.needs_windows()
+                fn needs_windows(&self, check_focus: bool) -> bool {
+                    self.inner.needs_windows(check_focus)
                 }
                 fn windows_taken_at(&self) -> Option<std::time::Instant> {
                     self.inner.windows_taken_at()
@@ -2009,8 +2547,8 @@ mod privacy_enforcement {
                 fn enforces_privacy(&self) -> bool {
                     self.inner.enforces_privacy()
                 }
-                fn needs_windows(&self) -> bool {
-                    self.inner.needs_windows()
+                fn needs_windows(&self, check_focus: bool) -> bool {
+                    self.inner.needs_windows(check_focus)
                 }
                 fn windows_taken_at(&self) -> Option<std::time::Instant> {
                     self.inner.windows_taken_at()
@@ -2122,8 +2660,8 @@ mod privacy_enforcement {
             fn enforces_privacy(&self) -> bool {
                 self.inner.enforces_privacy()
             }
-            fn needs_windows(&self) -> bool {
-                self.inner.needs_windows()
+            fn needs_windows(&self, check_focus: bool) -> bool {
+                self.inner.needs_windows(check_focus)
             }
             fn windows_taken_at(&self) -> Option<std::time::Instant> {
                 self.inner.windows_taken_at()
@@ -2230,8 +2768,8 @@ mod privacy_enforcement {
                 fn enforces_privacy(&self) -> bool {
                     self.inner.enforces_privacy()
                 }
-                fn needs_windows(&self) -> bool {
-                    self.inner.needs_windows()
+                fn needs_windows(&self, check_focus: bool) -> bool {
+                    self.inner.needs_windows(check_focus)
                 }
                 fn windows_taken_at(&self) -> Option<std::time::Instant> {
                     self.inner.windows_taken_at()
@@ -2376,8 +2914,8 @@ mod privacy_enforcement {
                 fn enforces_privacy(&self) -> bool {
                     self.inner.enforces_privacy()
                 }
-                fn needs_windows(&self) -> bool {
-                    self.inner.needs_windows()
+                fn needs_windows(&self, check_focus: bool) -> bool {
+                    self.inner.needs_windows(check_focus)
                 }
                 fn windows_taken_at(&self) -> Option<std::time::Instant> {
                     self.inner.windows_taken_at()
@@ -2534,8 +3072,8 @@ mod privacy_enforcement {
             fn enforces_privacy(&self) -> bool {
                 self.inner.enforces_privacy()
             }
-            fn needs_windows(&self) -> bool {
-                self.inner.needs_windows()
+            fn needs_windows(&self, check_focus: bool) -> bool {
+                self.inner.needs_windows(check_focus)
             }
             fn windows_taken_at(&self) -> Option<std::time::Instant> {
                 self.inner.windows_taken_at()
@@ -2684,8 +3222,8 @@ mod privacy_enforcement {
                 fn enforces_privacy(&self) -> bool {
                     self.inner.enforces_privacy()
                 }
-                fn needs_windows(&self) -> bool {
-                    self.inner.needs_windows()
+                fn needs_windows(&self, check_focus: bool) -> bool {
+                    self.inner.needs_windows(check_focus)
                 }
                 fn windows_taken_at(&self) -> Option<std::time::Instant> {
                     self.inner.windows_taken_at()
@@ -2790,8 +3328,8 @@ mod privacy_enforcement {
                 fn enforces_privacy(&self) -> bool {
                     self.inner.enforces_privacy()
                 }
-                fn needs_windows(&self) -> bool {
-                    self.inner.needs_windows()
+                fn needs_windows(&self, check_focus: bool) -> bool {
+                    self.inner.needs_windows(check_focus)
                 }
                 fn windows_taken_at(&self) -> Option<std::time::Instant> {
                     self.inner.windows_taken_at()

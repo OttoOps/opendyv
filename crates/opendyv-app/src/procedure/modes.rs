@@ -154,7 +154,7 @@ trait Input {
     fn enforces_privacy(&self) -> bool {
         false
     }
-    fn needs_windows(&self) -> bool {
+    fn needs_windows(&self, _check_focus: bool) -> bool {
         false
     }
     fn windows_taken_at(&self) -> Option<std::time::Instant> {
@@ -215,8 +215,13 @@ impl Input for Desktop {
         true
     }
 
-    fn needs_windows(&self) -> bool {
-        self.privacy.provider().needs_windows(std::time::Instant::now())
+    fn needs_windows(&self, check_focus: bool) -> bool {
+        let now = std::time::Instant::now();
+        if check_focus {
+            self.privacy.provider().needs_windows_for_focus(&self.display, now)
+        } else {
+            self.privacy.provider().needs_windows(now)
+        }
     }
 
     fn windows_taken_at(&self) -> Option<std::time::Instant> {
@@ -232,7 +237,7 @@ impl Input for Desktop {
     }
 
     async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
-        wait_for_provider_windows(self.privacy.provider(), after, cancel).await
+        wait_for_provider_windows(&self.privacy, after, cancel).await
     }
 
     async fn validate_text(&self, text: &str, cancel: &watch::Receiver<bool>) -> Result<()> {
@@ -463,6 +468,7 @@ impl Session {
                         input,
                         last_input.map(|sent| sent + FOCUS_SETTLE),
                         require_fresh,
+                        false,
                     )
                     .await?
                 {
@@ -532,10 +538,22 @@ impl Session {
                         let text = command.text.as_deref().unwrap_or("");
                         input.validate_text(text, &self.cancel).await?;
                         for ch in text.chars() {
-                            let Some(state) = self.observe(observer).await else {
+                            let Some(state) = (match self
+                                .observe_with_fresh_windows(
+                                    observer,
+                                    &mut observed_privacy,
+                                    Some(input),
+                                    last_input.map(|sent| sent + FOCUS_SETTLE),
+                                    true,
+                                    true,
+                                )
+                                .await?
+                            {
+                                Ok(snapshot) => snapshot,
+                                Err(reason) => bail!("{reason}"),
+                            }) else {
                                 bail!("paused - UI unavailable or scope changed")
                             };
-                            check_snapshot_display(&self.privacy, &mut observed_privacy, Some(input), &state).await?;
                             if let Err(reason) = input.check_screen() {
                                 bail!("{reason}");
                             }
@@ -584,6 +602,7 @@ impl Session {
                                 input,
                                 last_input.map(|sent| sent + FOCUS_SETTLE),
                                 true,
+                                false,
                             )
                             .await?
                         {
@@ -651,6 +670,7 @@ impl Session {
                         input,
                         last_input.map(|sent| sent + FOCUS_SETTLE),
                         true,
+                        false,
                     )
                     .await?
                 {
@@ -703,6 +723,7 @@ impl Session {
         input: Option<&impl Input>,
         min_after: Option<std::time::Instant>,
         require_fresh_windows: bool,
+        check_focus: bool,
     ) -> Result<std::result::Result<Option<Snapshot>, BlockReason>> {
         let Some(mut state) = self.observe(observer).await else {
             return Ok(Ok(None));
@@ -714,7 +735,7 @@ impl Session {
         for _ in 0..STABLE_OBSERVE_PASSES {
             let observed_at = std::time::Instant::now();
             let after = min_after.map_or(observed_at, |min| observed_at.max(min));
-            match ensure_windows_fresh(observed_privacy.as_ref(), input, after, &self.cancel).await? {
+            match ensure_windows_fresh(observed_privacy.as_ref(), input, after, &self.cancel, check_focus).await? {
                 Ok(false) => return Ok(Ok(Some(state))),
                 Ok(true) => {
                     let Some(refreshed) = self.observe(observer).await else {
@@ -757,22 +778,35 @@ async fn check_snapshot_display(
 }
 
 async fn wait_for_provider_windows(
-    provider: &opendyv_platform::PrivacyMaskProvider,
+    privacy: &SessionPrivacy,
     after: std::time::Instant,
     cancel: &watch::Receiver<bool>,
 ) -> bool {
+    let provider = privacy.provider();
     let deadline = after + staleness_limit(PROCEDURE_FPS);
     let mut cancel = cancel.clone();
     let mut waited = false;
-    while provider.windows_taken_at().is_some_and(|taken| taken < after)
+    let mut woke_at: Option<std::time::Instant> = None;
+    while let Some(taken) = provider.windows_taken_at()
+        && taken < after
         && std::time::Instant::now() < deadline
         && !*cancel.borrow()
     {
         waited = true;
+        let now = std::time::Instant::now();
+        let step = if now < after {
+            (after - now).min(Duration::from_millis(15))
+        } else {
+            if woke_at != Some(taken) {
+                privacy.wake_windows();
+                woke_at = Some(taken);
+            }
+            Duration::from_millis(15)
+        };
         tokio::select! {
             biased;
             _ = cancel.wait_for(|stop| *stop) => break,
-            _ = sleep(Duration::from_millis(15)) => {}
+            _ = sleep(step) => {}
         }
     }
     waited
@@ -783,10 +817,18 @@ async fn ensure_windows_fresh(
     input: Option<&impl Input>,
     after: std::time::Instant,
     cancel: &watch::Receiver<bool>,
+    check_focus: bool,
 ) -> Result<std::result::Result<bool, BlockReason>> {
     let needs_windows = match (input, observed) {
-        (Some(input), _) => input.needs_windows(),
-        (None, Some((_, privacy))) => privacy.provider().needs_windows(std::time::Instant::now()),
+        (Some(input), _) => input.needs_windows(check_focus),
+        (None, Some((display, privacy))) => {
+            let now = std::time::Instant::now();
+            if check_focus {
+                privacy.provider().needs_windows_for_focus(display, now)
+            } else {
+                privacy.provider().needs_windows(now)
+            }
+        }
         (None, None) => false,
     };
     if !needs_windows {
@@ -798,7 +840,7 @@ async fn ensure_windows_fresh(
             (waited, input.windows_taken_at())
         }
         (None, Some((_, privacy))) => {
-            let waited = wait_for_provider_windows(privacy.provider(), after, cancel).await;
+            let waited = wait_for_provider_windows(privacy, after, cancel).await;
             (waited, privacy.provider().windows_taken_at())
         }
         (None, None) => (false, None),

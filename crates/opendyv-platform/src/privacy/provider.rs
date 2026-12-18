@@ -324,6 +324,22 @@ impl PrivacyMaskProvider {
             || ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now)
     }
 
+    /// Whether checking keyboard focus on `display` at `now` needs a fresh native window snapshot.
+    /// Includes everything [`Self::needs_windows`] covers plus active spatial protections (region
+    /// masks, spotlights, screen guards, accessibility redactions, or a non-empty last-frame mask)
+    /// that require native focus containment during text input.
+    pub fn needs_windows_for_focus(&self, display: &DisplayInfo, now: Instant) -> bool {
+        if self.needs_windows(now) {
+            return true;
+        }
+        let state = self.policy.load();
+        let policy = state.policy();
+        policy.regions.iter().any(|region| region.applies_to(display, now))
+            || !self.policy.guards(display, now, now).is_empty()
+            || policy.accessibility_source().is_some()
+            || self.health().frame_mask().is_some_and(|frame| !frame.mask.is_empty())
+    }
+
     /// Starts the lock monitor if required and checks the shields before signaling.
     pub fn check_shields(&self) -> Result<(), MissingSource> {
         let state = self.policy.load();
