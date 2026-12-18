@@ -24,7 +24,9 @@ Read it before adding a `Signed-off-by` trailer to each commit you author:
 git commit -s -m "fix: describe the change" --trailer "Github-Issue:#123"
 ```
 
-Leave out the issue trailer when no issue applies.
+Include a `Github-Issue:#<number>` trailer on every commit for the existing
+issue your pull request addresses (automated release and Dependabot pull
+requests are exempt).
 
 **Your identity.** `-s` records your name and email from Git configuration, so
 check that they identify you before committing. The signoff is a public, lasting
@@ -127,6 +129,12 @@ Test fixtures use made-up values and synthetic payloads.
 
 ## Find or propose work
 
+Every pull request must reference an existing issue in `OttoOps/opendyv`,
+including small fixes and documentation changes. Only automated release pull
+requests from `ottoops-release-bot` (`release-plz`) and dependency updates from
+`dependabot` are exempt. Unlinked pull requests fail the `linked issue` check
+and may be closed or held until an issue is opened and triaged.
+
 Search [existing issues](https://github.com/OttoOps/opendyv/issues)
 before opening one. Describe the problem you want to solve and how someone can
 reproduce it. Discuss the approach in an issue before implementing a
@@ -137,14 +145,31 @@ substantial feature or a change to:
 - platform screen capture or input injection (`opendyv-platform`),
 - CLI subcommands or GUI architecture (`opendyv-app`).
 
-Small fixes and documentation changes can go straight to a pull request.
-
-Look for work in issues labeled
-[good first issue](https://github.com/OttoOps/opendyv/labels/good%20first%20issue)
+**Claim and coordinate before coding.** Look for available work in issues
+labeled [ready](https://github.com/OttoOps/opendyv/labels/ready),
+[good first issue](https://github.com/OttoOps/opendyv/labels/good%20first%20issue),
 or [help wanted](https://github.com/OttoOps/opendyv/labels/help%20wanted).
-Comment on an issue you plan to take so others can coordinate with you. New bug
-reports and feature requests start with `needs-triage`, and maintainers handle
-the triage labels.
+Before starting work on an issue:
+
+1. Check the issue's assignees, labels, comments, and [open pull requests](https://github.com/OttoOps/opendyv/pulls?q=is%3Apr+is%3Aopen)
+   (including draft pull requests) to make sure nobody is already working on it.
+2. Comment on the issue to claim it so a maintainer can assign it to you and
+   mark it `claimed`.
+3. If you want early feedback or want to signal active progress, open a draft
+   pull request linked to the issue (`Refs #123`) early so maintainers, other
+   contributors, and automation can coordinate instead of duplicating work.
+
+**Issue status and coordination labels.** Maintainers manage triage and status
+labels and assign contributors after they comment on an issue:
+
+- `needs-triage`: New bug reports and feature requests awaiting maintainer review.
+- `ready`: Maintainers have triaged the issue and it is available to claim.
+- `claimed`: A contributor has claimed the issue (used alongside GitHub issue
+  assignment); coordinate with them before starting work.
+- `needs-info`: Waiting for clarification or reproduction details from the
+  reporter or contributor.
+- `blocked`: Work cannot proceed until a dependency or obstacle is resolved.
+- `blocked: external`: Work is waiting on a dependency outside this repository.
 
 ## Development setup
 
@@ -199,7 +224,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 actionlint                          # when you change a workflow
 bash .github/scripts/test_ai_review_gate.sh  # offline gate tests
-python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'  # CI scope tests
+python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'  # CI script and workflow tests
 ```
 
 `cargo fmt --all` applies the formatting rather than just reporting it.
@@ -221,20 +246,24 @@ code tests were needed.
 ## Submit a pull request
 
 1. Use a short, imperative Conventional Commit subject of 50 characters or
-   less, such as `fix: handle Wayland scale factor in display lookup`. When a
-   commit addresses an issue, add its trailer with
+   less, such as `fix: handle Wayland scale factor in display lookup`. Add the
+   signoff and issue trailer to every commit with
    `git commit -s --trailer "Github-Issue:#123"`.
 2. Push your branch to your fork and open a PR against
-   `OttoOps/opendyv`'s `main` branch. Draft PRs are useful for work that
-   needs early feedback.
-3. Explain the change, link the issue, and list the checks you ran. Use
-   `Closes #123` only when the PR fully addresses that issue.
+   `OttoOps/opendyv`'s `main` branch. Draft PRs are useful for early feedback
+   and signaling active work on a claimed issue, and they still require a
+   linked issue reference.
+3. Explain the change, link an existing issue in `OttoOps/opendyv` outside HTML
+   comments and code blocks (`Closes #123`, `Fixes #123`, or `Refs #123`), and
+   list the checks you ran. Use `Closes #123` or `Fixes #123` only when the PR
+   fully addresses that issue; use `Refs #123` for partial progress or when the
+   issue closes after delivery.
    If you use someone else's code, diagnosis, or test results, credit them
    under **Contribution provenance** and link to the original issue, pull
    request, or commit, even if their pull request closed without merging.
 4. Keep your branch current with `main` and respond to review comments. Before
-   merge, the DCO check and CI must pass and review conversations must be
-   resolved.
+   merge, the `linked issue` check, DCO check, `ai-review`, and CI must pass
+   and review conversations must be resolved.
 
 Discuss the code and its behavior respectfully. Be specific when reporting a
 problem or suggesting a change, and allow time for maintainer review.
