@@ -40,14 +40,16 @@ struct Args {
 
     #[arg(
         long,
-        conflicts_with_all = ["invert", "notes", "terminal", "orders"],
+        conflicts_with = "invert",
         help = "Open a solid bright magenta (#FF00FF) decoy window for privacy-firewall testing"
     )]
+    #[cfg_attr(target_os = "linux", arg(conflicts_with_all = ["notes", "terminal", "orders"]))]
     decoy: bool,
 
     #[arg(long, value_name = "TITLE", default_value = "opendyv-lab", help = "Window title")]
     title: String,
 
+    #[cfg(target_os = "linux")]
     #[arg(
         long,
         value_name = "ID",
@@ -144,6 +146,7 @@ struct Lab {
     decoy: bool,
     windowed: bool,
     title: String,
+    #[cfg(target_os = "linux")]
     app_id: Option<String>,
     size: (u32, u32),
     position: Option<(i32, i32)>,
@@ -188,6 +191,7 @@ impl Lab {
             #[cfg(not(target_os = "linux"))]
             windowed: args.windowed || args.decoy,
             title: args.title.clone(),
+            #[cfg(target_os = "linux")]
             app_id: args.app_id.clone(),
             size: args.size.unwrap_or(default_size),
             position: args.position,
@@ -659,10 +663,18 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    use clap::CommandFactory;
+
     use super::*;
 
+    #[test]
+    fn cli_arguments_pass_clap_debug_assert() {
+        Args::command().debug_assert();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn barrier_socket_refuses_to_overwrite_existing_file() {
         let dir = std::env::temp_dir().join(format!(
