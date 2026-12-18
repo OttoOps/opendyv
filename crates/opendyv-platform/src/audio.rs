@@ -42,7 +42,7 @@ const DEFAULT_CAPTURE_CHANNEL_CAPACITY: usize = 64;
 /// Upper bound on `AudioCaptureConfig::channel_capacity`, keeping Tokio bounded channel permits
 /// and memory strictly bounded.
 pub const MAX_CAPTURE_CHANNEL_CAPACITY: usize = 4_096;
-const CAPTURE_CALLBACK_QUEUE_LIMIT: usize = 32;
+const CAPTURE_CALLBACK_QUEUE_LIMIT: usize = 128;
 const CAPTURE_RECEIVER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const STARTUP_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DEFAULT_STREAM_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -759,6 +759,8 @@ pub struct AudioCaptureDiagnostics {
     pub input_sample_frames: u64,
     /// Chunks lost to contention, eviction or shutdown before processing.
     pub callback_drops: u64,
+    /// Callback chunks intentionally discarded before encoding by the microphone privacy policy.
+    pub privacy_discards: u64,
     pub frames: AudioFrameDiagnostics,
     /// Encoded packets rejected by the output channel or discarded by the session at shutdown.
     pub channel_drops: u64,
@@ -1379,6 +1381,7 @@ struct CaptureSignal {
     last_callback_ns: AtomicU64,
     input_sample_frames: AtomicU64,
     callback_drops: AtomicU64,
+    privacy_discards: AtomicU64,
     frames: Mutex<AudioFrameDiagnostics>,
     channel_drops: AtomicU64,
     queue: Mutex<CaptureQueue>,
@@ -1403,6 +1406,7 @@ impl CaptureSignal {
             last_callback_ns: AtomicU64::new(0),
             input_sample_frames: AtomicU64::new(0),
             callback_drops: AtomicU64::new(0),
+            privacy_discards: AtomicU64::new(0),
             frames: Mutex::default(),
             channel_drops: AtomicU64::new(0),
             queue: Mutex::new(CaptureQueue { stopped: false, chunks: VecDeque::new(), last_error: None }),
@@ -1503,6 +1507,7 @@ impl CaptureSignal {
             last_callback_age: (callbacks > 0).then(|| self.started.elapsed().saturating_sub(last)),
             input_sample_frames: self.input_sample_frames.load(Ordering::Relaxed),
             callback_drops: self.callback_drops.load(Ordering::Relaxed),
+            privacy_discards: self.privacy_discards.load(Ordering::Relaxed),
             frames: *self.frames.lock().unwrap_or_else(|e| e.into_inner()),
             channel_drops: self.channel_drops.load(Ordering::Relaxed),
         }
@@ -1759,12 +1764,19 @@ impl AudioCaptureStream {
                 let mut gap_remainder = 0;
                 let mut pending_gap = 0_u16;
                 let mut reset_on_resume = false;
+                let mut privacy_muted = false;
+                let mut last_pipeline_captured_at: Option<Instant> = None;
+                let mut pending_pcm_captured_at: Option<Instant> = None;
+                let mut local_chunks: VecDeque<CaptureChunk> = VecDeque::new();
                 'capture: loop {
-                    if frame_tx.is_closed() || worker_signal.is_cancelled() {
+                    if frame_tx.is_closed()
+                        || worker_signal.is_cancelled()
+                        || !worker_signal.running.load(Ordering::Acquire)
+                    {
                         debug!("Outbound audio capture stopped or receiver dropped; stopping microphone stream");
                         break 'capture;
                     }
-                    let chunk = {
+                    if local_chunks.is_empty() {
                         let mut queue = worker_signal.queue.lock().unwrap_or_else(|e| e.into_inner());
                         while !queue.stopped && queue.chunks.is_empty() {
                             if frame_tx.is_closed() || worker_signal.is_cancelled() {
@@ -1779,10 +1791,11 @@ impl AudioCaptureStream {
                         if queue.stopped || frame_tx.is_closed() || worker_signal.is_cancelled() {
                             break 'capture;
                         }
-                        queue.chunks.pop_front()
-                    };
+                        std::mem::swap(&mut queue.chunks, &mut local_chunks);
+                    }
 
-                    let Some(CaptureChunk { captured_at, first_sample_frame, stereo }) = chunk else {
+                    let Some(CaptureChunk { captured_at, first_sample_frame, stereo }) = local_chunks.pop_front()
+                    else {
                         continue;
                     };
                     let missed = first_sample_frame.saturating_sub(next_sample_frame);
@@ -1791,20 +1804,61 @@ impl AudioCaptureStream {
                     gap_remainder = gap % input_rate;
                     pending_gap = pending_gap.saturating_add(u16::try_from(gap / input_rate).unwrap_or(u16::MAX));
                     if config.privacy.as_ref().is_some_and(|p| !p.admits_microphone(captured_at)) {
+                        worker_signal.privacy_discards.fetch_add(1, Ordering::Relaxed);
+                        if !privacy_muted {
+                            privacy_muted = true;
+                            debug!(
+                                target: "opendyv_platform::audio",
+                                event = "capture_privacy_muted",
+                                "Discarding microphone capture chunks while privacy policy mutes microphone"
+                            );
+                        }
+                        last_pipeline_captured_at = None;
+                        pending_pcm_captured_at = None;
+                        pending_gap = 0;
+                        gap_remainder = 0;
                         reset_on_resume = true;
                         continue;
                     }
-                    if std::mem::take(&mut reset_on_resume) && pipeline.reset().is_err() {
-                        worker_signal.fail("could not reset microphone encoder".into());
-                        break 'capture;
+                    let stale_pipeline = last_pipeline_captured_at
+                        .is_some_and(|prev| config.privacy.as_ref().is_some_and(|p| !p.admits_microphone(prev)))
+                        || pending_pcm_captured_at.is_some_and(|oldest| {
+                            config.privacy.as_ref().is_some_and(|p| !p.admits_microphone(oldest))
+                        });
+                    if std::mem::take(&mut reset_on_resume) || stale_pipeline {
+                        if pipeline.reset().is_err() {
+                            worker_signal.fail("could not reset microphone encoder".into());
+                            break 'capture;
+                        }
+                        pending_pcm_captured_at = None;
+                        pending_gap = 0;
+                        gap_remainder = 0;
                     }
+                    if privacy_muted {
+                        privacy_muted = false;
+                        debug!(
+                            target: "opendyv_platform::audio",
+                            event = "capture_privacy_resumed",
+                            "Resumed microphone capture encoding after privacy mute"
+                        );
+                    }
+                    let first_frame_captured_at = pending_pcm_captured_at.unwrap_or(captured_at);
                     let result = pipeline.push_stereo_f32(&stereo);
+                    last_pipeline_captured_at = Some(captured_at);
+                    let emitted_any = result.as_ref().is_ok_and(|frames| !frames.is_empty());
+                    pending_pcm_captured_at = if pipeline.pending_stereo_samples() == 0 {
+                        None
+                    } else if emitted_any {
+                        Some(captured_at)
+                    } else {
+                        Some(first_frame_captured_at)
+                    };
                     *worker_signal.frames.lock().unwrap_or_else(|e| e.into_inner()) = pipeline.diagnostics();
                     match result {
                         Ok(frames) => {
-                            let mut frames = frames.into_iter();
-                            while let Some(mut frame) = frames.next() {
-                                frame.captured_at = captured_at;
+                            let mut frames = frames.into_iter().enumerate();
+                            while let Some((idx, mut frame)) = frames.next() {
+                                frame.captured_at = if idx == 0 { first_frame_captured_at } else { captured_at };
                                 frame.prev_dropped_packets = frame.prev_dropped_packets.saturating_add(pending_gap);
                                 match frame_tx.try_send(frame) {
                                     Ok(()) => pending_gap = 0,
@@ -1827,6 +1881,10 @@ impl AudioCaptureStream {
                             warn!("Audio capture Opus encode error: {err}");
                         }
                     }
+                }
+                if !local_chunks.is_empty() {
+                    worker_signal.callback_drops.fetch_add(local_chunks.len() as u64, Ordering::Relaxed);
+                    local_chunks.clear();
                 }
 
                 worker_signal.stop();
@@ -6246,6 +6304,159 @@ mod tests {
             frame.opus,
             OpusAudioEncoder::new().unwrap().encode_frame(&[0.0; OPUS_FRAME_INTERLEAVED_SAMPLES]).unwrap().opus
         );
+        assert_eq!(capture.diagnostics().privacy_discards, 1);
+    }
+
+    #[test]
+    fn privacy_mute_counts_discards_and_does_not_leak_gap_across_resume() {
+        use crate::privacy::{PolicyEdit, PolicyOrigin, Shield};
+        let policy = PrivacyPolicyHandle::default();
+        policy.update(PolicyEdit::SetShield(Shield::MuteMicOnCurtain, true), PolicyOrigin::Session).unwrap();
+        let config = AudioCaptureConfig { privacy: Some(policy.clone()), ..Default::default() };
+        let (mut capture, mut rx) = AudioCaptureStream::start_with_opener(config, move |signal| {
+            policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+            // First callback establishes `first_callback` before simulating `queue.try_lock()` contention.
+            signal.push_callback_chunk(vec![0.5; OPUS_FRAME_INTERLEAVED_SAMPLES]);
+            {
+                let _queue = signal.queue.lock().unwrap();
+                signal.push_callback_chunk(vec![0.5; OPUS_FRAME_INTERLEAVED_SAMPLES]);
+            }
+            policy.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
+            signal.push_callback_chunk_at(
+                Instant::now() + Duration::from_millis(1),
+                vec![0.25; OPUS_FRAME_INTERLEAVED_SAMPLES],
+            );
+            Ok((AudioStreamFormat { sample_rate: OPUS_SAMPLE_RATE, channels: 2, device_name: None }, ()))
+        })
+        .unwrap();
+
+        assert!(wait_until(Duration::from_secs(2), || !rx.is_empty()));
+        let frame = rx.try_recv().unwrap();
+        capture.stop();
+        assert!(rx.try_recv().is_err());
+        let stats = capture.diagnostics();
+        assert_eq!(stats.callback_drops, 1);
+        assert_eq!(stats.privacy_discards, 1);
+        assert_eq!(stats.frames.encoded_packets, 1);
+        assert_eq!(frame.prev_dropped_packets, 0, "callback drops during privacy mute must not leak a gap on resume");
+    }
+
+    #[test]
+    fn brief_curtain_toggle_between_callbacks_discards_pre_curtain_partial_pcm() {
+        use crate::privacy::{PolicyEdit, PolicyOrigin, Shield};
+        let policy = PrivacyPolicyHandle::default();
+        policy.update(PolicyEdit::SetShield(Shield::MuteMicOnCurtain, true), PolicyOrigin::Session).unwrap();
+        let config = AudioCaptureConfig { privacy: Some(policy.clone()), ..Default::default() };
+        let (mut capture, mut rx) = AudioCaptureStream::start_with_opener(config, move |signal| {
+            // Half a 20 ms frame of loud audio leaves partial PCM buffered before the curtain toggles.
+            signal.push_callback_chunk(vec![0.5; OPUS_FRAME_INTERLEAVED_SAMPLES / 2]);
+            // Curtain toggles on and back off with zero callbacks arriving while it is up.
+            policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+            policy.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
+            // Post-resume full silent frame must not mix in the pre-curtain half-frame.
+            signal.push_callback_chunk_at(
+                Instant::now() + Duration::from_millis(1),
+                vec![0.0; OPUS_FRAME_INTERLEAVED_SAMPLES],
+            );
+            Ok((AudioStreamFormat { sample_rate: OPUS_SAMPLE_RATE, channels: 2, device_name: None }, ()))
+        })
+        .unwrap();
+
+        assert!(wait_until(Duration::from_secs(2), || !rx.is_empty()));
+        let frame = rx.try_recv().unwrap();
+        capture.stop();
+        assert!(rx.try_recv().is_err());
+        let stats = capture.diagnostics().frames;
+        assert_eq!((stats.silent_frames, stats.non_silent_frames), (1, 0));
+        assert_eq!(
+            frame.opus,
+            OpusAudioEncoder::new().unwrap().encode_frame(&[0.0; OPUS_FRAME_INTERLEAVED_SAMPLES]).unwrap().opus
+        );
+    }
+
+    #[test]
+    fn brief_curtain_toggle_resets_resampled_pipeline_even_when_pending_pcm_empty() {
+        use crate::privacy::{PolicyEdit, PolicyOrigin, Shield};
+        // Test both upsampling (44.1 kHz -> 48 kHz, retains `resampler.prev_frame`) and
+        // downsampling (96 kHz -> 48 kHz, also retains 6th-order Butterworth `low_pass` state).
+        for sample_rate in [44_100_u32, 96_000_u32] {
+            let policy = PrivacyPolicyHandle::default();
+            policy.update(PolicyEdit::SetShield(Shield::MuteMicOnCurtain, true), PolicyOrigin::Session).unwrap();
+            let config = AudioCaptureConfig { privacy: Some(policy.clone()), ..Default::default() };
+            // Choose an exact pre-curtain chunk length that produces 1 Opus frame and leaves
+            // `pending_pcm` completely empty while `resampler.prev_frame` (and `low_pass` at 96 kHz)
+            // still holds non-zero pre-curtain audio.
+            let pre_frames = if sample_rate == 44_100 { 883 } else { 1_921 };
+            let mut probe = AudioCapturePipeline::new(sample_rate, 2).unwrap();
+            let probe_frames = probe.push_stereo_f32(&vec![0.5; pre_frames * 2]).unwrap();
+            assert_eq!(probe_frames.len(), 1, "rate={sample_rate}: expected 1 full frame");
+            assert_eq!(
+                probe.pending_stereo_samples(),
+                0,
+                "rate={sample_rate}: test requires empty pending_pcm so only resampler/filter/encoder state remains"
+            );
+
+            let (sig_tx, sig_rx) = std::sync::mpsc::channel();
+            let (mut capture, mut rx) = AudioCaptureStream::start_with_opener(config, move |signal| {
+                signal.push_callback_chunk(vec![0.5; pre_frames * 2]);
+                sig_tx.send(signal).unwrap();
+                Ok((AudioStreamFormat { sample_rate, channels: 2, device_name: None }, ()))
+            })
+            .unwrap();
+            let signal = sig_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            // Wait until the pre-curtain chunk has been encoded (leaving `pending_pcm` empty).
+            assert!(wait_until(Duration::from_secs(2), || rx.len() == 1));
+            let pre_frame = rx.try_recv().unwrap();
+
+            // Curtain raises and lowers between callbacks with zero callbacks while up.
+            policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+            policy.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
+
+            // Push a post-curtain silent chunk; the stale resampler/filter/encoder state must be
+            // reset so zero pre-curtain sample energy enters the post-curtain frame.
+            signal.push_callback_chunk_at(Instant::now() + Duration::from_millis(1), vec![0.0; pre_frames * 2]);
+            assert!(wait_until(Duration::from_secs(2), || rx.len() == 1));
+            let post_frame = rx.try_recv().unwrap();
+            capture.stop();
+            assert!(rx.try_recv().is_err());
+
+            assert_ne!(pre_frame.opus, post_frame.opus);
+            let stats = capture.diagnostics().frames;
+            assert_eq!(stats.silent_frames, 1, "rate={sample_rate}: {stats:?}");
+            assert_eq!(stats.non_silent_frames, 1, "rate={sample_rate}: {stats:?}");
+            assert_eq!(stats.last_peak, Some(0.0), "rate={sample_rate}: {stats:?}");
+            assert_eq!(
+                post_frame.opus,
+                OpusAudioEncoder::new().unwrap().encode_frame(&[0.0; OPUS_FRAME_INTERLEAVED_SAMPLES]).unwrap().opus,
+                "rate={sample_rate}: pre-curtain resampler/filter/encoder state leaked into post-curtain frame"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_callback_queue_absorbs_high_frequency_burst_without_drops() {
+        // 64 small 128-sample (2.67 ms @ 48 kHz) PipeWire-sized chunks = 8192 frames = 8 full 20 ms Opus frames.
+        const BURST_CHUNKS: usize = 64;
+        const CHUNK_FRAMES: usize = 128;
+        let expected_opus = (BURST_CHUNKS * CHUNK_FRAMES) / OPUS_FRAME_SAMPLES_PER_CHANNEL;
+        let (mut capture, mut rx) = AudioCaptureStream::start_with_opener(AudioCaptureConfig::default(), |signal| {
+            for _ in 0..BURST_CHUNKS {
+                signal.push_callback_chunk(vec![0.25; CHUNK_FRAMES * 2]);
+            }
+            Ok((AudioStreamFormat { sample_rate: OPUS_SAMPLE_RATE, channels: 2, device_name: None }, ()))
+        })
+        .unwrap();
+
+        assert!(wait_until(Duration::from_secs(2), || rx.len() == expected_opus));
+        capture.stop();
+        let stats = capture.diagnostics();
+        assert_eq!(stats.callback_drops, 0);
+        assert_eq!(stats.channel_drops, 0);
+        assert_eq!(stats.frames.encoded_packets, expected_opus as u64);
+        for _ in 0..expected_opus {
+            assert_eq!(rx.try_recv().unwrap().prev_dropped_packets, 0);
+        }
     }
 
     #[test]

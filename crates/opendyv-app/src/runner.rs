@@ -37,7 +37,8 @@ use opendyv_protocol::{
     TelemetryRecord, TelemetryReport,
 };
 use opendyv_transceiver::{
-    AudioSendDiagnostics, InboundAudioReceiver, PeerConfig, SessionConfig, SkydiveSession, TransceiverError,
+    AudioSendDiagnostics, AudioTransportStats, InboundAudioReceiver, PeerConfig, SessionConfig, SkydiveSession,
+    TransceiverError,
 };
 pub use shutdown::ShutdownReason;
 use shutdown::{Interrupts, SessionEnd};
@@ -611,15 +612,18 @@ trait SessionTransport {
     fn push_audio_frame(&self, frame: EncodedAudioFrame) -> impl Future<Output = Result<()>> + Send + 'static;
     fn clear_audio(&self) -> impl Future<Output = Result<()>> + Send + 'static;
     fn audio_send_diagnostics(&self) -> AudioSendDiagnostics;
+    fn audio_transport_stats(&self) -> impl Future<Output = Option<AudioTransportStats>> + Send + 'static {
+        async { None }
+    }
     fn audio_clear_epoch(&self) -> u64;
-    fn send_text(&self, text: String) -> impl Future<Output = Result<()>>;
-    fn send_event(&self, ev: &ClientEvent) -> impl Future<Output = Result<()>>;
+    fn send_text(&self, text: String) -> impl Future<Output = Result<()>> + Send + 'static;
+    fn send_event(&self, ev: &ClientEvent) -> impl Future<Output = Result<()>> + Send + 'static;
     fn send_command_results(
         &self,
         batch_seq: Option<u64>,
         results: Vec<CommandExecutionResult>,
-    ) -> impl Future<Output = Result<()>>;
-    fn send_nack(&self, batch_seq: Option<u64>, reason: String) -> impl Future<Output = Result<()>>;
+    ) -> impl Future<Output = Result<()>> + Send + 'static;
+    fn send_nack(&self, batch_seq: Option<u64>, reason: String) -> impl Future<Output = Result<()>> + Send + 'static;
     fn close(&self) -> impl Future<Output = Result<()>>;
 }
 
@@ -656,24 +660,36 @@ impl SessionTransport for SkydiveSession {
         SkydiveSession::audio_send_diagnostics(self)
     }
 
+    fn audio_transport_stats(&self) -> impl Future<Output = Option<AudioTransportStats>> + Send + 'static {
+        SkydiveSession::audio_transport_stats(self)
+    }
+
     fn audio_clear_epoch(&self) -> u64 {
         SkydiveSession::audio_clear_epoch(self)
     }
 
-    async fn send_text(&self, text: String) -> Result<()> {
-        SkydiveSession::send_text(self, text).await.map_err(Into::into)
+    fn send_text(&self, text: String) -> impl Future<Output = Result<()>> + Send + 'static {
+        let send = SkydiveSession::send_text(self, text);
+        async move { send.await.map_err(Into::into) }
     }
 
-    async fn send_event(&self, ev: &ClientEvent) -> Result<()> {
-        SkydiveSession::send_event(self, ev).await.map_err(Into::into)
+    fn send_event(&self, ev: &ClientEvent) -> impl Future<Output = Result<()>> + Send + 'static {
+        let send = SkydiveSession::send_event(self, ev);
+        async move { send.await.map_err(Into::into) }
     }
 
-    async fn send_command_results(&self, batch_seq: Option<u64>, results: Vec<CommandExecutionResult>) -> Result<()> {
-        SkydiveSession::send_command_results(self, batch_seq, results).await.map_err(Into::into)
+    fn send_command_results(
+        &self,
+        batch_seq: Option<u64>,
+        results: Vec<CommandExecutionResult>,
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        let send = SkydiveSession::send_command_results(self, batch_seq, results);
+        async move { send.await.map_err(Into::into) }
     }
 
-    async fn send_nack(&self, batch_seq: Option<u64>, reason: String) -> Result<()> {
-        SkydiveSession::send_nack(self, batch_seq, reason).await.map_err(Into::into)
+    fn send_nack(&self, batch_seq: Option<u64>, reason: String) -> impl Future<Output = Result<()>> + Send + 'static {
+        let send = SkydiveSession::send_nack(self, batch_seq, reason);
+        async move { send.await.map_err(Into::into) }
     }
 
     async fn close(&self) -> Result<()> {
@@ -1517,28 +1533,51 @@ type PendingPlaybackOutput =
 type PendingPlaybackTask = tokio::task::JoinHandle<PendingPlaybackOutput>;
 
 const AUDIO_SUMMARY_PERIOD: Duration = Duration::from_secs(5);
+const AUDIO_STATS_TIMEOUT: Duration = Duration::from_millis(50);
 
 struct OutboundAudioSummary {
     next: tokio::time::Instant,
     stopped_at: Option<tokio::time::Instant>,
     capture_ended: bool,
     previous_frames: u64,
+    previous_privacy_discards: u64,
     stall_after: tokio::time::Instant,
 }
 
 impl OutboundAudioSummary {
     fn new() -> Self {
         let next = tokio::time::Instant::now() + AUDIO_SUMMARY_PERIOD;
-        Self { next, stopped_at: None, capture_ended: false, previous_frames: 0, stall_after: next }
+        Self {
+            next,
+            stopped_at: None,
+            capture_ended: false,
+            previous_frames: 0,
+            previous_privacy_discards: 0,
+            stall_after: next,
+        }
     }
 
-    fn emit(&mut self, send: AudioSendDiagnostics, capture: Option<AudioCaptureDiagnostics>, status: CaptureStatus) {
+    fn emit(
+        &mut self,
+        send: AudioSendDiagnostics,
+        capture: Option<AudioCaptureDiagnostics>,
+        privacy_frame_discards: u64,
+        transport: Option<AudioTransportStats>,
+        status: CaptureStatus,
+    ) {
         let now = self.stopped_at.unwrap_or_else(tokio::time::Instant::now);
         let stats = capture.unwrap_or_default();
         let frames = stats.frames;
+        let total_privacy_discards = stats.privacy_discards.saturating_add(privacy_frame_discards);
         self.next = now + AUDIO_SUMMARY_PERIOD;
-        if frames.captured_frames != self.previous_frames {
+        let frames_advanced = frames.captured_frames != self.previous_frames;
+        let privacy_advanced = total_privacy_discards != self.previous_privacy_discards;
+        if frames_advanced {
             self.previous_frames = frames.captured_frames;
+            self.stall_after = self.next;
+        }
+        if privacy_advanced {
+            self.previous_privacy_discards = total_privacy_discards;
             self.stall_after = self.next;
         }
         let state = if !send.enabled {
@@ -1551,6 +1590,8 @@ impl OutboundAudioSummary {
             "unavailable"
         } else if now >= self.stall_after || stats.last_callback_age.is_some_and(|age| age >= AUDIO_SUMMARY_PERIOD) {
             "stalled"
+        } else if !frames_advanced && privacy_advanced {
+            "privacy-muted"
         } else {
             match frames.last_peak {
                 None => "starting",
@@ -1559,12 +1600,36 @@ impl OutboundAudioSummary {
             }
         };
         let level = |value: Option<f32>| value.map_or_else(|| "none".into(), |v| v.to_string());
+        let (rtp_packets, rtp_bytes, rtp_retransmits, rtcp_rr, rtcp_lost, rtcp_frac_lost, rtcp_nacks) = match transport
+        {
+            Some(t) => (
+                t.packets_sent.to_string(),
+                t.bytes_sent.to_string(),
+                t.retransmitted_packets_sent.to_string(),
+                t.rtcp_rr_reports.to_string(),
+                t.rtcp_remote_packets_lost.to_string(),
+                format!("{:.3}", t.rtcp_remote_fraction_lost),
+                t.nack_count.to_string(),
+            ),
+            None => (
+                "none".into(),
+                "none".into(),
+                "none".into(),
+                "none".into(),
+                "none".into(),
+                "none".into(),
+                "none".into(),
+            ),
+        };
         let phase = if self.stopped_at.is_some() { "final" } else { "periodic" };
         info!(
             "Outbound audio {phase} capture={state} negotiated_send={} peak={} rms={} callbacks={} \
              input_sample_frames={} captured_frames={} silent_frames={} non_silent_frames={} encoded_packets={} \
-             local_writes={} callback_drops={} channel_drops={} encode_failures={} write_failures={} \
-             canceled_writes={} disabled_sends={} unaccepted_sends={} (local writes do not prove remote receipt)",
+             local_writes={} callback_drops={} channel_drops={} privacy_chunk_discards={} \
+             privacy_frame_discards={} gap_events={} gap_packets={} encode_failures={} write_failures={} \
+             canceled_writes={} disabled_sends={} unaccepted_sends={} rtp_packets={} rtp_bytes={} \
+             rtp_retransmits={} rtcp_rr={} rtcp_lost={} rtcp_frac_lost={} rtcp_nacks={} \
+             (local writes do not prove remote receipt)",
             send.negotiated.send,
             level(frames.last_peak),
             level(frames.last_rms),
@@ -1577,11 +1642,22 @@ impl OutboundAudioSummary {
             send.successful_writes,
             stats.callback_drops,
             stats.channel_drops,
+            stats.privacy_discards,
+            privacy_frame_discards,
+            send.gap_events,
+            send.gap_packets,
             frames.encode_failures,
             send.write_failures,
             send.canceled_writes,
             send.disabled_sends,
-            send.unaccepted_sends
+            send.unaccepted_sends,
+            rtp_packets,
+            rtp_bytes,
+            rtp_retransmits,
+            rtcp_rr,
+            rtcp_lost,
+            rtcp_frac_lost,
+            rtcp_nacks
         );
     }
 }
@@ -1609,6 +1685,7 @@ struct SessionAudio {
     pending_playback: Option<PendingPlaybackTask>,
     startup_aborted: Arc<std::sync::atomic::AtomicBool>,
     privacy: Option<PrivacyPolicyHandle>,
+    privacy_frame_discards: u64,
 }
 
 impl SessionAudio {
@@ -1626,6 +1703,7 @@ impl SessionAudio {
             pending_playback: None,
             startup_aborted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             privacy: None,
+            privacy_frame_discards: 0,
         }
     }
 
@@ -1646,11 +1724,8 @@ impl SessionAudio {
             pending_playback: None,
             startup_aborted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             privacy: None,
+            privacy_frame_discards: 0,
         }
-    }
-
-    fn playback(&self) -> Option<&AudioPlaybackHandle> {
-        self.playback.as_ref()
     }
 
     fn notify_clear(&self, epoch: u64) {
@@ -1668,25 +1743,47 @@ impl SessionAudio {
                 || self.pending_playback.is_some())
     }
 
+    fn emit_summary(&mut self, session: &impl SessionTransport, transport: Option<AudioTransportStats>) {
+        let stats = self.capture.as_ref().and_then(AudioCaptureHandle::diagnostics);
+        let status = if self.pending_capture.is_some() {
+            CaptureStatus::Starting
+        } else if self.capture_rx.is_closed() {
+            CaptureStatus::Unavailable
+        } else {
+            CaptureStatus::Open
+        };
+        if let Some(summary) = &mut self.summary {
+            summary.emit(session.audio_send_diagnostics(), stats, self.privacy_frame_discards, transport, status);
+        }
+    }
+
     fn handle_activity(&mut self, session: &impl SessionTransport, activity: AudioActivity) {
         match activity {
             AudioActivity::Frame(frame)
-                if self.privacy.as_ref().is_some_and(|p| !p.admits_microphone(frame.captured_at)) => {}
-            AudioActivity::Frame(frame) => self.start_write(session, frame),
-            AudioActivity::Summary => {
-                let stats = self.capture.as_ref().and_then(AudioCaptureHandle::diagnostics);
-                let status = if self.pending_capture.is_some() {
-                    CaptureStatus::Starting
-                } else if self.capture_rx.is_closed() {
-                    CaptureStatus::Unavailable
-                } else {
-                    CaptureStatus::Open
-                };
-                if let Some(summary) = &mut self.summary {
-                    summary.emit(session.audio_send_diagnostics(), stats, status);
-                }
+                if self.privacy.as_ref().is_some_and(|p| !p.admits_microphone(frame.captured_at)) =>
+            {
+                self.privacy_frame_discards = self.privacy_frame_discards.saturating_add(1);
+                debug!(
+                    target: "opendyv_app::audio",
+                    event = "outbound_privacy_discard",
+                    privacy_frame_discards = self.privacy_frame_discards,
+                    "Discarded queued microphone frame blocked by privacy policy"
+                );
             }
+            AudioActivity::Frame(frame) => self.start_write(session, frame),
+            AudioActivity::Summary => self.emit_summary(session, None),
             AudioActivity::Idle => {}
+        }
+    }
+
+    async fn handle_activity_with_stats(&mut self, session: &impl SessionTransport, activity: AudioActivity) {
+        match activity {
+            AudioActivity::Summary => {
+                let transport =
+                    tokio::time::timeout(AUDIO_STATS_TIMEOUT, session.audio_transport_stats()).await.ok().flatten();
+                self.emit_summary(session, transport);
+            }
+            other => self.handle_activity(session, other),
         }
     }
 
@@ -1743,7 +1840,10 @@ impl SessionAudio {
                                 "Started microphone audio capture"
                             );
                             if let Some(summary) = &mut self.summary {
-                                summary.previous_frames = cap.diagnostics().unwrap_or_default().frames.captured_frames;
+                                let diag = cap.diagnostics().unwrap_or_default();
+                                summary.previous_frames = diag.frames.captured_frames;
+                                summary.previous_privacy_discards =
+                                    diag.privacy_discards.saturating_add(self.privacy_frame_discards);
                                 summary.stall_after = tokio::time::Instant::now() + AUDIO_SUMMARY_PERIOD;
                             }
                             self.capture = Some(cap);
@@ -1947,6 +2047,7 @@ where
         pending_playback,
         startup_aborted,
         privacy: None,
+        privacy_frame_discards: 0,
     }
 }
 
@@ -3259,14 +3360,13 @@ impl ReadyBatch {
 }
 
 enum IngestedBatch {
-    Rejected,
+    Rejected(String),
     CapacityExceeded,
     StreamingOnly,
     Ready(ReadyBatch),
 }
 
-async fn ingest_command_batch<S: SessionTransport>(
-    session: &S,
+fn ingest_command_batch(
     config: &EventLoopConfig,
     batch_seq_tracker: &mut BatchSeqTracker,
     stream_tracker: &mut CommandStreamTracker,
@@ -3284,10 +3384,7 @@ async fn ingest_command_batch<S: SessionTransport>(
             reason = %reason,
             "Rejecting out-of-order or conflicting command batch"
         );
-        if let Err(err) = session.send_nack(batch_seq, reason).await {
-            warn!("Failed to send computer.input.nack: {err}");
-        }
-        return IngestedBatch::Rejected;
+        return IngestedBatch::Rejected(reason);
     }
 
     let mut ready_updates = Vec::new();
@@ -3308,7 +3405,6 @@ async fn ingest_command_batch<S: SessionTransport>(
     }
 
     if stream_tracker.capacity_exceeded() {
-        let _ = session.send_nack(batch_seq, "cancellation tracker capacity exceeded".into()).await;
         return IngestedBatch::CapacityExceeded;
     }
 
@@ -3459,6 +3555,88 @@ enum SessionExit {
 }
 
 const MAX_DRAIN_EVENTS: usize = MAX_PENDING_EVENTS * 8;
+const MAX_PENDING_CONTROL_WRITES: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlWriteKind {
+    Nack,
+    AudioClear,
+}
+
+struct PendingControlWrite {
+    kind: ControlWriteKind,
+    fut: Pin<Box<dyn Future<Output = Result<()>> + Send>>,
+}
+
+#[derive(Default)]
+struct PendingControlWrites {
+    active: Option<PendingControlWrite>,
+    queued: VecDeque<PendingControlWrite>,
+}
+
+impl PendingControlWrites {
+    fn push(&mut self, kind: ControlWriteKind, fut: impl Future<Output = Result<()>> + Send + 'static) {
+        let write = PendingControlWrite { kind, fut: Box::pin(fut) };
+        if self.active.is_none() {
+            self.active = Some(write);
+            return;
+        }
+        if kind == ControlWriteKind::AudioClear
+            && self.queued.iter().any(|item| item.kind == ControlWriteKind::AudioClear)
+        {
+            return;
+        }
+        if self.queued.len() >= MAX_PENDING_CONTROL_WRITES {
+            warn!(kind = ?kind, "Dropping control write while transport send queue is full");
+            return;
+        }
+        self.queued.push_back(write);
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    async fn next_completion(&mut self) -> (ControlWriteKind, Result<()>) {
+        let active = self.active.as_mut().expect("guarded by is_active");
+        let result = (&mut active.fut).await;
+        let kind = active.kind;
+        self.active = self.queued.pop_front();
+        (kind, result)
+    }
+
+    fn clear(&mut self) {
+        self.active = None;
+        self.queued.clear();
+    }
+}
+
+fn finish_control_write(
+    session: &impl SessionTransport,
+    audio: &SessionAudio,
+    kind: ControlWriteKind,
+    result: Result<()>,
+) {
+    match kind {
+        ControlWriteKind::Nack => {
+            if let Err(err) = result {
+                warn!("Failed to send computer.input.nack: {err}");
+            }
+        }
+        ControlWriteKind::AudioClear => {
+            if let Err(err) = result {
+                warn!("Failed to send audio_clear: {err}");
+            }
+            audio.notify_clear(session.audio_clear_epoch());
+        }
+    }
+}
+
+enum DriveGuard<'a> {
+    None,
+    SafetyOnly,
+    Command { id: &'a str, approved: Option<&'a [String]> },
+}
 
 struct BusySession<'a, S, F> {
     session: &'a mut S,
@@ -3467,6 +3645,7 @@ struct BusySession<'a, S, F> {
     batch_seq: &'a mut BatchSeqTracker,
     stream: &'a mut CommandStreamTracker,
     pending: &'a mut PendingEvents,
+    control_writes: &'a mut PendingControlWrites,
     closed: &'a mut watch::Receiver<bool>,
     stdin: &'a mut mpsc::Receiver<StdinLine>,
     stdin_open: &'a mut bool,
@@ -3474,11 +3653,27 @@ struct BusySession<'a, S, F> {
     shutdown: Pin<&'a mut F>,
     discard_stdin: bool,
     exit: Option<SessionExit>,
+    fatal_nack: Option<(Option<u64>, String)>,
     safety_blocked: bool,
 }
 
 impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
-    async fn receive(&mut self, event: Option<ServerEvent>) {
+    fn queue_nack(&mut self, batch_seq: Option<u64>, reason: String) {
+        let send = self.session.send_nack(batch_seq, reason);
+        self.control_writes.push(ControlWriteKind::Nack, send);
+    }
+
+    fn queue_audio_clear(&mut self) {
+        let send = self.session.clear_audio();
+        self.audio.notify_clear(self.session.audio_clear_epoch());
+        self.control_writes.push(ControlWriteKind::AudioClear, send);
+    }
+
+    fn finish_control_write(&mut self, kind: ControlWriteKind, result: Result<()>) {
+        finish_control_write(self.session, self.audio, kind, result);
+    }
+
+    fn receive(&mut self, event: Option<ServerEvent>) {
         match event {
             None => self.exit = Some(SessionExit::Closed),
             Some(ev @ (ServerEvent::SessionClosed { .. } | ServerEvent::Error { .. })) => {
@@ -3494,19 +3689,11 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
                 self.safety_blocked |= outcome != SafetyOutcome::Allowed;
             }
             Some(ServerEvent::ComputerCommands { batch_seq, updates }) => {
-                match ingest_command_batch(
-                    self.session,
-                    self.config,
-                    self.batch_seq,
-                    self.stream,
-                    self.pending,
-                    batch_seq,
-                    updates,
-                )
-                .await
-                {
-                    IngestedBatch::Rejected | IngestedBatch::StreamingOnly => {}
+                match ingest_command_batch(self.config, self.batch_seq, self.stream, self.pending, batch_seq, updates) {
+                    IngestedBatch::Rejected(reason) => self.queue_nack(batch_seq, reason),
+                    IngestedBatch::StreamingOnly => {}
                     IngestedBatch::CapacityExceeded => {
+                        self.fatal_nack = Some((batch_seq, "cancellation tracker capacity exceeded".into()));
                         self.exit = Some(SessionExit::Fatal(anyhow!("cancellation tracker capacity exceeded")));
                     }
                     IngestedBatch::Ready(batch) => {
@@ -3533,19 +3720,14 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
             && (self.discard_stdin || self.config.observe.is_none() || self.deferred.len() < MAX_PENDING_STDIN)
     }
 
-    async fn line(&mut self, line: Option<StdinLine>) {
+    fn line(&mut self, line: Option<StdinLine>) {
         match line {
             None => *self.stdin_open = false,
             Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => {
                 self.config.end.record(ShutdownReason::ExplicitQuit);
                 self.exit = Some(SessionExit::Local);
             }
-            Some(line) if line.text.trim() == "/audio-clear" => {
-                if let Err(err) = self.session.clear_audio().await {
-                    warn!("Failed to send audio_clear during command execution: {err}");
-                }
-                self.audio.notify_clear(self.session.audio_clear_epoch());
-            }
+            Some(line) if line.text.trim() == "/audio-clear" => self.queue_audio_clear(),
             Some(line) if is_privacy_command(&line.text) => {
                 self.config.privacy_command(&line.text);
             }
@@ -3553,9 +3735,12 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
             Some(line) if self.deferred.len() < MAX_PENDING_STDIN => self.deferred.push_back(line),
             Some(_) => warn!("Dropping deferred stdin line while command batch is busy"),
         }
+        if self.exit.is_some() {
+            self.audio.signal_stop();
+        }
     }
 
-    async fn drain(&mut self) {
+    async fn drain(&mut self, mut video: Option<&mut SessionVideo<'_>>) {
         for _ in 0..MAX_DRAIN_EVENTS {
             if self.exit.is_some() && !matches!(self.exit, Some(SessionExit::Local)) {
                 return;
@@ -3564,8 +3749,23 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
                 biased;
                 _ = &mut self.shutdown, if self.exit.is_none() => self.exit = Some(SessionExit::Local),
                 _ = wait_for_closed(self.closed) => self.exit = Some(SessionExit::Closed),
-                event = tokio::task::unconstrained(self.config.next_event(self.session)) => self.receive(event).await,
-                line = tokio::task::unconstrained(self.stdin.recv()), if self.can_read_stdin() && self.exit.is_none() => self.line(line).await,
+                (kind, result) = tokio::task::unconstrained(self.control_writes.next_completion()),
+                    if self.control_writes.is_active() && self.exit.is_none() =>
+                {
+                    self.finish_control_write(kind, result);
+                }
+                event = tokio::task::unconstrained(self.config.next_event(self.session)) => {
+                    self.receive(event);
+                    if self.exit.is_none() && let Some(video) = video.as_deref_mut() {
+                        pump_ready_media(self.session, video, self.audio).await;
+                    }
+                }
+                line = tokio::task::unconstrained(self.stdin.recv()), if self.can_read_stdin() && self.exit.is_none() => {
+                    self.line(line);
+                    if self.exit.is_none() && let Some(video) = video.as_deref_mut() {
+                        pump_ready_media(self.session, video, self.audio).await;
+                    }
+                }
                 _ = std::future::ready(()) => return,
             }
         }
@@ -3583,7 +3783,7 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
         &mut self,
         video: &mut SessionVideo<'_>,
         work: impl Future<Output = T>,
-        active: Option<(&str, Option<&[String]>)>,
+        guard: DriveGuard<'_>,
     ) -> Option<T> {
         tokio::pin!(work);
         while self.exit.is_none() {
@@ -3592,23 +3792,33 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
                 _ = &mut self.shutdown => self.exit = Some(SessionExit::Local),
                 _ = wait_for_closed(self.closed) => self.exit = Some(SessionExit::Closed),
                 result = &mut work => return Some(result),
+                (kind, result) = self.control_writes.next_completion(), if self.control_writes.is_active() => {
+                    self.finish_control_write(kind, result);
+                }
                 event = self.config.next_event(self.session) => {
-                    self.receive(event).await;
-                    pump_ready_media(self.session, video, self.audio).await;
+                    self.receive(event);
+                    if self.exit.is_none() {
+                        pump_ready_media(self.session, video, self.audio).await;
+                    }
                 }
                 line = self.stdin.recv(), if self.can_read_stdin() => {
-                    self.line(line).await;
-                    pump_ready_media(self.session, video, self.audio).await;
+                    self.line(line);
+                    if self.exit.is_none() {
+                        pump_ready_media(self.session, video, self.audio).await;
+                    }
                 }
                 media = next_media_item(video, self.audio), if video.open || self.audio.has_activity() => {
-                    handle_media_item(self.session, video, self.audio, media);
+                    handle_media_item(self.session, video, self.audio, media).await;
                 }
             }
-            if let Some((id, approved)) = active
-                && (self.safety_blocked
-                    || self.stream.is_cancelled(id)
-                    || approved.is_some_and(|ids| self.revoked(ids)))
-            {
+            let interrupted = match guard {
+                DriveGuard::None => false,
+                DriveGuard::SafetyOnly => self.safety_blocked,
+                DriveGuard::Command { id, approved } => {
+                    self.safety_blocked || self.stream.is_cancelled(id) || approved.is_some_and(|ids| self.revoked(ids))
+                }
+            };
+            if interrupted {
                 return None;
             }
         }
@@ -3616,13 +3826,34 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
         None
     }
 
+    async fn drive_send<T>(
+        &mut self,
+        video: &mut SessionVideo<'_>,
+        executor: &impl CommandRunner,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        tokio::pin!(work);
+        loop {
+            match self.drive(video, &mut work, DriveGuard::SafetyOnly).await {
+                Some(result) => return Some(result),
+                None if self.exit.is_some() => return None,
+                None => {
+                    if std::mem::take(&mut self.safety_blocked) {
+                        self.pending.suppress_queued_commands();
+                        self.release(video, executor).await;
+                    }
+                }
+            }
+        }
+    }
+
     async fn cleanup<T>(&mut self, video: &mut SessionVideo<'_>, work: impl Future<Output = T>) -> T {
         tokio::pin!(work);
-        let result = match self.drive(video, &mut work, None).await {
+        let result = match self.drive(video, &mut work, DriveGuard::None).await {
             Some(result) => result,
             None => work.await,
         };
-        self.drain().await;
+        self.drain(Some(video)).await;
         result
     }
 
@@ -3661,8 +3892,8 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
         let (cancel, signal) = watch::channel(false);
         let work = executor.execute_confirmable(id, cmd, Some(&signal), approvals);
         tokio::pin!(work);
-        if let Some(outcome) = self.drive(video, &mut work, Some((id, approved))).await {
-            self.drain().await;
+        if let Some(outcome) = self.drive(video, &mut work, DriveGuard::Command { id, approved }).await {
+            self.drain(Some(video)).await;
             let interrupted =
                 self.safety_blocked || self.stream.is_cancelled(id) || approved.is_some_and(|ids| self.revoked(ids));
             let result = match outcome {
@@ -3952,6 +4183,7 @@ fn format_server_error(code: Option<&str>, message: Option<&str>, redactor: &Tok
     anyhow!("Skydive server error ({safe_code}): {safe_msg}")
 }
 
+#[cfg(test)]
 async fn handle_stdin_line<S: SessionTransport>(
     session: &S,
     overlay: &OverlayState,
@@ -3997,6 +4229,51 @@ async fn handle_stdin_line<S: SessionTransport>(
     false
 }
 
+async fn handle_stdin_line_driving<S: SessionTransport, F: Future<Output = ()>>(
+    busy: &mut BusySession<'_, S, F>,
+    video: &mut SessionVideo<'_>,
+    executor: &impl CommandRunner,
+    overlay: &OverlayState,
+    line: StdinLine,
+) -> bool {
+    let trimmed = line.text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "/quit" || trimmed == "/exit" {
+        busy.config.end.record(ShutdownReason::ExplicitQuit);
+        return true;
+    }
+    if trimmed == "/clear" {
+        overlay.clear();
+        busy.config.emit(SessionEvent::Log("Annotations cleared".into()));
+        let send = busy.session.send_event(&ClientEvent::AnnotationsClear {});
+        if let Some(Err(err)) = busy.drive_send(video, executor, send).await {
+            warn!("Failed to send annotations.clear: {err}");
+            busy.config.emit(SessionEvent::Error("Could not clear remote annotations".into()));
+        }
+        return false;
+    }
+    if is_privacy_command(trimmed) {
+        busy.config.privacy_command(trimmed);
+        return false;
+    }
+    if trimmed == "/audio-clear" {
+        busy.queue_audio_clear();
+        return false;
+    }
+    let send = busy.session.send_text(trimmed.to_string());
+    match busy.drive_send(video, executor, send).await {
+        Some(Ok(())) => busy.config.emit(SessionEvent::Log("Prompt sent".into())),
+        Some(Err(err)) => {
+            error!("Failed to send prompt: {err}");
+            busy.config.emit(SessionEvent::Error("Could not send prompt".into()));
+        }
+        None => {}
+    }
+    false
+}
+
 async fn wait_for_closed(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
@@ -4007,6 +4284,68 @@ async fn wait_for_closed(rx: &mut watch::Receiver<bool>) {
         }
     }
     std::future::pending::<()>().await;
+}
+
+async fn send_batch_reports_driving<S: SessionTransport, F: Future<Output = ()>>(
+    busy: &mut BusySession<'_, S, F>,
+    video: &mut SessionVideo<'_>,
+    executor: &impl CommandRunner,
+    batch_seq: Option<u64>,
+    results: Vec<CommandExecutionResult>,
+    timing_records: Vec<TelemetryRecord>,
+    task_finish_seq: Option<u64>,
+) {
+    let sent = if results.is_empty() {
+        false
+    } else {
+        let count = results.len();
+        let chunks = partition_command_results(batch_seq, results);
+        if chunks.is_empty() {
+            warn!(batch_seq = ?batch_seq, "Command results could not fit within 64 KiB wire limit; sending nack");
+            let send = busy.session.send_nack(batch_seq, "command results exceed wire limit".into());
+            match busy.drive_send(video, executor, send).await {
+                Some(Err(err)) => warn!("Failed to send computer.input.nack for oversized results: {err}"),
+                Some(Ok(())) => {}
+                None => return,
+            }
+            false
+        } else {
+            let mut complete = chunks.iter().map(Vec::len).sum::<usize>() == count;
+            for chunk in chunks {
+                let send = busy.session.send_command_results(batch_seq, chunk);
+                match busy.drive_send(video, executor, send).await {
+                    Some(Ok(())) => {}
+                    Some(Err(err)) => {
+                        warn!("Failed to send command results: {err}");
+                        complete = false;
+                        break;
+                    }
+                    None => return,
+                }
+            }
+            complete
+        }
+    };
+    if let Some(seq) = task_finish_seq {
+        busy.config.emit(if sent {
+            SessionEvent::TaskFinished { seq }
+        } else {
+            SessionEvent::Error("Could not send all task results".into())
+        });
+    }
+    if !timing_records.is_empty() {
+        for report in partition_telemetry_records(timing_records) {
+            let send = busy.session.send_event(&ClientEvent::TelemetryReport(report));
+            match busy.drive_send(video, executor, send).await {
+                Some(Ok(())) => {}
+                Some(Err(err)) => {
+                    warn!("Failed to send telemetry.report: {err}");
+                    break;
+                }
+                None => return,
+            }
+        }
+    }
 }
 
 async fn send_batch_reports(
@@ -4219,7 +4558,7 @@ async fn next_media_item(video: &mut SessionVideo<'_>, audio: &mut SessionAudio)
     item
 }
 
-fn handle_media_item(
+async fn handle_media_item(
     session: &impl SessionTransport,
     video: &mut SessionVideo<'_>,
     audio: &mut SessionAudio,
@@ -4234,15 +4573,35 @@ fn handle_media_item(
                 warn!("Failed to push H.264 frame");
             }
         }
-        MediaItem::Audio(activity) => audio.handle_activity(session, activity),
+        MediaItem::Audio(activity) => audio.handle_activity_with_stats(session, activity).await,
         _ => {}
+    }
+}
+
+/// Non-blockingly advances up to a small bounded number of already-ready audio steps without
+/// touching `SessionVideo` (used while startup is awaiting the first video write outcome).
+async fn pump_ready_audio(session: &impl SessionTransport, audio: &mut SessionAudio) {
+    const MAX_PUMP_STEPS: usize = 8;
+    for _ in 0..MAX_PUMP_STEPS {
+        if !audio.has_activity() {
+            return;
+        }
+        let activity = tokio::select! {
+            biased;
+            activity = tokio::task::unconstrained(audio.next_activity()) => Some(activity),
+            _ = std::future::ready(()) => None,
+        };
+        match activity {
+            Some(activity) => audio.handle_activity_with_stats(session, activity).await,
+            None => return,
+        }
     }
 }
 
 /// Non-blockingly advances up to a small bounded number of already-ready video/audio steps so
 /// bursts of streaming deltas, telemetry frames, or fast command batches do not starve media.
 async fn pump_ready_media(session: &impl SessionTransport, video: &mut SessionVideo<'_>, audio: &mut SessionAudio) {
-    const MAX_PUMP_STEPS: usize = 4;
+    const MAX_PUMP_STEPS: usize = 8;
     for _ in 0..MAX_PUMP_STEPS {
         if !video.open && !audio.has_activity() {
             return;
@@ -4253,7 +4612,7 @@ async fn pump_ready_media(session: &impl SessionTransport, video: &mut SessionVi
             _ = std::future::ready(()) => None,
         };
         match item {
-            Some(media) => handle_media_item(session, video, audio, media),
+            Some(media) => handle_media_item(session, video, audio, media).await,
             None => return,
         }
     }
@@ -4288,7 +4647,7 @@ where
     tokio::pin!(response);
     let mut challenge = None;
     let mut approved = false;
-    busy.drain().await;
+    busy.drain(Some(video)).await;
     loop {
         if busy.exit.is_some() {
             return ConfirmDecision::Exit;
@@ -4347,6 +4706,10 @@ where
                 busy.exit = Some(SessionExit::Closed);
                 continue;
             }
+            (kind, result) = busy.control_writes.next_completion(), if busy.control_writes.is_active() => {
+                busy.finish_control_write(kind, result);
+                continue;
+            }
             maybe_line = busy.stdin.recv(), if *busy.stdin_open => {
                 if let (Some((code, prompted_at)), Some(line)) = (&challenge, &maybe_line)
                     && !matches!(line.text.trim(), "/quit" | "/exit" | "/audio-clear")
@@ -4364,26 +4727,30 @@ where
                         }
                     }
                 } else {
-                    busy.line(maybe_line).await;
-                    pump_ready_media(busy.session, video, busy.audio).await;
+                    busy.line(maybe_line);
+                    if busy.exit.is_none() {
+                        pump_ready_media(busy.session, video, busy.audio).await;
+                    }
                     continue;
                 }
             }
             event = config.next_event(busy.session) => {
-                busy.receive(event).await;
-                pump_ready_media(busy.session, video, busy.audio).await;
+                busy.receive(event);
+                if busy.exit.is_none() {
+                    pump_ready_media(busy.session, video, busy.audio).await;
+                }
                 continue;
             }
             answer = &mut response, if config.confirm.is_some() => answer,
             media = next_media_item(video, busy.audio), if video.open || busy.audio.has_activity() => {
-                handle_media_item(busy.session, video, busy.audio, media);
+                handle_media_item(busy.session, video, busy.audio, media).await;
                 continue;
             }
         };
         match answer {
             ConfirmResponse::Approved => {
                 approved = true;
-                busy.drain().await;
+                busy.drain(Some(video)).await;
             }
             ConfirmResponse::Denied { reason } => {
                 return ConfirmDecision::Denied { reason: config.redactor.safe(&reason) };
@@ -4466,11 +4833,17 @@ where
     // release, peer close, and screen capture teardown so a ready microphone never stays open
     // while `executor.shutdown()` or `session.close()` is pending.
     let summary = audio.summary.take();
+    let privacy_frame_discards = audio.privacy_frame_discards;
     let audio_teardown = tokio::spawn(audio.stop_and_join());
     if let Err(err) = executor.shutdown().await {
         warn!("Failed to release held inputs during session teardown: {err}");
         config.emit(SessionEvent::Error("Could not release all held inputs".into()));
     }
+    let transport_stats = if summary.is_some() {
+        tokio::time::timeout(AUDIO_STATS_TIMEOUT, session.audio_transport_stats()).await.ok().flatten()
+    } else {
+        None
+    };
     if let Err(err) = session.close().await {
         warn!("Failed to close session during teardown: {err}");
         config.emit(SessionEvent::Error("Could not close the session cleanly".into()));
@@ -4481,7 +4854,13 @@ where
     };
     let stats = audio_teardown.await.ok().flatten();
     if let Some(mut summary) = summary {
-        summary.emit(session.audio_send_diagnostics(), stats, CaptureStatus::Open);
+        summary.emit(
+            session.audio_send_diagnostics(),
+            stats,
+            privacy_frame_discards,
+            transport_stats,
+            CaptureStatus::Open,
+        );
     }
     if let Some(stdin_handle) = stdin_handle {
         stdin_handle.stop_and_join().await;
@@ -4541,8 +4920,7 @@ struct StartupInput {
     quit: bool,
     burst: usize,
     closed: bool,
-    pending_clears: usize,
-    clear: Option<Pin<Box<dyn Future<Output = Result<()>> + Send>>>,
+    clear_requested: bool,
 }
 
 impl StartupInput {
@@ -4556,72 +4934,73 @@ impl StartupInput {
             self.burst = 0;
             tokio::task::yield_now().await;
         }
-        tokio::select! {
-            biased;
-            result = async { self.clear.as_mut().expect("guarded").await }, if self.clear.is_some() => {
-                if let Err(err) = result {
-                    warn!("Failed to send audio_clear during startup: {err}");
-                }
-                self.clear = None;
-                self.pending_clears -= 1;
+        if self.closed {
+            std::future::pending::<()>().await;
+        }
+        match stdin.recv().await {
+            None => self.closed = true,
+            Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => {
+                self.quit = true;
+                return false;
             }
-            line = stdin.recv(), if !self.closed => match line {
-                None => self.closed = true,
-                Some(line) if matches!(line.text.trim(), "/quit" | "/exit") => {
-                    self.quit = true;
-                    return false;
-                }
-                Some(line) if line.text.trim() == "/audio-clear" => self.pending_clears += 1,
-                Some(line) if is_privacy_command(&line.text) => {
-                    config.privacy_command(&line.text);
-                }
-                Some(line) if deferred.len() < MAX_PENDING_STDIN => deferred.push_back(line),
-                Some(_) => warn!("Dropping deferred stdin line during session startup"),
-            },
-            else => std::future::pending().await,
+            Some(line) if line.text.trim() == "/audio-clear" => self.clear_requested = true,
+            Some(line) if is_privacy_command(&line.text) => {
+                config.privacy_command(&line.text);
+            }
+            Some(line) if deferred.len() < MAX_PENDING_STDIN => deferred.push_back(line),
+            Some(_) => warn!("Dropping deferred stdin line during session startup"),
         }
         self.burst += 1;
         true
     }
 
-    fn update(&mut self, session: &impl SessionTransport, audio: &SessionAudio) {
-        audio.notify_clear(session.audio_clear_epoch());
-        if self.pending_clears > 0 && self.clear.is_none() {
-            self.clear = Some(Box::pin(session.clear_audio()));
+    fn update(
+        &mut self,
+        session: &impl SessionTransport,
+        audio: &SessionAudio,
+        control_writes: &mut PendingControlWrites,
+    ) {
+        if std::mem::take(&mut self.clear_requested) {
+            let send = session.clear_audio();
+            audio.notify_clear(session.audio_clear_epoch());
+            control_writes.push(ControlWriteKind::AudioClear, send);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_startup_step(
     config: &EventLoopConfig,
     session: &impl SessionTransport,
     audio: &mut SessionAudio,
+    control_writes: &mut PendingControlWrites,
     stdin_rx: &mut mpsc::Receiver<StdinLine>,
     deferred: &mut VecDeque<StdinLine>,
     input: &mut StartupInput,
     step: impl Future<Output = Result<()>>,
 ) -> Result<bool> {
     tokio::pin!(step);
-    let mut step_done = false;
-    while !step_done || input.pending_clears > 0 {
+    loop {
         tokio::select! {
             biased;
+            (kind, result) = control_writes.next_completion(), if control_writes.is_active() => {
+                finish_control_write(session, audio, kind, result);
+            }
             proceed = input.next(stdin_rx, deferred, config) => {
                 if !proceed {
                     return Ok(false);
                 }
-                input.update(session, audio);
+                input.update(session, audio, control_writes);
             }
-            result = &mut step, if !step_done => {
+            result = &mut step => {
                 result?;
-                step_done = true;
+                return Ok(true);
             }
             activity = audio.next_activity(), if audio.has_activity() => {
-                audio.handle_activity(session, activity);
+                audio.handle_activity_with_stats(session, activity).await;
             }
         }
     }
-    Ok(true)
 }
 
 /// Runs the session with `executor` following its App Lens alongside, so input held when the
@@ -4700,6 +5079,7 @@ where
     tokio::pin!(shutdown);
     let mut transport_closed = session.closed_watcher();
     let mut pending_events = PendingEvents::new();
+    let mut pending_control_writes = PendingControlWrites::default();
     let mut pending_stdin = VecDeque::new();
     let mut stdin_open = true;
     let mut batch_seq_tracker = BatchSeqTracker::default();
@@ -4720,6 +5100,7 @@ where
         batch_seq: &mut batch_seq_tracker,
         stream: &mut stream_tracker,
         pending: &mut pending_events,
+        control_writes: &mut pending_control_writes,
         closed: &mut transport_closed,
         stdin: stdin_rx,
         stdin_open: &mut stdin_open,
@@ -4727,6 +5108,7 @@ where
         shutdown: shutdown.as_mut(),
         discard_stdin: false,
         exit: None,
+        fatal_nack: None,
         safety_blocked: false,
     };
     let mut input = StartupInput::default();
@@ -4741,17 +5123,21 @@ where
                         closed_remotely = true;
                         return Ok(false);
                     }
+                    (kind, result) = busy.control_writes.next_completion(), if busy.control_writes.is_active() => {
+                        busy.finish_control_write(kind, result);
+                    }
                     proceed = input.next(busy.stdin, busy.deferred, busy.config) => {
                         if !proceed {
                             return Ok(false);
                         }
-                        input.update(busy.session, busy.audio);
+                        input.update(busy.session, busy.audio, busy.control_writes);
                     }
                     event = config.next_event(busy.session) => {
-                        busy.receive(event).await;
+                        busy.receive(event);
                         if busy.exit.is_some() {
                             return Ok(false);
                         }
+                        pump_ready_audio(busy.session, busy.audio).await;
                     }
                     media = next_media_item(&mut video, busy.audio) => {
                         match media {
@@ -4760,7 +5146,7 @@ where
                                 break;
                             }
                             MediaItem::Video(VideoActivity::Closed) => return Ok(false),
-                            other => handle_media_item(busy.session, &mut video, busy.audio, other),
+                            other => handle_media_item(busy.session, &mut video, busy.audio, other).await,
                         }
                     }
                 }
@@ -4775,8 +5161,17 @@ where
                 prepare.await?;
                 return Ok(true);
             }
-            drive_startup_step(busy.config, busy.session, busy.audio, busy.stdin, busy.deferred, &mut input, prepare)
-                .await
+            drive_startup_step(
+                busy.config,
+                busy.session,
+                busy.audio,
+                busy.control_writes,
+                busy.stdin,
+                busy.deferred,
+                &mut input,
+                prepare,
+            )
+            .await
         };
         tokio::select! {
             biased;
@@ -4791,7 +5186,7 @@ where
     .await;
     if matches!(started, Ok(true)) && capture.is_some() {
         if initial_prompt.is_some() {
-            busy.drain().await;
+            busy.drain(Some(&mut video)).await;
         }
         if std::mem::take(&mut busy.safety_blocked) {
             busy.pending.suppress_queued_commands();
@@ -4817,7 +5212,14 @@ where
                 Ok(false)
             }
             result = drive_startup_step(
-                busy.config, busy.session, busy.audio, busy.stdin, busy.deferred, &mut input, submit,
+                busy.config,
+                busy.session,
+                busy.audio,
+                busy.control_writes,
+                busy.stdin,
+                busy.deferred,
+                &mut input,
+                submit,
             ) => result,
         };
     }
@@ -4825,7 +5227,6 @@ where
     if input.quit {
         config.end.record(ShutdownReason::ExplicitQuit);
     }
-    drop(input);
     let connected = matches!(started, Ok(true)) && busy.exit.is_none();
     if connected {
         config.emit(SessionEvent::Connected);
@@ -4839,19 +5240,20 @@ where
             config.print_line(format_args!("Session transport closed."));
             break;
         }
+        if std::mem::take(&mut busy.safety_blocked) {
+            busy.pending.suppress_queued_commands();
+            busy.release(&mut video, executor).await;
+            if busy.exit.is_some() {
+                break;
+            }
+        }
         if let Some(line) = busy.deferred.pop_front() {
-            if tokio::select! {
-                biased;
-                _ = &mut busy.shutdown => true,
-                quit = handle_stdin_line(busy.session, overlay, busy.audio.playback(), line, &config) => {
-                    if quit {
-                        config.end.record(ShutdownReason::ExplicitQuit);
-                    }
-                    quit
-                }
-            } {
+            if handle_stdin_line_driving(&mut busy, &mut video, executor, overlay, line).await {
                 busy.exit = Some(SessionExit::Local);
                 break;
+            }
+            if busy.exit.is_none() {
+                pump_ready_media(busy.session, &mut video, busy.audio).await;
             }
             continue;
         }
@@ -4871,6 +5273,10 @@ where
                     config.print_line(format_args!("Session transport closed."));
                     break;
                 }
+                (kind, result) = busy.control_writes.next_completion(), if busy.control_writes.is_active() => {
+                    busy.finish_control_write(kind, result);
+                    continue;
+                }
                 maybe_line = busy.stdin.recv(), if *busy.stdin_open => {
                     match maybe_line {
                         Some(line) => busy.deferred.push_back(line),
@@ -4889,21 +5295,25 @@ where
                     match event {
                         ServerEvent::ComputerCommands { batch_seq, updates } => {
                             match ingest_command_batch(
-                                busy.session,
                                 &config,
                                 busy.batch_seq,
                                 busy.stream,
                                 busy.pending,
                                 batch_seq,
                                 updates,
-                            )
-                            .await
-                            {
-                                IngestedBatch::Rejected | IngestedBatch::StreamingOnly => {
+                            ) {
+                                IngestedBatch::Rejected(reason) => {
+                                    busy.queue_nack(batch_seq, reason);
+                                    pump_ready_media(busy.session, &mut video, busy.audio).await;
+                                    continue;
+                                }
+                                IngestedBatch::StreamingOnly => {
                                     pump_ready_media(busy.session, &mut video, busy.audio).await;
                                     continue;
                                 }
                                 IngestedBatch::CapacityExceeded => {
+                                    busy.fatal_nack =
+                                        Some((batch_seq, "cancellation tracker capacity exceeded".into()));
                                     busy.exit = Some(SessionExit::Fatal(anyhow!("cancellation tracker capacity exceeded")));
                                     break;
                                 }
@@ -4914,7 +5324,7 @@ where
                     }
                 }
                 media = next_media_item(&mut video, busy.audio), if video.open || busy.audio.has_activity() => {
-                    handle_media_item(busy.session, &mut video, busy.audio, media);
+                    handle_media_item(busy.session, &mut video, busy.audio, media).await;
                     continue;
                 }
             }
@@ -4941,7 +5351,7 @@ where
                     busy.discard_stdin = cmd.kind == CommandKind::Confirm
                         && (config.interactive_stdin || config.confirm.is_some())
                         && !config.dry_run;
-                    busy.drain().await;
+                    busy.drain(Some(&mut video)).await;
                     if busy.exit.is_some() {
                         break;
                     }
@@ -5204,7 +5614,7 @@ where
 
                 busy.discard_stdin = false;
                 if matches!(busy.exit, Some(SessionExit::Local)) {
-                    busy.drain().await;
+                    busy.drain(None).await;
                 }
                 if matches!(busy.exit, Some(SessionExit::Local)) && batch.first_terminal_index(busy.stream).is_some() {
                     batch.updates.drain(..handled);
@@ -5218,17 +5628,31 @@ where
                     if !terminal_executed {
                         timing_records.clear();
                     }
+                    send_batch_reports(
+                        busy.session,
+                        batch_seq,
+                        results,
+                        timing_records,
+                        true,
+                        task_finish_seq,
+                        &config,
+                    )
+                    .await;
+                } else {
+                    send_batch_reports_driving(
+                        &mut busy,
+                        &mut video,
+                        executor,
+                        batch_seq,
+                        results,
+                        timing_records,
+                        task_finish_seq,
+                    )
+                    .await;
+                    if busy.exit.is_none() {
+                        pump_ready_media(busy.session, &mut video, busy.audio).await;
+                    }
                 }
-                send_batch_reports(
-                    busy.session,
-                    batch_seq,
-                    results,
-                    timing_records,
-                    should_exit,
-                    task_finish_seq,
-                    &config,
-                )
-                .await;
                 if terminal_executed {
                     closed_remotely = true;
                     break;
@@ -5240,6 +5664,7 @@ where
                     config.print_line(format_args!("[status] {safe}"));
                     overlay.set_status_label(Some(safe));
                 }
+                pump_ready_media(busy.session, &mut video, busy.audio).await;
             }
             QueuedEvent::Other(ServerEvent::ComputerSafetyFinished { outcome, explanation, .. }) => {
                 config.print_line(format_args!(
@@ -5252,11 +5677,17 @@ where
                     busy.safety_blocked = false;
                     busy.pending.suppress_queued_commands();
                 }
+                if busy.exit.is_none() {
+                    pump_ready_media(busy.session, &mut video, busy.audio).await;
+                }
             }
             QueuedEvent::Other(
                 ev @ (ServerEvent::Error { .. } | ServerEvent::SessionClosed { .. } | ServerEvent::AudioClear {}),
             ) => {
-                busy.receive(Some(ev)).await;
+                busy.receive(Some(ev));
+                if busy.exit.is_none() {
+                    pump_ready_media(busy.session, &mut video, busy.audio).await;
+                }
             }
             QueuedEvent::Other(other) => {
                 debug!(event = server_event_kind(&other), "Received unhandled server event");
@@ -5266,7 +5697,13 @@ where
     }
 
     if matches!(busy.exit, Some(SessionExit::Local)) {
-        busy.drain().await;
+        busy.drain(None).await;
+    }
+    busy.control_writes.clear();
+    if let Some((batch_seq, reason)) = busy.fatal_nack.take()
+        && !*busy.closed.borrow()
+    {
+        let _ = tokio::time::timeout(EXIT_REPORT_TIMEOUT, busy.session.send_nack(batch_seq, reason)).await;
     }
     drop(video);
     closed_remotely |= matches!(busy.exit, Some(SessionExit::Closed | SessionExit::Terminal(_)));
@@ -5869,29 +6306,35 @@ pub(crate) mod tests {
 
     use super::*;
 
+    type SentResults = Vec<(Option<u64>, Vec<CommandExecutionResult>)>;
+    type SentNacks = Vec<(Option<u64>, String)>;
+
     struct FakeSession {
         events: mpsc::Receiver<ServerEvent>,
         closed_rx: watch::Receiver<bool>,
         audio_clear_tx: watch::Sender<u64>,
-        sent_results: Mutex<Vec<(Option<u64>, Vec<CommandExecutionResult>)>>,
-        sent_nacks: Mutex<Vec<(Option<u64>, String)>>,
+        sent_results: Arc<Mutex<SentResults>>,
+        sent_nacks: Arc<Mutex<SentNacks>>,
         sent_events: Arc<Mutex<Vec<ClientEvent>>>,
-        sent_texts: Mutex<Vec<String>>,
+        sent_texts: Arc<Mutex<Vec<String>>>,
         sent_audio: Arc<Mutex<Vec<EncodedAudioFrame>>>,
         disconnect_diagnostics: Mutex<VecDeque<ServerEvent>>,
-        result_gate: Mutex<Option<oneshot::Receiver<()>>>,
+        result_gate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        nack_gate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
         results_count_tx: watch::Sender<usize>,
+        nacks_count_tx: watch::Sender<usize>,
         events_count_tx: watch::Sender<usize>,
         audio_count_tx: watch::Sender<usize>,
         audio_send_entered_tx: Mutex<Option<oneshot::Sender<()>>>,
         audio_send_release_rx: Mutex<Option<oneshot::Receiver<()>>>,
         event_send_release_rx: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
-        writes: Mutex<Vec<&'static str>>,
+        writes: Arc<Mutex<Vec<&'static str>>>,
+        audio_result_order: Arc<Mutex<Vec<&'static str>>>,
         fail_first_frame: bool,
         video_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         sent_video: watch::Sender<Vec<u8>>,
         finished_video: watch::Sender<usize>,
-        fail_send_text: AtomicBool,
+        fail_send_text: Arc<AtomicBool>,
         close_calls: AtomicUsize,
     }
 
@@ -5900,6 +6343,7 @@ pub(crate) mod tests {
             let (closed_tx, closed_rx) = watch::channel(false);
             let (audio_clear_tx, _) = watch::channel(0);
             let (results_count_tx, _) = watch::channel(0);
+            let (nacks_count_tx, _) = watch::channel(0);
             let (events_count_tx, _) = watch::channel(0);
             let (audio_count_tx, _) = watch::channel(0);
             (
@@ -5907,25 +6351,28 @@ pub(crate) mod tests {
                     events,
                     closed_rx,
                     audio_clear_tx,
-                    sent_results: Mutex::new(Vec::new()),
-                    sent_nacks: Mutex::new(Vec::new()),
+                    sent_results: Arc::default(),
+                    sent_nacks: Arc::default(),
                     sent_events: Arc::default(),
-                    sent_texts: Mutex::new(Vec::new()),
+                    sent_texts: Arc::default(),
                     sent_audio: Arc::default(),
                     disconnect_diagnostics: Mutex::new(VecDeque::new()),
-                    result_gate: Mutex::default(),
+                    result_gate: Arc::default(),
+                    nack_gate: Arc::default(),
                     results_count_tx,
+                    nacks_count_tx,
                     events_count_tx,
                     audio_count_tx,
                     audio_send_entered_tx: Mutex::new(None),
                     audio_send_release_rx: Mutex::new(None),
                     event_send_release_rx: Arc::default(),
-                    writes: Mutex::new(Vec::new()),
+                    writes: Arc::default(),
+                    audio_result_order: Arc::default(),
                     fail_first_frame: false,
                     video_gate: Mutex::default(),
                     sent_video: watch::Sender::new(Vec::new()),
                     finished_video: watch::Sender::new(0),
-                    fail_send_text: AtomicBool::new(false),
+                    fail_send_text: Arc::new(AtomicBool::new(false)),
                     close_calls: AtomicUsize::new(0),
                 },
                 closed_tx,
@@ -5961,6 +6408,10 @@ pub(crate) mod tests {
 
         fn results_watcher(&self) -> watch::Receiver<usize> {
             self.results_count_tx.subscribe()
+        }
+
+        fn nacks_watcher(&self) -> watch::Receiver<usize> {
+            self.nacks_count_tx.subscribe()
         }
 
         fn events_watcher(&self) -> watch::Receiver<usize> {
@@ -6039,6 +6490,7 @@ pub(crate) mod tests {
             let gate = self.audio_send_release_rx.lock().unwrap().take();
             let sent = Arc::clone(&self.sent_audio);
             let count = self.audio_count_tx.clone();
+            let order = Arc::clone(&self.audio_result_order);
             async move {
                 if let Some(tx) = entered {
                     let _ = tx.send(());
@@ -6046,6 +6498,7 @@ pub(crate) mod tests {
                 if let Some(rx) = gate {
                     let _ = rx.await;
                 }
+                order.lock().unwrap().push("audio");
                 let mut guard = sent.lock().unwrap();
                 guard.push(frame);
                 count.send_replace(guard.len());
@@ -6055,10 +6508,24 @@ pub(crate) mod tests {
 
         fn clear_audio(&self) -> impl Future<Output = Result<()>> + Send + 'static {
             let epoch = self.audio_clear_tx.clone();
-            let send = self.record_event(ClientEvent::AudioClear {});
+            let sent = self.sent_events.clone();
+            let count = self.events_count_tx.clone();
+            let gate = self.event_send_release_rx.clone();
             async move {
+                let ev = ClientEvent::AudioClear {};
+                let _ = ev.to_wire_bytes()?;
+                let len = {
+                    let mut guard = sent.lock().unwrap();
+                    guard.push(ev);
+                    guard.len()
+                };
+                count.send_replace(len);
                 epoch.send_modify(|v| *v = v.saturating_add(1));
-                send.await
+                let release = gate.lock().unwrap().take();
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                Ok(())
             }
         }
 
@@ -6070,41 +6537,71 @@ pub(crate) mod tests {
             *self.audio_clear_tx.borrow()
         }
 
-        async fn send_text(&self, text: String) -> Result<()> {
-            self.writes.lock().unwrap().push("prompt");
-            if self.fail_send_text.load(Ordering::SeqCst) {
-                anyhow::bail!("simulated send_text failure");
+        fn send_text(&self, text: String) -> impl Future<Output = Result<()>> + Send + 'static {
+            let writes = Arc::clone(&self.writes);
+            let fail = Arc::clone(&self.fail_send_text);
+            let sent_texts = Arc::clone(&self.sent_texts);
+            async move {
+                writes.lock().unwrap().push("prompt");
+                if fail.load(Ordering::SeqCst) {
+                    anyhow::bail!("simulated send_text failure");
+                }
+                sent_texts.lock().unwrap().push(text);
+                Ok(())
             }
-            self.sent_texts.lock().unwrap().push(text);
-            Ok(())
         }
 
-        async fn send_event(&self, ev: &ClientEvent) -> Result<()> {
-            self.record_event(ev.clone()).await
+        fn send_event(&self, ev: &ClientEvent) -> impl Future<Output = Result<()>> + Send + 'static {
+            self.record_event(ev.clone())
         }
 
-        async fn send_command_results(
+        fn send_command_results(
             &self,
             batch_seq: Option<u64>,
             results: Vec<CommandExecutionResult>,
-        ) -> Result<()> {
-            let _ = ClientEvent::command_results(results.clone()).to_wire_bytes()?;
-            let len = {
-                let mut guard = self.sent_results.lock().unwrap();
-                guard.push((batch_seq, results));
-                guard.len()
-            };
-            self.results_count_tx.send_replace(len);
-            let gate = self.result_gate.lock().unwrap().take();
-            if let Some(release) = gate {
-                let _ = release.await;
+        ) -> impl Future<Output = Result<()>> + Send + 'static {
+            let sent_results = Arc::clone(&self.sent_results);
+            let results_count_tx = self.results_count_tx.clone();
+            let result_gate = Arc::clone(&self.result_gate);
+            let order = Arc::clone(&self.audio_result_order);
+            async move {
+                let _ = ClientEvent::command_results(results.clone()).to_wire_bytes()?;
+                order.lock().unwrap().push("result");
+                let len = {
+                    let mut guard = sent_results.lock().unwrap();
+                    guard.push((batch_seq, results));
+                    guard.len()
+                };
+                results_count_tx.send_replace(len);
+                let gate = result_gate.lock().unwrap().take();
+                if let Some(release) = gate {
+                    let _ = release.await;
+                }
+                Ok(())
             }
-            Ok(())
         }
 
-        async fn send_nack(&self, batch_seq: Option<u64>, reason: String) -> Result<()> {
-            self.sent_nacks.lock().unwrap().push((batch_seq, reason));
-            Ok(())
+        fn send_nack(
+            &self,
+            batch_seq: Option<u64>,
+            reason: String,
+        ) -> impl Future<Output = Result<()>> + Send + 'static {
+            let sent_nacks = Arc::clone(&self.sent_nacks);
+            let nacks_count_tx = self.nacks_count_tx.clone();
+            let nack_gate = Arc::clone(&self.nack_gate);
+            async move {
+                let len = {
+                    let mut guard = sent_nacks.lock().unwrap();
+                    guard.push((batch_seq, reason));
+                    guard.len()
+                };
+                nacks_count_tx.send_replace(len);
+                let gate = nack_gate.lock().unwrap().take();
+                if let Some(release) = gate {
+                    let _ = release.await;
+                }
+                Ok(())
+            }
         }
 
         async fn close(&self) -> Result<()> {
@@ -11128,6 +11625,7 @@ pub(crate) mod tests {
                     batch_seq: &mut batch_seq_tracker,
                     stream: &mut stream_tracker,
                     pending: &mut pending_events,
+                    control_writes: &mut PendingControlWrites::default(),
                     closed: &mut transport_closed,
                     stdin: &mut stdin_rx,
                     stdin_open: &mut stdin_open,
@@ -11135,6 +11633,7 @@ pub(crate) mod tests {
                     shutdown,
                     discard_stdin: false,
                     exit: None,
+                    fatal_nack: None,
                     safety_blocked: false,
                 },
                 "cf2",
@@ -14465,5 +14964,959 @@ pub(crate) mod tests {
         let _ = release_tx.send(());
         let _ = shutdown_tx.send(());
         tokio::time::timeout(Duration::from_secs(2), driver).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_report_backpressure_does_not_drop_microphone_audio_or_block_shutdown() {
+        let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.4, 1).unwrap().pop().unwrap();
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (mut session, _closed) = FakeSession::new(ev_rx);
+        let (result_release_tx, result_gate) = oneshot::channel();
+        *session.result_gate.lock().unwrap() = Some(result_gate);
+        let mut results_rx = session.results_watcher();
+        let mut audio_rx = session.audio_watcher();
+
+        let (audio_cap_tx, audio_cap_rx) = mpsc::channel(4);
+        let audio = SessionAudio::from_ready(
+            Some(AudioCaptureHandle::new(FakeAudioCapture {
+                stop_calls: Arc::new(AtomicUsize::new(0)),
+                last_error: None,
+            })),
+            audio_cap_rx,
+            None,
+        );
+        let (_frames_tx, mut frame_rx) = mpsc::channel(2);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![ready_update("ann-1", CommandBody::empty(CommandKind::ClearAnnotations))],
+            })
+            .await
+            .unwrap();
+
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let driver = tokio::spawn(async move {
+            run_managed_session_with_audio(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                audio,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        // Wait until `send_batch_reports` is actively blocked on `result_gate`.
+        tokio::time::timeout(Duration::from_secs(2), results_rx.wait_for(|&n| n >= 1)).await.unwrap().unwrap();
+
+        // Feed more frames than the channel capacity (4) while `send_batch_reports` is stalled.
+        let mut channel_drops = 0usize;
+        for _ in 0..8 {
+            if audio_cap_tx.try_send(EncodedAudioFrame::new(opus_frame.clone())).is_err() {
+                channel_drops += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let sent_during_backpressure = matches!(
+            tokio::time::timeout(Duration::from_millis(500), audio_rx.wait_for(|&count| count >= 8)).await,
+            Ok(Ok(_))
+        );
+        assert_eq!(channel_drops, 0, "stalled send_batch_reports overflowed capture_rx ({channel_drops} drops)");
+        assert!(
+            sent_during_backpressure,
+            "microphone audio stalled during send_batch_reports (sent={})",
+            *audio_rx.borrow()
+        );
+
+        // Verify local shutdown interrupts a stalled non-exiting `send_batch_reports` without releasing the gate.
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("shutdown hung while send_batch_reports was stalled")
+            .unwrap()
+            .unwrap();
+        assert!(result_release_tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn single_command_batch_burst_does_not_starve_microphone_audio() {
+        let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.4, 1).unwrap().pop().unwrap();
+        let (ev_tx, ev_rx) = mpsc::channel(64);
+        let (mut session, _closed) = FakeSession::new(ev_rx);
+        let writes = Arc::clone(&session.audio_result_order);
+        let mut results_rx = session.results_watcher();
+        let mut audio_rx = session.audio_watcher();
+
+        let (audio_cap_tx, audio_cap_rx) = mpsc::channel(8);
+        let audio = SessionAudio::from_ready(
+            Some(AudioCaptureHandle::new(FakeAudioCapture {
+                stop_calls: Arc::new(AtomicUsize::new(0)),
+                last_error: None,
+            })),
+            audio_cap_rx,
+            None,
+        );
+        let (_frames_tx, mut frame_rx) = mpsc::channel(2);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        // Pre-fill 24 single-command ReadyBatches and 4 ready audio frames so `biased; select!`
+        // always sees `next_event` ready; without pumping media per batch, all 24 results would
+        // be written before the first audio frame.
+        for seq in 1..=24 {
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(seq),
+                    updates: vec![ready_update(
+                        &format!("cmd-{seq}"),
+                        CommandBody::empty(CommandKind::ClearAnnotations),
+                    )],
+                })
+                .await
+                .unwrap();
+        }
+        for _ in 0..4 {
+            audio_cap_tx.send(EncodedAudioFrame::new(opus_frame.clone())).await.unwrap();
+        }
+
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let driver = tokio::spawn(async move {
+            run_managed_session_with_audio(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                audio,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), results_rx.wait_for(|&count| count >= 24)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), audio_rx.wait_for(|&count| count >= 4)).await.unwrap().unwrap();
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), driver).await.unwrap().unwrap().unwrap();
+
+        let log = writes.lock().unwrap();
+        let first_audio = log.iter().position(|&kind| kind == "audio").expect("audio must be written");
+        let last_result = log.iter().rposition(|&kind| kind == "result").expect("results must be written");
+        assert!(
+            first_audio < last_result,
+            "single-command batch burst starved audio until after all 24 batches: {log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdin_send_backpressure_does_not_starve_microphone_audio() {
+        let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.4, 1).unwrap().pop().unwrap();
+        let (_ev_tx, ev_rx) = mpsc::channel(8);
+        let (mut session, _closed) = FakeSession::new(ev_rx);
+        let (event_release_tx, event_gate) = oneshot::channel();
+        *session.event_send_release_rx.lock().unwrap() = Some(event_gate);
+        let mut events_rx = session.events_watcher();
+        let mut audio_rx = session.audio_watcher();
+
+        let (audio_cap_tx, audio_cap_rx) = mpsc::channel(8);
+        let audio = SessionAudio::from_ready(
+            Some(AudioCaptureHandle::new(FakeAudioCapture {
+                stop_calls: Arc::new(AtomicUsize::new(0)),
+                last_error: None,
+            })),
+            audio_cap_rx,
+            None,
+        );
+        let (_frames_tx, mut frame_rx) = mpsc::channel(2);
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let driver = tokio::spawn(async move {
+            run_managed_session_with_audio(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                audio,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        stdin_tx.send(StdinLine::now("/clear")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), events_rx.wait_for(|&n| n >= 1)).await.unwrap().unwrap();
+
+        for _ in 0..4 {
+            audio_cap_tx.send(EncodedAudioFrame::new(opus_frame.clone())).await.unwrap();
+        }
+        let res = matches!(
+            tokio::time::timeout(Duration::from_millis(500), audio_rx.wait_for(|&count| count >= 4)).await,
+            Ok(Ok(_))
+        );
+        drop(event_release_tx);
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("driver shutdown timed out")
+            .unwrap()
+            .unwrap();
+        assert!(res, "stdin DataChannel backpressure starved microphone audio (sent={}/4)", *audio_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn control_event_burst_does_not_starve_microphone_audio() {
+        let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.4, 1).unwrap().pop().unwrap();
+        let (ev_tx, ev_rx) = mpsc::channel(64);
+        let (mut session, _closed) = FakeSession::new(ev_rx);
+        let mut audio_rx = session.audio_watcher();
+
+        let (audio_cap_tx, audio_cap_rx) = mpsc::channel(8);
+        let audio = SessionAudio::from_ready(
+            Some(AudioCaptureHandle::new(FakeAudioCapture {
+                stop_calls: Arc::new(AtomicUsize::new(0)),
+                last_error: None,
+            })),
+            audio_cap_rx,
+            None,
+        );
+        let (_frames_tx, mut frame_rx) = mpsc::channel(2);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        let flood_stop = Arc::new(AtomicBool::new(false));
+        let flood_stop_bg = Arc::clone(&flood_stop);
+        let flood = tokio::spawn(async move {
+            while !flood_stop_bg.load(Ordering::Acquire) {
+                if ev_tx.send(ServerEvent::ComputerLabelUpdated { label_id: None, title: None }).await.is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let runner = FakeRunner::default();
+        let overlay = OverlayState::new();
+        let driver = tokio::spawn(async move {
+            run_managed_session_with_audio(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                audio,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for _ in 0..4 {
+            audio_cap_tx.send(EncodedAudioFrame::new(opus_frame.clone())).await.unwrap();
+        }
+        let res = matches!(
+            tokio::time::timeout(Duration::from_millis(500), audio_rx.wait_for(|&count| count >= 4)).await,
+            Ok(Ok(_))
+        );
+        flood_stop.store(true, Ordering::Release);
+        let _ = flood.await;
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("driver shutdown timed out")
+            .unwrap()
+            .unwrap();
+        assert!(res, "control event burst starved microphone audio (sent={}/4)", *audio_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn outbound_audio_summary_distinguishes_privacy_mute_gaps_and_webrtc_rtp_stats() {
+        use opendyv_platform::{
+            AudioCapturePipeline, OPUS_FRAME_INTERLEAVED_SAMPLES, OPUS_FRAME_SAMPLES_PER_CHANNEL, OPUS_SAMPLE_RATE,
+            PolicyEdit, PolicyOrigin, PrivacyPolicyHandle, Shield,
+        };
+
+        let (server, peer, mut session) = connect_mock_lab(MockPeer::new()).await;
+        let (_guard, logs) = LogCaptureGuard::start();
+        let policy = PrivacyPolicyHandle::default();
+        policy.update(PolicyEdit::SetShield(Shield::MuteMicOnCurtain, true), PolicyOrigin::Session).unwrap();
+
+        let mut pipeline = AudioCapturePipeline::new(OPUS_SAMPLE_RATE, 1).unwrap();
+        let tone: Vec<f32> = (0..OPUS_FRAME_SAMPLES_PER_CHANNEL * 4)
+            .map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / OPUS_SAMPLE_RATE as f32).sin())
+            .collect();
+        let mut encoded = pipeline.push_interleaved_f32(&tone).unwrap();
+        assert_eq!(encoded.len(), 4);
+        encoded[1].prev_dropped_packets = 2;
+
+        let (tx, rx) = mpsc::channel(8);
+        // Frame 0 & Frame 1 (with gap=2): admitted before curtain.
+        tx.try_send(encoded[0].clone()).unwrap();
+        tx.try_send(encoded[1].clone()).unwrap();
+
+        let mic = MeasuredCapture(AudioCaptureDiagnostics {
+            callbacks: 6,
+            last_callback_age: Some(Duration::from_millis(10)),
+            input_sample_frames: (OPUS_FRAME_INTERLEAVED_SAMPLES * 3) as u64,
+            privacy_discards: 2,
+            frames: pipeline.diagnostics(),
+            ..Default::default()
+        });
+        let mut audio = SessionAudio::from_ready(Some(AudioCaptureHandle::new(mic)), rx, None);
+        audio.privacy = Some(policy.clone());
+        audio.summary = Some(OutboundAudioSummary::new());
+
+        let (_video, mut video_rx) = mpsc::channel(1);
+        let (_input, mut input_rx) = mpsc::channel(1);
+        let blocked_frame = encoded[2].clone();
+        let resumed_frame = encoded[3].clone();
+        let peer_bg = peer.clone();
+        run_managed_session_with_audio(
+            &mut session,
+            &FakeRunner::default(),
+            &OverlayState::new(),
+            None,
+            None,
+            audio,
+            None,
+            &mut video_rx,
+            &mut input_rx,
+            EventLoopConfig::default(),
+            async move {
+                // Wait for the two pre-curtain frames to reach MockPeer.
+                peer_bg
+                    .wait_until(Duration::from_secs(10), |o| o.audio.first().is_some_and(|a| a.frames >= 2))
+                    .await
+                    .unwrap();
+                // Raise curtain and enqueue a blocked frame, then lower curtain and enqueue a fresh frame.
+                policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+                let mut blocked = blocked_frame;
+                blocked.captured_at = Instant::now();
+                tx.send(blocked).await.unwrap();
+                // Yield briefly so the blocked frame is consumed while curtain is up (or stays pre-resume).
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                policy.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
+                let mut resumed = resumed_frame;
+                resumed.captured_at = Instant::now() + Duration::from_millis(1);
+                tx.send(resumed).await.unwrap();
+                peer_bg
+                    .wait_until(Duration::from_secs(10), |o| o.audio.first().is_some_and(|a| a.frames >= 3))
+                    .await
+                    .unwrap();
+            },
+        )
+        .await
+        .unwrap();
+
+        let observed = peer.observation();
+        let decoded = &observed.audio[0];
+        assert_eq!((decoded.frames, decoded.error_count), (3, 0));
+        let text = logs.contents();
+        let line = text.lines().find(|l| l.contains("Outbound audio final")).expect("expected final audio summary");
+        assert!(line.contains("local_writes=3 "), "{line}");
+        assert!(line.contains("privacy_chunk_discards=2 "), "{line}");
+        assert!(line.contains("privacy_frame_discards=1 "), "{line}");
+        assert!(line.contains("gap_events=1 gap_packets=2 "), "{line}");
+        assert!(line.contains("rtp_packets=3 "), "{line}");
+        assert!(!line.contains("rtp_bytes=0 ") && !line.contains("rtp_bytes=none "), "{line}");
+        assert!(line.contains("rtp_retransmits=0 "), "{line}");
+        assert!(
+            line.contains("rtcp_rr=")
+                && line.contains("rtcp_lost=")
+                && line.contains("rtcp_frac_lost=")
+                && line.contains("rtcp_nacks="),
+            "{line}"
+        );
+        assert!(line.contains("local writes do not prove remote receipt"), "{line}");
+        assert!(line.len() < 1024, "summary line too long ({}): {line}", line.len());
+
+        // Also verify periodic summary reports `capture=privacy-muted` instead of `capture=stalled`
+        // when callbacks keep arriving and privacy discards advance without new encoded frames.
+        let mut muted_summary = OutboundAudioSummary::new();
+        muted_summary.previous_frames = 4;
+        muted_summary.stall_after = tokio::time::Instant::now() - Duration::from_secs(1);
+        let (_guard2, logs2) = LogCaptureGuard::start();
+        muted_summary.emit(
+            AudioSendDiagnostics {
+                enabled: true,
+                negotiated: opendyv_transceiver::NegotiatedAudio { send: true, recv: true },
+                ..Default::default()
+            },
+            Some(AudioCaptureDiagnostics {
+                callbacks: 100,
+                last_callback_age: Some(Duration::from_millis(20)),
+                privacy_discards: 25,
+                frames: opendyv_platform::AudioFrameDiagnostics { captured_frames: 4, ..Default::default() },
+                ..Default::default()
+            }),
+            0,
+            None,
+            CaptureStatus::Open,
+        );
+        let muted_line = logs2.contents();
+        assert!(
+            muted_line.contains("Outbound audio periodic capture=privacy-muted "),
+            "expected privacy-muted state, got: {muted_line}"
+        );
+        assert!(muted_line.contains("privacy_chunk_discards=25 "), "{muted_line}");
+        assert!(muted_line.contains("rtp_retransmits=none "), "{muted_line}");
+        assert!(muted_line.contains("rtcp_frac_lost=none "), "{muted_line}");
+
+        peer.shutdown().await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn blocked_nack_and_audio_clear_do_not_wedge_controls_or_starve_audio() {
+        let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.25, 1).unwrap().pop().unwrap();
+
+        // 1. Blocked NACK during an active command must not wedge microphone audio or safety/Stop controls.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(32);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let (_nack_release_tx, nack_gate_rx) = oneshot::channel();
+            *session.nack_gate.lock().unwrap() = Some(nack_gate_rx);
+            let mut nacks_rx = session.nacks_watcher();
+            let mut audio_rx = session.audio_watcher();
+            let mut results_rx = session.results_watcher();
+
+            let (audio_cap_tx, audio_cap_rx) = mpsc::channel(8);
+            let audio = SessionAudio::from_ready(
+                Some(AudioCaptureHandle::new(FakeAudioCapture {
+                    stop_calls: Arc::new(AtomicUsize::new(0)),
+                    last_error: None,
+                })),
+                audio_cap_rx,
+                None,
+            );
+            let (_frame_tx, mut frame_rx) = mpsc::channel(4);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let executor = FakeRunner::default();
+            let overlay = OverlayState::new();
+
+            // Start a long Sleep command so BusySession::drive handles inbound events.
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![ready_update("sleep-1", parse_dsl_line("sleep 5000").unwrap())],
+                })
+                .await
+                .unwrap();
+
+            let opus_bg = opus_frame.clone();
+            let ev_bg = ev_tx.clone();
+            let driver = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                // Trigger a rejected out-of-order batch whose NACK stalls on DataChannel backpressure.
+                ev_bg
+                    .send(ServerEvent::ComputerCommands {
+                        batch_seq: Some(1),
+                        updates: vec![ready_update("dup-1", parse_dsl_line("click").unwrap())],
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), nacks_rx.wait_for(|&n| n >= 1))
+                    .await
+                    .expect("rejected batch should start NACK write")
+                    .unwrap();
+
+                // While the NACK is still blocked, microphone frames must keep flowing.
+                for _ in 0..4 {
+                    audio_cap_tx.send(EncodedAudioFrame::new(opus_bg.clone())).await.unwrap();
+                }
+                tokio::time::timeout(Duration::from_secs(2), audio_rx.wait_for(|&n| n >= 4))
+                    .await
+                    .expect("blocked NACK must not starve microphone audio")
+                    .unwrap();
+
+                // While the NACK is still blocked, a safety denial must cancel the active command immediately.
+                ev_bg
+                    .send(ServerEvent::ComputerSafetyFinished {
+                        check_id: Some("safety-1".into()),
+                        outcome: SafetyOutcome::Blocked,
+                        explanation: Some("blocked while nack stalled".into()),
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), results_rx.wait_for(|&n| n >= 1))
+                    .await
+                    .expect("blocked NACK must not wedge safety denial")
+                    .unwrap();
+
+                // SessionClosed must still end the session immediately while NACK remains blocked.
+                ev_bg
+                    .send(ServerEvent::SessionClosed { reason: Some(CloseReason::ServerClosed), message: None })
+                    .await
+                    .unwrap();
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                run_managed_session_with_audio(
+                    &mut session,
+                    &executor,
+                    &overlay,
+                    None,
+                    None,
+                    audio,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig::default(),
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("session wedged on blocked NACK")
+            .unwrap();
+            driver.await.unwrap();
+            let sent = session.sent_results.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(
+                sent[0].1[0].error.as_deref().is_some_and(|e| e.contains("safety")),
+                "expected safety cancellation, got {:?}",
+                sent[0].1
+            );
+        }
+
+        // 2. Blocked `/audio-clear` during interactive confirmation must not wedge audio or `/quit`.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(32);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let (_clear_release_tx, clear_gate_rx) = oneshot::channel();
+            *session.event_send_release_rx.lock().unwrap() = Some(clear_gate_rx);
+            let mut events_rx = session.events_watcher();
+            let mut audio_rx = session.audio_watcher();
+
+            let (audio_cap_tx, audio_cap_rx) = mpsc::channel(8);
+            let audio = SessionAudio::from_ready(
+                Some(AudioCaptureHandle::new(FakeAudioCapture {
+                    stop_calls: Arc::new(AtomicUsize::new(0)),
+                    last_error: None,
+                })),
+                audio_cap_rx,
+                None,
+            );
+            let (_frame_tx, mut frame_rx) = mpsc::channel(4);
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let (confirm_obs_tx, mut confirm_obs_rx) = mpsc::unbounded_channel();
+            let config = EventLoopConfig {
+                dry_run: false,
+                interactive_stdin: true,
+                confirm_observer: Some(confirm_obs_tx),
+                ..EventLoopConfig::default()
+            };
+
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![ready_update("confirm-1", parse_dsl_line("confirm Proceed?").unwrap())],
+                })
+                .await
+                .unwrap();
+
+            let opus_bg = opus_frame.clone();
+            let driver = tokio::spawn(async move {
+                let _challenge = tokio::time::timeout(Duration::from_secs(2), confirm_obs_rx.recv())
+                    .await
+                    .expect("timed out waiting for confirm prompt")
+                    .expect("confirm observer closed");
+
+                stdin_tx.send(StdinLine::now("/audio-clear")).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), events_rx.wait_for(|&n| n >= 1))
+                    .await
+                    .expect("expected /audio-clear write to start")
+                    .unwrap();
+
+                // While `/audio-clear` is blocked on DataChannel backpressure, audio must keep flowing.
+                for _ in 0..4 {
+                    audio_cap_tx.send(EncodedAudioFrame::new(opus_bg.clone())).await.unwrap();
+                }
+                tokio::time::timeout(Duration::from_secs(2), audio_rx.wait_for(|&n| n >= 4))
+                    .await
+                    .expect("blocked /audio-clear must not starve microphone audio")
+                    .unwrap();
+
+                // `/quit` must still be processed immediately without waiting for `/audio-clear`.
+                stdin_tx.send(StdinLine::now("/quit")).await.unwrap();
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                run_managed_session_with_audio(
+                    &mut session,
+                    &FakeRunner::default(),
+                    &OverlayState::new(),
+                    None,
+                    None,
+                    audio,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    config,
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("session wedged on blocked /audio-clear")
+            .unwrap();
+            driver.await.unwrap();
+            assert_eq!(session.audio_clear_epoch(), 1);
+        }
+
+        // 3. Blocked `/audio-clear` during startup must not block reaching Connected, prompt send,
+        //    microphone audio, or `/quit`.
+        {
+            let (_ev_tx, ev_rx) = mpsc::channel(8);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let (_clear_release_tx, clear_gate_rx) = oneshot::channel();
+            *session.event_send_release_rx.lock().unwrap() = Some(clear_gate_rx);
+            let mut events_rx = session.events_watcher();
+            let mut audio_rx = session.audio_watcher();
+
+            let (frames_tx, mut frame_rx) = mpsc::channel(4);
+            let (capture, finished) = spawn_slow_capture_probe(frames_tx.clone()).await;
+            let first_frame = frame_rx.recv().await.unwrap();
+
+            let (audio_cap_tx, audio_cap_rx) = mpsc::channel(8);
+            let audio = SessionAudio::from_ready(
+                Some(AudioCaptureHandle::new(FakeAudioCapture {
+                    stop_calls: Arc::new(AtomicUsize::new(0)),
+                    last_error: None,
+                })),
+                audio_cap_rx,
+                None,
+            );
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+            let (connected_tx, connected_rx) = oneshot::channel();
+            let connected_slot = Arc::new(Mutex::new(Some(connected_tx)));
+            let connected_obs = Arc::clone(&connected_slot);
+            let config = EventLoopConfig {
+                observe: Some(Arc::new(move |ev| {
+                    if matches!(ev, SessionEvent::Connected)
+                        && let Some(tx) = connected_obs.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                })),
+                ..EventLoopConfig::default()
+            };
+
+            let opus_bg = opus_frame.clone();
+            let driver = tokio::spawn(async move {
+                // Issue `/audio-clear` during startup before the first video frame arrives.
+                stdin_tx.send(StdinLine::now("/audio-clear")).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), events_rx.wait_for(|&n| n >= 1))
+                    .await
+                    .expect("startup /audio-clear write should begin")
+                    .unwrap();
+
+                // Deliver the first video frame while `/audio-clear` remains blocked; startup must
+                // still finish, send the initial prompt, and emit SessionEvent::Connected.
+                frames_tx.send(first_frame).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), connected_rx)
+                    .await
+                    .expect("blocked startup /audio-clear must not prevent Connected")
+                    .unwrap();
+
+                // While `/audio-clear` is still blocked, microphone audio keeps flowing.
+                for _ in 0..4 {
+                    audio_cap_tx.send(EncodedAudioFrame::new(opus_bg.clone())).await.unwrap();
+                }
+                tokio::time::timeout(Duration::from_secs(2), audio_rx.wait_for(|&n| n >= 4))
+                    .await
+                    .expect("blocked startup /audio-clear must not starve microphone audio")
+                    .unwrap();
+
+                // `/quit` exits cleanly while `/audio-clear` stays blocked.
+                stdin_tx.send(StdinLine::now("/quit")).await.unwrap();
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                run_managed_session_with_audio(
+                    &mut session,
+                    &FakeRunner::default(),
+                    &OverlayState::new(),
+                    Some("hello".into()),
+                    Some(capture),
+                    audio,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    config,
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("session wedged on blocked startup /audio-clear")
+            .unwrap();
+            driver.await.unwrap();
+            assert_eq!(*session.sent_texts.lock().unwrap(), vec!["hello"]);
+            assert_eq!(session.audio_clear_epoch(), 1);
+            assert!(finished.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_server_event_preserves_first_video_write_success_and_failure() {
+        let opus_frame = opendyv_lab::mock::encode_synthetic_opus_tone(440.0, 0.25, 1).unwrap().pop().unwrap();
+
+        // 1. A server event arriving alongside the only video frame during startup must not
+        //    consume VideoActivity::Written before the startup loop observes it.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let mut audio_rx = session.audio_watcher();
+            let (frames_tx, mut frame_rx) = mpsc::channel(4);
+            let (capture, finished) = spawn_slow_capture_probe(frames_tx.clone()).await;
+            let first_frame = frame_rx.recv().await.unwrap();
+
+            let (audio_cap_tx, audio_cap_rx) = mpsc::channel(4);
+            audio_cap_tx.send(EncodedAudioFrame::new(opus_frame.clone())).await.unwrap();
+            let audio = SessionAudio::from_ready(
+                Some(AudioCaptureHandle::new(FakeAudioCapture {
+                    stop_calls: Arc::new(AtomicUsize::new(0)),
+                    last_error: None,
+                })),
+                audio_cap_rx,
+                None,
+            );
+            let (stdin_tx, mut stdin_rx) = mpsc::channel(4);
+            let (connected_tx, connected_rx) = oneshot::channel();
+            let connected_slot = Arc::new(Mutex::new(Some(connected_tx)));
+            let connected_obs = Arc::clone(&connected_slot);
+            let config = EventLoopConfig {
+                observe: Some(Arc::new(move |ev| {
+                    if matches!(ev, SessionEvent::Connected)
+                        && let Some(tx) = connected_obs.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                })),
+                ..EventLoopConfig::default()
+            };
+
+            // Queue both a startup server event and the single first video frame before starting.
+            ev_tx.send(ServerEvent::ComputerLabelUpdated { label_id: None, title: Some("init".into()) }).await.unwrap();
+            frames_tx.send(first_frame).await.unwrap();
+
+            let driver = tokio::spawn(async move {
+                tokio::time::timeout(Duration::from_secs(2), connected_rx)
+                    .await
+                    .expect("startup event must not swallow the first video frame completion")
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), audio_rx.wait_for(|&n| n >= 1))
+                    .await
+                    .expect("startup audio pump must still deliver queued audio")
+                    .unwrap();
+                stdin_tx.send(StdinLine::now("/quit")).await.unwrap();
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                run_managed_session_with_audio(
+                    &mut session,
+                    &FakeRunner::default(),
+                    &OverlayState::new(),
+                    Some("hello".into()),
+                    Some(capture),
+                    audio,
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    config,
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("session stalled waiting for a second video frame")
+            .unwrap();
+            driver.await.unwrap();
+            assert_eq!(*session.sent_texts.lock().unwrap(), vec!["hello"]);
+            assert!(finished.load(Ordering::Acquire));
+        }
+
+        // 2. When the first video write fails while a startup server event is queued, startup must
+        //    still fail and suppress the initial prompt.
+        {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            session.fail_first_frame = true;
+            let (frames_tx, mut frame_rx) = mpsc::channel(4);
+            let (capture, finished) = spawn_slow_capture_probe(frames_tx.clone()).await;
+            let first_frame = frame_rx.recv().await.unwrap();
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+
+            ev_tx.send(ServerEvent::ComputerLabelUpdated { label_id: None, title: Some("init".into()) }).await.unwrap();
+            frames_tx.send(first_frame).await.unwrap();
+
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_managed_session(
+                    &mut session,
+                    &FakeRunner::default(),
+                    &OverlayState::new(),
+                    Some("must-not-send".into()),
+                    Some(capture),
+                    None,
+                    &mut frame_rx,
+                    &mut stdin_rx,
+                    EventLoopConfig::default(),
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("failed first video write must abort startup promptly")
+            .unwrap_err();
+            assert!(err.to_string().contains("failed to send the first video frame"), "{err:#}");
+            assert!(session.sent_texts.lock().unwrap().is_empty(), "initial prompt must not send after video failure");
+            assert!(finished.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn safety_denial_during_stalled_send_releases_held_inputs_immediately() {
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let (result_release_tx, result_gate_rx) = oneshot::channel();
+        *session.result_gate.lock().unwrap() = Some(result_gate_rx);
+        let mut results_rx = session.results_watcher();
+
+        let (_frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        let runner = Arc::new(FakeRunner::default());
+        let runner_ref = Arc::clone(&runner);
+        struct SharedFakeRunner(Arc<FakeRunner>);
+        impl CommandRunner for SharedFakeRunner {
+            async fn execute_cancellable(
+                &self,
+                id: &str,
+                cmd: &CommandBody,
+                cancel: Option<&watch::Receiver<bool>>,
+            ) -> CommandExecutionResult {
+                self.0.execute_cancellable(id, cmd, cancel).await
+            }
+            async fn execute_confirmable(
+                &self,
+                id: &str,
+                cmd: &CommandBody,
+                cancel: Option<&watch::Receiver<bool>>,
+                approvals: &[InputApproval],
+            ) -> InputOutcome {
+                self.0.execute_confirmable(id, cmd, cancel, approvals).await
+            }
+            async fn cancel_owned_input(&self) {
+                self.0.cancel_owned_input().await;
+            }
+            async fn release_all(&self) -> std::result::Result<(), PlatformError> {
+                self.0.release_all().await
+            }
+            async fn shutdown(&self) -> std::result::Result<(), PlatformError> {
+                self.0.shutdown().await
+            }
+        }
+
+        // Batch 1 holds a modifier key; its result send stalls on `result_gate`.
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![ready_update("hold-1", parse_dsl_line("hold shift").unwrap())],
+            })
+            .await
+            .unwrap();
+
+        let overlay = OverlayState::new();
+        let driver = tokio::spawn(async move {
+            let shared = SharedFakeRunner(runner_ref);
+            run_managed_session(
+                &mut session,
+                &shared,
+                &overlay,
+                None,
+                None,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig::default(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        // Wait until `send_batch_reports_driving` is actively blocked on `result_gate`.
+        tokio::time::timeout(Duration::from_secs(2), results_rx.wait_for(|&n| n >= 1)).await.unwrap().unwrap();
+        assert_eq!(runner.release_calls.load(Ordering::SeqCst), 0);
+
+        // Queue a follow-up batch and a safety denial while the result send is still stalled.
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(2),
+                updates: vec![ready_update("click-2", parse_dsl_line("click").unwrap())],
+            })
+            .await
+            .unwrap();
+        ev_tx
+            .send(ServerEvent::ComputerSafetyFinished {
+                check_id: Some("safety-send".into()),
+                outcome: SafetyOutcome::Blocked,
+                explanation: Some("blocked during result send".into()),
+            })
+            .await
+            .unwrap();
+
+        // Held inputs must be released immediately while `result_gate` is still held.
+        let released = tokio::time::timeout(Duration::from_secs(2), async {
+            while runner.release_calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(released.is_ok(), "safety denial during stalled send did not release held inputs promptly");
+
+        // Now release the send gate and verify the queued batch was suppressed.
+        let _ = result_release_tx.send(());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), driver).await.unwrap().unwrap().unwrap();
+
+        let executed = runner.executed.lock().unwrap();
+        assert_eq!(&*executed, &[CommandKind::Hold], "queued click must be suppressed after safety denial");
     }
 }

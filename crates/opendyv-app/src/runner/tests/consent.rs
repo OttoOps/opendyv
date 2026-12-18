@@ -145,7 +145,7 @@ impl Desk {
         .await
         .unwrap()
         .unwrap();
-        let mut sent = session.sent_results.into_inner().unwrap();
+        let mut sent = std::mem::take(&mut *session.sent_results.lock().unwrap());
         assert_eq!(sent.len(), 1);
         let results = sent.remove(0).1;
         let wire = format!("{results:?}");

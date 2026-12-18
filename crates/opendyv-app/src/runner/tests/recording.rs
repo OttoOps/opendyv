@@ -157,7 +157,7 @@ async fn record_finish_batch(
     .await
     .unwrap();
     let events = std::iter::from_fn(|| events.try_recv().ok()).collect();
-    let mut sent = session.sent_results.into_inner().unwrap();
+    let mut sent = std::mem::take(&mut *session.sent_results.lock().unwrap());
     assert_eq!(sent.len(), 1);
     (trace, events, sent.pop().unwrap().1)
 }

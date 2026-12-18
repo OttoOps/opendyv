@@ -252,3 +252,42 @@ async fn server_and_client_audio_clear_advance_epoch_and_filter_pre_clear_packet
     peer.shutdown().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn outbound_audio_diagnostics_report_gaps_and_webrtc_rtp_stats() {
+    let frames = encode_synthetic_opus_tone(440.0, 0.5, 4).unwrap();
+    let peer = MockPeer::new();
+    let server =
+        MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..MockConfig::default() }).await.unwrap();
+    let session = SkydiveSession::connect(&creds(), session_config(server.signaling_url(), true)).await.unwrap();
+    peer.wait_until(WAIT, |o| o.channel_opened).await.unwrap();
+
+    for (idx, opus) in frames.iter().enumerate() {
+        let gap = if idx == 2 { 3 } else { 0 };
+        session.push_audio_frame_with_gap(opus.clone(), MOCK_OPUS_FRAME_DURATION, gap).await.unwrap();
+    }
+    let seen = peer.wait_until(WAIT, |o| first_audio(o).is_some_and(|a| a.frames >= frames.len())).await.unwrap();
+    let decoded = first_audio(&seen).unwrap();
+    assert_eq!((decoded.frames, decoded.error_count), (frames.len(), 0));
+
+    let send = session.audio_send_diagnostics();
+    assert_eq!((send.successful_writes, send.gap_events, send.gap_packets), (4, 1, 3));
+
+    let transport = session.audio_transport_stats().await.expect("expected WebRTC outbound audio transport stats");
+    assert_eq!(transport.packets_sent, frames.len() as u64);
+    assert!(transport.bytes_sent > 0);
+
+    session.close().await.unwrap();
+    peer.shutdown().await;
+    server.shutdown().await;
+
+    // Without audio enabled, transport stats report `None`.
+    let peer2 = MockPeer::new();
+    let server2 =
+        MockServer::start(MockConfig { answerer: Arc::new(peer2.clone()), ..MockConfig::default() }).await.unwrap();
+    let session2 = SkydiveSession::connect(&creds(), session_config(server2.signaling_url(), false)).await.unwrap();
+    assert!(session2.audio_transport_stats().await.is_none());
+    session2.close().await.unwrap();
+    peer2.shutdown().await;
+    server2.shutdown().await;
+}

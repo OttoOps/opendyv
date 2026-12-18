@@ -203,6 +203,13 @@ impl SkydiveSession {
         self.peer.audio_send_diagnostics()
     }
 
+    /// Snapshots WebRTC outbound audio RTP and RTCP Receiver Report statistics for the local audio sender.
+    pub fn audio_transport_stats(
+        &self,
+    ) -> impl Future<Output = Option<crate::peer::AudioTransportStats>> + Send + use<> {
+        self.peer.audio_transport_stats()
+    }
+
     /// Takes the bounded receiver of depacketized inbound Opus audio packets from remote WebRTC tracks.
     /// Returns `None` if audio is disabled or the receiver has already been taken.
     pub fn take_audio_receiver(&mut self) -> Option<InboundAudioReceiver> {
@@ -288,28 +295,35 @@ impl SkydiveSession {
         }
     }
 
-    pub async fn send_text(&self, text: impl Into<String>) -> Result<(), TransceiverError> {
-        self.peer.send_event(&ClientEvent::text_prompt(text)).await
+    pub fn send_text<T: Into<String>>(
+        &self,
+        text: T,
+    ) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<T> {
+        self.peer.send_event(&ClientEvent::text_prompt(text))
     }
 
-    pub async fn send_command_results(
+    pub fn send_command_results(
         &self,
         _batch_seq: Option<u64>,
         results: Vec<CommandExecutionResult>,
-    ) -> Result<(), TransceiverError> {
-        self.peer.send_event(&ClientEvent::command_results(results)).await
+    ) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<> {
+        self.peer.send_event(&ClientEvent::command_results(results))
     }
 
-    pub async fn send_nack(&self, _batch_seq: Option<u64>, reason: impl Into<String>) -> Result<(), TransceiverError> {
-        self.peer.send_event(&ClientEvent::input_nack(reason)).await
+    pub fn send_nack<T: Into<String>>(
+        &self,
+        _batch_seq: Option<u64>,
+        reason: T,
+    ) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<T> {
+        self.peer.send_event(&ClientEvent::input_nack(reason))
     }
 
     pub fn clear_audio(&self) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<> {
         self.peer.send_event(&ClientEvent::AudioClear {})
     }
 
-    pub async fn send_event(&self, event: &ClientEvent) -> Result<(), TransceiverError> {
-        self.peer.send_event(event).await
+    pub fn send_event(&self, event: &ClientEvent) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<> {
+        self.peer.send_event(event)
     }
 
     pub fn push_video_frame(
