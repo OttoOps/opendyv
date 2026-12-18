@@ -153,13 +153,24 @@ trait Input {
     fn enforces_privacy(&self) -> bool {
         false
     }
+    fn needs_windows(&self) -> bool {
+        false
+    }
+    fn windows_taken_at(&self) -> Option<std::time::Instant> {
+        None
+    }
     fn check_screen(&self) -> Result<(), BlockReason> {
         Ok(())
     }
     fn check_target(&self, _rect: WindowRect, _check_focus: bool) -> Result<(), BlockReason> {
         Ok(())
     }
-    async fn wait_for_windows(&self, _after: std::time::Instant, _cancel: &watch::Receiver<bool>) {}
+    async fn wait_for_windows(&self, _after: std::time::Instant, _cancel: &watch::Receiver<bool>) -> bool {
+        false
+    }
+    async fn validate_text(&self, _text: &str, _cancel: &watch::Receiver<bool>) -> Result<()> {
+        Ok(())
+    }
     async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()>;
     async fn shutdown(&self) -> Result<()>;
 }
@@ -203,6 +214,14 @@ impl Input for Desktop {
         true
     }
 
+    fn needs_windows(&self) -> bool {
+        self.privacy.provider().needs_windows(std::time::Instant::now())
+    }
+
+    fn windows_taken_at(&self) -> Option<std::time::Instant> {
+        self.privacy.provider().windows_taken_at()
+    }
+
     fn check_screen(&self) -> Result<(), BlockReason> {
         self.privacy.provider().check_screen(&self.display, PROCEDURE_FPS)
     }
@@ -211,8 +230,16 @@ impl Input for Desktop {
         self.privacy.provider().check_target(&self.display, rect, check_focus, PROCEDURE_FPS)
     }
 
-    async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) {
-        wait_for_provider_windows(self.privacy.provider(), after, cancel).await;
+    async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
+        wait_for_provider_windows(self.privacy.provider(), after, cancel).await
+    }
+
+    async fn validate_text(&self, text: &str, cancel: &watch::Receiver<bool>) -> Result<()> {
+        if self.executor.validate_text_cancellable(text, Some(cancel)).await.is_err() {
+            ensure!(!*cancel.borrow(), "procedure cancelled");
+            bail!("desktop action failed");
+        }
+        Ok(())
     }
 
     async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
@@ -422,29 +449,50 @@ impl Session {
                 let expected = step.expected.as_ref().unwrap();
                 let baseline = Baseline::capture(expected, &self.values)?;
                 let target = step.target.as_ref().unwrap();
-                let Some(initial) = self.observe(observer).await else {
-                    bail!("paused - UI unavailable or scope changed")
-                };
-                let observed_at = std::time::Instant::now();
-                check_snapshot_display(&self.privacy, &mut observed_privacy, input, &initial).await?;
-                if let Err(reason) = check_screen_privacy(observed_privacy.as_ref(), input) {
-                    bail!("{reason}");
-                }
-                let control = initial.unique(target)?;
-                let target_rect = control.rect_on(&initial.display);
                 let check_focus = input.is_some() && matches!(step.action, Action::Type { .. });
                 if check_focus && let (Some(input), Some(sent_at)) = (input, last_input) {
                     input.wait_for_windows(sent_at + FOCUS_SETTLE, &self.cancel).await;
                     ensure!(!*self.cancel.borrow(), "procedure cancelled");
                 }
+                let Some(mut initial) = self.observe(observer).await else {
+                    bail!("paused - UI unavailable or scope changed")
+                };
+                let observed_at = std::time::Instant::now();
+                check_snapshot_display(&self.privacy, &mut observed_privacy, input, &initial).await?;
+                if input.is_none() || matches!(expected, Check::UiVisible { .. }) {
+                    let initial_after = last_input.map_or(observed_at, |sent| observed_at.max(sent + FOCUS_SETTLE));
+                    if let Err(reason) =
+                        ensure_windows_fresh(observed_privacy.as_ref(), input, initial_after, &self.cancel).await?
+                    {
+                        bail!("{reason}");
+                    }
+                }
+                if let Err(reason) = check_screen_privacy(observed_privacy.as_ref(), input) {
+                    bail!("{reason}");
+                }
+                let mut target_rect = initial.unique(target)?.rect_on(&initial.display);
                 let mut target_check = check_target_privacy(observed_privacy.as_ref(), input, target_rect, check_focus);
                 if check_focus
                     && matches!(target_check, Err(BlockReason::WindowTrackingUnavailable))
                     && let Some(input) = input
+                    && input.wait_for_windows(observed_at + FOCUS_SETTLE, &self.cancel).await
                 {
-                    input.wait_for_windows(observed_at + FOCUS_SETTLE, &self.cancel).await;
                     ensure!(!*self.cancel.borrow(), "procedure cancelled");
+                    let Some(refreshed) = self.observe(observer).await else {
+                        bail!("paused - UI unavailable or scope changed")
+                    };
+                    check_snapshot_display(&self.privacy, &mut observed_privacy, Some(input), &refreshed).await?;
+                    if let Err(reason) = input.check_screen() {
+                        bail!("{reason}");
+                    }
+                    for focused in refreshed.controls.iter().filter(|c| c.focused) {
+                        if let Err(reason) = input.check_target(focused.rect_on(&refreshed.display), true) {
+                            bail!("{reason}");
+                        }
+                    }
+                    target_rect = refreshed.unique(target)?.rect_on(&refreshed.display);
                     target_check = check_target_privacy(observed_privacy.as_ref(), Some(input), target_rect, true);
+                    initial = refreshed;
                 }
                 if let Err(reason) = target_check {
                     bail!("{reason}");
@@ -465,7 +513,7 @@ impl Session {
                     ensure!(!*self.cancel.borrow(), "procedure cancelled");
                     if command.kind == CommandKind::Text && input.enforces_privacy() {
                         let text = command.text.as_deref().unwrap_or("");
-                        let mut target_rect = control.rect_on(&initial.display);
+                        input.validate_text(text, &self.cancel).await?;
                         for (char_index, ch) in text.chars().enumerate() {
                             if char_index > 0 {
                                 let Some(state) = self.observe(observer).await else {
@@ -520,7 +568,18 @@ impl Session {
                         None
                     };
                     if let Some(state) = &state {
+                        let state_observed_at = std::time::Instant::now();
                         check_snapshot_display(&self.privacy, &mut observed_privacy, input, state).await?;
+                        if let Err(reason) = check_screen_privacy(observed_privacy.as_ref(), input) {
+                            bail!("{reason}");
+                        }
+                        let evidence_after =
+                            last_input.map_or(state_observed_at, |sent| state_observed_at.max(sent + FOCUS_SETTLE));
+                        if let Err(reason) =
+                            ensure_windows_fresh(observed_privacy.as_ref(), input, evidence_after, &self.cancel).await?
+                        {
+                            bail!("{reason}");
+                        }
                         if let Err(reason) = check_screen_privacy(observed_privacy.as_ref(), input) {
                             bail!("{reason}");
                         }
@@ -572,9 +631,15 @@ impl Session {
             ensure!(!*self.cancel.borrow(), "procedure cancelled");
             let state = if matches!(assertion, Check::UiVisible { .. }) { self.observe(observer).await } else { None };
             if let (Check::UiVisible { target }, Some(state)) = (assertion, state.as_ref()) {
+                let state_observed_at = std::time::Instant::now();
                 check_snapshot_display(&self.privacy, &mut observed_privacy, input, state).await?;
-                if let Err(reason) = check_screen_privacy(observed_privacy.as_ref(), input)
-                    .and_then(|()| check_visible_privacy(observed_privacy.as_ref(), input, state, target))
+                let evidence_after =
+                    last_input.map_or(state_observed_at, |sent| state_observed_at.max(sent + FOCUS_SETTLE));
+                if let Err(reason) =
+                    ensure_windows_fresh(observed_privacy.as_ref(), input, evidence_after, &self.cancel)
+                        .await?
+                        .and_then(|()| check_screen_privacy(observed_privacy.as_ref(), input))
+                        .and_then(|()| check_visible_privacy(observed_privacy.as_ref(), input, state, target))
                 {
                     if verifying {
                         report(format!("Check {} unverifiable - {reason}", index + 1));
@@ -630,19 +695,51 @@ async fn wait_for_provider_windows(
     provider: &opendyv_platform::PrivacyMaskProvider,
     after: std::time::Instant,
     cancel: &watch::Receiver<bool>,
-) {
+) -> bool {
     let deadline = after + staleness_limit(PROCEDURE_FPS);
     let mut cancel = cancel.clone();
+    let mut waited = false;
     while provider.windows_taken_at().is_some_and(|taken| taken < after)
         && std::time::Instant::now() < deadline
         && !*cancel.borrow()
     {
+        waited = true;
         tokio::select! {
             biased;
             _ = cancel.wait_for(|stop| *stop) => break,
             _ = sleep(Duration::from_millis(15)) => {}
         }
     }
+    waited
+}
+
+async fn ensure_windows_fresh(
+    observed: Option<&(DisplayInfo, SessionPrivacy)>,
+    input: Option<&impl Input>,
+    after: std::time::Instant,
+    cancel: &watch::Receiver<bool>,
+) -> Result<std::result::Result<(), BlockReason>> {
+    let needs_windows = match (input, observed) {
+        (Some(input), _) => input.needs_windows(),
+        (None, Some((_, privacy))) => privacy.provider().needs_windows(std::time::Instant::now()),
+        (None, None) => false,
+    };
+    if !needs_windows {
+        return Ok(Ok(()));
+    }
+    let taken = match (input, observed) {
+        (Some(input), _) => {
+            input.wait_for_windows(after, cancel).await;
+            input.windows_taken_at()
+        }
+        (None, Some((_, privacy))) => {
+            wait_for_provider_windows(privacy.provider(), after, cancel).await;
+            privacy.provider().windows_taken_at()
+        }
+        (None, None) => None,
+    };
+    ensure!(!*cancel.borrow(), "procedure cancelled");
+    if taken.is_some_and(|t| t >= after) { Ok(Ok(())) } else { Ok(Err(BlockReason::WindowTrackingUnavailable)) }
 }
 
 fn check_screen_privacy(

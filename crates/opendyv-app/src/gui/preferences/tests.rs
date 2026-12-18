@@ -1029,6 +1029,76 @@ fn procedure_privacy_excludes_renamed_cli_rules_and_regions() {
         .expect("validating GUI procedure options with colliding CLI IDs must succeed");
 }
 
+#[test]
+fn reopening_disconnected_preferences_preserves_or_rejects_pending_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cfg").join("preferences.json");
+    let baseline = Preferences::default();
+    baseline.save(&path).unwrap();
+    let cli = CliPrivacy::default();
+    let masks = Arc::new(LauncherMasks::default());
+    let mut panel = Panel::loaded(path.clone(), &cli, None, Arc::clone(&masks));
+
+    // Create a failed persistent save and move it into `panel.drafts` via `bind(None)`.
+    let lock = path.with_file_name("preferences.lock");
+    let _ = std::fs::remove_file(&lock);
+    std::fs::create_dir(&lock).unwrap();
+    let unsaved_rule = AppRule {
+        enabled: true,
+        id: "unsaved-deny-notes".into(),
+        label: "UnsavedNotes".into(),
+        mode: RuleMode::Deny,
+        matcher: AppMatch { app_id: Some("org.example.UnsavedNotes".into()), ..AppMatch::default() },
+        scope: RuleScope::Persistent,
+    };
+    panel
+        .editor
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .apply(&cli, ProfileEdit::Policy(PolicyEdit::AddAppRule(unsaved_rule)))
+        .unwrap();
+    panel.bind(None);
+    assert!(panel.editor.is_none());
+    assert_eq!(panel.drafts.len(), 1);
+
+    // Case 1: Reopening disconnected Preferences while disk still matches the draft's baseline
+    // restores the draft into the editor so the next procedure keeps the unsaved deny rule.
+    let editor = Editor::load_with_drafts(path.clone(), &cli, None, &masks, &mut panel.drafts).unwrap();
+    assert!(panel.drafts.is_empty());
+    assert!(editor.unsaved_from.is_some());
+    panel.editor = Some(Ok(editor));
+    let effective = panel
+        .procedure_privacy_at(
+            crate::preferences::PrivacyOptions {
+                launcher_masks: Some(Arc::clone(&masks)),
+                ..crate::preferences::PrivacyOptions::default()
+            },
+            Some(&path),
+        )
+        .unwrap();
+    let ids: Vec<String> =
+        effective.policy_handle().unwrap().load().policy().app_rules.iter().map(|r| r.id.clone()).collect();
+    assert!(ids.contains(&"unsaved-deny-notes".into()), "missing restored unsaved rule: {ids:?}");
+
+    // Case 2: Move draft back to `panel.drafts`, modify disk externally, then reopen disconnected
+    // Preferences. Because disk diverged, the pending draft stays queued alongside the disk editor
+    // and launching a procedure must fail closed instead of silently bypassing the pending draft.
+    panel.bind(None);
+    assert_eq!(panel.drafts.len(), 1);
+    std::fs::remove_dir(&lock).unwrap();
+    let mut external = baseline;
+    external.profiles.entry(PrivacyProfile::Default).or_default().shields.mask_self = true;
+    external.save(&path).unwrap();
+    let editor = Editor::load_with_drafts(path.clone(), &cli, None, &masks, &mut panel.drafts).unwrap();
+    assert!(editor.unsaved_from.is_none());
+    assert_eq!(panel.drafts.len(), 1, "conflicting draft must stay queued");
+    panel.editor = Some(Ok(editor));
+    let err = panel.procedure_privacy_at(crate::preferences::PrivacyOptions::default(), Some(&path)).unwrap_err();
+    assert!(err.to_string().contains("Unsaved privacy preferences conflict"), "{err}");
+}
+
 mod pending {
     use super::*;
     use opendyv_platform::{
