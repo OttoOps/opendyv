@@ -816,10 +816,17 @@ pub enum OpaqueMaskMode {
     OpaqueOrFullFiducial { allowed_label_boxes: Vec<PixelBox>, pattern: Pattern, tolerance: u8, saw_fiducial: bool },
     /// Reverse transition mode while re-engaging an output-wide shield (for example bringing an
     /// unowned decoy back onto a Sway workspace under App Lens): pre-move frames must match the
-    /// full unmasked fiducial grid (`160/160` cells), and once the shield engages, every
-    /// subsequent frame must strictly satisfy [`assert_opaque_masked_output`] without partial
-    /// leaks or regressions back to unshielded pixels.
-    FullFiducialToOpaque { allowed_label_boxes: Vec<PixelBox>, pattern: Pattern, tolerance: u8, saw_opaque: bool },
+    /// full unmasked fiducial grid (`160/160` cells) and are only accepted while
+    /// `fiducial_cutoff_at` is unset or `decoded.first_rtp_at <= cutoff`; once the shield engages
+    /// (or once `first_rtp_at > cutoff`), every frame must strictly satisfy
+    /// [`assert_opaque_masked_output`] without partial leaks, delayed shielding, or regressions.
+    FullFiducialToOpaque {
+        allowed_label_boxes: Vec<PixelBox>,
+        pattern: Pattern,
+        tolerance: u8,
+        saw_opaque: bool,
+        fiducial_cutoff_at: Option<Instant>,
+    },
 }
 
 /// Reusable per-frame privacy guard wired into [`crate::mock::MockPeer::inspecting_frames`].
@@ -831,6 +838,7 @@ pub struct ProtectedVideoGuard {
     checked_frames: Arc<AtomicUsize>,
     checked_keyframes: Arc<AtomicUsize>,
     checked_opaque_frames: Arc<AtomicUsize>,
+    last_frame_rtp_at: Arc<Mutex<Option<Instant>>>,
     opaque_mask_mode: Arc<Mutex<Option<OpaqueMaskMode>>>,
 }
 
@@ -841,6 +849,7 @@ impl ProtectedVideoGuard {
             checked_frames: Arc::new(AtomicUsize::new(0)),
             checked_keyframes: Arc::new(AtomicUsize::new(0)),
             checked_opaque_frames: Arc::new(AtomicUsize::new(0)),
+            last_frame_rtp_at: Arc::new(Mutex::new(None)),
             opaque_mask_mode: Arc::new(Mutex::new(None)),
         }
     }
@@ -866,14 +875,26 @@ impl ProtectedVideoGuard {
         *self.opaque_mask_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
+    /// Sets the RTP arrival cutoff on an active [`OpaqueMaskMode::FullFiducialToOpaque`] transition
+    /// (preserving `saw_opaque`). Any frame transmitted after `cutoff` (`first_rtp_at > cutoff`)
+    /// must already be opaque-shielded and may not remain an unmasked fiducial frame.
+    pub fn set_reshield_cutoff(&self, cutoff: Instant) {
+        let mut guard = self.opaque_mask_mode.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(OpaqueMaskMode::FullFiducialToOpaque { fiducial_cutoff_at, .. }) = guard.as_mut() {
+            *fiducial_cutoff_at = Some(cutoff);
+        }
+    }
+
     pub fn inspector(&self) -> VideoFrameInspector {
         let allowed_dims = Arc::clone(&self.allowed_dims);
         let checked_frames = Arc::clone(&self.checked_frames);
         let checked_keyframes = Arc::clone(&self.checked_keyframes);
         let checked_opaque_frames = Arc::clone(&self.checked_opaque_frames);
+        let last_frame_rtp_at = Arc::clone(&self.last_frame_rtp_at);
         let opaque_mask_mode = Arc::clone(&self.opaque_mask_mode);
         Arc::new(move |decoded: &DecodedVideoFrame<'_>| {
             checked_frames.fetch_add(1, Ordering::AcqRel);
+            *last_frame_rtp_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(decoded.first_rtp_at);
             if decoded.is_idr {
                 checked_keyframes.fetch_add(1, Ordering::AcqRel);
             }
@@ -917,15 +938,32 @@ impl ProtectedVideoGuard {
                         );
                     }
                 }
-                Some(OpaqueMaskMode::FullFiducialToOpaque { allowed_label_boxes, pattern, tolerance, saw_opaque }) => {
+                Some(OpaqueMaskMode::FullFiducialToOpaque {
+                    allowed_label_boxes,
+                    pattern,
+                    tolerance,
+                    saw_opaque,
+                    fiducial_cutoff_at,
+                }) => {
                     if *saw_opaque {
                         checked_opaque_frames.fetch_add(1, Ordering::AcqRel);
                         assert_opaque_masked_output(decoded.rgb, allowed_label_boxes).with_context(frame_ctx)?;
                     } else if assert_opaque_masked_output(decoded.rgb, allowed_label_boxes).is_ok() {
                         *saw_opaque = true;
                         checked_opaque_frames.fetch_add(1, Ordering::AcqRel);
-                    } else if assert_full_fiducial_cells(decoded.rgb, pattern, *tolerance).is_ok() {
-                        // Frame captured before the unowned window entered the workspace.
+                    } else if fiducial_cutoff_at.is_none_or(|cutoff| decoded.first_rtp_at <= cutoff)
+                        && assert_full_fiducial_cells(decoded.rgb, pattern, *tolerance).is_ok()
+                    {
+                        // Frame transmitted before the unowned window became visible on the workspace.
+                    } else if let Some(cutoff) = *fiducial_cutoff_at
+                        && decoded.first_rtp_at > cutoff
+                    {
+                        let opaque_err = assert_opaque_masked_output(decoded.rgb, allowed_label_boxes).unwrap_err();
+                        anyhow::bail!(
+                            "{}: frame transmitted +{:?} after decoy became visible was not opaque-shielded ({opaque_err})",
+                            frame_ctx(),
+                            decoded.first_rtp_at.saturating_duration_since(cutoff),
+                        );
                     } else {
                         let fiducial_err = assert_full_fiducial_cells(decoded.rgb, pattern, *tolerance).unwrap_err();
                         let opaque_err = assert_opaque_masked_output(decoded.rgb, allowed_label_boxes).unwrap_err();
@@ -951,6 +989,11 @@ impl ProtectedVideoGuard {
 
     pub fn checked_opaque_frames(&self) -> usize {
         self.checked_opaque_frames.load(Ordering::Acquire)
+    }
+
+    /// Monotonic `first_rtp_at` timestamp of the most recently inspected decoded frame, if any.
+    pub fn last_frame_rtp_at(&self) -> Option<Instant> {
+        *self.last_frame_rtp_at.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Verifies that the peer's video track drained completely through OpenH264 with zero
@@ -1241,7 +1284,7 @@ mod tests {
         }));
         let inspector = guard.inspector();
 
-        let check_rgba = |rgba: &[u8]| -> Result<()> {
+        let check_rgba_at = |rgba: &[u8], first_rtp_at: Instant| -> Result<()> {
             let mut encoder =
                 Encoder::with_api_config(OpenH264API::from_source(), EncoderConfig::new().skip_frames(false)).unwrap();
             let mut yuv = YUVBuffer::new(w, h);
@@ -1253,7 +1296,7 @@ mod tests {
             let view = DecodedVideoFrame {
                 index: 1,
                 is_idr: true,
-                first_rtp_at: Instant::now(),
+                first_rtp_at,
                 width: w,
                 height: h,
                 mean_luma: 0.0,
@@ -1262,6 +1305,7 @@ mod tests {
             };
             inspector(&view)
         };
+        let check_rgba = |rgba: &[u8]| -> Result<()> { check_rgba_at(rgba, Instant::now()) };
 
         let black = vec![0u8; w * h * 4];
         let fiducial = fiducial_rgba(w as u32, h as u32);
@@ -1320,22 +1364,29 @@ mod tests {
         assert!(check_rgba(&off_center_partial).is_err());
         assert!(check_rgba(&black).is_err());
 
-        // Reverse transition (`FullFiducialToOpaque`) must accept clean fiducial -> opaque,
-        // reject any partial non-magenta frame during transition, and reject regressing back to
-        // unshielded fiducial once opaque.
+        // Reverse transition (`FullFiducialToOpaque`) must accept clean fiducial before cutoff,
+        // reject any partial non-magenta frame during transition, reject a full-fiducial frame
+        // transmitted AFTER `fiducial_cutoff_at`, and reject regressing back to unshielded
+        // fiducial once opaque.
+        let cutoff = Instant::now();
         guard.set_opaque_mask_mode(Some(OpaqueMaskMode::FullFiducialToOpaque {
             allowed_label_boxes: vec![label_box],
             pattern: Pattern::new(w as u32, h as u32).unwrap(),
             tolerance: 32,
             saw_opaque: false,
+            fiducial_cutoff_at: None,
         }));
-        check_rgba(&fiducial).unwrap();
-        assert!(check_rgba(&partial_leak).is_err());
-        assert!(check_rgba(&off_center_partial).is_err());
-        check_rgba(&black).unwrap();
-        check_rgba(&black).unwrap();
-        assert!(check_rgba(&fiducial).is_err());
-        assert!(check_rgba(&partial_leak).is_err());
+        check_rgba_at(&fiducial, cutoff).unwrap();
+        assert!(check_rgba_at(&partial_leak, cutoff).is_err());
+        assert!(check_rgba_at(&off_center_partial, cutoff).is_err());
+        guard.set_reshield_cutoff(cutoff);
+        // Pre-cutoff fiducial frame is still accepted; post-cutoff fiducial frame fails!
+        check_rgba_at(&fiducial, cutoff).unwrap();
+        assert!(check_rgba_at(&fiducial, cutoff + std::time::Duration::from_millis(1)).is_err());
+        check_rgba_at(&black, cutoff + std::time::Duration::from_millis(2)).unwrap();
+        check_rgba_at(&black, cutoff + std::time::Duration::from_millis(3)).unwrap();
+        assert!(check_rgba_at(&fiducial, cutoff).is_err());
+        assert!(check_rgba_at(&partial_leak, cutoff + std::time::Duration::from_millis(4)).is_err());
 
         // Also confirm real OpenH264-encoded 1280x720 and 640x360 full fiducial frames pass.
         for (fw, fh) in [(1280u32, 720u32), (640u32, 360u32)] {
