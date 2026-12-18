@@ -60,3 +60,19 @@ name = "opendyv-platform"
 release = true
 git_only = true
 version_group = "opendyv"
+
+# Rebase merges land every review-round fix on `main`. The first two parsers
+# keep them out of CHANGELOG.md; custom parsers replace release-plz's
+# defaults, so the Keep a Changelog groups are restated after them.
+[changelog]
+commit_parsers = [
+  { message = '(?i)^.*\bround[- ]?\d+\b', skip = true },
+  { message = '(?i)^.*\breview findings\b', skip = true },
+  { message = "^feat", group = "added" },
+  { message = "^changed", group = "changed" },
+  { message = "^deprecated", group = "deprecated" },
+  { message = "^removed", group = "removed" },
+  { message = "^fix", group = "fixed" },
+  { message = "^security", group = "security" },
+  { message = ".*", group = "other" },
+]
