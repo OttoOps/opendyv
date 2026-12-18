@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use opendyv_platform::{
-    DesktopCommandExecutor, DisplayCoordinateSpace, DisplayInfo, ExecutorConfig, OverlayState, detect_display_server,
-    detect_input_backend, list_displays_detailed,
+    BlockReason, DesktopCommandExecutor, DisplayCoordinateSpace, DisplayInfo, ExecutorConfig, FOCUS_SETTLE,
+    OverlayState, WindowRect, detect_display_server, detect_input_backend, list_displays_detailed, staleness_limit,
 };
 use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
 use serde::Deserialize;
@@ -17,6 +17,10 @@ use uuid::Uuid;
 
 use super::evidence::{Finding, inspect};
 use super::{Action, Bindings, Check, MAX_BYTES, Outcome, Procedure, Step, Target};
+use crate::preferences::PrivacyOptions;
+use crate::runner::SessionPrivacy;
+
+const PROCEDURE_FPS: u32 = 4;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +35,17 @@ struct Control {
     focused: bool,
     #[serde(default)]
     owns_center: bool,
+}
+
+impl Control {
+    fn rect_on(&self, display: &DisplayInfo) -> WindowRect {
+        WindowRect::new(
+            display.x.saturating_add(i32::try_from(self.x).unwrap_or(i32::MAX)),
+            display.y.saturating_add(i32::try_from(self.y).unwrap_or(i32::MAX)),
+            self.width,
+            self.height,
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -135,6 +150,16 @@ impl Observer for Option<u16> {
 
 trait Input {
     fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace);
+    fn enforces_privacy(&self) -> bool {
+        false
+    }
+    fn check_screen(&self) -> Result<(), BlockReason> {
+        Ok(())
+    }
+    fn check_target(&self, _rect: WindowRect, _check_focus: bool) -> Result<(), BlockReason> {
+        Ok(())
+    }
+    async fn wait_for_windows(&self, _after: std::time::Instant, _cancel: &watch::Receiver<bool>) {}
     async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()>;
     async fn shutdown(&self) -> Result<()>;
 }
@@ -143,25 +168,28 @@ struct Desktop {
     display: DisplayInfo,
     space: DisplayCoordinateSpace,
     executor: DesktopCommandExecutor,
+    privacy: SessionPrivacy,
 }
 
 impl Desktop {
-    fn open(overlay: Arc<OverlayState>, private_text: bool) -> Result<Self> {
+    async fn open(overlay: Arc<OverlayState>, private_text: bool, privacy: PrivacyOptions) -> Result<Self> {
         let backend = detect_input_backend(detect_display_server());
         let discovery = list_displays_detailed()?;
         let display = discovery.primary_for_input_backend(backend)?;
         let space = discovery.coordinate_space;
+        let bound = SessionPrivacy::bind_for_procedure(&privacy, privacy.tracker(), &display, PROCEDURE_FPS).await?;
         let config = ExecutorConfig {
             display: display.clone(),
             dry_run: false,
             force_backend: Some(backend),
             ghost: None,
-            privacy: None,
+            privacy: Some(bound.input(PROCEDURE_FPS)),
         };
         Ok(Self {
             display,
             space,
             executor: DesktopCommandExecutor::new_with_text_privacy(config, overlay, private_text)?,
+            privacy: bound,
         })
     }
 }
@@ -171,8 +199,28 @@ impl Input for Desktop {
         (&self.display, self.space)
     }
 
+    fn enforces_privacy(&self) -> bool {
+        true
+    }
+
+    fn check_screen(&self) -> Result<(), BlockReason> {
+        self.privacy.provider().check_screen(&self.display, PROCEDURE_FPS)
+    }
+
+    fn check_target(&self, rect: WindowRect, check_focus: bool) -> Result<(), BlockReason> {
+        self.privacy.provider().check_target(&self.display, rect, check_focus, PROCEDURE_FPS)
+    }
+
+    async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) {
+        wait_for_provider_windows(self.privacy.provider(), after, cancel).await;
+    }
+
     async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
         let result = self.executor.execute_cancellable("procedure", &command, Some(cancel)).await;
+        if let Some(line) = crate::runner::refusal_line(&command.kind, &result, &self.executor.block_detail()) {
+            eprintln!("{line}");
+            bail!("{}", result.error.as_deref().unwrap_or("blocked_by_privacy_policy"));
+        }
         ensure!(result.ok, "desktop action failed");
         Ok(())
     }
@@ -197,6 +245,7 @@ pub(crate) struct Session {
     pub values: Bindings,
     pub ui_port: Option<u16>,
     pub scope: String,
+    pub privacy: PrivacyOptions,
     pub overlay: Arc<OverlayState>,
     pub canvas: watch::Sender<(u32, u32)>,
     pub cancel: watch::Receiver<bool>,
@@ -258,13 +307,14 @@ impl Session {
         self.execute(&mut observer, report, consent, Desktop::open).await
     }
 
-    async fn execute<I: Input>(
+    async fn execute<I: Input, F: Future<Output = Result<I>>>(
         &mut self,
         observer: &mut impl Observer,
         mut report: impl FnMut(String),
         consent: impl Future<Output = bool>,
-        open: impl FnOnce(Arc<OverlayState>, bool) -> Result<I>,
+        open: impl FnOnce(Arc<OverlayState>, bool, PrivacyOptions) -> F,
     ) -> Result<()> {
+        SessionPrivacy::validate_options(&self.privacy)?;
         self.procedure.review()?;
         if self.ui_port.is_some() && !matches!(self.mode, Mode::DryRun) {
             ensure!(
@@ -336,7 +386,7 @@ impl Session {
                     ensure!(self.ui_port.is_some(), "live control requires a trusted UI observer");
                     report(format!("Live control scope {:?}", self.scope));
                     ensure!(consent.await && !*self.cancel.borrow(), "live control denied");
-                    let input = desktop.insert(open(self.overlay.clone(), private_text)?);
+                    let input = desktop.insert(open(self.overlay.clone(), private_text, self.privacy.clone()).await?);
                     // Wait for backend setup (including portal consent) before sampling the first target.
                     input.send(CommandBody::empty(CommandKind::Release), &self.cancel).await?;
                 }
@@ -358,6 +408,8 @@ impl Session {
         input: Option<&impl Input>,
     ) -> Result<()> {
         let mut outcomes = Vec::new();
+        let mut observed_privacy: Option<(DisplayInfo, SessionPrivacy)> = None;
+        let mut last_input: Option<std::time::Instant> = None;
         let verifying = matches!(self.mode, Mode::Verify);
         let baselines = self
             .procedure
@@ -373,8 +425,34 @@ impl Session {
                 let Some(initial) = self.observe(observer).await else {
                     bail!("paused - UI unavailable or scope changed")
                 };
+                let observed_at = std::time::Instant::now();
+                check_snapshot_display(&self.privacy, &mut observed_privacy, input, &initial).await?;
+                if let Err(reason) = check_screen_privacy(observed_privacy.as_ref(), input) {
+                    bail!("{reason}");
+                }
+                let control = initial.unique(target)?;
+                let target_rect = control.rect_on(&initial.display);
+                let check_focus = input.is_some() && matches!(step.action, Action::Type { .. });
+                if check_focus && let (Some(input), Some(sent_at)) = (input, last_input) {
+                    input.wait_for_windows(sent_at + FOCUS_SETTLE, &self.cancel).await;
+                    ensure!(!*self.cancel.borrow(), "procedure cancelled");
+                }
+                let mut target_check = check_target_privacy(observed_privacy.as_ref(), input, target_rect, check_focus);
+                if check_focus
+                    && matches!(target_check, Err(BlockReason::WindowTrackingUnavailable))
+                    && let Some(input) = input
+                {
+                    input.wait_for_windows(observed_at + FOCUS_SETTLE, &self.cancel).await;
+                    ensure!(!*self.cancel.borrow(), "procedure cancelled");
+                    target_check = check_target_privacy(observed_privacy.as_ref(), Some(input), target_rect, true);
+                }
+                if let Err(reason) = target_check {
+                    bail!("{reason}");
+                }
                 if let Check::UiVisible { target: post } = expected {
-                    initial.unique(target)?;
+                    if let Err(reason) = check_visible_privacy(observed_privacy.as_ref(), input, &initial, post) {
+                        bail!("{reason}");
+                    }
                     ensure!(
                         initial.matches(post).next().is_none(),
                         "paused - step {} expected state is already visible, restore the initial state",
@@ -383,13 +461,46 @@ impl Session {
                 }
                 let mut highlight = None;
                 if let Some(input) = input {
-                    ensure!(
-                        input.display() == (&initial.display, initial.coordinate_space),
-                        "paused - display changed"
-                    );
                     let command = initial.command(step, &self.values)?;
                     ensure!(!*self.cancel.borrow(), "procedure cancelled");
-                    input.send(command, &self.cancel).await?;
+                    if command.kind == CommandKind::Text && input.enforces_privacy() {
+                        let text = command.text.as_deref().unwrap_or("");
+                        let mut target_rect = control.rect_on(&initial.display);
+                        for (char_index, ch) in text.chars().enumerate() {
+                            if char_index > 0 {
+                                let Some(state) = self.observe(observer).await else {
+                                    bail!("paused - UI unavailable or scope changed")
+                                };
+                                check_snapshot_display(&self.privacy, &mut observed_privacy, Some(input), &state)
+                                    .await?;
+                                if let Err(reason) = input.check_screen() {
+                                    bail!("{reason}");
+                                }
+                                for focused in state.controls.iter().filter(|c| c.focused) {
+                                    if let Err(reason) = input.check_target(focused.rect_on(&state.display), true) {
+                                        bail!("{reason}");
+                                    }
+                                }
+                                let current = state.unique(target)?;
+                                ensure!(
+                                    current.focused && state.controls.iter().filter(|c| c.focused).count() == 1,
+                                    "paused - text target lacks unique focus"
+                                );
+                                target_rect = current.rect_on(&state.display);
+                            }
+                            if let Err(reason) = input.check_target(target_rect, true) {
+                                bail!("{reason}");
+                            }
+                            ensure!(!*self.cancel.borrow(), "procedure cancelled");
+                            let mut piece = CommandBody::empty(CommandKind::Text);
+                            piece.text = Some(ch.to_string());
+                            input.send(piece, &self.cancel).await?;
+                            last_input = Some(std::time::Instant::now());
+                        }
+                    } else {
+                        input.send(command, &self.cancel).await?;
+                        last_input = Some(std::time::Instant::now());
+                    }
                 } else {
                     let label = describe(step, index);
                     self.overlay.clear();
@@ -408,8 +519,24 @@ impl Session {
                     } else {
                         None
                     };
+                    if let Some(state) = &state {
+                        check_snapshot_display(&self.privacy, &mut observed_privacy, input, state).await?;
+                        if let Err(reason) = check_screen_privacy(observed_privacy.as_ref(), input) {
+                            bail!("{reason}");
+                        }
+                    }
                     if input.is_none() {
                         let Some(state) = &state else { bail!("paused - UI observer unavailable") };
+                        if let Ok(control) = state.unique(target)
+                            && let Err(reason) = check_target_privacy(
+                                observed_privacy.as_ref(),
+                                input,
+                                control.rect_on(&state.display),
+                                false,
+                            )
+                        {
+                            bail!("{reason}");
+                        }
                         self.canvas.send_replace((state.display.width, state.display.height));
                         let position = state.highlight(target, &self.overlay).ok();
                         if highlight != position {
@@ -418,6 +545,11 @@ impl Session {
                             }
                             highlight = position;
                         }
+                    }
+                    if let (Check::UiVisible { target: post }, Some(state)) = (expected, state.as_ref())
+                        && let Err(reason) = check_visible_privacy(observed_privacy.as_ref(), input, state, post)
+                    {
+                        bail!("{reason}");
                     }
                     let result = baseline.evaluate(expected, &self.values, state.as_ref());
                     if result.0 == Outcome::Passed {
@@ -439,6 +571,19 @@ impl Session {
         for (index, assertion) in self.procedure.checks().iter().enumerate() {
             ensure!(!*self.cancel.borrow(), "procedure cancelled");
             let state = if matches!(assertion, Check::UiVisible { .. }) { self.observe(observer).await } else { None };
+            if let (Check::UiVisible { target }, Some(state)) = (assertion, state.as_ref()) {
+                check_snapshot_display(&self.privacy, &mut observed_privacy, input, state).await?;
+                if let Err(reason) = check_screen_privacy(observed_privacy.as_ref(), input)
+                    .and_then(|()| check_visible_privacy(observed_privacy.as_ref(), input, state, target))
+                {
+                    if verifying {
+                        report(format!("Check {} unverifiable - {reason}", index + 1));
+                        outcomes.push(Outcome::Unverifiable);
+                        continue;
+                    }
+                    bail!("{reason}");
+                }
+            }
             let result = baselines[index].evaluate(assertion, &self.values, state.as_ref());
             report(format!("Check {} {result}", index + 1));
             outcomes.push(result.0);
@@ -456,6 +601,88 @@ impl Session {
         }
         Ok(())
     }
+}
+
+async fn check_snapshot_display(
+    options: &PrivacyOptions,
+    observed: &mut Option<(DisplayInfo, SessionPrivacy)>,
+    input: Option<&impl Input>,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    if let Some(input) = input {
+        ensure!(input.display() == (&snapshot.display, snapshot.coordinate_space), "paused - display changed");
+        return Ok(());
+    }
+    let bound_display = match observed {
+        Some((display, _)) => display,
+        None => {
+            let bound =
+                SessionPrivacy::bind_for_procedure(options, options.tracker(), &snapshot.display, PROCEDURE_FPS)
+                    .await?;
+            &observed.insert((snapshot.display.clone(), bound)).0
+        }
+    };
+    ensure!(*bound_display == snapshot.display, "paused - display changed");
+    Ok(())
+}
+
+async fn wait_for_provider_windows(
+    provider: &opendyv_platform::PrivacyMaskProvider,
+    after: std::time::Instant,
+    cancel: &watch::Receiver<bool>,
+) {
+    let deadline = after + staleness_limit(PROCEDURE_FPS);
+    let mut cancel = cancel.clone();
+    while provider.windows_taken_at().is_some_and(|taken| taken < after)
+        && std::time::Instant::now() < deadline
+        && !*cancel.borrow()
+    {
+        tokio::select! {
+            biased;
+            _ = cancel.wait_for(|stop| *stop) => break,
+            _ = sleep(Duration::from_millis(15)) => {}
+        }
+    }
+}
+
+fn check_screen_privacy(
+    observed: Option<&(DisplayInfo, SessionPrivacy)>,
+    input: Option<&impl Input>,
+) -> Result<(), BlockReason> {
+    if let Some(input) = input {
+        return input.check_screen();
+    }
+    if let Some((display, privacy)) = observed {
+        return privacy.provider().check_screen(display, PROCEDURE_FPS);
+    }
+    Ok(())
+}
+
+fn check_target_privacy(
+    observed: Option<&(DisplayInfo, SessionPrivacy)>,
+    input: Option<&impl Input>,
+    rect: WindowRect,
+    check_focus: bool,
+) -> Result<(), BlockReason> {
+    if let Some(input) = input {
+        return input.check_target(rect, check_focus);
+    }
+    if let Some((display, privacy)) = observed {
+        return privacy.provider().check_target(display, rect, check_focus, PROCEDURE_FPS);
+    }
+    Ok(())
+}
+
+fn check_visible_privacy(
+    observed: Option<&(DisplayInfo, SessionPrivacy)>,
+    input: Option<&impl Input>,
+    snapshot: &Snapshot,
+    target: &Target,
+) -> Result<(), BlockReason> {
+    for control in snapshot.matches(target) {
+        check_target_privacy(observed, input, control.rect_on(&snapshot.display), false)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

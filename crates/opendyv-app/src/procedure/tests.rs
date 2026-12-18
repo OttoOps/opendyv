@@ -287,3 +287,46 @@ fn task_finish_cannot_replace_a_clean_end_or_hide_a_failed_action() {
         assert!(trace.draft().is_err());
     }
 }
+
+#[test]
+fn privacy_audit_refusals_invalidate_trace_and_never_leak_metadata() {
+    use crate::runner::PrivacyAction;
+    use opendyv_platform::InputGate;
+
+    // A refused privacy audit invalidates the trace even without a failed CommandResult.
+    let (trace, hooks) = session();
+    command(&hooks, 1, CommandKind::Click);
+    (hooks.observe)(SessionEvent::PrivacyAudit {
+        seq: 2,
+        kind: CommandKind::Click,
+        action: PrivacyAction::Refused("denied_app".into()),
+        label: Some("SensitiveVaultLabel".into()),
+        title: Some("TopSecret-Vault-Window-Title".into()),
+    });
+    command(&hooks, 3, CommandKind::Stop);
+    (hooks.observe)(SessionEvent::Ended { ok: true });
+    assert!(trace.draft().is_err());
+    let debug = format!("{trace:?}");
+    for secret in ["SensitiveVaultLabel", "TopSecret-Vault-Window-Title", "denied_app"] {
+        assert!(!debug.contains(secret), "trace leaked {secret}");
+    }
+
+    // An approved local confirmation ask leaves the trace valid and keeps label/title out of trace and draft.
+    let (trace, hooks) = session();
+    command(&hooks, 1, CommandKind::Click);
+    (hooks.observe)(SessionEvent::PrivacyAudit {
+        seq: 2,
+        kind: CommandKind::Text,
+        action: PrivacyAction::Asked(InputGate::ConfirmOnTerminalType),
+        label: Some("TerminalRuleLabel".into()),
+        title: Some("Private-Terminal-Title".into()),
+    });
+    command(&hooks, 2, CommandKind::Text);
+    command(&hooks, 3, CommandKind::Stop);
+    (hooks.observe)(SessionEvent::Ended { ok: true });
+    let json = trace.draft().unwrap().to_json().unwrap();
+    let combined = format!("{trace:?} {json}");
+    for secret in ["TerminalRuleLabel", "Private-Terminal-Title", "confirm_on_terminal_type"] {
+        assert!(!combined.contains(secret), "artifact leaked {secret}");
+    }
+}

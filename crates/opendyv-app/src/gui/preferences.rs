@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, bail};
 use eframe::egui;
 use opendyv_platform::privacy::{SecretPattern, SecretPatterns};
 use opendyv_platform::{
@@ -79,7 +79,11 @@ impl Panel {
                     None => None,
                 };
                 let masks = &self.masks;
-                match self.editor.get_or_insert_with(|| Editor::load(preferences_path()?, cli, live, masks)) {
+                let drafts = &mut self.drafts;
+                match self
+                    .editor
+                    .get_or_insert_with(|| Editor::load_with_drafts(preferences_path()?, cli, live, masks, drafts))
+                {
                     Ok(editor) => editor.ui(ui, cli),
                     Err(_) => {
                         ui.label("Cannot load privacy preferences. Check opendyv doctor and the launch flags.");
@@ -165,7 +169,11 @@ impl Panel {
             None => None,
         };
         let masks = &self.masks;
-        match self.editor.get_or_insert_with(|| Editor::load(preferences_path()?, cli, live.as_ref(), masks)) {
+        let drafts = &mut self.drafts;
+        match self
+            .editor
+            .get_or_insert_with(|| Editor::load_with_drafts(preferences_path()?, cli, live.as_ref(), masks, drafts))
+        {
             Ok(editor) => Access::Ready(Policy { editor, cli }),
             Err(_) => Access::Failed,
         }
@@ -180,6 +188,81 @@ impl Panel {
     /// The display the bound session captures.
     pub(super) fn session_display(&self) -> Option<DisplayInfo> {
         self.live.as_ref()?.get().map(|session| session.display.clone())
+    }
+
+    /// Effective privacy options for a procedure launched from the GUI: preserves any unsaved
+    /// persistent Preferences edits (when saving to disk failed and disk still matches the draft's
+    /// baseline) and any active session-only app rules or region masks currently held by the open
+    /// Preferences editor. Fails closed if an unsaved draft or editor is stale relative to disk.
+    pub(super) fn procedure_privacy(
+        &self,
+        base: crate::preferences::PrivacyOptions,
+    ) -> Result<crate::preferences::PrivacyOptions> {
+        let needs_disk_check = matches!(&self.editor, Some(Ok(editor)) if editor.unsaved_from.is_some())
+            || (!matches!(&self.editor, Some(Ok(_))) && !self.drafts.is_empty());
+        let path = needs_disk_check.then(preferences_path).transpose()?;
+        self.procedure_privacy_at(base, path.as_deref())
+    }
+
+    fn procedure_privacy_at(
+        &self,
+        mut base: crate::preferences::PrivacyOptions,
+        current_path: Option<&std::path::Path>,
+    ) -> Result<crate::preferences::PrivacyOptions> {
+        base.launcher_policy = None;
+        base.lens = None;
+        let verify_baseline = |path: &std::path::Path, baseline: &Preferences| -> Result<()> {
+            let Some(current_path) = current_path else {
+                bail!("Saved profile changed outside the launcher");
+            };
+            if path != current_path {
+                bail!("Saved profile changed outside the launcher");
+            }
+            let disk = Preferences::load(current_path)?.unwrap_or_default();
+            if !baseline.same_document(&disk) {
+                bail!("Saved profile changed outside the launcher");
+            }
+            Ok(())
+        };
+        if let Some(Ok(editor)) = &self.editor {
+            if let Some(baseline) = &editor.unsaved_from {
+                verify_baseline(&editor.path, baseline)?;
+                base.preferences = Some(editor.saved.clone());
+            }
+            let now = std::time::Instant::now();
+            let state = editor.handle.load();
+            let persistent = state.persistent_policy();
+            let policy = state.policy();
+            for rule in &policy.app_rules {
+                if rule.scope != opendyv_platform::RuleScope::Persistent
+                    && rule.is_active(now)
+                    && !state.is_locked(&PolicyLock::AppRule(rule.id.clone()))
+                    && !persistent.app_rules.iter().any(|p| p.id == rule.id)
+                {
+                    base.session_edits.push(PolicyEdit::AddAppRule(rule.clone()));
+                }
+            }
+            let mask_ids: std::collections::HashSet<String> = base
+                .launcher_masks
+                .as_ref()
+                .into_iter()
+                .flat_map(|masks| masks.regions().into_iter().map(|r| r.id))
+                .collect();
+            for region in &policy.regions {
+                if region.scope != opendyv_platform::RuleScope::Persistent
+                    && region.scope.is_active(now)
+                    && !state.is_locked(&PolicyLock::Region(region.id.clone()))
+                    && !mask_ids.contains(&region.id)
+                    && !persistent.regions.iter().any(|p| p.id == region.id)
+                {
+                    base.session_edits.push(PolicyEdit::AddRegion(region.clone()));
+                }
+            }
+        } else if let Some(draft) = self.drafts.last() {
+            verify_baseline(&draft.path, &draft.baseline)?;
+            base.preferences = Some(draft.saved.clone());
+        }
+        Ok(base)
     }
 
     #[cfg(test)]
@@ -231,29 +314,49 @@ struct Editor {
 }
 
 impl Editor {
+    #[cfg(test)]
     fn load(
         path: PathBuf,
         cli: &CliPrivacy,
         live: Option<&Arc<LauncherPolicy>>,
         masks: &Arc<LauncherMasks>,
     ) -> Result<Self> {
-        let saved = Preferences::load(&path)?.unwrap_or_default();
-        let handle = match live {
+        Self::load_with_drafts(path, cli, live, masks, &mut Vec::new())
+    }
+
+    fn load_with_drafts(
+        path: PathBuf,
+        cli: &CliPrivacy,
+        live: Option<&Arc<LauncherPolicy>>,
+        masks: &Arc<LauncherMasks>,
+        drafts: &mut Vec<SaveDraft>,
+    ) -> Result<Self> {
+        let disk = Preferences::load(&path)?.unwrap_or_default();
+        let (saved, unsaved_from, handle) = match live {
             None => {
-                let handle = saved.policy_handle(cli)?;
+                let handle = disk.policy_handle(cli)?;
                 masks.apply(&handle)?;
-                handle
+                (disk, None, handle)
             }
             Some(session) => {
                 let handle = session.provider.policy();
                 let state = handle.load();
-                let active = cli.profile.as_ref().unwrap_or(&saved.active_profile);
-                ensure!(
-                    active == &state.active_profile()
-                        && saved.profile(active).as_ref() == Some(state.persistent_policy()),
-                    "Saved profile changed outside the launcher"
-                );
-                handle.clone()
+                let active = cli.profile.as_ref().unwrap_or(&disk.active_profile);
+                if active == &state.active_profile() && disk.profile(active).as_ref() == Some(state.persistent_policy())
+                {
+                    (disk, None, handle.clone())
+                } else if let Some(index) = drafts.iter().rposition(|draft| {
+                    let draft_active = cli.profile.as_ref().unwrap_or(&draft.saved.active_profile);
+                    draft.path == path
+                        && draft.baseline.same_document(&disk)
+                        && draft_active == &state.active_profile()
+                        && draft.saved.profile(draft_active).as_ref() == Some(state.persistent_policy())
+                }) {
+                    let draft = drafts.remove(index);
+                    (draft.saved, Some(draft.baseline), handle.clone())
+                } else {
+                    bail!("Saved profile changed outside the launcher");
+                }
             }
         };
         Ok(Self {
@@ -261,7 +364,7 @@ impl Editor {
             session: live.cloned(),
             window_source: live.map(|session| OnceLock::from(session.window_source)).unwrap_or_default(),
             saved,
-            unsaved_from: None,
+            unsaved_from,
             handle,
             masks: Arc::clone(masks),
             fields: Fields::default(),

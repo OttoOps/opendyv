@@ -97,6 +97,7 @@ impl Recording {
                 None => {}
             },
             SessionEvent::Safety { outcome, .. } => self.invalid = *outcome != SafetyOutcome::Allowed,
+            SessionEvent::PrivacyAudit { action: crate::runner::PrivacyAction::Refused(_), .. } => self.invalid = true,
             SessionEvent::Error(_) => self.invalid = true,
             SessionEvent::Ended { ok } => {
                 self.ended = true;

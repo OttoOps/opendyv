@@ -997,24 +997,62 @@ pub(crate) struct SessionPrivacy {
 }
 
 impl SessionPrivacy {
+    pub(crate) fn validate_options(options: &PrivacyOptions) -> Result<()> {
+        let policy = Self::policy_handle(options)?;
+        Self::apply_session_edits(&policy, &options.session_edits)
+    }
+
+    fn policy_handle(options: &PrivacyOptions) -> Result<PrivacyPolicyHandle> {
+        options.policy_handle().map_err(|error| match error {
+            PrivacyError::UnknownProfile => anyhow!("{UNUSABLE_FLAGS}: {error}"),
+            PrivacyError::Flag { .. } => anyhow!("{UNUSABLE_FLAGS}: {error}. {FLAGS_ONLY_RESTRICT}"),
+            PrivacyError::Preferences(_) | PrivacyError::Profile(_) => anyhow!(UNUSABLE_PREFERENCES),
+        })
+    }
+
+    fn apply_session_edits(policy: &PrivacyPolicyHandle, edits: &[PolicyEdit]) -> Result<()> {
+        for edit in edits {
+            policy
+                .update(edit.clone(), PolicyOrigin::Session)
+                .map_err(|refusal| anyhow!("Cannot apply session privacy rule: {refusal}"))?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn bind(
         options: &PrivacyOptions,
         tracker: Result<Box<dyn WindowTracker>, String>,
         display: &DisplayInfo,
         fps: u32,
     ) -> Result<Self> {
+        Self::bind_inner(options, tracker, display, fps, false).await
+    }
+
+    pub(crate) async fn bind_for_procedure(
+        options: &PrivacyOptions,
+        tracker: Result<Box<dyn WindowTracker>, String>,
+        display: &DisplayInfo,
+        fps: u32,
+    ) -> Result<Self> {
+        Self::bind_inner(options, tracker, display, fps, true).await
+    }
+
+    async fn bind_inner(
+        options: &PrivacyOptions,
+        tracker: Result<Box<dyn WindowTracker>, String>,
+        display: &DisplayInfo,
+        fps: u32,
+        track_spatial: bool,
+    ) -> Result<Self> {
         let publisher = WindowSnapshotPublisher::new();
-        let policy = options.policy_handle().map_err(|error| match error {
-            PrivacyError::UnknownProfile => anyhow!("{UNUSABLE_FLAGS}: {error}"),
-            PrivacyError::Flag { .. } => anyhow!("{UNUSABLE_FLAGS}: {error}. {FLAGS_ONLY_RESTRICT}"),
-            PrivacyError::Preferences(_) | PrivacyError::Profile(_) => anyhow!(UNUSABLE_PREFERENCES),
-        })?;
+        let policy = Self::policy_handle(options)?;
         match &options.launcher_masks {
             Some(masks) => {
                 masks.apply(&policy).map_err(|refusal| anyhow!("Cannot apply the launcher's mask zones: {refusal}"))?;
             }
             None => policy.share_guards(&ScreenGuards::on_desktop()),
         }
+        Self::apply_session_edits(&policy, &options.session_edits)?;
         let curtain = options
             .launcher_curtain
             .as_ref()
@@ -1068,7 +1106,7 @@ impl SessionPrivacy {
                 Arc::clone(&provider),
                 display.clone(),
                 fps,
-                desktop_lens.is_some(),
+                desktop_lens.is_some() || track_spatial,
             )?),
             Err(_) => None,
         };
@@ -1078,6 +1116,11 @@ impl SessionPrivacy {
     /// The lens this session runs with, named in its window tracker's first reading.
     pub(crate) fn lens(&self) -> Option<&SessionLens> {
         self.lens.as_ref()
+    }
+
+    /// The bound mask provider, shared with capture, input, and procedure observation checks.
+    pub(crate) fn provider(&self) -> &Arc<PrivacyMaskProvider> {
+        &self.provider
     }
 
     /// The input gate's view of this policy, which shares the capture's mask provider.

@@ -122,6 +122,39 @@ impl FrameMask {
         pieces.iter().any(|piece| !self.mask.spotlight || visible.iter().any(|lit| piece.intersection(lit).is_some()))
     }
 
+    /// Whether any encoded pixel whose footprint meets desktop rectangle `rect` is masked.
+    pub(crate) fn masks_rect(&self, rect: WindowRect) -> bool {
+        let (width, height) = self.mask.size();
+        let (span_x, span_y) = (self.area.x1 - self.area.x0, self.area.y1 - self.area.y0);
+        if width == 0 || height == 0 || span_x <= 0.0 || span_y <= 0.0 || rect.is_empty() {
+            return false;
+        }
+        let pixels = |start: i32, extent: u32, origin: f64, span: f64, pixels: u32| {
+            let scale = f64::from(pixels) / span;
+            let from = ((f64::from(start) - origin) * scale).floor().clamp(0.0, f64::from(pixels));
+            let to = ((f64::from(start) + f64::from(extent) - origin) * scale).ceil().clamp(0.0, f64::from(pixels));
+            (from as u32, to as u32)
+        };
+        let (x0, x1) = pixels(rect.x, rect.width, self.area.x0, span_x, width);
+        let (y0, y1) = pixels(rect.y, rect.height, self.area.y0, span_y, height);
+        let as_rect = |r: &PixelRect| WindowRect::new(r.x0 as i32, r.y0 as i32, r.x1 - r.x0, r.y1 - r.y0);
+        let footprint = as_rect(&PixelRect { x0, y0, x1: x1.max(x0), y1: y1.max(y0) });
+        if footprint.is_empty() {
+            return false;
+        }
+        if self.mask.full {
+            return true;
+        }
+        if self.mask.exclusions.iter().any(|r| as_rect(r).intersection_area(&footprint) > 0) {
+            return true;
+        }
+        if self.mask.spotlight {
+            let visible: Vec<WindowRect> = self.mask.visible.iter().map(as_rect).collect();
+            return footprint.uncovered_exactly(&visible).is_none_or(|uncovered| !uncovered.is_empty());
+        }
+        false
+    }
+
     /// Whether a desktop path touches the closed footprint of an encoded pixel this frame masked.
     pub(crate) fn masks_path(&self, path: Segment) -> bool {
         let (width, height) = self.mask.size();
@@ -309,6 +342,18 @@ mod tests {
         full.cover_frame(SIZE);
         assert!(!frame(full).shows_some_of(window));
         assert!(!frame(excluding(&[])).shows_some_of(WindowRect::new(2000, 50, 100, 100)), "outside the frame");
+
+        // `masks_rect` reports whether ANY encoded pixel meeting the rectangle is masked.
+        let excluded = frame(excluding(&[rect(100, 50, 200, 150)]));
+        assert!(excluded.masks_rect(WindowRect::new(300, 150, 40, 40)), "inside exclusion");
+        assert!(excluded.masks_rect(WindowRect::new(280, 150, 40, 40)), "partially overlaps exclusion");
+        assert!(!excluded.masks_rect(WindowRect::new(100, 50, 100, 50)), "clear of exclusion");
+        assert!(!excluded.masks_rect(WindowRect::new(2000, 50, 100, 100)), "outside captured area");
+        assert!(!excluded.masks_rect(WindowRect::new(300, 150, 0, 10)), "empty rect");
+        let spot = frame(spotlight(&[rect(100, 50, 300, 200)]));
+        assert!(!spot.masks_rect(WindowRect::new(300, 150, 100, 100)), "fully inside spotlight");
+        assert!(spot.masks_rect(WindowRect::new(250, 150, 100, 100)), "partially outside spotlight");
+        assert!(frame(self::full()).masks_rect(WindowRect::new(100, 50, 10, 10)), "full frame curtain");
     }
 
     fn full() -> EncodedMask {

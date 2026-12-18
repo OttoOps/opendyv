@@ -16,6 +16,7 @@ use super::{
 use crate::PlatformError;
 use crate::capture::CaptureGeometry;
 use crate::display::DisplayInfo;
+use crate::input::BlockReason;
 use crate::lens::{Lens, LensPause};
 use crate::window_tracking::{
     BracketError, CaptureSpan, KnownWindows, ProtectedSet, ResolveContext, WindowId, WindowRect, WindowSnapshot,
@@ -272,6 +273,158 @@ impl PrivacyMaskProvider {
         }
         Ok(())
     }
+
+    /// When the window tracker's latest snapshot was taken, if a tracker is attached.
+    pub fn windows_taken_at(&self) -> Option<Instant> {
+        self.windows.as_ref().map(|windows| windows.load().taken_at())
+    }
+
+    /// Checks whether the screen on `display` can be observed under the active privacy policy,
+    /// failing closed if the curtain is up, a display-wide input guard holds, or a required mask
+    /// source is unavailable or stale.
+    pub fn check_screen(&self, display: &DisplayInfo, fps: u32) -> Result<(), BlockReason> {
+        self.resolve_for_check(display, fps).map(|_| ())
+    }
+
+    /// Checks whether `rect` on `display` (in desktop coordinates) can be observed or targeted under
+    /// the active privacy policy, failing closed if the screen is blocked, `rect` meets any
+    /// protected window, region, guard, accessibility redaction, or last-frame mask, or `rect`
+    /// extends outside an active spotlight. When `check_focus` is true, also verifies native focus
+    /// (failing closed if focus cannot be established while window rules or spatial masks are
+    /// active, if the focused window is protected, or if full window geometry shows the focused
+    /// window does not contain `rect`).
+    pub fn check_target(
+        &self,
+        display: &DisplayInfo,
+        rect: WindowRect,
+        check_focus: bool,
+        fps: u32,
+    ) -> Result<(), BlockReason> {
+        let TargetCheckState { set, snapshot, tracking, frame, now, limit } = self.resolve_for_check(display, fps)?;
+        if rect.is_empty() {
+            return Err(BlockReason::MaskedRegion);
+        }
+        if let Some(protected) = set.rects().iter().find(|p| p.rect.intersection_area(&rect) > 0) {
+            return Err(match protected.window {
+                Some(id) if set.pending().contains(&id) => BlockReason::UnknownWindow,
+                _ => BlockReason::of(protected.protection.reason),
+            });
+        }
+        let spotlights = set.spotlights();
+        if !spotlights.is_empty() && rect.uncovered_exactly(spotlights).is_none_or(|uncovered| !uncovered.is_empty()) {
+            return Err(BlockReason::OutsideGeofence);
+        }
+        if frame.as_ref().is_some_and(|frame| frame.masks_rect(rect)) {
+            return Err(BlockReason::MaskedRegion);
+        }
+        let has_spatial =
+            !set.rects().is_empty() || !spotlights.is_empty() || frame.as_ref().is_some_and(|f| !f.mask.is_empty());
+        if check_focus {
+            let needs_native_focus = tracking || has_spatial;
+            let fresh_snapshot = match snapshot.as_ref() {
+                Some(snap) if snap.check_fresh(now, limit).is_ok() => Some(snap),
+                _ if needs_native_focus => return Err(BlockReason::WindowTrackingUnavailable),
+                _ => None,
+            };
+            if let Some(snapshot) = fresh_snapshot {
+                let full_geometry =
+                    matches!(snapshot.capability(), crate::window_tracking::WindowTrackingCapability::Full);
+                match snapshot.focused() {
+                    Ok(Some(window)) => {
+                        if set.pending().contains(&window.id) {
+                            return Err(BlockReason::UnknownWindow);
+                        }
+                        if let Some(protection) = set.window(window.id) {
+                            return Err(BlockReason::of(protection.reason));
+                        }
+                        if has_spatial || full_geometry {
+                            let target_area = u64::from(rect.width).saturating_mul(u64::from(rect.height));
+                            if window.bounds.intersection_area(&rect) < target_area {
+                                if let Some(protected) =
+                                    set.rects().iter().find(|p| p.rect.intersection_area(&window.bounds) > 0)
+                                {
+                                    return Err(match protected.window {
+                                        Some(id) if set.pending().contains(&id) => BlockReason::UnknownWindow,
+                                        _ => BlockReason::of(protected.protection.reason),
+                                    });
+                                }
+                                if !spotlights.is_empty()
+                                    && window
+                                        .bounds
+                                        .uncovered_exactly(spotlights)
+                                        .is_none_or(|uncovered| !uncovered.is_empty())
+                                {
+                                    return Err(BlockReason::OutsideGeofence);
+                                }
+                                return Err(BlockReason::WindowTrackingUnavailable);
+                            }
+                        }
+                    }
+                    Ok(None) if has_spatial => return Err(BlockReason::WindowTrackingUnavailable),
+                    Ok(None) => {}
+                    Err(_) if needs_native_focus => return Err(BlockReason::WindowTrackingUnavailable),
+                    Err(_) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_for_check(&self, display: &DisplayInfo, fps: u32) -> Result<TargetCheckState, BlockReason> {
+        let state = self.policy.load();
+        let limit = staleness_limit(fps);
+        if self.shield_failure(&state, limit).is_some() {
+            return Err(BlockReason::MaskSourceUnavailable);
+        }
+        if state.curtain_active() {
+            return Err(BlockReason::CurtainActive);
+        }
+        let now = Instant::now();
+        if self.policy.holds_input(display, now) {
+            return Err(BlockReason::MaskedRegion);
+        }
+        if self.health().fail_closed().is_some() {
+            return Err(BlockReason::MaskSourceUnavailable);
+        }
+        let frame = self.health().frame_mask();
+        if frame.as_ref().is_some_and(|frame| frame.mask.is_full()) {
+            return Err(BlockReason::MaskedRegion);
+        }
+        let scope = self.scope.load();
+        let snapshot = self.windows.as_ref().map(crate::window_tracking::WindowSnapshotPublisher::load);
+        let guards = self.policy.guards(display, now, now);
+        let enforced = self.enforced_on(&state, display, snapshot.as_deref(), now, limit).with_guards(&guards);
+        let policy = enforced.policy.as_ref();
+        let tracking =
+            ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now);
+        let context = ResolveContext {
+            now,
+            pixels_at: now,
+            display,
+            max_snapshot_age: limit,
+            known_windows: &scope.known_windows,
+            excluded_workspaces: &scope.excluded_workspaces,
+            excluded_displays: &scope.excluded_displays,
+        };
+        let mut set = ProtectedSet::resolve(policy, snapshot.as_deref(), &context)
+            .map_err(|_| BlockReason::WindowTrackingUnavailable)?;
+        if policy.accessibility_source().is_some() {
+            let query = Query::windows(policy, false, &set, snapshot.as_deref(), limit)
+                .map_err(|_| BlockReason::MaskSourceUnavailable)?;
+            let reading = self.read_accessibility(query).map_err(|_| BlockReason::MaskSourceUnavailable)?;
+            set.add_redactions(&reading.rects);
+        }
+        Ok(TargetCheckState { set, snapshot, tracking, frame, now, limit })
+    }
+}
+
+struct TargetCheckState {
+    set: ProtectedSet,
+    snapshot: Option<Arc<WindowSnapshot>>,
+    tracking: bool,
+    frame: Option<Arc<FrameMask>>,
+    now: Instant,
+    limit: Duration,
 }
 
 /// A mask source the policy needs and the session lacks.
@@ -831,4 +984,235 @@ impl MaskStage {
 
 fn missing_geometry() -> PlatformError {
     PlatformError::Capture("privacy mask geometry was not prepared for this frame".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::privacy::{
+        AppMatch, AppRule, NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyProfile, RegionKind, RuleMode, RuleScope,
+    };
+    use crate::window_tracking::{WindowInfo, WindowQuery, WindowSnapshotPublisher, WindowTrackingCapability};
+
+    fn display() -> DisplayInfo {
+        DisplayInfo {
+            id: 1,
+            name: "DP-1".into(),
+            x: 100,
+            y: 50,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+            is_primary: true,
+        }
+    }
+
+    fn window(id: u64, app_id: &str, bounds: WindowRect, focused: bool, z_index: u32) -> WindowInfo {
+        WindowInfo {
+            id: WindowId(id),
+            app_id: Some(app_id.into()),
+            title: Some(format!("Secret-{app_id}")),
+            bounds,
+            z_index,
+            is_visible: true,
+            is_focused: focused,
+            ..Default::default()
+        }
+    }
+
+    fn snapshot_with(windows: Vec<WindowInfo>) -> WindowSnapshotPublisher {
+        let publisher = WindowSnapshotPublisher::new();
+        publisher.publish_query(WindowQuery {
+            taken_at: Instant::now(),
+            capability: WindowTrackingCapability::Full,
+            windows,
+            shown_workspaces: Vec::new(),
+            focus_known: true,
+            popups_known: true,
+        });
+        publisher
+    }
+
+    #[test]
+    fn check_target_enforces_regions_spotlights_curtain_guards_and_denied_windows() {
+        let disp = display();
+        let policy = PrivacyPolicyHandle::new(PrivacyProfile::Default, PrivacyPolicy::default()).unwrap();
+        let provider = PrivacyMaskProvider::new(policy.clone());
+        let allowed_rect = WindowRect::new(disp.x + 50, disp.y + 50, 80, 30);
+        let masked_rect = WindowRect::new(disp.x + 500, disp.y + 300, 80, 30);
+
+        assert_eq!(provider.check_screen(&disp, 4), Ok(()));
+        assert_eq!(provider.check_target(&disp, allowed_rect, false, 4), Ok(()));
+        assert_eq!(
+            provider.check_target(&disp, WindowRect::new(disp.x, disp.y, 0, 10), false, 4),
+            Err(BlockReason::MaskedRegion)
+        );
+
+        // Masked region blocks overlapping rect and leaves disjoint rect allowed.
+        policy
+            .update(
+                PolicyEdit::AddRegion(RegionMask {
+                    id: "right".into(),
+                    label: "Right".into(),
+                    kind: RegionKind::Exclude,
+                    display: None,
+                    rect: NormalizedRect::new(0.5, 0.0, 0.5, 1.0).unwrap(),
+                    enabled: true,
+                    scope: RuleScope::Session,
+                }),
+                PolicyOrigin::Session,
+            )
+            .unwrap();
+        assert_eq!(provider.check_target(&disp, allowed_rect, false, 4), Ok(()));
+        assert_eq!(provider.check_target(&disp, masked_rect, false, 4), Err(BlockReason::MaskedRegion));
+
+        // Spotlight requires the entire target rectangle to sit inside the spotlight.
+        policy
+            .update(
+                PolicyEdit::AddRegion(RegionMask {
+                    id: "spot".into(),
+                    label: String::new(),
+                    kind: RegionKind::Spotlight,
+                    display: None,
+                    rect: NormalizedRect::new(0.0, 0.0, 0.25, 0.25).unwrap(),
+                    enabled: true,
+                    scope: RuleScope::Session,
+                }),
+                PolicyOrigin::Session,
+            )
+            .unwrap();
+        assert_eq!(provider.check_target(&disp, allowed_rect, false, 4), Ok(()));
+        assert_eq!(
+            provider.check_target(&disp, WindowRect::new(disp.x + 180, disp.y + 50, 40, 30), false, 4),
+            Err(BlockReason::OutsideGeofence)
+        );
+
+        // Curtain blocks both check_screen and check_target.
+        policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+        assert_eq!(provider.check_screen(&disp, 4), Err(BlockReason::CurtainActive));
+        assert_eq!(provider.check_target(&disp, allowed_rect, false, 4), Err(BlockReason::CurtainActive));
+        policy.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
+
+        // Display-wide screen guard blocks screen and target.
+        let guard = policy.guard_display(&disp, "Selecting").unwrap();
+        assert_eq!(provider.check_screen(&disp, 4), Err(BlockReason::MaskedRegion));
+        assert_eq!(provider.check_target(&disp, allowed_rect, false, 4), Err(BlockReason::MaskedRegion));
+        guard.release_at(Instant::now() - super::super::GUARD_LINGER - Duration::from_millis(5));
+        assert_eq!(provider.check_target(&disp, allowed_rect, false, 4), Ok(()));
+
+        // Fail-closed health blocks screen and target.
+        provider
+            .health()
+            .set_fail_closed(Some(Unavailable { source: MaskSource::LockState, fault: SourceFault::Failed }));
+        assert_eq!(provider.check_screen(&disp, 4), Err(BlockReason::MaskSourceUnavailable));
+        assert_eq!(provider.check_target(&disp, allowed_rect, false, 4), Err(BlockReason::MaskSourceUnavailable));
+        provider.health().set_fail_closed(None);
+
+        // Denied app window blocks overlapping rect and (with check_focus=true) blocks even a non-overlapping rect.
+        let vault_policy = PrivacyPolicy {
+            app_rules: vec![AppRule {
+                enabled: true,
+                id: "deny-vault".into(),
+                label: "Vault".into(),
+                mode: RuleMode::Deny,
+                matcher: AppMatch { app_id: Some("org.example.Vault".into()), ..AppMatch::default() },
+                scope: RuleScope::Persistent,
+            }],
+            ..PrivacyPolicy::default()
+        };
+        let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, vault_policy).unwrap();
+        let publisher = snapshot_with(vec![
+            window(1, "org.example.Orders", WindowRect::new(disp.x, disp.y, 400, 600), false, 1),
+            window(2, "org.example.Vault", WindowRect::new(disp.x + 400, disp.y, 400, 600), true, 2),
+        ]);
+        let provider = PrivacyMaskProvider::new(handle).with_windows(publisher.clone());
+        assert_eq!(provider.check_target(&disp, allowed_rect, false, 4), Ok(()));
+        assert_eq!(provider.check_target(&disp, allowed_rect, true, 4), Err(BlockReason::DeniedApp));
+        assert_eq!(provider.check_target(&disp, masked_rect, false, 4), Err(BlockReason::DeniedApp));
+
+        // Failed window snapshot fails closed when window rules are active.
+        publisher.publish_failure(Instant::now(), "compositor disconnected");
+        assert_eq!(provider.check_screen(&disp, 4), Err(BlockReason::WindowTrackingUnavailable));
+        assert_eq!(provider.check_target(&disp, allowed_rect, false, 4), Err(BlockReason::WindowTrackingUnavailable));
+    }
+
+    #[test]
+    fn check_target_with_focus_and_spatial_mask_requires_fresh_matching_native_focus() {
+        let disp = display();
+        let region_policy = PrivacyPolicy {
+            regions: vec![RegionMask {
+                id: "right".into(),
+                label: "Right".into(),
+                kind: RegionKind::Exclude,
+                display: None,
+                rect: NormalizedRect::new(0.5, 0.0, 0.5, 1.0).unwrap(),
+                enabled: true,
+                scope: RuleScope::Persistent,
+            }],
+            ..PrivacyPolicy::default()
+        };
+        let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, region_policy).unwrap();
+        let allowed_rect = WindowRect::new(disp.x + 50, disp.y + 50, 80, 30);
+
+        // Without a window tracker, typing (check_focus=true) under a spatial mask fails closed.
+        let no_windows = PrivacyMaskProvider::new(handle.clone());
+        assert_eq!(no_windows.check_target(&disp, allowed_rect, false, 4), Ok(()));
+        assert_eq!(no_windows.check_target(&disp, allowed_rect, true, 4), Err(BlockReason::WindowTrackingUnavailable));
+
+        // With a fresh snapshot where the focused window contains `allowed_rect`, typing is allowed.
+        let publisher = snapshot_with(vec![
+            window(1, "org.example.Orders", WindowRect::new(disp.x, disp.y, 400, 600), true, 1),
+            window(2, "org.example.Chat", WindowRect::new(disp.x + 400, disp.y, 400, 600), false, 2),
+        ]);
+        let provider = PrivacyMaskProvider::new(handle.clone()).with_windows(publisher.clone());
+        assert_eq!(provider.check_target(&disp, allowed_rect, true, 4), Ok(()));
+
+        // Focus moves to the window inside the masked region -> fails closed with MaskedRegion.
+        publisher.publish_query(WindowQuery {
+            taken_at: Instant::now(),
+            capability: WindowTrackingCapability::Full,
+            windows: vec![
+                window(1, "org.example.Orders", WindowRect::new(disp.x, disp.y, 400, 600), false, 1),
+                window(2, "org.example.Chat", WindowRect::new(disp.x + 400, disp.y, 400, 600), true, 2),
+            ],
+            shown_workspaces: Vec::new(),
+            focus_known: true,
+            popups_known: true,
+        });
+        assert_eq!(provider.check_target(&disp, allowed_rect, true, 4), Err(BlockReason::MaskedRegion));
+
+        // Focus moves to another unmasked window that does not contain `allowed_rect` -> fails closed.
+        publisher.publish_query(WindowQuery {
+            taken_at: Instant::now(),
+            capability: WindowTrackingCapability::Full,
+            windows: vec![
+                window(1, "org.example.Orders", WindowRect::new(disp.x, disp.y, 200, 200), false, 1),
+                window(3, "org.example.Other", WindowRect::new(disp.x + 200, disp.y, 180, 200), true, 2),
+            ],
+            shown_workspaces: Vec::new(),
+            focus_known: true,
+            popups_known: true,
+        });
+        assert_eq!(provider.check_target(&disp, allowed_rect, true, 4), Err(BlockReason::WindowTrackingUnavailable));
+
+        // Even with only an app rule (no spatial masks), Full geometry rejects typing when focus is
+        // on another allowed window that does not contain `allowed_rect`.
+        let app_only_policy = PrivacyPolicy {
+            app_rules: vec![AppRule {
+                enabled: true,
+                id: "deny-vault".into(),
+                label: "Vault".into(),
+                mode: RuleMode::Deny,
+                matcher: AppMatch { app_id: Some("org.example.Vault".into()), ..AppMatch::default() },
+                scope: RuleScope::Persistent,
+            }],
+            ..PrivacyPolicy::default()
+        };
+        let app_only_handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, app_only_policy).unwrap();
+        let app_only_provider = PrivacyMaskProvider::new(app_only_handle).with_windows(publisher);
+        assert_eq!(
+            app_only_provider.check_target(&disp, allowed_rect, true, 4),
+            Err(BlockReason::WindowTrackingUnavailable)
+        );
+    }
 }

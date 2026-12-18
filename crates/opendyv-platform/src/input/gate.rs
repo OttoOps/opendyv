@@ -74,7 +74,7 @@ impl BlockReason {
         }
     }
 
-    fn of(reason: ProtectionReason) -> Self {
+    pub(crate) fn of(reason: ProtectionReason) -> Self {
         match reason {
             ProtectionReason::SelfWindow => Self::SelfWindow,
             ProtectionReason::UnknownWindow => Self::UnknownWindow,

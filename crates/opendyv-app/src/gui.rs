@@ -602,7 +602,9 @@ impl eframe::App for OpenDyvGui {
             }
         }
         self.session.poll(ctx);
-        self.procedures.poll(ctx);
+        if self.procedures.poll(ctx) && !self.session.active() {
+            self.session.preferences.bind(None);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -629,7 +631,12 @@ impl eframe::App for OpenDyvGui {
                     return;
                 }
                 if self.procedures.open {
-                    self.procedures.show(ui, !self.session.dry_run && !self.session.ghost());
+                    if let Some(slot) = self
+                        .procedures
+                        .show(ui, !self.session.dry_run && !self.session.ghost(), || self.session.procedure_privacy())
+                    {
+                        self.session.preferences.bind(Some(slot));
+                    }
                     return;
                 }
                 self.update.show(ui, self.session.active());

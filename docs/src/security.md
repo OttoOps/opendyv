@@ -69,6 +69,16 @@ held keys and buttons. Cancelling can't undo actions that already ran.
 Recording a Skydive session leaves its existing
 [confirmation and cancellation rules](cli.md#opendyv-run-prompt) in place.
 
+Procedure Teach, Validate, Run and UI-checked Verify enforce the active
+[privacy firewall](#privacy-firewall) from saved preferences, launcher
+curtain and mask zones, and CLI privacy flags. If a step target or `ui_visible`
+check falls inside a masked region, outside a spotlight, in a denied app, or
+behind an active curtain or unavailable mask source, opendyv fails closed
+before highlighting, certifying, or injecting input without silently skipping
+the step. Recording (`--record-procedure`) shares the session's pre-encoder
+masker and input firewall, and refuses to draft a procedure when any action is
+blocked by privacy policy.
+
 ### Read-only evidence
 
 Version 1 supports three declarative checks. A procedure can't supply a

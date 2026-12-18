@@ -426,11 +426,14 @@ async fn main() -> Result<ExitCode> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let top_level = args.iter().skip(1).all(|arg| arg.to_str().is_some_and(|arg| arg.starts_with('-')));
     let command = launch_command(args, packaged).unwrap_or_else(|err| exit_with_notice(err, top_level));
-    if let Commands::Run(SessionArgs { privacy, .. })
-    | Commands::Gui(GuiArgs { args: SessionArgs { privacy, .. }, .. })
-    | Commands::Mcp(McpArgs { privacy, .. })
-    | Commands::Exec { privacy, .. } = &command
-    {
+    if let Some(privacy) = match &command {
+        Commands::Run(SessionArgs { privacy, .. })
+        | Commands::Gui(GuiArgs { args: SessionArgs { privacy, .. }, .. })
+        | Commands::Mcp(McpArgs { privacy, .. })
+        | Commands::Exec { privacy, .. } => Some(privacy),
+        Commands::Procedure(procedure) => procedure.privacy(),
+        _ => None,
+    } {
         privacy.check_profile()?;
     }
     if !matches!(command, Commands::Update(_)) {

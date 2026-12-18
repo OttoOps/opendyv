@@ -221,6 +221,10 @@ impl Session {
         &self.options
     }
 
+    pub fn procedure_privacy(&self) -> anyhow::Result<crate::preferences::PrivacyOptions> {
+        self.preferences.procedure_privacy(self.options.privacy.clone())
+    }
+
     pub fn active(&self) -> bool {
         self.worker.is_some()
     }
