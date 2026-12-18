@@ -313,6 +313,10 @@ Follow this bot-only submission sequence for every agent-opened pull request:
      --body-file <body-file> < /dev/null
    ```
 
+   Use `--head <branch>` for a branch pushed directly to `OttoOps/opendyv`. If
+   the branch lives in a fork instead, pass `--head <fork-owner>:<branch>` so
+   `gh` targets the fork branch.
+
    Pass `GH_PROMPT_DISABLED=1`, an explicit repository (`--repo OttoOps/opendyv`
    or `GH_REPO=OttoOps/opendyv`), and `< /dev/null` on follow-up `gh` write
    commands in PTY-backed agent shells, such as `gh api graphql` review-thread
