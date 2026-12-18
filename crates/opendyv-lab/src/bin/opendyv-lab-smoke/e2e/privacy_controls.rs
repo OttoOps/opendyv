@@ -1412,6 +1412,7 @@ fn verify_confirm_on_app_switch(
             wire.send_stop("stop-as-pty")?;
             supervisor.finish_expected_daemon(child, until)?;
             expect_closed(supervisor, peer, pid, until)?;
+            read_pty_available(&mut pty, &mut pty_buf)?;
             let log_text = fs::read_to_string(supervisor.dir().join("logs").join(format!("{name}.log")))?;
             verify_no_secret_in_output(&peer.observation(), &log_text, &[APP_ALPHA_TITLE, APP_BETA_TITLE], token)?;
             ensure!(!pty_buf.contains(token), "PTY output exposed synthetic access token");
@@ -1623,6 +1624,7 @@ fn verify_confirm_on_terminal_type(
             wire.send_stop("stop-tt-pty")?;
             supervisor.finish_expected_daemon(child, until)?;
             expect_closed(supervisor, peer, pid, until)?;
+            read_pty_available(&mut pty, &mut pty_buf)?;
             let log_text = fs::read_to_string(supervisor.dir().join("logs").join(format!("{name}.log")))?;
             verify_no_secret_in_output(&peer.observation(), &log_text, &[NOTES_TITLE, TERMINAL_TITLE], token)?;
             ensure!(!pty_buf.contains(token), "PTY output exposed synthetic access token");
