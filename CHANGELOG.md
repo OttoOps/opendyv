@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.39.1](https://github.com/OttoOps/opendyv/compare/v0.39.0...v0.39.1) - 2026-12-18
+
+### Fixed
+
+- prevent microphone audio dropouts
+
 ## [0.39.0](https://github.com/OttoOps/opendyv/compare/v0.38.0...v0.39.0) - 2026-12-18
 
 ### Added
