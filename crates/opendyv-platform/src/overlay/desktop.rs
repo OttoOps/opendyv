@@ -386,15 +386,16 @@ fn run(
             return None;
         }
     };
+    link.set_window(surface.x11_window());
     if ready.send(Ok(backend)).is_err() {
+        link.set_window(None);
         return None;
     }
-    link.set_window(surface.x11_window());
     let mut sheet = Sheet::new(Arc::clone(&overlay));
     let mut shown = None;
     let outcome = show(backend, surface.as_mut(), &mut sheet, &overlay, link, stop, &mut shown);
-    drop(surface);
     link.set_window(None);
+    drop(surface);
     let reason = outcome.err()?;
     if let Some(until) = shown {
         link.closed(until);

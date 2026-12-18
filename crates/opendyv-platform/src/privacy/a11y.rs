@@ -39,6 +39,7 @@ impl Query {
         snapshot: Option<&WindowSnapshot>,
         limit: Duration,
         wayland_origins: bool,
+        overlay: Option<WindowId>,
     ) -> Result<Self, ProbeError> {
         let mut query = Self { focus, ..Self::for_policy(policy, wayland_origins) };
         query.block(set)?;
@@ -50,7 +51,7 @@ impl Query {
                 let pid = focused.pid.filter(|&pid| pid != 0 && !query.blocked.contains(&pid)).ok_or(ProbeError)?;
                 query.target = Some((focused.id, pid));
             }
-            query.positions(snapshot, set);
+            query.positions(snapshot, set, overlay);
         }
         Ok(query)
     }
@@ -72,7 +73,7 @@ impl Query {
         captured: &ProtectedSet,
         bracket: &[Arc<WindowSnapshot>],
     ) -> Result<Self, ProbeError> {
-        Self::capture_with_origins(policy, current, recent, captured, bracket, needs_origins())
+        Self::capture_with_origins(policy, current, recent, captured, bracket, needs_origins(), None)
     }
 
     pub(super) fn capture_with_origins(
@@ -82,12 +83,13 @@ impl Query {
         captured: &ProtectedSet,
         bracket: &[Arc<WindowSnapshot>],
         wayland_origins: bool,
+        overlay: Option<WindowId>,
     ) -> Result<Self, ProbeError> {
         let mut query = Self::for_policy(policy, wayland_origins);
         query.block(current)?;
         query.block(captured)?;
         for snapshot in recent.iter().chain(bracket) {
-            query.positions(snapshot, captured);
+            query.positions(snapshot, captured, overlay);
         }
         Ok(query)
     }
@@ -99,8 +101,8 @@ impl Query {
         Ok(())
     }
 
-    fn positions(&mut self, snapshot: &WindowSnapshot, set: &ProtectedSet) {
-        for window in snapshot.windows().iter().filter(|w| w.is_shown()) {
+    fn positions(&mut self, snapshot: &WindowSnapshot, set: &ProtectedSet, overlay: Option<WindowId>) {
+        for window in snapshot.windows().iter().filter(|w| w.is_shown() && overlay != Some(w.id)) {
             let Some(pid) = window.pid else { continue };
             if self.blocked.contains(&pid) {
                 if set.window(window.id).is_none() && !self.siblings.contains(&window.bounds) {
@@ -528,6 +530,7 @@ mod linux {
                 known_windows: &Default::default(),
                 excluded_workspaces: &Default::default(),
                 excluded_displays: &[],
+                overlay_window: None,
             };
             let before = snapshot(1, vec![window(1, 0, true), window(2, 100, false)]);
             let latest = snapshot(2, vec![window(2, 100, false)]);

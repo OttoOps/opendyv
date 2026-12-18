@@ -69,6 +69,7 @@ impl PrivacyMaskProvider {
             known_windows: &scope.known_windows,
             excluded_workspaces: &scope.excluded_workspaces,
             excluded_displays: &scope.excluded_displays,
+            overlay_window: self.overlay_window(),
         };
         let Ok(set) = ProtectedSet::resolve(&enforced.policy, Some(snapshot), &context) else { return vec![] };
         set.pending()

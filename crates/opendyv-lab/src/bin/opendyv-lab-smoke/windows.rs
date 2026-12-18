@@ -149,6 +149,7 @@ fn probe() -> Result<WindowsProbe> {
         known_windows: &known,
         excluded_workspaces: &excluded,
         excluded_displays: &[],
+        overlay_window: None,
     };
     let set = ProtectedSet::resolve(&policy, Some(&snapshot), &context)
         .map_err(|error| anyhow::anyhow!("cannot resolve the protected set: {error}"))?;

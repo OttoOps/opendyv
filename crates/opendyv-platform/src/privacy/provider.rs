@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 
 use super::a11y::{self, ProbeError, Query, Reading};
 use super::{
@@ -18,6 +18,7 @@ use crate::capture::CaptureGeometry;
 use crate::display::DisplayInfo;
 use crate::input::BlockReason;
 use crate::lens::{Lens, LensPause, LensSlot, LensTarget};
+use crate::overlay::OverlayLink;
 use crate::window_tracking::{
     BracketError, CaptureSpan, KnownWindows, ProtectedSet, ResolveContext, WindowId, WindowRect, WindowSnapshot,
     WindowSourceUnavailable,
@@ -62,6 +63,7 @@ pub fn paint_region_preview(
         known_windows: &known,
         excluded_workspaces: &excluded,
         excluded_displays: &[],
+        overlay_window: None,
     };
     let set =
         ProtectedSet::resolve(&regions, None, &context).map_err(|error| PlatformError::Capture(error.to_string()))?;
@@ -127,6 +129,7 @@ pub struct PrivacyMaskProvider {
     /// window tracker immediately so the post-hand-back snapshot settles without delay.
     hand_back_hooks: Mutex<Vec<Weak<CurtainHook>>>,
     overlay: AtomicU64,
+    overlay_link: ArcSwapOption<OverlayLink>,
     /// When the tracker last read windows for a reveal that follows focus.
     pub(super) followed: Mutex<Option<Instant>>,
 }
@@ -147,6 +150,7 @@ impl PrivacyMaskProvider {
             scope: ArcSwap::from_pointee(WindowScope::default()),
             lens,
             overlay: AtomicU64::new(0),
+            overlay_link: ArcSwapOption::empty(),
             followed: Mutex::default(),
         }
     }
@@ -246,13 +250,25 @@ impl PrivacyMaskProvider {
         }
     }
 
-    /// The window the session's desktop overlay draws its annotations in, which an App Lens
-    /// leaves out of what it masks.
-    pub(crate) fn overlay_window(&self) -> Option<WindowId> {
+    /// The window the session's desktop overlay draws its annotations in, which window rules and
+    /// App Lens exempt by exact window id.
+    pub fn overlay_window(&self) -> Option<WindowId> {
+        if let Some(link) = self.overlay_link.load().as_deref() {
+            return link.window();
+        }
         Some(self.overlay.load(Ordering::Acquire)).filter(|&id| id != 0).map(WindowId)
     }
 
+    /// Binds the session's live desktop annotation overlay link so capture, input checks, and
+    /// pending-window queries observe its exact X11 window id (and its clearance on close).
+    pub fn set_desktop_overlay(&self, link: Option<OverlayLink>) {
+        self.overlay_link.store(link.map(Arc::new));
+        self.overlay.store(0, Ordering::Release);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_overlay_window(&self, window: Option<WindowId>) {
+        self.overlay_link.store(None);
         self.overlay.store(window.map_or(0, |WindowId(id)| id), Ordering::Release);
     }
 
@@ -409,7 +425,15 @@ impl PrivacyMaskProvider {
             vec![]
         };
         let set = ProtectedSet::resolve_bracket(policy, &recent, &current).map_err(|_| ProbeError)?;
-        let query = Query::capture_with_origins(policy, &set, &recent, captured, bracket, self.needs_a11y_origins())?;
+        let query = Query::capture_with_origins(
+            policy,
+            &set,
+            &recent,
+            captured,
+            bracket,
+            self.needs_a11y_origins(),
+            current.overlay_window,
+        )?;
         let reading = self.read_accessibility(query)?;
         let end = Instant::now();
         if end.duration_since(start) > current.max_snapshot_age {
@@ -436,6 +460,7 @@ impl PrivacyMaskProvider {
             known_windows: &scope.known_windows,
             excluded_workspaces: &scope.excluded_workspaces,
             excluded_displays: &scope.excluded_displays,
+            overlay_window: self.overlay_window(),
         };
         ProtectedSet::resolve(policy, snapshot.as_deref(), &context).map_err(MissingSource::Windows)?;
         if let Some(source) = policy.accessibility_source() {
@@ -581,13 +606,21 @@ impl PrivacyMaskProvider {
             known_windows: &scope.known_windows,
             excluded_workspaces: &scope.excluded_workspaces,
             excluded_displays: &scope.excluded_displays,
+            overlay_window: self.overlay_window(),
         };
         let mut set = ProtectedSet::resolve(policy, snapshot.as_deref(), &context)
             .map_err(|_| BlockReason::WindowTrackingUnavailable)?;
         if policy.accessibility_source().is_some() {
-            let query =
-                Query::windows_with_origins(policy, false, &set, snapshot.as_deref(), limit, self.needs_a11y_origins())
-                    .map_err(|_| BlockReason::MaskSourceUnavailable)?;
+            let query = Query::windows_with_origins(
+                policy,
+                false,
+                &set,
+                snapshot.as_deref(),
+                limit,
+                self.needs_a11y_origins(),
+                context.overlay_window,
+            )
+            .map_err(|_| BlockReason::MaskSourceUnavailable)?;
             let reading = self.read_accessibility(query).map_err(|_| BlockReason::MaskSourceUnavailable)?;
             set.add_redactions(&reading.rects);
         }
@@ -842,14 +875,15 @@ impl MaskStage {
             known_windows: &scope.known_windows,
             excluded_workspaces: &scope.excluded_workspaces,
             excluded_displays: &scope.excluded_displays,
+            overlay_window: self.provider.overlay_window(),
         };
         let sample = self.provider.accessibility_sample(policy, &context, &ProtectedSet::default(), &[]);
         let _ = self.accessibility.record(sample);
     }
 
-    /// Records the window the session's desktop overlay draws in, for the lens and the gate.
-    pub(crate) fn set_overlay_window(&self, window: Option<WindowId>) {
-        self.provider.set_overlay_window(window);
+    /// Binds the session's live desktop annotation overlay link on the shared mask provider.
+    pub(crate) fn set_desktop_overlay(&self, link: Option<OverlayLink>) {
+        self.provider.set_desktop_overlay(link);
     }
 
     /// Decides how to mask a frame whose `capture` geometry spans desktop `area` of `display`.
@@ -940,6 +974,7 @@ impl MaskStage {
                     (FramePlan::Clear, None)
                 }
             } else {
+                let overlay = provider.overlay_window();
                 let context = ResolveContext {
                     now,
                     pixels_at: span.from,
@@ -948,6 +983,7 @@ impl MaskStage {
                     known_windows: &scope.known_windows,
                     excluded_workspaces: &scope.excluded_workspaces,
                     excluded_displays: &scope.excluded_displays,
+                    overlay_window: overlay,
                 };
                 let tracking = matches!(lens, LensFrame::Shown(..))
                     || state.follows_focus()
@@ -966,7 +1002,7 @@ impl MaskStage {
                             let held =
                                 provider.enforced_over(&state, display, &bracket, now, limit).with_guards(&guards);
                             ProtectedSet::resolve_bracket(&held.policy, &bracket, &context)
-                                .and_then(|set| lens.confine(set, &bracket, &context, provider.overlay_window()))
+                                .and_then(|set| lens.confine(set, &bracket, &context, context.overlay_window))
                         }
                         Err(unavailable) => Err(unavailable),
                     };
@@ -1144,11 +1180,11 @@ impl MaskStage {
     ) -> Option<ProtectedSet> {
         let windows = self.provider.windows.as_ref()?;
         let snapshots: Bracket = windows.bracket(CaptureSpan::at(later), limit, None).ok()?.into();
-        let context = ResolveContext { pixels_at: later, ..context };
+        let context = ResolveContext { pixels_at: later, overlay_window: self.provider.overlay_window(), ..context };
         let held =
             self.provider.enforced_over(state, context.display, &snapshots, context.now, limit).with_guards(guards);
         let set = ProtectedSet::resolve_bracket(&held.policy, &snapshots, &context)
-            .and_then(|set| lens.confine(set, &snapshots, &context, self.provider.overlay_window()))
+            .and_then(|set| lens.confine(set, &snapshots, &context, context.overlay_window))
             .ok()?;
         if !set.moving().is_empty() {
             return None;
@@ -1592,5 +1628,74 @@ mod tests {
             slot.release_pending(),
             "registering another live input must not acknowledge a real outstanding release"
         );
+    }
+
+    #[test]
+    fn x11_overlay_is_excluded_from_pending_windows_and_check_target_while_impostor_stays_blocked() {
+        use crate::privacy::{AppPolicyMode, AutoShieldConfig};
+
+        let disp = display();
+        let overlay_like = |id, z_index, bounds| WindowInfo {
+            id: WindowId(id),
+            wm_class: Some("opendyv annotations".into()),
+            wm_instance: Some("opendyv annotations".into()),
+            title: Some("opendyv annotations".into()),
+            bounds,
+            z_index,
+            is_visible: true,
+            is_override_redirect: true,
+            ..WindowInfo::default()
+        };
+        let overlay = overlay_like(77, 0, WindowRect::from(&disp));
+        let impostor = overlay_like(88, 1, WindowRect::new(disp.x + 400, disp.y + 50, 300, 200));
+        let editor = window(1, "org.example.Editor", WindowRect::new(disp.x, disp.y, 350, 500), true, 2);
+
+        let editor_rect = WindowRect::new(disp.x + 40, disp.y + 40, 80, 30);
+        let impostor_rect = WindowRect::new(disp.x + 450, disp.y + 80, 80, 30);
+
+        let publisher = snapshot_with(vec![overlay, impostor, editor.clone()]);
+
+        // 1. mask_unknown_windows: overlay omitted from pending_windows and check_target passes on editor;
+        //    impostor stays in pending_windows and blocks check_target.
+        let unknown_policy = PrivacyPolicy {
+            shields: AutoShieldConfig { mask_unknown_windows: true, ..AutoShieldConfig::default() },
+            ..PrivacyPolicy::default()
+        };
+        let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, unknown_policy).unwrap();
+        let provider = PrivacyMaskProvider::new(handle).with_windows(publisher.clone());
+        let known = KnownWindows::seeded_from(&snapshot_with(vec![editor]).load());
+        provider.set_window_scope(WindowScope { known_windows: known, ..WindowScope::default() });
+        let link = OverlayLink::new(PictureSize { width: disp.width, height: disp.height });
+        link.set_window(Some(77));
+        provider.set_desktop_overlay(Some(link.clone()));
+
+        let pending: Vec<WindowId> = provider.pending_windows(&disp, 4).into_iter().map(|p| p.id()).collect();
+        assert_eq!(pending, vec![WindowId(88)], "overlay must not appear as a pending unknown window");
+        assert_eq!(provider.check_target(&disp, editor_rect, true, 4), Ok(()));
+        assert_eq!(provider.check_target(&disp, impostor_rect, false, 4), Err(BlockReason::UnknownWindow));
+
+        // Clearing the link revokes the exemption immediately.
+        link.set_window(None);
+        assert_eq!(provider.check_target(&disp, editor_rect, false, 4), Err(BlockReason::UnknownWindow));
+
+        // 2. Allowlist mode: overlay does not block check_target on allowlisted editor; impostor blocks.
+        let allowlist_policy = PrivacyPolicy {
+            app_policy_mode: AppPolicyMode::Allowlist,
+            app_rules: vec![AppRule {
+                enabled: true,
+                id: "allow-editor".into(),
+                label: "Editor".into(),
+                mode: RuleMode::Allow,
+                matcher: AppMatch { app_id: Some("org.example.Editor".into()), ..AppMatch::default() },
+                scope: RuleScope::Persistent,
+            }],
+            ..PrivacyPolicy::default()
+        };
+        let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, allowlist_policy).unwrap();
+        let provider = PrivacyMaskProvider::new(handle).with_windows(publisher);
+        link.set_window(Some(77));
+        provider.set_desktop_overlay(Some(link));
+        assert_eq!(provider.check_target(&disp, editor_rect, true, 4), Ok(()));
+        assert_eq!(provider.check_target(&disp, impostor_rect, false, 4), Err(BlockReason::DeniedApp));
     }
 }
