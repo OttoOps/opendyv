@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use opendyv_protocol::VIDEO_TRACK_ID;
@@ -378,7 +378,8 @@ pub fn assert_frame_dimensions(decoded: &DecodedVideoFrame<'_>, expected: (u32, 
 pub struct LiveTransitionFrame {
     pub index: usize,
     pub is_idr: bool,
-    pub decoded_at: Instant,
+    /// Monotonic instant when the first RTP packet of this frame arrived at `MockPeer`.
+    pub first_rtp_at: Instant,
     pub width: usize,
     pub height: usize,
     pub magenta: MagentaReport,
@@ -394,19 +395,19 @@ pub struct LiveTransitionFrame {
 /// policy boundary (never anchored on "the first clean frame").
 #[derive(Debug, Clone, Copy)]
 pub struct LiveMaskBoundary {
-    /// Last decoded frame index observed before policy activation completed.
-    pub frame_at_activate: usize,
-    /// Monotonic timestamp when the live policy activation finished on disk / in process.
-    pub activated_at: Instant,
-    /// Maximum immediately-adjacent frames after `frame_at_activate` that may still be in-flight
-    /// pre-activation unmasked P-frames (already captured/encoded before `activated_at`).
+    /// Decoded frame count snapshotted immediately BEFORE issuing the live-mask activation request,
+    /// so no frame decoded between disk publication and `"armed"` acknowledgement is skipped.
+    pub frame_before_activate: usize,
+    /// Monotonic timestamp recorded when live-mask publication finished (`"armed"` confirmed).
+    /// Only a frame whose `first_rtp_at <= armed_at` (already encoded and on the loopback wire
+    /// before publication completed) can count as an in-flight pre-activation frame.
+    pub armed_at: Instant,
+    /// Maximum immediately-adjacent frames after `frame_before_activate` that may still be
+    /// in-flight pre-activation unmasked P-frames (`first_rtp_at <= armed_at`).
     pub max_in_flight: usize,
-    /// Maximum duration after `activated_at` within which an in-flight pre-activation frame may
-    /// finish decoding.
-    pub in_flight_window: Duration,
-    /// Next periodic IDR frame index (e.g. `1 + keyframe_interval` at `--fps 4` -> `9`). The
-    /// forced IDR must land strictly before this index so a coincidental periodic IDR cannot mask
-    /// a missing privacy-triggered IDR.
+    /// Next periodic IDR frame index (e.g. `last_pre_idr + keyframe_interval`). The forced IDR
+    /// must land strictly before this index so a coincidental periodic IDR cannot mask a missing
+    /// privacy-triggered IDR.
     pub periodic_idr_index: usize,
     /// Minimum bright-magenta RGB pixels required to classify a pre-activation frame as unmasked.
     pub min_positive_rgb: usize,
@@ -427,12 +428,13 @@ pub struct LiveMaskTransitionOutcome {
 }
 
 /// Verifies a live region-mask activation over the complete drained frame sequence `frames`:
-/// 1. Pre-activation frames (`<= frame_at_activate`) include an IDR and at least one P-frame
+/// 1. Pre-activation frames (`<= frame_before_activate`) include an IDR and at least one P-frame
 ///    carrying bright magenta on both RGB and YUV chroma planes.
-/// 2. Immediately after `frame_at_activate`, at most `max_in_flight` adjacent frames may still be
-///    in-flight pre-activation frames, and ONLY if each arrived within `in_flight_window` of
-///    `activated_at`, is a P-frame (`!is_idr`), and still shows full unmasked bright magenta
-///    (never a partial leak, clean non-IDR P-frame, or dirty IDR).
+/// 2. Immediately after `frame_before_activate`, at most `max_in_flight` adjacent frames may still
+///    be in-flight pre-activation frames, and ONLY if each frame's first RTP packet arrived at or
+///    before `armed_at` (`first_rtp_at <= armed_at`), it is a P-frame (`!is_idr`), and it shows
+///    full unmasked bright magenta (never a post-activation frame, partial leak, clean non-IDR
+///    P-frame, or dirty IDR).
 /// 3. The very next emitted frame (`forced_idr_index`, strictly `< periodic_idr_index`) MUST be a
 ///    clean IDR (`is_idr == true`, 0 magenta RGB/YUV, opaque masked region, intact exposed cells).
 /// 4. At least `min_post_pframes` consecutive P-frames (`is_idr == false`) immediately follow, and
@@ -452,32 +454,32 @@ pub fn verify_live_mask_transition(
         );
     }
     ensure!(
-        boundary.frame_at_activate >= 2 && boundary.frame_at_activate <= frames.len(),
-        "invalid activation boundary frame_at_activate={} for {} decoded frame(s)",
-        boundary.frame_at_activate,
+        boundary.frame_before_activate >= 2 && boundary.frame_before_activate <= frames.len(),
+        "invalid activation boundary frame_before_activate={} for {} decoded frame(s)",
+        boundary.frame_before_activate,
         frames.len()
     );
 
-    let pre = &frames[..boundary.frame_at_activate];
+    let pre = &frames[..boundary.frame_before_activate];
     let has_pre_magenta = |f: &LiveTransitionFrame| {
         f.magenta.rgb_pixels >= boundary.min_positive_rgb && f.magenta.yuv_samples >= boundary.min_positive_yuv
     };
     ensure!(
         pre.iter().any(|f| f.is_idr && has_pre_magenta(f)),
         "pre-activation frames (1..={}) lacked an unmasked magenta IDR",
-        boundary.frame_at_activate
+        boundary.frame_before_activate
     );
     ensure!(
         pre.iter().any(|f| !f.is_idr && has_pre_magenta(f)),
         "pre-activation frames (1..={}) lacked an unmasked magenta P-frame",
-        boundary.frame_at_activate
+        boundary.frame_before_activate
     );
 
-    let post_all = &frames[boundary.frame_at_activate..];
+    let post_all = &frames[boundary.frame_before_activate..];
     ensure!(
         !post_all.is_empty(),
-        "no decoded frames arrived after policy activation at frame {}",
-        boundary.frame_at_activate
+        "no decoded frames arrived after policy activation boundary at frame {}",
+        boundary.frame_before_activate
     );
 
     let mut in_flight = 0usize;
@@ -486,24 +488,24 @@ pub fn verify_live_mask_transition(
         if f.magenta.is_clean() {
             break;
         }
-        let within_window = f.decoded_at.saturating_duration_since(boundary.activated_at) <= boundary.in_flight_window;
+        let sent_before_armed = f.first_rtp_at <= boundary.armed_at;
         let full_unmasked_pframe = !f.is_idr && has_pre_magenta(f);
-        if in_flight < boundary.max_in_flight && within_window && full_unmasked_pframe {
+        if in_flight < boundary.max_in_flight && sent_before_armed && full_unmasked_pframe {
             in_flight += 1;
             continue;
         }
+        let after_armed = f.first_rtp_at.saturating_duration_since(boundary.armed_at);
         bail!(
-            "frame {} (offset +{} after activation frame {}, +{:?} after activation, idr={}) leaked magenta: \
-             rgb={} yuv={} (max_in_flight={}, in_flight_window={:?})",
+            "frame {} (offset +{} after pre-activation frame {}, first_rtp_at +{:?} after armed_at, idr={}) leaked magenta: \
+             rgb={} yuv={} (max_in_flight={}, sent_before_armed={sent_before_armed})",
             f.index,
             in_flight + 1,
-            boundary.frame_at_activate,
-            f.decoded_at.saturating_duration_since(boundary.activated_at),
+            boundary.frame_before_activate,
+            after_armed,
             f.is_idr,
             f.magenta.rgb_pixels,
             f.magenta.yuv_samples,
             boundary.max_in_flight,
-            boundary.in_flight_window,
         );
     }
 
@@ -511,7 +513,7 @@ pub fn verify_live_mask_transition(
         format!(
             "all {} post-activation frame(s) after frame {} still contained magenta",
             post_all.len(),
-            boundary.frame_at_activate
+            boundary.frame_before_activate
         )
     })?;
     ensure!(
@@ -569,11 +571,19 @@ pub fn verify_live_mask_transition(
 /// WebRTC session.
 #[derive(Debug, Clone, Copy)]
 pub struct CurtainLifecycleBoundary {
-    pub frame_at_curtain_on: usize,
-    pub curtain_on_at: Instant,
-    pub frame_at_curtain_off: usize,
+    /// Decoded frame count snapshotted immediately BEFORE writing `/curtain` to raise the curtain.
+    pub frame_before_curtain_on: usize,
+    /// Monotonic timestamp recorded when `opendyv` printed `"Curtain up:"` (after `set_curtain`
+    /// synchronously raised `protect_epoch` so `SessionVideo` drops older-epoch queued/staged
+    /// frames before `push_video_frame`). Only a frame whose `first_rtp_at <= curtain_confirmed_at`
+    /// (already written to the loopback transport before confirmation) can count as in-flight.
+    pub curtain_confirmed_at: Instant,
+    /// Decoded frame count snapshotted immediately BEFORE writing `/curtain` to lift the curtain.
+    pub frame_before_curtain_off: usize,
+    /// Next periodic IDR index relative to the last pre-curtain IDR; the forced curtain IDR must
+    /// land strictly before this index.
+    pub periodic_idr_index: usize,
     pub max_in_flight: usize,
-    pub in_flight_window: Duration,
     pub min_positive_rgb: usize,
     pub min_positive_yuv: usize,
     pub min_curtain_pframes: usize,
@@ -592,12 +602,13 @@ pub struct CurtainLifecycleOutcome {
 
 /// Verifies a panic-curtain lifecycle across the complete drained frame sequence `frames`:
 /// 1. Pre-curtain frames show the unmasked desktop (including positive bright magenta).
-/// 2. After `/curtain` raises at `frame_at_curtain_on`, at most `max_in_flight` adjacent frames
-///    within `in_flight_window` may still be unmasked pre-curtain frames; the very next frame MUST
-///    be a clean blanked IDR (`is_idr == true`, 0 magenta, strict `[PRIVACY CURTAIN ACTIVE]` mask).
+/// 2. After `/curtain` raises at `frame_before_curtain_on`, at most `max_in_flight` adjacent frames
+///    whose first RTP packet had already arrived at or before `curtain_confirmed_at` may still be
+///    unmasked pre-curtain frames; the very next frame (strictly `< periodic_idr_index`) MUST be a
+///    clean blanked IDR (`is_idr == true`, 0 magenta, strict `[PRIVACY CURTAIN ACTIVE]` mask).
 /// 3. At least `min_curtain_pframes` blanked P-frames follow and EVERY frame up to
-///    `frame_at_curtain_off` stays 100% blanked with 0 magenta.
-/// 4. After `/curtain` lowers at `frame_at_curtain_off` on the SAME WebRTC session, the stream
+///    `frame_before_curtain_off` stays 100% blanked with 0 magenta.
+/// 4. After `/curtain` lowers at `frame_before_curtain_off` on the SAME WebRTC session, the stream
 ///    transitions cleanly via a fresh IDR back to live uncurtained frames (`exposed_check.is_ok()`).
 pub fn verify_curtain_lifecycle(
     frames: &[LiveTransitionFrame],
@@ -608,12 +619,12 @@ pub fn verify_curtain_lifecycle(
         ensure!(frame.index == pos + 1, "non-contiguous frame index {} at position {}", frame.index, pos);
     }
     ensure!(
-        boundary.frame_at_curtain_on >= 1
-            && boundary.frame_at_curtain_on < boundary.frame_at_curtain_off
-            && boundary.frame_at_curtain_off <= frames.len(),
+        boundary.frame_before_curtain_on >= 1
+            && boundary.frame_before_curtain_on < boundary.frame_before_curtain_off
+            && boundary.frame_before_curtain_off <= frames.len(),
         "invalid curtain boundaries on={} off={} for {} frame(s)",
-        boundary.frame_at_curtain_on,
-        boundary.frame_at_curtain_off,
+        boundary.frame_before_curtain_on,
+        boundary.frame_before_curtain_off,
         frames.len()
     );
 
@@ -621,12 +632,12 @@ pub fn verify_curtain_lifecycle(
         f.magenta.rgb_pixels >= boundary.min_positive_rgb && f.magenta.yuv_samples >= boundary.min_positive_yuv
     };
     ensure!(
-        frames[..boundary.frame_at_curtain_on].iter().any(has_pre_magenta),
+        frames[..boundary.frame_before_curtain_on].iter().any(has_pre_magenta),
         "pre-curtain frames (1..={}) did not show unmasked bright magenta",
-        boundary.frame_at_curtain_on
+        boundary.frame_before_curtain_on
     );
 
-    let after_on = &frames[boundary.frame_at_curtain_on..boundary.frame_at_curtain_off];
+    let after_on = &frames[boundary.frame_before_curtain_on..boundary.frame_before_curtain_off];
     ensure!(!after_on.is_empty(), "no frames observed while curtain was active");
 
     let mut in_flight = 0usize;
@@ -635,15 +646,16 @@ pub fn verify_curtain_lifecycle(
         if f.protected_check.is_ok() && f.magenta.is_clean() {
             break;
         }
-        let within_window = f.decoded_at.saturating_duration_since(boundary.curtain_on_at) <= boundary.in_flight_window;
-        if in_flight < boundary.max_in_flight && within_window && has_pre_magenta(f) {
+        let sent_before_confirmed = f.first_rtp_at <= boundary.curtain_confirmed_at;
+        if in_flight < boundary.max_in_flight && sent_before_confirmed && has_pre_magenta(f) {
             in_flight += 1;
             continue;
         }
         bail!(
-            "frame {} during curtain activation (offset +{}, idr={}) was not blanked: magenta=({},{}) check={:?}",
+            "frame {} during curtain activation (offset +{}, first_rtp_at +{:?} after curtain_confirmed_at, idr={}) was not blanked: magenta=({},{}) sent_before_confirmed={sent_before_confirmed} check={:?}",
             f.index,
             in_flight + 1,
+            f.first_rtp_at.saturating_duration_since(boundary.curtain_confirmed_at),
             f.is_idr,
             f.magenta.rgb_pixels,
             f.magenta.yuv_samples,
@@ -657,6 +669,12 @@ pub fn verify_curtain_lifecycle(
         first_curtain.is_idr,
         "first blanked curtain frame (frame {}) was NOT an IDR keyframe",
         first_curtain.index
+    );
+    ensure!(
+        first_curtain.index < boundary.periodic_idr_index,
+        "forced curtain IDR landed at frame {}, which is not strictly before periodic IDR index {}",
+        first_curtain.index,
+        boundary.periodic_idr_index
     );
 
     let mut curtain_pframes = 0usize;
@@ -686,7 +704,7 @@ pub fn verify_curtain_lifecycle(
     // After lifting `/curtain`, queued frames may still be curtain frames until the recovery IDR
     // lands; once recovery starts, every remaining frame must show the live desktop (never regress
     // back to a partial/broken frame).
-    let after_off = &frames[boundary.frame_at_curtain_off..];
+    let after_off = &frames[boundary.frame_before_curtain_off..];
     ensure!(!after_off.is_empty(), "no decoded frames arrived after lifting curtain");
     let mut recovery_idr_index = None;
     let mut recovered_frames = 0usize;
@@ -795,6 +813,12 @@ pub enum OpaqueMaskMode {
     /// full unmasked fiducial grid (`160/160` cells) without intermediate partial leaks or
     /// regressions.
     OpaqueOrFullFiducial { allowed_label_boxes: Vec<PixelBox>, pattern: Pattern, tolerance: u8, saw_fiducial: bool },
+    /// Reverse transition mode while re-engaging an output-wide shield (for example bringing an
+    /// unowned decoy back onto a Sway workspace under App Lens): pre-move frames must match the
+    /// full unmasked fiducial grid (`160/160` cells), and once the shield engages, every
+    /// subsequent frame must strictly satisfy [`assert_opaque_masked_output`] without partial
+    /// leaks or regressions back to unshielded pixels.
+    FullFiducialToOpaque { allowed_label_boxes: Vec<PixelBox>, pattern: Pattern, tolerance: u8, saw_opaque: bool },
 }
 
 /// Reusable per-frame privacy guard wired into [`crate::mock::MockPeer::inspecting_frames`].
@@ -888,6 +912,24 @@ impl ProtectedVideoGuard {
                         let fiducial_err = assert_full_fiducial_cells(decoded.rgb, pattern, *tolerance).unwrap_err();
                         anyhow::bail!(
                             "{}: transition frame was neither a valid opaque mask ({opaque_err}) nor a full fiducial grid ({fiducial_err})",
+                            frame_ctx()
+                        );
+                    }
+                }
+                Some(OpaqueMaskMode::FullFiducialToOpaque { allowed_label_boxes, pattern, tolerance, saw_opaque }) => {
+                    if *saw_opaque {
+                        checked_opaque_frames.fetch_add(1, Ordering::AcqRel);
+                        assert_opaque_masked_output(decoded.rgb, allowed_label_boxes).with_context(frame_ctx)?;
+                    } else if assert_opaque_masked_output(decoded.rgb, allowed_label_boxes).is_ok() {
+                        *saw_opaque = true;
+                        checked_opaque_frames.fetch_add(1, Ordering::AcqRel);
+                    } else if assert_full_fiducial_cells(decoded.rgb, pattern, *tolerance).is_ok() {
+                        // Frame captured before the unowned window entered the workspace.
+                    } else {
+                        let fiducial_err = assert_full_fiducial_cells(decoded.rgb, pattern, *tolerance).unwrap_err();
+                        let opaque_err = assert_opaque_masked_output(decoded.rgb, allowed_label_boxes).unwrap_err();
+                        anyhow::bail!(
+                            "{}: reshield transition frame was neither a full fiducial grid ({fiducial_err}) nor a valid opaque mask ({opaque_err})",
                             frame_ctx()
                         );
                     }
@@ -996,8 +1038,16 @@ mod tests {
         let mut decoder = Decoder::new().unwrap();
         let picture = decoder.decode(&bitstream).unwrap().expect("decoded picture");
         let rgb = Frame::from_yuv(&picture);
-        let view =
-            DecodedVideoFrame { index: 1, is_idr: true, width, height, mean_luma: 0.0, rgb: &rgb, yuv: &picture };
+        let view = DecodedVideoFrame {
+            index: 1,
+            is_idr: true,
+            first_rtp_at: Instant::now(),
+            width,
+            height,
+            mean_luma: 0.0,
+            rgb: &rgb,
+            yuv: &picture,
+        };
         scan_magenta(&view)
     }
 
@@ -1149,6 +1199,7 @@ mod tests {
             let view = DecodedVideoFrame {
                 index: 1,
                 is_idr: true,
+                first_rtp_at: Instant::now(),
                 width: w,
                 height: h,
                 mean_luma: 0.0,
@@ -1201,6 +1252,7 @@ mod tests {
             let view = DecodedVideoFrame {
                 index: 1,
                 is_idr: true,
+                first_rtp_at: Instant::now(),
                 width: w,
                 height: h,
                 mean_luma: 0.0,
@@ -1266,6 +1318,23 @@ mod tests {
         assert!(check_rgba(&outer_border_patch).is_err());
         assert!(check_rgba(&off_center_partial).is_err());
         assert!(check_rgba(&black).is_err());
+
+        // Reverse transition (`FullFiducialToOpaque`) must accept clean fiducial -> opaque,
+        // reject any partial non-magenta frame during transition, and reject regressing back to
+        // unshielded fiducial once opaque.
+        guard.set_opaque_mask_mode(Some(OpaqueMaskMode::FullFiducialToOpaque {
+            allowed_label_boxes: vec![label_box],
+            pattern: Pattern::new(w as u32, h as u32).unwrap(),
+            tolerance: 32,
+            saw_opaque: false,
+        }));
+        check_rgba(&fiducial).unwrap();
+        assert!(check_rgba(&partial_leak).is_err());
+        assert!(check_rgba(&off_center_partial).is_err());
+        check_rgba(&black).unwrap();
+        check_rgba(&black).unwrap();
+        assert!(check_rgba(&fiducial).is_err());
+        assert!(check_rgba(&partial_leak).is_err());
 
         // Also confirm real OpenH264-encoded 1280x720 and 640x360 full fiducial frames pass.
         for (fw, fh) in [(1280u32, 720u32), (640u32, 360u32)] {
@@ -1360,11 +1429,13 @@ mod tests {
 
     #[test]
     fn verify_live_mask_transition_enforces_independent_boundary_idr_and_inflight_limits() {
+        use std::time::Duration;
+
         let t0 = Instant::now();
         let make_frame = |index: usize, is_idr: bool, ms: u64, rgb: usize, yuv: usize| LiveTransitionFrame {
             index,
             is_idr,
-            decoded_at: t0 + Duration::from_millis(ms),
+            first_rtp_at: t0 + Duration::from_millis(ms),
             width: 1280,
             height: 720,
             magenta: MagentaReport { rgb_pixels: rgb, yuv_samples: yuv, ..MagentaReport::default() },
@@ -1372,10 +1443,9 @@ mod tests {
             exposed_check: Ok(()),
         };
         let boundary = LiveMaskBoundary {
-            frame_at_activate: 2,
-            activated_at: t0 + Duration::from_millis(260),
+            frame_before_activate: 2,
+            armed_at: t0 + Duration::from_millis(260),
             max_in_flight: 1,
-            in_flight_window: Duration::from_millis(300),
             periodic_idr_index: 9,
             min_positive_rgb: 5_000,
             min_positive_yuv: 1_000,
@@ -1398,32 +1468,39 @@ mod tests {
             LiveMaskTransitionOutcome { in_flight_frames: 0, forced_idr_index: 3, post_pframes: 4, total_frames: 7 }
         );
 
-        // 1 legitimate in-flight pre-mask P-frame within window, then frame 4 is forced clean IDR.
+        // 1 legitimate in-flight pre-mask P-frame whose first RTP packet ALREADY arrived before
+        // `armed_at` (258ms <= 260ms), then frame 4 is forced clean IDR.
         let clean_1 = vec![
             make_frame(1, true, 0, 50_000, 12_000),
             make_frame(2, false, 250, 50_000, 12_000),
-            make_frame(3, false, 310, 50_000, 12_000),
-            make_frame(4, true, 560, 0, 0),
-            make_frame(5, false, 810, 0, 0),
-            make_frame(6, false, 1060, 0, 0),
-            make_frame(7, false, 1310, 0, 0),
-            make_frame(8, false, 1560, 0, 0),
+            make_frame(3, false, 258, 50_000, 12_000),
+            make_frame(4, true, 508, 0, 0),
+            make_frame(5, false, 758, 0, 0),
+            make_frame(6, false, 1008, 0, 0),
+            make_frame(7, false, 1258, 0, 0),
+            make_frame(8, false, 1508, 0, 0),
         ];
         let out1 = verify_live_mask_transition(&clean_1, boundary).unwrap();
         assert_eq!(out1.in_flight_frames, 1);
         assert_eq!(out1.forced_idr_index, 4);
 
-        // Bug: 2 dirty frames after activation exceeds max_in_flight=1 -> must fail!
+        // Bug: unmasked P-frame whose first RTP packet arrives AFTER `armed_at` (even by 1 ms!)
+        // MUST fail immediately (cannot masquerade as in-flight).
+        let mut post_armed_leak = clean_1.clone();
+        post_armed_leak[2].first_rtp_at = boundary.armed_at + Duration::from_millis(1);
+        assert!(verify_live_mask_transition(&post_armed_leak, boundary).is_err());
+
+        // Bug: 2 dirty frames after pre-activation boundary exceeds max_in_flight=1 -> must fail!
         let too_many_dirty = vec![
             make_frame(1, true, 0, 50_000, 12_000),
             make_frame(2, false, 250, 50_000, 12_000),
-            make_frame(3, false, 300, 50_000, 12_000),
-            make_frame(4, false, 350, 50_000, 12_000),
-            make_frame(5, true, 600, 0, 0),
-            make_frame(6, false, 850, 0, 0),
-            make_frame(7, false, 1100, 0, 0),
-            make_frame(8, false, 1350, 0, 0),
-            make_frame(9, false, 1600, 0, 0),
+            make_frame(3, false, 255, 50_000, 12_000),
+            make_frame(4, false, 258, 50_000, 12_000),
+            make_frame(5, true, 508, 0, 0),
+            make_frame(6, false, 758, 0, 0),
+            make_frame(7, false, 1008, 0, 0),
+            make_frame(8, false, 1258, 0, 0),
+            make_frame(9, false, 1508, 0, 0),
         ];
         assert!(verify_live_mask_transition(&too_many_dirty, boundary).is_err());
 
@@ -1450,12 +1527,14 @@ mod tests {
 
     #[test]
     fn verify_curtain_lifecycle_enforces_blanking_idr_and_recovery() {
+        use std::time::Duration;
+
         let t0 = Instant::now();
         let make = |index: usize, is_idr: bool, ms: u64, rgb: usize, yuv: usize, curtained: bool, live: bool| {
             LiveTransitionFrame {
                 index,
                 is_idr,
-                decoded_at: t0 + Duration::from_millis(ms),
+                first_rtp_at: t0 + Duration::from_millis(ms),
                 width: 1280,
                 height: 720,
                 magenta: MagentaReport { rgb_pixels: rgb, yuv_samples: yuv, ..MagentaReport::default() },
@@ -1464,11 +1543,11 @@ mod tests {
             }
         };
         let boundary = CurtainLifecycleBoundary {
-            frame_at_curtain_on: 2,
-            curtain_on_at: t0 + Duration::from_millis(260),
-            frame_at_curtain_off: 7,
+            frame_before_curtain_on: 2,
+            curtain_confirmed_at: t0 + Duration::from_millis(260),
+            frame_before_curtain_off: 7,
+            periodic_idr_index: 9,
             max_in_flight: 1,
-            in_flight_window: Duration::from_millis(300),
             min_positive_rgb: 5_000,
             min_positive_yuv: 1_000,
             min_curtain_pframes: 3,
@@ -1490,6 +1569,31 @@ mod tests {
         assert_eq!(out.curtain_pframes, 4);
         assert_eq!(out.recovery_idr_index, 8);
         assert_eq!(out.recovered_frames, 2);
+
+        // Post-confirmation unblanked frame (first_rtp_at > curtain_confirmed_at) must fail!
+        let mut post_confirm_leak = vec![
+            make(1, true, 0, 50_000, 12_000, false, true),
+            make(2, false, 250, 50_000, 12_000, false, true),
+            make(3, false, 261, 50_000, 12_000, false, true),
+            make(4, true, 511, 0, 0, true, false),
+            make(5, false, 761, 0, 0, true, false),
+            make(6, false, 1011, 0, 0, true, false),
+            make(7, false, 1261, 0, 0, true, false),
+            make(8, true, 1511, 50_000, 12_000, false, true),
+            make(9, false, 1761, 50_000, 12_000, false, true),
+        ];
+        let off_boundary = CurtainLifecycleBoundary { frame_before_curtain_off: 7, ..boundary };
+        assert!(verify_curtain_lifecycle(&post_confirm_leak, off_boundary).is_err());
+
+        // In-flight unblanked frame whose first RTP arrived <= curtain_confirmed_at passes.
+        post_confirm_leak[2].first_rtp_at = boundary.curtain_confirmed_at;
+        let out_inflight = verify_curtain_lifecycle(&post_confirm_leak, off_boundary).unwrap();
+        assert_eq!(out_inflight.in_flight_frames, 1);
+        assert_eq!(out_inflight.curtain_idr_index, 4);
+
+        // Forced curtain IDR coinciding with periodic IDR index must fail.
+        let periodic_curtain = CurtainLifecycleBoundary { periodic_idr_index: 3, ..boundary };
+        assert!(verify_curtain_lifecycle(&good, periodic_curtain).is_err());
 
         // Non-IDR curtain frame must fail.
         let mut bad_curtain_idr = good.clone();
