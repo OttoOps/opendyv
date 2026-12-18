@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use directories::ProjectDirs;
@@ -122,12 +123,73 @@ pub struct CliPrivacy {
     pub restrictions: Vec<PolicyEdit>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowRefreshSignal {
+    Wake,
+    Stop,
+}
+
+/// Coordinates on-demand wakes and live running-windows polling with the session's window tracker.
+#[derive(Debug, Default)]
+pub struct WindowRefreshControl {
+    watching: AtomicBool,
+    signal: Mutex<Option<std::sync::mpsc::Sender<WindowRefreshSignal>>>,
+}
+
+impl WindowRefreshControl {
+    pub(crate) fn new(sender: std::sync::mpsc::Sender<WindowRefreshSignal>) -> Self {
+        Self { watching: AtomicBool::new(false), signal: Mutex::new(Some(sender)) }
+    }
+
+    pub fn set_watching(&self, on: bool) {
+        let prev = self.watching.swap(on, Ordering::AcqRel);
+        if on && !prev {
+            self.wake();
+        }
+    }
+
+    pub fn is_watching(&self) -> bool {
+        self.watching.load(Ordering::Acquire)
+    }
+
+    pub fn wake(&self) {
+        if let Some(tx) = self.signal.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            let _ = tx.send(WindowRefreshSignal::Wake);
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        if let Some(tx) = self.signal.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = tx.send(WindowRefreshSignal::Stop);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct LauncherPolicy {
     pub provider: Arc<PrivacyMaskProvider>,
     pub display: DisplayInfo,
     pub fps: u32,
+    pub max_width: u32,
+    pub video_enabled: bool,
+    pub cli_lens_locked: bool,
+    pub is_ghost: bool,
     pub window_source: Option<opendyv_platform::WindowSource>,
+    pub window_refresh: Option<Arc<WindowRefreshControl>>,
+}
+
+impl LauncherPolicy {
+    pub fn wake_windows(&self) {
+        if let Some(control) = &self.window_refresh {
+            control.wake();
+        }
+    }
+
+    pub fn set_watching_windows(&self, watching: bool) {
+        if let Some(control) = &self.window_refresh {
+            control.set_watching(watching);
+        }
+    }
 }
 
 pub type LauncherSlot = Arc<OnceLock<Arc<LauncherPolicy>>>;

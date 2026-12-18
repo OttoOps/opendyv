@@ -156,6 +156,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     ));
 
     live::doctor(supervisor, context)?;
+    live::picker_fallback(supervisor, context)?;
     let target_log = supervisor.dir().join("gnome-target.jsonl");
     let desktop = live::Desktop { bus: &bus, baseline: &frame, target_log: &target_log, target_pid };
     live::overlay(supervisor, context, &desktop)?;

@@ -51,7 +51,9 @@ impl Launcher {
             events,
             ..Default::default()
         };
-        let mut output = self.ctx.run_ui(input, |ui| self.editor.ui(ui, &self.cli));
+        let mut output = self.ctx.run_ui(input, |ui| {
+            self.editor.ui(ui, &self.cli);
+        });
         output.textures_delta.clear();
         output
     }
@@ -653,7 +655,12 @@ async fn a_reveal_until_focus_loss_is_offered_where_the_tracker_reports_focus() 
         provider: Arc::new(provider),
         display: session.display.clone(),
         fps: session.fps,
+        max_width: 1280,
+        video_enabled: true,
+        cli_lens_locked: false,
+        is_ghost: false,
         window_source: Some(WindowSource::X11),
+        window_refresh: None,
     }));
     app.click("Desktop Regions");
     app.click("Reveal");
@@ -896,6 +903,11 @@ fn unsaved_preferences_can_reopen_and_edit_live_during_procedure() {
         provider: Arc::new(opendyv_platform::PrivacyMaskProvider::new(live_handle.clone())),
         window_source: None,
         fps: 4,
+        max_width: 1280,
+        video_enabled: true,
+        cli_lens_locked: false,
+        is_ghost: false,
+        window_refresh: None,
         display: DisplayInfo {
             id: 1,
             name: "Test".into(),
@@ -1138,6 +1150,11 @@ mod pending {
                 provider: Arc::new(PrivacyMaskProvider::new(runner).with_windows(windows.clone())),
                 window_source: None,
                 fps: 1,
+                max_width: 1280,
+                video_enabled: true,
+                cli_lens_locked: false,
+                is_ghost: false,
+                window_refresh: None,
                 display: DisplayInfo {
                     id: 1,
                     name: "Test".into(),

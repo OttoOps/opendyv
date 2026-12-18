@@ -64,7 +64,8 @@ pub use privacy::{
 pub use window_picker::{
     FallbackAppEntry, FallbackAppSource, PickError, PickOptions, PickOutcome, PickedWindow, PickerCancellation,
     PickerFallback, PortalWindowLensFallback, collect_picker_fallback, discover_fallback_apps,
-    discover_fallback_apps_from, pick_window, pick_window_on_ghost,
+    discover_fallback_apps_from, pick_window, pick_window_on_ghost, resolve_sway_overlay_click,
+    resolve_window_at_point,
 };
 pub use window_tracking::{
     BracketError, CaptureSpan, FrameExtents, KnownWindows, ProtectedRect, ProtectedSet, Protection, ProtectionReason,

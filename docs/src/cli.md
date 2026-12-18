@@ -1167,8 +1167,54 @@ privacy badge shows how many masks are revealed.
 
 The privacy badge counts enabled app rules, zones and spotlights in the
 saved profile while disconnected and in the live policy during a session.
-It also shows when the curtain is on. In **Preferences**, open **Automatic
-Shields** to mask unknown windows. Select the pending count to review them.
+It also shows when the curtain is on. Below the badge, and in **Preferences ->
+Applications** (as well as the **Ghost preview** header), **Pick window** and
+**Windows** provide live application privacy controls:
+
+- **Pick window** targets a window interactively without forwarding the click
+  or cancellation to the target app. On X11 and Sway it runs the desktop
+  click-to-target picker; during a live `--ghost` session with video, it arms
+  a crosshair directly over the launcher's ghost preview canvas. Esc or
+  right-click cancels without changing preferences or stopping a running
+  session.
+- After targeting a window, a local confirmation popover shows the app's name,
+  identities (`app_id`, `WM_CLASS`, executable, `bundle_id`), and sanitized
+  local title (never sent over the wire) with actions:
+  - **Block this app always**: saves a persistent `Deny` rule (with an empty
+    mask label) to Preferences, masks the very next frame behind a keyframe,
+    and blocks input to the app immediately.
+  - **Block this app (this session)**: applies a session-only `Deny` rule
+    immediately without modifying `preferences.json`; it does not carry over to
+    the next session.
+  - **Block windows with this title pattern**: edits a `*`/`?` title glob
+    (optionally limited to the targeted app) and saves it permanently or for
+    the current session.
+  - **Share only this app (App Lens)**: switches a running video session into
+    an App Lens for the target app immediately (disabled when locked by
+    `--app-lens` / `--workspace-lens` or `--no-video`). Choose **Exit lens** on
+    the toolbar to return to the full display.
+  - **Always allow this app**: saves a persistent `Allow` rule for Allowlist
+    mode or `mask_unknown_windows` (disabled when locked by launch flags; deny
+    rules and presets still take precedence).
+- **Windows** opens a live searchable running-windows list showing each tracked
+  window's icon/name, identifier, sanitized local title, live status badge
+  (**Visible**, **Masked**, **Denied**, **Pending**, **Lensed**), and one-click
+  **Block always**, **Block session**, **Allow**, **Lens**, and **More…**
+  actions. The list updates live as windows open or close and as rules, reveals
+  or App Lens change, including inside `--ghost` desktops.
+- When a live desktop session shares your screen with **Hide the launcher**
+  (`mask_self`) turned off, local window titles and title globs in the picker
+  and running-windows list stay hidden by default so the shared video cannot
+  reveal them, with a one-click **Hide launcher** button.
+- On Wayland compositors that do not expose global window geometry (such as
+  GNOME or KDE), **Pick window** and **Windows** return immediately without
+  hanging and offer both **Start Portal App Lens** / **Switch to Portal App
+  Lens** (watch-only XDG ScreenCast window chooser, usable before or during a
+  live session) and a searchable local list of running processes (current user
+  executable basenames only) and installed `.desktop` applications.
+
+In **Preferences**, open **Automatic Shields** to mask unknown windows. Select
+the pending count to review them.
 
 - **Reveal once (this session)** accepts one window until it closes or
   the session ends.

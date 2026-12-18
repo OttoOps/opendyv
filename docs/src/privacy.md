@@ -43,7 +43,9 @@ opendyv can hide parts of the screen from the video: the
 windows that your privacy preferences and
 [privacy options](cli.md#privacy-options) protect before encoding, and
 refuses input aimed at them. Everything else on the selected display is
-streamed. The firewall has no settings screen yet. `/curtain`, or the
+streamed. You can manage profiles, rules, mask zones and live application
+targeting in the launcher's **Preferences**, **Masks**, **Pick window** and
+**Windows** controls. `/curtain`, or the
 launcher's **Curtain** button or key chord, blanks the video until you
 lower it again, and mutes the microphone when the profile's
 `mute_mic_on_curtain` shield is on.

@@ -14,7 +14,7 @@ use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, Command
 #[cfg(target_os = "linux")]
 use crate::display::DisplayWarnings;
 use crate::display::{DisplayCoordinateSpace, DisplayInfo, PictureSize};
-use crate::lens::LensSlot;
+use crate::lens::{LensInputGuard, LensReleaseHook, LensSlot};
 use crate::overlay::{OverlayError, OverlayOutcome, OverlayState, point_summary};
 use crate::privacy::CurtainHook;
 use crate::{DisplayServer, PlatformError, detect_display_server};
@@ -737,6 +737,7 @@ enum WorkerRequest {
     },
     ReleaseAll {
         reply: oneshot::Sender<Result<(), PlatformError>>,
+        lens_ack: Option<(Arc<LensSlot>, u64)>,
     },
     Shutdown,
 }
@@ -809,7 +810,31 @@ impl InputWorker {
         move || {
             if let Some(tx) = &tx {
                 let (reply, _) = oneshot::channel();
-                let _ = tx.send(WorkerRequest::ReleaseAll { reply });
+                let _ = tx.send(WorkerRequest::ReleaseAll { reply, lens_ack: None });
+            }
+        }
+    }
+
+    /// Queues a release of what the worker holds ahead of a live App Lens transition and
+    /// acknowledges `pause` on `slot` only once the driver release completes (or immediately when
+    /// no driver has been initialized, so zero keys or buttons can be held). If the worker has
+    /// already terminated after a driver was initialized, leaves the transition pending so
+    /// capture stays curtained fail-closed.
+    fn release_on_lens_transition(&self, slot: Arc<LensSlot>) -> impl Fn(u64) + Send + Sync + 'static {
+        let tx = self.tx.lock().ok().and_then(|tx| tx.clone());
+        let driver_initialized = Arc::clone(&self.driver_initialized);
+        move |pause| {
+            if !driver_initialized.load(Ordering::SeqCst) {
+                slot.ack_release(pause);
+                return;
+            }
+            let Some(tx) = &tx else {
+                warn!("Input worker channel unavailable during App Lens transition; keeping curtain active");
+                return;
+            };
+            let (reply, _) = oneshot::channel();
+            if tx.send(WorkerRequest::ReleaseAll { reply, lens_ack: Some((Arc::clone(&slot), pause)) }).is_err() {
+                warn!("Input worker terminated before App Lens transition release; keeping curtain active");
             }
         }
     }
@@ -1121,8 +1146,13 @@ fn run_input_worker(
                 });
                 let _ = reply.send(res);
             }
-            WorkerRequest::ReleaseAll { reply } => {
+            WorkerRequest::ReleaseAll { reply, lens_ack } => {
                 let res = state.release_all(ReleasePassKind::Standard);
+                if res.is_ok()
+                    && let Some((slot, pause)) = lens_ack
+                {
+                    slot.ack_release(pause);
+                }
                 let _ = reply.send(res);
             }
             WorkerRequest::Shutdown => {
@@ -1227,7 +1257,10 @@ pub struct DesktopCommandExecutor {
     overlay: Arc<OverlayState>,
     picture: Mutex<Option<PictureSize>>,
     signal_keys: SignalKeys,
+    released_lens_pauses: AtomicU64,
     _curtain: Option<Arc<CurtainHook>>,
+    _lens_hook: Option<Arc<LensReleaseHook>>,
+    _lens_input: Option<LensInputGuard>,
 }
 
 impl DesktopCommandExecutor {
@@ -1425,6 +1458,48 @@ impl DesktopCommandExecutor {
             hook
         });
 
+        let (lens_hook, lens_input) = if let Some(privacy) = config.privacy.as_ref() {
+            #[cfg(target_os = "linux")]
+            let has_live_input = worker.is_some() || perfuncted.is_some();
+            #[cfg(not(target_os = "linux"))]
+            let has_live_input = worker.is_some();
+            if has_live_input {
+                let slot = privacy.provider.lens();
+                let guard = slot.register_live_input();
+                let worker_release = worker.as_ref().map(|w| w.release_on_lens_transition(Arc::clone(slot)));
+                #[cfg(target_os = "linux")]
+                let perfuncted_release = perfuncted.clone().zip(tokio::runtime::Handle::try_current().ok());
+                let slot_for_hook = Arc::clone(slot);
+                let hook: Arc<LensReleaseHook> = Arc::new(move |pause| {
+                    if let Some(release) = &worker_release {
+                        release(pause);
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some((perfuncted, runtime)) = &perfuncted_release {
+                        let perfuncted = Arc::clone(perfuncted);
+                        let slot = Arc::clone(&slot_for_hook);
+                        runtime.spawn(async move {
+                            match perfuncted.cancel().await {
+                                Ok(()) => slot.ack_release(pause),
+                                Err(err) => {
+                                    warn!("Failed to cancel Perfuncted input on App Lens transition: {err}");
+                                }
+                            }
+                        });
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = &slot_for_hook;
+                });
+                slot.on_before_transition(&hook);
+                (Some(hook), Some(guard))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let initial_pauses = gate.as_ref().map_or(0, |gate| gate.lens().pauses());
+
         Ok(Self {
             config,
             backend,
@@ -1436,7 +1511,10 @@ impl DesktopCommandExecutor {
             overlay,
             picture: Mutex::new(None),
             signal_keys: SignalKeys::new(tty),
+            released_lens_pauses: AtomicU64::new(initial_pauses),
             _curtain: curtain,
+            _lens_hook: lens_hook,
+            _lens_input: lens_input,
         })
     }
 
@@ -1453,7 +1531,10 @@ impl DesktopCommandExecutor {
             overlay: Arc::new(OverlayState::new()),
             picture: Mutex::new(None),
             signal_keys: SignalKeys::new(None),
+            released_lens_pauses: AtomicU64::new(0),
             _curtain: None,
+            _lens_hook: None,
+            _lens_input: None,
         }
     }
 
@@ -1500,7 +1581,7 @@ impl DesktopCommandExecutor {
             return Ok(());
         }
         let (reply_tx, reply_rx) = oneshot::channel();
-        worker.send(WorkerRequest::ReleaseAll { reply: reply_tx })?;
+        worker.send(WorkerRequest::ReleaseAll { reply: reply_tx, lens_ack: None })?;
         reply_rx.await.map_err(|_| PlatformError::Input("input worker terminated during release_all".into()))?
     }
 
@@ -1511,24 +1592,48 @@ impl DesktopCommandExecutor {
         self.gate.as_ref().map(|gate| Arc::clone(gate.lens()))
     }
 
-    /// Releases every held key and button each time the session's lens pauses, as when its
-    /// target window is minimized or closed or its workspace is switched away, even when it has
-    /// resumed by the time this wakes. The gate refuses new input while the lens is paused, but
-    /// input held from before would stay down without this. It runs for as long as the session
-    /// does, beside the capture loop that pauses the lens, and returns at once without a privacy
-    /// gate, which no lens has.
+    fn has_live_input_driver(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.perfuncted.is_some() {
+            return true;
+        }
+        self.worker.as_ref().is_some_and(InputWorker::is_driver_initialized)
+    }
+
+    /// Synchronously releases any held keys or buttons when the App Lens has paused, cleared, or
+    /// switched since the last release, so a command arriving in the gap before `follow_lens`
+    /// wakes can never run with input held from the previous lens.
+    async fn release_pending_lens_pauses(&self) -> Result<(), PlatformError> {
+        let Some(slot) = self.lens() else { return Ok(()) };
+        let pauses = slot.pauses();
+        if pauses <= self.released_lens_pauses.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if !self.has_live_input_driver() {
+            self.released_lens_pauses.fetch_max(pauses, Ordering::AcqRel);
+            slot.ack_release(pauses);
+            return Ok(());
+        }
+        self.release_all().await?;
+        self.released_lens_pauses.fetch_max(pauses, Ordering::AcqRel);
+        slot.ack_release(pauses);
+        Ok(())
+    }
+
+    /// Releases every held key and button each time the session's lens pauses, clears, or
+    /// switches, as when its target window is minimized or closed, its workspace is switched away,
+    /// or the user exits/changes App Lens, even when it has resumed by the time this wakes. The
+    /// gate refuses new input while the lens is paused, and `execute_inner` also releases before
+    /// dispatching any new command, but held input with no following command would stay down
+    /// without this. It runs for as long as the session does, beside the capture loop that pauses
+    /// the lens, and returns at once without a privacy gate, which no lens has.
     pub async fn follow_lens(&self) {
         let Some(slot) = self.lens() else { return };
         let mut changes = slot.subscribe();
-        let mut released = 0;
         loop {
             changes.borrow_and_update();
-            let pauses = slot.pauses();
-            if pauses > released {
-                released = pauses;
-                if let Err(err) = self.release_all().await {
-                    warn!("Failed to release held input after the App Lens paused: {err}");
-                }
+            if let Err(err) = self.release_pending_lens_pauses().await {
+                warn!("Failed to release held input after the App Lens paused: {err}");
             }
             if changes.changed().await.is_err() {
                 return;
@@ -1579,11 +1684,32 @@ impl DesktopCommandExecutor {
         let started = Instant::now();
         let is_input = is_input_command(&cmd.kind);
         let claim = consent::Claim::take(command_id, approvals);
+        if is_input
+            && cmd.kind != CommandKind::Release
+            && let Err(err) = self.release_pending_lens_pauses().await
+        {
+            warn!("Failed to release held input after App Lens changed: {err}");
+            return InputOutcome::Done(command_result(
+                command_id,
+                Err(PlatformError::Blocked(BlockReason::ReleaseUncertain)),
+                started,
+            ));
+        }
         let consent = claim.consent(self.gate.as_ref().and_then(|gate| gate.last_sent()));
         if is_input && cmd.kind != CommandKind::Release {
             self.await_windows(&consent, cancellation).await;
         }
+        let pauses_before_release =
+            (cmd.kind == CommandKind::Release).then(|| self.lens().map(|slot| slot.pauses())).flatten();
         let res = self.execute_inner(cmd, cancellation, &consent).await;
+        if let Some(pauses) = pauses_before_release
+            && res.is_ok()
+        {
+            self.released_lens_pauses.fetch_max(pauses, Ordering::AcqRel);
+            if let Some(slot) = self.lens() {
+                slot.ack_release(pauses);
+            }
+        }
         if is_input && let Some(gate) = &self.gate {
             gate.sent();
         }
@@ -1756,22 +1882,35 @@ impl DesktopCommandExecutor {
             )));
         }
 
-        let lens = self.lens().and_then(|lens| lens.load());
-        let mapped = match lens.as_ref().and_then(|lens| lens.transform()) {
-            Some(transform) => match transform.map_command(cmd, &self.config.display) {
-                Ok(mapped) => mapped,
-                Err(err) => {
-                    if let Some(gate) = &self.gate {
-                        gate.note_outside_lens();
-                    }
-                    return self.refused(cmd, Err(err)).await;
+        let (lens, mapped) = loop {
+            let lens = self.lens().and_then(|lens| lens.load());
+            if cmd.kind != CommandKind::Release
+                && let Some(slot) = self.lens()
+                && slot.pauses() > self.released_lens_pauses.load(Ordering::Acquire)
+            {
+                if let Err(err) = self.release_pending_lens_pauses().await {
+                    warn!("Failed to release held input after App Lens changed: {err}");
+                    return self.refused(cmd, Err(PlatformError::Blocked(BlockReason::ReleaseUncertain))).await;
                 }
-            },
-            None if lens.is_some() => None,
-            None => {
-                let picture = *self.picture.lock().unwrap_or_else(|e| e.into_inner());
-                picture.and_then(|picture| picture_command(cmd, &self.config.display, picture))
+                continue;
             }
+            let mapped = match lens.as_ref().and_then(|lens| lens.transform()) {
+                Some(transform) => match transform.map_command(cmd, &self.config.display) {
+                    Ok(mapped) => mapped,
+                    Err(err) => {
+                        if let Some(gate) = &self.gate {
+                            gate.note_outside_lens();
+                        }
+                        return self.refused(cmd, Err(err)).await;
+                    }
+                },
+                None if lens.is_some() => None,
+                None => {
+                    let picture = *self.picture.lock().unwrap_or_else(|e| e.into_inner());
+                    picture.and_then(|picture| picture_command(cmd, &self.config.display, picture))
+                }
+            };
+            break (lens, mapped);
         };
         let lens = lens.map(|lens| lens.revision());
         let cmd = mapped.as_ref().unwrap_or(cmd);

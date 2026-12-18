@@ -340,13 +340,14 @@ fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
 
 impl PrivacyGate {
     pub(super) fn new(privacy: InputPrivacy, display: DisplayInfo) -> Self {
+        let lens = Arc::clone(privacy.provider.lens());
         Self {
             privacy,
             display,
             reached: Mutex::new(None),
             sent: Mutex::new(None),
             noted: Mutex::new(BlockDetail::default()),
-            lens: Arc::default(),
+            lens,
         }
     }
 
@@ -3275,6 +3276,146 @@ mod tests {
             assert_eq!(gated.line("click 200,100").await.output.as_deref(), Some("dry-run"));
             refused(&gated.line("click 1001,10").await, "outside_geofence");
             assert!(!gated.driver_built.load(Ordering::SeqCst));
+        }
+
+        #[tokio::test]
+        async fn clearing_or_switching_a_lens_releases_held_input() {
+            let (gated, slot) = lensed(false);
+            gated.hold_shift().await;
+            assert_eq!(gated.take_events(), SHIFT_HELD[..1]);
+            slot.clear();
+            let following = async {
+                gated.exec.follow_lens().await;
+                unreachable!("the lens outlives the session");
+            };
+            let released = async {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut events = Vec::new();
+                while Instant::now() < deadline && !events.contains(&SHIFT_HELD[1]) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    events.extend(gated.take_events());
+                }
+                assert_eq!(events, SHIFT_HELD[1..], "exiting App Lens releases held input before full desktop resumes");
+            };
+            tokio::select! {
+                () = following => {}
+                () = released => {}
+            }
+
+            // Switching onto a lens from full desktop also releases held input.
+            let (gated, slot) = lensed(false);
+            slot.clear();
+            gated.hold_shift().await;
+            assert_eq!(gated.take_events(), SHIFT_HELD[..1]);
+            slot.switch_to(EDITOR_ID, editor().bounds, frame(1000, 800)).unwrap();
+            let following = async {
+                gated.exec.follow_lens().await;
+                unreachable!("the lens outlives the session");
+            };
+            let released = async {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut events = Vec::new();
+                while Instant::now() < deadline && !events.contains(&SHIFT_HELD[1]) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    events.extend(gated.take_events());
+                }
+                assert_eq!(events, SHIFT_HELD[1..], "live switching into App Lens releases held input");
+            };
+            tokio::select! {
+                () = following => {}
+                () = released => {}
+            }
+        }
+
+        #[tokio::test]
+        async fn input_during_lens_exit_or_switch_gap_never_runs_with_held_input() {
+            // Do NOT spawn `follow_lens`: simulate a remote command arriving immediately after
+            // `slot.clear()` before any async watcher could run.
+            let (gated, slot) = lensed(false);
+            gated.hold_shift().await;
+            assert_eq!(gated.take_events(), SHIFT_HELD[..1]);
+
+            slot.clear();
+            let res = gated.line("type a").await;
+            assert!(res.ok, "full-desktop command after clear failed: {:?}", res.error);
+            let events = gated.take_events();
+            assert_eq!(
+                events,
+                vec![SHIFT_HELD[1].clone(), DriverEvent::Text("a".into())],
+                "held Shift must be released before full-desktop typing runs"
+            );
+            assert!(!slot.release_pending());
+
+            // Same guarantee when switching live from full desktop into an App Lens (with a
+            // periodic window refresher like a real session's WindowRefresh so `await_windows`
+            // sees a post-release snapshot after held input is released).
+            gated.hold_shift().await;
+            assert_eq!(gated.take_events(), SHIFT_HELD[..1]);
+            slot.switch_to(EDITOR_ID, editor().bounds, frame(1000, 800)).unwrap();
+            encode_unmasked(&gated, &slot);
+            let refresh_stop = Arc::new(AtomicBool::new(false));
+            let refresh_flag = Arc::clone(&refresh_stop);
+            let windows = gated.windows.clone();
+            let refresher = tokio::spawn(async move {
+                while !refresh_flag.load(Ordering::Acquire) {
+                    windows.publish_query(WindowQuery {
+                        taken_at: Instant::now(),
+                        capability: WindowTrackingCapability::Full,
+                        windows: vec![focused(editor()), vault()],
+                        shown_workspaces: Vec::new(),
+                        focus_known: true,
+                        popups_known: true,
+                    });
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            let res = gated.line("type b").await;
+            refresh_stop.store(true, Ordering::Release);
+            let _ = refresher.await;
+            assert!(res.ok, "lensed command after switch_to failed: {:?}", res.error);
+            let events = gated.take_events();
+            assert_eq!(
+                events,
+                vec![SHIFT_HELD[1].clone(), DriverEvent::Text("b".into())],
+                "held Shift must be released before switched-lens typing runs"
+            );
+            assert!(!slot.release_pending());
+
+            // If releasing held input fails during `slot.clear()`, subsequent full-desktop input
+            // must be refused fail-closed and `release_pending()` stays true until release works.
+            gated.driver.lock().unwrap().cursor = (250, 150);
+            assert!(gated.line("hold left").await.ok);
+            assert_eq!(
+                gated.take_events(),
+                [DriverEvent::Button { button: Button::Left, direction: Direction::Press }]
+            );
+            gated.driver.lock().unwrap().stuck_button = Some(Button::Left);
+            slot.clear();
+            refused(&gated.line("type c").await, "release_uncertain");
+            assert!(slot.release_pending(), "capture must stay curtained while release failed");
+            assert!(gated.take_events().is_empty(), "must not emit text while Left button is still stuck");
+            gated.driver.lock().unwrap().stuck_button = None;
+            assert!(gated.line("release").await.ok);
+            assert_eq!(
+                gated.take_events(),
+                [DriverEvent::Button { button: Button::Left, direction: Direction::Release }]
+            );
+            assert!(!slot.release_pending(), "successful explicit release lifts the transition curtain");
+            assert!(gated.line("type c").await.ok);
+            assert_eq!(gated.take_events(), [DriverEvent::Text("c".into())]);
+
+            // If the input worker has already exited after a driver was initialized (e.g., final
+            // release failed on worker shutdown), a subsequent lens clear/switch must keep
+            // `release_pending()` true (fail-closed curtain) instead of falsely acknowledging it.
+            slot.show(EDITOR_ID, editor().bounds, frame(1000, 800)).unwrap();
+            if let Some(worker) = &gated.exec.worker {
+                worker.shutdown();
+            }
+            slot.clear();
+            assert!(
+                slot.release_pending(),
+                "undeliverable ReleaseAll after driver initialization must keep transition pending"
+            );
         }
 
         #[test]

@@ -425,9 +425,19 @@ and refuses input aimed at them:
   be read masks every display whole and refuses all input. On GNOME and
   KDE Plasma under Wayland both tools are hidden.
 - App and title rules, presets, and the unknown-window, notification and
-  self shields need window positions. opendyv reads them on X11 and on
-  Sway. Elsewhere, and in `--ghost` sessions for now, a profile that has
-  them stops the session before it connects.
+  self shields need window positions. opendyv reads them on X11, on Sway, and
+  inside Linux `--ghost` desktops (via the ghost Sway IPC socket). Elsewhere,
+  a profile that has them stops the session before it connects.
+- Interactive window targeting (**Pick window** and the live **Windows** list
+  in the launcher and **Preferences -> Applications**) keeps window titles,
+  identities and confirmation popovers local. Deny rules saved from the picker
+  leave their mask label empty so shared frames never reveal the blocked app
+  or title pattern. While a live desktop session streams your screen without
+  `mask_self`, the picker UI hides local window titles by default so the
+  launcher itself does not expose them in video. On compositors without global
+  window geometry, the launcher offers the XDG ScreenCast window portal App
+  Lens and a local list of current-user executable basenames and installed
+  `.desktop` entries without hanging or modifying preferences.
 - On Linux, `blank_on_screen_lock` watches logind and the desktop's
   ScreenSaver service when available. A lock from either raises the
   curtain. Unlocking leaves it up until you enter `/curtain` locally.
@@ -476,7 +486,7 @@ and refuses input aimed at them:
   window title only with `--audit-window-titles` and stderr sent to a file
   or a pipe, since a terminal on the shared screen is streamed.
 
-There is no settings screen yet. Except for X11 pointer commands, the check
+Except for X11 pointer commands, the check
 and the input aren't atomic, so one input event can still land on a window
 that appears between them. Close or move anything you don't want to share
 before you connect, and use `--dry-run` to keep input off.

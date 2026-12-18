@@ -1,3 +1,4 @@
+mod app_picker;
 #[cfg(target_os = "linux")]
 mod fork;
 mod mask_editor;
@@ -206,7 +207,29 @@ impl OpenDyvGui {
         });
         self.update_video(ui.ctx(), frame);
         ui.horizontal(|ui| {
-            ui.strong(if self.session.preview().is_some() { "Ghost preview (watch only)" } else { "Annotations" });
+            let is_ghost_preview = self.session.preview().is_some();
+            ui.strong(if is_ghost_preview { "Ghost preview (watch only)" } else { "Annotations" });
+            if is_ghost_preview {
+                let picker_ctx = self.session.picker_context();
+                if self.session.app_picker.is_ghost_preview_picking() {
+                    if ui.small_button("Cancel pick").clicked() {
+                        self.session.app_picker.cancel_pick("Selection cancelled. No preferences changed.");
+                    }
+                } else if ui
+                    .small_button("Pick window")
+                    .on_hover_text("Click a window in this ghost preview to block, allow, or lens it")
+                    .clicked()
+                {
+                    self.session.app_picker.start_pick(ui.ctx(), picker_ctx);
+                }
+                if ui
+                    .small_button("Windows")
+                    .on_hover_text("Open the live running-windows list for this ghost desktop")
+                    .clicked()
+                {
+                    self.session.app_picker.open_windows(ui.ctx());
+                }
+            }
             if self.session.active()
                 && let Some((state, line)) = &self.session.view.screen
                 && let Some(label) = screen_label(*state)
@@ -223,12 +246,29 @@ impl OpenDyvGui {
             self.drawables = items;
             ui.ctx().request_repaint();
         }
-        let (area, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::hover());
+        let sense = if self.session.app_picker.is_ghost_preview_picking() {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let (area, painter) = ui.allocate_painter(ui.available_size(), sense);
         painter.rect_filled(area.rect, 6, egui::Color32::from_rgb(10, 13, 19));
         if let Some((display, _)) = self.session.view.target {
             let texture = self.video.as_ref().map(|v| v.texture.id());
             let picture = self.session.view.picture;
-            let counts = paint_preview(&painter, area.rect.shrink(6.0), display, picture, texture, &self.drawables);
+            let preview_bounds = area.rect.shrink(6.0);
+            let counts = paint_preview(&painter, preview_bounds, display, picture, texture, &self.drawables);
+            if self.session.app_picker.is_ghost_preview_picking()
+                && preview_bounds.is_positive()
+                && preview_bounds.is_finite()
+                && display.is_finite()
+                && display.min_elem() > 0.0
+            {
+                let scale = (preview_bounds.size() / display).min_elem();
+                let canvas = egui::Rect::from_center_size(preview_bounds.center(), display * scale);
+                let target = app_picker::GhostPreviewTarget { canvas, display };
+                self.session.ghost_preview_overlay(ui, &painter, &area, target);
+            }
             if self.last_paint != Some((self.revision, counts)) {
                 self.last_paint = Some((self.revision, counts));
                 tracing::debug!(
@@ -336,6 +376,7 @@ impl OpenDyvGui {
             });
         });
         self.session.privacy_badge(ui);
+        self.session.app_picker_toolbar(ui);
         ui.horizontal(|ui| {
             ui.add_enabled(self.session.can_change_mode(), egui::Checkbox::new(&mut self.session.dry_run, "Dry run"))
                 .on_hover_text("Disables desktop input. Video and audio use the launch flags.");
@@ -646,6 +687,9 @@ impl eframe::App for OpenDyvGui {
             });
         self.session.show_preferences(ui.ctx());
         self.session.show_masks(ui.ctx());
+        if let Some(error) = self.session.show_app_picker(ui.ctx()) {
+            self.error = Some(error);
+        }
         self.session.show_confirmation(ui.ctx());
     }
 }
