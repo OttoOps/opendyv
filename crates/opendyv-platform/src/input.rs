@@ -4816,78 +4816,90 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn annotations_skip_window_settle_while_input_commands_keep_privacy_gate() {
+    struct StaticWindowTracker {
+        app_id: &'static str,
+    }
+
+    impl crate::window_tracking::WindowTracker for StaticWindowTracker {
+        fn capability(&self) -> crate::window_tracking::WindowTrackingCapability {
+            crate::window_tracking::WindowTrackingCapability::Full
+        }
+
+        fn query(&self) -> Result<crate::window_tracking::WindowQuery, String> {
+            use crate::window_tracking::{WindowId, WindowInfo, WindowQuery, WindowRect, WindowTrackingCapability};
+            Ok(WindowQuery {
+                taken_at: Instant::now(),
+                capability: WindowTrackingCapability::Full,
+                windows: vec![WindowInfo {
+                    id: WindowId(1),
+                    title: Some("Window".into()),
+                    app_id: Some(self.app_id.into()),
+                    bounds: WindowRect { x: 0, y: 0, width: 1280, height: 720 },
+                    is_visible: true,
+                    is_focused: true,
+                    ..WindowInfo::default()
+                }],
+                shown_workspaces: vec![],
+                focus_known: true,
+                popups_known: true,
+            })
+        }
+    }
+
+    fn privacy_mock_executor(
+        dry_run: bool,
+        max_snapshot_age: Duration,
+        settle: Duration,
+    ) -> (
+        DesktopCommandExecutor,
+        Arc<Mutex<MockDriverState>>,
+        Arc<OverlayState>,
+        crate::window_tracking::WindowSnapshotPublisher,
+    ) {
         use crate::privacy::{
             PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyProfile, SensitiveAppPreset,
         };
-        use crate::window_tracking::{
-            WindowId, WindowInfo, WindowQuery, WindowRect, WindowSnapshotPublisher, WindowTracker,
-            WindowTrackingCapability,
-        };
+        use crate::window_tracking::WindowSnapshotPublisher;
+
+        let mut policy = PrivacyPolicy::default();
+        policy.presets.insert(SensitiveAppPreset::PasswordManagers);
+        let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap();
+        let publisher = WindowSnapshotPublisher::new();
+        publisher.refresh(&StaticWindowTracker { app_id: "editor" });
+        let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(publisher.clone()));
+
+        let overlay = Arc::new(OverlayState::new());
+        let state = Arc::new(Mutex::new(MockDriverState::default()));
+        let state_clone = Arc::clone(&state);
+        let factory: DriverFactory = Box::new(move |_| {
+            Ok((
+                Box::new(MockDriver { state: state_clone, x11_mode: false }) as Box<dyn InputDriver>,
+                CoordMode::WaylandLogical,
+            ))
+        });
+        let exec = DesktopCommandExecutor::new_with_driver_factory(
+            ExecutorConfig {
+                dry_run,
+                display: test_display(),
+                ghost: None,
+                force_backend: Some(InputBackendKind::Enigo),
+                privacy: Some(InputPrivacy { provider, max_snapshot_age, settle }),
+            },
+            Arc::clone(&overlay),
+            factory,
+            CoordMode::WaylandLogical,
+        )
+        .unwrap();
+        (exec, state, overlay, publisher)
+    }
+
+    #[tokio::test]
+    async fn annotations_skip_window_settle_while_input_commands_keep_privacy_gate() {
         use opendyv_protocol::{InkCommand, InkGesture, InkTool};
 
-        struct StaticTracker {
-            app_id: &'static str,
-        }
-        impl WindowTracker for StaticTracker {
-            fn capability(&self) -> WindowTrackingCapability {
-                WindowTrackingCapability::Full
-            }
-            fn query(&self) -> Result<WindowQuery, String> {
-                Ok(WindowQuery {
-                    taken_at: Instant::now(),
-                    capability: WindowTrackingCapability::Full,
-                    windows: vec![WindowInfo {
-                        id: WindowId(1),
-                        title: Some("Window".into()),
-                        app_id: Some(self.app_id.into()),
-                        bounds: WindowRect { x: 0, y: 0, width: 1280, height: 720 },
-                        is_visible: true,
-                        is_focused: true,
-                        ..WindowInfo::default()
-                    }],
-                    shown_workspaces: vec![],
-                    focus_known: true,
-                    popups_known: true,
-                })
-            }
-        }
-
         for dry_run in [false, true] {
-            let mut policy = PrivacyPolicy::default();
-            policy.presets.insert(SensitiveAppPreset::PasswordManagers);
-            let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap();
-            let publisher = WindowSnapshotPublisher::new();
-            publisher.refresh(&StaticTracker { app_id: "editor" });
-            let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(publisher.clone()));
-
-            let overlay = Arc::new(OverlayState::new());
-            let state = Arc::new(Mutex::new(MockDriverState::default()));
-            let state_clone = Arc::clone(&state);
-            let factory: DriverFactory = Box::new(move |_| {
-                Ok((
-                    Box::new(MockDriver { state: state_clone, x11_mode: false }) as Box<dyn InputDriver>,
-                    CoordMode::WaylandLogical,
-                ))
-            });
-            let exec = DesktopCommandExecutor::new_with_driver_factory(
-                ExecutorConfig {
-                    dry_run,
-                    display: test_display(),
-                    ghost: None,
-                    force_backend: Some(InputBackendKind::Enigo),
-                    privacy: Some(InputPrivacy {
-                        provider,
-                        max_snapshot_age: Duration::from_millis(500),
-                        settle: FOCUS_SETTLE,
-                    }),
-                },
-                Arc::clone(&overlay),
-                factory,
-                CoordMode::WaylandLogical,
-            )
-            .unwrap();
+            let (exec, state, overlay, publisher) =
+                privacy_mock_executor(dry_run, Duration::from_millis(500), FOCUS_SETTLE);
 
             // Even with no background window refresh thread, consecutive annotations must not wait
             // on `await_windows` or advance `gate.sent()`.
@@ -4954,9 +4966,133 @@ mod tests {
 
             // Switch focused window to a password manager after settle: click must be blocked.
             tokio::time::sleep(FOCUS_SETTLE + Duration::from_millis(10)).await;
-            publisher.refresh(&StaticTracker { app_id: "org.keepassxc.KeePassXC" });
+            publisher.refresh(&StaticWindowTracker { app_id: "org.keepassxc.KeePassXC" });
             let click_blocked = exec.execute("c2", &parse_dsl_line("click 100,100").unwrap()).await;
             assert!(!click_blocked.ok, "privacy gate must still block input on sensitive window");
+
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn release_and_sleep_skip_window_wait_with_stalled_tracker() {
+        // Keep `max_snapshot_age` far above `sleep 100` so loaded CI runners have multi-second
+        // headroom while any regression into `await_windows` stalls toward
+        // `FOCUS_SETTLE + max_snapshot_age` (10.05s) on the unrefreshed tracker and hits the 5s
+        // command bound.
+        let max_snapshot_age = Duration::from_secs(10);
+        let command_bound = Duration::from_secs(5);
+        let wait_budget = FOCUS_SETTLE + max_snapshot_age;
+
+        for dry_run in [false, true] {
+            let (exec, state, _overlay, publisher) = privacy_mock_executor(dry_run, max_snapshot_age, FOCUS_SETTLE);
+            assert!(
+                exec.gate.as_ref().is_some_and(|g| g.window_rules_active()),
+                "active window rule must be armed for dry_run={dry_run}"
+            );
+
+            let hold = exec.execute("h1", &parse_dsl_line("hold a").unwrap()).await;
+            assert!(hold.ok, "hold failed in dry_run={dry_run}: {:?}", hold.error);
+            let after_hold = Instant::now();
+            let sent_after_hold = exec.gate.as_ref().and_then(|g| g.last_sent());
+            assert!(sent_after_hold.is_some(), "hold must record gate.sent()");
+            if dry_run {
+                assert_eq!(hold.output.as_deref(), Some("dry-run"));
+                assert!(state.lock().unwrap().events.is_empty());
+            } else {
+                assert_eq!(
+                    state.lock().unwrap().events,
+                    vec![DriverEvent::Key { key: Key::Unicode('a'), direction: Direction::Press }]
+                );
+            }
+
+            // With no tracker refresh after `hold a`, `sleep 100` must honor its own delay
+            // without waiting in `await_windows` or advancing `gate.last_sent()`.
+            let sleep_started = Instant::now();
+            let sleep_res =
+                tokio::time::timeout(command_bound, exec.execute("s1", &parse_dsl_line("sleep 100").unwrap()))
+                    .await
+                    .unwrap_or_else(|_| panic!("sleep 100 stalled on window wait (dry_run={dry_run})"));
+            let sleep_elapsed = sleep_started.elapsed();
+            assert!(sleep_res.ok, "sleep failed in dry_run={dry_run}: {:?}", sleep_res.error);
+            assert!(
+                sleep_elapsed >= Duration::from_millis(90),
+                "sleep 100 returned too early (dry_run={dry_run}): {sleep_elapsed:?}"
+            );
+            assert!(
+                sleep_elapsed < command_bound,
+                "sleep 100 stalled on window wait (dry_run={dry_run}): {sleep_elapsed:?} >= {command_bound:?}"
+            );
+            assert_eq!(
+                exec.gate.as_ref().and_then(|g| g.last_sent()),
+                sent_after_hold,
+                "sleep must not advance input settle timestamp (dry_run={dry_run})"
+            );
+
+            // `release` must promptly emit the matching key-up without waiting on the stalled
+            // tracker, and must stamp `gate.sent()` so subsequent input still waits to settle.
+            let release_started = Instant::now();
+            let release_res =
+                tokio::time::timeout(command_bound, exec.execute("r1", &parse_dsl_line("release").unwrap()))
+                    .await
+                    .unwrap_or_else(|_| panic!("release stalled on window wait (dry_run={dry_run})"));
+            let release_elapsed = release_started.elapsed();
+            let hold_to_release_elapsed = after_hold.elapsed();
+            assert!(release_res.ok, "release failed in dry_run={dry_run}: {:?}", release_res.error);
+            assert!(
+                release_elapsed < command_bound,
+                "release stalled on window wait (dry_run={dry_run}): {release_elapsed:?} >= {command_bound:?}"
+            );
+            assert!(
+                hold_to_release_elapsed < wait_budget,
+                "hold->sleep->release stalled on window wait (dry_run={dry_run}): {hold_to_release_elapsed:?} >= {wait_budget:?}"
+            );
+            let sent_after_release = exec.gate.as_ref().and_then(|g| g.last_sent());
+            assert!(
+                sent_after_release > sent_after_hold,
+                "release sends input and must advance gate.sent() (dry_run={dry_run})"
+            );
+            if dry_run {
+                assert_eq!(release_res.output.as_deref(), Some("dry-run"));
+                assert!(state.lock().unwrap().events.is_empty());
+            } else {
+                assert_eq!(
+                    state.lock().unwrap().events,
+                    vec![
+                        DriverEvent::Key { key: Key::Unicode('a'), direction: Direction::Press },
+                        DriverEvent::Key { key: Key::Unicode('a'), direction: Direction::Release },
+                    ]
+                );
+            }
+
+            // Subsequent input still waits for a post-`release` snapshot after `FOCUS_SETTLE`
+            // rather than reusing the initial pre-`hold` editor snapshot (which is still within
+            // `max_snapshot_age`), and enforces the active window rule once the refresh arrives.
+            let refresh_publisher = publisher.clone();
+            let refresh_task = tokio::spawn(async move {
+                tokio::time::sleep(FOCUS_SETTLE + Duration::from_millis(20)).await;
+                refresh_publisher.refresh(&StaticWindowTracker { app_id: "org.keepassxc.KeePassXC" });
+            });
+            let blocked = exec.execute("p1", &parse_dsl_line("press b").unwrap()).await;
+            refresh_task.await.unwrap();
+            assert!(!blocked.ok, "subsequent input must be blocked on sensitive window (dry_run={dry_run})");
+            assert!(
+                blocked.error.as_deref().unwrap_or_default().contains("blocked_by_privacy_policy:denied_app"),
+                "expected denied_app refusal after post-release settle refresh (dry_run={dry_run}), got: {:?}",
+                blocked.error
+            );
+            if dry_run {
+                assert!(state.lock().unwrap().events.is_empty());
+            } else {
+                assert_eq!(
+                    state.lock().unwrap().events,
+                    vec![
+                        DriverEvent::Key { key: Key::Unicode('a'), direction: Direction::Press },
+                        DriverEvent::Key { key: Key::Unicode('a'), direction: Direction::Release },
+                    ],
+                    "refused subsequent input must not emit events"
+                );
+            }
 
             std::thread::spawn(move || drop(exec)).join().unwrap();
         }
