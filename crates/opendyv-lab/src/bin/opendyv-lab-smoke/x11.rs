@@ -18,7 +18,7 @@ use crate::{
 };
 
 pub const TOOLS: &[&str] =
-    &["Xvfb", "openbox", "xcompmgr", "xprop", "xdpyinfo", "xwininfo", "xwd", "xdotool", "wmctrl"];
+    &["Xvfb", "openbox", "xcompmgr", "dbus-daemon", "xprop", "xdpyinfo", "xwininfo", "xwd", "xdotool", "wmctrl"];
 
 pub fn start(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     start_server(supervisor, context)?;
@@ -102,6 +102,16 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         DisplayServer::X11,
         None,
         capture_screen,
+        |_| Ok(()),
+        |_, _| Ok(()),
+    )?;
+    crate::e2e::privacy_controls::verify_privacy_controls_suite(
+        supervisor,
+        context,
+        DisplayServer::X11,
+        None,
+        capture_screen,
+        close_gui,
         |_| Ok(()),
         |_, _| Ok(()),
     )?;

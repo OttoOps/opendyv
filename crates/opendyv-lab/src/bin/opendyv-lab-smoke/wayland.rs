@@ -292,6 +292,16 @@ fn verify_privacy_denied_window(
             capture_screen,
             &mut sync_extra,
             &mut after_exit,
+        )?;
+        crate::e2e::privacy_controls::verify_privacy_controls_suite(
+            supervisor,
+            context,
+            DisplayServer::Wayland,
+            Some(input),
+            capture_screen,
+            close_gui,
+            &mut sync_extra,
+            &mut after_exit,
         )
     })();
     supervisor.remove_env("LIBEI_SOCKET");
