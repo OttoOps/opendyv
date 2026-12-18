@@ -21,8 +21,9 @@ use crate::preferences::PrivacyOptions;
 use crate::runner::SessionPrivacy;
 
 const PROCEDURE_FPS: u32 = 4;
+const STABLE_OBSERVE_PASSES: usize = 3;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Control {
     role: String,
@@ -48,7 +49,7 @@ impl Control {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     scope: String,
@@ -454,19 +455,23 @@ impl Session {
                     input.wait_for_windows(sent_at + FOCUS_SETTLE, &self.cancel).await;
                     ensure!(!*self.cancel.borrow(), "procedure cancelled");
                 }
-                let Some(mut initial) = self.observe(observer).await else {
+                let require_fresh = input.is_none() || matches!(expected, Check::UiVisible { .. });
+                let Some(mut initial) = (match self
+                    .observe_with_fresh_windows(
+                        observer,
+                        &mut observed_privacy,
+                        input,
+                        last_input.map(|sent| sent + FOCUS_SETTLE),
+                        require_fresh,
+                    )
+                    .await?
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(reason) => bail!("{reason}"),
+                }) else {
                     bail!("paused - UI unavailable or scope changed")
                 };
                 let observed_at = std::time::Instant::now();
-                check_snapshot_display(&self.privacy, &mut observed_privacy, input, &initial).await?;
-                if input.is_none() || matches!(expected, Check::UiVisible { .. }) {
-                    let initial_after = last_input.map_or(observed_at, |sent| observed_at.max(sent + FOCUS_SETTLE));
-                    if let Err(reason) =
-                        ensure_windows_fresh(observed_privacy.as_ref(), input, initial_after, &self.cancel).await?
-                    {
-                        bail!("{reason}");
-                    }
-                }
                 if let Err(reason) = check_screen_privacy(observed_privacy.as_ref(), input) {
                     bail!("{reason}");
                 }
@@ -497,6 +502,18 @@ impl Session {
                 if let Err(reason) = target_check {
                     bail!("{reason}");
                 }
+                if check_focus {
+                    for focused in initial.controls.iter().filter(|c| c.focused) {
+                        if let Err(reason) = check_target_privacy(
+                            observed_privacy.as_ref(),
+                            input,
+                            focused.rect_on(&initial.display),
+                            true,
+                        ) {
+                            bail!("{reason}");
+                        }
+                    }
+                }
                 if let Check::UiVisible { target: post } = expected {
                     if let Err(reason) = check_visible_privacy(observed_privacy.as_ref(), input, &initial, post) {
                         bail!("{reason}");
@@ -514,28 +531,25 @@ impl Session {
                     if command.kind == CommandKind::Text && input.enforces_privacy() {
                         let text = command.text.as_deref().unwrap_or("");
                         input.validate_text(text, &self.cancel).await?;
-                        for (char_index, ch) in text.chars().enumerate() {
-                            if char_index > 0 {
-                                let Some(state) = self.observe(observer).await else {
-                                    bail!("paused - UI unavailable or scope changed")
-                                };
-                                check_snapshot_display(&self.privacy, &mut observed_privacy, Some(input), &state)
-                                    .await?;
-                                if let Err(reason) = input.check_screen() {
+                        for ch in text.chars() {
+                            let Some(state) = self.observe(observer).await else {
+                                bail!("paused - UI unavailable or scope changed")
+                            };
+                            check_snapshot_display(&self.privacy, &mut observed_privacy, Some(input), &state).await?;
+                            if let Err(reason) = input.check_screen() {
+                                bail!("{reason}");
+                            }
+                            for focused in state.controls.iter().filter(|c| c.focused) {
+                                if let Err(reason) = input.check_target(focused.rect_on(&state.display), true) {
                                     bail!("{reason}");
                                 }
-                                for focused in state.controls.iter().filter(|c| c.focused) {
-                                    if let Err(reason) = input.check_target(focused.rect_on(&state.display), true) {
-                                        bail!("{reason}");
-                                    }
-                                }
-                                let current = state.unique(target)?;
-                                ensure!(
-                                    current.focused && state.controls.iter().filter(|c| c.focused).count() == 1,
-                                    "paused - text target lacks unique focus"
-                                );
-                                target_rect = current.rect_on(&state.display);
                             }
+                            let current = state.unique(target)?;
+                            ensure!(
+                                current.focused && state.controls.iter().filter(|c| c.focused).count() == 1,
+                                "paused - text target lacks unique focus"
+                            );
+                            target_rect = current.rect_on(&state.display);
                             if let Err(reason) = input.check_target(target_rect, true) {
                                 bail!("{reason}");
                             }
@@ -563,26 +577,26 @@ impl Session {
                 let mut waiting = None;
                 loop {
                     let state = if input.is_none() || matches!(expected, Check::UiVisible { .. }) {
-                        self.observe(observer).await
+                        match self
+                            .observe_with_fresh_windows(
+                                observer,
+                                &mut observed_privacy,
+                                input,
+                                last_input.map(|sent| sent + FOCUS_SETTLE),
+                                true,
+                            )
+                            .await?
+                        {
+                            Ok(snapshot) => snapshot,
+                            Err(reason) => bail!("{reason}"),
+                        }
                     } else {
                         None
                     };
-                    if let Some(state) = &state {
-                        let state_observed_at = std::time::Instant::now();
-                        check_snapshot_display(&self.privacy, &mut observed_privacy, input, state).await?;
-                        if let Err(reason) = check_screen_privacy(observed_privacy.as_ref(), input) {
-                            bail!("{reason}");
-                        }
-                        let evidence_after =
-                            last_input.map_or(state_observed_at, |sent| state_observed_at.max(sent + FOCUS_SETTLE));
-                        if let Err(reason) =
-                            ensure_windows_fresh(observed_privacy.as_ref(), input, evidence_after, &self.cancel).await?
-                        {
-                            bail!("{reason}");
-                        }
-                        if let Err(reason) = check_screen_privacy(observed_privacy.as_ref(), input) {
-                            bail!("{reason}");
-                        }
+                    if state.is_some()
+                        && let Err(reason) = check_screen_privacy(observed_privacy.as_ref(), input)
+                    {
+                        bail!("{reason}");
                     }
                     if input.is_none() {
                         let Some(state) = &state else { bail!("paused - UI observer unavailable") };
@@ -629,25 +643,40 @@ impl Session {
         }
         for (index, assertion) in self.procedure.checks().iter().enumerate() {
             ensure!(!*self.cancel.borrow(), "procedure cancelled");
-            let state = if matches!(assertion, Check::UiVisible { .. }) { self.observe(observer).await } else { None };
-            if let (Check::UiVisible { target }, Some(state)) = (assertion, state.as_ref()) {
-                let state_observed_at = std::time::Instant::now();
-                check_snapshot_display(&self.privacy, &mut observed_privacy, input, state).await?;
-                let evidence_after =
-                    last_input.map_or(state_observed_at, |sent| state_observed_at.max(sent + FOCUS_SETTLE));
-                if let Err(reason) =
-                    ensure_windows_fresh(observed_privacy.as_ref(), input, evidence_after, &self.cancel)
-                        .await?
-                        .and_then(|()| check_screen_privacy(observed_privacy.as_ref(), input))
-                        .and_then(|()| check_visible_privacy(observed_privacy.as_ref(), input, state, target))
+            let state = if matches!(assertion, Check::UiVisible { .. }) {
+                match self
+                    .observe_with_fresh_windows(
+                        observer,
+                        &mut observed_privacy,
+                        input,
+                        last_input.map(|sent| sent + FOCUS_SETTLE),
+                        true,
+                    )
+                    .await?
                 {
-                    if verifying {
-                        report(format!("Check {} unverifiable - {reason}", index + 1));
-                        outcomes.push(Outcome::Unverifiable);
-                        continue;
+                    Ok(snapshot) => snapshot,
+                    Err(reason) => {
+                        if verifying {
+                            report(format!("Check {} unverifiable - {reason}", index + 1));
+                            outcomes.push(Outcome::Unverifiable);
+                            continue;
+                        }
+                        bail!("{reason}");
                     }
-                    bail!("{reason}");
                 }
+            } else {
+                None
+            };
+            if let (Check::UiVisible { target }, Some(state)) = (assertion, state.as_ref())
+                && let Err(reason) = check_screen_privacy(observed_privacy.as_ref(), input)
+                    .and_then(|()| check_visible_privacy(observed_privacy.as_ref(), input, state, target))
+            {
+                if verifying {
+                    report(format!("Check {} unverifiable - {reason}", index + 1));
+                    outcomes.push(Outcome::Unverifiable);
+                    continue;
+                }
+                bail!("{reason}");
             }
             let result = baselines[index].evaluate(assertion, &self.values, state.as_ref());
             report(format!("Check {} {result}", index + 1));
@@ -665,6 +694,42 @@ impl Session {
             ensure!(outcomes.iter().all(|r| *r == Outcome::Passed), "verification incomplete or failed");
         }
         Ok(())
+    }
+
+    async fn observe_with_fresh_windows(
+        &self,
+        observer: &mut impl Observer,
+        observed_privacy: &mut Option<(DisplayInfo, SessionPrivacy)>,
+        input: Option<&impl Input>,
+        min_after: Option<std::time::Instant>,
+        require_fresh_windows: bool,
+    ) -> Result<std::result::Result<Option<Snapshot>, BlockReason>> {
+        let Some(mut state) = self.observe(observer).await else {
+            return Ok(Ok(None));
+        };
+        check_snapshot_display(&self.privacy, observed_privacy, input, &state).await?;
+        if !require_fresh_windows {
+            return Ok(Ok(Some(state)));
+        }
+        for _ in 0..STABLE_OBSERVE_PASSES {
+            let observed_at = std::time::Instant::now();
+            let after = min_after.map_or(observed_at, |min| observed_at.max(min));
+            match ensure_windows_fresh(observed_privacy.as_ref(), input, after, &self.cancel).await? {
+                Ok(false) => return Ok(Ok(Some(state))),
+                Ok(true) => {
+                    let Some(refreshed) = self.observe(observer).await else {
+                        return Ok(Ok(None));
+                    };
+                    check_snapshot_display(&self.privacy, observed_privacy, input, &refreshed).await?;
+                    if refreshed == state {
+                        return Ok(Ok(Some(refreshed)));
+                    }
+                    state = refreshed;
+                }
+                Err(reason) => return Ok(Err(reason)),
+            }
+        }
+        Ok(Err(BlockReason::WindowTrackingUnavailable))
     }
 }
 
@@ -718,28 +783,28 @@ async fn ensure_windows_fresh(
     input: Option<&impl Input>,
     after: std::time::Instant,
     cancel: &watch::Receiver<bool>,
-) -> Result<std::result::Result<(), BlockReason>> {
+) -> Result<std::result::Result<bool, BlockReason>> {
     let needs_windows = match (input, observed) {
         (Some(input), _) => input.needs_windows(),
         (None, Some((_, privacy))) => privacy.provider().needs_windows(std::time::Instant::now()),
         (None, None) => false,
     };
     if !needs_windows {
-        return Ok(Ok(()));
+        return Ok(Ok(false));
     }
-    let taken = match (input, observed) {
+    let (waited, taken) = match (input, observed) {
         (Some(input), _) => {
-            input.wait_for_windows(after, cancel).await;
-            input.windows_taken_at()
+            let waited = input.wait_for_windows(after, cancel).await;
+            (waited, input.windows_taken_at())
         }
         (None, Some((_, privacy))) => {
-            wait_for_provider_windows(privacy.provider(), after, cancel).await;
-            privacy.provider().windows_taken_at()
+            let waited = wait_for_provider_windows(privacy.provider(), after, cancel).await;
+            (waited, privacy.provider().windows_taken_at())
         }
-        (None, None) => None,
+        (None, None) => (false, None),
     };
     ensure!(!*cancel.borrow(), "procedure cancelled");
-    if taken.is_some_and(|t| t >= after) { Ok(Ok(())) } else { Ok(Err(BlockReason::WindowTrackingUnavailable)) }
+    if taken.is_some_and(|t| t >= after) { Ok(Ok(waited)) } else { Ok(Err(BlockReason::WindowTrackingUnavailable)) }
 }
 
 fn check_screen_privacy(

@@ -355,9 +355,9 @@ impl Editor {
                 if let Some(index) =
                     drafts.iter().rposition(|draft| draft.path == path && draft.baseline.same_document(&disk))
                 {
-                    let draft = drafts.remove(index);
-                    let handle = draft.saved.policy_handle(cli)?;
+                    let handle = drafts[index].saved.policy_handle(cli)?;
                     masks.apply(&handle)?;
+                    let draft = drafts.remove(index);
                     (draft.saved, Some(draft.baseline), handle)
                 } else {
                     let handle = disk.policy_handle(cli)?;

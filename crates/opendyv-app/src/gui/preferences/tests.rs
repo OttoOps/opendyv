@@ -1099,6 +1099,62 @@ fn reopening_disconnected_preferences_preserves_or_rejects_pending_draft() {
     assert!(err.to_string().contains("Unsaved privacy preferences conflict"), "{err}");
 }
 
+#[test]
+fn failed_disconnected_reopen_retains_pending_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cfg").join("preferences.json");
+    let baseline = Preferences::default();
+    baseline.save(&path).unwrap();
+    let cli = CliPrivacy::default();
+    let masks = Arc::new(LauncherMasks::default());
+    let mut panel = Panel::loaded(path.clone(), &cli, None, Arc::clone(&masks));
+
+    // Create a failed persistent save and queue it in `panel.drafts` via `bind(None)`.
+    let lock = path.with_file_name("preferences.lock");
+    let _ = std::fs::remove_file(&lock);
+    std::fs::create_dir(&lock).unwrap();
+    let unsaved_rule = AppRule {
+        enabled: true,
+        id: "unsaved-retain-deny".into(),
+        label: "RetainVault".into(),
+        mode: RuleMode::Deny,
+        matcher: AppMatch { app_id: Some("org.example.RetainVault".into()), ..AppMatch::default() },
+        scope: RuleScope::Persistent,
+    };
+    panel
+        .editor
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .apply(&cli, ProfileEdit::Policy(PolicyEdit::AddAppRule(unsaved_rule)))
+        .unwrap();
+    panel.bind(None);
+    assert!(panel.editor.is_none());
+    assert_eq!(panel.drafts.len(), 1);
+
+    // Reopen disconnected Preferences with a CLI flag that fails `policy_handle(cli)?`
+    // (unknown profile). The draft must stay queued rather than being lost before the error.
+    let bad_cli = CliPrivacy { profile: Some(named("NoSuchProfile")), ..CliPrivacy::default() };
+    let err = Editor::load_with_drafts(path.clone(), &bad_cli, None, &masks, &mut panel.drafts).err();
+    assert!(err.is_some(), "unknown CLI profile must fail Editor::load_with_drafts");
+    assert_eq!(panel.drafts.len(), 1, "failed reconstruction must retain the pending draft");
+
+    // Launching a procedure still enforces the retained unsaved draft instead of falling back to disk.
+    let effective = panel
+        .procedure_privacy_at(
+            crate::preferences::PrivacyOptions {
+                launcher_masks: Some(Arc::clone(&masks)),
+                ..crate::preferences::PrivacyOptions::default()
+            },
+            Some(&path),
+        )
+        .unwrap();
+    let ids: Vec<String> =
+        effective.policy_handle().unwrap().load().policy().app_rules.iter().map(|r| r.id.clone()).collect();
+    assert!(ids.contains(&"unsaved-retain-deny".into()), "retained draft must still protect procedure: {ids:?}");
+}
+
 mod pending {
     use super::*;
     use opendyv_platform::{

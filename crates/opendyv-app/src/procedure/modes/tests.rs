@@ -671,7 +671,9 @@ mod privacy_enforcement {
                 let (_dir, _stop, mut session) = session(Mode::Run);
                 fs::remove_file(&session.values["output"]).unwrap();
                 session.privacy = policy_options(policy.clone(), None);
-                let mut screen = Screen([vec![export()], vec![dialog()], vec![control("textbox", "Filename")]].into());
+                let mut screen = Screen(
+                    [vec![export()], vec![export()], vec![dialog()], vec![control("textbox", "Filename")]].into(),
+                );
                 let sent = Arc::new(Mutex::new(Vec::new()));
                 let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let sent_open = Arc::clone(&sent);
@@ -722,7 +724,8 @@ mod privacy_enforcement {
             )]));
             let fail = Arc::new(Mutex::new(None));
             session.privacy = policy_options(deny_vault_policy(), Some(tracker_factory(windows, fail)));
-            let mut screen = Screen([vec![export()], vec![dialog()], vec![control("textbox", "Filename")]].into());
+            let mut screen =
+                Screen([vec![export()], vec![export()], vec![dialog()], vec![control("textbox", "Filename")]].into());
             let sent = Arc::new(Mutex::new(Vec::new()));
             let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut lines = Vec::new();
@@ -777,22 +780,41 @@ mod privacy_enforcement {
             session.privacy = policy_options(policy, Some(tracker_factory(Arc::clone(&windows), fail)));
 
             struct SwitchingScreen {
-                frames: VecDeque<Vec<Control>>,
+                allowed_btn: Control,
+                allowed_dialog: Control,
+                field: Control,
+                sent: Arc<Mutex<Vec<CommandBody>>>,
+                dialog_reads_left: usize,
                 windows: Arc<Mutex<Vec<WindowInfo>>>,
                 switch_focus_on_step_2: bool,
             }
             impl Observer for SwitchingScreen {
                 async fn snapshot(&mut self) -> Option<Snapshot> {
-                    let controls = self.frames.pop_front()?;
-                    if self.switch_focus_on_step_2 && controls.iter().any(|c| c.role == "textbox") {
-                        {
-                            let mut guard = self.windows.lock().unwrap();
-                            guard[0].is_focused = false;
-                            guard[1].is_focused = true;
+                    let controls = if self.sent.lock().unwrap().is_empty() {
+                        vec![Control {
+                            role: self.allowed_btn.role.clone(),
+                            name: self.allowed_btn.name.clone(),
+                            ..self.allowed_btn
+                        }]
+                    } else if self.dialog_reads_left > 0 {
+                        self.dialog_reads_left -= 1;
+                        vec![Control {
+                            role: self.allowed_dialog.role.clone(),
+                            name: self.allowed_dialog.name.clone(),
+                            ..self.allowed_dialog
+                        }]
+                    } else {
+                        if self.switch_focus_on_step_2 {
+                            {
+                                let mut guard = self.windows.lock().unwrap();
+                                guard[0].is_focused = false;
+                                guard[1].is_focused = true;
+                            }
+                            // Wait for WindowRefresh (125ms period at 4 FPS) to publish the focus change.
+                            tokio::time::sleep(Duration::from_millis(200)).await;
                         }
-                        // Wait for WindowRefresh (125ms period at 4 FPS) to publish the focus change.
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
+                        vec![Control { role: self.field.role.clone(), name: self.field.name.clone(), ..self.field }]
+                    };
                     Some(Snapshot {
                         scope: SCOPE.into(),
                         display: display(),
@@ -802,12 +824,16 @@ mod privacy_enforcement {
                 }
             }
 
+            let sent = Arc::new(Mutex::new(Vec::new()));
             let mut screen = SwitchingScreen {
-                frames: [vec![allowed_btn], vec![allowed_dialog], vec![field]].into(),
+                allowed_btn,
+                allowed_dialog,
+                field,
+                sent: Arc::clone(&sent),
+                dialog_reads_left: if target_in_masked_region { 1 } else { 2 },
                 windows,
                 switch_focus_on_step_2: !target_in_masked_region,
             };
-            let sent = Arc::new(Mutex::new(Vec::new()));
             let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let err = session
                 .execute(&mut screen, |_| {}, async { true }, {
@@ -868,7 +894,7 @@ mod privacy_enforcement {
             ..PrivacyPolicy::default()
         };
         session.privacy = policy_options(policy, Some(tracker_factory(windows, fail)));
-        let mut screen = Screen([vec![control("textbox", "Filename")]].into());
+        let mut screen = Screen([vec![control("textbox", "Filename")], vec![control("textbox", "Filename")]].into());
         let sent = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let err = session
@@ -951,7 +977,7 @@ mod privacy_enforcement {
                 } else {
                     session.privacy = policy_options(mask_right_half_policy(), None);
                 }
-                let mut screen = Screen([vec![export()], vec![dialog()]].into());
+                let mut screen = Screen([vec![export()], vec![export()], vec![dialog()]].into());
                 let mut lines = Vec::new();
                 let err = session.execute(&mut screen, |s| lines.push(s), no_consent(), forbidden).await.unwrap_err();
                 let expected = if use_denied_app { "denied_app" } else { "masked_region" };
@@ -1040,7 +1066,7 @@ mod privacy_enforcement {
                     "curtain_active"
                 }
             };
-            let mut screen = Screen([vec![dialog()]].into());
+            let mut screen = Screen([vec![dialog()], vec![dialog()]].into());
             let mut lines = Vec::new();
             let err = session.execute(&mut screen, |s| lines.push(s), no_consent(), forbidden).await.unwrap_err();
             assert!(err.to_string().contains("verification incomplete or failed"), "{err}");
@@ -1111,7 +1137,10 @@ mod privacy_enforcement {
             masked_field.y = 200;
             masked_field.focused = true;
 
-            let mut screen = Screen([vec![allowed_field], vec![unfocused_allowed, masked_field]].into());
+            let allowed_field_again =
+                Control { role: allowed_field.role.clone(), name: allowed_field.name.clone(), ..allowed_field };
+            let mut screen =
+                Screen([vec![allowed_field], vec![allowed_field_again], vec![unfocused_allowed, masked_field]].into());
             let sent = Arc::new(Mutex::new(Vec::new()));
             let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let err = session
@@ -1150,7 +1179,7 @@ mod privacy_enforcement {
             impl Observer for ShiftNativeFocus {
                 async fn snapshot(&mut self) -> Option<Snapshot> {
                     self.calls += 1;
-                    if self.calls == 2 {
+                    if self.calls == 3 {
                         {
                             let mut guard = self.windows.lock().unwrap();
                             guard[0].is_focused = false;
@@ -1219,12 +1248,12 @@ mod privacy_enforcement {
                     let mut allowed = control("textbox", "Filename");
                     allowed.x = 50;
                     allowed.y = 200;
-                    allowed.focused = self.calls == 1;
+                    allowed.focused = self.calls <= 2;
                     let mut masked = control("textbox", "SecretNotes");
                     masked.x = 530;
                     masked.y = 200;
-                    masked.focused = self.calls > 1;
-                    let controls = if self.calls == 1 { vec![allowed] } else { vec![allowed, masked] };
+                    masked.focused = self.calls > 2;
+                    let controls = if self.calls <= 2 { vec![allowed] } else { vec![allowed, masked] };
                     Some(Snapshot {
                         scope: SCOPE.into(),
                         display: display(),
@@ -1340,7 +1369,10 @@ mod privacy_enforcement {
             other_field.y = 200;
             other_field.focused = true;
 
-            let mut screen = Screen([vec![target_field], vec![unfocused_target, other_field]].into());
+            let target_field_again =
+                Control { role: target_field.role.clone(), name: target_field.name.clone(), ..target_field };
+            let mut screen =
+                Screen([vec![target_field], vec![target_field_again], vec![unfocused_target, other_field]].into());
             let sent = Arc::new(Mutex::new(Vec::new()));
             let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let err = session
@@ -1380,7 +1412,7 @@ mod privacy_enforcement {
             impl Observer for ShiftToOtherAllowedWindow {
                 async fn snapshot(&mut self) -> Option<Snapshot> {
                     self.calls += 1;
-                    if self.calls == 2 {
+                    if self.calls == 3 {
                         {
                             let mut guard = self.windows.lock().unwrap();
                             guard[0].is_focused = false;
@@ -2138,5 +2170,683 @@ mod privacy_enforcement {
         assert_eq!(err.to_string(), "desktop action failed");
         assert!(sent.lock().unwrap().is_empty(), "unsupported later character must reject before typing any prefix");
         assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn focus_shift_during_text_preflight_sends_zero_text() {
+        for shift_to_masked in [false, true] {
+            let (_dir, _stop, mut session) = super::session(Mode::Run);
+            session.procedure.remove_step(0).unwrap();
+            let windows = Arc::new(Mutex::new(vec![tracked_window(
+                1,
+                "org.example.Orders",
+                "Orders",
+                WindowRect::new(0, 0, 800, 600),
+                true,
+                1,
+            )]));
+            let policy = if shift_to_masked { mask_right_half_policy() } else { PrivacyPolicy::default() };
+            session.privacy = policy_options(policy, Some(tracker_factory(windows, Arc::new(Mutex::new(None)))));
+
+            let preflight_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            struct ShiftDuringPreflightObserver {
+                preflight_done: Arc<std::sync::atomic::AtomicBool>,
+                shift_to_masked: bool,
+            }
+            impl Observer for ShiftDuringPreflightObserver {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    let shifted = self.preflight_done.load(std::sync::atomic::Ordering::SeqCst);
+                    let mut target = control("textbox", "Filename");
+                    target.x = 50;
+                    target.y = 200;
+                    target.focused = !shifted;
+                    let controls = if !shifted {
+                        vec![target]
+                    } else {
+                        let mut other =
+                            control("textbox", if self.shift_to_masked { "SecretNotes" } else { "OtherField" });
+                        other.x = if self.shift_to_masked { 530 } else { 220 };
+                        other.y = 200;
+                        other.focused = true;
+                        vec![target, other]
+                    };
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls,
+                    })
+                }
+            }
+
+            struct ShiftDuringPreflightInput {
+                inner: RealGatedInput,
+                preflight_done: Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl Input for ShiftDuringPreflightInput {
+                fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+                    self.inner.display()
+                }
+                fn enforces_privacy(&self) -> bool {
+                    self.inner.enforces_privacy()
+                }
+                fn needs_windows(&self) -> bool {
+                    self.inner.needs_windows()
+                }
+                fn windows_taken_at(&self) -> Option<std::time::Instant> {
+                    self.inner.windows_taken_at()
+                }
+                fn check_screen(&self) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_screen()
+                }
+                fn check_target(&self, rect: WindowRect, check_focus: bool) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_target(rect, check_focus)
+                }
+                async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
+                    self.inner.wait_for_windows(after, cancel).await
+                }
+                async fn validate_text(&self, _text: &str, _cancel: &watch::Receiver<bool>) -> Result<()> {
+                    // Simulate intra-window focus moving to another control while preflight runs.
+                    self.preflight_done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }
+                async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
+                    self.inner.send(command, cancel).await
+                }
+                async fn shutdown(&self) -> Result<()> {
+                    self.inner.shutdown().await
+                }
+            }
+
+            let mut screen =
+                ShiftDuringPreflightObserver { preflight_done: Arc::clone(&preflight_done), shift_to_masked };
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown, preflight_done) =
+                        (Arc::clone(&sent), Arc::clone(&shutdown), Arc::clone(&preflight_done));
+                    move |overlay, private_text, privacy| async move {
+                        let inner =
+                            RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
+                        Ok(ShiftDuringPreflightInput { inner, preflight_done })
+                    }
+                })
+                .await
+                .unwrap_err();
+            if shift_to_masked {
+                assert_eq!(err.to_string(), "blocked_by_privacy_policy:masked_region");
+            } else {
+                assert!(err.to_string().contains("text target lacks unique focus"), "{err}");
+            }
+            assert!(sent.lock().unwrap().is_empty(), "zero text may be sent when focus shifts during preflight");
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn moved_target_during_initial_evidence_wait_is_revalidated_before_click() {
+        #[derive(Clone, Copy)]
+        enum Mutation {
+            MoveAllowed,
+            LoseOwnsCenter,
+            MoveIntoMask,
+        }
+        for mutation in [Mutation::MoveAllowed, Mutation::LoseOwnsCenter, Mutation::MoveIntoMask] {
+            let (_dir, _stop, mut session) = super::session(Mode::Run);
+            fs::remove_file(&session.values["output"]).unwrap();
+            let mut policy = deny_vault_policy();
+            policy.regions.push(RegionMask {
+                id: "right".into(),
+                label: REGION_LABEL.into(),
+                kind: RegionKind::Exclude,
+                display: None,
+                rect: NormalizedRect::new(0.5, 0.0, 0.5, 1.0).unwrap(),
+                enabled: true,
+                scope: RuleScope::Persistent,
+            });
+            let windows = Arc::new(Mutex::new(vec![tracked_window(
+                1,
+                "org.example.Orders",
+                "Orders",
+                WindowRect::new(0, 0, 800, 600),
+                true,
+                1,
+            )]));
+            session.privacy = policy_options(policy, Some(tracker_factory(windows, Arc::new(Mutex::new(None)))));
+
+            let waited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let clicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            struct MovingButtonObserver {
+                waited: Arc<std::sync::atomic::AtomicBool>,
+                clicked: Arc<std::sync::atomic::AtomicBool>,
+                mutation: Mutation,
+            }
+            impl Observer for MovingButtonObserver {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    if self.clicked.load(std::sync::atomic::Ordering::SeqCst) {
+                        let mut dlg = dialog();
+                        dlg.x = 50;
+                        dlg.y = 120;
+                        return Some(Snapshot {
+                            scope: SCOPE.into(),
+                            display: display(),
+                            coordinate_space: DisplayCoordinateSpace::Physical,
+                            controls: vec![dlg],
+                        });
+                    }
+                    let mut btn = export();
+                    btn.x = 50;
+                    btn.y = 50;
+                    btn.owns_center = true;
+                    if self.waited.load(std::sync::atomic::Ordering::SeqCst) {
+                        match self.mutation {
+                            Mutation::MoveAllowed => {
+                                btn.x = 200;
+                                btn.y = 180;
+                            }
+                            Mutation::LoseOwnsCenter => {
+                                btn.owns_center = false;
+                            }
+                            Mutation::MoveIntoMask => {
+                                btn.x = 530;
+                                btn.y = 345;
+                            }
+                        }
+                    }
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls: vec![btn],
+                    })
+                }
+            }
+
+            struct RecordingWaitInput {
+                inner: RealGatedInput,
+                waited: Arc<std::sync::atomic::AtomicBool>,
+                clicked: Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl Input for RecordingWaitInput {
+                fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+                    self.inner.display()
+                }
+                fn enforces_privacy(&self) -> bool {
+                    self.inner.enforces_privacy()
+                }
+                fn needs_windows(&self) -> bool {
+                    self.inner.needs_windows()
+                }
+                fn windows_taken_at(&self) -> Option<std::time::Instant> {
+                    self.inner.windows_taken_at()
+                }
+                fn check_screen(&self) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_screen()
+                }
+                fn check_target(&self, rect: WindowRect, check_focus: bool) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_target(rect, check_focus)
+                }
+                async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
+                    let did_wait = self.inner.wait_for_windows(after, cancel).await;
+                    if did_wait {
+                        self.waited.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    did_wait
+                }
+                async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
+                    let is_click = command.kind == CommandKind::Click;
+                    self.inner.send(command, cancel).await?;
+                    if is_click {
+                        self.clicked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(())
+                }
+                async fn shutdown(&self) -> Result<()> {
+                    self.inner.shutdown().await
+                }
+            }
+
+            let mut screen =
+                MovingButtonObserver { waited: Arc::clone(&waited), clicked: Arc::clone(&clicked), mutation };
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown, waited, clicked) =
+                        (Arc::clone(&sent), Arc::clone(&shutdown), Arc::clone(&waited), Arc::clone(&clicked));
+                    move |overlay, private_text, privacy| async move {
+                        let inner =
+                            RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
+                        Ok(RecordingWaitInput { inner, waited, clicked })
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert!(waited.load(std::sync::atomic::Ordering::SeqCst), "test must exercise initial evidence wait");
+            let sent = sent.lock().unwrap();
+            match mutation {
+                Mutation::MoveAllowed => {
+                    assert_eq!(sent.len(), 1);
+                    assert_eq!(sent[0].x, Some(250.0));
+                    assert_eq!(sent[0].y, Some(190.0));
+                    assert!(err.to_string().contains("target missing"), "{err}");
+                }
+                Mutation::LoseOwnsCenter => {
+                    assert!(err.to_string().contains("owns the click point"), "{err}");
+                    assert!(sent.is_empty(), "must not click when target loses owns_center during wait");
+                }
+                Mutation::MoveIntoMask => {
+                    assert_eq!(err.to_string(), "blocked_by_privacy_policy:masked_region");
+                    assert!(sent.is_empty(), "must not click when target moves into a masked region during wait");
+                }
+            }
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn transiently_stale_window_snapshot_waits_for_fresh_reading_before_checking_privacy() {
+        let (_dir, _stop, mut session) = super::session(Mode::Run);
+        fs::remove_file(&session.values["output"]).unwrap();
+
+        // Tracker emits a fresh startup reading (passes bind_for_procedure), then a transiently
+        // stale reading (>500ms old) on the next tick, then fresh readings again.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tracker_calls = Arc::clone(&calls);
+        struct TransientStaleTracker {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl WindowTracker for TransientStaleTracker {
+            fn capability(&self) -> WindowTrackingCapability {
+                WindowTrackingCapability::Full
+            }
+            fn query(&self) -> Result<WindowQuery, String> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let taken_at =
+                    if n == 1 { std::time::Instant::now() - Duration::from_secs(2) } else { std::time::Instant::now() };
+                Ok(WindowQuery {
+                    taken_at,
+                    capability: WindowTrackingCapability::Full,
+                    windows: vec![tracked_window(
+                        1,
+                        "org.example.Orders",
+                        "Orders",
+                        WindowRect::new(0, 0, 800, 600),
+                        true,
+                        1,
+                    )],
+                    shown_workspaces: Vec::new(),
+                    focus_known: true,
+                    popups_known: true,
+                })
+            }
+        }
+        session.privacy = policy_options(
+            deny_vault_policy(),
+            Some(TestTracker::new(move || Ok(Box::new(TransientStaleTracker { calls: Arc::clone(&tracker_calls) })))),
+        );
+
+        let clicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct WaitForStaleObserver {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            clicked: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Observer for WaitForStaleObserver {
+            async fn snapshot(&mut self) -> Option<Snapshot> {
+                if self.clicked.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mut dlg = dialog();
+                    dlg.x = 50;
+                    dlg.y = 120;
+                    return Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls: vec![dlg],
+                    });
+                }
+                // Wait until the tracker has published the transiently stale snapshot (call #1)
+                // before returning the first observation.
+                while self.calls.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let mut btn = export();
+                btn.x = 50;
+                btn.y = 50;
+                Some(Snapshot {
+                    scope: SCOPE.into(),
+                    display: display(),
+                    coordinate_space: DisplayCoordinateSpace::Physical,
+                    controls: vec![btn],
+                })
+            }
+        }
+
+        struct MarkClickInput {
+            inner: RealGatedInput,
+            clicked: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Input for MarkClickInput {
+            fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+                self.inner.display()
+            }
+            fn enforces_privacy(&self) -> bool {
+                self.inner.enforces_privacy()
+            }
+            fn needs_windows(&self) -> bool {
+                self.inner.needs_windows()
+            }
+            fn windows_taken_at(&self) -> Option<std::time::Instant> {
+                self.inner.windows_taken_at()
+            }
+            fn check_screen(&self) -> std::result::Result<(), BlockReason> {
+                self.inner.check_screen()
+            }
+            fn check_target(&self, rect: WindowRect, check_focus: bool) -> std::result::Result<(), BlockReason> {
+                self.inner.check_target(rect, check_focus)
+            }
+            async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
+                self.inner.wait_for_windows(after, cancel).await
+            }
+            async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
+                let is_click = command.kind == CommandKind::Click;
+                self.inner.send(command, cancel).await?;
+                if is_click {
+                    self.clicked.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<()> {
+                self.inner.shutdown().await
+            }
+        }
+
+        let mut screen = WaitForStaleObserver { calls: Arc::clone(&calls), clicked: Arc::clone(&clicked) };
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let err = session
+            .execute(&mut screen, |_| {}, async { true }, {
+                let (sent, shutdown, clicked) = (Arc::clone(&sent), Arc::clone(&shutdown), Arc::clone(&clicked));
+                move |overlay, private_text, privacy| async move {
+                    let inner =
+                        RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
+                    Ok(MarkClickInput { inner, clicked })
+                }
+            })
+            .await
+            .unwrap_err();
+        // Step 1 waited for the fresh reading instead of aborting with window_tracking_unavailable,
+        // sent the click, certified UiVisible, and then paused on Step 2 (no Filename control).
+        assert_eq!(sent.lock().unwrap().len(), 1, "step 1 click must succeed after freshness wait");
+        assert!(err.to_string().contains("target missing"), "{err}");
+        assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn disappearing_ui_evidence_during_window_wait_never_passes_from_stale_snapshot() {
+        // Case 1: Final Check::UiVisible in Mode::Verify sees the dialog before ensure_windows_fresh
+        // waits, then the dialog disappears during the wait. Verify must fail instead of passing.
+        {
+            let (_dir, _stop, mut session) = super::session(Mode::Verify);
+            session
+                .procedure
+                .edit_checks()
+                .insert(0, Check::UiVisible { target: Target { role: "dialog".into(), name: "Export orders".into() } });
+            let windows = Arc::new(Mutex::new(vec![tracked_window(
+                1,
+                "org.example.Orders",
+                "Orders",
+                WindowRect::new(0, 0, 800, 600),
+                true,
+                1,
+            )]));
+            session.privacy =
+                policy_options(deny_vault_policy(), Some(tracker_factory(windows, Arc::new(Mutex::new(None)))));
+
+            let mut dlg = dialog();
+            dlg.x = 50;
+            dlg.y = 120;
+            let mut screen = Screen([vec![dlg], vec![], vec![]].into());
+            let mut lines = Vec::new();
+            let err = session.execute(&mut screen, |s| lines.push(s), no_consent(), forbidden).await.unwrap_err();
+            assert!(err.to_string().contains("verification incomplete or failed"), "{err}");
+            assert!(lines[0].contains("failed"), "final UiVisible must not pass from pre-wait snapshot: {lines:?}");
+        }
+
+        // Case 2: Post-step Check::UiVisible sees the dialog before ensure_windows_fresh waits,
+        // then the dialog disappears during the wait. Step 1 must NOT pass from stale evidence.
+        {
+            let (_dir, stop, mut session) = super::session(Mode::Run);
+            fs::remove_file(&session.values["output"]).unwrap();
+            let windows = Arc::new(Mutex::new(vec![tracked_window(
+                1,
+                "org.example.Orders",
+                "Orders",
+                WindowRect::new(0, 0, 800, 600),
+                true,
+                1,
+            )]));
+            session.privacy =
+                policy_options(deny_vault_policy(), Some(tracker_factory(windows, Arc::new(Mutex::new(None)))));
+
+            let clicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            struct VanishingDialogObserver {
+                clicked: Arc<std::sync::atomic::AtomicBool>,
+                post_click_calls: usize,
+                stop: watch::Sender<bool>,
+            }
+            impl Observer for VanishingDialogObserver {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    if !self.clicked.load(std::sync::atomic::Ordering::SeqCst) {
+                        let mut btn = export();
+                        btn.x = 50;
+                        btn.y = 50;
+                        return Some(Snapshot {
+                            scope: SCOPE.into(),
+                            display: display(),
+                            coordinate_space: DisplayCoordinateSpace::Physical,
+                            controls: vec![btn],
+                        });
+                    }
+                    self.post_click_calls += 1;
+                    if self.post_click_calls == 1 {
+                        let mut dlg = dialog();
+                        dlg.x = 50;
+                        dlg.y = 120;
+                        return Some(Snapshot {
+                            scope: SCOPE.into(),
+                            display: display(),
+                            coordinate_space: DisplayCoordinateSpace::Physical,
+                            controls: vec![dlg],
+                        });
+                    }
+                    if self.post_click_calls >= 3 {
+                        let _ = self.stop.send(true);
+                    }
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls: vec![],
+                    })
+                }
+            }
+
+            struct ClickFlagInput {
+                inner: RealGatedInput,
+                clicked: Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl Input for ClickFlagInput {
+                fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+                    self.inner.display()
+                }
+                fn enforces_privacy(&self) -> bool {
+                    self.inner.enforces_privacy()
+                }
+                fn needs_windows(&self) -> bool {
+                    self.inner.needs_windows()
+                }
+                fn windows_taken_at(&self) -> Option<std::time::Instant> {
+                    self.inner.windows_taken_at()
+                }
+                fn check_screen(&self) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_screen()
+                }
+                fn check_target(&self, rect: WindowRect, check_focus: bool) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_target(rect, check_focus)
+                }
+                async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
+                    self.inner.wait_for_windows(after, cancel).await
+                }
+                async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
+                    let is_click = command.kind == CommandKind::Click;
+                    self.inner.send(command, cancel).await?;
+                    if is_click {
+                        self.clicked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(())
+                }
+                async fn shutdown(&self) -> Result<()> {
+                    self.inner.shutdown().await
+                }
+            }
+
+            let mut screen =
+                VanishingDialogObserver { clicked: Arc::clone(&clicked), post_click_calls: 0, stop: stop.clone() };
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut lines = Vec::new();
+            let err = session
+                .execute(&mut screen, |s| lines.push(s), async { true }, {
+                    let (sent, shutdown, clicked) = (Arc::clone(&sent), Arc::clone(&shutdown), Arc::clone(&clicked));
+                    move |overlay, private_text, privacy| async move {
+                        let inner =
+                            RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
+                        Ok(ClickFlagInput { inner, clicked })
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "procedure cancelled");
+            assert!(
+                !lines.iter().any(|l| l.contains("Step 1 passed")),
+                "step 1 must not pass when UiVisible target vanished during window wait: {lines:?}"
+            );
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        // Case 3: A denied window appears right after the first window wait finishes and the
+        // refreshed UI moves the live Click target into that denied window. Stabilization must
+        // pair the refreshed UI with a newer window reading and fail closed with `denied_app`.
+        {
+            let (_dir, _stop, mut session) = super::session(Mode::Run);
+            fs::remove_file(&session.values["output"]).unwrap();
+            let windows = Arc::new(Mutex::new(vec![tracked_window(
+                1,
+                "org.example.Orders",
+                "Orders",
+                WindowRect::new(0, 0, 800, 600),
+                true,
+                1,
+            )]));
+            session.privacy = policy_options(
+                deny_vault_policy(),
+                Some(tracker_factory(Arc::clone(&windows), Arc::new(Mutex::new(None)))),
+            );
+
+            let appeared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            struct DeniedWindowAppearObserver {
+                appeared: Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl Observer for DeniedWindowAppearObserver {
+                async fn snapshot(&mut self) -> Option<Snapshot> {
+                    let mut btn = export();
+                    if self.appeared.load(std::sync::atomic::Ordering::SeqCst) {
+                        btn.x = 530;
+                        btn.y = 345;
+                    } else {
+                        btn.x = 50;
+                        btn.y = 50;
+                    }
+                    Some(Snapshot {
+                        scope: SCOPE.into(),
+                        display: display(),
+                        coordinate_space: DisplayCoordinateSpace::Physical,
+                        controls: vec![btn],
+                    })
+                }
+            }
+
+            struct SpawnDeniedAfterFirstWaitInput {
+                inner: RealGatedInput,
+                windows: Arc<Mutex<Vec<WindowInfo>>>,
+                appeared: Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl Input for SpawnDeniedAfterFirstWaitInput {
+                fn display(&self) -> (&DisplayInfo, DisplayCoordinateSpace) {
+                    self.inner.display()
+                }
+                fn enforces_privacy(&self) -> bool {
+                    self.inner.enforces_privacy()
+                }
+                fn needs_windows(&self) -> bool {
+                    self.inner.needs_windows()
+                }
+                fn windows_taken_at(&self) -> Option<std::time::Instant> {
+                    self.inner.windows_taken_at()
+                }
+                fn check_screen(&self) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_screen()
+                }
+                fn check_target(&self, rect: WindowRect, check_focus: bool) -> std::result::Result<(), BlockReason> {
+                    self.inner.check_target(rect, check_focus)
+                }
+                async fn wait_for_windows(&self, after: std::time::Instant, cancel: &watch::Receiver<bool>) -> bool {
+                    let did_wait = self.inner.wait_for_windows(after, cancel).await;
+                    if did_wait && !self.appeared.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        // Denied Vault window appears AFTER W1 was read, right before the refreshed
+                        // UI moves the button into Vault's bounds.
+                        self.windows.lock().unwrap().push(tracked_window(
+                            2,
+                            DENIED_APP,
+                            DENIED_TITLE,
+                            WindowRect::new(400, 0, 400, 600),
+                            false,
+                            2,
+                        ));
+                    }
+                    did_wait
+                }
+                async fn send(&self, command: CommandBody, cancel: &watch::Receiver<bool>) -> Result<()> {
+                    self.inner.send(command, cancel).await
+                }
+                async fn shutdown(&self) -> Result<()> {
+                    self.inner.shutdown().await
+                }
+            }
+
+            let mut screen = DeniedWindowAppearObserver { appeared: Arc::clone(&appeared) };
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let err = session
+                .execute(&mut screen, |_| {}, async { true }, {
+                    let (sent, shutdown, windows, appeared) =
+                        (Arc::clone(&sent), Arc::clone(&shutdown), Arc::clone(&windows), Arc::clone(&appeared));
+                    move |overlay, private_text, privacy| async move {
+                        let inner =
+                            RealGatedInput::open(overlay, private_text, privacy, sent, shutdown, None, false).await?;
+                        Ok(SpawnDeniedAfterFirstWaitInput { inner, windows, appeared })
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "blocked_by_privacy_policy:denied_app");
+            assert!(
+                sent.lock().unwrap().is_empty(),
+                "must never click a refreshed target inside a newly appeared denied window"
+            );
+            assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        }
     }
 }
