@@ -146,6 +146,14 @@ class TestStripAndExtract(unittest.TestCase):
             "1. - ```\n    plain text\n```\nRefs #333",
             "1. item\n```\nRefs #333\n```",
             "1. item\n<!-- comment -->\n    Refs #333",
+            "<pre><code>Refs #333</code></pre>",
+            "<code>Closes #333</code>",
+            '<pre class="lang-sh">\nFixes #333\n</pre>',
+            "<PRE><CODE>Refs #333</CODE></PRE>",
+            "<pre>Refs #333",
+            "Refs `other/repo`#333",
+            "Refs `other/repo` #333",
+            "Closes <!-- other/repo --> #333",
         ):
             self.assertEqual(
                 checker.extract_references(body, REPO, SERVER), [], msg=repr(body)
@@ -179,6 +187,16 @@ class TestStripAndExtract(unittest.TestCase):
         nested_outer_prose = "1. - ```\n    Refs #335\n```"
         refs2 = checker.extract_references(nested_outer_prose, REPO, SERVER)
         self.assertEqual([(r.number, r.is_same_repo) for r in refs2], [(335, True)])
+
+        html_adjacent = (
+            "Refs #336\n"
+            "<pre><code>Fixes #999</code></pre>\n"
+            "`<code>` Closes #337 `note`"
+        )
+        refs3 = checker.extract_references(html_adjacent, REPO, SERVER)
+        self.assertEqual(
+            [(r.number, r.is_same_repo) for r in refs3], [(336, True), (337, True)]
+        )
 
     def test_ignores_unclosed_comment_and_unclosed_fence(self) -> None:
         self.assertEqual(

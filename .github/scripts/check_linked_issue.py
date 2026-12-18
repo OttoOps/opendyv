@@ -37,6 +37,10 @@ LIST_MARKER_RE = re.compile(r"^(?P<marker>[-*+]|\d{1,9}[.)])(?P<after>[ \t]+|$)"
 FENCE_BODY_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})(?P<info>[^\n]*)$")
 ATX_HEADING_RE = re.compile(r"^#{1,6}(?:[ \t]|$)")
 THEMATIC_BREAK_RE = re.compile(r"^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+HTML_CODE_TAG_RE = re.compile(
+    r"<(?P<close>/)?(?P<tag>pre|code)(?=\s|/?>)[^>]*>",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -121,17 +125,44 @@ def _try_parse_fence(rest: str) -> tuple[str, int] | None:
 
 
 def _strip_inline_code_and_comments(text: str) -> str:
-    """Remove HTML comments and inline code spans from a prose block."""
+    """Remove HTML comments, inline code spans, and HTML <pre>/<code> elements."""
     out: list[str] = []
     i = 0
     n = len(text)
+    pre_depth = 0
+    code_depth = 0
     while i < n:
+        if pre_depth > 0 or code_depth > 0:
+            tag_match = HTML_CODE_TAG_RE.match(text, i)
+            if tag_match is not None:
+                is_close = tag_match.group("close") is not None
+                is_self_close = tag_match.group(0).rstrip().endswith("/>")
+                tag = tag_match.group("tag").lower()
+                if is_close:
+                    if tag == "pre" and pre_depth > 0:
+                        pre_depth -= 1
+                    elif tag == "code" and code_depth > 0:
+                        code_depth -= 1
+                elif not is_self_close:
+                    if tag == "pre":
+                        pre_depth += 1
+                    else:
+                        code_depth += 1
+                if pre_depth == 0 and code_depth == 0:
+                    out.append("\x00")
+                i = tag_match.end()
+                continue
+            if text[i] == "\n":
+                out.append("\n")
+            i += 1
+            continue
+
         if text.startswith("<!--", i):
             comment_end = text.find("-->", i + 4)
             if comment_end == -1:
                 break
             chunk = text[i : comment_end + 3]
-            out.append("\n" if "\n" in chunk else " ")
+            out.append("\n\x00" if "\n" in chunk else "\x00")
             i = comment_end + 3
             continue
 
@@ -163,12 +194,27 @@ def _strip_inline_code_and_comments(text: str) -> str:
                 search += 1
             if matched_end != -1:
                 chunk = text[i:matched_end]
-                out.append("\n" if "\n" in chunk else " ")
+                out.append("\n\x00" if "\n" in chunk else "\x00")
                 i = matched_end
             else:
                 out.append(text[i:j])
                 i = j
             continue
+
+        if text[i] == "<":
+            tag_match = HTML_CODE_TAG_RE.match(text, i)
+            if tag_match is not None:
+                is_close = tag_match.group("close") is not None
+                is_self_close = tag_match.group(0).rstrip().endswith("/>")
+                tag = tag_match.group("tag").lower()
+                if not is_close and not is_self_close:
+                    if tag == "pre":
+                        pre_depth += 1
+                    else:
+                        code_depth += 1
+                    out.append("\x00")
+                    i = tag_match.end()
+                    continue
 
         out.append(text[i])
         i += 1
@@ -373,7 +419,11 @@ def strip_markdown_non_prose(body: str) -> str:
             in_comment = True
         prose_lines.append(scanned_line)
 
-        if ATX_HEADING_RE.match(rest) or THEMATIC_BREAK_RE.match(rest) or not scanned_line.strip():
+        if (
+            ATX_HEADING_RE.match(rest)
+            or THEMATIC_BREAK_RE.match(rest)
+            or not scanned_line.strip(" \t\x00")
+        ):
             list_indents = list(eff_list_indents)
             can_start_indented_code = True
         else:
@@ -419,7 +469,7 @@ def _scan_line_for_comment_open(line: str) -> tuple[str, bool]:
             end_pos = line.find("-->", i + 4)
             if end_pos == -1:
                 return "".join(out), True
-            out.append(" ")
+            out.append("\x00")
             i = end_pos + 3
             continue
 
