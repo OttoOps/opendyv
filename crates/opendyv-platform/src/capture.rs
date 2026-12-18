@@ -456,6 +456,9 @@ impl H264ScreenCapturer {
             tracing::info!("A portal window capture draws the annotations into its frames, never on the desktop");
             return;
         }
+        if let Some(stage) = &self.privacy {
+            stage.set_desktop_overlay(Some(link.clone()));
+        }
         self.desktop = Some(link);
         self.closed_window_left = false;
         self.closed_window_checks = None;
@@ -494,6 +497,9 @@ impl H264ScreenCapturer {
     /// Masks every frame this capturer encodes from now on with `provider`'s policy and sources.
     pub fn set_privacy(&mut self, provider: Arc<PrivacyMaskProvider>) {
         provider.mark_video_enabled();
+        if let Some(link) = &self.desktop {
+            provider.set_desktop_overlay(Some(link.clone()));
+        }
         self.privacy = Some(MaskStage::new(provider));
     }
 
@@ -885,9 +891,6 @@ impl H264ScreenCapturer {
                 (crop.area, crop.geometry(target), LensFrame::Shown(lens, transform.rect()))
             }
         };
-        if let Some(stage) = &self.privacy {
-            stage.set_overlay_window(self.desktop.as_ref().and_then(OverlayLink::window));
-        }
         let decision = match self.privacy.as_mut() {
             Some(stage) => stage.prepare(
                 &self.display,

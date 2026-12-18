@@ -730,8 +730,22 @@ impl WindowSnapshot {
     /// The topmost shown window containing the point, or `Ok(None)` over the bare desktop. A
     /// snapshot without window positions cannot answer.
     pub fn window_at(&self, x: i32, y: i32) -> Result<Option<&WindowInfo>, WindowSourceUnavailable> {
+        self.window_at_excluding(x, y, None)
+    }
+
+    /// The topmost shown window containing the point, skipping `excluded` (such as the session's
+    /// click-through X11 annotation overlay), or `Ok(None)` over the bare desktop.
+    pub(crate) fn window_at_excluding(
+        &self,
+        x: i32,
+        y: i32,
+        excluded: Option<WindowId>,
+    ) -> Result<Option<&WindowInfo>, WindowSourceUnavailable> {
         self.geometry()?;
-        Ok(self.windows.iter().find(|window| window.is_shown() && window.bounds.contains(x, y)))
+        Ok(self
+            .windows
+            .iter()
+            .find(|window| window.is_shown() && excluded != Some(window.id) && window.bounds.contains(x, y)))
     }
 
     pub fn age(&self, now: Instant) -> Duration {
@@ -1133,6 +1147,9 @@ pub struct ResolveContext<'a> {
     pub known_windows: &'a KnownWindows,
     pub excluded_workspaces: &'a BTreeSet<String>,
     pub excluded_displays: &'a [DisplayInfo],
+    /// The session's exact X11 desktop annotation overlay window, if open. Only this window id is
+    /// exempt from window rules, and it never occludes other windows or confers permission on them.
+    pub overlay_window: Option<WindowId>,
 }
 
 /// The protected set: rectangles in desktop coordinates from windows and region masks, the
@@ -1351,11 +1368,14 @@ struct Resolver<'a> {
 impl<'a> Resolver<'a> {
     fn new(policy: &'a PrivacyPolicy, snapshot: &'a WindowSnapshot, context: &'a ResolveContext<'a>) -> Self {
         let windows = snapshot.windows();
+        let is_overlay = |id: WindowId| context.overlay_window == Some(id);
         let positions: BTreeMap<WindowId, usize> =
             windows.iter().enumerate().map(|(index, window)| (window.id, index)).collect();
         let mut by_pid: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for (index, window) in windows.iter().enumerate() {
-            if let Some(pid) = window.pid {
+            if !is_overlay(window.id)
+                && let Some(pid) = window.pid
+            {
                 by_pid.entry(pid).or_default().push(index);
             }
         }
@@ -1363,7 +1383,11 @@ impl<'a> Resolver<'a> {
             .iter()
             .enumerate()
             .map(|(index, window)| {
-                let transient = window.transient_for.and_then(|id| positions.get(&id).copied());
+                if is_overlay(window.id) {
+                    return Vec::new();
+                }
+                let transient =
+                    window.transient_for.filter(|&id| !is_overlay(id)).and_then(|id| positions.get(&id).copied());
                 let siblings = window.pid.filter(|_| window.is_popup()).and_then(|pid| by_pid.get(&pid));
                 transient
                     .into_iter()
@@ -1376,15 +1400,22 @@ impl<'a> Resolver<'a> {
             .iter()
             .zip(&direct_owners)
             .map(|(window, owners)| {
-                let transient = window
-                    .transient_for
-                    .is_some_and(|id| positions.get(&id).is_some_and(|&o| windows[o].id != window.id));
+                if is_overlay(window.id) {
+                    return false;
+                }
+                let transient = window.transient_for.is_some_and(|id| {
+                    !is_overlay(id) && positions.get(&id).is_some_and(|&o| windows[o].id != window.id)
+                });
                 transient || owners.iter().any(|&owner| !windows[owner].is_popup())
             })
             .collect();
         let owners = (0..windows.len()).map(|index| Self::closure(index, &direct_owners)).collect();
         let own = windows.iter().map(|window| Self::own_protection(policy, context, snapshot, window)).collect();
         Self { policy, snapshot, context, own, owners, owner_known }
+    }
+
+    fn is_overlay(&self, id: WindowId) -> bool {
+        self.context.overlay_window == Some(id)
     }
 
     fn closure(index: usize, direct_owners: &[Vec<usize>]) -> Vec<usize> {
@@ -1407,6 +1438,9 @@ impl<'a> Resolver<'a> {
         snapshot: &WindowSnapshot,
         window: &WindowInfo,
     ) -> Option<Protection> {
+        if context.overlay_window == Some(window.id) {
+            return None;
+        }
         let shields = &policy.shields;
         if window.is_self && shields.mask_self {
             return Some(Protection::new(ProtectionReason::SelfWindow, SELF_LABEL));
@@ -1448,7 +1482,8 @@ impl<'a> Resolver<'a> {
             .iter()
             .enumerate()
             .map(|(index, window)| {
-                self.policy.shields.mask_unknown_windows
+                !self.is_overlay(window.id)
+                    && self.policy.shields.mask_unknown_windows
                     && !self.context.known_windows.known_in(self.snapshot, window, self.policy.app_policy_mode)
                     && !self.allow_rule_covers(index)
             })
@@ -1469,7 +1504,11 @@ impl<'a> Resolver<'a> {
             windows.iter().zip(&decided).any(|(window, protection)| window.is_shown() && protection.is_some());
         if focused_protected || shown_protected {
             for (index, window) in windows.iter().enumerate() {
-                if decided[index].is_none() && window.is_popup() && !self.owner_known[index] {
+                if !self.is_overlay(window.id)
+                    && decided[index].is_none()
+                    && window.is_popup()
+                    && !self.owner_known[index]
+                {
                     decided[index] = Some(Protection::new(ProtectionReason::UnownedPopup, HIDDEN_WINDOW_LABEL));
                 }
             }
@@ -1593,7 +1632,9 @@ impl<'a> Resolver<'a> {
     }
 
     fn visible_pieces(&self, index: usize, bounds: WindowRect) -> Vec<WindowRect> {
-        let above = self.snapshot.windows()[..index].iter().filter(|window| window.is_shown() && window.is_opaque);
+        let above = self.snapshot.windows()[..index]
+            .iter()
+            .filter(|window| window.is_shown() && window.is_opaque && !self.is_overlay(window.id));
         bounds.uncovered(above.map(|window| &window.bounds))
     }
 }
@@ -1672,6 +1713,7 @@ mod tests {
             known_windows: known,
             excluded_workspaces: excluded,
             excluded_displays: &[],
+            overlay_window: None,
         };
         ProtectedSet::resolve(policy, Some(snapshot), &context).unwrap()
     }
@@ -1813,6 +1855,7 @@ mod tests {
             known_windows: &known,
             excluded_workspaces: &BTreeSet::new(),
             excluded_displays: &[],
+            overlay_window: None,
         };
         assert_eq!(
             ProtectedSet::resolve(&policy, Some(&untracked), &context),
@@ -2109,6 +2152,7 @@ mod tests {
             known_windows: &known,
             excluded_workspaces: &workspaces,
             excluded_displays: &excluded,
+            overlay_window: None,
         };
 
         let set = ProtectedSet::resolve(&PrivacyPolicy::default(), Some(&snapshot), &context).unwrap();
@@ -2440,6 +2484,7 @@ mod tests {
             known_windows: &known,
             excluded_workspaces: &excluded,
             excluded_displays: &[],
+            overlay_window: None,
         };
         ProtectedSet::resolve(policy, None, &context).unwrap()
     }
@@ -2490,6 +2535,7 @@ mod tests {
             known_windows: &known,
             excluded_workspaces: &excluded,
             excluded_displays: &[],
+            overlay_window: None,
         };
         assert_eq!(ProtectedSet::resolve(&policy, None, &context), Err(WindowSourceUnavailable::Missing));
     }
@@ -2507,6 +2553,7 @@ mod tests {
             known_windows: &known,
             excluded_workspaces: &excluded,
             excluded_displays: &[],
+            overlay_window: None,
         };
         let policy = policy_with(vec![deny("Vault", "org.example.Vault")], AutoShieldConfig::default());
 
@@ -2730,6 +2777,7 @@ mod tests {
             known_windows: &known,
             excluded_workspaces: &BTreeSet::new(),
             excluded_displays: &[],
+            overlay_window: None,
         };
         ProtectedSet::resolve_bracket(policy, bracket, &context)
     }
@@ -2794,5 +2842,198 @@ mod tests {
         let windows = vec![app(1, 0, WindowRect::new(0, 0, 10, 10), "org.example.Vault")];
         let bracket = [reading(1, pixels_at - ms(50), windows.clone()), reading(2, pixels_at + ms(10), windows)];
         assert!(resolve_bracket(&policy, &bracket, pixels_at).unwrap().protects(5, 5));
+    }
+
+    fn overlay_like(id: u64, z_index: u32, bounds: WindowRect) -> WindowInfo {
+        WindowInfo {
+            id: WindowId(id),
+            wm_class: Some("opendyv annotations".into()),
+            wm_instance: Some("opendyv annotations".into()),
+            title: Some("opendyv annotations".into()),
+            bounds,
+            z_index,
+            is_visible: true,
+            is_override_redirect: true,
+            ..WindowInfo::default()
+        }
+    }
+
+    fn resolve_with_overlay(
+        policy: &PrivacyPolicy,
+        snapshot: &WindowSnapshot,
+        known: &KnownWindows,
+        overlay_window: Option<WindowId>,
+    ) -> ProtectedSet {
+        let now = Instant::now();
+        let context = ResolveContext {
+            now,
+            pixels_at: now,
+            display: &display(1, 0),
+            max_snapshot_age: LIMIT,
+            known_windows: known,
+            excluded_workspaces: &BTreeSet::new(),
+            excluded_displays: &[],
+            overlay_window,
+        };
+        ProtectedSet::resolve(policy, Some(snapshot), &context).unwrap()
+    }
+
+    #[test]
+    fn x11_overlay_window_id_is_exempt_from_unknown_window_and_allowlist_rules_only_by_exact_id() {
+        let full = WindowRect::new(0, 0, 1920, 1080);
+        let editor_rect = WindowRect::new(100, 100, 500, 400);
+        let impostor_rect = WindowRect::new(700, 100, 400, 300);
+
+        let overlay = overlay_like(77, 0, full);
+        let impostor = overlay_like(88, 1, impostor_rect);
+        let editor = app(10, 2, editor_rect, "org.example.Editor");
+        let snap = snapshot(vec![overlay.clone(), impostor.clone(), editor.clone()]);
+
+        // 1. mask_unknown_windows: overlay exempt by exact id, foreign impostor stays masked & pending.
+        let unknown_policy = PrivacyPolicy {
+            shields: AutoShieldConfig { mask_unknown_windows: true, ..AutoShieldConfig::default() },
+            ..PrivacyPolicy::default()
+        };
+        let known = KnownWindows::seeded_from(&snapshot(vec![editor.clone()]));
+        let set = resolve_with_overlay(&unknown_policy, &snap, &known, Some(WindowId(77)));
+        assert_eq!(set.window(WindowId(77)), None);
+        assert_eq!(set.window(WindowId(10)), None);
+        assert_eq!(set.window(WindowId(88)).map(|p| p.reason), Some(ProtectionReason::UnknownWindow));
+        assert_eq!(set.pending(), &[WindowId(88)]);
+        assert!(!set.protects(200, 200), "permitted editor stays accessible under overlay");
+        assert!(set.protects(800, 200), "foreign window copying overlay class/name stays masked");
+
+        // Without overlay_window set, id=77 gets no class/name/process exemption.
+        let unexempt = resolve_with_overlay(&unknown_policy, &snap, &known, None);
+        assert_eq!(unexempt.window(WindowId(77)).map(|p| p.reason), Some(ProtectionReason::UnknownWindow));
+        assert!(unexempt.protects(200, 200));
+
+        // 2. Allowlist mode: overlay exempt by exact id, foreign impostor stays NotAllowlisted.
+        let allowlist_policy = PrivacyPolicy {
+            app_policy_mode: AppPolicyMode::Allowlist,
+            app_rules: vec![AppRule {
+                enabled: true,
+                id: "allow-editor".into(),
+                label: "Editor".into(),
+                mode: RuleMode::Allow,
+                matcher: AppMatch { app_id: Some("org.example.Editor".into()), ..AppMatch::default() },
+                scope: RuleScope::Session,
+            }],
+            ..PrivacyPolicy::default()
+        };
+        let set = resolve_with_overlay(&allowlist_policy, &snap, &KnownWindows::default(), Some(WindowId(77)));
+        assert_eq!(set.window(WindowId(77)), None);
+        assert_eq!(set.window(WindowId(10)), None);
+        assert_eq!(set.window(WindowId(88)).map(|p| p.reason), Some(ProtectionReason::NotAllowlisted));
+        assert!(!set.protects(200, 200));
+        assert!(set.protects(800, 200));
+
+        let unexempt = resolve_with_overlay(&allowlist_policy, &snap, &KnownWindows::default(), None);
+        assert_eq!(unexempt.window(WindowId(77)).map(|p| p.reason), Some(ProtectionReason::NotAllowlisted));
+        assert!(unexempt.protects(200, 200));
+    }
+
+    #[test]
+    fn x11_overlay_never_occludes_masks_never_trips_unowned_popup_and_never_confers_permission() {
+        let full = WindowRect::new(0, 0, 1920, 1080);
+        let vault_rect = WindowRect::new(100, 100, 400, 300);
+        let editor_rect = WindowRect::new(600, 100, 400, 300);
+        let popup_rect = WindowRect::new(1100, 100, 200, 150);
+        let claimed_rect = WindowRect::new(1350, 100, 200, 150);
+        let grandchild_rect = WindowRect::new(1350, 300, 200, 150);
+
+        // 1. Unowned popup + occlusion: even if the overlay is marked is_opaque=true above a denied
+        //    window, it does not hide the denied window's mask, is not masked as an unowned popup,
+        //    and cannot act as an owner to rescue a foreign popup claiming transient_for=overlay.
+        let overlay = WindowInfo { is_opaque: true, ..overlay_like(77, 0, full) };
+        let unowned_popup = WindowInfo { is_override_redirect: true, ..window(89, 1, popup_rect) };
+        let claimed_popup =
+            WindowInfo { is_override_redirect: true, transient_for: Some(WindowId(77)), ..window(90, 2, claimed_rect) };
+        let vault = app(20, 3, vault_rect, "org.example.Vault");
+        let editor = app(10, 4, editor_rect, "org.example.Editor");
+        let snap = snapshot(vec![overlay.clone(), unowned_popup, claimed_popup, vault.clone(), editor.clone()]);
+
+        let deny_policy = policy_with(vec![deny("Vault", "org.example.Vault")], AutoShieldConfig::default());
+        let set = resolve_with_overlay(&deny_policy, &snap, &KnownWindows::default(), Some(WindowId(77)));
+        assert_eq!(set.window(WindowId(77)), None, "overlay is not masked as an unowned popup");
+        assert_eq!(set.window(WindowId(20)).map(|p| p.reason), Some(ProtectionReason::DeniedApp));
+        assert!(
+            set.rects().iter().any(|p| p.window == Some(WindowId(20)) && p.rect == vault_rect),
+            "overlay never occludes a protected window's mask even when is_opaque is true"
+        );
+        assert_eq!(set.window(WindowId(89)).map(|p| p.reason), Some(ProtectionReason::UnownedPopup));
+        assert_eq!(
+            set.window(WindowId(90)).map(|p| p.reason),
+            Some(ProtectionReason::UnownedPopup),
+            "claiming transient_for=overlay must not make a foreign popup owned"
+        );
+        assert!(!set.protects(700, 200), "permitted editor stays accessible");
+
+        // 2. Ownership / permission conferral in Allowlist and mask_unknown_windows modes:
+        //    a foreign window (or chain) with transient_for=overlay, or sharing a synthetic PID
+        //    with the overlay, must not inherit permission from the overlay.
+        let overlay_with_pid = WindowInfo { pid: Some(4242), is_self: true, ..overlay_like(77, 0, full) };
+        let claimed_window =
+            WindowInfo { transient_for: Some(WindowId(77)), ..app(91, 1, claimed_rect, "org.example.Foreign") };
+        let grandchild =
+            WindowInfo { transient_for: Some(WindowId(91)), ..app(92, 2, grandchild_rect, "org.example.ForeignChild") };
+        let pid_sibling_popup = WindowInfo { pid: Some(4242), is_override_redirect: true, ..window(93, 3, popup_rect) };
+        let own_launcher = WindowInfo { pid: Some(4242), is_self: true, ..window(94, 4, vault_rect) };
+        let editor_below = WindowInfo { z_index: 5, ..editor.clone() };
+        let snap =
+            snapshot(vec![overlay_with_pid, claimed_window, grandchild, pid_sibling_popup, own_launcher, editor_below]);
+
+        let allowlist_policy = PrivacyPolicy {
+            app_policy_mode: AppPolicyMode::Allowlist,
+            shields: AutoShieldConfig { mask_self: true, ..AutoShieldConfig::default() },
+            app_rules: vec![AppRule {
+                enabled: true,
+                id: "allow-editor".into(),
+                label: "Editor".into(),
+                mode: RuleMode::Allow,
+                matcher: AppMatch { app_id: Some("org.example.Editor".into()), ..AppMatch::default() },
+                scope: RuleScope::Session,
+            }],
+            ..PrivacyPolicy::default()
+        };
+        let set = resolve_with_overlay(&allowlist_policy, &snap, &KnownWindows::default(), Some(WindowId(77)));
+        assert_eq!(set.window(WindowId(77)), None, "overlay stays exempt even alongside mask_self launcher");
+        assert_eq!(set.window(WindowId(94)).map(|p| p.reason), Some(ProtectionReason::SelfWindow));
+        assert_eq!(set.window(WindowId(91)).map(|p| p.reason), Some(ProtectionReason::NotAllowlisted));
+        assert_eq!(set.window(WindowId(92)).map(|p| p.reason), Some(ProtectionReason::ProtectedOwner));
+        assert!(set.window(WindowId(93)).is_some(), "same-pid popup stays protected");
+
+        let unknown_policy = PrivacyPolicy {
+            shields: AutoShieldConfig { mask_unknown_windows: true, mask_self: true, ..AutoShieldConfig::default() },
+            ..PrivacyPolicy::default()
+        };
+        let known = KnownWindows::seeded_from(&snapshot(vec![editor.clone()]));
+        let set = resolve_with_overlay(&unknown_policy, &snap, &known, Some(WindowId(77)));
+        assert_eq!(set.window(WindowId(77)), None);
+        assert_eq!(set.window(WindowId(91)).map(|p| p.reason), Some(ProtectionReason::UnknownWindow));
+        assert_eq!(set.window(WindowId(92)).map(|p| p.reason), Some(ProtectionReason::UnknownWindow));
+        assert!(set.pending().contains(&WindowId(91)));
+        assert!(set.pending().contains(&WindowId(92)));
+        assert!(!set.pending().contains(&WindowId(77)));
+
+        // 3. Bracket movement: a resized/repositioned overlay never triggers a moving-window curtain.
+        let at = Instant::now();
+        let bracket = [
+            reading(1, at - ms(40), vec![overlay_like(77, 0, full), editor.clone()]),
+            reading(2, at + ms(10), vec![overlay_like(77, 0, WindowRect::new(0, 0, 1280, 720)), editor]),
+        ];
+        let context = ResolveContext {
+            now: at,
+            pixels_at: at,
+            display: &display(1, 0),
+            max_snapshot_age: LIMIT,
+            known_windows: &known,
+            excluded_workspaces: &BTreeSet::new(),
+            excluded_displays: &[],
+            overlay_window: Some(WindowId(77)),
+        };
+        let resolved = ProtectedSet::resolve_bracket(&unknown_policy, &bracket, &context).unwrap();
+        assert!(resolved.moving().is_empty());
+        assert!(resolved.is_empty());
     }
 }

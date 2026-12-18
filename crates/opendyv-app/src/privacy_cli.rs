@@ -491,6 +491,7 @@ fn resolve_per_display(
             known_windows: &known,
             excluded_workspaces: &excluded_workspaces,
             excluded_displays: &[],
+            overlay_window: None,
         };
         ProtectedSet::resolve(policy, Some(snapshot), &context).ok()
     };

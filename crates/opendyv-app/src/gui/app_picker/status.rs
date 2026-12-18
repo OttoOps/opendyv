@@ -362,6 +362,7 @@ pub(crate) fn classify_tracked_windows(
         known_windows: known,
         excluded_workspaces,
         excluded_displays,
+        overlay_window: session.and_then(|s| s.provider.overlay_window()),
     };
     let resolved = ProtectedSet::resolve(&eval_effective, Some(snapshot), &context).ok();
 

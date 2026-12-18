@@ -1485,6 +1485,128 @@ mod lens {
     }
 
     #[test]
+    fn the_x11_desktop_overlay_does_not_mask_unknown_window_or_allowlist_capture_with_or_without_lens() {
+        use crate::privacy::{AutoShieldConfig, WindowScope};
+        use crate::window_tracking::{KnownWindows, WindowSnapshot};
+
+        let source = (1280, 720);
+        let editor_rect = (200, 120, 640, 400);
+        let green_marker = (220, 140, 40, 40);
+        let impostor_rect = (520, 260, 240, 180);
+        let magenta_marker = (560, 300, 80, 60);
+
+        let editor = window(2, EDITOR, editor_rect);
+        let overlay_like = |id, z_index, bounds| WindowInfo {
+            id: WindowId(id),
+            wm_class: Some("opendyv annotations".into()),
+            wm_instance: Some("opendyv annotations".into()),
+            title: Some("opendyv annotations".into()),
+            bounds: rect(bounds),
+            z_index,
+            is_visible: true,
+            is_override_redirect: true,
+            ..WindowInfo::default()
+        };
+        let overlay = overlay_like(77, 0, (0, 0, 1280, 720));
+        let impostor = overlay_like(88, 1, impostor_rect);
+        let shown = [overlay, impostor, editor.clone()];
+
+        let unknown_policy = PrivacyPolicy {
+            shields: AutoShieldConfig { mask_unknown_windows: true, ..AutoShieldConfig::default() },
+            ..PrivacyPolicy::default()
+        };
+        let allowlist_policy = PrivacyPolicy {
+            app_policy_mode: AppPolicyMode::Allowlist,
+            app_rules: vec![AppRule {
+                enabled: true,
+                id: "allow-editor".into(),
+                label: "Editor".into(),
+                mode: RuleMode::Allow,
+                matcher: AppMatch { app_id: Some(EDITOR.into()), ..AppMatch::default() },
+                scope: RuleScope::Persistent,
+            }],
+            ..PrivacyPolicy::default()
+        };
+
+        let known_editor = {
+            let snap = WindowSnapshot::new(
+                1,
+                WindowQuery {
+                    taken_at: Instant::now(),
+                    capability: WindowTrackingCapability::Full,
+                    windows: vec![editor.clone()],
+                    shown_workspaces: Vec::new(),
+                    focus_known: true,
+                    popups_known: true,
+                },
+            )
+            .unwrap();
+            KnownWindows::seeded_from(&snap)
+        };
+
+        for (mode_name, policy, seed_known) in
+            [("mask_unknown_windows", unknown_policy, true), ("allowlist", allowlist_policy, false)]
+        {
+            for lens_on in [false, true] {
+                let frames = vec![desktop(source, 1, &[magenta_marker], &[green_marker]); 3];
+                let windows = Windows::default();
+                let provider = windows.provider(policy.clone());
+                if seed_known {
+                    provider.set_window_scope(WindowScope {
+                        known_windows: known_editor.clone(),
+                        ..WindowScope::default()
+                    });
+                }
+                let mut lensed = Lensed::with(windows, provider, display(source), source, frames);
+                let link = crate::overlay::OverlayLink::new(PictureSize { width: 1280, height: 720 });
+                lensed.capturer.set_desktop_overlay(link.clone());
+                if lens_on {
+                    lensed.show(LensTarget::Window(WindowId(2)), editor_rect);
+                }
+                let (frame_w, green_box, impostor_box) = if lens_on {
+                    (640, (24, 24, 56, 56), (324, 144, 556, 316))
+                } else {
+                    (1280, (224, 144, 256, 176), (524, 264, 756, 436))
+                };
+
+                // 1. Before recording overlay window id: overlay masks the whole frame.
+                let (_, rgb) = lensed.frame(&shown);
+                assert!(
+                    dark_share(&rgb, frame_w, (0, 0, frame_w, if lens_on { 400 } else { 720 })) > 0.95,
+                    "{mode_name} (lens={lens_on}): unrecorded overlay window masks capture"
+                );
+                assert_eq!(magenta_pixels(&rgb), 0);
+
+                // 2. With exact overlay window id recorded: permitted editor shows, impostor stays masked.
+                link.set_window(Some(77));
+                let (_, rgb) = lensed.frame(&shown);
+                assert!(
+                    green_share(&rgb, frame_w, green_box) > 0.95,
+                    "{mode_name} (lens={lens_on}): overlay must not mask permitted editor"
+                );
+                assert_eq!(
+                    magenta_pixels(&rgb),
+                    0,
+                    "{mode_name} (lens={lens_on}): foreign window copying overlay class/name must stay masked"
+                );
+                assert!(
+                    dark_share(&rgb, frame_w, impostor_box) > 0.95,
+                    "{mode_name} (lens={lens_on}): foreign impostor area must be masked"
+                );
+
+                // 3. After overlay closes (window cleared): window id 77 is no longer exempt.
+                link.set_window(None);
+                let (_, rgb) = lensed.frame(&shown);
+                assert!(
+                    dark_share(&rgb, frame_w, (0, 0, frame_w, if lens_on { 400 } else { 720 })) > 0.95,
+                    "{mode_name} (lens={lens_on}): clearing overlay window id revokes exemption"
+                );
+                assert_eq!(magenta_pixels(&rgb), 0);
+            }
+        }
+    }
+
+    #[test]
     fn the_desktop_overlay_draws_the_lens_picture_over_the_lens_rectangle() {
         use crate::overlay::OverlayArea;
 

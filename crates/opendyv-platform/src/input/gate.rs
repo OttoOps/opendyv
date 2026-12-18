@@ -317,21 +317,30 @@ struct Stamp {
     frame: Option<Arc<FrameMask>>,
     scope: Arc<WindowScope>,
     lens: Option<Arc<Lens>>,
+    overlay: Option<WindowId>,
 }
 
 impl Stamp {
     fn same(&self, other: &Self) -> bool {
-        (self.revision, self.serial, self.epoch, self.keyframe_epoch, self.fail_closed, self.takeover, self.hand_back)
-            == (
-                other.revision,
-                other.serial,
-                other.epoch,
-                other.keyframe_epoch,
-                other.fail_closed,
-                other.takeover,
-                other.hand_back,
-            )
-            && Arc::ptr_eq(&self.scope, &other.scope)
+        (
+            self.revision,
+            self.serial,
+            self.epoch,
+            self.keyframe_epoch,
+            self.fail_closed,
+            self.takeover,
+            self.hand_back,
+            self.overlay,
+        ) == (
+            other.revision,
+            other.serial,
+            other.epoch,
+            other.keyframe_epoch,
+            other.fail_closed,
+            other.takeover,
+            other.hand_back,
+            other.overlay,
+        ) && Arc::ptr_eq(&self.scope, &other.scope)
             && same(&self.frame, &other.frame)
             && same(&self.lens, &other.lens)
     }
@@ -488,6 +497,7 @@ impl PrivacyGate {
             frame: health.frame_mask(),
             scope: provider.window_scope(),
             lens: self.lens.load(),
+            overlay: provider.overlay_window(),
         }
     }
 
@@ -565,6 +575,7 @@ impl PrivacyGate {
         let policy = enforced.policy.as_ref();
         let tracking = lens.is_some()
             || ProtectedSet::needs_window_tracking(policy, &scope.excluded_workspaces, &scope.excluded_displays, now);
+        let overlay = provider.overlay_window();
         let context = ResolveContext {
             now,
             pixels_at: now,
@@ -573,6 +584,7 @@ impl PrivacyGate {
             known_windows: &scope.known_windows,
             excluded_workspaces: &scope.excluded_workspaces,
             excluded_displays: &scope.excluded_displays,
+            overlay_window: overlay,
         };
         let set = ProtectedSet::resolve(policy, snapshot.as_deref(), &context)
             .map_err(|_| PlatformError::Blocked(BlockReason::WindowTrackingUnavailable))?;
@@ -581,7 +593,7 @@ impl PrivacyGate {
             snapshot: snapshot.clone().filter(|_| tracking),
             frame,
             lens,
-            overlay: provider.overlay_window(),
+            overlay,
             display: WindowRect::from(&self.display),
             now,
             max_age: self.privacy.max_snapshot_age,
@@ -608,6 +620,7 @@ impl PrivacyGate {
                 snapshot.as_deref(),
                 context.max_snapshot_age,
                 provider.needs_a11y_origins(),
+                overlay,
             )
             .map_err(unavailable)?;
             if passwords.as_ref().is_none_or(|(last, at, _)| last != &query || at.elapsed() > context.max_snapshot_age)
@@ -643,7 +656,7 @@ impl PrivacyGate {
             used: RefCell::new(consent.unused()),
             password,
         };
-        self.check_confirmations(cmd, policy, input, snapshot.as_ref(), now, &asking)
+        self.check_confirmations(cmd, policy, input, snapshot.as_ref(), overlay, now, &asking)
     }
 
     fn check_chords(&self, cmd: &CommandBody, policy: &PrivacyPolicy, input: &GateInput) -> Result<(), PlatformError> {
@@ -666,12 +679,14 @@ impl PrivacyGate {
 
     /// Step 6 of ADR-0005's input gate: the gates that need the user at this machine to confirm a
     /// command.
+    #[allow(clippy::too_many_arguments)]
     fn check_confirmations(
         &self,
         cmd: &CommandBody,
         policy: &PrivacyPolicy,
         input: &GateInput,
         snapshot: Option<&Arc<WindowSnapshot>>,
+        overlay: Option<WindowId>,
         now: Instant,
         asking: &Asking<'_>,
     ) -> Result<(), PlatformError> {
@@ -690,7 +705,7 @@ impl PrivacyGate {
         if !gates.needs_windows() {
             return all_used();
         }
-        let Some(targets) = self.targets(cmd, input, snapshot, now)? else { return Ok(()) };
+        let Some(targets) = self.targets(cmd, input, snapshot, overlay, now)? else { return Ok(()) };
         if gates.confirm_on_app_switch {
             let previous = self.reached.lock().unwrap_or_else(|e| e.into_inner()).clone();
             for target in targets.iter().filter(|target| previous.as_ref().is_some_and(|app| *app != target.app)) {
@@ -717,6 +732,7 @@ impl PrivacyGate {
         cmd: &CommandBody,
         input: &GateInput,
         snapshot: Option<&Arc<WindowSnapshot>>,
+        overlay: Option<WindowId>,
         now: Instant,
     ) -> Result<Option<Vec<Target>>, PlatformError> {
         let unavailable = || PlatformError::Blocked(BlockReason::WindowTrackingUnavailable);
@@ -740,7 +756,7 @@ impl PrivacyGate {
         let Some(points) = points else { return Ok(None) };
         let mut targets = Vec::new();
         for (x, y) in points {
-            if let Some(window) = snapshot()?.window_at(x, y).map_err(|_| unavailable())? {
+            if let Some(window) = snapshot()?.window_at_excluding(x, y, overlay).map_err(|_| unavailable())? {
                 targets.push(Target::of(window));
             }
         }
@@ -2948,6 +2964,163 @@ mod tests {
             assert!(gated.line("type a").await.ok, "the session's own overlay hides nothing");
             assert!(gated.line("click 100,600").await.ok);
             assert!(moves(&gated.take_events()).contains(&(200, 400)));
+        }
+
+        #[tokio::test]
+        async fn the_x11_desktop_overlay_allows_pointer_input_under_unknown_window_and_allowlist_with_or_without_lens()
+        {
+            use crate::overlay::OverlayLink;
+            use crate::privacy::WindowScope;
+            use crate::window_tracking::{KnownWindows, WindowSnapshot};
+
+            let overlay_like = |id, z_index, bounds| WindowInfo {
+                id: WindowId(id),
+                wm_class: Some("opendyv annotations".into()),
+                wm_instance: Some("opendyv annotations".into()),
+                title: Some("opendyv annotations".into()),
+                bounds,
+                z_index,
+                is_visible: true,
+                is_override_redirect: true,
+                ..WindowInfo::default()
+            };
+            let overlay = overlay_like(77, 0, WindowRect::new(100, 50, 1920, 1080));
+            let impostor = overlay_like(88, 1, WindowRect::new(450, 150, 150, 120));
+            let editor_win = focused(editor()); // (150, 100, 500, 400)
+            let shown = vec![overlay, impostor, editor_win.clone()];
+
+            let unknown_policy = PrivacyPolicy {
+                shields: AutoShieldConfig { mask_unknown_windows: true, ..AutoShieldConfig::default() },
+                ..PrivacyPolicy::default()
+            };
+            let allowlist_policy = PrivacyPolicy {
+                app_policy_mode: AppPolicyMode::Allowlist,
+                app_rules: vec![AppRule {
+                    enabled: true,
+                    id: "allow-editor".into(),
+                    label: "Editor".into(),
+                    mode: RuleMode::Allow,
+                    matcher: AppMatch { app_id: Some(EDITOR.into()), ..AppMatch::default() },
+                    scope: RuleScope::Persistent,
+                }],
+                ..PrivacyPolicy::default()
+            };
+
+            let known_editor = {
+                let snap = WindowSnapshot::new(1, query(vec![editor_win.clone()])).unwrap();
+                KnownWindows::seeded_from(&snap)
+            };
+
+            for (mode_name, policy, seed_known, expected_impostor_reason) in [
+                ("mask_unknown_windows", unknown_policy, true, "unknown_window"),
+                ("allowlist", allowlist_policy, false, "denied_app"),
+            ] {
+                for lens_on in [false, true] {
+                    let gated = Gated::with(policy.clone(), false);
+                    if seed_known {
+                        gated.provider.set_window_scope(WindowScope {
+                            known_windows: known_editor.clone(),
+                            ..WindowScope::default()
+                        });
+                    }
+                    let link = OverlayLink::new(frame(1920, 1080));
+                    gated.provider.set_desktop_overlay(Some(link.clone()));
+                    if lens_on {
+                        let slot = gated.exec.lens().unwrap();
+                        slot.show(EDITOR_ID, editor().bounds, frame(1000, 800)).unwrap();
+                        encode_unmasked(&gated, &slot);
+                    }
+                    gated.show(shown.clone());
+
+                    // Permitted point inside Editor (desktop 200, 400 -> lens 100, 600; non-lens 100, 350).
+                    let permitted_click = if lens_on { "click 100,600" } else { "click 100,350" };
+                    // Impostor point inside (450..600, 150..270) -> desktop (500, 200):
+                    // lens (700, 200), non-lens (400, 150).
+                    let impostor_click = if lens_on { "click 700,200" } else { "click 400,150" };
+
+                    // 1. Before recording overlay id, overlay blocks permitted pointer input.
+                    refused(&gated.line(permitted_click).await, expected_impostor_reason);
+                    assert_eq!(gated.take_events(), [], "{mode_name} (lens={lens_on})");
+
+                    // 2. With live OverlayLink recording window id 77 (works even without video frames):
+                    //    permitted click and typing succeed; impostor click stays refused.
+                    link.set_window(Some(77));
+                    assert!(
+                        gated.line(permitted_click).await.ok,
+                        "{mode_name} (lens={lens_on}): overlay must not block pointer access to permitted content"
+                    );
+                    assert!(moves(&gated.take_events()).contains(&(200, 400)));
+                    assert!(
+                        gated.line("type a").await.ok,
+                        "{mode_name} (lens={lens_on}): overlay must not block keyboard input to permitted content"
+                    );
+                    let _ = gated.take_events();
+
+                    refused(&gated.line(impostor_click).await, expected_impostor_reason);
+                    assert_eq!(
+                        gated.take_events(),
+                        [],
+                        "{mode_name} (lens={lens_on}): foreign window copying overlay class/name must block pointer"
+                    );
+
+                    // 3. Clearing the overlay window id immediately revokes the exemption.
+                    link.set_window(None);
+                    refused(&gated.line(permitted_click).await, expected_impostor_reason);
+                    assert_eq!(gated.take_events(), []);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn the_x11_desktop_overlay_does_not_shadow_pointer_confirmation_targets() {
+            use crate::overlay::OverlayLink;
+
+            let policy = PrivacyPolicy {
+                input_gates: InputGateConfig {
+                    confirm_on_app_switch: true,
+                    confirm_on_terminal_type: true,
+                    ..InputGateConfig::default()
+                },
+                ..PrivacyPolicy::default()
+            };
+            let gated = Gated::with(policy, false);
+            let link = OverlayLink::new(frame(1920, 1080));
+            link.set_window(Some(77));
+            gated.provider.set_desktop_overlay(Some(link));
+
+            let overlay = WindowInfo {
+                id: WindowId(77),
+                wm_class: Some("opendyv annotations".into()),
+                wm_instance: Some("opendyv annotations".into()),
+                title: Some("opendyv annotations".into()),
+                bounds: WindowRect::new(100, 50, 1920, 1080),
+                z_index: 0,
+                is_visible: true,
+                is_override_redirect: true,
+                ..WindowInfo::default()
+            };
+            let term_win = terminal(3);
+            gated.show(vec![overlay, focused(editor()), term_win]);
+
+            // First click inside Editor establishes Editor as the reached app (not the overlay!).
+            assert!(gated.line("click 100,350").await.ok);
+            let _ = gated.take_events();
+
+            // Middle-clicking into the terminal beneath the overlay must trigger confirm_on_app_switch
+            // targeting the real terminal window, and once approved, trigger confirm_on_terminal_type.
+            let mut middle_click = parse_dsl_line("click 700,200").unwrap();
+            middle_click.button = Some("middle".into());
+            let switch = asked(gated.outcome("term-paste", &middle_click, &[]).await);
+            assert_eq!(
+                (switch.gate(), switch.window(), switch.app()),
+                (InputGate::ConfirmOnAppSwitch, WindowId(3), Some("org.gnome.Terminal"))
+            );
+            let term = asked(gated.outcome("term-paste", &middle_click, &[switch.approve()]).await);
+            assert_eq!(
+                (term.gate(), term.window(), term.app()),
+                (InputGate::ConfirmOnTerminalType, WindowId(3), Some("org.gnome.Terminal"))
+            );
+            assert_eq!(gated.take_events(), []);
         }
 
         #[tokio::test]

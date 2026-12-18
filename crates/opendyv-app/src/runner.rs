@@ -6298,6 +6298,7 @@ async fn run_on_desktop(
         let backend = window.backend();
         Ok((window, backend))
     });
+    privacy.provider.set_desktop_overlay(desktop_overlay.as_ref().map(DesktopOverlay::link));
     let _update_notice = (desktop_overlay.is_some() && !opts.launcher)
         .then(|| crate::update::UpdateNotice::follow(Arc::clone(&overlay)));
 
