@@ -15,11 +15,13 @@ use x11rb::x11_utils::TryParse;
 
 use super::{
     FrameExtents, ShownWorkspace, WindowId, WindowInfo, WindowQuery, WindowRect, WindowTracker,
-    WindowTrackingCapability, WindowType, executable_name, is_auth_prompt_window, is_notification_window,
-    is_own_process,
+    WindowTrackingCapability, WindowType, executable_name, io_error_class, is_auth_prompt_window,
+    is_notification_window, is_own_process,
 };
 use crate::display::DisplayInfo;
-use crate::display::x11::{DeadlineStream, SharedDeadline, connect_x11_to, query_displays};
+use crate::display::x11::{
+    DeadlineStream, SharedDeadline, X11DisplayQueryError, connect_x11_typed, query_displays_typed,
+};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_SEARCHED_WINDOWS: usize = 8192;
@@ -124,7 +126,7 @@ impl X11WindowReader {
             .roots
             .get(screen_num)
             .map(|screen| screen.root)
-            .ok_or_else(|| format!("X11 screen {screen_num} does not exist"))?;
+            .ok_or_else(|| "X11 screen does not exist".to_owned())?;
         let (atoms, wm_selection) = Atoms::intern(conn, format!("WM_S{screen_num}").as_bytes())?;
         Ok(Self { root, atoms, wm_selection, hostname: hostname() })
     }
@@ -462,8 +464,13 @@ struct Session {
 impl Session {
     fn query(&mut self) -> Result<WindowQuery, String> {
         let mut fallback = None;
-        let displays = query_displays(&self.conn, self.screen_num, &mut fallback)
-            .map_err(|error| format!("X11 display query failed: {error}"))?;
+        let displays =
+            query_displays_typed(&self.conn, self.screen_num, &mut fallback).map_err(|error| match error {
+                X11DisplayQueryError::NoScreen => "X11 display query failed: no screen".to_owned(),
+                X11DisplayQueryError::Connection(err) => {
+                    format!("X11 display query failed: {}", connection_error_class(&err))
+                }
+            })?;
         if let Some(reason) = fallback.filter(|_| !std::mem::replace(&mut self.warned_randr, true)) {
             reason.warn();
         }
@@ -517,8 +524,8 @@ impl X11WindowTracker {
 
     fn connect(&self) -> Result<Session, String> {
         let deadline = Instant::now() + QUERY_TIMEOUT;
-        let (conn, screen_num, deadline) =
-            connect_x11_to(self.display.as_deref(), deadline).map_err(|error| error.to_string())?;
+        let (conn, screen_num, deadline) = connect_x11_typed(self.display.as_deref(), deadline)
+            .map_err(|error| error.window_tracking_reason(self.display.is_some()))?;
         let reader = X11WindowReader::new(&conn, screen_num)?;
         Ok(Session { conn, deadline, screen_num, reader, warned_randr: false, lifetimes: BTreeMap::new() })
     }
@@ -714,12 +721,32 @@ fn optional<C: RequestConnection, R: TryParse>(
     }
 }
 
+fn connection_error_class(error: &ConnectionError) -> &'static str {
+    match error {
+        ConnectionError::IoError(err) => io_error_class(err.kind()),
+        ConnectionError::UnknownError => "unknown connection error",
+        ConnectionError::UnsupportedExtension => "unsupported extension",
+        ConnectionError::MaximumRequestLengthExceeded => "request too large",
+        ConnectionError::FdPassingFailed => "fd passing failed",
+        ConnectionError::ParseError(_) => "protocol parse error",
+        ConnectionError::InsufficientMemory => "insufficient memory",
+        _ => "connection error",
+    }
+}
+
+fn reply_error_class(error: &ReplyError) -> String {
+    match error {
+        ReplyError::ConnectionError(err) => connection_error_class(err).to_owned(),
+        ReplyError::X11Error(err) => format!("X11 protocol error ({:?})", err.error_kind),
+    }
+}
+
 fn sent(request: &'static str) -> impl FnOnce(ConnectionError) -> String {
-    move |error| format!("X11 {request} could not be sent: {error}")
+    move |error| format!("X11 {request} could not be sent: {}", connection_error_class(&error))
 }
 
 fn failed(request: &'static str) -> impl FnOnce(ReplyError) -> String {
-    move |error| format!("X11 {request} failed: {error}")
+    move |error| format!("X11 {request} failed: {}", reply_error_class(&error))
 }
 
 fn first_u32(reply: &GetPropertyReply) -> Option<u32> {
@@ -1201,6 +1228,19 @@ mod tests {
         assert!(conn.poll_for_event().unwrap().is_none(), "unread errors land in the caller's event queue");
         drop(conn);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn malformed_display_and_unreachable_socket_reasons_omit_display_value() {
+        let secret = "synthetic-private-display";
+        let malformed = X11WindowTracker::new(Some(secret)).query().unwrap_err();
+        assert_eq!(malformed, "X11 display name is malformed");
+        assert!(!malformed.contains(secret), "{malformed}");
+
+        let unreachable = X11WindowTracker::new(Some("unix/:4999")).query().unwrap_err();
+        assert!(unreachable.contains("X11"), "{unreachable}");
+        assert!(!unreachable.contains("unix/:4999"), "{unreachable}");
+        assert!(!unreachable.contains("screen capture error"), "{unreachable}");
     }
 
     #[test]

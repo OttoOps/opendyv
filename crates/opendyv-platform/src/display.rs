@@ -1466,7 +1466,7 @@ pub(crate) mod x11 {
     use std::time::Instant;
 
     use x11rb::connection::Connection;
-    use x11rb::errors::{ConnectionError, ReplyError};
+    use x11rb::errors::{ConnectError, ConnectionError, DisplayParsingError, ReplyError};
     use x11rb::protocol::randr;
     use x11rb::protocol::xproto;
     use x11rb::reexports::x11rb_protocol::parse_display::{ConnectAddress, parse_display};
@@ -1481,6 +1481,7 @@ pub(crate) mod x11 {
         XwaylandLayout, ensure_primary_display, has_distinct_origins, sanitize_scale_factor,
     };
     use crate::PlatformError;
+    use crate::window_tracking::io_error_class;
 
     #[derive(Clone)]
     pub(crate) struct SharedDeadline {
@@ -1639,6 +1640,124 @@ pub(crate) mod x11 {
         }
     }
 
+    /// Typed X11 connection failure whose formatted messages never quote `$DISPLAY` or other
+    /// environment values.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum X11ConnectError {
+        Cancelled,
+        DisplayNotSet,
+        DisplayNotUnicode,
+        DisplayMalformed,
+        TimedOut,
+        Connect(io::ErrorKind),
+        NoAddress,
+        AuthTimedOut,
+        AuthFailed,
+        HandshakeTimedOut,
+        HandshakeIo(io::ErrorKind),
+        HandshakeRefused,
+        InvalidScreen,
+        HandshakeFailed,
+    }
+
+    impl X11ConnectError {
+        fn into_platform_error(self, explicit_display: bool) -> PlatformError {
+            match self {
+                Self::Cancelled => PlatformError::Input("pf command cancelled".into()),
+                Self::DisplayNotSet => {
+                    PlatformError::Capture("failed to parse $DISPLAY for X11 discovery: $DISPLAY is not set".into())
+                }
+                Self::DisplayNotUnicode => PlatformError::Capture(
+                    if explicit_display {
+                        "failed to parse X11 display: not valid UTF-8"
+                    } else {
+                        "failed to parse $DISPLAY for X11 discovery: not valid UTF-8"
+                    }
+                    .into(),
+                ),
+                Self::DisplayMalformed => PlatformError::Capture(
+                    if explicit_display {
+                        "failed to parse X11 display: malformed value"
+                    } else {
+                        "failed to parse $DISPLAY for X11 discovery: malformed value"
+                    }
+                    .into(),
+                ),
+                Self::TimedOut => PlatformError::Capture("timed out connecting to X11 server".into()),
+                Self::Connect(kind) => {
+                    PlatformError::Capture(format!("failed to connect to X11 server: {}", io_error_class(kind)))
+                }
+                Self::NoAddress => {
+                    PlatformError::Capture("failed to connect to X11 server: no valid display address".into())
+                }
+                Self::AuthTimedOut => PlatformError::Capture("X11 Xauthority lookup failed: timed out".into()),
+                Self::AuthFailed => PlatformError::Capture("X11 Xauthority lookup failed".into()),
+                Self::HandshakeTimedOut => PlatformError::Capture("X11 connection handshake failed: timed out".into()),
+                Self::HandshakeIo(kind) => {
+                    PlatformError::Capture(format!("X11 connection handshake failed: {}", io_error_class(kind)))
+                }
+                Self::HandshakeRefused => {
+                    PlatformError::Capture("X11 connection handshake failed: server refused connection".into())
+                }
+                Self::InvalidScreen => PlatformError::Capture("X11 connection handshake failed: invalid screen".into()),
+                Self::HandshakeFailed => PlatformError::Capture("X11 connection handshake failed".into()),
+            }
+        }
+
+        pub(crate) fn window_tracking_reason(self, explicit_display: bool) -> String {
+            match self {
+                Self::Cancelled => "X11 connection cancelled".into(),
+                Self::DisplayNotSet => "X11 $DISPLAY is not set".into(),
+                Self::DisplayNotUnicode => if explicit_display {
+                    "X11 display name is not valid UTF-8"
+                } else {
+                    "X11 $DISPLAY is not valid UTF-8"
+                }
+                .into(),
+                Self::DisplayMalformed => {
+                    if explicit_display { "X11 display name is malformed" } else { "X11 $DISPLAY is malformed" }.into()
+                }
+                Self::TimedOut => "timed out connecting to X11 server".into(),
+                Self::Connect(kind) => format!("cannot connect to X11 server: {}", io_error_class(kind)),
+                Self::NoAddress => "cannot connect to X11 server: no valid display address".into(),
+                Self::AuthTimedOut => "timed out reading X11 authorization".into(),
+                Self::AuthFailed => "X11 authorization lookup failed".into(),
+                Self::HandshakeTimedOut => "timed out during X11 connection handshake".into(),
+                Self::HandshakeIo(kind) => format!("X11 connection handshake failed: {}", io_error_class(kind)),
+                Self::HandshakeRefused => "X11 server refused connection".into(),
+                Self::InvalidScreen => "X11 screen does not exist".into(),
+                Self::HandshakeFailed => "X11 connection handshake failed".into(),
+            }
+        }
+    }
+
+    fn classify_display_parse(display: Option<&str>, err: &DisplayParsingError) -> X11ConnectError {
+        if display.is_none() {
+            match std::env::var_os("DISPLAY") {
+                None => return X11ConnectError::DisplayNotSet,
+                Some(value) if value.is_empty() => return X11ConnectError::DisplayNotSet,
+                Some(value) if value.to_str().is_none() => return X11ConnectError::DisplayNotUnicode,
+                Some(_) => {}
+            }
+        }
+        match err {
+            DisplayParsingError::NotUnicode => X11ConnectError::DisplayNotUnicode,
+            _ => X11ConnectError::DisplayMalformed,
+        }
+    }
+
+    fn classify_handshake_error(err: &ConnectError) -> X11ConnectError {
+        match err {
+            ConnectError::IoError(io_err) if io_err.kind() == io::ErrorKind::TimedOut => {
+                X11ConnectError::HandshakeTimedOut
+            }
+            ConnectError::IoError(io_err) => X11ConnectError::HandshakeIo(io_err.kind()),
+            ConnectError::SetupFailed(_) | ConnectError::SetupAuthenticate(_) => X11ConnectError::HandshakeRefused,
+            ConnectError::InvalidScreen => X11ConnectError::InvalidScreen,
+            _ => X11ConnectError::HandshakeFailed,
+        }
+    }
+
     pub(crate) fn connect_x11_with_deadline(
         deadline: Instant,
     ) -> Result<(RustConnection<DeadlineStream>, usize, SharedDeadline), PlatformError> {
@@ -1652,16 +1771,31 @@ pub(crate) mod x11 {
         connect_x11_to_cancellable(display, deadline, None)
     }
 
+    pub(crate) fn connect_x11_typed(
+        display: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(RustConnection<DeadlineStream>, usize, SharedDeadline), X11ConnectError> {
+        connect_x11_typed_cancellable(display, deadline, None)
+    }
+
     pub(crate) fn connect_x11_to_cancellable(
         display: Option<&str>,
         deadline: Instant,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Result<(RustConnection<DeadlineStream>, usize, SharedDeadline), PlatformError> {
+        connect_x11_typed_cancellable(display, deadline, cancelled)
+            .map_err(|err| err.into_platform_error(display.is_some()))
+    }
+
+    fn connect_x11_typed_cancellable(
+        display: Option<&str>,
+        deadline: Instant,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Result<(RustConnection<DeadlineStream>, usize, SharedDeadline), X11ConnectError> {
         if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Err(PlatformError::Input("pf command cancelled".into()));
+            return Err(X11ConnectError::Cancelled);
         }
-        let parsed = parse_display(display)
-            .map_err(|e| PlatformError::Capture(format!("failed to parse $DISPLAY for X11 discovery: {e}")))?;
+        let parsed = parse_display(display).map_err(|e| classify_display_parse(display, &e))?;
         let screen = usize::from(parsed.screen);
 
         let mut last_err = None;
@@ -1670,20 +1804,17 @@ pub(crate) mod x11 {
                 Ok((inner, peer)) => {
                     let handshake =
                         Handshake { display: parsed.display, screen, deadline, cancelled: cancelled.clone() };
-                    let (conn, shared_deadline) = handshake.run(inner, peer)?;
+                    let (conn, shared_deadline) = handshake.run_typed(inner, peer)?;
                     return Ok((conn, screen, shared_deadline));
                 }
                 Err(err) if err.kind() == io::ErrorKind::TimedOut => {
-                    return Err(PlatformError::Capture(format!("timed out connecting to X11 server: {err}")));
+                    return Err(X11ConnectError::TimedOut);
                 }
-                Err(err) => last_err = Some(err),
+                Err(err) => last_err = Some(err.kind()),
             }
         }
 
-        Err(PlatformError::Capture(format!(
-            "failed to connect to X11 server: {}",
-            last_err.map(|e| e.to_string()).unwrap_or_else(|| "no valid display address".into())
-        )))
+        Err(last_err.map_or(X11ConnectError::NoAddress, X11ConnectError::Connect))
     }
 
     /// Connects to `$DISPLAY`'s server only through a socket whose other end `admit` accepts, and
@@ -1694,7 +1825,8 @@ pub(crate) mod x11 {
     ) -> Result<(RustConnection<DeadlineStream>, usize), NoXwaylandOutput> {
         let failed =
             |e: &dyn std::fmt::Display| NoXwaylandOutput::Query(format!("failed to connect to X11 server: {e}"));
-        let parsed = parse_display(None).map_err(|e| failed(&e))?;
+        let parsed = parse_display(None)
+            .map_err(|e| NoXwaylandOutput::Query(classify_display_parse(None, &e).window_tracking_reason(false)))?;
         let screen = usize::from(parsed.screen);
         let mut refused = false;
         let mut last_err = None;
@@ -1727,7 +1859,7 @@ pub(crate) mod x11 {
         if !admit(super::socket_peer(inner.as_fd())) {
             return Ok(None);
         }
-        handshake.run(inner, peer).map(|(conn, _)| Some(conn))
+        handshake.run_typed(inner, peer).map(|(conn, _)| Some(conn)).map_err(|err| err.into_platform_error(false))
     }
 
     #[cfg(test)]
@@ -1746,13 +1878,19 @@ pub(crate) mod x11 {
 
     impl Handshake {
         /// Sends the setup request with the Xauthority entry for `peer`.
-        fn run(
+        fn run_typed(
             self,
             inner: DefaultStream,
             (family, address): (Family, Vec<u8>),
-        ) -> Result<(RustConnection<DeadlineStream>, SharedDeadline), PlatformError> {
-            let (auth_name, auth_data) = get_auth_with_deadline(family, address, self.display, self.deadline)
-                .map_err(|e| PlatformError::Capture(format!("X11 Xauthority lookup failed: {e}")))?;
+        ) -> Result<(RustConnection<DeadlineStream>, SharedDeadline), X11ConnectError> {
+            let (auth_name, auth_data) =
+                get_auth_with_deadline(family, address, self.display, self.deadline).map_err(|e| {
+                    if e.kind() == io::ErrorKind::TimedOut {
+                        X11ConnectError::AuthTimedOut
+                    } else {
+                        X11ConnectError::AuthFailed
+                    }
+                })?;
             let shared_deadline = SharedDeadline::new(self.deadline);
             let stream = DeadlineStream {
                 inner,
@@ -1761,7 +1899,7 @@ pub(crate) mod x11 {
                 bytes_written: AtomicU64::new(0),
             };
             let conn = RustConnection::connect_to_stream_with_auth_info(stream, self.screen, auth_name, auth_data)
-                .map_err(|e| PlatformError::Capture(format!("X11 connection handshake failed: {e}")))?;
+                .map_err(|e| classify_handshake_error(&e))?;
             Ok((conn, shared_deadline))
         }
     }
@@ -1927,17 +2065,35 @@ pub(crate) mod x11 {
         result
     }
 
+    pub(crate) enum X11DisplayQueryError {
+        NoScreen,
+        Connection(ConnectionError),
+    }
+
     pub(crate) fn query_displays<C: Connection>(
         conn: &C,
         screen_num: usize,
         fallback: &mut Option<RandrFallback>,
     ) -> Result<DisplayDiscovery, PlatformError> {
+        query_displays_typed(conn, screen_num, fallback).map_err(|err| match err {
+            X11DisplayQueryError::NoScreen => PlatformError::NoDisplay,
+            X11DisplayQueryError::Connection(err) => {
+                PlatformError::Capture(format!("X11 RandR GetMonitors failed: {err}"))
+            }
+        })
+    }
+
+    pub(crate) fn query_displays_typed<C: Connection>(
+        conn: &C,
+        screen_num: usize,
+        fallback: &mut Option<RandrFallback>,
+    ) -> Result<DisplayDiscovery, X11DisplayQueryError> {
         let screen = conn
             .setup()
             .roots
             .get(screen_num)
             .or_else(|| conn.setup().roots.first())
-            .ok_or(PlatformError::NoDisplay)?;
+            .ok_or(X11DisplayQueryError::NoScreen)?;
         let root = screen.root;
         let scale_factor = read_xft_scale_factor(conn);
 
@@ -1972,7 +2128,7 @@ pub(crate) mod x11 {
                     Some(monitors)
                 }
                 Err(ReplyError::ConnectionError(err)) => {
-                    return Err(PlatformError::Capture(format!("X11 RandR GetMonitors failed: {err}")));
+                    return Err(X11DisplayQueryError::Connection(err));
                 }
                 Err(ReplyError::X11Error(err)) => {
                     *fallback = Some(RandrFallback::GetMonitors(err));
@@ -1984,7 +2140,7 @@ pub(crate) mod x11 {
                 None
             }
             Err(err) => {
-                return Err(PlatformError::Capture(format!("X11 RandR GetMonitors request failed: {err}")));
+                return Err(X11DisplayQueryError::Connection(err));
             }
         };
 
@@ -3544,6 +3700,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(err.to_string().contains("timed out"), "expected timeout error, got: {err}");
         assert!(elapsed < Duration::from_secs(2), "timeout took too long: {elapsed:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn malformed_x11_display_errors_never_echo_the_display_value() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let secret = "synthetic-private-display";
+
+        let platform_err = x11::connect_x11_to(Some(secret), deadline).err().unwrap().to_string();
+        assert!(!platform_err.contains(secret), "PlatformError echoed display value: {platform_err}");
+        assert!(platform_err.contains("malformed"), "expected malformed reason, got: {platform_err}");
+
+        let typed_err = x11::connect_x11_typed(Some(secret), deadline).err().unwrap();
+        assert_eq!(typed_err, x11::X11ConnectError::DisplayMalformed);
+        let reason = typed_err.window_tracking_reason(false);
+        assert!(!reason.contains(secret), "window tracking reason echoed display value: {reason}");
+        assert_eq!(reason, "X11 $DISPLAY is malformed");
     }
 
     #[cfg(target_os = "linux")]

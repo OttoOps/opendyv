@@ -395,6 +395,31 @@ pub fn is_own_process(pid: Option<u32>) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn io_error_class(kind: std::io::ErrorKind) -> &'static str {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::NotFound => "not found",
+        ErrorKind::PermissionDenied => "permission denied",
+        ErrorKind::ConnectionRefused => "connection refused",
+        ErrorKind::ConnectionReset => "connection reset",
+        ErrorKind::ConnectionAborted => "connection aborted",
+        ErrorKind::NotConnected => "not connected",
+        ErrorKind::AddrInUse => "address in use",
+        ErrorKind::AddrNotAvailable => "address not available",
+        ErrorKind::BrokenPipe => "broken pipe",
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => "timed out",
+        ErrorKind::InvalidInput => "invalid input",
+        ErrorKind::InvalidData => "invalid data",
+        ErrorKind::WriteZero => "write zero",
+        ErrorKind::Interrupted => "interrupted",
+        ErrorKind::Unsupported => "unsupported",
+        ErrorKind::UnexpectedEof => "connection closed",
+        ErrorKind::OutOfMemory => "out of memory",
+        _ => "I/O error",
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn executable_name(pid: u32) -> Option<String> {
     let target = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let name = target.file_name()?.to_str()?;

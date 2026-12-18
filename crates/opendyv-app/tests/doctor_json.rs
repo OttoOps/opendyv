@@ -399,16 +399,77 @@ fn doctor_probes_simulated_linux_wayland_x11_and_headless_states_offline() {
             .output()
             .expect("doctor with a malformed DISPLAY");
         assert!(output.status.success());
-        String::from_utf8(output.stdout).unwrap()
+        (String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap())
     };
-    let malformed_json: serde_json::Value = serde_json::from_str(&malformed_display(&["doctor", "--json"])).unwrap();
+    let (malformed_json_stdout, malformed_json_stderr) = malformed_display(&["doctor", "--json"]);
+    assert!(
+        !malformed_json_stdout.contains("synthetic-private-display"),
+        "doctor JSON stdout repeated $DISPLAY: {malformed_json_stdout}"
+    );
+    assert!(
+        !malformed_json_stderr.contains("synthetic-private-display"),
+        "doctor JSON stderr repeated $DISPLAY: {malformed_json_stderr}"
+    );
+    let malformed_json: serde_json::Value = serde_json::from_str(&malformed_json_stdout).unwrap();
     assert_eq!(
         malformed_json["platform"]["desktop_annotations"],
         serde_json::json!({"status": "unknown", "reason": "cannot reach the X server"})
     );
-    let malformed_human = malformed_display(&["doctor"]);
+    assert_eq!(
+        malformed_json["privacy"]["window_tracking"],
+        serde_json::json!({"capability": "unavailable", "source": "x11", "reason": "X11 $DISPLAY is malformed"})
+    );
+    let (malformed_human, malformed_human_stderr) = malformed_display(&["doctor"]);
+    assert!(
+        !malformed_human.contains("synthetic-private-display"),
+        "doctor human stdout repeated $DISPLAY: {malformed_human}"
+    );
+    assert!(
+        !malformed_human_stderr.contains("synthetic-private-display"),
+        "doctor human stderr repeated $DISPLAY: {malformed_human_stderr}"
+    );
     let overlay = malformed_human.lines().find(|line| line.contains("Screen overlay")).expect("no Screen overlay line");
     assert!(overlay.ends_with(": unknown (cannot reach the X server)"), "doctor repeated $DISPLAY: {overlay}");
+    let tracking = malformed_human.lines().find(|line| line.contains("Tracking")).expect("no Tracking line");
+    assert!(
+        tracking.ends_with(": unavailable (x11: X11 $DISPLAY is malformed)"),
+        "unexpected x11 tracking line: {tracking}"
+    );
+
+    let malformed_sway = |args: &[&str]| {
+        let output = isolated_doctor_cmd(temp.path())
+            .args(args)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("WAYLAND_SOCKET", "synthetic-private-wayland-socket")
+            .env("SWAYSOCK", "/tmp/synthetic-private-swaysock")
+            .env("DISPLAY", "synthetic-private-display")
+            .env("OPENDYV_ACCESS_TOKEN", &valid_jwt)
+            .output()
+            .expect("doctor with Sway and malformed DISPLAY");
+        assert!(output.status.success());
+        (String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap())
+    };
+    let (sway_json_stdout, sway_json_stderr) = malformed_sway(&["doctor", "--json"]);
+    let (sway_human_stdout, sway_human_stderr) = malformed_sway(&["doctor"]);
+    for text in [&sway_json_stdout, &sway_json_stderr, &sway_human_stdout, &sway_human_stderr] {
+        for secret in ["synthetic-private-display", "synthetic-private-swaysock", "synthetic-private-wayland-socket"] {
+            assert!(!text.contains(secret), "doctor leaked {secret}: {text}");
+        }
+    }
+    let sway_json: serde_json::Value = serde_json::from_str(&sway_json_stdout).unwrap();
+    assert_eq!(
+        sway_json["privacy"]["window_tracking"],
+        serde_json::json!({
+            "capability": "unavailable",
+            "source": "sway",
+            "reason": "cannot connect to the inherited Wayland display"
+        })
+    );
+    let sway_tracking = sway_human_stdout.lines().find(|line| line.contains("Tracking")).expect("no Tracking line");
+    assert!(
+        sway_tracking.ends_with(": unavailable (sway: cannot connect to the inherited Wayland display)"),
+        "unexpected sway tracking line: {sway_tracking}"
+    );
 
     let x11_human_out = isolated_doctor_cmd(temp.path())
         .args(["doctor"])
