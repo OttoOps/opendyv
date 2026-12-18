@@ -2280,12 +2280,15 @@ fn run_app_lens_scale(
                     .map(|rect| (rect, "[REDACTED: Outside App Lens]".len(), 2u32))
                     .collect();
             let sway_boxes2 = lens_sway_label_boxes(dims2, &expected_decoy_extra2);
+            // Record the reshield cutoff BEFORE starting the move so no post-trigger frame
+            // (even during `place_and_focus_decoy`'s settle poll) can remain unshielded.
+            let before_reshield_at = Instant::now();
             guard.set_opaque_mask_mode(Some(OpaqueMaskMode::FullFiducialToOpaque {
                 allowed_label_boxes: sway_boxes2.clone(),
                 pattern: pat2,
                 tolerance: H264_CELL_TOLERANCE,
                 saw_opaque: false,
-                fiducial_cutoff_at: None,
+                fiducial_cutoff_at: before_reshield_at,
             }));
             let dbounds2 = desktop.place_and_focus_decoy(
                 supervisor,
@@ -2295,10 +2298,6 @@ fn run_app_lens_scale(
                 LENS_DECOY2_ORIGIN,
                 LENS_DECOY2_SIZE,
             )?;
-            // The decoy is now confirmed visible on workspace 1: any frame transmitted after this
-            // instant MUST already carry Sway's full-output opaque shield (never an unmasked
-            // fiducial frame).
-            guard.set_reshield_cutoff(Instant::now());
             ensure!(
                 dbounds2 == expected_dbounds2,
                 "unexpected Sway lens decoy pos2 bounds {dbounds2:?} != {expected_dbounds2:?}"
