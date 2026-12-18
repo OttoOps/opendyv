@@ -87,6 +87,15 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     crate::picker::verify_x11(supervisor, context)?;
     crate::gui::verify(supervisor, context, capture_screen, close_gui)?;
     crate::e2e::interrupt::verify(supervisor, context, DisplayServer::X11, |_, _| Ok(()))?;
+    crate::e2e::privacy::verify_denied_window(
+        supervisor,
+        context,
+        DisplayServer::X11,
+        None,
+        capture_screen,
+        |_| Ok(()),
+        |_, _| Ok(()),
+    )?;
 
     let log_path = supervisor.dir().join("lab-x11.jsonl");
     let barrier_sock = supervisor.dir().join("lab-x11-barrier.sock");

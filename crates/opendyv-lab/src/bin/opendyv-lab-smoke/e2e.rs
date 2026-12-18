@@ -31,6 +31,7 @@ pub mod fork;
 pub mod ghost;
 pub mod interrupt;
 pub mod mcp;
+pub mod privacy;
 pub mod procedure;
 
 pub(crate) fn synthetic_token() -> Result<String> {
@@ -603,7 +604,11 @@ pub(crate) fn expect_closed(supervisor: &mut Supervisor, peer: &MockPeer, pid: i
         |_, _| {
             let seen = peer.observation();
             ensure!(!seen.connection_failed, "WebRTC connection failed before peer cleanup");
-            ensure!(seen.video.iter().all(|v| v.error_count == 0), "video decode failed during shutdown");
+            ensure!(
+                seen.video.iter().all(|v| v.error_count == 0),
+                "video decode or frame check failed during shutdown: {:?}",
+                seen.video.iter().filter(|v| v.error_count > 0).map(|v| &v.errors).collect::<Vec<_>>()
+            );
             Ok((process_group_empty(pid)?
                 && seen.channel_closed
                 && seen.connection_state == Some(RTCPeerConnectionState::Closed)

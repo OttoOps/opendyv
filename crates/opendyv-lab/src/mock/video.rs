@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
-use openh264::decoder::Decoder;
+use openh264::decoder::{DecodedYUV, Decoder};
 use openh264::formats::YUVSource;
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_H264;
 use rtc::rtp::codec::h264::H264Packet;
@@ -14,7 +14,20 @@ use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use super::peer::PeerObservation;
 use crate::fiducial::Frame;
 
-pub(super) type FrameCheck = fn(&Frame) -> anyhow::Result<()>;
+/// One decoded H.264 video frame presented to a [`VideoFrameInspector`] on the decode thread.
+pub struct DecodedVideoFrame<'a> {
+    /// 1-based count of decoded frames on this track.
+    pub index: usize,
+    /// Whether this frame's Annex-B access unit carried an IDR slice.
+    pub is_idr: bool,
+    pub width: usize,
+    pub height: usize,
+    pub mean_luma: f64,
+    pub rgb: &'a Frame,
+    pub yuv: &'a DecodedYUV<'a>,
+}
+
+pub type VideoFrameInspector = Arc<dyn Fn(&DecodedVideoFrame<'_>) -> anyhow::Result<()> + Send + Sync>;
 
 /// Errors kept per track; later ones only raise `error_count`.
 pub const MAX_VIDEO_ERRORS: usize = 32;
@@ -67,7 +80,7 @@ pub(super) async fn watch_track(
     connection: u64,
     observed: watch::Sender<PeerObservation>,
     hold: impl Send + 'static,
-    check: Option<FrameCheck>,
+    check: Option<VideoFrameInspector>,
 ) {
     if track.kind().await != RtpCodecKind::Video {
         return;
@@ -157,21 +170,37 @@ impl Report {
     }
 }
 
-fn decode_units(mut queued: mpsc::Receiver<Bytes>, report: &Report, check: Option<FrameCheck>) {
+fn decode_units(mut queued: mpsc::Receiver<Bytes>, report: &Report, check: Option<VideoFrameInspector>) {
     let mut decoder = match FrameDecoder::new() {
         Ok(decoder) => decoder,
         Err(error) => return report.error(error),
     };
+    let mut frame_index = 0usize;
     while let Some(unit) = queued.blocking_recv() {
-        match decoder.decode(&unit) {
-            Ok(frame) => {
-                let error = check.and_then(|validate| validate(&frame.rgb).err());
+        let is_idr = has_idr(&unit);
+        match decoder.decode_with(&unit, |picture| {
+            let (width, height) = picture.dimensions();
+            let stride = picture.strides().0;
+            let luma: u64 =
+                picture.y().chunks(stride).take(height).flat_map(|row| &row[..width]).map(|&y| u64::from(y)).sum();
+            let pixels = (width * height).max(1);
+            let mean_luma = luma as f64 / pixels as f64;
+            let rgb = Frame::from_yuv(picture);
+            frame_index += 1;
+            let error = check.as_ref().and_then(|validate| {
+                let view =
+                    DecodedVideoFrame { index: frame_index, is_idr, width, height, mean_luma, rgb: &rgb, yuv: picture };
+                validate(&view).err()
+            });
+            (DecodedFrame { width, height, mean_luma, rgb }, error)
+        }) {
+            Ok((frame, error)) => {
                 report.update(|v| {
                     v.frames += 1;
                     if let Some(error) = error {
                         v.record_error(format!("frame {}: {error:#}", v.frames));
                     }
-                    if has_idr(&unit) {
+                    if is_idr {
                         v.keyframes += 1;
                     }
                     v.dimensions = Some((frame.width, frame.height));
@@ -326,19 +355,31 @@ impl FrameDecoder {
         Decoder::new().map(Self).map_err(|error| format!("starting the OpenH264 decoder failed: {error}"))
     }
 
-    /// Decodes one complete access unit, which must yield a picture.
-    pub(super) fn decode(&mut self, unit: &[u8]) -> Result<DecodedFrame, String> {
+    /// Decodes one complete access unit and invokes `inspect` with the borrowed YUV picture.
+    pub(super) fn decode_with<T>(
+        &mut self,
+        unit: &[u8],
+        inspect: impl FnOnce(&DecodedYUV<'_>) -> T,
+    ) -> Result<T, String> {
         let picture = self
             .0
             .decode(unit)
             .map_err(|error| format!("H.264 decoding failed: {error}"))?
             .ok_or_else(|| "H.264 access unit decoded to no picture".to_string())?;
-        let (width, height) = picture.dimensions();
-        let stride = picture.strides().0;
-        let luma: u64 =
-            picture.y().chunks(stride).take(height).flat_map(|row| &row[..width]).map(|&y| u64::from(y)).sum();
-        let pixels = (width * height).max(1);
-        Ok(DecodedFrame { width, height, mean_luma: luma as f64 / pixels as f64, rgb: Frame::from_yuv(&picture) })
+        Ok(inspect(&picture))
+    }
+
+    /// Decodes one complete access unit, which must yield a picture.
+    #[cfg(test)]
+    pub(super) fn decode(&mut self, unit: &[u8]) -> Result<DecodedFrame, String> {
+        self.decode_with(unit, |picture| {
+            let (width, height) = picture.dimensions();
+            let stride = picture.strides().0;
+            let luma: u64 =
+                picture.y().chunks(stride).take(height).flat_map(|row| &row[..width]).map(|&y| u64::from(y)).sum();
+            let pixels = (width * height).max(1);
+            DecodedFrame { width, height, mean_luma: luma as f64 / pixels as f64, rgb: Frame::from_yuv(picture) }
+        })
     }
 }
 
@@ -416,10 +457,10 @@ mod tests {
         decode_units(
             rx,
             &report,
-            Some(|frame| {
-                anyhow::ensure!(frame.pixel(0, 0).r > 200, "unexpected dark frame");
+            Some(Arc::new(|frame| {
+                anyhow::ensure!(frame.rgb.pixel(0, 0).r > 200, "unexpected dark frame");
                 Ok(())
-            }),
+            })),
         );
         let seen = report.observed.borrow();
         let video = &seen.video[0];

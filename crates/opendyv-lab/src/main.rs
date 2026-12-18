@@ -13,13 +13,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow};
 use clap::{Parser, ValueEnum};
 use opendyv_lab::fiducial::Pattern;
+use opendyv_lab::privacy_check::MAGENTA;
 use opendyv_lab::record::{self, Event, Modifiers, Record, WheelButtons};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop, EventLoopProxy};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
 
 #[derive(Debug, Parser)]
 #[command(name = "opendyv-lab", about = "Fiducial target window that logs every input event it receives as JSONL")]
@@ -36,6 +37,45 @@ struct Args {
 
     #[arg(long, help = "Open a 1280x720 window instead of going fullscreen")]
     windowed: bool,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["invert", "notes", "terminal", "orders"],
+        help = "Open a solid bright magenta (#FF00FF) decoy window for privacy-firewall testing"
+    )]
+    decoy: bool,
+
+    #[arg(long, value_name = "TITLE", default_value = "opendyv-lab", help = "Window title")]
+    title: String,
+
+    #[arg(
+        long,
+        value_name = "ID",
+        help = "Wayland app_id and X11 WM_CLASS (general and instance) for window identity rules"
+    )]
+    app_id: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "WxH",
+        value_parser = parse_size,
+        help = "Initial logical window size when windowed or --decoy (default 1280x720, or 320x220 for --decoy)"
+    )]
+    size: Option<(u32, u32)>,
+
+    #[arg(
+        long,
+        value_name = "X,Y",
+        value_parser = parse_position,
+        help = "Optional initial logical window position when windowed or --decoy"
+    )]
+    position: Option<(i32, i32)>,
+
+    #[arg(long, help = "Request a borderless, undecorated window")]
+    undecorated: bool,
+
+    #[arg(long, help = "Request always-on-top stacking level")]
+    always_on_top: bool,
 
     #[arg(long, value_enum, default_value_t = Backend::Auto, help = "Display server to connect to")]
     backend: Backend,
@@ -101,7 +141,14 @@ struct Lab {
     terminal: Option<terminal::Terminal>,
     exit_code: Option<i32>,
     invert: bool,
+    decoy: bool,
     windowed: bool,
+    title: String,
+    app_id: Option<String>,
+    size: (u32, u32),
+    position: Option<(i32, i32)>,
+    undecorated: bool,
+    always_on_top: bool,
     started: Instant,
     log_path: Option<PathBuf>,
     log: Box<dyn Write>,
@@ -125,6 +172,7 @@ struct Lab {
 impl Lab {
     fn new(args: &Args) -> Self {
         let redraw_interval = (args.redraw_ms > 0).then(|| Duration::from_millis(args.redraw_ms));
+        let default_size = if args.decoy { (320, 220) } else { (1280, 720) };
         Self {
             #[cfg(target_os = "linux")]
             orders: None,
@@ -134,10 +182,17 @@ impl Lab {
             terminal: None,
             exit_code: None,
             invert: args.invert,
+            decoy: args.decoy,
             #[cfg(target_os = "linux")]
-            windowed: args.windowed || args.terminal,
+            windowed: args.windowed || args.decoy || args.terminal,
             #[cfg(not(target_os = "linux"))]
-            windowed: args.windowed,
+            windowed: args.windowed || args.decoy,
+            title: args.title.clone(),
+            app_id: args.app_id.clone(),
+            size: args.size.unwrap_or(default_size),
+            position: args.position,
+            undecorated: args.undecorated,
+            always_on_top: args.always_on_top,
             started: Instant::now(),
             log_path: args.log.clone(),
             log: Box::new(io::sink()),
@@ -182,9 +237,25 @@ impl Lab {
     }
 
     fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        let mut attributes = Window::default_attributes().with_title("opendyv-lab");
+        let mut attributes = Window::default_attributes().with_title(self.title.clone());
+        #[cfg(target_os = "linux")]
+        if let Some(app_id) = &self.app_id {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attributes = WindowAttributesExtWayland::with_name(attributes, app_id.clone(), "");
+            attributes = WindowAttributesExtX11::with_name(attributes, app_id.clone(), app_id.clone());
+        }
+        if self.undecorated {
+            attributes = attributes.with_decorations(false);
+        }
+        if self.always_on_top {
+            attributes = attributes.with_window_level(WindowLevel::AlwaysOnTop);
+        }
         if self.windowed {
-            attributes = attributes.with_inner_size(LogicalSize::new(1280.0, 720.0));
+            attributes = attributes.with_inner_size(LogicalSize::new(f64::from(self.size.0), f64::from(self.size.1)));
+            if let Some((x, y)) = self.position {
+                attributes = attributes.with_position(LogicalPosition::new(f64::from(x), f64::from(y)));
+            }
         } else {
             let monitor = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next());
             if let Some(monitor) = &monitor {
@@ -215,30 +286,36 @@ impl Lab {
         };
         graphics.surface.resize(width, height).map_err(|e| anyhow!("cannot resize surface: {e}"))?;
         let mut buffer = graphics.surface.buffer_mut().map_err(|e| anyhow!("cannot map surface: {e}"))?;
-        let pattern = Pattern::new(size.width, size.height);
-        match pattern {
-            Some(pattern) if self.invert => pattern.inverted().fill_xrgb(&mut buffer),
-            Some(pattern) => pattern.fill_xrgb(&mut buffer),
-            None => buffer.fill(0),
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(orders) = &self.orders
-            && size == PhysicalSize::new(1280, 720)
-        {
-            orders.draw(&mut buffer);
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(notes) = &self.notes
-            && size == PhysicalSize::new(1280, 720)
-        {
-            notes.draw(&mut buffer);
-        }
+        let ready = if self.decoy {
+            buffer.fill(MAGENTA.to_xrgb());
+            true
+        } else {
+            let pattern = Pattern::new(size.width, size.height);
+            match pattern {
+                Some(pattern) if self.invert => pattern.inverted().fill_xrgb(&mut buffer),
+                Some(pattern) => pattern.fill_xrgb(&mut buffer),
+                None => buffer.fill(0),
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(orders) = &self.orders
+                && size == PhysicalSize::new(1280, 720)
+            {
+                orders.draw(&mut buffer);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(notes) = &self.notes
+                && size == PhysicalSize::new(1280, 720)
+            {
+                notes.draw(&mut buffer);
+            }
+            pattern.is_some()
+        };
         buffer.present().map_err(|e| anyhow!("cannot present frame: {e}"))?;
         let scale = graphics.window.scale_factor();
         let covers_display = self
             .fullscreen_size
             .is_none_or(|target| target == size || (target.width == size.height && target.height == size.width));
-        if pattern.is_some() && covers_display && self.presented != Some((size.width, size.height)) {
+        if ready && covers_display && self.presented != Some((size.width, size.height)) {
             self.presented = Some((size.width, size.height));
             self.emit(Event::Presented { width: size.width, height: size.height, scale })?;
         }
@@ -529,6 +606,23 @@ fn event_loop(backend: Backend) -> Result<EventLoop<UserEvent>> {
     EventLoop::<UserEvent>::with_user_event().build().context("cannot create the event loop")
 }
 
+fn parse_size(raw: &str) -> Result<(u32, u32), String> {
+    let (w, h) = raw.split_once(['x', 'X']).ok_or_else(|| "expected WxH (e.g. 320x220)".to_string())?;
+    let w: u32 = w.parse().map_err(|_| format!("invalid width in {raw:?}"))?;
+    let h: u32 = h.parse().map_err(|_| format!("invalid height in {raw:?}"))?;
+    if w == 0 || h == 0 {
+        return Err("width and height must be non-zero".to_string());
+    }
+    Ok((w, h))
+}
+
+fn parse_position(raw: &str) -> Result<(i32, i32), String> {
+    let (x, y) = raw.split_once(',').ok_or_else(|| "expected X,Y (e.g. 240,144)".to_string())?;
+    let x: i32 = x.parse().map_err(|_| format!("invalid X coordinate in {raw:?}"))?;
+    let y: i32 = y.parse().map_err(|_| format!("invalid Y coordinate in {raw:?}"))?;
+    Ok((x, y))
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let event_loop = event_loop(args.backend)?;
@@ -585,5 +679,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep-me\n");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_and_position_parsers_validate_inputs() {
+        assert_eq!(parse_size("315x213").unwrap(), (315, 213));
+        assert_eq!(parse_size("640X360").unwrap(), (640, 360));
+        assert!(parse_size("0x100").is_err());
+        assert!(parse_size("320").is_err());
+        assert_eq!(parse_position("243,147").unwrap(), (243, 147));
+        assert_eq!(parse_position("-10,0").unwrap(), (-10, 0));
+        assert!(parse_position("243").is_err());
     }
 }
