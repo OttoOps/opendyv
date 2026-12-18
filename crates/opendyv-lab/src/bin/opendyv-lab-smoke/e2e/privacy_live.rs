@@ -59,14 +59,14 @@ const LENS_DECOY2_ORIGIN: (i32, i32) = (623, 317);
 const LENS_DECOY2_SIZE: (u32, u32) = (225, 153);
 
 const SPOTLIGHT_FRAC: &str = "0,0,0.5,0.5";
-const SPOTLIGHT_EDGE_PAD: u32 = 2;
+// `MaskGeometry::spotlight` (`Axis::inward`) already rounds the visible quadrant inward by 2 px at
+// both native 1280x720 and downscaled 640x360, so edge_pad=0 checks 100% of the requested exterior
+// right up to its first exterior column and row.
+const SPOTLIGHT_EDGE_PAD: u32 = 0;
 const LIVE_MASK_FPS: u32 = 4;
 // At fps=4, `H264ScreenCapturer` sets `keyframe_interval = fps * 2 = 8`, so periodic IDRs occur
 // every 8 frames (1, 9, 17, ...).
 const LIVE_MASK_KEYFRAME_INTERVAL: usize = (LIVE_MASK_FPS as usize) * 2;
-// Arm live mask / curtain immediately after a fresh frame's RTP arrived (< 80 ms ago at 250 ms/frame),
-// leaving ~170 ms before the next capture tick begins.
-const FRESH_FRAME_MAX_AGE: Duration = Duration::from_millis(80);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct GuardRequest {
@@ -139,6 +139,20 @@ fn spawn_line_reader(pipe: io::PipeReader) -> mpsc::Receiver<String> {
         }
     });
     rx
+}
+
+fn drain_stdout_to_eof(rx: &mpsc::Receiver<String>, captured: &mut String, until: Instant, what: &str) -> Result<()> {
+    loop {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("timed out draining stdout to EOF ({what})");
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(line) => captured.push_str(&line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => bail!("timed out draining stdout to EOF ({what})"),
+        }
+    }
 }
 
 fn wait_stdout_contains(
@@ -494,8 +508,8 @@ fn verify_live_region_mask(
         check_requests(server, 0, &[(TBO_PRIMARY_PATH, 200), (SIGNALING_PATH, 200)])?;
 
         // Phase 1: Confirm unmasked stream delivers bright magenta on both an IDR and a P-frame,
-        // and wait for a fresh frame boundary away from the next periodic IDR so activation lands
-        // squarely between capture ticks.
+        // and trigger right when that frame arrives (away from the next periodic IDR) so activation
+        // lands cleanly between capture ticks without depending on host decode speed.
         let (frame_before_activate, periodic_idr_index) =
             supervisor.wait_for(wait, &format!("unmasked magenta IDR + P-frame ({tag})"), |sup, _| {
                 sup.check_daemons()?;
@@ -511,9 +525,8 @@ fn verify_live_region_mask(
                     return Ok(None);
                 };
                 let next_periodic = last_idr + LIVE_MASK_KEYFRAME_INTERVAL;
-                let fresh = Instant::now().saturating_duration_since(last.first_rtp_at) <= FRESH_FRAME_MAX_AGE;
                 let away_from_periodic = last.index + 2 < next_periodic;
-                Ok((has_idr && has_p && fresh && away_from_periodic).then_some((frames.len(), next_periodic)))
+                Ok((has_idr && has_p && away_from_periodic).then_some((frames.len(), next_periodic)))
             })?;
 
         // Phase 2: Activate the live region mask covering the magenta decoy mid-session.
@@ -623,14 +636,25 @@ fn verify_live_region_mask(
         Ok(transition)
     });
 
-    // Tear down guard helper and clean the isolated runtime guard dir before returning.
-    let _ = writeln!(guard_in, "release");
-    let _ = guard_in.flush();
-    drop(guard_in);
-    let kill_guard = supervisor.kill_daemon(guard_pid, deadline(wait)?);
+    // Tear down guard helper gracefully on the happy path (without racing SIGKILL against normal
+    // exit), and always clean the isolated runtime guard directory before returning.
+    let guard_cleanup = if outcome.is_ok() {
+        (|| -> Result<()> {
+            let guard_child = supervisor.expect_daemon_exit(guard_pid)?;
+            let _ = writeln!(guard_in, "release");
+            let _ = guard_in.flush();
+            drop(guard_in);
+            supervisor.finish_expected_daemon(guard_child, deadline(wait)?)?;
+            Ok(())
+        })()
+    } else {
+        drop(guard_in);
+        let _ = supervisor.kill_daemon(guard_pid, deadline(wait)?);
+        Ok(())
+    };
     remove_lab_screen_guards_dir(supervisor);
     let transition = outcome?;
-    kill_guard?;
+    guard_cleanup?;
 
     (context.say)(&format!(
         "privacy live region mask ({tag}): magenta confirmed before activation (frame {}), forced clean IDR at frame {} (in_flight={}), {} consecutive clean P-frames, {} total frames drained cleanly, masked clicks/drags rejected immediately",
@@ -1021,10 +1045,8 @@ fn verify_panic_curtain(
                     return Ok(None);
                 };
                 let next_periodic = last_idr + LIVE_MASK_KEYFRAME_INTERVAL;
-                let fresh = frames.len() > pre_hold_frames
-                    && Instant::now().saturating_duration_since(last.first_rtp_at) <= FRESH_FRAME_MAX_AGE;
                 let away_from_periodic = last.index + 2 < next_periodic;
-                Ok((fresh && away_from_periodic).then_some((frames.len(), next_periodic)))
+                Ok((frames.len() > pre_hold_frames && away_from_periodic).then_some((frames.len(), next_periodic)))
             })?;
         let before_curtain_at = Instant::now();
         writeln!(stdin_w, "/curtain")?;
@@ -1211,6 +1233,7 @@ fn verify_panic_curtain(
         drop(stdin_w);
         supervisor.finish_expected_daemon(child, until)?;
         expect_closed(supervisor, peer, pid, until)?;
+        drain_stdout_to_eof(&stdout_rx, &mut stdout_buf, until, &format!("curtain stdout ({tag})"))?;
 
         let seen = peer.observation();
         let drained = assert_video_drained_clean(&seen, frame_before_curtain_off + 3, expected_dims)?;
@@ -2265,11 +2288,7 @@ fn run_app_lens_scale(
             let pre_reshield_frames = guard.checked_frames();
             supervisor.wait_for(wait, &format!("fresh frame before Sway lens reshield ({tag})"), |sup, _| {
                 sup.check_daemons()?;
-                let fresh = guard.checked_frames() > pre_reshield_frames
-                    && guard
-                        .last_frame_rtp_at()
-                        .is_some_and(|at| Instant::now().saturating_duration_since(at) <= FRESH_FRAME_MAX_AGE);
-                Ok(fresh.then_some(()))
+                Ok((guard.checked_frames() > pre_reshield_frames).then_some(()))
             })?;
             // `dbounds1` already reflects Sway's framing (e.g. 2 px border per side) for the same
             // client size (`LENS_DECOY2_SIZE == LENS_DECOY1_SIZE`).
