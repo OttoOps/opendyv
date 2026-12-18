@@ -16,8 +16,8 @@ for contributor, signoff, release, and pull request rules.
   issue, check its assignees, labels (`ready`, `claimed`, `needs-info`,
   `blocked`, `blocked: external`), comments, and existing open pull requests
   (both draft and ready for review). Comment on the issue to claim it before
-  coding, or open a linked draft pull request early so maintainers and
-  automation do not duplicate work.
+  coding, and optionally open a linked draft pull request early so maintainers
+  and automation do not duplicate work.
 - **Discuss core changes first.** Discuss the approach in the issue before
   implementing substantial features or changes to `opendyv-protocol`,
   `opendyv-auth`, `opendyv-transceiver`, `opendyv-platform`, or `opendyv-app`.
