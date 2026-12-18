@@ -2260,6 +2260,17 @@ fn run_app_lens_scale(
 
             // Now bring the overlapping decoy back onto ws 1 and verify Sway immediately re-shields
             // the resized lens with 0 magenta and ZERO unchecked transition frames!
+            // Wait for a fresh decoded frame boundary right before moving the decoy so the move
+            // lands cleanly between capture ticks rather than mid-encode of a pre-move frame.
+            let pre_reshield_frames = guard.checked_frames();
+            supervisor.wait_for(wait, &format!("fresh frame before Sway lens reshield ({tag})"), |sup, _| {
+                sup.check_daemons()?;
+                let fresh = guard.checked_frames() > pre_reshield_frames
+                    && guard
+                        .last_frame_rtp_at()
+                        .is_some_and(|at| Instant::now().saturating_duration_since(at) <= FRESH_FRAME_MAX_AGE);
+                Ok(fresh.then_some(()))
+            })?;
             // `dbounds1` already reflects Sway's framing (e.g. 2 px border per side) for the same
             // client size (`LENS_DECOY2_SIZE == LENS_DECOY1_SIZE`).
             let expected_dbounds2 = (LENS_DECOY2_ORIGIN.0, LENS_DECOY2_ORIGIN.1, dbounds1.2, dbounds1.3);
@@ -2274,6 +2285,7 @@ fn run_app_lens_scale(
                 pattern: pat2,
                 tolerance: H264_CELL_TOLERANCE,
                 saw_opaque: false,
+                fiducial_cutoff_at: None,
             }));
             let dbounds2 = desktop.place_and_focus_decoy(
                 supervisor,
@@ -2283,6 +2295,10 @@ fn run_app_lens_scale(
                 LENS_DECOY2_ORIGIN,
                 LENS_DECOY2_SIZE,
             )?;
+            // The decoy is now confirmed visible on workspace 1: any frame transmitted after this
+            // instant MUST already carry Sway's full-output opaque shield (never an unmasked
+            // fiducial frame).
+            guard.set_reshield_cutoff(Instant::now());
             ensure!(
                 dbounds2 == expected_dbounds2,
                 "unexpected Sway lens decoy pos2 bounds {dbounds2:?} != {expected_dbounds2:?}"
