@@ -1,22 +1,28 @@
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use rtc::ice::mdns::MulticastDnsMode;
+use rtc::interceptor::{Interceptor, Packet as InterceptorPacket, Slot, StreamInfo, TaggedPacket};
 use rtc::media::Sample;
 use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS};
+use rtc::rtcp::receiver_report::ReceiverReport;
+use rtc::rtcp::reception_report::ReceptionReport;
+use rtc::rtcp::sender_report::SenderReport;
 use rtc::rtp::codec::opus::OpusPacket;
 use rtc::rtp::packetizer::Depacketizer;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
+use rtc::sansio::Protocol as SansIoProtocol;
 use rtc::sdp::SessionDescription;
 use rtc::sdp::description::common::Attribute;
+use rtc::shared::error::Error as RtcSharedError;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -29,8 +35,8 @@ use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    RTCIceConnectionState, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState, RTCSessionDescription, Registry,
-    SettingEngineBuilder, register_default_interceptors,
+    RTCIceConnectionState, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState, RTCSessionDescription,
+    RTCStatsReportEntry, Registry, SettingEngineBuilder, register_default_interceptors,
 };
 use webrtc::rtp_transceiver::RtpSender;
 
@@ -124,6 +130,105 @@ pub struct AudioSendDiagnostics {
     pub canceled_writes: u64,
     pub disabled_sends: u64,
     pub unaccepted_sends: u64,
+    /// Number of successful local Opus writes carrying a non-zero `prev_dropped_packets` gap.
+    pub gap_events: u64,
+    /// Cumulative `prev_dropped_packets` signaled across successful local Opus writes.
+    pub gap_packets: u64,
+}
+
+/// WebRTC outbound audio RTP and RTCP Receiver Report counters sampled from the local audio sender.
+///
+/// `packets_sent` and `bytes_sent` reflect local RTP transmission; `rtcp_rr_reports > 0` means
+/// remote RTCP Receiver Reports arrived for this SSRC (still distinct from assistant ASR ingestion).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AudioTransportStats {
+    pub packets_sent: u64,
+    pub bytes_sent: u64,
+    pub retransmitted_packets_sent: u64,
+    pub nack_count: u64,
+    pub rtcp_rr_reports: u64,
+    pub rtcp_remote_packets_lost: u64,
+    pub rtcp_remote_fraction_lost: f64,
+}
+
+#[derive(Default)]
+struct AudioRtcpCounters {
+    /// Local outbound audio SSRC (`0` until assigned).
+    target_ssrc: AtomicU32,
+    rr_reports: AtomicU64,
+    remote_packets_lost: AtomicU64,
+    remote_fraction_lost_raw: AtomicU8,
+}
+
+impl AudioRtcpCounters {
+    fn record_report(&self, report: &ReceptionReport) {
+        let target = self.target_ssrc.load(Ordering::Acquire);
+        if target != 0 && report.ssrc == target {
+            self.remote_packets_lost.store(u64::from(report.total_lost), Ordering::Relaxed);
+            self.remote_fraction_lost_raw.store(report.fraction_lost, Ordering::Relaxed);
+            self.rr_reports.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+/// Pass-through RTCP observer that counts actual Receiver Report and Sender Report reception
+/// blocks targeting the local outbound audio SSRC, independent of RTT measurement availability.
+struct AudioRtcpObserver {
+    counters: Arc<AudioRtcpCounters>,
+    read_queue: VecDeque<TaggedPacket>,
+    write_queue: VecDeque<TaggedPacket>,
+}
+
+impl AudioRtcpObserver {
+    fn new(counters: Arc<AudioRtcpCounters>) -> Self {
+        Self { counters, read_queue: VecDeque::new(), write_queue: VecDeque::new() }
+    }
+}
+
+impl SansIoProtocol<TaggedPacket, TaggedPacket, ()> for AudioRtcpObserver {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = RtcSharedError;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        if let InterceptorPacket::Rtcp(packets) = &msg.message.packet {
+            for pkt in packets {
+                if let Some(rr) = pkt.as_any().downcast_ref::<ReceiverReport>() {
+                    for report in &rr.reports {
+                        self.counters.record_report(report);
+                    }
+                } else if let Some(sr) = pkt.as_any().downcast_ref::<SenderReport>() {
+                    for report in &sr.reports {
+                        self.counters.record_report(report);
+                    }
+                }
+            }
+        }
+        self.read_queue.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<Self::Rout> {
+        self.read_queue.pop_front()
+    }
+
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.write_queue.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<Self::Wout> {
+        self.write_queue.pop_front()
+    }
+}
+
+impl Interceptor for AudioRtcpObserver {
+    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
 }
 
 #[derive(Default)]
@@ -134,6 +239,8 @@ struct AudioSendCounters {
     canceled_writes: AtomicU64,
     disabled_sends: AtomicU64,
     unaccepted_sends: AtomicU64,
+    gap_events: AtomicU64,
+    gap_packets: AtomicU64,
 }
 
 impl AudioSendCounters {
@@ -650,6 +757,7 @@ pub struct TransceiverPeer {
     expected_opus_pt: Arc<AtomicU8>,
     audio_counters: Arc<InboundAudioCounters>,
     audio_send: Arc<AudioSendCounters>,
+    audio_rtcp: Arc<AudioRtcpCounters>,
     audio_clear_epoch: Arc<watch::Sender<u64>>,
     audio_clear_epoch_atomic: Arc<AtomicU64>,
     pc_closed: Arc<AtomicBool>,
@@ -755,8 +863,10 @@ impl TransceiverPeer {
             RtpCodecKind::Video,
         )?;
 
+        let audio_rtcp = Arc::new(AudioRtcpCounters::default());
         let mut registry = Registry::new();
         registry = register_default_interceptors(registry, &mut m)?;
+        registry = registry.with(Slot::from(12_500), AudioRtcpObserver::new(Arc::clone(&audio_rtcp)));
 
         let ice_servers = if config.loopback_only { vec![] } else { config.ice_servers.clone() };
         let mut settings_builder =
@@ -834,6 +944,7 @@ impl TransceiverPeer {
             config.negotiated_channel_id,
             h264_codec,
             opus_codec,
+            &audio_rtcp,
         )
         .await
         {
@@ -882,6 +993,7 @@ impl TransceiverPeer {
             expected_opus_pt,
             audio_counters,
             audio_send: Arc::default(),
+            audio_rtcp,
             audio_clear_epoch,
             audio_clear_epoch_atomic,
             pc_closed: Arc::new(AtomicBool::new(false)),
@@ -1087,6 +1199,40 @@ impl TransceiverPeer {
             canceled_writes: self.audio_send.canceled_writes.load(Ordering::Relaxed),
             disabled_sends: self.audio_send.disabled_sends.load(Ordering::Relaxed),
             unaccepted_sends: self.audio_send.unaccepted_sends.load(Ordering::Relaxed),
+            gap_events: self.audio_send.gap_events.load(Ordering::Relaxed),
+            gap_packets: self.audio_send.gap_packets.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Snapshots WebRTC outbound audio RTP and RTCP Receiver Report statistics for the local audio sender.
+    pub fn audio_transport_stats(&self) -> impl Future<Output = Option<AudioTransportStats>> + Send + use<> {
+        let sender = self.audio.as_ref().map(|audio| (Arc::clone(&audio.sender), audio.ssrc));
+        let audio_rtcp = Arc::clone(&self.audio_rtcp);
+        async move {
+            let (sender, ssrc) = sender?;
+            let report = sender.get_stats(Instant::now()).await.ok()?;
+            let mut stats = AudioTransportStats::default();
+            let mut matched = false;
+            for entry in report.iter() {
+                if let RTCStatsReportEntry::OutboundRtp(outbound) = entry
+                    && outbound.sent_rtp_stream_stats.rtp_stream_stats.ssrc == ssrc
+                {
+                    matched = true;
+                    stats.packets_sent = outbound.sent_rtp_stream_stats.packets_sent;
+                    stats.bytes_sent = outbound.sent_rtp_stream_stats.bytes_sent;
+                    stats.retransmitted_packets_sent = outbound.retransmitted_packets_sent;
+                    stats.nack_count = u64::from(outbound.nack_count);
+                }
+            }
+            let rtcp_rr = audio_rtcp.rr_reports.load(Ordering::Acquire);
+            if rtcp_rr > 0 {
+                matched = true;
+                stats.rtcp_rr_reports = rtcp_rr;
+                stats.rtcp_remote_packets_lost = audio_rtcp.remote_packets_lost.load(Ordering::Relaxed);
+                stats.rtcp_remote_fraction_lost =
+                    f64::from(audio_rtcp.remote_fraction_lost_raw.load(Ordering::Relaxed)) / 256.0;
+            }
+            matched.then_some(stats)
         }
     }
 
@@ -1094,20 +1240,16 @@ impl TransceiverPeer {
         self.disconnected.subscribe()
     }
 
-    pub fn send_event<'a>(
-        &self,
-        event: &'a ClientEvent,
-    ) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<'a> {
+    pub fn send_event(&self, event: &ClientEvent) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<> {
         let dc = Arc::clone(&self.dc);
-        let clear = matches!(event, ClientEvent::AudioClear {})
-            .then(|| (Arc::clone(&self.audio_clear_epoch), Arc::clone(&self.audio_clear_epoch_atomic)));
+        let serialized = event.to_wire_bytes().map_err(TransceiverError::from).and_then(|bytes| {
+            String::from_utf8(bytes).map_err(|e| TransceiverError::InvalidAnswer(format!("non-UTF-8 JSON: {e}")))
+        });
+        if serialized.is_ok() && matches!(event, ClientEvent::AudioClear {}) {
+            bump_audio_clear_epoch(&self.audio_clear_epoch, &self.audio_clear_epoch_atomic);
+        }
         async move {
-            let bytes = event.to_wire_bytes()?;
-            let text = String::from_utf8(bytes)
-                .map_err(|e| TransceiverError::InvalidAnswer(format!("non-UTF-8 JSON: {e}")))?;
-            if let Some((epoch, atomic)) = clear {
-                bump_audio_clear_epoch(&epoch, &atomic);
-            }
+            let text = serialized?;
             dc.send_text(&text).await?;
             Ok(())
         }
@@ -1206,6 +1348,10 @@ impl TransceiverPeer {
                     }
                 })?;
             counters.successful_writes.fetch_add(1, Ordering::Relaxed);
+            if prev_dropped_packets > 0 {
+                counters.gap_events.fetch_add(1, Ordering::Relaxed);
+                counters.gap_packets.fetch_add(u64::from(prev_dropped_packets), Ordering::Relaxed);
+            }
             Ok(())
         })
     }
@@ -1303,6 +1449,7 @@ async fn setup_media_and_channel(
     negotiated_channel_id: Option<u16>,
     h264_codec: RTCRtpCodec,
     opus_codec: RTCRtpCodec,
+    audio_rtcp: &AudioRtcpCounters,
 ) -> Result<(MediaSender, Option<MediaSender>, Arc<dyn DataChannel>), TransceiverError> {
     let now = Instant::now();
     let video_ssrc = random_ssrc();
@@ -1332,9 +1479,10 @@ async fn setup_media_and_channel(
     // Local Opus 48 kHz stereo audio track (optional)
     let audio = if enable_audio {
         let mut audio_ssrc = random_ssrc();
-        while audio_ssrc == video_ssrc {
+        while audio_ssrc == video_ssrc || audio_ssrc == 0 {
             audio_ssrc = random_ssrc();
         }
+        audio_rtcp.target_ssrc.store(audio_ssrc, Ordering::Release);
         let track = Arc::new(TrackLocalStaticSample::new(
             now,
             MediaStreamTrack::new(
@@ -4238,5 +4386,88 @@ a=rtpmap:112 opus/48000/2\r\n";
             answer_negotiated_audio(&format!("{base}m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=sendrecv\r\n")),
             NegotiatedAudio { send: false, recv: false }
         );
+    }
+
+    #[test]
+    fn audio_rtcp_observer_counts_receiver_and_sender_reports_for_target_ssrc() {
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        use rtc::rtcp::packet::Packet as RtcpPacket;
+        use rtc::shared::TransportContext;
+
+        let counters = Arc::new(AudioRtcpCounters::default());
+        counters.target_ssrc.store(0x1122_3344, Ordering::Release);
+        let mut observer = AudioRtcpObserver::new(Arc::clone(&counters));
+
+        let make_packet = |packets: Vec<Box<dyn RtcpPacket>>| TaggedPacket {
+            now: Instant::now(),
+            transport: TransportContext {
+                local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5000),
+                peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5001),
+                ..TransportContext::default()
+            },
+            message: InterceptorPacket::Rtcp(packets).into(),
+        };
+
+        // 1. ReceiverReport with zero LSR/DLSR (no RTT measurement possible) must still be counted.
+        let rr = ReceiverReport {
+            ssrc: 0xDEAD_BEEF,
+            reports: vec![
+                ReceptionReport {
+                    ssrc: 0x9999_0000, // unrelated SSRC (e.g. video)
+                    fraction_lost: 128,
+                    total_lost: 99,
+                    ..ReceptionReport::default()
+                },
+                ReceptionReport {
+                    ssrc: 0x1122_3344,
+                    fraction_lost: 16,
+                    total_lost: 3,
+                    last_sender_report: 0,
+                    delay: 0,
+                    ..ReceptionReport::default()
+                },
+            ],
+            profile_extensions: Bytes::new(),
+        };
+        observer.handle_read(make_packet(vec![Box::new(rr)])).unwrap();
+        assert!(observer.poll_read().is_some(), "observer must pass packets through unchanged");
+        assert_eq!(counters.rr_reports.load(Ordering::Acquire), 1);
+        assert_eq!(counters.remote_packets_lost.load(Ordering::Relaxed), 3);
+        assert_eq!(counters.remote_fraction_lost_raw.load(Ordering::Relaxed), 16);
+
+        // 2. SenderReport reception block targeting the audio SSRC must also be counted.
+        let sr = SenderReport {
+            ssrc: 0xDEAD_BEEF,
+            reports: vec![ReceptionReport {
+                ssrc: 0x1122_3344,
+                fraction_lost: 32,
+                total_lost: 5,
+                ..ReceptionReport::default()
+            }],
+            ..SenderReport::default()
+        };
+        observer.handle_read(make_packet(vec![Box::new(sr)])).unwrap();
+        assert!(observer.poll_read().is_some(), "observer must pass SenderReport through unchanged");
+        assert_eq!(counters.rr_reports.load(Ordering::Acquire), 2);
+        assert_eq!(counters.remote_packets_lost.load(Ordering::Relaxed), 5);
+        assert_eq!(counters.remote_fraction_lost_raw.load(Ordering::Relaxed), 32);
+
+        // 3. Unrelated ReceiverReport must not increment counts or overwrite loss stats.
+        let other_rr = ReceiverReport {
+            ssrc: 0xDEAD_BEEF,
+            reports: vec![ReceptionReport {
+                ssrc: 0xAAAA_BBBB,
+                fraction_lost: 200,
+                total_lost: 42,
+                ..ReceptionReport::default()
+            }],
+            profile_extensions: Bytes::new(),
+        };
+        observer.handle_read(make_packet(vec![Box::new(other_rr)])).unwrap();
+        assert!(observer.poll_read().is_some());
+        assert_eq!(counters.rr_reports.load(Ordering::Acquire), 2);
+        assert_eq!(counters.remote_packets_lost.load(Ordering::Relaxed), 5);
+        assert_eq!(counters.remote_fraction_lost_raw.load(Ordering::Relaxed), 32);
     }
 }

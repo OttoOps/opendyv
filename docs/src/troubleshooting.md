@@ -62,6 +62,7 @@ audio during a dry run. Look for `Outbound audio` in the terminal. If you set
 | `starting` | The device is opening or has yet to produce a full frame. |
 | `unavailable` | Capture could not open or ended. Check the default input and permissions. |
 | `stalled` | No new 20 ms frame completed over a reporting interval, or the last callback was at least five seconds ago. Check whether `callbacks` and `input_sample_frames` still advance. |
+| `privacy-muted` | Callbacks are still arriving, and frames are intentionally discarded by the microphone privacy policy (for example, curtain up with `mute_mic_on_curtain`). |
 | `silent` | The latest complete frame was digital silence. Check mute and input selection. |
 | `active` | The latest frame had a nonzero peak. Check `silent_frames` and `non_silent_frames` for intermittent input. |
 
@@ -69,8 +70,13 @@ audio during a dry run. Look for `Outbound audio` in the terminal. If you set
 as full scale. `none` means no measurement. Counts accumulate over the session.
 Compare `captured_frames`, `encoded_packets` and `local_writes` across reports.
 `callback_drops` counts input chunks and `channel_drops` counts encoded packets,
-including those left queued at shutdown. Check `encode_failures`,
-`write_failures` and `canceled_writes` if the counts diverge. A successful
+including those left queued at shutdown. `privacy_chunk_discards` and
+`privacy_frame_discards` separate intentional privacy-policy discards from
+unintended drops. `gap_events` and `gap_packets` count RTP timestamp gaps
+signaled for missing 20 ms frames before a written packet. Check
+`encode_failures`, `write_failures` and `canceled_writes` if the counts diverge.
+`rtp_packets`, `rtp_bytes`, `rtcp_rr`, `rtcp_lost` and `rtcp_nacks` come from
+the local WebRTC audio sender's stats (`none` when unavailable). A successful
 local write does not prove remote receipt.
 
 Summaries contain no audio, transcripts, device names or prompts. Other log
