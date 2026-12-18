@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.0](https://github.com/OttoOps/opendyv/compare/v0.40.0...v0.41.0) - 2026-12-18
+
+### Added
+
+- track Windows and macOS windows
+- save privacy lenses in profiles
+
+### Fixed
+
+- exempt the X11 overlay from window rules
+- *(platform)* sanitize window tracking reasons
+- refresh native focus per typed char
+- isolate ghost privacy tracking
+- *(platform)* probe X11 pointer grab on leaf
+
+### Other
+
+- synchronize post-wait UI shift check
+- stabilize fake pf execution
+- cover release and sleep with stalled tracker
+
 ## [0.40.0](https://github.com/OttoOps/opendyv/compare/v0.39.1...v0.40.0) - 2026-12-18
 
 ### Added
