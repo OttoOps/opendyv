@@ -1121,6 +1121,7 @@ fn list_and_status_read_live_sway_windows_classify_rules_and_sanitize_titles() {
     wl_server.join().unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn privacy_pick_unsupported_wayland_returns_actionable_fallback_without_hanging_or_editing() {
     let temp = TempDirGuard::new("opendyv-privacy-pick-unsup");
@@ -1177,6 +1178,24 @@ fn privacy_pick_unsupported_wayland_returns_actionable_fallback_without_hanging_
     assert!(stderr.contains("Example Vault"), "{stderr}");
     assert!(stderr.contains("opendyv privacy allow-app app_id=org.example.Vault"), "{stderr}");
     assert!(!config_dir.join("preferences.json").exists());
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn privacy_pick_non_linux_returns_unsupported_without_hanging_or_editing() {
+    let temp = TempDirGuard::new("opendyv-privacy-pick-unsup-non-linux");
+    let config_dir = temp.path().join("config");
+
+    let output = isolated_privacy_cmd(temp.path(), &config_dir)
+        .args(["privacy", "pick", "--block", "--json"])
+        .output()
+        .expect("run opendyv privacy pick");
+    assert!(!output.status.success(), "unsupported platform pick must exit nonzero");
+    assert!(!config_dir.join("preferences.json").exists());
+
+    let report: Value = serde_json::from_slice(&output.stdout).expect("pick --json emits valid JSON");
+    assert_eq!(report["outcome"], "unsupported");
+    assert_eq!(report["saved"], false);
 }
 
 #[test]
