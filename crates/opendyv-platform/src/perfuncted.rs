@@ -1611,6 +1611,60 @@ mod tests {
         snapshot(layout(vec![monitor(10, "DP-1", 0, 800, 600), monitor(11, "HDMI-1", 800, 1024, 768)]))
     }
 
+    static NEXT_FAKE_PF_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    const DEFAULT_FAKE_PF_SCRIPT: &str = "#!/bin/sh\nset -eu\ncd \"$(dirname \"$0\")\"\ncase \"$1\" in\n\
+                                          version) echo 'pf 2.3.1'; exit 0 ;;\n\
+                                          esac\nprintf '%s\\n' \"$*\" >> input\n";
+
+    const WAYLAND_FAKE_PF_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$1" in
+  version) echo 'pf 2.3.1' ;;
+  output) echo '[{"name":"test","backend":"wayland","available":true,"geometry":{"x":0,"y":0,"w":800,"h":600},"resolution_w":800,"resolution_h":600,"scale":1,"scale_numerator":1,"scale_denominator":1}]' ;;
+  run)
+    while IFS= read -r line; do
+      if test "$line" = info; then
+        if test -f skip; then
+          rm skip
+          touch waiting
+          continue
+        fi
+        echo '{"capabilities":{"input":{"supported":true,"backend":"*input.WlVirtualBackend","operations":["keyboard","pointer","click","scroll","drag"]}}
+}'
+      else
+        printf '%s\n' "$line" >> input
+        if test -f pause; then mv pause skip; fi
+      fi
+    done
+    echo closed >> input ;;
+  *)
+    printf '%s\n' "$*" >> input
+    if test "$1" = type; then cat >> text; fi
+    if test -f pause; then mv pause waiting; exec sleep 10; fi ;;
+esac
+"#;
+
+    /// Installs an executable fake `pf` script from a short-lived child process so the test
+    /// process never holds a writable descriptor to the target inode across concurrent forks
+    /// (which otherwise causes `ETXTBSY` on Linux; rust-lang/rust#114554).
+    fn write_executable_script(dir: &Path, target: &Path, script: &str) {
+        assert!(!script.contains('\0'), "fake pf script must not contain NUL bytes");
+        let seq = NEXT_FAKE_PF_ID.fetch_add(1, Ordering::Relaxed);
+        let staged = dir.join(format!("pf.tmp.{seq}"));
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "set -eu; printf '%s' \"$3\" > \"$1\"; chmod 0700 \"$1\"; mv -f \"$1\" \"$2\"", "sh"])
+            .arg(&staged)
+            .arg(target)
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .expect("spawn /bin/sh to install fake pf script");
+        assert!(status.success(), "installing fake pf script failed with {status}");
+    }
+
     struct FakePf {
         dir: PathBuf,
         layout: Arc<std::sync::Mutex<X11InputSnapshot>>,
@@ -1621,22 +1675,26 @@ mod tests {
 
     impl FakePf {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("opendyv-pf-{}-{name}", std::process::id()));
+            Self::with_script(name, DEFAULT_FAKE_PF_SCRIPT)
+        }
+
+        fn with_script(name: &str, script: &str) -> Self {
+            let id = NEXT_FAKE_PF_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("opendyv-pf-{}-{id}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir(&dir).unwrap();
-            let script = "#!/bin/sh\nset -eu\ncd \"$(dirname \"$0\")\"\ncase \"$1\" in\n\
-                          version) echo 'pf 2.3.1'; exit 0 ;;\n\
-                          esac\nprintf '%s\\n' \"$*\" >> input\n";
-            let staged = dir.join("pf.tmp");
-            std::fs::write(&staged, script).unwrap();
-            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700)).unwrap();
             let executable = dir.join("pf");
-            std::fs::rename(&staged, &executable).unwrap();
+            write_executable_script(&dir, &executable, script);
             let layout = Arc::new(std::sync::Mutex::new(dual_head()));
             let cursor = Arc::new(std::sync::Mutex::new(Some((810, 10))));
             let pointer_actions = Arc::new(std::sync::Mutex::new(Vec::new()));
             let backend = fake_backend(executable, &layout, &cursor, &pointer_actions, Arc::new(|| {}));
             Self { dir, layout, cursor, pointer_actions, backend }
+        }
+
+        fn replace_script(&mut self, script: &str) {
+            write_executable_script(&self.dir, &self.backend.executable, script);
+            self.backend.executable_id = FileIdentity::read(&self.backend.executable).unwrap();
         }
 
         /// Another backend driving the same fake `pf`, desktop and pointer.
@@ -1937,7 +1995,7 @@ mod tests {
 
     #[tokio::test]
     async fn keys_stay_unsent_once_the_terminal_signal_keys_came_back_on() {
-        let pf = FakePf::new("unchanged");
+        let pf = FakePf::new("guarded-keys");
         let selected = monitor(11, "HDMI-1", 800, 1024, 768);
         let hotkey = serde_json::from_str(r#"{"type":"hotkey","name":"ctrl+c"}"#).unwrap();
         let err = pf.backend.execute_guarded(&selected, &hotkey, None, &|| false, None).await.unwrap_err();
@@ -2381,7 +2439,7 @@ mod tests {
 
     impl FakePf {
         fn wayland(name: &str) -> (Self, std::os::unix::net::UnixListener) {
-            let mut pf = Self::new(name);
+            let mut pf = Self::with_script(name, WAYLAND_FAKE_PF_SCRIPT);
             let path = pf.dir.join("wayland");
             let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
             pf.backend.target = Target::Wayland(path.clone(), socket_identity(&path).unwrap());
@@ -2390,35 +2448,6 @@ mod tests {
                 crate::DisplayCoordinateSpace::Logical,
                 true,
             );
-            std::fs::write(&pf.backend.executable, r#"#!/bin/sh
-set -eu
-cd "$(dirname "$0")"
-case "$1" in
-  version) echo 'pf 2.3.1' ;;
-  output) echo '[{"name":"test","backend":"wayland","available":true,"geometry":{"x":0,"y":0,"w":800,"h":600},"resolution_w":800,"resolution_h":600,"scale":1,"scale_numerator":1,"scale_denominator":1}]' ;;
-  run)
-    while IFS= read -r line; do
-      if test "$line" = info; then
-        if test -f skip; then
-          rm skip
-          touch waiting
-          continue
-        fi
-        echo '{"capabilities":{"input":{"supported":true,"backend":"*input.WlVirtualBackend","operations":["keyboard","pointer","click","scroll","drag"]}}
-}'
-      else
-        printf '%s\n' "$line" >> input
-        if test -f pause; then mv pause skip; fi
-      fi
-    done
-    echo closed >> input ;;
-  *)
-    printf '%s\n' "$*" >> input
-    if test "$1" = type; then cat >> text; fi
-    if test -f pause; then mv pause waiting; exec sleep 10; fi ;;
-esac
-"#).unwrap();
-            pf.backend.executable_id = FileIdentity::read(&pf.backend.executable).unwrap();
             (pf, socket)
         }
 
@@ -2557,7 +2586,7 @@ esac
         let path = pf.dir.join("wayland");
         let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
         pf.backend.target = Target::Wayland(path.clone(), socket_identity(&path).unwrap());
-        std::fs::write(&pf.backend.executable, r#"#!/bin/sh
+        pf.replace_script(r#"#!/bin/sh
 set -eu
 cd "$(dirname "$0")"
 case "$1" in
@@ -2575,8 +2604,7 @@ case "$1" in
     touch closed ;;
   *) exit 1 ;;
 esac
-"#).unwrap();
-        pf.backend.executable_id = FileIdentity::read(&pf.backend.executable).unwrap();
+"#);
         let selected = monitor(1, "test", 0, 800, 600);
         let mut cmd = CommandBody::empty(CommandKind::Hold);
         cmd.key = Some("shift".into());
@@ -2604,18 +2632,13 @@ esac
 
     #[tokio::test]
     async fn x11_cancel_interrupts_stalled_pf_version_probe_without_watch_receiver() {
-        let pf = FakePf::new("stalled-version");
+        let mut pf = FakePf::new("stalled-version");
         let marker = pf.dir.join("version-started");
         let slow_pf = format!(
             "#!/bin/sh\nset -eu\nif [ \"$1\" = version ]; then touch '{}'; exec sleep 30; fi\nexit 0\n",
             marker.display()
         );
-        let staged = pf.dir.join("pf.slow");
-        std::fs::write(&staged, slow_pf).unwrap();
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::rename(&staged, &pf.backend.executable).unwrap();
-        let mut pf = pf;
-        pf.backend.executable_id = FileIdentity::read(&pf.backend.executable).unwrap();
+        pf.replace_script(&slow_pf);
 
         let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dispatch_calls_cb = Arc::clone(&dispatch_calls);
@@ -2645,6 +2668,190 @@ esac
         cancel_res.unwrap();
         assert!(started.elapsed() < Duration::from_secs(3), "cancel took too long: {:?}", started.elapsed());
         assert_eq!(dispatch_calls.load(Ordering::SeqCst), 0);
+    }
+
+    const FORK_RACE_CHILD_ENV: &str = "OPENDYV_PF_FORK_RACE_CHILD";
+    const FORK_RACE_CHILD_TEST: &str = "perfuncted::tests::fake_pf_fork_race_child";
+
+    struct ForkStorm {
+        stop: Arc<AtomicBool>,
+        forks: Arc<std::sync::atomic::AtomicUsize>,
+        workers: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl ForkStorm {
+        fn start(threads: usize) -> Self {
+            use std::os::unix::process::CommandExt;
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let forks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let ready = Arc::new(std::sync::Barrier::new(threads + 1));
+            let mut workers = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let stop = Arc::clone(&stop);
+                let forks = Arc::clone(&forks);
+                let ready = Arc::clone(&ready);
+                workers.push(std::thread::spawn(move || {
+                    ready.wait();
+                    while !stop.load(Ordering::Relaxed) {
+                        let mut cmd = std::process::Command::new("/bin/sh");
+                        cmd.args(["-c", ":"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                        // SAFETY: `nanosleep` is POSIX async-signal-safe and touches no heap or locks.
+                        unsafe {
+                            cmd.pre_exec(|| {
+                                let delay = libc::timespec { tv_sec: 0, tv_nsec: 2_000_000 };
+                                libc::nanosleep(&delay, std::ptr::null_mut());
+                                Ok(())
+                            });
+                        }
+                        if let Ok(status) = cmd.status() {
+                            assert!(status.success());
+                            forks.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }));
+            }
+            ready.wait();
+            Self { stop, forks, workers }
+        }
+    }
+
+    impl Drop for ForkStorm {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            for worker in self.workers.drain(..) {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fake_pf_fork_race_child() {
+        if std::env::var_os(FORK_RACE_CHILD_ENV).is_none() {
+            return;
+        }
+        let storm = ForkStorm::start(8);
+        let x11_selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let wayland_selected = monitor(1, "test", 0, 800, 600);
+        let replaced_x11 = "#!/bin/sh\nset -eu\ncd \"$(dirname \"$0\")\"\ncase \"$1\" in\n\
+                            version) echo 'pf 2.3.1'; exit 0 ;;\n\
+                            esac\nprintf 'replaced:%s\\n' \"$*\" >> input\n";
+        let replaced_wayland = WAYLAND_FAKE_PF_SCRIPT.replace("echo closed >> input", "echo replaced-closed >> input");
+        for iter in 0..20 {
+            let mut pf = FakePf::new(&format!("fork-race-x11-{iter}"));
+            pf.run(&x11_selected, r#"{"type":"press","key":"enter"}"#).await.unwrap();
+            pf.replace_script(replaced_x11);
+            pf.run(&x11_selected, r#"{"type":"press","key":"tab"}"#).await.unwrap();
+            assert_eq!(pf.pf_input(), ["key -- {enter}", "replaced:key -- {tab}"]);
+
+            let (mut pf, _socket) = FakePf::wayland(&format!("fork-race-wl-{iter}"));
+            pf.run(&wayland_selected, r#"{"type":"hold","key":"shift"}"#).await.unwrap();
+            pf.backend.cancel().await.unwrap();
+            pf.replace_script(&replaced_wayland);
+            pf.run(&wayland_selected, r#"{"type":"hold","key":"ctrl"}"#).await.unwrap();
+            pf.backend.cancel().await.unwrap();
+            assert_eq!(
+                pf.pf_input(),
+                [
+                    r#"key "{shift down}""#,
+                    r#"key "{shift up}""#,
+                    "closed",
+                    r#"key "{ctrl down}""#,
+                    r#"key "{ctrl up}""#,
+                    "replaced-closed",
+                ]
+            );
+        }
+        assert!(storm.forks.load(Ordering::Relaxed) > 0, "expected concurrent forks during test");
+    }
+
+    #[test]
+    fn fake_pf_creation_and_replacement_avoid_etxtbsy_under_concurrent_forks() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", FORK_RACE_CHILD_TEST, "--nocapture"])
+            .env(FORK_RACE_CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated fork-race child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[tokio::test]
+    async fn pf_spawn_failures_and_executable_identity_checks_remain_visible() {
+        let mut pf = FakePf::new("spawn-errors");
+        let selected = monitor(11, "HDMI-1", 800, 1024, 768);
+        let enter: CommandBody = serde_json::from_str(r#"{"type":"press","key":"enter"}"#).unwrap();
+
+        // Replacing the executable without refreshing executable_id must fail check_policy on both paths.
+        write_executable_script(&pf.dir, &pf.backend.executable, DEFAULT_FAKE_PF_SCRIPT);
+        let run_err = pf.backend.execute(&selected, &enter, None).await.unwrap_err();
+        assert!(run_err.to_string().contains("executable changed"), "{run_err}");
+        let script_err = pf.backend.process(&Invocation::new(script::ARGS).args).unwrap_err();
+        assert!(script_err.to_string().contains("executable changed"), "{script_err}");
+
+        // Non-ETXTBSY spawn error (missing interpreter -> ENOENT) remains visible on both launch paths,
+        // while a pre-cancelled command still reports cancellation before spawning.
+        pf.replace_script("#!/nonexistent/opendyv-missing-interpreter\n");
+        let (_tx, cancelled) = tokio::sync::watch::channel(true);
+        let cancel_err = pf.backend.execute(&selected, &enter, Some(&cancelled)).await.unwrap_err();
+        assert!(cancel_err.to_string().contains("pf command cancelled"), "{cancel_err}");
+
+        let enoent = std::io::Error::from_raw_os_error(libc::ENOENT).to_string();
+        let run_err = pf.backend.execute(&selected, &enter, None).await.unwrap_err();
+        assert!(
+            run_err.to_string().contains("could not start pf:") && run_err.to_string().contains(&enoent),
+            "{run_err}"
+        );
+        let process = pf.backend.process(&Invocation::new(script::ARGS).args).unwrap();
+        let script_err = Script::spawn(process).err().unwrap();
+        assert!(
+            script_err.to_string().contains("could not start pf script:") && script_err.to_string().contains(&enoent),
+            "{script_err}"
+        );
+
+        // Non-executable permissions (EACCES) remain visible on both launch paths.
+        pf.replace_script(DEFAULT_FAKE_PF_SCRIPT);
+        std::fs::set_permissions(&pf.backend.executable, std::fs::Permissions::from_mode(0o600)).unwrap();
+        pf.backend.executable_id = FileIdentity::read(&pf.backend.executable).unwrap();
+        let eacces = std::io::Error::from_raw_os_error(libc::EACCES).to_string();
+        let run_err = pf.backend.execute(&selected, &enter, None).await.unwrap_err();
+        assert!(
+            run_err.to_string().contains("could not start pf:") && run_err.to_string().contains(&eacces),
+            "{run_err}"
+        );
+        let process = pf.backend.process(&Invocation::new(script::ARGS).args).unwrap();
+        let script_err = Script::spawn(process).err().unwrap();
+        assert!(
+            script_err.to_string().contains("could not start pf script:") && script_err.to_string().contains(&eacces),
+            "{script_err}"
+        );
+
+        // Production launch paths still surface a real ETXTBSY when a writable fd is held open,
+        // and replace_script installs a fresh inode that executes immediately even while the old fd stays open.
+        pf.replace_script(DEFAULT_FAKE_PF_SCRIPT);
+        let _open_writer = std::fs::OpenOptions::new().write(true).open(&pf.backend.executable).unwrap();
+        assert!(FileIdentity::read(&pf.backend.executable) == Some(pf.backend.executable_id));
+        let etxtbsy = std::io::Error::from_raw_os_error(libc::ETXTBSY).to_string();
+        let run_err = pf.backend.execute(&selected, &enter, None).await.unwrap_err();
+        assert!(
+            run_err.to_string().contains("could not start pf:") && run_err.to_string().contains(&etxtbsy),
+            "{run_err}"
+        );
+        let process = pf.backend.process(&Invocation::new(script::ARGS).args).unwrap();
+        let script_err = Script::spawn(process).err().unwrap();
+        assert!(
+            script_err.to_string().contains("could not start pf script:") && script_err.to_string().contains(&etxtbsy),
+            "{script_err}"
+        );
+
+        pf.replace_script(DEFAULT_FAKE_PF_SCRIPT);
+        pf.backend.execute(&selected, &enter, None).await.unwrap();
+        assert_eq!(pf.pf_input(), ["key -- {enter}"]);
     }
 
     #[tokio::test]
