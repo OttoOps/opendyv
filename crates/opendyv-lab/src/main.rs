@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+mod a11y_password;
+#[cfg(target_os = "linux")]
 mod orders;
 #[cfg(target_os = "linux")]
 mod terminal;
@@ -111,6 +113,16 @@ struct Args {
     command: Vec<std::ffi::OsString>,
 
     #[cfg(target_os = "linux")]
+    #[arg(
+        long,
+        value_name = "X,Y,W,H",
+        value_parser = parse_rect,
+        conflicts_with_all = ["decoy", "notes", "terminal", "orders"],
+        help = "Paint a bright magenta password box at client-relative X,Y,W,H and expose it over AT-SPI2 on $DBUS_SESSION_BUS_ADDRESS"
+    )]
+    a11y_password_rect: Option<(i32, i32, u32, u32)>,
+
+    #[cfg(target_os = "linux")]
     #[command(flatten)]
     orders: orders::Options,
 }
@@ -141,6 +153,10 @@ struct Lab {
     notes: Option<opendyv_lab::notes::Notes>,
     #[cfg(target_os = "linux")]
     terminal: Option<terminal::Terminal>,
+    #[cfg(target_os = "linux")]
+    a11y_password_rect: Option<(i32, i32, u32, u32)>,
+    #[cfg(target_os = "linux")]
+    a11y_password: Option<a11y_password::A11yPasswordServer>,
     exit_code: Option<i32>,
     invert: bool,
     decoy: bool,
@@ -183,6 +199,10 @@ impl Lab {
             notes: None,
             #[cfg(target_os = "linux")]
             terminal: None,
+            #[cfg(target_os = "linux")]
+            a11y_password_rect: args.a11y_password_rect,
+            #[cfg(target_os = "linux")]
+            a11y_password: None,
             exit_code: None,
             invert: args.invert,
             decoy: args.decoy,
@@ -277,6 +297,12 @@ impl Lab {
         let context = Context::new(window.clone()).map_err(|e| anyhow!("cannot open display for drawing: {e}"))?;
         let surface = Surface::new(&context, window.clone()).map_err(|e| anyhow!("cannot create surface: {e}"))?;
         self.log = open_log(self.log_path.as_deref())?;
+        #[cfg(target_os = "linux")]
+        if let Some(a11y) = &self.a11y_password
+            && let Ok(pos) = window.inner_position()
+        {
+            a11y.set_origin(pos.x, pos.y);
+        }
         window.request_redraw();
         self.graphics = Some(Graphics { window, surface });
         Ok(())
@@ -284,6 +310,12 @@ impl Lab {
 
     fn redraw(&mut self) -> Result<()> {
         let Some(graphics) = self.graphics.as_mut() else { return Ok(()) };
+        #[cfg(target_os = "linux")]
+        if let Some(a11y) = &self.a11y_password
+            && let Ok(pos) = graphics.window.inner_position()
+        {
+            a11y.set_origin(pos.x, pos.y);
+        }
         let size = graphics.window.inner_size();
         let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return Ok(());
@@ -294,25 +326,48 @@ impl Lab {
             buffer.fill(MAGENTA.to_xrgb());
             true
         } else {
-            let pattern = Pattern::new(size.width, size.height);
-            match pattern {
-                Some(pattern) if self.invert => pattern.inverted().fill_xrgb(&mut buffer),
-                Some(pattern) => pattern.fill_xrgb(&mut buffer),
-                None => buffer.fill(0),
-            }
             #[cfg(target_os = "linux")]
-            if let Some(orders) = &self.orders
-                && size == PhysicalSize::new(1280, 720)
-            {
-                orders.draw(&mut buffer);
+            let a11y_rect = self.a11y_password_rect;
+            #[cfg(not(target_os = "linux"))]
+            let a11y_rect: Option<(i32, i32, u32, u32)> = None;
+            if let Some((rx, ry, rw, rh)) = a11y_rect {
+                // Neutral dark form background so the bright-magenta password field is the only
+                // magenta source and its border never chroma-aliases red+blue against the desktop
+                // fiducial grid underneath.
+                buffer.fill(opendyv_lab::fiducial::Rgb::new(32, 32, 32).to_xrgb());
+                let x0 = rx.max(0).min(size.width as i32) as u32;
+                let y0 = ry.max(0).min(size.height as i32) as u32;
+                let x1 = rx.saturating_add(rw as i32).max(0).min(size.width as i32) as u32;
+                let y1 = ry.saturating_add(rh as i32).max(0).min(size.height as i32) as u32;
+                let magenta = MAGENTA.to_xrgb();
+                for y in y0..y1 {
+                    let row = (y as usize) * (size.width as usize);
+                    for x in x0..x1 {
+                        buffer[row + x as usize] = magenta;
+                    }
+                }
+                true
+            } else {
+                let pattern = Pattern::new(size.width, size.height);
+                match pattern {
+                    Some(pattern) if self.invert => pattern.inverted().fill_xrgb(&mut buffer),
+                    Some(pattern) => pattern.fill_xrgb(&mut buffer),
+                    None => buffer.fill(0),
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(orders) = &self.orders
+                    && size == PhysicalSize::new(1280, 720)
+                {
+                    orders.draw(&mut buffer);
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(notes) = &self.notes
+                    && size == PhysicalSize::new(1280, 720)
+                {
+                    notes.draw(&mut buffer);
+                }
+                pattern.is_some()
             }
-            #[cfg(target_os = "linux")]
-            if let Some(notes) = &self.notes
-                && size == PhysicalSize::new(1280, 720)
-            {
-                notes.draw(&mut buffer);
-            }
-            pattern.is_some()
         };
         buffer.present().map_err(|e| anyhow!("cannot present frame: {e}"))?;
         let scale = graphics.window.scale_factor();
@@ -331,7 +386,21 @@ impl Lab {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(_) => {
                 if let Some(graphics) = &self.graphics {
+                    #[cfg(target_os = "linux")]
+                    if let Some(a11y) = &self.a11y_password
+                        && let Ok(pos) = graphics.window.inner_position()
+                    {
+                        a11y.set_origin(pos.x, pos.y);
+                    }
                     graphics.window.request_redraw();
+                }
+            }
+            WindowEvent::Moved(_) => {
+                #[cfg(target_os = "linux")]
+                if let (Some(a11y), Some(graphics)) = (&self.a11y_password, &self.graphics)
+                    && let Ok(pos) = graphics.window.inner_position()
+                {
+                    a11y.set_origin(pos.x, pos.y);
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
@@ -349,9 +418,15 @@ impl Lab {
                 self.entering = true;
             }
             WindowEvent::CursorLeft { .. } => self.pointer_inside = false,
-            WindowEvent::Focused(true) => {
-                self.buttons_held = 0;
-                self.focus_snapshot = true;
+            WindowEvent::Focused(focused) => {
+                #[cfg(target_os = "linux")]
+                if let Some(a11y) = &self.a11y_password {
+                    a11y.set_focused(focused);
+                }
+                if focused {
+                    self.buttons_held = 0;
+                    self.focus_snapshot = true;
+                }
             }
             WindowEvent::CursorMoved { .. } if std::mem::take(&mut self.focus_snapshot) && !self.pointer_inside => {}
             WindowEvent::CursorMoved { .. } if !self.pointer_inside && self.buttons_held == 0 => {}
@@ -627,6 +702,22 @@ fn parse_position(raw: &str) -> Result<(i32, i32), String> {
     Ok((x, y))
 }
 
+#[cfg(target_os = "linux")]
+fn parse_rect(raw: &str) -> Result<(i32, i32, u32, u32), String> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    let [x, y, w, h] = parts.as_slice() else {
+        return Err("expected X,Y,W,H (e.g. 311,213,287,75)".to_string());
+    };
+    let x: i32 = x.parse().map_err(|_| format!("invalid X coordinate in {raw:?}"))?;
+    let y: i32 = y.parse().map_err(|_| format!("invalid Y coordinate in {raw:?}"))?;
+    let w: u32 = w.parse().map_err(|_| format!("invalid width in {raw:?}"))?;
+    let h: u32 = h.parse().map_err(|_| format!("invalid height in {raw:?}"))?;
+    if w == 0 || h == 0 {
+        return Err("width and height must be non-zero".to_string());
+    }
+    Ok((x, y, w, h))
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let event_loop = event_loop(args.backend)?;
@@ -648,6 +739,9 @@ fn main() -> Result<()> {
             lab.terminal = Some(terminal::Terminal::spawn(&args.command, move |code| {
                 let _ = proxy.send_event(UserEvent::Exited(code));
             })?);
+        }
+        if let Some(rect) = args.a11y_password_rect {
+            lab.a11y_password = Some(a11y_password::A11yPasswordServer::start(rect)?);
         }
     }
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -702,5 +796,11 @@ mod tests {
         assert_eq!(parse_position("243,147").unwrap(), (243, 147));
         assert_eq!(parse_position("-10,0").unwrap(), (-10, 0));
         assert!(parse_position("243").is_err());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(parse_rect("311,213,287,75").unwrap(), (311, 213, 287, 75));
+            assert!(parse_rect("311,213,0,75").is_err());
+            assert!(parse_rect("311,213,287").is_err());
+        }
     }
 }

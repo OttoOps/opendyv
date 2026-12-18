@@ -74,13 +74,7 @@ impl<'a> WireSession<'a> {
         Self { runtime, peer, wait, batch: 0, next_msg: 0 }
     }
 
-    pub(super) fn send_one(
-        &mut self,
-        supervisor: &mut Supervisor,
-        id: &str,
-        cmd: CommandBody,
-        expected: ExpectedResult,
-    ) -> Result<()> {
+    pub(super) fn send_async(&mut self, id: &str, cmd: CommandBody) -> Result<usize> {
         self.batch += 1;
         let batch = self.batch;
         let update = ready(id, cmd);
@@ -88,6 +82,16 @@ impl<'a> WireSession<'a> {
         self.runtime.block_on(async {
             timeout(self.wait, self.peer.act(vec![PeerAction::commands(batch, vec![update])])).await?
         })?;
+        Ok(start)
+    }
+
+    pub(super) fn wait_one(
+        &mut self,
+        supervisor: &mut Supervisor,
+        id: &str,
+        start: usize,
+        expected: ExpectedResult,
+    ) -> Result<()> {
         let new_next = supervisor.wait_for(self.wait, &format!("command result for {id}"), |_, _| {
             let seen = self.peer.observation();
             ensure!(
@@ -118,6 +122,17 @@ impl<'a> WireSession<'a> {
         })?;
         self.next_msg = new_next;
         Ok(())
+    }
+
+    pub(super) fn send_one(
+        &mut self,
+        supervisor: &mut Supervisor,
+        id: &str,
+        cmd: CommandBody,
+        expected: ExpectedResult,
+    ) -> Result<()> {
+        let start = self.send_async(id, cmd)?;
+        self.wait_one(supervisor, id, start, expected)
     }
 
     pub(super) fn send_stop(&mut self, id: &str) -> Result<()> {

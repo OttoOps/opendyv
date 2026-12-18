@@ -32,6 +32,7 @@ pub mod ghost;
 pub mod interrupt;
 pub mod mcp;
 pub mod privacy;
+pub mod privacy_controls;
 pub mod privacy_live;
 pub mod procedure;
 
